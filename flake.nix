@@ -805,8 +805,58 @@ EOF
             '';
           });
 
+          cellSupport = [
+            ./tests/claude-capture-wrapper.sh
+            ./tests/defs/task-types.yaml
+            ./tests/extra-fields-inject.mjs
+            ./tests/extra-fields-wrapper.sh
+            ./tests/harness-ui/fixtures.ts
+            ./tests/harness-ui/test-config-base.yaml
+            ./tests/harness-ui/test-config.ts
+            ./tests/mock-api/certs/proxy.crt
+            ./tests/mock-api/certs/proxy.key
+            ./tests/mock-api/copilot-proxy.mjs
+            ./tests/mock-api/loop-monitor.mjs
+            ./tests/mock-api/patterns.mjs
+            ./tests/mock-api/server.mjs
+            ./tests/playwright-fixtures.ts
+            ./tests/playwright.config.ts
+            ./tests/sandbox-init.py
+            ./tests/suggestion-one-shot-fail-wrapper.sh
+            ./tests/title-one-shot-env-wrapper.sh
+            ./tests/title-switch-overlap-signal-wrapper.sh
+            ./tests/ui/fixtures.ts
+          ];
+
+          # Keys and dependency paths are relative to tests/.
+          extraSpecInputs = {
+            "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
+            "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
+            "harness-ui/export-cdn-fixtures.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
+            "harness-ui/export-html.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
+            "harness-ui/shell-parser-assets.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
+            "harness-ui/assistant-selector-guard.spec.ts" =
+              builtins.filter (file:
+                builtins.dirOf file == "harness-ui"
+                && lib.hasSuffix ".spec.ts" file
+              ) testFiles;
+          };
+          specInputPath = file:
+            let path = ./tests + "/${file}";
+            in
+            assert lib.assertMsg (builtins.pathExists path)
+              "Missing integration spec input tests/${file}";
+            path;
+          extraSpecPaths = lib.mapAttrs (_: map specInputPath) extraSpecInputs;
+          cellSources = lib.genAttrs testFiles (specFile: lib.fileset.toSource {
+            root = ./tests;
+            fileset = lib.fileset.unions (cellSupport
+              ++ [ (specInputPath specFile) ] ++ (extraSpecPaths.${specFile} or []));
+          });
+
           mkIntegrationTest = {
             name,
+            specFile,
             testMatch,
             agentType,
             kind,
@@ -816,7 +866,7 @@ EOF
           } @ cell: pkgs.stdenv.mkDerivation {
             pname = "cydo-${lib.optionalString profile "profile-"}integration-${name}";
             inherit version;
-            src = ./tests;
+            src = cellSources.${specFile};
 
             nativeBuildInputs = with pkgs; [
               playwrightForE2e
@@ -1233,6 +1283,7 @@ EOF
                   name = "${kind}-${agent}-${stem}-L${toString test.line}";
                 in lib.nameValuePair "e2e-${name}" (mkIntegrationTest ({
                   inherit name kind;
+                  specFile = test.file;
                   testMatch = "${test.file}:${toString test.line}";
                 } // agentConfig.${agent}))
               ) scheduled);
@@ -1244,6 +1295,7 @@ EOF
 
           testChecks =
             assert lib.all validateTestFile testFiles;
+            assert builtins.deepSeq extraSpecPaths true;
             lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind playwrightKinds);
         in
         pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ({
