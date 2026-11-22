@@ -841,11 +841,6 @@ EOF
             "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
             "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
             "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
-            "harness-ui/assistant-selector-guard.spec.ts" =
-              builtins.filter (file:
-                lib.hasSuffix ".spec.ts" file
-                && builtins.hasAttr (testFileKind file) playwrightKinds
-              ) testFiles;
           };
           specInputPath = file:
             let path = ./tests + "/${file}";
@@ -1227,6 +1222,14 @@ EOF
             ++ flattenSuites (suite.suites or [])
           );
           playwrightKinds = lib.filterAttrs (_: kind: kind.runner == "playwright") kinds;
+          playwrightSpecFiles = builtins.filter (file:
+            lib.hasSuffix ".spec.ts" file
+            && builtins.hasAttr (testFileKind file) playwrightKinds
+          ) testFiles;
+          # Helper modules split out of specs carry selectors too.
+          selectorGuardFiles = lib.unique (
+            playwrightSpecFiles ++ lib.concatLists (builtins.attrValues extraSpecInputs)
+          );
           manifestTestKind = test:
             assert lib.assertMsg (builtins.hasAttr test.kind playwrightKinds)
               "Playwright test tests/${test.file}:${toString test.line} (${test.title}) has undeclared Playwright project ${test.kind}";
@@ -1316,6 +1319,20 @@ EOF
             claude = pkgs.claude-code;
             testsSrc = ./tests;
           };
+          assistant-selector-guard = pkgs.runCommand "cydo-assistant-selector-guard" {
+            nativeBuildInputs = [ pkgs.nodejs_22 ];
+            src = lib.fileset.toSource {
+              root = ./tests;
+              fileset = lib.fileset.unions (
+                [ ./tests/check-assistant-selectors.mjs ] ++ map specInputPath selectorGuardFiles
+              );
+            };
+          } ''
+            cd "$src"
+            node ./check-assistant-selectors.mjs ${lib.escapeShellArgs selectorGuardFiles}
+            touch "$out"
+          '';
+
           unittests = pkgs.buildDubPackage {
             pname = "cydo-unittests";
             inherit version;
