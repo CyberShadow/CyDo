@@ -811,8 +811,9 @@ EOF
             agentType,
             claudeBin ? null,
             extraNativeBuildInputs ? [],
-          }: pkgs.stdenv.mkDerivation {
-            pname = "cydo-integration-${name}";
+            profile ? false,
+          } @ cell: pkgs.stdenv.mkDerivation {
+            pname = "cydo-${lib.optionalString profile "profile-"}integration-${name}";
             inherit version;
             src = ./tests;
 
@@ -865,6 +866,12 @@ EOF
             CYDO_LISTEN_PORT = "3940";
 
             buildPhase = runInTmpfsNs pkgs ''
+              CELL_START=$EPOCHREALTIME
+              ${lib.optionalString profile ''
+              ${pkgs.python3}/bin/python3 ${./docs/tools/e2e-cell-memory.py} "$NIX_BUILD_TOP/memory.jsonl" &
+              MEMORY_PID=$!
+              ''}
+
               mkdir -p /tmp/playwright-home
 
               mkdir -p $CLAUDE_CONFIG_DIR
@@ -996,7 +1003,8 @@ EOF
               chmod +x /tmp/tests/suggestion-one-shot-fail-wrapper.sh
               chmod +x /tmp/tests/title-one-shot-env-wrapper.sh
               cd /tmp/tests
-              playwright test ${testMatch} --workers=1 || TEST_RESULT=$?
+              ${pkgs.time}/bin/time -o /tmp/cell-time.txt -f '%M' \
+                playwright test ${testMatch} --workers=1 || TEST_RESULT=$?
 
               kill $MOCK_PID 2>/dev/null || true
               wait $MOCK_PID 2>/dev/null || true
@@ -1016,6 +1024,23 @@ EOF
                 echo "Copilot extracted a per-cell payload instead of using the Nix store: $COPILOT_LOCAL_PAYLOAD" >&2
                 TEST_RESULT=1
               fi
+              ''}
+
+              # Per-cell resource usage, one machine-readable line (aggregated by
+              # docs/tools/e2e-cell-stats.py). `times` covers the shell plus all
+              # reaped descendants, hence it must run after the wait calls above and in the
+              # main shell (a pipeline subshell would report zero).
+              CELL_END=$EPOCHREALTIME
+              CELL_MAXRSS_KB=$(tail -n 1 /tmp/cell-time.txt)
+              times > /tmp/cell-times.txt
+              ${pkgs.gawk}/bin/awk -v start="$CELL_START" -v end="$CELL_END" -v rss="$CELL_MAXRSS_KB" '
+                # "times" prints "<user> <sys>" as XmY.YYYs, first for the shell, then for its children
+                { split($1, u, /[ms]/); split($2, k, /[ms]/); user += u[1] * 60 + u[2]; sys += k[1] * 60 + k[2] }
+                END { printf "CYDO_CELL_STATS user=%.3f sys=%.3f wall=%.3f maxrss_kb=%d\n", user, sys, end - start, rss }' /tmp/cell-times.txt
+
+              ${lib.optionalString profile ''
+              kill "$MEMORY_PID" || exit 1
+              wait "$MEMORY_PID" || true
               ''}
 
               if [ "''${TEST_RESULT:-0}" != "0" ]; then
@@ -1041,7 +1066,14 @@ EOF
             installPhase = ''
               mkdir -p $out
               echo "Tests passed" > $out/result
+              ${lib.optionalString profile ''
+              cp "$NIX_BUILD_TOP/memory.jsonl" "$out/"
+              ''}
             '';
+
+            passthru = lib.optionalAttrs (!profile) {
+              profile = mkIntegrationTest (cell // { profile = true; });
+            };
           };
 
           # Source for test listing — only test files + config needed for --list
@@ -1402,6 +1434,11 @@ EOF
           '';
         } // testChecks)
       );
+
+      legacyPackages = forAllSystems (system: {
+        e2eProfile = lib.mapAttrs (_: check: check.profile)
+          (lib.filterAttrs (name: _: lib.hasPrefix "e2e-" name) self.checks.${system});
+      });
 
       apps = forAllSystems (system: {
         default = {
