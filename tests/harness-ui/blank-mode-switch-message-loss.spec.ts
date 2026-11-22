@@ -1,5 +1,7 @@
 import { test, expect, enterSession, sendMessage, assistantText } from "./fixtures";
 
+// Codex only: reproduces the Codex keep-context user-input template round-
+// trip (8eb338c4).
 test("blank-mode entry point preserves first user message after SwitchMode", { tag: "@codex-only" }, async ({ page }) => {
 
   await enterSession(page);

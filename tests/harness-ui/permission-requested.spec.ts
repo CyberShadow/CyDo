@@ -8,6 +8,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Copilot only: asserts the Copilot SDK permission.requested event
+// (f9bd5007).
 test("copilot built-in tool with permission auto-approval", { tag: "@copilot-only" }, async ({
   page,
   agentType,

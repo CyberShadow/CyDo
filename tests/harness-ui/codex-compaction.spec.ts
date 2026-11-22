@@ -15,6 +15,8 @@ const isCompactingStatusFrame = (msg: any): boolean =>
 const findTaskHistoryEndIndex = (frames: any[]): number =>
   frames.findIndex((msg) => msg?.type === "task_history_end");
 
+// Codex only: drives Codex native compaction and its status or continuation
+// events (29b12364).
 test("codex context compaction shows compacting status", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -47,6 +49,8 @@ test("codex context compaction shows compacting status", { tag: "@codex-only" },
   });
 });
 
+// Codex only: drives Codex native compaction and its status or continuation
+// events (85c3b134).
 test("codex reconnect during active turn does not replay stale compacting status", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -137,6 +141,8 @@ test("codex reconnect during active turn does not replay stale compacting status
   expect(compactingAfterCompletedHistory).toBe(false);
 });
 
+// Codex only: drives Codex native compaction and its status or continuation
+// events (ef880f22).
 test("codex compaction reminder steers active turn before keep_context continuation", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -190,6 +196,8 @@ test("codex compaction reminder steers active turn before keep_context continuat
   expect(order.reminderIdx).toBeLessThan(order.resultIdx);
 });
 
+// Codex only: drives Codex native compaction and its status or continuation
+// events (ef880f22).
 test("codex compaction reminder steers autonomous continuation without extra user message", { tag: "@codex-only" }, async ({
   page,
   agentType,

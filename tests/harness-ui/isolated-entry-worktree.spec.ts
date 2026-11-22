@@ -8,6 +8,8 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Copilot only: checks the working directory of the Copilot Bash adapter
+// (dc502356).
 test("isolated Copilot Bash runs inside its task worktree", { tag: "@copilot-only" }, async ({
   page,
   backend,

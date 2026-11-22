@@ -17,6 +17,8 @@ import {
  * assistant message, and checks that every event's Abstract type is consistent
  * with its Raw data.
  */
+// Claude only: asserts sequence alignment for Claude-native streamed events
+// (7837e73f).
 test("source view abstract/raw events stay aligned across multi-turn streaming", { tag: "@claude-only" }, async ({
   page,
   agentType,

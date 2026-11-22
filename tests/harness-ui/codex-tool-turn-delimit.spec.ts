@@ -17,6 +17,8 @@ import {
 // Without this, all content from the turn appears in a single assistant message
 // and the tool call and final text response are not visually separated.
 
+// Codex only: checks the turn boundary associated with Codex thread token-
+// usage notifications (dd2ccb58).
 test("codex tool turn produces separate assistant messages for tool call and response", { tag: "@codex-only" }, async ({
   page,
   agentType,

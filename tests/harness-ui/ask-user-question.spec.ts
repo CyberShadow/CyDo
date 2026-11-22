@@ -7,6 +7,8 @@ import { test, expect, enterSession, sendMessage, responseTimeout } from "./fixt
 // it incorrectly rejects AskUserQuestion calls from plan_mode with:
 //   "AskUserQuestion is only available for interactive tasks.
 //    This task type (plan_mode) is not user-visible."
+// Codex excluded: the Codex mock could not script AskUserQuestion after
+// keep-context mode switch (5dcbe1b5).
 test("AskUserQuestion works from plan_mode after keep_context mode switch", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -40,6 +42,8 @@ test("AskUserQuestion works from plan_mode after keep_context mode switch", { ta
   await expect(form).toBeVisible({ timeout: responseTimeout(agentType) });
 });
 
+// Codex only: drives the Responses API rendering of structured
+// AskUserQuestion arguments (fb96bddc).
 test("codex AskUserQuestion with delimiter text shows selected answer", { tag: "@codex-only" }, async ({
   page,
   agentType,

@@ -11,6 +11,8 @@ import {
   killSession,
 } from "./fixtures";
 
+// Codex only: checks Codex native thread rollback publication while a turn
+// is active (50cd0f9d).
 test(
   "busy Codex undo stops the session, reverts the thread and resumes",
   { tag: "@codex-only" },

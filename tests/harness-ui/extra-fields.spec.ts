@@ -74,6 +74,8 @@ const test = base.extend<{}, WorkerFixtures>({
   },
 });
 
+// Claude only: uses a wrapper around Claude stdout to add a field to a
+// native tool_result (a077fabe).
 test("extra fields in tool_result are surfaced", { tag: "@claude-only" }, async ({
   page,
   agentType,

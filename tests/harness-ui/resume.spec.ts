@@ -279,6 +279,8 @@ async function expectPersistedCompletion(dbPath: string, tid: number) {
 // Tests
 // ---------------------------------------------------------------------------
 
+// Codex excluded: the original resume suite skipped Codex as a historical
+// lane restriction (1623dc71).
 test("idle task is not nudged after resume + restart", { tag: "@no-codex" }, async ({
   page,
   restartableBackend,
@@ -392,6 +394,8 @@ test("MCP tools work after backend restart", async ({
   ).toBeVisible();
 });
 
+// Codex only: reproduces interrupted Ask delivery in the Codex restart path
+// (47035fc3).
 test(
   "Answer a restored child question before asking the child a follow-up",
   { tag: "@codex-only" },
@@ -878,6 +882,8 @@ test("waiting parent with completed children gets results after restart", async 
   await expect(assistantText(page, "Done.")).toBeVisible();
 });
 
+// Codex only: asserts the deferred history watermark for Codex session/init
+// (435fff5c).
 test(
   "deferred history: no duplicate session/init on Codex resume after restart",
   { tag: "@codex-only" },

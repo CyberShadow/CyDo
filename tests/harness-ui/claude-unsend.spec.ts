@@ -10,6 +10,8 @@ import {
   readHistoryFile,
 } from "./fixtures";
 
+// Claude only: withdraws a native Claude queued steering message
+// (5380616a).
 test(
   "un-sending a queued steering message withdraws it and restores the composer",
   { tag: "@claude-only" },

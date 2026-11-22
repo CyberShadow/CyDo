@@ -7,6 +7,8 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Codex only: drives the deliberately malformed Codex Responses fixture to
+// obtain stderr (f44d67d8).
 test("codex stderr view source keeps tabs and shows abstract stderr payload", { tag: "@codex-only" }, async ({
   page,
   agentType,

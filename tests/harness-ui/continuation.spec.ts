@@ -786,6 +786,8 @@ test("on_yield continuation auto-fires on clean exit", async ({
   }).toPass();
 });
 
+// Codex excluded: Codex exited successfully after the mock stream error,
+// triggering on_yield before Kill (777f6f1b).
 test("on_yield does not fire on non-zero exit", { tag: "@no-codex" }, async ({ page, agentType }) => {
   // Keep Codex skipped for now: in this mocked stall path, Codex/mock behavior
   // is not yet deterministic enough to keep the child stalled until kill assertion.

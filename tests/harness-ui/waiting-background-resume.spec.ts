@@ -21,6 +21,8 @@ function isAssistantTurnWork(event: ParentEvent): boolean {
   );
 }
 
+// Codex only: uses Codex background exec and app-server turn events while
+// Task is pending (bbc61d83).
 test(
   "background output leaves a waiting parent waiting before child-result resume",
   { tag: "@codex-only" },

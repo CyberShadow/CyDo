@@ -8,6 +8,7 @@ import {
   lastAssistantText,
 } from "./fixtures";
 
+// Claude only: uses Claude Edit structuredPatch output (a6586a47).
 test("markdown diff toggle button visible for .md file edit with structuredPatch", { tag: "@claude-only" }, async ({
   page,
   agentType,

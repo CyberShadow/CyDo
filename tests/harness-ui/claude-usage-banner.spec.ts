@@ -16,6 +16,7 @@ test.use({
   },
 });
 
+// Claude-only: drives Claude rate-limit events from Anthropic response headers.
 test("sidebar account usage reflects pushed rate_limit_event headers", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -49,6 +50,7 @@ test("sidebar account usage reflects pushed rate_limit_event headers", { tag: "@
   await expect(weekRow.locator(".account-usage-value")).toHaveText("71%");
 });
 
+// Claude-only: feeds Anthropic rate-limit headers into the account usage panel.
 test("sidebar account usage updates when display settings are reloaded", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -99,6 +101,7 @@ ui:
   await expect(fill).toHaveCSS("background-color", "rgb(220, 67, 67)");
 });
 
+// Claude-only: drives Claude rate-limit events from Anthropic response headers.
 test("custom Claude-backed agent still updates the Claude sidebar account usage", { tag: "@claude-only" }, async ({
   page,
   agentType,

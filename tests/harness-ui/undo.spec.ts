@@ -120,6 +120,8 @@ test("undo moves user message text to input box", async ({
   }
 });
 
+// Claude only: checks the Claude first-message restriction after stopping
+// (334c2686).
 test(
   "a stopped Claude session offers no undo for its first message",
   { tag: "@claude-only" },
@@ -152,6 +154,8 @@ test(
   },
 );
 
+// Codex excluded: checks the non-Codex JSONL undo path rather than Codex
+// native rollback (15d7792c).
 test(
   "offline assistant undo retains its prompt",
   { tag: "@no-codex" },

@@ -6,6 +6,8 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Copilot only: checks the Copilot assistant.turn_end boundary and live
+// text deduplication (83179aec).
 test("copilot text before tool produces separate assistant messages without duplicate text", { tag: "@copilot-only" }, async ({
   page,
   agentType,

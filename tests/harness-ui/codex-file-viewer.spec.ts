@@ -12,6 +12,8 @@ import {
  * produces a resolved edit chain. The cumulative view should show the net
  * change from the original empty file to the final content.
  */
+// Codex only: drives Codex fileChange and apply_patch previews through live
+// and replayed events (ef922516).
 test("cumulative diff shows net change after codex create and update", { tag: "@codex-only" }, async ({
   page,
   agentType,

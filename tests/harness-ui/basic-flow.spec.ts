@@ -58,6 +58,7 @@ test("tool call flow", async ({ page, agentType }) => {
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
 });
 
+// Codex only: checks native commandExecution output (03b81127).
 test("codex tool call renders output content", { tag: "@codex-only" }, async ({ page, agentType }) => {
   // This test verifies that Codex tool results include structured content
   // that the frontend can render (not just the tool name).
@@ -68,6 +69,7 @@ test("codex tool call renders output content", { tag: "@codex-only" }, async ({ 
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 });
 
+// Codex only: selects Codex to assert its driver indicator (6e1c2aab).
 test("codex agent type indicator", { tag: "@codex-only" }, async ({ page, agentType }) => {
   // Configure default_agent: claude so codex is a non-default agent.
   // Verify the chip shows the selected agent when it differs from the default.
@@ -102,6 +104,7 @@ workspaces:
   });
 });
 
+// Codex only: drives the Codex file-creation fixture (65981d01).
 test("codex file fixture shows view-file action", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -145,6 +148,7 @@ test("codex file fixture shows view-file action", { tag: "@codex-only" }, async 
   );
 });
 
+// Codex only: drives the Codex update patch fixture (65981d01).
 test("codex update fixture shows patch preview", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -213,6 +217,7 @@ test("codex update fixture shows patch preview", { tag: "@codex-only" }, async (
   );
 });
 
+// Codex only: drives the Codex deletion fixture (65981d01).
 test("codex delete fixture shows deleted state", { tag: "@codex-only" }, async ({
   page,
   agentType,

@@ -96,6 +96,8 @@ async function undoUserMessage(
   await chooseUndo(page, "Undo conversation");
 }
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (21d98964).
 test(
   "codex alive-path undo: session stays alive after undo",
   { tag: "@codex-only" },
@@ -261,6 +263,8 @@ test(
   },
 );
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (1e6795bd).
 test(
   "codex alive-path undo counts only active turns after prior rollback",
   { tag: "@codex-only" },
@@ -324,6 +328,8 @@ test(
   },
 );
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (15d7792c).
 test(
   "codex rejects a plausible forged undo line anchor without side effects",
   { tag: "@codex-only" },
@@ -395,6 +401,8 @@ test(
   },
 );
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (3149edd4).
 test(
   "codex rejects the anchor of an undone turn after reload without side effects",
   { tag: "@codex-only" },
@@ -504,6 +512,8 @@ test(
   },
 );
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (40149283).
 test(
   "codex second live undo after an interrupted turn retains earlier history",
   { tag: "@codex-only" },
@@ -610,6 +620,8 @@ test(
   },
 );
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (43baac53).
 test(
   "codex live undo of a duplicate prompt retires only the later client id",
   { tag: "@codex-only" },
@@ -704,6 +716,8 @@ test(
   },
 );
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (43baac53).
 test(
   "codex offers no undo at a steered message",
   { tag: "@codex-only" },
@@ -1055,6 +1069,8 @@ async function openTaskByTid(
   await expect(row).toHaveClass(/active/, { timeout: timeoutMs });
 }
 
+// Codex only: exercises Codex rollout identity and native app-server thread
+// rollback (539594dd).
 codexProfileTest(
   "codex live undo cuts the thread in its launch profile B, never touching an A/C same-ID poison sibling",
   { tag: "@codex-only" },

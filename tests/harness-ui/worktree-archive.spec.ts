@@ -10,6 +10,8 @@ import {
 } from "./fixtures";
 import type { Page, AgentType } from "./fixtures";
 
+// Codex excluded: the original Codex lane lacked worktree support
+// (ceb5d5a8).
 test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, async ({
   page,
   agentType,

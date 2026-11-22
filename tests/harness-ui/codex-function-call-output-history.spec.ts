@@ -211,6 +211,8 @@ test(
   },
 );
 
+// Codex only: checks Codex Responses tool payloads and their rollout
+// representation (856829e1).
 test(
   "codex history replay renders live task output from organic rollout",
   { tag: "@codex-only" },

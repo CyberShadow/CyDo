@@ -1,5 +1,7 @@
 import { test, expect, enterSession, sendMessage, responseTimeout } from "./fixtures";
 
+// Codex only: exercises the Codex developer-prompt fallback on resumed
+// context (96f53c92).
 test("triage -> decompose keep_context uses strengthened resumed handoff", { tag: "@codex-only" }, async ({
   page,
   agentType,

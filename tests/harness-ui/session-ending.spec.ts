@@ -35,6 +35,8 @@ function captureEndingCanStop(page: {
   return () => endingCanStop;
 }
 
+// Codex excluded: Codex closeStdin completed synchronously, so the
+// transient Ending state could not be observed (26ce19f2).
 test("End button shows ending state then session exits", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -101,6 +103,8 @@ test("End button shows ending state then session exits", { tag: "@no-codex" }, a
   await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
 });
 
+// Copilot excluded: Copilot did not support the background-command fixture
+// when introduced (26ce19f2).
 test("background command output re-enters processing state", { tag: "@no-copilot" }, async ({
   page,
   agentType,
@@ -153,6 +157,8 @@ test("background command output re-enters processing state", { tag: "@no-copilot
   }).toPass();
 });
 
+// Copilot only: asserts the Copilot SDK explicit ending capability and Stop
+// visibility (7431e372).
 test("repro: ending capability matches Stop visibility", { tag: "@copilot-only" }, async ({
   page,
   agentType,

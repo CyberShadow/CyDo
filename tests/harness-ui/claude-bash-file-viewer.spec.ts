@@ -12,6 +12,8 @@ const request = "run command printf bash-edit-diff-e2e > bash-edit-diff-e2e.txt"
 const marker = "bash-edit-diff-e2e";
 const basename = "bash-edit-diff-e2e.txt";
 
+// Claude only: replays file diffs from Claude-native Bash results
+// (4076a4c7).
 test(
   "Bash file diffs open in the viewer and survive history reload",
   { tag: "@claude-only" },

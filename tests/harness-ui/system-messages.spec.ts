@@ -7,6 +7,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Codex excluded: the original generic UI case was explicitly scheduled on
+// the original default lane (7426e707).
 test("first message renders as collapsed system-user-message with entry point label", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -42,6 +44,8 @@ test("first message renders as collapsed system-user-message with entry point la
   await expect(pre).toContainText(messageText);
 });
 
+// Codex excluded: the original generic UI case was explicitly scheduled on
+// the original default lane (9c0b0639).
 test("system-user-message persists after agent confirms the message", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -72,6 +76,8 @@ test("system-user-message persists after agent confirms the message", { tag: "@n
   await expect(body.first()).toContainText(messageText);
 });
 
+// Codex excluded: the original generic UI case was explicitly scheduled on
+// the original default lane (3bacbe9b).
 test("session-start system message stays collapsed after reload", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -90,6 +96,8 @@ test("session-start system message stays collapsed after reload", { tag: "@no-co
   ).toBeVisible();
 });
 
+// Codex excluded: the original generic UI case was explicitly scheduled on
+// the original default lane (3bacbe9b).
 test("task prompt system message keeps task type label after reload", { tag: "@no-codex" }, async ({
   page,
   agentType,

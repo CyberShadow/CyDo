@@ -8,6 +8,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Claude only: drives the Claude can_use_tool permission control request
+// (c1bc1d57).
 test("permission_policy ask: Allow button approves the tool call", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -64,6 +66,8 @@ workspaces:
   await expect(page.locator(".control-response-message")).toHaveCount(0);
 });
 
+// Claude only: drives the Claude can_use_tool permission control request
+// (c1bc1d57).
 test("permission_policy ask: Deny button blocks the tool call", { tag: "@claude-only" }, async ({
   page,
   agentType,

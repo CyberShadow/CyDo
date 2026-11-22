@@ -19,6 +19,8 @@ import {
 //
 // Result: the tool call spinner persists forever even though the command finished.
 
+// Codex only: exercises live background exec sessions and their output
+// through the Codex app-server (84517783).
 test("background command spinner disappears after command completes", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -63,6 +65,8 @@ test("background command spinner disappears after command completes", { tag: "@c
 // The proper fix should use params.item.id from item/completed instead of
 // relying on the single activeItemId_ field.
 
+// Codex only: exercises live background exec sessions and their output
+// through the Codex app-server (84517783).
 test("multiple background command spinners all disappear after completion", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -94,6 +98,8 @@ test("multiple background command spinners all disappear after completion", { ta
 // (turn/stop seals the message), the output_delta events must be applied
 // to the sealed content block and rendered in the UI.
 
+// Codex only: exercises live background exec sessions and their output
+// through the Codex app-server (e1725c52).
 test("late command output appears after turn completes", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -123,6 +129,8 @@ test("late command output appears after turn completes", { tag: "@codex-only" },
   ).toBeVisible();
 });
 
+// Codex only: exercises live background exec sessions and their output
+// through the Codex app-server (73329447).
 test("kill stops codex background command before delayed side effect", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -148,6 +156,8 @@ test("kill stops codex background command before delayed side effect", { tag: "@
   rmSync(marker, { force: true });
 });
 
+// Codex only: exercises live background exec sessions and their output
+// through the Codex app-server (73329447).
 test("killing one codex task also interrupts sibling session on pooled server", { tag: "@codex-only" }, async ({
   page,
   agentType,

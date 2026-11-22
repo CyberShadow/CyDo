@@ -6,6 +6,8 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Codex excluded: asserts the provider prompt channel, while Codex uses a
+// user-input fallback (96f53c92).
 test("system_prompt_template is sent to the LLM API", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -45,6 +47,8 @@ test("system_prompt_template is sent to the LLM API", { tag: "@no-codex" }, asyn
   );
 });
 
+// Codex only: checks the Codex user-input fallback for task system prompts
+// (96f53c92).
 test("codex sends task system prompt through user input text", { tag: "@codex-only" }, async ({
   page,
   agentType,

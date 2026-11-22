@@ -125,6 +125,8 @@ async function assertChild(
   await expect(assistantText(page, tail)).toHaveCount(0);
 }
 
+// Codex excluded: the test targets inclusive JSONL forks, with native Codex
+// forks covered separately (40647c8e).
 test(
   "non-Codex fork boundaries retain the inclusive prefix and isolate parents",
   { tag: "@no-codex" },

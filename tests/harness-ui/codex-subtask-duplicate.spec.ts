@@ -15,6 +15,8 @@
  */
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
+// Codex only: reproduces duplicate Task delivery on the Codex turn
+// lifecycle (9ad42d18).
 test("codex sub-task result should not be delivered twice", { tag: "@codex-only" }, async ({
   page,
 }) => {

@@ -9,6 +9,8 @@ import {
 import { pasteImage, TINY_PNG_BASE64 } from "./image-paste-helpers";
 
 test.describe("image paste", () => {
+  // Claude only: the test drives the Claude-native image round trip
+  // originally covered by this fixture (22ec1261).
   test("paste image into input, send, and verify round-trip", { tag: "@claude-only" }, async ({
     page,
     agentType,

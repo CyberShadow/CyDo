@@ -151,6 +151,8 @@ async function undoUserMessage(page: Page, text: string) {
   await chooseUndo(page, "Undo conversation");
 }
 
+// Codex only: checks Codex rollout anchors and native thread fork and
+// rollback (7f7284ba).
 test(
   "codex fork from older turn truncates later history and isolates branches",
   { tag: "@codex-only" },
@@ -398,6 +400,8 @@ test(
   },
 );
 
+// Codex only: checks Codex rollout anchors and native thread fork and
+// rollback (dd290274).
 test(
   "codex forks a live task before a later user message and preserves it as the child draft",
   { tag: "@codex-only" },
@@ -499,6 +503,8 @@ test(
   },
 );
 
+// Codex only: checks Codex rollout anchors and native thread fork and
+// rollback (3184b259).
 test(
   "codex rejects a forged anchor without changing parent history",
   { tag: "@codex-only" },
@@ -556,6 +562,8 @@ test(
   },
 );
 
+// Codex only: checks Codex rollout anchors and native thread fork and
+// rollback (3184b259).
 test(
   "codex rejects a stale anchor after a dead-session undo without creating a child",
   { tag: "@codex-only" },
@@ -929,6 +937,8 @@ async function openTaskByTid(
   await expect(row).toHaveClass(/active/, { timeout: timeoutMs });
 }
 
+// Codex only: checks Codex rollout anchors and native thread fork and
+// rollback (539594dd).
 codexProfileTest(
   "codex forked child inherits the parent's live profile, not a later-reconfigured one",
   { tag: "@codex-only" },

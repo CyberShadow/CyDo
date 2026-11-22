@@ -53,6 +53,8 @@ async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
   return newTid!;
 }
 
+// Claude only: exercises configured Claude identities and their native
+// history (85ff50d3).
 test(
   "custom Claude agent keeps configured name across draft, init, and reload",
   { tag: "@claude-only" },
@@ -177,6 +179,8 @@ workspaces:
   },
 );
 
+// Claude only: exercises configured Claude identities and their native
+// history (10897d17).
 test(
   "cold-loaded Claude Edit renders driver-qualified file viewer after history reload",
   { tag: "@claude-only" },

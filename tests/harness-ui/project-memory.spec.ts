@@ -35,6 +35,8 @@ test("project memory is injected into first user message", async ({
   }
 });
 
+// Copilot excluded: the Copilot mock lacked check_user_text, the oracle
+// used here (cf79f027).
 test("project memory marker appears in user message text (not only system prompt)", { tag: "@no-copilot" }, async ({
   page,
   agentType,

@@ -26,6 +26,8 @@ test.use({
   backendEnv: { CYDO_TEST_CODEX_MCP_TOOL_TIMEOUT_SEC: "2" },
 });
 
+// Codex only: drives the Codex direct Task timeout and resumed assistant
+// events (0a97d15a).
 test(
   "direct Task timeout reactivates its waiting parent on assistant work",
   { tag: "@codex-only" },

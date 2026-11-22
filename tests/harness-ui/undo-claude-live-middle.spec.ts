@@ -296,6 +296,8 @@ test("all agents publish canonical boundary replacements without duplicate trans
   ).toPass();
 });
 
+// Claude only: checks the Claude native live-idle undo and prompt
+// restoration (e172227e).
 test(
   "claude live idle undo restores user message text into the textarea",
   { tag: "@claude-only" },
@@ -360,6 +362,8 @@ test(
   },
 );
 
+// Codex excluded: the generic JSONL undo coverage excludes native Codex
+// rollback, tested separately (40647c8e).
 test(
   "non-Codex live idle undo removes selected user or assistant history",
   { tag: "@no-codex" },
@@ -458,6 +462,8 @@ test(
   },
 );
 
+// Claude only: checks Claude visible-turn anchors across live and replayed
+// history (3d472691).
 test(
   "claude undo preview targets the same turn before and after reload",
   { tag: "@claude-only" },

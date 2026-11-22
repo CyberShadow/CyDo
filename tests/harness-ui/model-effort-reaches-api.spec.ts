@@ -53,6 +53,7 @@ function isSessionTurnRecord(userText: string | null): boolean {
   return userText?.startsWith("[SYSTEM: Session start:") ?? false;
 }
 
+// Codex only: inspects the Codex outbound Responses request (410267c0).
 test(
   "Codex per-model-class effort reaches the outbound Responses API request",
   { tag: "@codex-only" },

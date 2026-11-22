@@ -9,6 +9,8 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Codex only: checks rollback eligibility for a Codex compacted rollout
+// (43baac53).
 test(
   "codex undoes a turn across a compaction and continues",
   { tag: "@codex-only" },

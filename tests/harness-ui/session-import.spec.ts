@@ -134,6 +134,7 @@ function createClaudeSession(
   return history;
 }
 
+// Claude only: uses native Claude JSONL discovery and import (a1a44340).
 test(
   "a new real Claude session becomes importable after rescan",
   { tag: "@claude-only" },
@@ -184,6 +185,7 @@ test(
 // Test: full import flow
 // ---------------------------------------------------------------------------
 
+// Claude only: uses native Claude JSONL discovery and import (815218ed).
 test("Import group node in sidebar expands on click and navigates correctly", { tag: "@claude-only" }, async ({
   page,
 }) => {
@@ -257,6 +259,7 @@ test("Import group node in sidebar expands on click and navigates correctly", { 
   }
 });
 
+// Claude only: uses native Claude JSONL discovery and import (a6fd7c88).
 test("importable session appears on startup, history loads, Import Session promotes it", { tag: "@claude-only" }, async ({
   page,
 }) => {

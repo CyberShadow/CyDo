@@ -7,6 +7,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Claude only: exercises the Claude replay echo used for early user-message
+// confirmation (60233920).
 test(
   "Claude replay confirmation replaces the pending user message during a turn",
   { tag: "@claude-only" },

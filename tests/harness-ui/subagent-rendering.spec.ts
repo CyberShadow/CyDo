@@ -23,6 +23,7 @@ import {
   endSession,
 } from "./fixtures";
 
+// Claude only: checks Claude parent_tool_use_id nesting (0f3a580f).
 test("sub-agent messages with parent_tool_use_id render nested", { tag: "@claude-only" }, async ({
   page,
   agentType,

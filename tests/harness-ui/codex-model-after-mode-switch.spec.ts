@@ -7,6 +7,8 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Codex only: checks the Codex model reported after keep-context resume
+// (85160ade).
 test(
   "Codex header preserves the exact model after a mode switch",
   { tag: "@codex-only" },

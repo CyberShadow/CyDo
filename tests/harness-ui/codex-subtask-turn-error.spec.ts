@@ -14,6 +14,8 @@
  */
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
+// Codex only: drives a terminal Codex Responses usage-limit error
+// (3dad7a36).
 test(
   "codex sub-task terminal error is delivered to the parent",
   { tag: "@codex-only" },

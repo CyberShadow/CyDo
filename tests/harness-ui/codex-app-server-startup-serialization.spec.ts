@@ -126,6 +126,8 @@ function windowFor(
     });
 }
 
+// Codex only: starts real Codex app-servers with distinct CODEX_HOME
+// profiles or a controlled timeout (3bed7c72).
 test(
   "Codex app-server startup is serialized per CODEX_HOME, not globally",
   { tag: "@codex-only" },
@@ -332,6 +334,8 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
   },
 );
 
+// Codex only: starts real Codex app-servers with distinct CODEX_HOME
+// profiles or a controlled timeout (d667dac5).
 test(
   "Codex app-server startup timeout does not crash the backend",
   { tag: "@codex-only" },

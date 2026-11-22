@@ -10,6 +10,7 @@ import {
 
 // ──── ack-2 state-transition specs ────────────────────────────────────────
 
+// Codex only: asserts agentAck on the Codex turn/start response (6fddc2a5).
 test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@codex-only" }, async ({
   page,
   agentType,
@@ -59,6 +60,8 @@ test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@code
     .toBeGreaterThan(acksBeforeStall);
 });
 
+// Copilot only: asserts agentAck on the Copilot session.send response
+// (6fddc2a5).
 test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-only" }, async ({
   page,
   agentType,
