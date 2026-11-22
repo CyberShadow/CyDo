@@ -1,0 +1,281 @@
+import {
+  test,
+  expect,
+  enterSession,
+} from "./fixtures";
+import type { Page } from "./fixtures";
+
+async function snapshotTids(page: Page): Promise<Set<string>> {
+  const tids = await page
+    .locator(".sidebar-item[data-tid]")
+    .evaluateAll((els: Element[]) =>
+      els.map((el) => el.getAttribute("data-tid")!),
+    );
+  return new Set(tids);
+}
+
+async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
+  let newTid: string | undefined;
+  await expect(async () => {
+    const tids = await page
+      .locator(".sidebar-item[data-tid]")
+      .evaluateAll((els: Element[]) =>
+        els.map((el) => el.getAttribute("data-tid")!),
+      );
+    newTid = tids.find((tid: string) => !before.has(tid));
+    expect(newTid).toBeTruthy();
+  }).toPass();
+  return newTid!;
+}
+
+type ControlFrame = {
+  type?: string;
+  tid?: number;
+  correlation_id?: string;
+  content?: unknown;
+  entry_point?: string;
+  agent_name?: string;
+};
+
+type CreatedTask = {
+  tid: number;
+  correlationId: string | null;
+};
+
+interface OutboundRecorder {
+  mark(): number;
+  controls(
+    type: string,
+    query?: { tid?: number; since?: number },
+  ): readonly ControlFrame[];
+  createdTid(correlationId: string): number | null;
+}
+
+function parseControlFrame(payload: string): ControlFrame {
+  return JSON.parse(payload) as ControlFrame;
+}
+
+function installOutboundRecorder(page: Page): OutboundRecorder {
+  const outbound: ControlFrame[] = [];
+  const createdTasks: CreatedTask[] = [];
+
+  // This only observes the application's existing WebSocket; it never proxies
+  // or otherwise changes the traffic being exercised by the test.
+  page.on("websocket", (socket) => {
+    if (!socket.url().endsWith("/ws")) return;
+
+    socket.on("framesent", (event) => {
+      const frame = parseControlFrame(event.payload.toString());
+      if (frame.type) outbound.push(frame);
+    });
+    socket.on("framereceived", (event) => {
+      const frame = parseControlFrame(event.payload.toString());
+      if (frame.type === "task_created" && typeof frame.tid === "number") {
+        createdTasks.push({
+          tid: frame.tid,
+          correlationId:
+            typeof frame.correlation_id === "string"
+              ? frame.correlation_id
+              : null,
+        });
+      }
+    });
+  });
+
+  return {
+    mark: () => outbound.length,
+    controls: (type, query) =>
+      outbound
+        .slice(query?.since ?? 0)
+        .filter(
+          (frame) =>
+            frame.type === type &&
+            (query?.tid === undefined || frame.tid === query.tid),
+        ),
+    createdTid: (correlationId) =>
+      createdTasks.find((task) => task.correlationId === correlationId)?.tid ??
+      null,
+  };
+}
+
+function requireCorrelation(frame: ControlFrame, label: string): string {
+  if (!frame.correlation_id)
+    throw new Error(`${label} create_task did not carry a correlation_id`);
+  return frame.correlation_id;
+}
+
+async function waitForCreatedTid(
+  recorder: OutboundRecorder,
+  correlationId: string,
+): Promise<number> {
+  await expect.poll(() => recorder.createdTid(correlationId)).not.toBeNull();
+  const tid = recorder.createdTid(correlationId);
+  if (tid === null)
+    throw new Error(
+      `task_created acknowledgement missing for ${correlationId}`,
+    );
+  return tid;
+}
+
+async function waitForPersistedDraft(
+  recorder: OutboundRecorder,
+  since: number,
+  tid: number,
+  text: string,
+  metadata: { entryPoint?: string; agentName?: string },
+) {
+  await expect
+    .poll(() => {
+      const latestDraft = recorder.controls("set_draft", { tid, since }).at(-1);
+      const entryPointPersisted =
+        metadata.entryPoint === undefined ||
+        recorder
+          .controls("set_entry_point", { tid, since })
+          .some((frame) => frame.entry_point === metadata.entryPoint);
+      const agentPersisted =
+        metadata.agentName === undefined ||
+        recorder
+          .controls("set_agent_name", { tid, since })
+          .some((frame) => frame.agent_name === metadata.agentName);
+      return (
+        latestDraft?.content === text && entryPointPersisted && agentPersisted
+      );
+    })
+    .toBe(true);
+}
+
+test("sidebar icon updates when entry point changed on draft", async ({
+  page,
+}) => {
+  await enterSession(page);
+
+  const before = await snapshotTids(page);
+
+  // Type something to create a draft task (default type is "conversation" in test env)
+  const input = page.locator(".input-textarea:visible").first();
+  await input.click();
+  await input.fill("sidebar icon test");
+
+  // Wait for draft to appear in sidebar
+  const draftTid = await waitForNewTid(page, before);
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
+  ).toBeVisible();
+
+  // Default icon should be "conversation" (agentic is the first entry point in test env)
+  await expect(
+    page.locator(
+      `.sidebar-item[data-tid="${draftTid}"] .task-type-icon-conversation`,
+    ),
+  ).toBeVisible();
+
+  // Change entry point to "blank" via the picker
+  await page.locator(".task-type-row", { hasText: "blank" }).click();
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${draftTid}"] .task-type-icon-blank`),
+  ).toBeVisible();
+});
+
+test("entry point persists across page reload on draft", async ({ page }) => {
+  const recorder = installOutboundRecorder(page);
+  await enterSession(page);
+
+  const before = await snapshotTids(page);
+
+  // Type something to create a draft task
+  const input = page.locator(".input-textarea:visible").first();
+  await input.click();
+  await input.fill("entry point reload test");
+
+  // Wait for draft to appear in sidebar
+  const draftTid = await waitForNewTid(page, before);
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
+  ).toBeVisible();
+
+  // Change entry point to "blank"
+  const persistenceStart = recorder.mark();
+  await page.locator(".task-type-row", { hasText: "blank" }).click();
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  await waitForPersistedDraft(
+    recorder,
+    persistenceStart,
+    Number(draftTid),
+    "entry point reload test",
+    { entryPoint: "blank" },
+  );
+
+  // Reload the page
+  await page.reload();
+
+  // Navigate to the draft task
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${draftTid}"]`),
+  ).toBeAttached();
+  await page.locator(`.sidebar-item[data-tid="${draftTid}"]`).click();
+
+  // Wait for the entry-point picker to be visible
+  await expect(page.locator(".task-type-picker")).toBeVisible();
+
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+});
+
+test("agent type persists across page reload on draft", async ({
+  page,
+}) => {
+  const recorder = installOutboundRecorder(page);
+
+  await enterSession(page);
+  const targetAgent = await page
+    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .first()
+    .evaluate((option: HTMLOptionElement) => option.value);
+  expect(targetAgent).toBeTruthy();
+
+  const before = await snapshotTids(page);
+
+  // Type something to create a draft task
+  const input = page.locator(".input-textarea:visible").first();
+  await input.click();
+  await input.fill("agent type reload test");
+
+  // Wait for draft to appear in sidebar
+  const draftTid = await waitForNewTid(page, before);
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
+  ).toBeVisible();
+
+  // Change the agent type
+  const persistenceStart = recorder.mark();
+  await page.locator(".agent-picker").selectOption(targetAgent);
+  await expect(page.locator(".agent-picker")).toHaveValue(targetAgent);
+  await waitForPersistedDraft(
+    recorder,
+    persistenceStart,
+    Number(draftTid),
+    "agent type reload test",
+    { agentName: targetAgent },
+  );
+
+  // Reload the page
+  await page.reload();
+
+  // Navigate to the draft task
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${draftTid}"]`),
+  ).toBeAttached();
+  await page.locator(`.sidebar-item[data-tid="${draftTid}"]`).click();
+
+  // Wait for the agent picker to be visible
+  await expect(page.locator(".agent-picker")).toBeVisible();
+
+  await expect(page.locator(".agent-picker")).toHaveValue(targetAgent);
+});

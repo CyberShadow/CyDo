@@ -837,8 +837,8 @@ EOF
             "harness-ui/shell-parser-assets.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
             "harness-ui/assistant-selector-guard.spec.ts" =
               builtins.filter (file:
-                builtins.dirOf file == "harness-ui"
-                && lib.hasSuffix ".spec.ts" file
+                lib.hasSuffix ".spec.ts" file
+                && builtins.hasAttr (testFileKind file) playwrightKinds
               ) testFiles;
           };
           specInputPath = file:
@@ -846,8 +846,14 @@ EOF
             in
             assert lib.assertMsg (builtins.pathExists path)
               "Missing integration spec input tests/${file}";
+            assert lib.assertMsg (builtins.readFileType path == "regular")
+              "Integration spec input tests/${file} must be a file";
             path;
-          extraSpecPaths = lib.mapAttrs (_: map specInputPath) extraSpecInputs;
+          extraSpecPaths = lib.mapAttrs (spec: files:
+            assert lib.assertMsg (builtins.elem spec testFiles)
+              "Unknown integration spec tests/${spec} in extraSpecInputs";
+            map specInputPath files
+          ) extraSpecInputs;
           cellSources = lib.genAttrs testFiles (specFile: lib.fileset.toSource {
             root = ./tests;
             fileset = lib.fileset.unions (cellSupport
