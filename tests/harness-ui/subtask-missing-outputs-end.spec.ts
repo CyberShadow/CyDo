@@ -1,10 +1,7 @@
 import { existsSync } from "node:fs";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
-// Claude-only: restriction unexamined; this drives a live agent through
-// missing-output enforcement retries, which has not been verified on Codex or
-// Copilot.
-test("subtask auto-ends after satisfying missing-outputs retry", { tag: "@claude-only" }, async ({ page }) => {
+test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }) => {
   let childTid: number | null = null;
   const returnFocusSources = new Set<number>();
 
@@ -63,10 +60,8 @@ test("subtask auto-ends after satisfying missing-outputs retry", { tag: "@claude
   await expect(page.locator(".btn-banner-stop")).not.toBeVisible();
 });
 
-// Claude-only: restriction unexamined; this drives a live agent through
-// missing-output enforcement retries, which has not been verified on Codex or
-// Copilot.
-test("repro: manually ending a resumed completed subtask does not rerun output enforcement", { tag: "@claude-only" }, async ({
+// Codex End during resume startup leaves the task alive (exitCode=1) and reinitializes before completed/resumable: the 02:54:09.305 initialize, .335 exit, .386 reinitialize trace.
+test("repro: manually ending a resumed completed subtask does not rerun output enforcement", { tag: "@no-codex" }, async ({
   backend,
   page,
 }) => {
@@ -133,7 +128,8 @@ test("repro: manually ending a resumed completed subtask does not rerun output e
 
   const doneMessages = subtaskMessages.getByText("Done.", { exact: true });
   const doneCountBeforeRemoval = await doneMessages.count();
-  await sendMessage(page, `run command rm -f ${outputPath}`);
+  // Codex 0.171 rejects rm -f before executing it (c0ebde4a).
+  await sendMessage(page, `run command rm ${outputPath}`);
   await expect
     .poll(() => doneMessages.count())
     .toBeGreaterThan(doneCountBeforeRemoval);

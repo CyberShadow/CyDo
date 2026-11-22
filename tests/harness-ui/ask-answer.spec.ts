@@ -1026,13 +1026,12 @@ test("Ask/Answer: grandchild Ask reaches grandparent's pending Task", async ({
   );
 });
 
+// Claude-only mock fixture: Anthropic alone scripts SwitchMode after the
+// Task result and Answer after the resume reminder (b00b65f0).
 test(
   "Ask/Answer: SwitchMode preserves unanswered child question",
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
-    // Claude-specific: only the Anthropic mock can reliably return SwitchMode
-    // after a Task tool result in a deterministic sequence.
-
     await enterSession(page);
 
     // "switchmode after child asks" creates a research child that calls Ask.
@@ -1089,13 +1088,12 @@ test(
   },
 );
 
+// Claude-only mock fixture: Anthropic alone scripts Handoff after the Task
+// result and extracts the qid to call Answer after rejection (b00b65f0).
 test(
   "Ask/Answer: Handoff rejected while child question is pending",
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
-    // Claude-specific: only the Anthropic mock can reliably return Handoff then Answer
-    // after a Task tool result in a deterministic multi-step sequence.
-
     await enterSession(page);
 
     // Create a test_handoff_with_children sub-task whose prompt is "handoff while child asks".

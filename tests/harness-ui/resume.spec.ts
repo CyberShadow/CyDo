@@ -495,10 +495,7 @@ test(
   },
 );
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with queued nudges and batch results, which has not been
-// verified on Codex or Copilot.
-test("active task receives nudge and continues after restart", { tag: "@claude-only" }, async ({
+test("active task receives nudge and continues after restart", async ({
   page,
   restartableBackend,
 }, testInfo) => {
@@ -536,9 +533,8 @@ test("active task receives nudge and continues after restart", { tag: "@claude-o
   await expect(assistantText(page, "Done.")).toBeVisible();
 });
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with queued nudges and batch results, which has not been
-// verified on Codex or Copilot.
+// Claude-only: exercises the CLI background_tasks_changed event and restart
+// nudge for an interrupted background command (520f5d2f).
 test("task waiting for a background command is nudged after restart", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -581,10 +577,9 @@ test("task waiting for a background command is nudged after restart", { tag: "@c
   }
 });
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with queued nudges and batch results, which has not been
-// verified on Codex or Copilot.
-test("sub-task result delivered to parent after backend restart", { tag: "@claude-only" }, async ({
+// Copilot's completeOneShot can leave its title-prompt session on disk
+// across a restart. Discovery lists it as a second top-level task.
+test("sub-task result delivered to parent after backend restart", { tag: "@no-copilot" }, async ({
   page,
   restartableBackend,
 }, testInfo) => {
@@ -622,9 +617,10 @@ test("sub-task result delivered to parent after backend restart", { tag: "@claud
   await expect(assistantText(page, "Done.")).toBeVisible();
 });
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with queued nudges and batch results, which has not been
-// verified on Codex or Copilot.
+// Codex 0.171 thread/items/list returns only the user message from the
+// interrupted turn after restart, dropping the in-flight Task tool call.
+// Copilot replay emits the Task start without a turn boundary, merging
+// the resumed reply into the pre-restart assistant message (4a6a10bd).
 test("waiting parent receives batch results after restart", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -668,10 +664,10 @@ test("waiting parent receives batch results after restart", { tag: "@claude-only
   await expect(page.locator(".message.assistant-message")).toHaveCount(2);
 });
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with queued nudges and batch results, which has not been
-// verified on Codex or Copilot.
-test("waiting parent retains pre-restart completed child in batch results", { tag: "@claude-only" }, async ({
+// Copilot's completeOneShot destroys its SDK session only on completion.
+// Restarting before then leaves the persisted title-prompt session visible
+// to native-session discovery as an importable top-level task.
+test("waiting parent retains pre-restart completed child in batch results", { tag: "@no-copilot" }, async ({
   page,
   restartableBackend,
 }, testInfo) => {
@@ -975,9 +971,8 @@ test(
   },
 );
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with queued nudges and batch results, which has not been
-// verified on Codex or Copilot.
+// Claude-only mock fixture: Anthropic alone finds the original prompt canary
+// on the resume turn and spawns the follow-up child (0f80c1c6).
 test("resumed waiting parent can create a sub-task after batch delivery", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,

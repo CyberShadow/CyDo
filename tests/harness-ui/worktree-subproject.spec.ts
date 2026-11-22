@@ -236,11 +236,8 @@ test(
   },
 );
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// sandboxed shell command, which has not been verified on Codex or Copilot.
 test(
   "blank task sandbox allows writes at the monorepo root",
-  { tag: "@claude-only" },
   async ({ page, agentType }) => {
     const { workDir, workerHome } = createWorkDir("sandbox-subproject");
     const wsRoot = "/tmp/cydo-sandbox-subproject";

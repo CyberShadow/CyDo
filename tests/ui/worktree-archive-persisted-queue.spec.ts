@@ -112,13 +112,9 @@ async function createSpikeAndWaitForComplete(
 
 const test = base;
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// backend restart with persisted queues, which has not been verified on Codex
-// or Copilot.
 test(
   "archive targets correct task after restart with persisted queues",
-  { tag: "@claude-only" },
-  async ({ page }) => {
+  async ({ page, agentType }) => {
     const workDir = "/tmp/cydo-backend-worktree-archive-persisted-queue";
     rmSync(workDir, { recursive: true, force: true });
     mkdirSync(`${workDir}/data`, { recursive: true });
@@ -183,7 +179,7 @@ test(
       await page.locator(".btn-banner-archive:visible").click();
       await expect(page.locator(".btn-banner-archive:visible")).toHaveText(
         "Unarchive",
-        { timeout: responseTimeout("claude") },
+        { timeout: responseTimeout(agentType) },
       );
 
       expect(existsSync(wtDirA)).toBe(false);

@@ -7,9 +7,9 @@ import {
   assistantText,
 } from "./fixtures";
 
-// Claude-only: restriction unexamined; this drives a live agent through a
-// history edit of an ended session, which has not been verified on Codex or
-// Copilot.
+// Claude-only: replaceUserMessageContent rewrites Claude user and queue
+// records, leaving Codex payload.content and Copilot data.content unchanged while
+// reporting a successful edit, so replay retains the old prompt (6897d6fa).
 test(
   "editing a completed session message to empty keeps history loadable",
   { tag: "@claude-only" },

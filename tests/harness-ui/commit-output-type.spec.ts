@@ -21,12 +21,8 @@ function taskResultItems(payload: unknown): Record<string, unknown>[] | null {
   return null;
 }
 
-// Claude-only: restriction unexamined; this drives a live agent through
-// commit-output enforcement in sub-task worktrees, which has not been verified
-// on Codex or Copilot.
 test(
   "commit output enforcement fires when subtask exits without committing",
-  { tag: "@claude-only" },
   async ({ page }) => {
     let childTid: number | null = null;
 
@@ -102,12 +98,8 @@ test(
   },
 );
 
-// Claude-only: restriction unexamined; this drives a live agent through
-// commit-output enforcement in sub-task worktrees, which has not been verified
-// on Codex or Copilot.
 test(
   "commit output happy path: subtask commits and parent receives commits in result",
-  { tag: "@claude-only" },
   async ({ page }) => {
     let childTid: number | null = null;
 
@@ -159,9 +151,8 @@ test(
   },
 );
 
-// Claude-only: restriction unexamined; this drives a live agent through
-// commit-output enforcement in sub-task worktrees, which has not been verified
-// on Codex or Copilot.
+// Claude-only mock fixture: Anthropic alone issues a second Task after the
+// first required-commit child returns its result (7f6934e4).
 test(
   "second required-worktree child returns only its own commit",
   { tag: "@claude-only" },
@@ -218,12 +209,8 @@ test(
   },
 );
 
-// Claude-only: restriction unexamined; this drives a live agent through
-// commit-output enforcement in sub-task worktrees, which has not been verified
-// on Codex or Copilot.
 test(
   "commit output enforcement walks past shared-worktree ancestors",
-  { tag: "@claude-only" },
   async ({ page }) => {
     // When a sub-task inherits its parent's worktree, the parent's HEAD is the
     // sub-task's HEAD — comparing against it would always look empty. The
