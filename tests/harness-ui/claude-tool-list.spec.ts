@@ -38,6 +38,7 @@ const expectedTools = [
   "mcp__cydo__UnsandboxedCommand",
 ];
 
+// Claude-only: asserts the Claude CLI's tool list.
 test(
   "a Claude session has exactly the reviewed set of tools",
   { tag: "@claude-only" },

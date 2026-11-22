@@ -106,6 +106,8 @@ workspaces:
   });
 });
 
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
 test("permission_policy ask: an unanswered prompt denies the call after the timeout", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -183,6 +185,8 @@ workspaces:
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 });
 
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
 test("default policy: a call the CLI's safety checks flag asks a person", { tag: "@claude-only" }, async ({
   page,
   agentType,

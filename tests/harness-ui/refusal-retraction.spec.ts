@@ -7,6 +7,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Claude-only: the Claude CLI retracts a streamed response after a refusal;
+// the other drivers have no such event.
 test(
   "a response the CLI retracts after a refusal stays on display, marked",
   { tag: "@claude-only" },

@@ -7,6 +7,9 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// history edit of an ended session, which has not been verified on Codex or
+// Copilot.
 test(
   "editing a completed session message to empty keeps history loadable",
   { tag: "@claude-only" },

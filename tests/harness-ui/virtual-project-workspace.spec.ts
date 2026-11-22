@@ -192,6 +192,8 @@ function seedDatabase(
 // Test
 // ---------------------------------------------------------------------------
 
+// Claude-only: importable sessions are discovered from Claude's JSONL history
+// files.
 test(
   "tasks with workspace are pinned; importable tasks appear in all matching workspaces",
   { tag: "@claude-only" },

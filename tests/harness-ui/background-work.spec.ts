@@ -122,6 +122,7 @@ async function expectSessionWaitsForBackgroundWork(
   }
 }
 
+// Claude-only: run_in_background commands and Monitor are Claude CLI features.
 test(
   "a session waits for its background command instead of going idle",
   { tag: "@claude-only" },
@@ -133,6 +134,7 @@ test(
   },
 );
 
+// Claude-only: run_in_background commands and Monitor are Claude CLI features.
 test(
   "a session waits for its monitor instead of going idle",
   { tag: "@claude-only" },
@@ -144,6 +146,7 @@ test(
   },
 );
 
+// Claude-only: run_in_background commands and Monitor are Claude CLI features.
 test(
   "a sub-task's result waits for its background command",
   { tag: "@claude-only" },
@@ -190,6 +193,7 @@ test(
   },
 );
 
+// Claude-only: run_in_background commands and Monitor are Claude CLI features.
 test(
   "a sub-task that forgot its background command stops it and completes",
   { tag: "@claude-only" },

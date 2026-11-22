@@ -87,6 +87,8 @@ test("extra fields in tool_result are surfaced", { tag: "@claude-only" }, async 
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 });
 
+// Claude-only: injects fields into the Claude CLI's output stream through a
+// wrapper (CYDO_CLAUDE_BIN).
 test("extra fields on assistant message are surfaced", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -103,6 +105,8 @@ test("extra fields on assistant message are surfaced", { tag: "@claude-only" }, 
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 });
 
+// Claude-only: injects fields into the Claude CLI's output stream through a
+// wrapper (CYDO_CLAUDE_BIN).
 test("extra fields on content blocks are surfaced", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -118,6 +122,8 @@ test("extra fields on content blocks are surfaced", { tag: "@claude-only" }, asy
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 });
 
+// Claude-only: injects fields into the Claude CLI's output stream through a
+// wrapper (CYDO_CLAUDE_BIN).
 test("extra fields on result event are surfaced", { tag: "@claude-only" }, async ({
   page,
   agentType,

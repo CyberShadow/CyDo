@@ -82,6 +82,8 @@ test(
   },
 );
 
+// Claude-only: asserts the Claude CLI's outbound Anthropic Messages API
+// request.
 test(
   "Claude per-model-class effort reaches the outbound Messages API request",
   { tag: "@claude-only" },

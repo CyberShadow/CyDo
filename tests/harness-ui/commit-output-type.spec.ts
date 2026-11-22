@@ -21,6 +21,9 @@ function taskResultItems(payload: unknown): Record<string, unknown>[] | null {
   return null;
 }
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// commit-output enforcement in sub-task worktrees, which has not been verified
+// on Codex or Copilot.
 test(
   "commit output enforcement fires when subtask exits without committing",
   { tag: "@claude-only" },
@@ -99,6 +102,9 @@ test(
   },
 );
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// commit-output enforcement in sub-task worktrees, which has not been verified
+// on Codex or Copilot.
 test(
   "commit output happy path: subtask commits and parent receives commits in result",
   { tag: "@claude-only" },
@@ -153,6 +159,9 @@ test(
   },
 );
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// commit-output enforcement in sub-task worktrees, which has not been verified
+// on Codex or Copilot.
 test(
   "second required-worktree child returns only its own commit",
   { tag: "@claude-only" },
@@ -209,6 +218,9 @@ test(
   },
 );
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// commit-output enforcement in sub-task worktrees, which has not been verified
+// on Codex or Copilot.
 test(
   "commit output enforcement walks past shared-worktree ancestors",
   { tag: "@claude-only" },

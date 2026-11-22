@@ -112,6 +112,9 @@ async function createSpikeAndWaitForComplete(
 
 const test = base;
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with persisted queues, which has not been verified on Codex
+// or Copilot.
 test(
   "archive targets correct task after restart with persisted queues",
   { tag: "@claude-only" },

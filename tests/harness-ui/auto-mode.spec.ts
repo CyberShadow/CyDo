@@ -13,6 +13,8 @@ import {
 
 // The mock API's classifier flags tool calls that mention AUTO_MODE_FLAG.
 
+// Claude-only: auto mode and its classifier denials are a Claude CLI
+// permission mode.
 test(
   "auto mode: approving a classifier denial lets the agent retry",
   { tag: "@claude-only" },
@@ -96,6 +98,8 @@ workspaces:
   },
 );
 
+// Claude-only: auto mode and its classifier denials are a Claude CLI
+// permission mode.
 test(
   "auto mode: the permission policy rules before the classifier",
   { tag: "@claude-only" },

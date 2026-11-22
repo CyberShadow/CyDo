@@ -106,6 +106,8 @@ async function assertTurnPresence(
   }
 }
 
+// Claude-only: exercises the Claude CLI's in-process rewind protocol and its
+// message UUID anchors.
 test(
   "claude live idle undo latest turn avoids UUID truncation alert",
   { tag: "@claude-only" },
@@ -516,6 +518,8 @@ test(
   },
 );
 
+// Claude-only: exercises the Claude CLI's in-process rewind protocol and its
+// message UUID anchors.
 test(
   "claude undo protocol keeps reload barrier and stable seq assignments",
   { tag: "@claude-only" },

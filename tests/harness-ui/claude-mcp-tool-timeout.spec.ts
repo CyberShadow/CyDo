@@ -2,6 +2,7 @@ import { test, expect, enterSession, sendMessage } from "./fixtures";
 
 test.use({ backendEnv: { MCP_TOOL_TIMEOUT: "2000" } });
 
+// Claude-only: depends on the Claude CLI's MCP tool timeout settings.
 test(
   "AskUserQuestion remains pending beyond the total MCP timeout",
   { tag: "@claude-only" },

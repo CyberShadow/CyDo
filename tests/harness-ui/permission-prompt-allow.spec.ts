@@ -8,6 +8,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
 test("permission_policy allow lets tool calls run unasked", { tag: "@claude-only" }, async ({
   page,
   agentType,

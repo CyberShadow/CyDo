@@ -346,6 +346,7 @@ test("importable session appears on startup, history loads, Import Session promo
   }
 });
 
+// Claude-only: imports sessions from Claude's JSONL history files.
 test("import replay shows a real Claude compact boundary", { tag: "@claude-only" }, async ({
   page,
 }) => {
@@ -436,6 +437,7 @@ workspaces:
   );
 }
 
+// Claude-only: imports sessions from Claude's JSONL history files.
 test(
   "importable preview is exact-rooted and a stale-root promote is rejected without promoting",
   { tag: "@claude-only" },

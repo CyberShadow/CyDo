@@ -1,5 +1,8 @@
 import { test, expect, enterSession, sendMessage, responseTimeout } from "./fixtures";
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// parallel tool calls in one assistant message, which has not been verified on
+// Codex or Copilot.
 test("parallel tool calls render in a single assistant message", { tag: "@claude-only" }, async ({ page, agentType }) => {
 
   await enterSession(page);

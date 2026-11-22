@@ -1155,6 +1155,8 @@ function exportHtmlCli(
   );
 }
 
+// Claude-only: resolves Claude profile roots (CLAUDE_CONFIG_DIR) to find the
+// session's JSONL history.
 profiledTest(
   "cydo export-html resolves the configured profile B, never backend-parent A, and stops working once reconfigured to C",
   { tag: "@claude-only" },
@@ -1264,6 +1266,8 @@ profiledTest(
   },
 );
 
+// Claude-only: resolves Claude profile roots (CLAUDE_CONFIG_DIR) to find the
+// session's JSONL history.
 profiledTest(
   "cydo export-html fails gracefully instead of producing empty output when the configured profile root is missing",
   { tag: "@claude-only" },

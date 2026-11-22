@@ -73,6 +73,7 @@ async function wheelPastUndoRow(page: Page, message: Locator, step: 8 | -8) {
   );
 }
 
+// Claude-only: file checkpoints and their revert are a Claude CLI feature.
 test(
   "undo file revert uses the selected checkpoint",
   { tag: "@claude-only" },

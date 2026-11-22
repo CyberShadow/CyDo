@@ -34,6 +34,8 @@ const WORKSPACE = "/tmp/cydo-test-workspace";
 const MOVED = "/tmp/cydo-test-workspace-moved";
 const SUBDIR_NAME = "cwd-drift-subdir";
 
+// Claude-only: Claude keys its JSONL history directory on the working
+// directory.
 test(
   "session survives the agent moving its own working directory",
   { tag: "@claude-only" },
@@ -88,6 +90,8 @@ test(
   },
 );
 
+// Claude-only: Claude keys its JSONL history directory on the working
+// directory.
 test(
   "session survives resuming into a moved project directory",
   { tag: "@claude-only" },

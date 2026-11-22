@@ -17,6 +17,8 @@ test.use({
   },
 });
 
+// Claude-only: wraps the Claude binary (CYDO_CLAUDE_BIN) to time the title
+// one-shot.
 test(
   "SwitchMode preserves overlapping title generation",
   { tag: "@claude-only" },

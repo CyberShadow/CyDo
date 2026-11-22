@@ -293,6 +293,7 @@ test("invalid raw JSON edit is rejected and leaves the JSONL file unchanged", { 
   expect(readHistoryFile(historyPath)).toBe(originalFile);
 });
 
+// Claude-only: asserts on physical lines of Claude's JSONL history file.
 isolatedTest("editing the second identical raw line rewrites that physical JSONL line", { tag: "@claude-only" }, async ({
   page,
 }) => {
@@ -375,6 +376,7 @@ isolatedTest("editing the second identical raw line rewrites that physical JSONL
   }
 });
 
+// Claude-only: asserts on physical lines of Claude's JSONL history file.
 isolatedTest("editing replayed steering raw JSON rewrites the earlier enqueue line", { tag: "@claude-only" }, async ({
   page,
 }) => {

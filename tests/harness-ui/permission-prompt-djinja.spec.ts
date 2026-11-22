@@ -8,6 +8,8 @@ import {
   assistantText,
 } from "./fixtures";
 
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
 test("permission_policy djinja expression: allow branch auto-approves matching tools", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -43,6 +45,8 @@ workspaces:
   });
 });
 
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
 test("permission_policy djinja expression: deny branch blocks non-matching tools", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -80,6 +84,8 @@ workspaces:
   });
 });
 
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
 test("permission_policy deny literal: all tool calls are blocked", { tag: "@claude-only" }, async ({
   page,
   agentType,

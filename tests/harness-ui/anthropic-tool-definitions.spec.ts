@@ -29,6 +29,8 @@ type AnthropicCaptureRecord = {
   tools: AnthropicCaptureTool[];
 };
 
+// Claude-only: asserts the tool definitions the Claude CLI sends to the
+// Anthropic API.
 test("Claude forwards compact CyDo MCP descriptions to the Anthropic boundary", { tag: "@claude-only" }, async ({
   page,
   agentType,

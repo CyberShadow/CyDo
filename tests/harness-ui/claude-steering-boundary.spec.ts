@@ -89,6 +89,8 @@ function eventHasText(event: any, text: string) {
   );
 }
 
+// Claude-only: captures the Claude CLI's stdin (CYDO_CLAUDE_BIN wrapper) and
+// its queue-operation records.
 test(
   "Claude queue boundaries withhold live actions and retain offline undo",
   { tag: "@claude-only" },

@@ -519,6 +519,8 @@ async function openTaskByTid(
   await expect(row).toHaveClass(/active/, { timeout: timeoutMs });
 }
 
+// Claude-only: configures Claude profiles (CLAUDE_CONFIG_DIR) and reads
+// Claude's JSONL history.
 profiledTest(
   "real Claude configured profile B survives End, navigation, reload, restart, and resume",
   { tag: "@claude-only" },
@@ -605,6 +607,8 @@ profiledTest(
   },
 );
 
+// Claude-only: configures Claude profiles (CLAUDE_CONFIG_DIR) and reads
+// Claude's JSONL history.
 profiledTest(
   "real Claude retains live profile B but uses current profile C after End",
   { tag: "@claude-only" },
@@ -684,6 +688,8 @@ profiledTest(
   },
 );
 
+// Claude-only: configures Claude profiles (CLAUDE_CONFIG_DIR) and reads
+// Claude's JSONL history.
 profiledTest(
   "real Claude profile rename from B to C preserves task history and discovery ownership",
   { tag: "@claude-only" },

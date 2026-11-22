@@ -135,6 +135,8 @@ function mangleClaudePath(path: string): string {
   return path.replaceAll("/", "-").replaceAll(".", "-");
 }
 
+// Claude-only: asserts the location of Claude's JSONL history directory for
+// the task's working directory.
 test(
   "worktree task starts in the selected subproject inside a monorepo",
   { tag: "@claude-only" },
@@ -230,6 +232,8 @@ test(
   },
 );
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// sandboxed shell command, which has not been verified on Codex or Copilot.
 test(
   "blank task sandbox allows writes at the monorepo root",
   { tag: "@claude-only" },

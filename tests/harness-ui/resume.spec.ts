@@ -495,6 +495,9 @@ test(
   },
 );
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with queued nudges and batch results, which has not been
+// verified on Codex or Copilot.
 test("active task receives nudge and continues after restart", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -533,6 +536,9 @@ test("active task receives nudge and continues after restart", { tag: "@claude-o
   await expect(assistantText(page, "Done.")).toBeVisible();
 });
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with queued nudges and batch results, which has not been
+// verified on Codex or Copilot.
 test("task waiting for a background command is nudged after restart", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -575,6 +581,9 @@ test("task waiting for a background command is nudged after restart", { tag: "@c
   }
 });
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with queued nudges and batch results, which has not been
+// verified on Codex or Copilot.
 test("sub-task result delivered to parent after backend restart", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -613,6 +622,9 @@ test("sub-task result delivered to parent after backend restart", { tag: "@claud
   await expect(assistantText(page, "Done.")).toBeVisible();
 });
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with queued nudges and batch results, which has not been
+// verified on Codex or Copilot.
 test("waiting parent receives batch results after restart", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -656,6 +668,9 @@ test("waiting parent receives batch results after restart", { tag: "@claude-only
   await expect(page.locator(".message.assistant-message")).toHaveCount(2);
 });
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with queued nudges and batch results, which has not been
+// verified on Codex or Copilot.
 test("waiting parent retains pre-restart completed child in batch results", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
@@ -960,6 +975,9 @@ test(
   },
 );
 
+// Claude-only: restriction unexamined; this drives a live agent through a
+// backend restart with queued nudges and batch results, which has not been
+// verified on Codex or Copilot.
 test("resumed waiting parent can create a sub-task after batch delivery", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,

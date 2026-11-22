@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// missing-output enforcement retries, which has not been verified on Codex or
+// Copilot.
 test("subtask auto-ends after satisfying missing-outputs retry", { tag: "@claude-only" }, async ({ page }) => {
   let childTid: number | null = null;
   const returnFocusSources = new Set<number>();
@@ -60,6 +63,9 @@ test("subtask auto-ends after satisfying missing-outputs retry", { tag: "@claude
   await expect(page.locator(".btn-banner-stop")).not.toBeVisible();
 });
 
+// Claude-only: restriction unexamined; this drives a live agent through
+// missing-output enforcement retries, which has not been verified on Codex or
+// Copilot.
 test("repro: manually ending a resumed completed subtask does not rerun output enforcement", { tag: "@claude-only" }, async ({
   backend,
   page,

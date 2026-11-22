@@ -1,5 +1,7 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
+// Claude-only: reproduces the Claude CLI backgrounding a Bash command that
+// then holds its stdout open.
 test("SwitchMode with orphaned process completes continuation", { tag: "@claude-only" }, async ({ page }) => {
   // Listen for task_reload broadcast frames to detect continuation completion.
   const reloadEvents: Array<{ tid: number; reason?: string }> = [];
