@@ -34,10 +34,8 @@ test("archive button appears for inactive tasks, not active ones", async ({
   await enterSession(page);
   await sendMessage(page, 'Please reply with "arch-alive-test"');
 
-  // Wait for the assistant response in the active chat — this proves Claude CLI
-  // initialized (system:init output, agentSessionId set) and made its API call.
-  // The sidebar label alone is not reliable because title generation (a separate
-  // subprocess) can complete before Claude CLI outputs system:init.
+  // Wait for a response in the active chat. The sidebar title can appear
+  // before the agent session has initialized.
   await expect(
     page.locator(".message.assistant-message", { hasText: "arch-alive-test" }),
   ).toBeVisible({ timeout: responseTimeout(agentType) });

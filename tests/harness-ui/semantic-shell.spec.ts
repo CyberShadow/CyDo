@@ -4,10 +4,11 @@ import {
   enterSession,
   sendMessage,
   responseTimeout,
-  type Page,
   type AgentType,
+  type Page,
   type Locator,
 } from "./fixtures";
+import { expandResultIfHidden, expectExpandedResultContent } from "./semantic-shell-helpers";
 
 async function lastShellToolCall(
   page: Page,
@@ -21,35 +22,6 @@ async function lastShellToolCall(
     .last();
   await expect(toolCall).toBeVisible({ timeout });
   return toolCall;
-}
-
-async function expandResultIfHidden(resultHeader: Locator) {
-  await resultHeader.evaluate((header) => {
-    const container = header
-      .closest(".tool-result-section")
-      ?.querySelector(".tool-result-container");
-    if (container instanceof HTMLElement) return;
-    (header as HTMLElement).click();
-  });
-}
-
-// Semantic classification is asynchronous and collapses read/diff results
-// once it lands, possibly after a check saw them expanded. The predicates
-// below therefore only sample the DOM: a waiting assertion inherits the
-// suite's whole expect budget, so toPass would never get to re-click.
-async function expectExpandedResultContent(
-  toolCall: Locator,
-  selector: string,
-  timeout: number,
-) {
-  const resultHeader = toolCall.locator(".tool-result-header");
-  const resultContainer = toolCall.locator(".tool-result-container");
-  const semanticContent = toolCall.locator(selector);
-  await expect(async () => {
-    await expandResultIfHidden(resultHeader);
-    expect(await resultContainer.isVisible()).toBe(true);
-    expect(await semanticContent.isVisible()).toBe(true);
-  }).toPass({ timeout });
 }
 
 async function expectExpandedRawResultText(
@@ -146,38 +118,6 @@ test(
       .toBe("1");
   },
 );
-
-/**
- * Test 1: cat file read
- *
- * Sends a prompt that triggers `cat README.md`. Asserts that the result renders
- * through SemanticShellOutput (data-testid="semantic-shell-output") now that
- * cat produces an outputPlan. The result section is collapsed by default for
- * reads (local, re-derivable); the test expands it before asserting.
- */
-test("semantic shell: cat read renders through file content preview", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-  const timeout = responseTimeout(agentType);
-
-  await sendMessage(page, "semantic shell cat README.md");
-
-  // Wait for the tool call to appear
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
-  const toolCall = page
-    .locator(".tool-call")
-    .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
-    .last();
-  await expect(toolCall).toBeVisible({ timeout });
-
-  await expectExpandedResultContent(
-    toolCall,
-    '[data-testid="semantic-shell-output"]',
-    timeout,
-  );
-});
 
 /**
  * Test 2: heredoc write
@@ -280,45 +220,6 @@ test("semantic shell: unrecognized pipe stage falls back to normal rendering", a
   ).not.toBeVisible();
 
   await expectExpandedRawResultText(toolCall, /[\s\S]/, timeout);
-});
-
-/**
- * Test 5: heredoc script execution
- *
- * Sends a prompt that triggers a heredoc Python script execution.
- * Asserts that the command input renders as three parts: header, script
- * content, and terminator, using the semantic-shell-script container.
- */
-test("semantic shell: heredoc script renders with syntax-highlighted body", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-  const timeout = responseTimeout(agentType);
-
-  await sendMessage(page, "semantic shell script");
-
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
-  const toolCall = page
-    .locator(".tool-call")
-    .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
-    .last();
-  await expect(toolCall).toBeVisible({ timeout });
-
-  // Assert semantic-shell-script container is visible in the input area
-  const semanticScript = toolCall.locator(
-    '[data-testid="semantic-shell-script"]',
-  );
-  await expect(semanticScript).toBeVisible({ timeout });
-
-  // The header should contain the python3 command
-  await expect(semanticScript).toContainText("python3");
-
-  // The script content should be visible
-  await expect(semanticScript).toContainText("import json");
-
-  // The terminator should be visible as the footer
-  await expect(semanticScript).toContainText("PY");
 });
 
 test("semantic shell: compound heredoc preserves header and trailing pipeline", async ({
@@ -468,34 +369,6 @@ test("semantic shell: multi-level wrapper keeps nested source projections raw", 
   await expectExpandedRawResultText(toolCall, "test", timeout);
 });
 
-/**
- * Test N: git diff renders through HunkDiffView (semantic-shell-diff)
- *
- * Sends a prompt that triggers `git log -p -1 --no-color -- README.md`.
- * Asserts that the result renders through the semantic shell diff pipeline
- * (data-testid="semantic-shell-diff") rather than plain terminal output.
- * The result section is collapsed by default for diffs (local, re-derivable);
- * the test expands it before asserting.
- */
-test("semantic shell: git diff renders through patch view", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-  const timeout = responseTimeout(agentType);
-
-  await sendMessage(page, "semantic shell diff");
-
-  const toolCall = await lastShellToolCall(page, agentType, timeout);
-
-  // Result is collapsed by default for diffs (local source, re-derivable).
-  await expectExpandedResultContent(
-    toolCall,
-    '[data-testid="semantic-shell-diff"]',
-    timeout,
-  );
-});
-
 test("semantic shell: wrapped python heredoc preserves wrapper syntax and content", async ({
   page,
   agentType,
@@ -597,25 +470,6 @@ test("semantic shell: mixed-quoted wrapper heredoc stays shell-highlighted", asy
     .first();
   await expect(wrapperPayload).toBeVisible({ timeout });
   await expect(wrapperPayload).toHaveAttribute("data-language", "bash");
-});
-
-test("semantic shell: direct svg heredoc write offers rendered image preview", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-  const timeout = responseTimeout(agentType);
-
-  await sendMessage(page, "semantic shell reproduce svg heredoc payload");
-  const toolCall = await lastShellToolCall(page, agentType, timeout);
-
-  const semanticWrite = toolCall.locator(
-    '[data-testid="semantic-shell-write"]',
-  );
-  await expect(semanticWrite).toBeVisible({ timeout });
-  await expect(semanticWrite.locator('img[alt="SVG preview"]')).toBeVisible({
-    timeout,
-  });
 });
 
 test("semantic shell: mixed-quoted markdown heredoc renders markdown body", async ({

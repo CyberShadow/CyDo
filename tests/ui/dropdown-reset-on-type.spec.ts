@@ -26,12 +26,14 @@ async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
 
 test("agent type dropdown not reset when typing first character", async ({
   page,
-  agentType,
 }) => {
-  // Pick a non-default agent to verify the selection is preserved.
-  const targetAgent = agentType === "codex" ? "claude" : "codex";
 
   await enterSession(page);
+  const targetAgent = await page
+    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .first()
+    .evaluate((option: HTMLOptionElement) => option.value);
+  expect(targetAgent).toBeTruthy();
 
   // Agent picker should be visible in draft mode
   await expect(page.locator(".agent-picker")).toBeVisible();
@@ -59,11 +61,14 @@ test("agent type dropdown not reset when typing first character", async ({
 
 test("agent type dropdown not reset when typing then deleting", async ({
   page,
-  agentType,
 }) => {
-  const targetAgent = agentType === "codex" ? "claude" : "codex";
 
   await enterSession(page);
+  const targetAgent = await page
+    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .first()
+    .evaluate((option: HTMLOptionElement) => option.value);
+  expect(targetAgent).toBeTruthy();
 
   await expect(page.locator(".agent-picker")).toBeVisible();
 

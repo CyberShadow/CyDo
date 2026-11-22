@@ -6,6 +6,7 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Copilot Bash output in this fixture does not produce parseable diff hunks.
 test("diff result: toggle reveals raw git log output and headers", { tag: "@no-copilot" }, async ({
   page,
   agentType,

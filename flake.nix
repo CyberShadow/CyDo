@@ -835,6 +835,8 @@ EOF
             "harness-ui/export-cdn-fixtures.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
             "harness-ui/export-html.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
             "harness-ui/shell-parser-assets.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
+            "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
+            "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
             "harness-ui/assistant-selector-guard.spec.ts" =
               builtins.filter (file:
                 lib.hasSuffix ".spec.ts" file

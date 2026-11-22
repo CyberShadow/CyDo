@@ -34,10 +34,6 @@ test("changing agent type after draft creation updates backend", async ({
   page,
   agentType,
 }) => {
-  // Pick a different agent than the default to verify the change propagates.
-  // Both claude and codex use HTTP mock endpoints and work in all test projects.
-  // Avoid switching to claude in the copilot project (HTTPS_PROXY can interfere).
-  const targetAgent = agentType === "codex" ? "claude" : "codex";
 
   // Capture task_updated broadcasts to verify backend agent type
   const taskUpdatedEvents: Array<{
@@ -59,6 +55,11 @@ test("changing agent type after draft creation updates backend", async ({
   });
 
   await enterSession(page);
+  const targetAgent = await page
+    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .first()
+    .evaluate((option: HTMLOptionElement) => option.value);
+  expect(targetAgent).toBeTruthy();
 
   // Agent picker should be visible in draft mode
   await expect(page.locator(".agent-picker")).toBeVisible();
