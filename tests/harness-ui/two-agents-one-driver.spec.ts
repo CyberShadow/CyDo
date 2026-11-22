@@ -144,7 +144,9 @@ const test = base.extend<WorkerFixtures>({
   ],
 });
 
-test("two agents sharing a driver get separate sandbox envs", async ({
+// Claude-only: the config declares both agents with `driver: claude` and
+// wraps the Claude binary (CYDO_CLAUDE_BIN), whatever the cell's agent is.
+test("two agents sharing a driver get separate sandbox envs", { tag: "@claude-only" }, async ({
   backend,
 }) => {
   const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);

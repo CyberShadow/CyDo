@@ -137,7 +137,9 @@ const test = base.extend<WorkerFixtures>({
   ],
 });
 
-test("agents[*].sandbox.env values render Djinja env templates", async ({
+// Claude-only: the config pins `driver: claude` and wraps the Claude binary
+// (CYDO_CLAUDE_BIN), whatever the cell's agent is.
+test("agents[*].sandbox.env values render Djinja env templates", { tag: "@claude-only" }, async ({
   backend,
 }) => {
   const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);

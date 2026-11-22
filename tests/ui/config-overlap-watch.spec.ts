@@ -2,7 +2,7 @@ import { test, expect } from "../playwright-fixtures";
 import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../harness-ui/test-config";
 
 const BACKEND_PORT =
   process.env.CYDO_TEST_PORT ?? process.env.CYDO_LISTEN_PORT ?? "3940";
@@ -351,7 +351,6 @@ async function expectBackendAlive(proc: ChildProcess): Promise<void> {
 
 test(
   "config reload removing overlapping workspace does not crash project watch registration",
-  { tag: "@claude-only" },
   async ({}, testInfo) => {
 
     const suffix = `overlap-watch-${testInfo.workerIndex}`;
@@ -385,7 +384,6 @@ test(
 
 test(
   "opening symlinked project then canonical project path keeps one project watch",
-  { tag: "@claude-only" },
   async ({}, testInfo) => {
     const suffix = `symlink-watch-${testInfo.workerIndex}`;
     const { workDir, workerHome } = createWorkDir(suffix);
@@ -424,7 +422,6 @@ test(
 
 test(
   "creating a task through a symlink emits the canonical project path",
-  { tag: "@claude-only" },
   async ({}, testInfo) => {
     const suffix = `symlink-create-${testInfo.workerIndex}`;
     const { workDir, workerHome } = createWorkDir(suffix);
@@ -538,7 +535,6 @@ test(
 
 test(
   "invalid project task type request does not stop backend",
-  { tag: "@claude-only" },
   async ({}, testInfo) => {
     const suffix = `invalid-project-watch-${testInfo.workerIndex}`;
     const { workDir, workerHome } = createWorkDir(suffix);

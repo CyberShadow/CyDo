@@ -5,31 +5,13 @@ import {
   sendMessage,
   responseTimeout,
 } from "./fixtures";
-import type { Page } from "./fixtures";
-import { mkdirSync, writeFileSync, existsSync, rmSync } from "fs";
-
-const MEMORY_DIR = "/tmp/cydo-test-workspace/.cydo/memory";
-const MEMORY_FILE = `${MEMORY_DIR}/MEMORY.md`;
-
-function setupMemory(contents: string) {
-  mkdirSync(MEMORY_DIR, { recursive: true });
-  writeFileSync(MEMORY_FILE, contents);
-}
-
-function cleanupMemory() {
-  if (existsSync(MEMORY_DIR)) {
-    rmSync(MEMORY_DIR, { recursive: true, force: true });
-  }
-}
-
-// Helper: expect a sub-task result containing the given text to be visible.
-async function expectSubtaskResult(page: Page, text: string, timeout: number) {
-  await expect(
-    page
-      .locator(".tool-result-container .text-content:visible", { hasText: text })
-      .first(),
-  ).toBeVisible({ timeout });
-}
+import { existsSync, rmSync } from "fs";
+import {
+  MEMORY_DIR,
+  setupMemory,
+  cleanupMemory,
+  expectSubtaskResult,
+} from "./project-memory-helpers";
 
 test("project memory is injected into first user message", async ({
   page,
@@ -73,56 +55,6 @@ test("project memory marker appears in user message text (not only system prompt
     );
 
     await expectSubtaskResult(page, "context-check-passed", responseTimeout(agentType));
-  } finally {
-    cleanupMemory();
-  }
-});
-
-test("MEMORY.md absent: framing injected with placeholder body", async ({
-  page,
-  agentType,
-}) => {
-  cleanupMemory();
-
-  await enterSession(page);
-
-  // With MEMORY.md absent, CyDo creates the file and injects the framing with
-  // the placeholder body "(Memory is currently empty.)".
-  const framingMarker = Buffer.from("[CYDO PROJECT MEMORY]").toString("base64");
-  await sendMessage(
-    page,
-    `call task test_memory_check check context contains ${framingMarker}`,
-  );
-  await expectSubtaskResult(page, "context-check-passed", responseTimeout(agentType));
-
-  const placeholderMarker = Buffer.from("(Memory is currently empty.)").toString("base64");
-  await sendMessage(
-    page,
-    `call task test_memory_check check context contains ${placeholderMarker}`,
-  );
-  await expect(
-    page
-      .locator(".tool-result-container .text-content:visible", { hasText: "context-check-passed" })
-      .nth(1),
-  ).toBeVisible({ timeout: responseTimeout(agentType) });
-});
-
-test("task type with memory: false does not receive memory block", async ({
-  page,
-  agentType,
-}) => {
-  setupMemory("- [Test entry](test.md) — MEMORY_OFF_SHOULD_NOT_APPEAR\n");
-
-  try {
-    await enterSession(page);
-
-    const framingMarker = Buffer.from("[CYDO PROJECT MEMORY]").toString("base64");
-    await sendMessage(
-      page,
-      `call task test_memory_off check context contains ${framingMarker}`,
-    );
-
-    await expectSubtaskResult(page, "context-check-failed", responseTimeout(agentType));
   } finally {
     cleanupMemory();
   }
@@ -178,39 +110,6 @@ test("worktree-bound task writes via absolute path land in canonical store", asy
     expect(existsSync(markerFile)).toBe(true);
   } finally {
     if (existsSync(markerFile)) rmSync(markerFile);
-    cleanupMemory();
-  }
-});
-
-test("memory written by one task is visible to the next task", async ({
-  page,
-  agentType,
-}) => {
-  const marker = "CYDO_TEST_PROJECT_MEMORY_CROSSTASK";
-  setupMemory(`- [Cross-task test](cross.md) — ${marker}\n`);
-
-  try {
-    await enterSession(page);
-
-    // Task 1: confirm memory is present
-    const encoded = Buffer.from(marker).toString("base64");
-    await sendMessage(
-      page,
-      `call task test_memory_check check context contains ${encoded}`,
-    );
-    await expectSubtaskResult(page, "context-check-passed", responseTimeout(agentType));
-
-    // Task 2: a second independent sub-task also sees the same memory
-    await sendMessage(
-      page,
-      `call task test_memory_check check context contains ${encoded}`,
-    );
-    await expect(
-      page
-        .locator(".tool-result-container .text-content:visible", { hasText: "context-check-passed" })
-        .nth(1),
-    ).toBeVisible({ timeout: responseTimeout(agentType) });
-  } finally {
     cleanupMemory();
   }
 });

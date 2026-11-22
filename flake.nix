@@ -835,10 +835,13 @@ EOF
             "harness-ui/export-cdn-fixtures.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
             "harness-ui/export-html.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
             "harness-ui/shell-parser-assets.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
-            "harness-ui/discover.spec.ts" = [ "harness-ui/discover-helpers.ts" ];
-            "ui/discover.spec.ts" = [ "harness-ui/discover-helpers.ts" ];
+            "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
+            "ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
+            "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
             "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
             "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
+            "harness-ui/project-memory.spec.ts" = [ "harness-ui/project-memory-helpers.ts" ];
+            "ui/project-memory.spec.ts" = [ "harness-ui/project-memory-helpers.ts" ];
             "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
             "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
           };

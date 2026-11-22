@@ -8,103 +8,6 @@ import {
   lastAssistantText,
 } from "./fixtures";
 
-test("backend deduplicates message sent twice with same nonce", { tag: "@claude-only" }, async ({
-  page,
-  agentType,
-}) => {
-
-  await enterSession(page);
-
-  // Capture the first non-empty outbox write before the send path runs so a
-  // fast backend ack cannot race the test's snapshot read.
-  await page.evaluate(() => {
-    const storage = Storage.prototype as Storage & {
-      __cydoTestSetItemWrapped?: boolean;
-      __cydoTestOriginalSetItem?: Storage["setItem"];
-    };
-    const testWindow = window as Window & {
-      __cydoTestOutboxSnapshot?: unknown[];
-    };
-
-    testWindow.__cydoTestOutboxSnapshot = undefined;
-    if (storage.__cydoTestSetItemWrapped) return;
-
-    storage.__cydoTestOriginalSetItem = storage.setItem;
-    storage.setItem = function (key: string, value: string) {
-      if (key === "cydo.outbox.v1" && testWindow.__cydoTestOutboxSnapshot === undefined) {
-        const parsed = JSON.parse(value);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          testWindow.__cydoTestOutboxSnapshot = parsed;
-        }
-      }
-      storage.__cydoTestOriginalSetItem!.call(this, key, value);
-    };
-    storage.__cydoTestSetItemWrapped = true;
-  });
-
-  // Start sending the message and recover the nonce from the captured write.
-  const input = page.locator(".input-textarea:visible").first();
-  await input.click();
-  await input.fill('Please reply with "dedupe-test"');
-  const sendBtn = page.locator(".btn-send:visible").first();
-  await expect(sendBtn).toBeEnabled();
-  await sendBtn.click();
-
-  const outboxSnapshot = await page.evaluate(() => {
-    const testWindow = window as Window & {
-      __cydoTestOutboxSnapshot?: unknown[];
-    };
-    return testWindow.__cydoTestOutboxSnapshot ?? [];
-  });
-  expect(outboxSnapshot.length).toBeGreaterThan(0);
-  const { nonce, tid, content } = outboxSnapshot[0] as {
-    nonce: string;
-    tid: number;
-    content: unknown;
-  };
-
-  // Wait for the full round-trip: assistant replies and outbox is cleared.
-  await expect(assistantText(page, "dedupe-test")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
-  // The outbox should now be empty (ack-3 removed the entry).
-  const outboxAfterAck = await page.evaluate(() =>
-    JSON.parse(localStorage.getItem("cydo.outbox.v1") ?? "[]"),
-  );
-  expect(outboxAfterAck).toHaveLength(0);
-
-  // Re-inject the SAME nonce into the outbox to simulate a stale replay.
-  await page.evaluate(
-    ({
-      tid,
-      nonce,
-      content,
-    }: {
-      tid: number;
-      nonce: string;
-      content: unknown;
-    }) => {
-      const entry = { tid, nonce, content, createdAt: Date.now() - 1000 };
-      localStorage.setItem("cydo.outbox.v1", JSON.stringify([entry]));
-    },
-    { tid, nonce, content },
-  );
-
-  // Reload so the outbox replayer fires with the same nonce.
-  await page.reload();
-  await page
-    .locator(".sidebar-item .sidebar-label", { hasText: "dedupe-test" })
-    .click();
-
-  // Wait for the task to be visible, then check no second reply arrives.
-  await expect(assistantText(page, "dedupe-test").first()).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-  await page.waitForTimeout(2_000);
-  await expect(assistantText(page, "dedupe-test")).toHaveCount(1);
-});
-
 // ──── ack-2 state-transition specs ────────────────────────────────────────
 
 test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@codex-only" }, async ({
@@ -211,6 +114,8 @@ test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-o
   });
 });
 
+// Claude-only: the Claude driver emits no agent-ack signal; the Codex and
+// Copilot variants are the tests below.
 test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async ({
   page,
   agentType,

@@ -2,7 +2,7 @@ import { test, expect } from "./fixtures";
 
 test.use({ auth: { mode: "password", password: "test-pass" } });
 
-test("auth-enabled startup handles empty notices list", { tag: "@claude-only" }, async ({
+test("auth-enabled startup handles empty notices list", async ({
   page,
 }) => {
   await page.goto("/");
