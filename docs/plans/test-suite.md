@@ -235,7 +235,7 @@ tests/
 ├── mock-api/
 │   └── server.mjs              # Mock Anthropic API server
 ├── playwright.config.ts        # Playwright configuration
-├── e2e/
+├── harness-ui/
 │   ├── basic-flow.spec.ts      # Core message flow tests
 │   ├── tool-execution.spec.ts  # Tool call rendering and execution
 │   ├── session-management.spec.ts  # Create, switch, sidebar
@@ -249,7 +249,7 @@ tests/
 **Playwright config** (`tests/playwright.config.ts`):
 ```ts
 export default defineConfig({
-  testDir: './e2e',
+  testDir: './harness-ui',
   use: {
     baseURL: 'http://localhost:3940',
     headless: true,

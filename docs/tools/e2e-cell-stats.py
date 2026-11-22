@@ -28,7 +28,15 @@ from datetime import datetime, timedelta
 LOG_GLOB = "/nix/var/log/nix/drvs/*/*-cydo-integration-*"
 TAIL_BYTES = 64 * 1024  # the stats line is printed right before the build ends
 
-NAME_RE = re.compile(r"-cydo-integration-([^-]+)-(.+)-L(\d+)-[^-]+\.drv$")
+AGENTS = {"claude", "codex", "copilot"}
+KIND_AGENTS = {
+    "harness-ui": AGENTS,
+    "ui": AGENTS,
+    "failure": {"failure"},
+}
+NAME_RE = re.compile(
+    r"-cydo-integration-(harness-ui|ui|failure)-([^-]+)-(.+)-L(\d+)-[^-]+\.drv$"
+)
 STATS_RE = re.compile(
     rb"CYDO_CELL_STATS user=([\d.]+) sys=([\d.]+) wall=([\d.]+) maxrss_kb=(\d+)"
 )
@@ -50,16 +58,16 @@ def read_tail(path):
 
 
 def collect(since, until):
-    """Return {cell name: (mtime, project, spec, line, cpu, wall, rss_kb)}, latest build per cell."""
+    """Return {(kind, agent, spec, line): (mtime, cpu, wall, rss_kb)}."""
     cells = {}
     for path in glob.iglob(LOG_GLOB):
         m = NAME_RE.search(path)
-        if not m:
+        if not m or m[2] not in KIND_AGENTS[m[1]]:
             continue
         mtime = os.stat(path).st_mtime
         if not since <= mtime <= until:
             continue
-        name = (m[1], m[2], int(m[3]))
+        name = (m[1], m[2], m[3], int(m[4]))
         if name in cells and cells[name][0] >= mtime:
             continue
         stats = STATS_RE.findall(read_tail(path))
@@ -88,32 +96,31 @@ def main():
     print(f"Window: {fmt(since)} .. {fmt(until)}")
     print(f"Total: {len(cells)} cells, {total / 3600:.2f} CPU hours\n")
 
-    projects = sorted({k[0] for k in cells})
-    by_project = defaultdict(list)
+    agents = sorted({k[1] for k in cells})
+    by_kind_agent = defaultdict(list)
     by_spec = defaultdict(lambda: defaultdict(float))
     spec_cells = defaultdict(int)
-    for (project, spec, _), (_, cpu, _, _) in cells.items():
-        by_project[project].append(cpu)
-        by_spec[spec][project] += cpu
-        spec_cells[spec] += 1
+    for (kind, agent, spec, _), (_, cpu, _, _) in cells.items():
+        by_kind_agent[kind, agent].append(cpu)
+        by_spec[kind, spec][agent] += cpu
+        spec_cells[kind, spec] += 1
 
-    print("Per agent:")
-    print(f"  {'agent':<10} {'cells':>6} {'cpu-h':>8} {'mean cpu-s':>11}")
-    for p in projects:
-        v = by_project[p]
-        print(f"  {p:<10} {len(v):>6} {sum(v) / 3600:>8.2f} {sum(v) / len(v):>11.1f}")
+    print("Per kind and agent:")
+    print(f"  {'kind':<12} {'agent':<10} {'cells':>6} {'cpu-h':>8} {'mean cpu-s':>11}")
+    for (kind, agent), v in sorted(by_kind_agent.items()):
+        print(f"  {kind:<12} {agent:<10} {len(v):>6} {sum(v) / 3600:>8.2f} {sum(v) / len(v):>11.1f}")
 
     print(f"\nTop {args.top} specs by total CPU (cpu-s):")
-    print(f"  {'spec':<44} {'cells':>5} {'total':>8} " + " ".join(f"{p:>8}" for p in projects))
+    print(f"  {'spec':<44} {'cells':>5} {'total':>8} " + " ".join(f"{p:>8}" for p in agents))
     ranked = sorted(by_spec.items(), key=lambda kv: -sum(kv[1].values()))
-    for spec, per in ranked[: args.top]:
-        print(f"  {spec:<44} {spec_cells[spec]:>5} {sum(per.values()):>8.0f} "
-              + " ".join(f"{per.get(p, 0):>8.0f}" for p in projects))
+    for (kind, spec), per in ranked[: args.top]:
+        print(f"  {f'{kind}/{spec}':<44} {spec_cells[kind, spec]:>5} {sum(per.values()):>8.0f} "
+              + " ".join(f"{per.get(p, 0):>8.0f}" for p in agents))
 
     print(f"\nTop {args.top} cells by CPU:")
     print(f"  {'cell':<60} {'cpu-s':>7} {'wall-s':>7} {'rss-MB':>7}")
-    for (project, spec, line), (_, cpu, wall, rss) in sorted(cells.items(), key=lambda kv: -kv[1][1])[: args.top]:
-        print(f"  {f'{project}/{spec}:L{line}':<60} {cpu:>7.1f} {wall:>7.1f} {rss / 1024:>7.0f}")
+    for (kind, agent, spec, line), (_, cpu, wall, rss) in sorted(cells.items(), key=lambda kv: -kv[1][1])[: args.top]:
+        print(f"  {f'{kind}/{agent}/{spec}:L{line}':<60} {cpu:>7.1f} {wall:>7.1f} {rss / 1024:>7.0f}")
 
 
 if __name__ == "__main__":

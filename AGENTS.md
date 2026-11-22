@@ -33,7 +33,7 @@ nix flake check   # Run all tests — the single "all tests pass" command
 nix eval .#checks.x86_64-linux --apply builtins.attrNames   # List individual checks
 nix build -L .#checks.x86_64-linux.{unittests,typecheck}    # Run selected checks
 nix develop -ic dub build && nix develop -ic env CYDO_TEST_CYDO_BIN=$PWD/build/cydo dub test
-nix develop -ic env -C tests playwright ...        # Invoke Playwright directly
+nix develop -ic env -C tests CYDO_TEST_AGENT=claude playwright ...
 ```
 
 The CLI tests run the binary at `CYDO_TEST_CYDO_BIN` and fail fast if it is unset.
@@ -43,10 +43,11 @@ Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `tool-descriptions`, `sandbox-init`, `image-jail`, `release-smoke`,
 `release-build` and `vm-memory-limits`. Run the VM check with
 `nix build -L .#checks.x86_64-linux.vm-memory-limits`.
-Each e2e test is its own check, named `e2e-<project>-<spec>-L<line>`
-(`<project>` is `claude`, `codex`, `copilot` or `failure`), so a spec or a
-single test can be run on its own. Checks build from the git-tracked tree:
-`git add` new files before running them.
+Each e2e test is its own check, named
+`e2e-<kind>-<agent>-<spec>-L<line>` (for example,
+`e2e-harness-ui-codex-basic-flow-L12`), so a spec or a single test can be run on
+its own. Checks build
+from the git-tracked tree: `git add` new files before running them.
 
 **Testing policy:**
 
@@ -91,7 +92,9 @@ cd web && npm run fmt   # Run prettier on frontend sources
 - Split unrelated changes into separate commits instead of combining them under
   one message.
 
-Tests are Playwright e2e specs (`tests/harness-ui/`) that run against a mock LLM API server (`tests/mock-api/server.mjs`).
+Playwright e2e specs live in `tests/harness-ui/`, `tests/ui/`, and
+`tests/failure/`. They run against the mock LLM API server in
+`tests/mock-api/server.mjs`.
 
 ## Architecture
 
@@ -137,13 +140,31 @@ All source in `web/src/`. Pure functional components with hooks.
 
 ### Testing Principles
 
-**Test against real software, not mocks.** Integration tests must exercise the
-actual agent binaries (Claude CLI, Codex CLI, Copilot CLI) via the HTTPS proxy
-infrastructure in `tests/mock-api/`. Mocks of the agent binary itself are not
-acceptable — they mask real integration issues. The proxy intercepts API traffic
-(LLM completions, auth, models) while letting the real binary handle protocol
-framing, startup, and session management.
+**Test against real software, not mocks.** Integration tests run the real agent
+binaries against the HTTPS proxy in `tests/mock-api/`. Never mock the agent
+binary.
 
-**Test real user interactions, not low-level details.** E2e tests should exercise
-the full stack (frontend, backend, agent binary, LLM API), rather than narrow
-scoped slices. Do not use WebSocket packet injection or agent software mocking.
+**Reproduce behaviour, don't simulate it.** Make the real backend and agent
+produce the situation under test. Do not fabricate frames, events, or files and
+inject them into the WebSocket, page, or reducer. The planned browserless
+`harness` and `backend` tests will use a client that plays the browser's role
+over `/ws` against the real backend and agent. Planned recorded fixtures for
+Vitest will come from recorder harness tests and be checked by
+`recorded-fixtures-fresh`. Never hand-write or hand-edit those fixtures.
+
+**Pick the test kind first.** Choose whether the assertion needs a browser and
+whether it checks how CyDo drives agents.
+
+| Runner | Every agent | Default agent |
+| --- | --- | --- |
+| Playwright | `tests/harness-ui/` | `tests/ui/` |
+| Planned browserless Node runner | `tests/harness/` | `tests/backend/` |
+
+`ui` and `backend` tests never name an agent. State the reason for each
+capability tag in `harness-ui` or `harness`. Presentation variants belong in
+Vitest on a recorded fixture. Process-failure tests live in `tests/failure/`.
+
+All Playwright specs and custom fixtures derive from the `test` exported by
+`tests/playwright-fixtures.ts`, directly or through a shared fixture. Use the
+root `agentType` fixture. The manifest check verifies the registered fixtures
+for every test. Set `CYDO_TEST_AGENT` explicitly when running Playwright directly.
