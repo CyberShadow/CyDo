@@ -9,35 +9,6 @@ import {
 } from "./fixtures";
 import { writeTestConfig } from "./test-config";
 
-test("page loads and shows CyDo branding", { tag: "@no-codex" }, async ({ page, agentType }) => {
-  await page.goto("/");
-  await expect(page.locator(".welcome-page-header .logo-banner")).toBeVisible();
-});
-
-test(
-  "welcome filter value survives back navigation after Enter opens a project",
-  { tag: "@claude-only" },
-  async ({ page }) => {
-    await page.goto("/");
-
-    const filterInput = page.locator(".welcome-filter-input");
-    await expect(filterInput).toBeVisible();
-
-    await filterInput.fill("cydo-test-workspace");
-    await filterInput.press("Enter");
-
-    await expect(page).toHaveURL(/\/local\/cydo-test-workspace$/);
-    await expect(
-      page.locator(".sidebar-title", { hasText: "cydo-test-workspace" }),
-    ).toBeVisible();
-
-    await page.goBack();
-
-    await expect(filterInput).toBeVisible();
-    await expect(filterInput).toHaveValue("cydo-test-workspace");
-  },
-);
-
 test("basic message and response", async ({ page, agentType }) => {
   await enterSession(page);
 

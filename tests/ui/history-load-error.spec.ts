@@ -7,15 +7,12 @@
  *
  * Uses a per-test backend instance following the resume.spec.ts pattern so
  * the test controls its own database and can pre-seed state before startup.
- *
- * Agent-agnostic — runs only under the "claude" project to avoid redundant
- * execution.
  */
-import { test as base, expect } from "../playwright-fixtures";
+import { test as base } from "../playwright-fixtures";
 import { spawn, execSync } from "child_process";
 import type { ChildProcess } from "child_process";
-import { cpSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
-import { killBackend } from "./fixtures";
+import { cpSync, mkdirSync, rmSync, symlinkSync } from "fs";
+import { expect, killBackend } from "./fixtures";
 
 // ---------------------------------------------------------------------------
 // Restartable backend fixture (follows resume.spec.ts)
@@ -70,7 +67,6 @@ function spawnBackend(workDir: string, workerHome: string): ChildProcess {
       ...process.env,
       CYDO_AUTH: "disabled",
       HOME: workerHome,
-      CLAUDE_CONFIG_DIR: `${workerHome}/.claude`,
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
@@ -89,18 +85,6 @@ const test = base.extend<{ restartableBackend: RestartableBackend }>({
     cpSync(
       "/tmp/playwright-home/.config/cydo/config.yaml",
       `${workerHome}/.config/cydo/config.yaml`,
-    );
-
-    const claudeConfigDir = `${workerHome}/.claude`;
-    mkdirSync(claudeConfigDir, { recursive: true });
-    writeFileSync(
-      `${claudeConfigDir}/settings.json`,
-      JSON.stringify({
-        hasCompletedOnboarding: true,
-        theme: "dark",
-        skipDangerousModePermissionPrompt: true,
-        autoUpdates: false,
-      }),
     );
 
     const baseURL = "http://localhost:3940";
@@ -137,7 +121,6 @@ const test = base.extend<{ restartableBackend: RestartableBackend }>({
 
 test(
   "orphan agent type renders error message in task stream",
-  { tag: "@claude-only" },
   async ({ page, restartableBackend }, testInfo) => {
 
     // Stop the backend so we can safely modify the database.

@@ -9,8 +9,7 @@
  * project to avoid redundant execution.
  */
 import { test, expect } from "../playwright-fixtures";
-import { spawn, spawnSync, execFileSync } from "child_process";
-import type { ChildProcess } from "child_process";
+import { spawnSync } from "child_process";
 import {
   accessSync,
   constants,
@@ -18,100 +17,18 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "fs";
 import { writeTestConfig } from "./test-config";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-const BACKEND_URL = "http://localhost:3940";
-
-async function waitForBackend(
-  proc: ChildProcess,
-  timeoutMs = 30_000,
-): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(new Error(`Backend already exited with code ${proc.exitCode}`));
-      return;
-    }
-    proc.on("exit", (code, signal) =>
-      reject(
-        new Error(
-          `Backend exited with ${code}${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      ),
-    );
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(BACKEND_URL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        /* not ready yet */
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(`Backend at ${BACKEND_URL} did not start within ${timeoutMs}ms`);
-  })();
-
-  await Promise.race([polling, processExited]);
-}
-
-function spawnBackend(
-  workDir: string,
-  workerHome: string,
-): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
-    cwd: workDir,
-    env: {
-      ...process.env,
-      CYDO_AUTH: "disabled",
-      HOME: workerHome,
-      XDG_DATA_HOME: `${workDir}/data`,
-    },
-    stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function killBackend(proc: ChildProcess): Promise<void> {
-  try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch {
-    /* already gone */
-  }
-  await new Promise<void>((r) => proc.on("exit", () => r()));
-}
-
-/** Create the standard per-test backend work directory layout. */
-function createWorkDir(suffix: string): { workDir: string; workerHome: string } {
-  const workDir = `/tmp/cydo-backend-${suffix}`;
-  const workerHome = `${workDir}/home`;
-  rmSync(workDir, { recursive: true, force: true });
-  mkdirSync(`${workDir}/data`, { recursive: true });
-  // The defs directory is required by the backend (task type definitions).
-  symlinkSync("/tmp/cydo-test-workspace/defs", `${workDir}/defs`);
-  mkdirSync(`${workerHome}/.config/cydo`, { recursive: true });
-  return { workDir, workerHome };
-}
-
-/** Initialize a minimal git repository at the given path. */
-function initGitRepo(dir: string): void {
-  mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-q"], { cwd: dir });
-  execFileSync("git", ["-C", dir, "config", "user.email", "test@test"]);
-  execFileSync("git", ["-C", dir, "config", "user.name", "Test"]);
-  writeFileSync(`${dir}/README.md`, "test\n");
-  execFileSync("git", ["-C", dir, "add", "."]);
-  execFileSync("git", ["-C", dir, "commit", "-qm", "init"]);
-}
+import {
+  BACKEND_URL,
+  waitForBackend,
+  spawnBackend,
+  killBackend,
+  createWorkDir,
+  initGitRepo,
+} from "./discover-helpers";
 
 // ---------------------------------------------------------------------------
 // Test 1: cydo discover works as a standalone subcommand
@@ -297,129 +214,6 @@ test(
       );
     } finally {
       rmSync(fixtureRoot, { recursive: true, force: true });
-    }
-  },
-);
-
-// ---------------------------------------------------------------------------
-// Test 3: config reload triggers re-discovery and updates the welcome page
-// ---------------------------------------------------------------------------
-
-test(
-  "config reload triggers re-discovery with new workspace",
-  { tag: "@claude-only" },
-  async ({ page }, testInfo) => {
-
-    const { workDir, workerHome } = createWorkDir("reload");
-
-    // Second workspace: a directory containing one git repo.
-    const wsRoot2 = "/tmp/cydo-discover-reload";
-    rmSync(wsRoot2, { recursive: true, force: true });
-    initGitRepo(`${wsRoot2}/new-project`);
-
-    // Initial config: only the existing test workspace.
-    const configPath = `${workerHome}/.config/cydo/config.yaml`;
-    writeTestConfig(
-      configPath,
-      ["workspaces:", "  ws1:", "    root: /tmp/cydo-test-workspace"].join(
-        "\n",
-      ) + "\n",
-    );
-
-    const proc = spawnBackend(workDir, workerHome);
-    try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
-
-      // Initial workspace project is visible.
-      await expect(
-        page.locator(".project-card-title", {
-          hasText: "cydo-test-workspace",
-        }),
-      ).toBeVisible();
-
-      // Update config to add a second workspace.
-      // The backend watches config.yaml via inotify (closeWrite event) and
-      // calls discoverAllWorkspaces() + broadcasts workspaces_list on change.
-      writeTestConfig(
-        configPath,
-        [
-          "workspaces:",
-          "  ws1:",
-          "    root: /tmp/cydo-test-workspace",
-          "  ws2:",
-          `    root: ${wsRoot2}`,
-        ].join("\n") + "\n",
-      );
-
-      // The new workspace's project appears after the reload-triggered broadcast.
-      await expect(
-        page.locator(".project-card-title", { hasText: "new-project" }),
-      ).toBeVisible();
-
-      // Original workspace still present.
-      await expect(
-        page.locator(".project-card-title", {
-          hasText: "cydo-test-workspace",
-        }),
-      ).toBeVisible();
-    } finally {
-      await killBackend(proc);
-      rmSync(workDir, { recursive: true, force: true });
-      rmSync(wsRoot2, { recursive: true, force: true });
-    }
-  },
-);
-
-// ---------------------------------------------------------------------------
-// Test 4: discovery failure for non-existent workspace root is handled
-// ---------------------------------------------------------------------------
-
-test(
-  "discovery failure for non-existent workspace root is handled gracefully",
-  { tag: "@claude-only" },
-  async ({ page }, testInfo) => {
-
-    const { workDir, workerHome } = createWorkDir("fail");
-
-    // "badws" points at a path that does not exist.
-    writeTestConfig(
-      `${workerHome}/.config/cydo/config.yaml`,
-      [
-        "workspaces:",
-        "  goodws:",
-        "    root: /tmp/cydo-test-workspace",
-        "  badws:",
-        "    root: /tmp/this-path-does-not-exist-for-discover-test",
-      ].join("\n") + "\n",
-    );
-
-    const proc = spawnBackend(workDir, workerHome);
-    try {
-      // The backend must start successfully — discovery failure must not crash it.
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
-
-      // Page loads: the backend is alive after the failed discovery.
-      await expect(
-        page.locator(".welcome-page-header .logo-banner"),
-      ).toBeVisible();
-
-      // The good workspace still shows its project.
-      await expect(
-        page.locator(".project-card-title", {
-          hasText: "cydo-test-workspace",
-        }),
-      ).toBeVisible();
-
-      // The failing workspace is NOT rendered: zero projects → no workspace
-      // group element in the DOM (WelcomePage returns null when projects=[]).
-      await expect(
-        page.locator(".workspace-group-title", { hasText: "badws" }),
-      ).not.toBeVisible();
-    } finally {
-      await killBackend(proc);
-      rmSync(workDir, { recursive: true, force: true });
     }
   },
 );

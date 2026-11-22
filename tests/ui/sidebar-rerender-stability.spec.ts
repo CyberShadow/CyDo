@@ -7,7 +7,7 @@ import {
   assistantText,
 } from "./fixtures";
 
-test("sidebar re-renders are bounded during agent streaming", { tag: "@claude-only" }, async ({
+test("sidebar re-renders are bounded during agent streaming", async ({
   page,
   agentType,
 }) => {
@@ -93,7 +93,7 @@ test("sidebar re-renders are bounded during agent streaming", { tag: "@claude-on
   });
 
   // Workload: a tool-call message produces a stream of incremental events
-  // (token deltas, tool_use, tool_result, more tokens, status flips), each
+  // (token deltas, tool calls, results, more tokens, status flips), each
   // triggering a setTasks(new Map(prev)) in useSessionManager. This is the
   // canonical "many tasks updates" scenario.
   await sendMessage(page, "run command echo sidebar-rerender");

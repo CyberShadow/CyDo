@@ -7,6 +7,7 @@ import {
   assistantText,
 } from "./fixtures";
 
+// This scenario checks the item and turn event types produced by Claude.
 test("View Source shows item-level events in collapsible list", { tag: "@claude-only" }, async ({
   page,
   agentType,

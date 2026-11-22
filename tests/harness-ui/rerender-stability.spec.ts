@@ -7,6 +7,7 @@ import {
   assistantText,
 } from "./fixtures";
 
+// This scenario asserts the Claude-native undo policy and JSONL history boundaries.
 test("completed messages are not recreated when new messages arrive", { tag: "@claude-only" }, async ({
   page,
   agentType,

@@ -27,7 +27,7 @@ async function stubConnectingWebSocket(
   }, theme);
 }
 
-test("should show connection overlay on welcome page while connecting", { tag: "@claude-only" }, async ({
+test("should show connection overlay on welcome page while connecting", async ({
   page,
 }) => {
 
@@ -44,7 +44,7 @@ test("should show connection overlay on welcome page while connecting", { tag: "
   await expect(page.locator(".connection-overlay")).toBeVisible();
 });
 
-test("should use the selected light theme while connecting", { tag: "@claude-only" }, async ({
+test("should use the selected light theme while connecting", async ({
   page,
 }) => {
 

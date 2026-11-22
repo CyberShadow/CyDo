@@ -9,7 +9,6 @@ import {
 
 test(
   "canonicalizes the workspace/project segments of a task URL",
-  { tag: "@claude-only" },
   async ({ page, agentType }) => {
     const projectRoot = "/local/cydo-test-workspace";
 
