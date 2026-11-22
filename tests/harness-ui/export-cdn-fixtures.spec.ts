@@ -9,7 +9,7 @@ import {
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../playwright-fixtures";
 import type { Page, Response } from "@playwright/test";
 
 import {

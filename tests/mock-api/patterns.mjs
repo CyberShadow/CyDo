@@ -80,14 +80,14 @@ export function matchPattern(userText) {
     return {
       type: "shell",
       command:
-        "sed -n '1,12p' /tmp/tests/e2e/semantic-shell.spec.ts\nprintf '\\n--- section ---\\n'\nsed -n '13,24p' /tmp/tests/e2e/semantic-shell.spec.ts\nprintf '\\n--- section ---\\n'\nsed -n '25,36p' /tmp/tests/e2e/semantic-shell.spec.ts",
+        "sed -n '1,12p' /tmp/tests/harness-ui/semantic-shell.spec.ts\nprintf '\\n--- section ---\\n'\nsed -n '13,24p' /tmp/tests/harness-ui/semantic-shell.spec.ts\nprintf '\\n--- section ---\\n'\nsed -n '25,36p' /tmp/tests/harness-ui/semantic-shell.spec.ts",
     };
 
   if (/semantic shell sections/i.test(userText))
     return {
       type: "shell",
       command:
-        "sed -n '1,1p' /tmp/tests/e2e/semantic-shell.spec.ts\nprintf '\\n--- section ---\\n'\nsed -n '1,1p' /tmp/tests/e2e/semantic-shell.spec.ts",
+        "sed -n '1,1p' /tmp/tests/harness-ui/semantic-shell.spec.ts\nprintf '\\n--- section ---\\n'\nsed -n '1,1p' /tmp/tests/harness-ui/semantic-shell.spec.ts",
     };
 
   // [SYSTEM: Follow-up question from parent task (qid=N)] — backend wraps Ask
@@ -795,14 +795,14 @@ export function matchPattern(userText) {
   if (/semantic shell rg structured/i.test(userText))
     return {
       type: "shell",
-      command: 'grep -n "semantic shell" /tmp/tests/e2e/semantic-shell.spec.ts',
+      command: 'grep -n "semantic shell" /tmp/tests/harness-ui/semantic-shell.spec.ts',
     };
 
   if (/semantic shell rg fallback/i.test(userText))
     return {
       type: "shell",
       command:
-        'rg -n -H "semantic shell" /tmp/tests/e2e/semantic-shell.spec.ts',
+        'rg -n -H "semantic shell" /tmp/tests/harness-ui/semantic-shell.spec.ts',
     };
 
   // "fail with usage limit" → the mock API answers HTTP 429 usage_limit_reached,

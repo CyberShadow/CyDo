@@ -673,7 +673,7 @@ creating tasks.
 
 **File structure:**
 ```
-tests/e2e/
+tests/harness-ui/
 ├── codex-basic.spec.ts          # Core Codex flow tests
 ├── codex-session.spec.ts        # Codex session lifecycle
 └── agent-capabilities.spec.ts   # Agent-specific UI behavior

@@ -1,4 +1,4 @@
-import { test as base } from "@playwright/test";
+import { test as base } from "../playwright-fixtures";
 import { spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import {
@@ -915,9 +915,7 @@ async function waitForCodexProfiledBackend(
  * CODEX_PROFILE_WORK_DIR, so the two specs' fixtures never collide.
  */
 const codexProfileTest = base.extend<{ profileBackend: ProfiledCodexBackend }>({
-  profileBackend: async ({}, use, testInfo) => {
-    test.skip(testInfo.project.name !== "codex", "codex-only regression");
-
+  profileBackend: async ({}, use) => {
     const workDir = CODEX_UNDO_PROFILE_WORK_DIR;
     const workerHome = `${workDir}/home`;
     const backendProfileA = `${workDir}/profile-a`;

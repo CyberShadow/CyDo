@@ -13,7 +13,7 @@ installShellParserE2eBridge(loadParsedShellDocument);
 
 if (import.meta.env.DEV) await import("preact/debug");
 
-// Exposed for e2e test instrumentation; see tests/e2e/rerender-stability.spec.ts
+// Exposed for e2e test instrumentation; see tests/harness-ui/rerender-stability.spec.ts
 (window as unknown as { __preactOptions: typeof options }).__preactOptions =
   options;
 

@@ -4,7 +4,7 @@
  * Uses a test-scoped custom fixture that manages its own CyDo backend instance
  * with a `restart()` method, independent of the worker-scoped backend fixture.
  */
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import { spawn, execSync, execFileSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import type { Locator, Page } from "@playwright/test";

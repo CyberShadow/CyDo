@@ -1,4 +1,4 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import { spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import {
@@ -119,9 +119,7 @@ function readFunctionCallOutputs(rolloutPath: string): string[] {
 }
 
 const test = base.extend<{ restartableBackend: RestartableBackend }>({
-  restartableBackend: async ({}, use, testInfo) => {
-    test.skip(testInfo.project.name !== "codex", "codex-only regression");
-
+  restartableBackend: async ({}, use) => {
     const workDir = "/tmp/cydo-codex-history";
     const workerHome = `${workDir}/home`;
     const codexHome = `${workDir}/codex-home`;

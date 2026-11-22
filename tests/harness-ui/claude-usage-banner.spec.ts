@@ -16,12 +16,10 @@ test.use({
   },
 });
 
-test("sidebar account usage reflects pushed rate_limit_event headers", async ({
+test("sidebar account usage reflects pushed rate_limit_event headers", { tag: "@claude-only" }, async ({
   page,
   agentType,
 }) => {
-  test.skip(agentType !== "claude", "claude-only test");
-
   await enterSession(page);
 
   const timeout = responseTimeout(agentType);

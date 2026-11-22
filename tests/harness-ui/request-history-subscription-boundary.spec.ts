@@ -1,4 +1,4 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import { spawn } from "child_process";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
 

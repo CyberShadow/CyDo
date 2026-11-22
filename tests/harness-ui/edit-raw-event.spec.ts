@@ -1,4 +1,4 @@
-import { test as isolatedTest } from "@playwright/test";
+import { test as isolatedTest } from "../playwright-fixtures";
 import type { Locator } from "@playwright/test";
 import type { ChildProcess } from "child_process";
 import { spawn } from "child_process";

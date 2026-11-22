@@ -11,7 +11,7 @@
  * Agent-agnostic — runs only under the "claude" project to avoid redundant
  * execution.
  */
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import { spawn, execSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import { cpSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";

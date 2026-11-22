@@ -91,7 +91,7 @@ cd web && npm run fmt   # Run prettier on frontend sources
 - Split unrelated changes into separate commits instead of combining them under
   one message.
 
-Tests are Playwright e2e specs (`tests/e2e/`) that run against a mock LLM API server (`tests/mock-api/server.mjs`).
+Tests are Playwright e2e specs (`tests/harness-ui/`) that run against a mock LLM API server (`tests/mock-api/server.mjs`).
 
 ## Architecture
 

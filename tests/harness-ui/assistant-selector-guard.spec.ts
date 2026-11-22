@@ -1,9 +1,9 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../playwright-fixtures";
 
 test("e2e specs do not use raw assistant text-content selector", async () => {
-  const e2eDir = join(process.cwd(), "e2e");
+  const e2eDir = join(process.cwd(), "harness-ui");
   const files = readdirSync(e2eDir).filter(
     (name) =>
       name.endsWith(".spec.ts") && name !== "assistant-selector-guard.spec.ts",

@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
@@ -129,9 +129,7 @@ function windowFor(
 test(
   "Codex app-server startup is serialized per CODEX_HOME, not globally",
   { tag: "@codex-only" },
-  async ({}, testInfo) => {
-    test.skip(testInfo.project.name !== "codex", "codex-only regression");
-
+  async () => {
     const workDir = "/tmp/cydo-codex-app-server-startup-serialization";
     const workerHome = `${workDir}/home`;
     const logPath = `${workDir}/app-server-startups.jsonl`;
@@ -337,9 +335,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
 test(
   "Codex app-server startup timeout does not crash the backend",
   { tag: "@codex-only" },
-  async ({}, testInfo) => {
-    test.skip(testInfo.project.name !== "codex", "codex-only regression");
-
+  async () => {
     const workDir = "/tmp/cydo-codex-app-server-startup-timeout";
     const workerHome = `${workDir}/home`;
     const logPath = `${workDir}/app-server-startups.jsonl`;

@@ -1,4 +1,4 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import type { Page } from "@playwright/test";
 import { spawn } from "child_process";
 import { mkdirSync, cpSync, symlinkSync } from "fs";
@@ -19,7 +19,7 @@ type WorkerFixtures = {
  * .unknown-result-fields or "Unknown message type", since extra fields are
  * expected here.
  */
-const test = base.extend<{ agentType: string }, WorkerFixtures>({
+const test = base.extend<{}, WorkerFixtures>({
   backend: [
     async (
       {},
@@ -66,11 +66,6 @@ const test = base.extend<{ agentType: string }, WorkerFixtures>({
 
   baseURL: async ({ backend }, use) => {
     await use(backend.baseURL);
-  },
-
-  agentType: async ({}, use, testInfo) => {
-    const at = (testInfo.project.use as any).agentType ?? "claude";
-    await use(at);
   },
 
   page: async ({ page }, use) => {

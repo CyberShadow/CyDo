@@ -1,4 +1,4 @@
-import { test as base, expect } from "@playwright/test";
+import { expect } from "@playwright/test";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
@@ -13,7 +13,7 @@ import {
 import { join } from "path";
 import { writeTestConfig } from "./test-config";
 
-type AgentType = "claude" | "codex" | "copilot";
+import { test as base, type AgentType } from "../playwright-fixtures";
 
 export const defaultBackendDbPath = "/tmp/cydo-backend/data/cydo/cydo.db";
 
@@ -321,7 +321,6 @@ export async function undoThroughBridge(
 }
 
 type TestFixtures = {
-  agentType: AgentType;
   backend: {
     port: number;
     baseURL: string;
@@ -352,7 +351,7 @@ export const test = base.extend<TestFixtures>({
   cydoConfig: [undefined, { option: true }],
   auth: [{ mode: "disabled" }, { option: true }],
 
-  backend: async ({ backendEnv, auth, cydoConfig }, use, testInfo: TestInfo) => {
+  backend: async ({ backendEnv, auth, cydoConfig, validateAgentTags }, use, testInfo: TestInfo) => {
     const workDir = "/tmp/cydo-backend";
     const runtimeDir = `${workDir}/runtime`;
     mkdirSync(`${workDir}/data`, { recursive: true });
@@ -461,11 +460,6 @@ export const test = base.extend<TestFixtures>({
     await use(backend.baseURL);
   },
 
-  agentType: async ({}, use, testInfo) => {
-    const at = (testInfo.project.use as any).agentType ?? "claude";
-    await use(at);
-  },
-
   page: async ({ page }, use, testInfo: TestInfo) => {
     // page-level waits (waitForEvent and friends) share the assertion budget
     page.setDefaultTimeout(540_000);
@@ -524,31 +518,6 @@ export async function expectNoUnknownAgentData(page: Page) {
     `Unknown agent data rendered in DOM:\n${unknownData.join("\n---\n")}`,
   ).toEqual([]);
 }
-
-test.beforeEach(async ({}, testInfo) => {
-  // Tag-based agent gating. testInfo.tags preserves the leading "@" at runtime
-  // (it is stripped only in `playwright --list --reporter=json` output).
-  const agentType = testInfo.project.name;
-  const tags = testInfo.tags;
-
-  const onlyAgents = tags
-    .filter((t) => t.startsWith("@") && t.endsWith("-only"))
-    .map((t) => t.slice(1, -"-only".length));
-
-  if (onlyAgents.length > 0) {
-    test.skip(
-      !onlyAgents.includes(agentType),
-      `requires one of: ${onlyAgents.join(", ")}`,
-    );
-  }
-
-  for (const t of tags) {
-    if (t.startsWith("@no-")) {
-      const forbid = t.slice("@no-".length);
-      test.skip(agentType === forbid, `not on ${forbid}`);
-    }
-  }
-});
 
 /** Send SIGTERM to a backend process group and wait for it to exit. */
 export async function killBackend(proc: ChildProcess): Promise<void> {

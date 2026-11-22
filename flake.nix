@@ -608,7 +608,7 @@ EOF
 
               # ── CyDo workspace config ─────────────────────────────────
               mkdir -p /tmp/playwright-home/.config/cydo
-              cat ${./tests/e2e/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
+              cat ${./tests/harness-ui/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
               cat >> /tmp/playwright-home/.config/cydo/config.yaml <<'CYDO_CFG'
               default_agent: claude
               workspaces:
@@ -809,6 +809,7 @@ EOF
             name,
             testMatch,
             agentType,
+            kind,
             claudeBin ? null,
             extraNativeBuildInputs ? [],
             profile ? false,
@@ -825,12 +826,13 @@ EOF
               codex
               git
               sqlite
-            ] ++ lib.optional (lib.hasPrefix "e2e/auth.spec.ts:" testMatch) pkgs.which
+            ] ++ lib.optional (lib.hasPrefix "harness-ui/auth.spec.ts:" testMatch) pkgs.which
               ++ extraNativeBuildInputs;
 
             FONTCONFIG_FILE = pkgs.makeFontsConf {
               fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
             };
+            CYDO_TEST_AGENT = agentType;
             HOME = "/tmp/playwright-home";
             CYDO_EXPORT_CDN_FIXTURES = "${exportCdnFixtures}";
             CYDO_EXPORT_CDN_EXPECTED_MANIFEST = "${exportCdnFixtures}/manifest.json";
@@ -907,10 +909,10 @@ EOF
               export MOCK_ANTHROPIC_CAPTURE=/tmp/mock-anthropic-requests.ndjson
               rm -f "$MOCK_ANTHROPIC_CAPTURE"
               ${lib.optionalString (
-                lib.hasPrefix "e2e/model-effort-reaches-api.spec.ts:" testMatch
+                lib.hasPrefix "harness-ui/model-effort-reaches-api.spec.ts:" testMatch
                 || (agentType == "codex" && (
-                  lib.hasPrefix "e2e/continuation.spec.ts:" testMatch
-                  || lib.hasPrefix "e2e/resume.spec.ts:" testMatch))
+                  lib.hasPrefix "harness-ui/continuation.spec.ts:" testMatch
+                  || lib.hasPrefix "harness-ui/resume.spec.ts:" testMatch))
               ) ''
               export MOCK_OPENAI_CAPTURE=/tmp/mock-openai-requests.ndjson
               rm -f "$MOCK_OPENAI_CAPTURE"
@@ -969,14 +971,14 @@ EOF
               ''}
 
               mkdir -p /tmp/playwright-home/.config/cydo
-              cat ${./tests/e2e/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
+              cat ${./tests/harness-ui/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
               cat >> /tmp/playwright-home/.config/cydo/config.yaml <<CYDO_CFG
               default_agent: ${agentType}
               log_level: trace
               workspaces:
                 local:
                   root: /tmp/cydo-test-workspace
-              ${lib.optionalString (lib.hasPrefix "e2e/model-effort-reaches-api.spec.ts:" testMatch) ''
+              ${lib.optionalString (lib.hasPrefix "harness-ui/model-effort-reaches-api.spec.ts:" testMatch) ''
               agents:
                 codex:
                   model_aliases:
@@ -991,8 +993,8 @@ EOF
 
               export CYDO_BIN="${cydoTest}/bin/cydo"
               ${lib.optionalString (agentType == "codex" && (
-                  lib.hasPrefix "e2e/codex-compaction.spec.ts:" testMatch
-                  || lib.hasPrefix "e2e/undo-codex-compaction.spec.ts:" testMatch)) ''
+                  lib.hasPrefix "harness-ui/codex-compaction.spec.ts:" testMatch
+                  || lib.hasPrefix "harness-ui/undo-codex-compaction.spec.ts:" testMatch)) ''
               export CYDO_CODEX_COMPACT_LIMIT=10000
               ''}
 
@@ -1004,7 +1006,7 @@ EOF
               chmod +x /tmp/tests/title-one-shot-env-wrapper.sh
               cd /tmp/tests
               ${pkgs.time}/bin/time -o /tmp/cell-time.txt -f '%M' \
-                playwright test ${testMatch} --workers=1 || TEST_RESULT=$?
+                playwright test ${lib.escapeShellArg testMatch} --project=${kind} --workers=1 || TEST_RESULT=$?
 
               kill $MOCK_PID 2>/dev/null || true
               wait $MOCK_PID 2>/dev/null || true
@@ -1080,8 +1082,11 @@ EOF
           testListingSrc = lib.fileset.toSource {
             root = ./tests;
             fileset = lib.fileset.unions [
-              ./tests/e2e
+              ./tests/harness-ui
+              ./tests/ui
               ./tests/failure
+              ./tests/playwright-fixtures.ts
+              ./tests/check-test-root.ts
               ./tests/playwright.config.ts
             ];
           };
@@ -1095,24 +1100,65 @@ EOF
             buildPhase = ''
               HOME=/tmp/pw-home
               mkdir -p $HOME
-              playwright test --list --reporter=json > manifest.json 2>/dev/null || true
+              playwright test --list --reporter=json,./check-test-root.ts > manifest.json || {
+                status=$?
+                cat manifest.json >&2
+                exit "$status"
+              }
+              if [ ! -f test-root-errors ]; then
+                echo "Playwright fixture check did not report a result" >&2
+                exit 1
+              fi
+              if [ -s test-root-errors ]; then
+                cat test-root-errors >&2
+                exit 1
+              fi
             '';
             installPhase = ''
               cp manifest.json $out
             '';
           };
 
-          manifest = builtins.fromJSON (builtins.readFile testManifest);
+          manifest =
+            let report = builtins.fromJSON (builtins.readFile testManifest);
+            in
+            assert lib.assertMsg (report.errors == [])
+              "Playwright manifest contains errors: ${builtins.toJSON report.errors}";
+            report;
 
-          # Flatten suites → list of { file, line, title, projectName, tags }
+          allAgents = [ "claude" "codex" "copilot" ];
+          defaultTestAgent = "claude";
+          kinds = {
+            harness    = { runner = "node";       agents = allAgents; };
+            backend    = { runner = "node";       agents = [ defaultTestAgent ]; };
+            harness-ui = { runner = "playwright"; agents = allAgents; };
+            ui         = { runner = "playwright"; agents = [ defaultTestAgent ]; };
+            failure    = { runner = "playwright"; agents = [ "failure" ]; };
+          };
+
+          testFiles = builtins.filter
+            (file:
+              let name = lib.toLower (builtins.baseNameOf file);
+              in lib.hasInfix ".spec." name || lib.hasInfix ".test." name)
+            (map (path: lib.removePrefix "${toString ./tests}/" (toString path))
+              (lib.filesystem.listFilesRecursive ./tests));
+          validateTestFile = file:
+            let
+              kind = builtins.head (lib.splitString "/" file);
+              suffix = if kinds.${kind}.runner == "node" then ".test.ts" else ".spec.ts";
+            in
+            assert lib.assertMsg (builtins.hasAttr kind kinds)
+              "Test file tests/${file} is outside a test kind directory";
+            assert lib.assertMsg (lib.hasSuffix suffix file)
+              "Test file tests/${file} must end in ${suffix}";
+            lib.assertMsg (kinds.${kind}.runner != "node")
+              "Test file tests/${file} belongs to kind ${kind}, which has no runner yet";
+
           flattenSuites = lib.concatMap (suite:
             lib.concatMap (spec:
-              map (t: {
-                file = spec.file;
-                line = spec.line;
-                title = spec.title;
-                projectName = t.projectName;
-                tags = spec.tags;
+              map (test: {
+                inherit (spec) file line title tags;
+                kind = test.projectName;
               }) spec.tests
             ) (suite.specs or [])
             ++ flattenSuites (suite.suites or [])
@@ -1126,70 +1172,54 @@ EOF
               "Flattened ${toString (builtins.length flattened)} Playwright tests, but the manifest lists ${toString manifestCount}";
             flattened;
 
-          projectConfig = {
+          agentConfig = {
             claude  = { agentType = "claude"; claudeBin = null; extraNativeBuildInputs = []; };
             codex   = { agentType = "codex";  claudeBin = null; extraNativeBuildInputs = []; };
             copilot = { agentType = "copilot"; claudeBin = null; extraNativeBuildInputs = [ copilotForTests ]; };
             failure = { agentType = "claude"; claudeBin = "fail-claude"; extraNativeBuildInputs = []; };
           };
 
-          specStem = file: lib.removeSuffix ".spec.ts" file;
-
-          testAttrName = t:
-            "e2e-${t.projectName}-${specStem t.file}-L${toString t.line}";
-
-          # Map each project to the agent it exercises.
-          projectAgent = projectName: projectConfig.${projectName}.agentType;
-
-          # A cell is kept iff its project's agent satisfies the spec's tags.
-          # Tag forms recognized (@ prefix already stripped in JSON):
-          #   "<agent>-only"  → cell kept only if projectAgent == <agent>
-          #   "no-<agent>"    → cell pruned if projectAgent == <agent>
-          # Other tags are ignored.
-          matchesProject = t:
+          cellsForKind = kind: { agents, ... }:
             let
-              onlyAgents = map (lib.removeSuffix "-only")
-                (builtins.filter (s: lib.hasSuffix "-only" s) t.tags);
-              forbidAgents = map (lib.removePrefix "no-")
-                (builtins.filter (s: lib.hasPrefix "no-" s) t.tags);
-              agent = projectAgent t.projectName;
+              tests = builtins.filter (test: test.kind == kind) allTests;
+              scheduled = lib.concatMap (test:
+                let
+                  onlyAgents = map (lib.removeSuffix "-only")
+                    (builtins.filter (lib.hasSuffix "-only") test.tags);
+                  excludedAgents = map (lib.removePrefix "no-")
+                    (builtins.filter (lib.hasPrefix "no-") test.tags);
+                  tagAgents = onlyAgents ++ excludedAgents;
+                  unknownAgents = lib.subtractLists allAgents tagAgents;
+                  label = "tests/${test.file}:${toString test.line} (${test.title})";
+                  matchingAgents = builtins.filter (agent:
+                    let actualAgent = agentConfig.${agent}.agentType;
+                    in (onlyAgents == [] || builtins.elem actualAgent onlyAgents)
+                      && !(builtins.elem actualAgent excludedAgents)
+                  ) agents;
+                in
+                assert lib.assertMsg (unknownAgents == [])
+                  "Unknown agent(s) in tags on ${label}: ${lib.concatStringsSep ", " unknownAgents}";
+                assert lib.assertMsg (agents != [ defaultTestAgent ] || tagAgents == [])
+                  "Agent tags are forbidden on ${kind} test ${label}";
+                map (agent: { inherit test agent; }) matchingAgents
+              ) tests;
+              cells = lib.listToAttrs (map ({ test, agent }:
+                let
+                  stem = lib.removeSuffix ".spec.ts" (lib.removePrefix "${kind}/" test.file);
+                  name = "${kind}-${agent}-${stem}-L${toString test.line}";
+                in lib.nameValuePair "e2e-${name}" (mkIntegrationTest ({
+                  inherit name kind;
+                  testMatch = "${test.file}:${toString test.line}";
+                } // agentConfig.${agent}))
+              ) scheduled);
             in
-              (onlyAgents == [] || builtins.elem agent onlyAgents)
-              && !(builtins.elem agent forbidAgents);
+            assert lib.assertMsg (builtins.length (builtins.attrNames cells) == builtins.length scheduled)
+              "Duplicate cell names for ${kind} tests after filtering by agent tags";
+            cells;
 
-          # Drift guard: fail at eval time if any tag names an unknown agent.
-          knownAgents = [ "claude" "codex" "copilot" ];
-          allTagAgents = lib.unique (lib.concatMap (t:
-            (map (lib.removeSuffix "-only")
-                 (builtins.filter (s: lib.hasSuffix "-only" s) t.tags))
-            ++ (map (lib.removePrefix "no-")
-                 (builtins.filter (s: lib.hasPrefix "no-" s) t.tags))
-          ) allTests);
-          unknownTagAgents = lib.subtractLists knownAgents allTagAgents;
-          assertNoUnknownAgents = lib.assertMsg (unknownTagAgents == [])
-            "Unknown agent(s) in test tags: ${lib.concatStringsSep ", " unknownTagAgents}";
-
-          prunedTests = assert assertNoUnknownAgents;
-            builtins.filter matchesProject allTests;
-
-          testCells = lib.listToAttrs (map (t:
-            let
-              cfg = projectConfig.${t.projectName};
-            in lib.nameValuePair (testAttrName t) (mkIntegrationTest {
-              name = "${t.projectName}-${specStem t.file}-L${toString t.line}";
-              # t.file is relative to the default testDir (./e2e).
-              # Prepend "e2e/" then normalize away any "e2e/../" prefix.
-              testMatch =
-                let raw = "e2e/${t.file}:${toString t.line}";
-                    normalized = builtins.replaceStrings ["e2e/../"] [""] raw;
-                in "${normalized} --project=${t.projectName}";
-              inherit (cfg) agentType claudeBin extraNativeBuildInputs;
-            })
-          ) prunedTests);
           testChecks =
-            assert lib.assertMsg (builtins.length (builtins.attrNames testCells) == builtins.length prunedTests)
-              "Playwright tests have duplicate cell names after filtering manifest entries by agent tags";
-            testCells;
+            assert lib.all validateTestFile testFiles;
+            lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind kinds);
         in
         pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ({
           vm-memory-limits = import ./tests/vm/memory-limits.nix {

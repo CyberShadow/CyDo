@@ -15,7 +15,7 @@
  *
  * Each test runs under the Playwright project for the native history it creates.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../playwright-fixtures";
 import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import { randomUUID } from "node:crypto";

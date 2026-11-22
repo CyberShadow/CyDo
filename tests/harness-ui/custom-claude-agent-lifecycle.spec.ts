@@ -1,4 +1,4 @@
-import { test as base } from "@playwright/test";
+import { test as base } from "../playwright-fixtures";
 import { spawn, execFileSync, spawnSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import {

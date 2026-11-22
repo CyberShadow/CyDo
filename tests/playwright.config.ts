@@ -1,7 +1,7 @@
 import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
-  testDir: "./e2e",
+  testMatch: "**/*.spec.ts",
   // The test timeout is a hang detector, not a performance expectation: many
   // check derivations run concurrently (nix max-jobs), so wall-clock budgets
   // sized for an idle machine turn correctness tests into de facto
@@ -34,22 +34,8 @@ export default defineConfig({
     },
   },
   projects: [
-    {
-      name: "claude",
-      use: { agentType: "claude" } as any,
-    },
-    {
-      name: "codex",
-      use: { agentType: "codex" } as any,
-    },
-    {
-      name: "copilot",
-      use: { agentType: "copilot" } as any,
-    },
-    {
-      name: "failure",
-      testDir: "./failure",
-      use: { agentType: "claude" } as any,
-    },
+    { name: "harness-ui", testDir: "./harness-ui" },
+    { name: "ui", testDir: "./ui" },
+    { name: "failure", testDir: "./failure" },
   ],
 });

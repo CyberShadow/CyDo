@@ -1,9 +1,9 @@
-import { test as base } from "@playwright/test";
+import { test as base } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import { mkdirSync, symlinkSync } from "fs";
 import { join } from "path";
-import { writeTestConfig } from "../e2e/test-config";
+import { writeTestConfig } from "../harness-ui/test-config";
 
 type WorkerFixtures = {
   backend: { baseURL: string };

@@ -1,4 +1,4 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import { mkdirSync, cpSync, symlinkSync, writeFileSync } from "fs";

@@ -1,4 +1,4 @@
-import { test as base } from "@playwright/test";
+import { test as base } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
@@ -69,7 +69,7 @@ const test = base.extend<WorkerFixtures>({
       {},
       use: (value: WorkerFixtures["backend"]) => Promise<void>,
     ) => {
-      const workDir = "/tmp/cydo-sandbox-env-djinja";
+      const workDir = "/tmp/cydo-two-agents-one-driver";
       const workerHome = `${workDir}/home`;
 
       rmSync(workDir, { recursive: true, force: true });
@@ -79,13 +79,18 @@ const test = base.extend<WorkerFixtures>({
       writeTestConfig(
         `${workerHome}/.config/cydo/config.yaml`,
         [
-          "default_agent: claude",
+          "default_agent: work-claude",
           "agents:",
-          "  claude:",
+          "  work-claude:",
           "    driver: claude",
           "    sandbox:",
           "      env:",
-          '        CYDO_TEST_TITLE: "secret-{{ env.CYDO_TEST_SECRET_SOURCE }}"',
+          '        CYDO_TEST_TITLE: "Work Title"',
+          "  personal-claude:",
+          "    driver: claude",
+          "    sandbox:",
+          "      env:",
+          '        CYDO_TEST_TITLE: "Personal Title"',
           "workspaces:",
           "  local:",
           "    root: /tmp/cydo-test-workspace",
@@ -111,7 +116,9 @@ const test = base.extend<WorkerFixtures>({
           HOME: workerHome,
           CYDO_CLAUDE_BIN: wrapperPath,
           CYDO_REAL_CLAUDE_BIN: realClaudeBin,
-          CYDO_TEST_SECRET_SOURCE: "42",
+          HTTPS_PROXY: "",
+          https_proxy: "",
+          NODE_TLS_REJECT_UNAUTHORIZED: "",
           XDG_DATA_HOME: `${workDir}/data`,
         },
         stdio: ["ignore", "inherit", "inherit"],
@@ -137,56 +144,87 @@ const test = base.extend<WorkerFixtures>({
   ],
 });
 
-test("agents[*].sandbox.env values render Djinja env templates", async ({
+test("two agents sharing a driver get separate sandbox envs", async ({
   backend,
 }) => {
   const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);
   await waitForOpen(ws);
 
-  const createdPromise = waitForMessage(
+  async function createTask(agentName: string): Promise<number> {
+    const created = waitForMessage(
+      ws,
+      (d) => d.type === "task_created" && typeof d.tid === "number",
+      540_000,
+    );
+    ws.send(
+      JSON.stringify({
+        type: "create_task",
+        workspace: "local",
+        project_path: "/tmp/cydo-test-workspace",
+        entry_point: "agentic",
+        agent_name: agentName,
+        correlation_id: `two-agents-${agentName}`,
+      }),
+    );
+    return (await created).tid;
+  }
+
+  const tidWork = await createTask("work-claude");
+  const tidPersonal = await createTask("personal-claude");
+
+  for (const tid of [tidWork, tidPersonal]) {
+    const end = waitForMessage(
+      ws,
+      (d) => d.type === "task_history_end" && d.tid === tid,
+      540_000,
+    );
+    ws.send(JSON.stringify({ type: "request_history", tid }));
+    await end;
+  }
+
+  const titleWork = waitForMessage(
     ws,
-    (data) => data.type === "task_created" && typeof data.tid === "number",
+    (d) =>
+      d.type === "title_update" && d.tid === tidWork && d.title === "Work Title",
     540_000,
   );
-  ws.send(
-    JSON.stringify({
-      type: "create_task",
-      workspace: "local",
-      project_path: "/tmp/cydo-test-workspace",
-      entry_point: "agentic",
-      correlation_id: "sandbox-env-djinja",
-    }),
-  );
-
-  const created = await createdPromise;
-  const tid = created.tid as number;
-
-  const historyEndPromise = waitForMessage(
+  const titlePersonal = waitForMessage(
     ws,
-    (data) => data.type === "task_history_end" && data.tid === tid,
+    (d) =>
+      d.type === "title_update" &&
+      d.tid === tidPersonal &&
+      d.title === "Personal Title",
     540_000,
   );
-  ws.send(JSON.stringify({ type: "request_history", tid }));
-  await historyEndPromise;
-
-  const titlePromise = waitForMessage(
+  const resultWork = waitForMessage(
     ws,
-    (data) =>
-      data.type === "title_update" &&
-      data.tid === tid &&
-      data.title === "secret-42",
+    (d) =>
+      d.tid === tidWork &&
+      d.event?.type === "turn/result" &&
+      d.event?.subtype === "success",
+    540_000,
+  );
+  const resultPersonal = waitForMessage(
+    ws,
+    (d) =>
+      d.tid === tidPersonal &&
+      d.event?.type === "turn/result" &&
+      d.event?.subtype === "success",
     540_000,
   );
 
-  ws.send(
-    JSON.stringify({
-      type: "message",
-      correlation_id: randomUUID(),
-      tid,
-      content: [{ type: "text", text: 'Please reply with "done"' }],
-    }),
-  );
+  for (const tid of [tidWork, tidPersonal]) {
+    ws.send(
+      JSON.stringify({
+        type: "message",
+        correlation_id: randomUUID(),
+        tid,
+        content: [{ type: "text", text: 'Please reply with "done"' }],
+      }),
+    );
+  }
 
-  await titlePromise;
+  await Promise.all([titleWork, titlePersonal, resultWork, resultPersonal]);
+
   ws.close();
 });

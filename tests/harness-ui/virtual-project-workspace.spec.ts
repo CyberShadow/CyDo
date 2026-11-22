@@ -11,7 +11,7 @@
  * conventions) so the test controls its own HOME directory and data files,
  * independent of the worker-scoped backend fixture.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../playwright-fixtures";
 import { spawn, execFileSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";

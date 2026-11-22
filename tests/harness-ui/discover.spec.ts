@@ -8,7 +8,7 @@
  * All four tests are agent-type-agnostic and run only under the "claude"
  * project to avoid redundant execution.
  */
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../playwright-fixtures";
 import { spawn, spawnSync, execFileSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import {

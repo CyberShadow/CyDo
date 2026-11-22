@@ -1,4 +1,4 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "../playwright-fixtures";
 import type { Page } from "@playwright/test";
 import { spawn } from "child_process";
 import type { ChildProcess, SpawnOptions } from "child_process";
