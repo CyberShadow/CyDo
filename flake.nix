@@ -1073,7 +1073,7 @@ EOF
           manifest = builtins.fromJSON (builtins.readFile testManifest);
 
           # Flatten suites → list of { file, line, title, projectName, tags }
-          allTests = lib.concatMap (suite:
+          flattenSuites = lib.concatMap (suite:
             lib.concatMap (spec:
               map (t: {
                 file = spec.file;
@@ -1082,8 +1082,17 @@ EOF
                 projectName = t.projectName;
                 tags = spec.tags;
               }) spec.tests
-            ) suite.specs
-          ) manifest.suites;
+            ) (suite.specs or [])
+            ++ flattenSuites (suite.suites or [])
+          );
+          allTests =
+            let
+              flattened = flattenSuites manifest.suites;
+              manifestCount = with manifest.stats; expected + skipped + unexpected + flaky;
+            in
+            assert lib.assertMsg (builtins.length flattened == manifestCount)
+              "Flattened ${toString (builtins.length flattened)} Playwright tests, but the manifest lists ${toString manifestCount}";
+            flattened;
 
           projectConfig = {
             claude  = { agentType = "claude"; claudeBin = null; extraNativeBuildInputs = []; };
@@ -1131,7 +1140,7 @@ EOF
           prunedTests = assert assertNoUnknownAgents;
             builtins.filter matchesProject allTests;
 
-          testChecks = lib.listToAttrs (map (t:
+          testCells = lib.listToAttrs (map (t:
             let
               cfg = projectConfig.${t.projectName};
             in lib.nameValuePair (testAttrName t) (mkIntegrationTest {
@@ -1145,6 +1154,10 @@ EOF
               inherit (cfg) agentType claudeBin extraNativeBuildInputs;
             })
           ) prunedTests);
+          testChecks =
+            assert lib.assertMsg (builtins.length (builtins.attrNames testCells) == builtins.length prunedTests)
+              "Playwright tests have duplicate cell names after filtering manifest entries by agent tags";
+            testCells;
         in
         pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ({
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
