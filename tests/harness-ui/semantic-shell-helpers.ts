@@ -39,3 +39,18 @@ export async function expectExpandedResultContent(
     expect(await semanticContent.isVisible()).toBe(true);
   }).toPass({ timeout });
 }
+
+export async function expectExpandedRawResultText(
+  toolCall: Locator,
+  expected: string | RegExp,
+  timeout: number,
+) {
+  const resultHeader = toolCall.locator(".tool-result-header");
+  const resultContainer = toolCall.locator(".tool-result-container");
+  const rawResult = toolCall.locator(".tool-result").first();
+  await expect(async () => {
+    await expandResultIfHidden(resultHeader);
+    expect(await resultContainer.isVisible()).toBe(true);
+    expect((await rawResult.allTextContents()).join("")).toMatch(expected);
+  }).toPass({ timeout });
+}

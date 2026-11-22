@@ -6,6 +6,7 @@ import {
   copyFileSync,
   mkdtempSync,
   readFileSync,
+  unlinkSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -501,4 +502,31 @@ export async function installExportCdnRoutes(
   });
 
   return state;
+}
+
+export function deleteExport(outputPath: string): void {
+  try {
+    unlinkSync(outputPath);
+  } catch {
+    // The exporter may have failed before creating its output.
+  }
+}
+
+export function exportHtml(tid: string, outputPath: string): void {
+  const result = spawnSync(
+    process.env.CYDO_BIN!,
+    ["export-html", tid, "--output", outputPath],
+    {
+      env: {
+        ...process.env,
+        XDG_DATA_HOME: "/tmp/cydo-backend/data",
+      },
+      encoding: "utf8",
+    },
+  );
+  if (result.status !== 0) {
+    throw new Error(
+      `cydo export-html failed (status ${result.status}):\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+  }
 }

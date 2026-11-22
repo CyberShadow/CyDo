@@ -832,11 +832,15 @@ EOF
           extraSpecInputs = {
             "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
             "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
-            "harness-ui/export-cdn-fixtures.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
-            "harness-ui/export-html.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
-            "harness-ui/shell-parser-assets.spec.ts" = [ "harness-ui/export-cdn-fixtures.ts" ];
             "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
             "ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
+            "harness-ui/export-html.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
+            "ui/export-cdn-fixtures.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
+            "ui/export-html.spec.ts" = [
+              "ui/export-cdn-fixtures.ts"
+              "harness-ui/semantic-shell-helpers.ts"
+            ];
+            "ui/shell-parser-assets.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
             "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
             "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
             "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];

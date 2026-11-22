@@ -233,7 +233,6 @@ function actionFor(
 
 test(
   "reads generated export CDN fixture records",
-  { tag: "@claude-only" },
   () => {
     const fixtures = readExportCdnFixtures();
 
@@ -248,7 +247,6 @@ test(
 
 test(
   "routes known URLs by exact URL, host, and default policy in request order",
-  { tag: "@claude-only" },
   async ({ page }) => {
     const fixtures = readExportCdnFixtures();
     const { defaultFulfill, hostAbort, urlTamper } =
@@ -293,7 +291,6 @@ test(
 
 test(
   "fulfills JavaScript and WASM fixtures with their response headers",
-  { tag: "@claude-only" },
   async ({ page }) => {
     const fixtures = readExportCdnFixtures();
     const javascript = requireFixture(
@@ -334,7 +331,6 @@ test(
 
 test(
   "tampers a copied fixture response and records its changed integrity",
-  { tag: "@claude-only" },
   async ({ page }) => {
     const fixtures = readExportCdnFixtures();
     const fixture = requireFixture(
@@ -370,7 +366,6 @@ test(
 
 test(
   "aborts and separately records unknown HTTPS requests",
-  { tag: "@claude-only" },
   async ({ page }) => {
     const fixtures = readExportCdnFixtures();
     const unknownUrl = new URL(
@@ -394,7 +389,6 @@ test(
 
 test(
   "rejects a missing host URL when another host still references its fixture file",
-  { tag: "@claude-only" },
   () => {
     expectRejectedManifest((urls) => {
       const entries = Object.entries(urls);
@@ -422,7 +416,6 @@ test(
 
 test(
   "rejects a sorted orphan URL that reuses a valid fixture record",
-  { tag: "@claude-only" },
   () => {
     expectRejectedManifest((urls) => {
       const source = Object.entries(urls)[0];

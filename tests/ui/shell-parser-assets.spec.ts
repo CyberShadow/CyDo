@@ -8,9 +8,6 @@ import { readExportCdnFixtures } from "./export-cdn-fixtures";
 
 test(
   "normal packaged app loads and parses its local shell parser assets",
-  {
-    tag: "@claude-only",
-  },
   async ({ page }) => {
     const fixtures = readExportCdnFixtures();
     const requests: string[] = [];
