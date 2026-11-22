@@ -780,6 +780,14 @@ EOF
 
         in
         let
+          playwrightForE2e = pkgs.playwright-test.overrideAttrs (old: {
+            postInstall = (old.postInstall or "") + ''
+              substituteInPlace "$out/bin/playwright" \
+                --replace-fail " $out/lib/node_modules/@playwright/test/cli.js " \
+                               " --max-semi-space-size=1 $out/lib/node_modules/@playwright/test/cli.js "
+            '';
+          });
+
           mkIntegrationTest = {
             name,
             testMatch,
@@ -792,7 +800,7 @@ EOF
             src = ./tests;
 
             nativeBuildInputs = with pkgs; [
-              playwright-test
+              playwrightForE2e
               nodejs_22
               curl
               claude-code
