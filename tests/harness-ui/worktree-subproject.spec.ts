@@ -1,4 +1,4 @@
-import { test, expect } from "../playwright-fixtures";
+import { test, expect, type AgentType } from "../playwright-fixtures";
 import { spawn, execFileSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
@@ -81,7 +81,11 @@ function initGitRepo(dir: string): void {
   execFileSync("git", ["-C", dir, "config", "user.name", "Test"]);
 }
 
-function setupMonorepo(workerHome: string, wsRoot: string): {
+function setupMonorepo(
+  workerHome: string,
+  wsRoot: string,
+  agentType: AgentType,
+): {
   repoDir: string;
   projectDir: string;
 } {
@@ -99,6 +103,7 @@ function setupMonorepo(workerHome: string, wsRoot: string): {
   writeTestConfig(
     `${workerHome}/.config/cydo/config.yaml`,
     [
+      `default_agent: ${agentType}`,
       "workspaces:",
       "  mono:",
       `    root: ${wsRoot}`,
@@ -140,14 +145,13 @@ function mangleClaudePath(path: string): string {
 test(
   "worktree task starts in the selected subproject inside a monorepo",
   { tag: "@claude-only" },
-  async ({ page }, testInfo) => {
-
+  async ({ page, agentType }) => {
     const { workDir, workerHome } = createWorkDir("worktree-subproject");
     const wsRoot = "/tmp/cydo-worktree-subproject";
     const claudeDir =
       process.env.CLAUDE_CONFIG_DIR || `${process.env.HOME || "/tmp"}/.claude`;
 
-    const { repoDir, projectDir } = setupMonorepo(workerHome, wsRoot);
+    const { repoDir, projectDir } = setupMonorepo(workerHome, wsRoot, agentType);
 
     const taskCreatedEvents: Array<{
       tid: number;
@@ -237,11 +241,10 @@ test(
 test(
   "blank task sandbox allows writes at the monorepo root",
   { tag: "@claude-only" },
-  async ({ page }, testInfo) => {
-
+  async ({ page, agentType }) => {
     const { workDir, workerHome } = createWorkDir("sandbox-subproject");
     const wsRoot = "/tmp/cydo-sandbox-subproject";
-    const { repoDir } = setupMonorepo(workerHome, wsRoot);
+    const { repoDir } = setupMonorepo(workerHome, wsRoot, agentType);
     const repoRootFile = `${repoDir}/repo-root-write.txt`;
 
     const proc = spawnBackend(workDir, workerHome);
