@@ -229,6 +229,7 @@ test(
   },
 );
 
+// Claude-only: exercises manual backgrounding of an active Claude Bash call.
 test(
   "a foreground Bash call can move to the background while it runs",
   { tag: "@claude-only" },
@@ -292,6 +293,7 @@ test(
   },
 );
 
+// Claude-only: exercises Claude's detached Bash lifecycle events.
 test(
   "a detached command shows its lifecycle on the Bash header",
   { tag: "@claude-only" },

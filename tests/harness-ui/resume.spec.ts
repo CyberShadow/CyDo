@@ -1031,6 +1031,7 @@ test("resumed waiting parent can create a sub-task after batch delivery", { tag:
 
 const rejectedSteerTest = test.extend({ relaySteer: true });
 
+// Codex-only: the relay rejects Codex's native turn/steer request.
 rejectedSteerTest(
   "restores the composer and waits for a manual resend after reload",
   { tag: "@codex-only" },

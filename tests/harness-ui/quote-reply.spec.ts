@@ -6,6 +6,7 @@ import {
   test,
 } from "./fixtures";
 
+// Default-agent coverage in the legacy master matrix.
 test(
   "quote-reply preserves the assistant's original Markdown",
   { tag: "@claude-only" },

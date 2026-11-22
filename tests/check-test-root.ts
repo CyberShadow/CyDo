@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import type { FullConfig, Reporter, Suite, TestCase } from "@playwright/test/reporter";
 import { test as root } from "./playwright-fixtures";
 
@@ -29,9 +29,23 @@ export default class CheckTestRoot implements Reporter {
     const types = root as unknown as Record<symbol, { fixtures?: unknown }>;
     const rootFixtures = symbol && fixtureGroups(types[symbol]?.fixtures)?.at(-1);
     const violations = new Set<string>();
+    const sourceLines = new Map<string, string[]>();
 
     for (const test of suite.allTests()) {
-      const location = `${test.location.file}:${test.location.line}`;
+      const { file, line } = test.location;
+      const location = `${file}:${line}`;
+      if (test.parent.project()?.name === "harness-ui" &&
+          test.tags.some((tag) => /^@(?:(?:claude|codex|copilot)-only|no-(?:claude|codex|copilot))$/.test(tag))) {
+        let lines = sourceLines.get(file);
+        if (!lines) {
+          lines = readFileSync(file, "utf8").split("\n");
+          sourceLines.set(file, lines);
+        }
+        if (!/^\s*\/\/\s*\S/.test(lines[line - 2] ?? "")) {
+          violations.add(`${location} capability tag requires a reason comment immediately above the test`);
+        }
+      }
+
       const type = (test as TestCase & { _testType?: { fixtures?: unknown } })._testType;
       const groups = fixtureGroups(type?.fixtures);
       const localGroups: FixtureGroup[] = [];

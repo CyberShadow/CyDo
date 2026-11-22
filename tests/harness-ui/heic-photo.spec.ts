@@ -9,6 +9,7 @@ import {
   sendMessage,
 } from "./fixtures";
 
+// Claude-only: checks the Anthropic image payload and native history replay.
 test(
   "send a picked HEIC photo as JPEG and restore it after reload",
   { tag: "@claude-only" },

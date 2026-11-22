@@ -161,7 +161,8 @@ whether it checks how CyDo drives agents.
 | Planned browserless Node runner | `tests/harness/` | `tests/backend/` |
 
 `ui` and `backend` tests never name an agent. State the reason for each
-capability tag in `harness-ui` or `harness`. Presentation variants belong in
+capability tag in `harness-ui` or `harness` in a line comment immediately
+above the test. Presentation variants belong in
 Vitest on a recorded fixture. Process-failure tests live in `tests/failure/`.
 
 All Playwright specs and custom fixtures derive from the `test` exported by

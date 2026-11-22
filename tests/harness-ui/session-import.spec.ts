@@ -538,6 +538,7 @@ test(
   },
 );
 
+// Copilot-only: imports a native Copilot session from its session-state directory.
 test(
   "a standalone Copilot session is offered for import in its project",
   { tag: "@copilot-only" },
@@ -619,6 +620,7 @@ workspaces:
   },
 );
 
+// Codex-only: imports a native Codex session from its rollout history.
 test("standalone Codex session appears under its project with its title and can be imported", {
   tag: "@codex-only",
 }, async ({ page }) => {

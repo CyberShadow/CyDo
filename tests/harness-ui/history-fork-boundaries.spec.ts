@@ -286,6 +286,7 @@ test(
   },
 );
 
+// Codex-only: exercises native Codex stopped-source fork capabilities.
 test(
   "stopped Codex fork withdraws and restores the source fork capability",
   { tag: "@codex-only" },

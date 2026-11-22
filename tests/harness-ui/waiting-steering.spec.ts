@@ -10,6 +10,7 @@ import {
   sendMessage,
 } from "./fixtures";
 
+// Copilot excluded: the blocked-turn steering receipt scenario covers Claude and Codex.
 test(
   "steering preserves waiting during Task",
   { tag: "@no-copilot" },
@@ -29,6 +30,7 @@ test(
   },
 );
 
+// Copilot excluded: the blocked-turn steering receipt scenario covers Claude and Codex.
 test(
   "steering preserves waiting during Ask",
   { tag: "@no-copilot" },

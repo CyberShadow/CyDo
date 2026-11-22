@@ -136,6 +136,7 @@ async function expectLoginPwaAssets(page: Page) {
   }
 }
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "login returns to the requested project and sets a Strict HTTP-only cookie",
   claudeOnly,
@@ -184,6 +185,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordWebSocketTest(
   "a visitor without a session cannot open a WebSocket",
   claudeOnly,
@@ -195,6 +197,7 @@ passwordWebSocketTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "a same-site page on another origin cannot open an authenticated WebSocket",
   claudeOnly,
@@ -220,6 +223,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "login displays an error when the peer's attempt budget is exhausted",
   claudeOnly,
@@ -243,6 +247,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 lockedTest(
   "locked startup allows launcher login and enables password login after passwd",
   claudeOnly,
@@ -292,6 +297,7 @@ lockedTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 disabledTest(
   "explicit opt-out opens the app without a session",
   claudeOnly,
@@ -304,6 +310,7 @@ disabledTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "Log out revokes the current session",
   claudeOnly,
@@ -327,6 +334,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "Log out everywhere signs out a second browser and preserves its return path",
   claudeOnly,
@@ -366,6 +374,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "changing the password signs out the open app and replaces the login password",
   claudeOnly,
@@ -387,6 +396,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "a launcher login link sets a Strict cookie on redirect and works only once",
   claudeOnly,
@@ -411,6 +421,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "Sessions revokes another browser while keeping this device signed in",
   claudeOnly,
@@ -473,6 +484,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "the welcome account menu supports keyboard navigation and dismissal on mobile",
   claudeOnly,
@@ -530,6 +542,7 @@ passwordTest(
   },
 );
 
+// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "the mobile workspace sidebar omits the account strip when no usage is available",
   claudeOnly,

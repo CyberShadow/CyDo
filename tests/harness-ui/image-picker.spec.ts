@@ -9,6 +9,7 @@ import {
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 
+// Claude-only: the Anthropic mock validates the attached image.
 test(
   "send a picked image and restore it after reload",
   { tag: "@claude-only" },

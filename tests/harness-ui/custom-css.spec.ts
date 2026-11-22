@@ -9,6 +9,7 @@ import {
   test,
 } from "./fixtures";
 
+// Default-agent coverage in the legacy master matrix.
 test(
   "editing and removing a configured stylesheet updates the open page",
   { tag: "@claude-only" },

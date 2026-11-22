@@ -15,6 +15,7 @@ test.use({
   },
 });
 
+// Claude-only: drives account usage with Anthropic rate-limit headers.
 test(
   "the task bar, account usage, and background command fit on mobile",
   { tag: "@claude-only" },

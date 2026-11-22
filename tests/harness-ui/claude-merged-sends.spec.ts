@@ -10,6 +10,7 @@ import {
   readHistoryFile,
 } from "./fixtures";
 
+// Claude-only: uses native Claude queued-message merging.
 test(
   "merged queued Claude sends show one bubble and restore no draft",
   { tag: "@claude-only" },

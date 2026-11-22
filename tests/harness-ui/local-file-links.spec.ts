@@ -12,6 +12,7 @@ import {
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
 
+// Default agent only: the reply supplies Markdown for browser file-link rendering.
 test(
   "Local Markdown links expand inline and open live in the file viewer",
   { tag: "@claude-only" },
@@ -109,6 +110,7 @@ const galleryTest = test.extend({
   serviceWorkers: "allow",
 });
 
+// Default-agent coverage in the legacy master matrix.
 galleryTest(
   "HTML gallery renders relative assets in the inline frame and wrapper tab",
   { tag: "@claude-only" },

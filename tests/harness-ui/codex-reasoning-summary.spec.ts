@@ -8,6 +8,7 @@ import {
   responseTimeout,
 } from "./fixtures";
 
+// Codex-only: exercises native Codex reasoning summary items.
 test(
   "Codex preserves the boundary between reasoning summary entries",
   { tag: "@codex-only" },

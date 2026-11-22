@@ -903,6 +903,7 @@ test("Ask/Answer: answer reaches the parent's Ask", async ({
   );
 });
 
+// Claude-only: streams the Ask before the Claude assistant message finishes.
 test(
   "Ask/Answer: answer delivery tolerates an eagerly dispatched Ask",
   { tag: "@claude-only" },

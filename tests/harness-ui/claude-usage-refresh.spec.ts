@@ -79,6 +79,7 @@ agents: {claude: {usage_polling_period: {timespan: {hours: 1}}}}
 `,
 });
 
+// Claude-only: the fixture responds to Claude's account usage endpoint.
 startupTest("startup refresh shows usage without a rate-limit push", { tag: "@claude-only" }, async ({
   page,
   agentType,
@@ -112,6 +113,7 @@ agents: {claude: {usage_polling_period: {timespan: {seconds: 2}}}}
 `,
 });
 
+// Claude-only: the fixture responds to Claude's account usage endpoint.
 idleTest("timer refresh updates usage while idle", { tag: "@claude-only" }, async ({
   page,
   agentType,

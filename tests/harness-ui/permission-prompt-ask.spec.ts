@@ -149,6 +149,7 @@ workspaces:
   });
 });
 
+// Claude-only: exercises the Claude CLI can_use_tool permission request.
 test("permission_policy ask: cancelling the timeout lets the user allow a call after the original timeout", { tag: "@claude-only" }, async ({
   page,
   agentType,

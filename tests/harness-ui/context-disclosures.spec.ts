@@ -219,6 +219,7 @@ function installHooks(hooks: Record<string, unknown>) {
   return () => writeFileSync(settingsPath, original);
 }
 
+// Claude-only: exercises Claude hook context attachments and source records.
 test(
   "Claude discloses hook context and preserves each attachment in View source",
   { tag: "@claude-only" },
@@ -428,6 +429,7 @@ test(
   },
 );
 
+// Claude-only: exercises Claude manual compaction and context reinjection.
 test(
   "Claude manual compaction puts reinjected context immediately after the banner",
   { tag: "@claude-only" },
@@ -505,6 +507,7 @@ test(
   },
 );
 
+// Claude-only: exercises native Claude transcript rewinding.
 test(
   "Claude native undo keeps the setup disclosure and the retained reply's source",
   { tag: "@claude-only" },

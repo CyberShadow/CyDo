@@ -7,6 +7,7 @@ import {
   endSession,
 } from "./fixtures";
 
+// Claude-only: interrupts Claude's Anthropic response stream and reloads its transcript.
 test(
   "Claude shows replies recovered after a mid-stream disconnect",
   { tag: "@claude-only" },
