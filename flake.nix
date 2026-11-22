@@ -248,6 +248,18 @@ EOF
             meta.platforms = [ "x86_64-linux" "aarch64-linux" ];
           };
 
+          # Seed the native launcher cache once for all Copilot test cells.
+          copilot-extracted = pkgs.runCommand "copilot-extracted-${copilotVersion}" { } ''
+            export HOME="$TMPDIR/copilot-home"
+            mkdir -p "$HOME" "$out"
+            COPILOT_CACHE_HOME="$out" ${copilot-cli}/bin/copilot --no-auto-update --version
+            set -- "$out"/pkg/*/"${copilotVersion}"
+            if [ "$#" -ne 1 ] || [ ! -f "$1/.extraction-complete" ] || [ ! -f "$1/app.js" ]; then
+              echo "Copilot did not extract the expected ${copilotVersion} payload" >&2
+              exit 1
+            fi
+          '';
+
           frontend = pkgs.buildNpmPackage {
             pname = "cydo-frontend";
             inherit version;
@@ -698,7 +710,7 @@ EOF
           };
         in
         {
-          inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli cydo cydoDebug cydoTest fake-bwrap screenshots;
+          inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest fake-bwrap screenshots;
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
           inherit backendStaticMusl releaseTarball;
@@ -712,6 +724,11 @@ EOF
           backendDebug = self.packages.${system}.backendDebug;
           codex = self.packages.${system}.codex-cli;
           copilot = self.packages.${system}.copilot-cli;
+          # The test sandbox clears the environment before spawning Copilot.
+          copilotForTests = pkgs.writeShellScriptBin "copilot" ''
+            export COPILOT_CACHE_HOME=${self.packages.${system}.copilot-extracted}
+            exec ${copilot}/bin/copilot "$@"
+          '';
           exportCdnFixtures = self.packages.${system}.exportCdnFixtures;
 
           # Fake bwrap that strips sandbox flags and exec's the inner command.
@@ -941,7 +958,7 @@ EOF
               export CYDO_CAPTURE_DIR=""
 
               ${lib.optionalString (agentType == "copilot") ''
-              ln -sf ${copilot}/bin/copilot /tmp/fake-bin/copilot
+              ln -sf ${copilotForTests}/bin/copilot /tmp/fake-bin/copilot
               ''}
 
               mkdir -p /tmp/playwright-home/.config/cydo
@@ -990,6 +1007,14 @@ EOF
               if [ -n "''${COPILOT_PROXY_PID:-}" ]; then
                 kill $COPILOT_PROXY_PID 2>/dev/null || true
                 wait $COPILOT_PROXY_PID 2>/dev/null || true
+              fi
+              # The launcher uses copilot/pkg under XDG_CACHE_HOME or HOME/.cache.
+              # Scan both writable roots to cover fixture-owned cache homes.
+              COPILOT_LOCAL_PAYLOAD=$(find /tmp "$NIX_BUILD_TOP" \
+                -type d -path '*/copilot/pkg' -print -quit) || TEST_RESULT=1
+              if [ -n "$COPILOT_LOCAL_PAYLOAD" ]; then
+                echo "Copilot extracted a per-cell payload instead of using the Nix store: $COPILOT_LOCAL_PAYLOAD" >&2
+                TEST_RESULT=1
               fi
               ''}
 
@@ -1063,7 +1088,7 @@ EOF
           projectConfig = {
             claude  = { agentType = "claude"; claudeBin = null; extraNativeBuildInputs = []; };
             codex   = { agentType = "codex";  claudeBin = null; extraNativeBuildInputs = []; };
-            copilot = { agentType = "copilot"; claudeBin = null; extraNativeBuildInputs = [ copilot ]; };
+            copilot = { agentType = "copilot"; claudeBin = null; extraNativeBuildInputs = [ copilotForTests ]; };
             failure = { agentType = "claude"; claudeBin = "fail-claude"; extraNativeBuildInputs = []; };
           };
 
