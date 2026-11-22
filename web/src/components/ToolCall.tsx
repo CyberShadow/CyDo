@@ -368,7 +368,11 @@ function ShellCommandInput({
   }
 
   return (
-    <CodePre class="write-content" copyText={displayCommand}>
+    <CodePre
+      class="write-content"
+      copyText={displayCommand}
+      testId="shell-command-raw"
+    >
       {renderHighlightedSource(displayCommand, tokens)}
     </CodePre>
   );
