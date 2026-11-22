@@ -1142,9 +1142,10 @@ EOF
               in lib.hasInfix ".spec." name || lib.hasInfix ".test." name)
             (map (path: lib.removePrefix "${toString ./tests}/" (toString path))
               (lib.filesystem.listFilesRecursive ./tests));
+          testFileKind = file: builtins.head (lib.splitString "/" file);
           validateTestFile = file:
             let
-              kind = builtins.head (lib.splitString "/" file);
+              kind = testFileKind file;
               suffix = if kinds.${kind}.runner == "node" then ".test.ts" else ".spec.ts";
             in
             assert lib.assertMsg (builtins.hasAttr kind kinds)
@@ -1163,14 +1164,35 @@ EOF
             ) (suite.specs or [])
             ++ flattenSuites (suite.suites or [])
           );
-          allTests =
+          playwrightKinds = lib.filterAttrs (_: kind: kind.runner == "playwright") kinds;
+          manifestTestKind = test:
+            assert lib.assertMsg (builtins.hasAttr test.kind playwrightKinds)
+              "Playwright test tests/${test.file}:${toString test.line} (${test.title}) has undeclared Playwright project ${test.kind}";
+            test.kind;
+          testsByKind =
             let
-              flattened = flattenSuites manifest.suites;
+              grouped = lib.groupBy manifestTestKind (flattenSuites manifest.suites);
+              partitions = lib.mapAttrs (kind: _: grouped.${kind} or []) playwrightKinds;
+              partitionCount = lib.foldl' (count: tests: count + builtins.length tests)
+                0 (builtins.attrValues partitions);
               manifestCount = with manifest.stats; expected + skipped + unexpected + flaky;
             in
-            assert lib.assertMsg (builtins.length flattened == manifestCount)
-              "Flattened ${toString (builtins.length flattened)} Playwright tests, but the manifest lists ${toString manifestCount}";
-            flattened;
+            assert lib.assertMsg (partitionCount == manifestCount)
+              "Partitioned ${toString partitionCount} Playwright tests by kind, but the manifest lists ${toString manifestCount}";
+            partitions;
+
+          filesByKind = lib.groupBy testFileKind testFiles;
+          validateManifestFiles = kind: tests:
+            let
+              inventory = filesByKind.${kind} or [];
+              manifestFiles = map (test: test.file) tests;
+            in
+            assert lib.all (test: lib.assertMsg (builtins.elem test.file inventory)
+              "Playwright test tests/${test.file}:${toString test.line} (${test.title}) is not in the validated inventory for kind ${kind}")
+              tests;
+            lib.all (file: lib.assertMsg (builtins.elem file manifestFiles)
+              "Test file tests/${file} has no entries in the Playwright manifest for kind ${kind}")
+              inventory;
 
           agentConfig = {
             claude  = { agentType = "claude"; claudeBin = null; extraNativeBuildInputs = []; };
@@ -1181,7 +1203,7 @@ EOF
 
           cellsForKind = kind: { agents, ... }:
             let
-              tests = builtins.filter (test: test.kind == kind) allTests;
+              tests = testsByKind.${kind};
               scheduled = lib.concatMap (test:
                 let
                   onlyAgents = map (lib.removeSuffix "-only")
@@ -1201,6 +1223,8 @@ EOF
                   "Unknown agent(s) in tags on ${label}: ${lib.concatStringsSep ", " unknownAgents}";
                 assert lib.assertMsg (agents != [ defaultTestAgent ] || tagAgents == [])
                   "Agent tags are forbidden on ${kind} test ${label}";
+                assert lib.assertMsg (matchingAgents != [])
+                  "No cells scheduled for ${kind} test ${label}: agent tags exclude every available agent";
                 map (agent: { inherit test agent; }) matchingAgents
               ) tests;
               cells = lib.listToAttrs (map ({ test, agent }:
@@ -1213,13 +1237,14 @@ EOF
                 } // agentConfig.${agent}))
               ) scheduled);
             in
+            assert validateManifestFiles kind tests;
             assert lib.assertMsg (builtins.length (builtins.attrNames cells) == builtins.length scheduled)
               "Duplicate cell names for ${kind} tests after filtering by agent tags";
             cells;
 
           testChecks =
             assert lib.all validateTestFile testFiles;
-            lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind kinds);
+            lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind playwrightKinds);
         in
         pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ({
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
