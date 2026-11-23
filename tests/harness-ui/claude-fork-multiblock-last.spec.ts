@@ -87,6 +87,7 @@ async function expectCompleteFinalMessage(tid: number, finalMessageId: string) {
   }).toPass({ timeout: 20_000 });
 }
 
+// Requires Claude API message boundaries and native JSONL history.
 test(
   "fork below last Claude assistant block preserves the complete API message",
   { tag: "@claude-only" },
@@ -104,6 +105,7 @@ test(
   },
 );
 
+// Requires Claude API message boundaries and native JSONL history.
 test(
   "reload fork and undo preserve Claude API message boundaries",
   { tag: "@claude-only" },

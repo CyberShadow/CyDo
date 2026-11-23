@@ -75,7 +75,6 @@ test("mobile session draft height follows the viewport", async ({ page, agentTyp
 
 test(
   "mobile steering composer keeps the idle height",
-  { tag: "@claude-only" },
   async ({ page, agentType }) => {
     await enterSession(page);
     await sendMessage(page, 'Please reply with "steering-height-idle"');
