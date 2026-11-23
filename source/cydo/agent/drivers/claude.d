@@ -6250,6 +6250,8 @@ private string normalizeTurnResult(string rawLine)
 		@JSONOptional JSONFragment time_to_request_ms;
 		@JSONOptional JSONFragment first_content_frame_ms;
 		@JSONOptional JSONFragment first_request_input_tokens;
+		@JSONOptional int first_request_cache_read_input_tokens;
+		@JSONOptional string[] begun_message_ids;
 		@JSONOptional JSONFragment request_sent_wall_ms;
 		@JSONOptional JSONFragment fallback_credit;
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
@@ -6330,9 +6332,16 @@ unittest
 		~ `ts":0,"costUSD":0.00034,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":`
 		~ `0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":0,"canonic`
 		~ `alModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}}`;
+	// Claude Code 2.1.330 harness results also include these two fields.
+	enum extendedLine = line[0 .. $ - 1]
+		~ `,"first_request_cache_read_input_tokens":0,"begun_message_ids":["msg_1"]}`;
 	import std.algorithm.searching : canFind;
-	auto translated = normalizeTurnResult(line);
-	assert(!translated.canFind(`"extras"`), translated);
+	foreach (resultLine; [line, extendedLine])
+	{
+		auto translated = normalizeTurnResult(resultLine);
+		assert(translated.canFind(`"result":"first-undo-kept"`), translated);
+		assert(!translated.canFind(`"extras"`), translated);
+	}
 }
 
 /// Map Claude's `terminal_reason` (why its query loop ended).
