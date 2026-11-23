@@ -1,7 +1,10 @@
 import { readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 
-const testConfigBasePath = join(__dirname, "test-config-base.yaml");
+const testConfigBasePath = join(
+  typeof __dirname === "string" ? __dirname : join(process.cwd(), "lib"),
+  "test-config-base.yaml",
+);
 
 /**
  * Prepend the common e2e settings to a complete CyDo config: dev mode (so

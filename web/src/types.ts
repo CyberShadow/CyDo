@@ -254,14 +254,14 @@ type NonDiagnosticBlockType =
   | "command_output"
   | "thinking"
   | "unrecognized"
-  | "user_message"
-  | "other";
+  | "user_message";
 
 export type HookOutput = Pick<AgentNoticeEvent, "stdout" | "stderr" | "output">;
 
 export type Block =
   | (BlockBase & { type: NonDiagnosticBlockType })
   | (BlockBase & { type: "tool_use"; contextRecords?: AgentContextEvent[] })
+  | (BlockBase & { type: "other"; itemType: string })
   | (BlockBase & {
       type: "diagnostic";
       severity: TaskDiagnosticEvent["severity"];

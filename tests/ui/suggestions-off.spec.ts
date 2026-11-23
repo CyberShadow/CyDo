@@ -6,7 +6,7 @@ import {
   responseTimeout,
   assistantText,
 } from "./fixtures";
-import { writeTestConfig } from "../harness-ui/test-config";
+import { writeTestConfig } from "../lib/config";
 
 // `suggestions: false` stops the backend from generating next-message
 // suggestions at all: the one-shot is never issued, so the suggestion bar

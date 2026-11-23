@@ -26,7 +26,7 @@ import {
   lastAssistantText,
 } from "./fixtures";
 import type { Page } from "@playwright/test";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 import {
   deleteExport,
   exportHtml,

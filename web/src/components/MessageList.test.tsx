@@ -1557,6 +1557,38 @@ describe("MessageList approval reconciliation", () => {
   );
 });
 
+it("renders lifecycle notification extras once", () => {
+  const started = reduceMessage(makeTaskState(1), {
+    type: "task/started",
+    task_id: "task-1",
+    run_id: "run-1",
+    description: "watch logs",
+  });
+  const completed = reduceMessage(started, {
+    type: "task/notification",
+    task_id: "task-1",
+    run_id: "run-1",
+    status: "completed",
+    extras: { notificationDetail: "diagnostic marker" },
+  });
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(
+    <DevModeContext.Provider value={true}>
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={completed.messages}
+        replacementEvents={new Map()}
+        blocks={completed.blocks}
+        isProcessing={false}
+        bandStatus=""
+      />
+    </DevModeContext.Provider>,
+  );
+  const extras = root.querySelectorAll(".unknown-extra-fields");
+  expect(extras).toHaveLength(1);
+  expect(extras[0]?.textContent).toContain("diagnostic marker");
+});
+
 describe("native task status in tool headers", () => {
   it("shows the background state and completion on the nested launching call", async () => {
     const root = document.createElement("div");

@@ -6,7 +6,7 @@ import {
   responseTimeout,
   assistantText,
 } from "./fixtures";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 
 test.use({
   backendEnv: async ({ agentType }, use) => {

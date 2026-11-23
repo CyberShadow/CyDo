@@ -10,7 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "fs";
-import { writeTestConfig } from "../harness-ui/test-config";
+import { writeTestConfig } from "../lib/config";
 import {
   BACKEND_URL,
   waitForBackend,

@@ -8,7 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "fs";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 
 import type { AgentType, Page } from "./fixtures";
 import {

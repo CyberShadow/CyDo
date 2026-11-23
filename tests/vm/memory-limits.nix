@@ -63,7 +63,7 @@ pkgs.testers.runNixOSTest {
         };
       };
       environment.etc = {
-        "cydo-vm/config-base.yaml".source = testsSrc + "/harness-ui/test-config-base.yaml";
+        "cydo-vm/config-base.yaml".source = testsSrc + "/lib/test-config-base.yaml";
         "cydo-vm/cydo-client.py".source = ./cydo-client.py;
         "cydo-vm/environment.json".text = builtins.toJSON envArgs;
       };

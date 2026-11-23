@@ -2,6 +2,7 @@ import { Fragment } from "preact";
 import { TaskLink } from "./TaskLink";
 import { TaskOrigin } from "./TaskOrigin";
 import { partitionTimeline } from "../lib/timeline";
+import { ExtraFields } from "./ExtraFields";
 import { memo } from "preact/compat";
 import {
   useEffect,
@@ -107,7 +108,6 @@ function SubtaskEndFooter({ end }: { end: SubtaskEnd }) {
 }
 
 function ResultMessageView({ message }: { message: DisplayMessage }) {
-  const devMode = useDevMode();
   const d = message.resultData!;
   const durationSec = d.durationMs ? Math.floor(d.durationMs / 1000) : 0;
   const apiSec = d.durationApiMs ? Math.floor(d.durationApiMs / 1000) : 0;
@@ -123,28 +123,31 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
 
   if (!expanded) {
     return (
-      <div
-        class={`result-divider ${tone}`}
-        title={interrupted ? "Interrupted" : undefined}
-        onClick={() => {
-          setExpanded(true);
-        }}
-      >
-        <hr />
-        <span class="result-divider-icon">
-          <span
-            class="action-icon"
-            dangerouslySetInnerHTML={{
-              __html: interrupted
-                ? closeIcon
-                : d.isError
-                  ? errorIcon
-                  : checkIcon,
-            }}
-          />
-        </span>
-        <hr />
-      </div>
+      <>
+        <div
+          class={`result-divider ${tone}`}
+          title={interrupted ? "Interrupted" : undefined}
+          onClick={() => {
+            setExpanded(true);
+          }}
+        >
+          <hr />
+          <span class="result-divider-icon">
+            <span
+              class="action-icon"
+              dangerouslySetInnerHTML={{
+                __html: interrupted
+                  ? closeIcon
+                  : d.isError
+                    ? errorIcon
+                    : checkIcon,
+              }}
+            />
+          </span>
+          <hr />
+        </div>
+        <ExtraFields extras={message.extraFields} />
+      </>
     );
   }
 
@@ -205,21 +208,7 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
         </details>
       )}
       {d.result && <div class="result-text">{d.result}</div>}
-      {devMode &&
-        message.extraFields &&
-        Object.keys(message.extraFields).length > 0 && (
-          <div class="unknown-extra-fields">
-            {Object.entries(message.extraFields).map(([k, v]) => (
-              <div key={k} class="tool-input-field">
-                <span class="field-label">{k}:</span>
-                <span class="field-value">
-                  {" "}
-                  {typeof v === "string" ? v : JSON.stringify(v)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
+      <ExtraFields extras={message.extraFields} />
     </div>
   );
 }
@@ -920,6 +909,11 @@ const MessageView = memo(
             {msg.contextRecords?.length ? (
               <ContextDisclosure records={msg.contextRecords} variant="line" />
             ) : null}
+            {msg.type !== "assistant" &&
+              msg.type !== "result" &&
+              (msg.type !== "user" || msg.cydoMeta) && (
+                <ExtraFields extras={msg.extraFields} />
+              )}
           </>
         )}
         {uuid && onFork && (

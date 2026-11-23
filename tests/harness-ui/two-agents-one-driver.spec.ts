@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
 import { join } from "path";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 
 type WorkerFixtures = {
   backend: { baseURL: string };

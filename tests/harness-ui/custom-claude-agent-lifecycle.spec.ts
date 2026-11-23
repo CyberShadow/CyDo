@@ -14,7 +14,7 @@ import {
 } from "fs";
 import { join, dirname, relative, basename } from "path";
 
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 
 import {
   test,

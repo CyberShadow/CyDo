@@ -196,6 +196,42 @@ export type AgnosticEvent =
   | AgentUnrecognizedEvent
   | CydoItemEnrichedEvent;
 
+export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
+  "session/init": true,
+  "session/metadata": true,
+  "session/status": true,
+  "session/compacted": true,
+  system: true,
+  "task/started": true,
+  "task/notification": true,
+  "task/updated": true,
+  "turn/retracted": true,
+  "turn/result": true,
+  "session/summary": true,
+  "session/cost": true,
+  "session/rate_limit": true,
+  "item/started": true,
+  "item/delta": true,
+  "item/abandoned": true,
+  "item/completed": true,
+  "item/result": true,
+  "item/denied": true,
+  "item/permission": true,
+  "turn/delta": true,
+  "turn/stop": true,
+  "user_message/consumed": true,
+  "user_message/merged": true,
+  "control/response": true,
+  "process/exit": true,
+  "cydo/task_diagnostic": true,
+  "agent/notice": true,
+  "agent/context": true,
+  "agent/command_output": true,
+  "process/stderr": true,
+  "agent/unrecognized": true,
+  "cydo/item_enriched": true,
+};
+
 export type TaskMessage = { tid: number; event: AgnosticEvent };
 
 // Control messages from our backend (not Claude Code) — plain interfaces

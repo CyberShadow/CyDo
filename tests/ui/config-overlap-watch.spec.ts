@@ -2,7 +2,7 @@ import { test, expect } from "../playwright-fixtures";
 import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
-import { writeTestConfig } from "../harness-ui/test-config";
+import { writeTestConfig } from "../lib/config";
 
 const BACKEND_PORT =
   process.env.CYDO_TEST_PORT ?? process.env.CYDO_LISTEN_PORT ?? "3940";

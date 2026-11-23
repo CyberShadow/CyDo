@@ -1,0 +1,8 @@
+{
+  "extends": "../../web/tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "typeRoots": ["../../web/node_modules/@types"]
+  },
+  "include": ["../harness/**/*.ts", "../backend/**/*.ts", "./*.ts"]
+}

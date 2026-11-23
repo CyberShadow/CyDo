@@ -22,6 +22,8 @@ def component(exe, args, comm):
         return "claude"
     if any("copilot" in a for a in args[:4]):
         return "copilot"
+    if name == "node" and len(args) > 1 and re.search(r"/(?:harness|backend)/.*\.mjs$", args[1]):
+        return "harness/runner"
     if "playwright" in " ".join(args[:4]):
         if any(a.endswith("/process.js") for a in args[:4]):
             return "playwright/worker"

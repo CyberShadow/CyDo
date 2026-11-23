@@ -1,7 +1,9 @@
+import { useDevMode } from "../devMode";
+import { renderedUserContentTypes } from "../toolResultFields";
+import { ExtraFields } from "./ExtraFields";
 import type { DisplayMessage } from "../types";
 import { isHeicType } from "../imageSniff";
 import { Markdown } from "./Markdown";
-import { useDevMode } from "../devMode";
 
 interface Props {
   message: DisplayMessage;
@@ -95,20 +97,17 @@ export function UserMessage({ message }: Props) {
         ))
       )}
       {devMode &&
-        message.extraFields &&
-        Object.keys(message.extraFields).length > 0 && (
-          <div class="unknown-extra-fields">
-            {Object.entries(message.extraFields).map(([k, v]) => (
-              <div key={k} class="tool-input-field">
-                <span class="field-label">{k}:</span>
-                <span class="field-value">
-                  {" "}
-                  {typeof v === "string" ? v : JSON.stringify(v)}
-                </span>
+        message.content.map((block, index) =>
+          renderedUserContentTypes.has(block.type) ? null : (
+            <div class="unknown-block" key={index}>
+              <div class="unknown-block-label">
+                Unknown block type: {block.type}
               </div>
-            ))}
-          </div>
+              <pre>{JSON.stringify(block, null, 2)}</pre>
+            </div>
+          ),
         )}
+      <ExtraFields extras={message.extraFields} />
     </div>
   );
 }

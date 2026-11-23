@@ -1,20 +1,12 @@
 import { test as base } from "@playwright/test";
 
-export type AgentType = "claude" | "codex" | "copilot";
+import { parseTestAgent, type AgentType } from "./lib/agent";
+export type { AgentType } from "./lib/agent";
 
 export const test = base.extend<{ validateAgentTags: void }, { agentType: AgentType }>({
   agentType: [
     async ({}, use) => {
-      const agentType = process.env.CYDO_TEST_AGENT;
-      if (
-        agentType !== "claude" &&
-        agentType !== "codex" &&
-        agentType !== "copilot"
-      ) {
-        throw new Error(
-          `CYDO_TEST_AGENT must be claude, codex, or copilot (got ${agentType})`,
-        );
-      }
+      const agentType = parseTestAgent(process.env.CYDO_TEST_AGENT);
       await use(agentType);
     },
     { scope: "worker", auto: true },

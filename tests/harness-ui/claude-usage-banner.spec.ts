@@ -7,7 +7,7 @@ import {
   assistantText,
   responseTimeout,
 } from "./fixtures";
-import { withTestAgentEnvironment, writeTestConfig } from "./test-config";
+import { withTestAgentEnvironment, writeTestConfig } from "../lib/config";
 
 test.use({
   backendEnv: {

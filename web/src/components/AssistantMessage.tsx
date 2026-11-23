@@ -1,3 +1,5 @@
+import { unknownBlockExtras } from "../toolResultFields";
+import { ExtraFields } from "./ExtraFields";
 import { Fragment, h } from "preact";
 import { memo } from "preact/compat";
 import { useState } from "preact/hooks";
@@ -231,29 +233,9 @@ export const AssistantMessage = memo(
         {blocksToRender.map((block, i) => {
           const itemId = block.itemId;
 
-          const blockExtras = { ...(block.extras ?? {}) };
-          const caller = blockExtras.caller;
-          if (
-            caller &&
-            typeof caller === "object" &&
-            (caller as Record<string, unknown>).type === "direct"
-          ) {
-            delete blockExtras.caller;
-          }
-          const blockExtraEl =
-            devMode && Object.keys(blockExtras).length > 0 ? (
-              <div class="unknown-extra-fields">
-                {Object.entries(blockExtras).map(([k, v]) => (
-                  <div key={k} class="tool-input-field">
-                    <span class="field-label">{k}:</span>
-                    <span class="field-value">
-                      {" "}
-                      {typeof v === "string" ? v : JSON.stringify(v)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : null;
+          const blockExtraEl = (
+            <ExtraFields extras={unknownBlockExtras(block.extras)} />
+          );
 
           if (block.type === "thinking") {
             return (
@@ -335,6 +317,7 @@ export const AssistantMessage = memo(
                 <div key={itemId} class="tool-streaming">
                   <span class="tool-label">Tool call building...</span>
                   <pre>{block.text}</pre>
+                  {blockExtraEl}
                 </div>
               );
             }
@@ -481,6 +464,7 @@ export const AssistantMessage = memo(
                   <div class="unknown-block-label">Unrecognized agent data</div>
                   <pre>{block.text}</pre>
                 </div>
+                {blockExtraEl}
               </div>
             );
           }
@@ -490,28 +474,15 @@ export const AssistantMessage = memo(
           return (
             <div key={i} class="unknown-block">
               <div class="unknown-block-label">
-                Unknown block type: {block.type}
+                Unknown block type:{" "}
+                {block.type === "other" ? block.itemType : block.type}
               </div>
               <pre>{JSON.stringify(block, null, 2)}</pre>
               {blockExtraEl}
             </div>
           );
         })}
-        {devMode &&
-          message.extraFields &&
-          Object.keys(message.extraFields).length > 0 && (
-            <div class="unknown-extra-fields">
-              {Object.entries(message.extraFields).map(([k, v]) => (
-                <div key={k} class="tool-input-field">
-                  <span class="field-label">{k}:</span>
-                  <span class="field-value">
-                    {" "}
-                    {typeof v === "string" ? v : JSON.stringify(v)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
+        <ExtraFields extras={message.extraFields} />
       </div>
     );
   },

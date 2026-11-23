@@ -89,6 +89,7 @@
           ./web/package.json
           ./web/package-lock.json
           ./web/tsconfig.json
+          ./web/tsconfig.tests.json
           ./web/vite.config.ts
           ./web/vite.export.config.ts
           ./web/vitest.config.ts
@@ -265,7 +266,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
 
             buildPhase = ''
               runHook preBuild
@@ -294,7 +295,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
             dontNpmBuild = true;
 
             installPhase = ''
@@ -608,7 +609,7 @@ EOF
 
               # ── CyDo workspace config ─────────────────────────────────
               mkdir -p /tmp/playwright-home/.config/cydo
-              cat ${./tests/harness-ui/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
+              cat ${./tests/lib/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
               cat >> /tmp/playwright-home/.config/cydo/config.yaml <<'CYDO_CFG'
               default_agent: claude
               workspaces:
@@ -810,21 +811,27 @@ EOF
             ./tests/defs/task-types.yaml
             ./tests/extra-fields-inject.mjs
             ./tests/extra-fields-wrapper.sh
-            ./tests/harness-ui/fixtures.ts
-            ./tests/harness-ui/test-config-base.yaml
-            ./tests/harness-ui/test-config.ts
+            ./tests/lib/test-config-base.yaml
             ./tests/mock-api/certs/proxy.crt
             ./tests/mock-api/certs/proxy.key
             ./tests/mock-api/copilot-proxy.mjs
             ./tests/mock-api/loop-monitor.mjs
             ./tests/mock-api/patterns.mjs
             ./tests/mock-api/server.mjs
-            ./tests/playwright-fixtures.ts
-            ./tests/playwright.config.ts
             ./tests/sandbox-init.py
             ./tests/suggestion-one-shot-fail-wrapper.sh
             ./tests/title-one-shot-env-wrapper.sh
             ./tests/title-switch-overlap-signal-wrapper.sh
+          ];
+
+          playwrightSupport = [
+            ./tests/harness-ui/fixtures.ts
+            ./tests/lib/agent.ts
+            ./tests/lib/backend.ts
+            ./tests/lib/config.ts
+            ./tests/lib/history.ts
+            ./tests/playwright-fixtures.ts
+            ./tests/playwright.config.ts
             ./tests/ui/fixtures.ts
           ];
 
@@ -865,41 +872,52 @@ EOF
           cellSources = lib.genAttrs testFiles (specFile: lib.fileset.toSource {
             root = ./tests;
             fileset = lib.fileset.unions (cellSupport
+              ++ lib.optionals (kinds.${testFileKind specFile}.runner == "playwright") playwrightSupport
               ++ [ (specInputPath specFile) ] ++ (extraSpecPaths.${specFile} or []));
           });
 
-          mkIntegrationTest = {
+          mkCell = {
             name,
             specFile,
-            testMatch,
+            title,
+            line,
+            stem,
+            runner,
             agentType,
             kind,
             claudeBin ? null,
             extraNativeBuildInputs ? [],
             profile ? false,
-          } @ cell: pkgs.stdenv.mkDerivation {
+          } @ cell:
+          let
+            testMatch = "${specFile}:${toString line}";
+            testRunner = {
+              playwright = {
+                inputs = [ playwrightForE2e ];
+                command = "playwright test ${lib.escapeShellArg testMatch} --project=${kind} --workers=1";
+              };
+              node = {
+                inputs = [];
+                command = "node ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
+              };
+            }.${runner};
+          in pkgs.stdenv.mkDerivation ({
             pname = "cydo-${lib.optionalString profile "profile-"}integration-${name}";
             inherit version;
             src = cellSources.${specFile};
 
             nativeBuildInputs = with pkgs; [
-              playwrightForE2e
               nodejs_22
               curl
               claude-code
               codex
               git
               sqlite
-            ] ++ lib.optional (lib.hasPrefix "harness-ui/auth.spec.ts:" testMatch) pkgs.which
-              ++ extraNativeBuildInputs;
+            ] ++ lib.optional (kind == "harness-ui" && stem == "auth") pkgs.which
+              ++ testRunner.inputs ++ extraNativeBuildInputs;
 
-            FONTCONFIG_FILE = pkgs.makeFontsConf {
-              fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
-            };
             CYDO_TEST_AGENT = agentType;
             HOME = "/tmp/playwright-home";
-            CYDO_EXPORT_CDN_FIXTURES = "${exportCdnFixtures}";
-            CYDO_EXPORT_CDN_EXPECTED_MANIFEST = "${exportCdnFixtures}/manifest.json";
 
             CI = "1";
 
@@ -1035,7 +1053,7 @@ EOF
               ''}
 
               mkdir -p /tmp/playwright-home/.config/cydo
-              cat ${./tests/harness-ui/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
+              cat ${./tests/lib/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
               cat >> /tmp/playwright-home/.config/cydo/config.yaml <<CYDO_CFG
               default_agent: ${agentType}
               log_level: trace
@@ -1070,7 +1088,7 @@ EOF
               chmod +x /tmp/tests/title-one-shot-env-wrapper.sh
               cd /tmp/tests
               ${pkgs.time}/bin/time -o /tmp/cell-time.txt -f '%M' \
-                playwright test ${lib.escapeShellArg testMatch} --project=${kind} --workers=1 || TEST_RESULT=$?
+                ${testRunner.command} || TEST_RESULT=$?
 
               kill $MOCK_PID 2>/dev/null || true
               wait $MOCK_PID 2>/dev/null || true
@@ -1138,9 +1156,15 @@ EOF
             '';
 
             passthru = lib.optionalAttrs (!profile) {
-              profile = mkIntegrationTest (cell // { profile = true; });
+              profile = mkCell (cell // { profile = true; });
             };
-          };
+          } // lib.optionalAttrs (runner == "playwright") {
+            FONTCONFIG_FILE = pkgs.makeFontsConf {
+              fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
+            };
+            CYDO_EXPORT_CDN_FIXTURES = "${exportCdnFixtures}";
+            CYDO_EXPORT_CDN_EXPECTED_MANIFEST = "${exportCdnFixtures}/manifest.json";
+          });
 
           # Source for test listing — only test files + config needed for --list
           testListingSrc = lib.fileset.toSource {
@@ -1151,6 +1175,7 @@ EOF
               ./tests/failure
               ./tests/playwright-fixtures.ts
               ./tests/check-test-root.ts
+              ./tests/lib
               ./tests/playwright.config.ts
             ];
           };
@@ -1216,8 +1241,7 @@ EOF
               "Test file tests/${file} is outside a test kind directory";
             assert lib.assertMsg (lib.hasSuffix suffix file)
               "Test file tests/${file} must end in ${suffix}";
-            lib.assertMsg (kinds.${kind}.runner != "node")
-              "Test file tests/${file} belongs to kind ${kind}, which has no runner yet";
+            true;
 
           flattenSuites = lib.concatMap (suite:
             lib.concatMap (spec:
@@ -1241,7 +1265,7 @@ EOF
             assert lib.assertMsg (builtins.hasAttr test.kind playwrightKinds)
               "Playwright test tests/${test.file}:${toString test.line} (${test.title}) has undeclared Playwright project ${test.kind}";
             test.kind;
-          testsByKind =
+          playwrightTestsByKind =
             let
               grouped = lib.groupBy manifestTestKind (flattenSuites manifest.suites);
               partitions = lib.mapAttrs (kind: _: grouped.${kind} or []) playwrightKinds;
@@ -1253,6 +1277,57 @@ EOF
               "Partitioned ${toString partitionCount} Playwright tests by kind, but the manifest lists ${toString manifestCount}";
             partitions;
 
+          nodeFiles = builtins.filter (file: kinds.${testFileKind file}.runner == "node") testFiles;
+          harnessSrc = lib.fileset.toSource {
+            root = ./tests;
+            fileset = lib.fileset.unions ([ ./tests/lib ./tests/harness ]
+              ++ lib.optional (builtins.pathExists ./tests/backend) ./tests/backend);
+          };
+
+          nodeTestToolchain = {
+            version = "0.1.0";
+            src = frontendSrc;
+            nodejs = pkgs.nodejs_22;
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            postPatch = ''
+              mkdir -p workspace/web
+              ln -s "$PWD/src" "$PWD/tsconfig.json" "$PWD/node_modules" workspace/web/
+              cp -r ${harnessSrc} workspace/tests
+              chmod -R u+w workspace/tests
+            '';
+          };
+          harnessBundle = pkgs.buildNpmPackage (nodeTestToolchain // {
+            pname = "cydo-harness-bundle";
+            buildPhase = ''
+              ${lib.concatMapStringsSep "\n" (file:
+                let
+                  stem = lib.removeSuffix ".test.ts" (builtins.baseNameOf file);
+                  entry = "workspace/tests/${lib.removeSuffix ".test.ts" file}.entry.ts";
+                  registryPath = lib.concatStrings (map (_: "../") (lib.splitString "/" (builtins.dirOf file)));
+                in ''
+                  printf '%s\n' \
+                    ${lib.escapeShellArg "import \"./${stem}.test\";"} \
+                    ${lib.escapeShellArg "import { runHarness } from \"${registryPath}lib/harness\";"} \
+                    ${lib.escapeShellArg "await runHarness(${builtins.toJSON file});"} \
+                    > ${lib.escapeShellArg entry}
+                '') nodeFiles}
+              node_modules/.bin/esbuild ${lib.escapeShellArgs (map
+                (file: "workspace/tests/${lib.removeSuffix ".test.ts" file}.entry.ts") nodeFiles)} \
+                --bundle --splitting --platform=node --format=esm --target=node22 \
+                --outbase=workspace/tests --outdir=bundle --out-extension:.js=.mjs
+              ${lib.concatMapStringsSep "\n" (file: ''
+                mv ${lib.escapeShellArg "bundle/${lib.removeSuffix ".test.ts" file}.entry.mjs"} \
+                   ${lib.escapeShellArg "bundle/${lib.removeSuffix ".test.ts" file}.mjs"}
+                node ${lib.escapeShellArg "bundle/${lib.removeSuffix ".test.ts" file}.mjs"} --list >> manifests
+              '') nodeFiles}
+              ${pkgs.jq}/bin/jq -s add manifests > bundle/manifest.json
+            '';
+            installPhase = "mv bundle $out";
+          });
+          harnessManifest = builtins.fromJSON (builtins.readFile "${harnessBundle}/manifest.json");
+          nodeTestsByKind = lib.groupBy (test: testFileKind test.file) harnessManifest;
+          testsByKind = playwrightTestsByKind // nodeTestsByKind;
+
           filesByKind = lib.groupBy testFileKind testFiles;
           validateManifestFiles = kind: tests:
             let
@@ -1260,10 +1335,10 @@ EOF
               manifestFiles = map (test: test.file) tests;
             in
             assert lib.all (test: lib.assertMsg (builtins.elem test.file inventory)
-              "Playwright test tests/${test.file}:${toString test.line} (${test.title}) is not in the validated inventory for kind ${kind}")
+              "Test tests/${test.file}${lib.optionalString (test ? line) ":${toString test.line}"} (${test.title}) is not in the validated inventory for kind ${kind}")
               tests;
             lib.all (file: lib.assertMsg (builtins.elem file manifestFiles)
-              "Test file tests/${file} has no entries in the Playwright manifest for kind ${kind}")
+              "Test file tests/${file} has no entries in the test manifest for kind ${kind}")
               inventory;
 
           agentConfig = {
@@ -1273,40 +1348,52 @@ EOF
             failure = { agentType = "claude"; claudeBin = "fail-claude"; extraNativeBuildInputs = []; };
           };
 
-          cellsForKind = kind: { agents, ... }:
+          cellsForKind = kind: { agents, runner }:
             let
-              tests = testsByKind.${kind};
+              tests = testsByKind.${kind} or [];
               scheduled = lib.concatMap (test:
                 let
-                  onlyAgents = map (lib.removeSuffix "-only")
+                  onlyAgents = if runner == "node" then test.only or [] else map (lib.removeSuffix "-only")
                     (builtins.filter (lib.hasSuffix "-only") test.tags);
-                  excludedAgents = map (lib.removePrefix "no-")
+                  excludedAgents = if runner == "node" then test.except or [] else map (lib.removePrefix "no-")
                     (builtins.filter (lib.hasPrefix "no-") test.tags);
                   tagAgents = onlyAgents ++ excludedAgents;
                   unknownAgents = lib.subtractLists allAgents tagAgents;
-                  label = "tests/${test.file}:${toString test.line} (${test.title})";
+                  label = "tests/${test.file}${lib.optionalString (test ? line) ":${toString test.line}"} (${test.title})";
                   matchingAgents = builtins.filter (agent:
                     let actualAgent = agentConfig.${agent}.agentType;
                     in (onlyAgents == [] || builtins.elem actualAgent onlyAgents)
                       && !(builtins.elem actualAgent excludedAgents)
                   ) agents;
                 in
+                assert lib.assertMsg (runner != "node" || !(test ? only) || test.only != [])
+                  "Empty only restriction on ${label}";
+                assert lib.assertMsg (runner != "node" || !(test ? except) || test.except != [])
+                  "Empty except restriction on ${label}";
                 assert lib.assertMsg (unknownAgents == [])
                   "Unknown agent(s) in tags on ${label}: ${lib.concatStringsSep ", " unknownAgents}";
                 assert lib.assertMsg (agents != [ defaultTestAgent ] || tagAgents == [])
                   "Agent tags are forbidden on ${kind} test ${label}";
+                assert lib.assertMsg (runner != "node" || tagAgents == [] || (test.because or "") != "")
+                  "Agent restrictions require a reason on ${label}";
                 assert lib.assertMsg (matchingAgents != [])
                   "No cells scheduled for ${kind} test ${label}: agent tags exclude every available agent";
                 map (agent: { inherit test agent; }) matchingAgents
               ) tests;
               cells = lib.listToAttrs (map ({ test, agent }:
                 let
-                  stem = lib.removeSuffix ".spec.ts" (lib.removePrefix "${kind}/" test.file);
-                  name = "${kind}-${agent}-${stem}-L${toString test.line}";
-                in lib.nameValuePair "e2e-${name}" (mkIntegrationTest ({
-                  inherit name kind;
+                  suffix = if runner == "node" then ".test.ts" else ".spec.ts";
+                  stem = lib.removeSuffix suffix (lib.removePrefix "${kind}/" test.file);
+                  slug = lib.concatStringsSep "-" (builtins.filter
+                    (chunk: builtins.isString chunk && chunk != "")
+                    (builtins.split "[^a-z0-9]+" (lib.toLower test.title)));
+                  discriminator = if runner == "node" then slug else "L${toString test.line}";
+                  name = "${kind}-${agent}-${stem}-${discriminator}";
+                in lib.nameValuePair "e2e-${name}" (mkCell ({
+                  inherit name kind stem runner;
+                  inherit (test) title;
+                  line = test.line or null;
                   specFile = test.file;
-                  testMatch = "${test.file}:${toString test.line}";
                 } // agentConfig.${agent}))
               ) scheduled);
             in
@@ -1318,7 +1405,7 @@ EOF
           testChecks =
             assert lib.all validateTestFile testFiles;
             assert builtins.deepSeq extraSpecPaths true;
-            lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind playwrightKinds);
+            lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind kinds);
         in
         pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ({
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
@@ -1442,12 +1529,20 @@ EOF
               touch $out
             '';
           };
+          tests-typecheck = pkgs.buildNpmPackage (nodeTestToolchain // {
+            pname = "cydo-tests-typecheck";
+            buildPhase = ''
+              node_modules/.bin/tsc --noEmit -p tsconfig.tests.json
+              node_modules/.bin/tsc --noEmit -p workspace/tests/lib/tsconfig.json
+            '';
+            installPhase = "touch $out";
+          });
           typecheck = pkgs.buildNpmPackage {
             pname = "cydo-typecheck";
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
 
             buildPhase = ''
               runHook preBuild
@@ -1464,7 +1559,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
 
             buildPhase = ''
               runHook preBuild
@@ -1481,7 +1576,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
 
             buildPhase = ''
               runHook preBuild
@@ -1498,7 +1593,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
 
             buildPhase = ''
               runHook preBuild
@@ -1537,7 +1632,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-qEdlMTU8QarzyV1+nDqM4+lHMLr42h0iFgTauaPXUEw=";
+            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
 
             nativeBuildInputs = [ pkgs.python314 ];
             CYDO_TEST_PYTHON = "${pkgs.python314}/bin/python3";

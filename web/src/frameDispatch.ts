@@ -1,0 +1,141 @@
+import type { AgnosticEvent, ControlMessage } from "./protocol";
+
+function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
+  if (
+    typeof raw.tid !== "number" ||
+    typeof raw.history_operations !== "object" ||
+    raw.history_operations === null
+  )
+    return false;
+  const operations = raw.history_operations as Record<string, unknown>;
+  const { edit_message, edit_raw_event } = operations;
+  if (
+    (edit_message !== undefined && typeof edit_message !== "boolean") ||
+    (edit_raw_event !== undefined && typeof edit_raw_event !== "boolean")
+  )
+    return false;
+  return ["fork", "undo"].every((operation) => {
+    const kinds = operations[operation];
+    return (
+      typeof kinds === "object" &&
+      kinds !== null &&
+      Object.entries(kinds).every(
+        ([kind, mechanism]) =>
+          (kind === "user" ||
+            kind === "first_user" ||
+            kind === "provisional_user" ||
+            kind === "agent_turn") &&
+          (mechanism === "jsonl" ||
+            mechanism === "codex_native" ||
+            mechanism === "claude_native"),
+      )
+    );
+  });
+}
+
+interface FrameHandlers {
+  onTaskMessage:
+    | ((tid: number, event: AgnosticEvent, seq?: number, ts?: number) => void)
+    | null;
+  onHistoryBoundaryReplaced:
+    | ((tid: number, event: AgnosticEvent, seq: number, ts?: number) => void)
+    | null;
+  onUnconfirmedUserMessage:
+    | ((
+        tid: number,
+        msg: AgnosticEvent,
+        browserNonce?: string,
+        nativeUuid?: string,
+      ) => void)
+    | null;
+  onAgentAck: ((tid: number, nonce: string) => void) | null;
+  onControlMessage: ((msg: ControlMessage) => void) | null;
+
+  reportClientError(message: string, detail?: unknown): void;
+}
+
+export function dispatchServerFrame(
+  raw: Record<string, unknown>,
+  handlers: FrameHandlers,
+) {
+  if (raw.type === "tasks_list") {
+    if (typeof raw.complete !== "boolean" || !Array.isArray(raw.tasks))
+      throw new Error("Invalid tasks list message");
+    handlers.onControlMessage?.(raw as unknown as ControlMessage);
+  } else if (raw.type === "task_history_boundary_replaced") {
+    if (
+      typeof raw.tid !== "number" ||
+      typeof raw.seq !== "number" ||
+      !raw.event
+    )
+      throw new Error("Invalid task replacement envelope");
+    handlers.onHistoryBoundaryReplaced?.(
+      raw.tid,
+      raw.event as AgnosticEvent,
+      raw.seq,
+      typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined,
+    );
+  } else if (raw.type === "history_operations") {
+    if (!isHistoryOperationsMessage(raw))
+      throw new Error("Invalid history operations message");
+    handlers.onControlMessage?.(raw as unknown as ControlMessage);
+  } else if (
+    raw.type === "task_created" ||
+    raw.type === "task_updated" ||
+    raw.type === "task_reload" ||
+    raw.type === "title_update" ||
+    raw.type === "task_history_start" ||
+    raw.type === "task_history_end" ||
+    raw.type === "workspaces_list" ||
+    raw.type === "task_types_list" ||
+    raw.type === "project_task_types_list" ||
+    raw.type === "agents_list" ||
+    raw.type === "cydo/submission_rejected" ||
+    raw.type === "error" ||
+    raw.type === "undo_preview" ||
+    raw.type === "undo_result" ||
+    raw.type === "suggestions_update" ||
+    raw.type === "ask_user_question" ||
+    raw.type === "permission_prompt" ||
+    raw.type === "draft_updated" ||
+    raw.type === "server_status" ||
+    raw.type === "task_deleted" ||
+    raw.type === "notices_list" ||
+    raw.type === "agent_usage" ||
+    raw.type === "focus_hint" ||
+    raw.type === "scan_status"
+  ) {
+    handlers.onControlMessage?.(raw as unknown as ControlMessage);
+  } else if ("tid" in raw && typeof raw.tid === "number") {
+    if ("unconfirmedUserEvent" in raw) {
+      const browserNonce =
+        typeof raw.browser_nonce === "string" ? raw.browser_nonce : undefined;
+      handlers.onUnconfirmedUserMessage?.(
+        raw.tid,
+        raw.unconfirmedUserEvent as AgnosticEvent,
+        browserNonce,
+        typeof raw.native_uuid === "string" ? raw.native_uuid : undefined,
+      );
+    } else if (
+      "agentAck" in raw &&
+      typeof raw.agentAck === "string" &&
+      raw.agentAck
+    ) {
+      handlers.onAgentAck?.(raw.tid, raw.agentAck);
+    } else if ("event" in raw) {
+      const event = raw.event as AgnosticEvent;
+      const seq = typeof raw.seq === "number" ? raw.seq : undefined;
+      const ts =
+        typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined;
+      handlers.onTaskMessage?.(raw.tid, event, seq, ts);
+    } else {
+      handlers.reportClientError(
+        `Invalid task envelope for task ${raw.tid}: missing event payload`,
+        raw,
+      );
+    }
+  } else {
+    const kind = typeof raw.type === "string" ? raw.type : "unknown";
+    handlers.reportClientError(`Unknown WebSocket message type: ${kind}`, raw);
+  }
+}

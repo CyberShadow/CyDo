@@ -5,6 +5,10 @@ import {
   useTaskLinks,
 } from "./TaskLink";
 import { parseCreatedTaskResult } from "../cydoToolResults";
+import {
+  extractResultText,
+  unknownToolResultFields,
+} from "../toolResultFields";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState, useEffect, useRef } from "preact/hooks";
@@ -162,18 +166,6 @@ const isFileWriteTool = (
   toolServer?: string,
 ): boolean =>
   toolIs(name, driver, toolServer, "claude/Write", "codex/fileChange");
-
-function extractResultText(
-  content: ToolResultContent | null | undefined,
-): string | null {
-  if (content == null) return null;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return null;
-  const texts = content
-    .filter((b) => b.type === "text" && b.text)
-    .map((b) => b.text!);
-  return texts.length > 0 ? texts.join("") : null;
-}
 
 function extractShellInputCommand(
   input: Record<string, unknown>,
@@ -1119,258 +1111,6 @@ function formatGenericInput(
   );
 }
 
-// Map qualified tool key → set of known (ignored + consumed) toolResult field names.
-const knownResultFields: Record<string, Set<string>> = {
-  "claude/Bash": new Set([
-    "stdout",
-    "stderr",
-    "interrupted",
-    "returnCodeInterpretation",
-    "isImage",
-    "noOutputExpected",
-    "backgroundTaskId",
-    "backgroundedByUser",
-    "assistantAutoBackgrounded",
-    "persistedOutputPath",
-    "persistedOutputSize",
-    // Claude 2.1.26x reports a commit a Bash call produced; CyDo derives
-    // commit state from the repository itself, so this is informational.
-    "gitOperation",
-    "bashEditDiff",
-    // Claude 2.1.3xx: the timeout after which a foreground command was moved
-    // to the background (alongside backgroundTaskId).
-    "timedOutAfterMs",
-  ]),
-  "codex/commandExecution": new Set([
-    "exitCode",
-    "status",
-    "durationMs",
-    "command",
-    "cwd",
-    "processId",
-    "commandActions",
-  ]),
-  "codex/local_shell_call": new Set([]),
-  "codex/exec_command": new Set([]),
-  "codex/wait": new Set([]),
-  "claude/Read": new Set(["type", "file"]),
-  "claude/Edit": new Set([
-    "filePath",
-    "oldString",
-    "newString",
-    "replaceAll",
-    "originalFile",
-    "structuredPatch",
-    "userModified",
-  ]),
-  "claude/Write": new Set([
-    "type",
-    "filePath",
-    "content",
-    "originalFile",
-    "structuredPatch",
-  ]),
-  "codex/fileChange": new Set([]),
-  "claude/Glob": new Set(["filenames", "numFiles", "truncated", "durationMs"]),
-  "claude/Grep": new Set([
-    "mode",
-    "filenames",
-    "numFiles",
-    "content",
-    "numLines",
-    "numMatches",
-    "appliedLimit",
-    "appliedOffset",
-  ]),
-  "claude/TodoWrite": new Set(["oldTodos", "newTodos"]),
-  "claude/WebSearch": new Set(["query", "results", "durationSeconds"]),
-  "codex/webSearch": new Set(["query", "queries"]),
-  "claude/WebFetch": new Set([
-    "url",
-    "code",
-    "codeText",
-    "result",
-    "bytes",
-    "durationMs",
-  ]),
-  "claude/AskUserQuestion": new Set(["questions", "answers", "annotations"]),
-  "cydo:AskUserQuestion": new Set(["questions", "answers"]),
-  "claude/Task": new Set([
-    "status",
-    "prompt",
-    "agentId",
-    "content",
-    "totalDurationMs",
-    "totalTokens",
-    "totalToolUseCount",
-    "usage",
-    "isAsync",
-    "description",
-    "outputFile",
-    "canReadOutputFile",
-    "teammate_id",
-    "agent_id",
-    "agent_type",
-    "agentType",
-    "toolStats",
-    "resolvedModel",
-    "model",
-    "name",
-    "color",
-    "team_name",
-    "plan_mode_required",
-    "is_splitpane",
-    "tmux_pane_id",
-    "tmux_session_name",
-    "tmux_window_name",
-    // Claude 2.1.26x subagent accounting.
-    "harnessNoteCount",
-    "harnessTailCount",
-    "harnessSectionHash",
-    // Claude 2.1.3xx: names of the tools the subagent called, and whether
-    // SendMessage can resume it. Informational for CyDo.
-    "toolsUsed",
-    "canContinueAgent",
-  ]),
-  "claude/Agent": new Set([
-    "status",
-    "prompt",
-    "agentId",
-    "content",
-    "totalDurationMs",
-    "totalTokens",
-    "totalToolUseCount",
-    "usage",
-    "isAsync",
-    "description",
-    "outputFile",
-    "canReadOutputFile",
-    "teammate_id",
-    "agent_id",
-    "agent_type",
-    "agentType",
-    "toolStats",
-    "resolvedModel",
-    "model",
-    "name",
-    "color",
-    "team_name",
-    "plan_mode_required",
-    "is_splitpane",
-    "tmux_pane_id",
-    "tmux_session_name",
-    "tmux_window_name",
-    // Claude 2.1.26x subagent accounting.
-    "harnessNoteCount",
-    "harnessTailCount",
-    "harnessSectionHash",
-    // Claude 2.1.3xx: names of the tools the subagent called, and whether
-    // SendMessage can resume it. Informational for CyDo.
-    "toolsUsed",
-    "canContinueAgent",
-  ]),
-  "claude/TaskCreate": new Set(["task"]),
-  "claude/TaskGet": new Set(["task"]),
-  "claude/TaskList": new Set(["tasks"]),
-  "claude/TaskOutput": new Set(["retrieval_status", "task"]),
-  "claude/TaskStop": new Set(["message", "task_id", "task_type", "command"]),
-  "claude/TaskUpdate": new Set([
-    "success",
-    "taskId",
-    "updatedFields",
-    "statusChange",
-    "error",
-  ]),
-  "claude/TeamCreate": new Set([
-    "team_name",
-    "team_file_path",
-    "lead_agent_id",
-  ]),
-  "claude/TeamDelete": new Set(["success", "message", "team_name"]),
-  "claude/SendMessage": new Set([
-    "success",
-    "message",
-    "request_id",
-    "target",
-    "routing",
-  ]),
-  "claude/Skill": new Set(["success", "commandName", "allowedTools"]),
-  "claude/EnterPlanMode": new Set(["message"]),
-  "claude/ExitPlanMode": new Set([
-    "plan",
-    "filePath",
-    "isAgent",
-    "hasTaskTool",
-  ]),
-  "claude/NotebookEdit": new Set([]),
-  "cydo:Task": new Set([
-    "tasks",
-    "content",
-    "structuredContent",
-    "status",
-    "tid",
-    "qid",
-    "summary",
-    "error",
-    "title",
-    "message",
-    "note",
-    "output_file",
-    "worktree",
-    "commits",
-  ]),
-  "cydo:Ask": new Set([
-    "tasks",
-    "content",
-    "structuredContent",
-    "status",
-    "tid",
-    "qid",
-    "summary",
-    "error",
-    "title",
-    "message",
-    "note",
-    "output_file",
-    "worktree",
-    "commits",
-  ]),
-  "cydo:Request": new Set([
-    "tasks",
-    "content",
-    "structuredContent",
-    "status",
-    "tid",
-    "qid",
-    "summary",
-    "error",
-    "title",
-    "message",
-    "note",
-    "output_file",
-    "worktree",
-    "commits",
-  ]),
-  "cydo:Answer": new Set([
-    "tasks",
-    "content",
-    "structuredContent",
-    "status",
-    "tid",
-    "qid",
-    "summary",
-    "error",
-    "title",
-    "message",
-    "note",
-    "output_file",
-    "worktree",
-    "commits",
-  ]),
-  "cydo:SwitchMode": new Set(["message"]),
-  "cydo:Handoff": new Set(["message"]),
-};
-
 function formatToolUseResult(
   name: string,
   toolServer: string | undefined,
@@ -1398,11 +1138,7 @@ function formatToolUseResult(
 
   if (Object.keys(toolResult).length === 0) return null;
 
-  const known = knownResultFields[qualifiedToolKey(name, toolServer, driver)];
-  const unknown: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(toolResult)) {
-    if (!known?.has(k)) unknown[k] = v;
-  }
+  const unknown = unknownToolResultFields(name, toolServer, driver, toolResult);
 
   const consumed: h.JSX.Element | null = null;
 

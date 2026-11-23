@@ -33,6 +33,15 @@ export default tseslint.config(
     },
   },
   {
+    files: ["src/**/*.test.*", "src/test-support/**", "src/headless/client.ts"],
+    languageOptions: {
+      parserOptions: {
+        projectService: false,
+        project: "./tsconfig.tests.json",
+      },
+    },
+  },
+  {
     files: ["src/highlightLanguages.mjs"],
     extends: [tseslint.configs.disableTypeChecked],
   },

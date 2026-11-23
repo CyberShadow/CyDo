@@ -2300,14 +2300,39 @@ describe("task state reducer", () => {
 
   it("keeps lifecycle rows when the launching tool call is absent", () => {
     let s: TaskState = reduceMessage(makeState(), start, 1);
-    s = reduceMessage(s, { ...completed, status: "failed" }, 2);
+    const updatedExtras = { updatedDetail: "update-only" };
+    const notificationExtras = { notificationDetail: "notification-only" };
+    s = reduceMessage(
+      s,
+      {
+        type: "task/updated",
+        task_id: start.task_id,
+        run_id: start.run_id,
+        extras: updatedExtras,
+      },
+      2,
+    );
+    s = reduceMessage(
+      s,
+      { ...completed, status: "failed", extras: notificationExtras },
+      3,
+    );
     expect(startedRow(s)?.taskState).toEqual({ status: "failed" });
     expect(s.messages).toMatchObject([
-      { subtype: "task_lifecycle", rawSource: start },
+      {
+        subtype: "task_lifecycle",
+        rawSource: start,
+        extraFields: updatedExtras,
+      },
       {
         subtype: "task_lifecycle",
         content: [{ type: "text", text: "Task failed: Agent finished" }],
+        extraFields: notificationExtras,
       },
+    ]);
+    expect(s.messages.map((row) => row.extraFields)).toEqual([
+      updatedExtras,
+      notificationExtras,
     ]);
   });
 });

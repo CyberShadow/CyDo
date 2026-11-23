@@ -20,7 +20,7 @@ import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from "fs";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 import { activeStatusBand } from "./fixtures";
 
 // ---------------------------------------------------------------------------

@@ -146,9 +146,9 @@ binary.
 
 **Reproduce behaviour, don't simulate it.** Make the real backend and agent
 produce the situation under test. Do not fabricate frames, events, or files and
-inject them into the WebSocket, page, or reducer. The planned browserless
-`harness` and `backend` tests will use a client that plays the browser's role
-over `/ws` against the real backend and agent. Planned recorded fixtures for
+inject them into the WebSocket, page, or reducer. Browserless `harness` and `backend`
+tests use a client that plays the browser's role over `/ws` against the real
+backend and agent. Planned recorded fixtures for
 Vitest will come from recorder harness tests and be checked by
 `recorded-fixtures-fresh`. Never hand-write or hand-edit those fixtures.
 
@@ -158,7 +158,7 @@ whether it checks how CyDo drives agents.
 | Runner | Every agent | Default agent |
 | --- | --- | --- |
 | Playwright | `tests/harness-ui/` | `tests/ui/` |
-| Planned browserless Node runner | `tests/harness/` | `tests/backend/` |
+| Browserless Node runner | `tests/harness/` | `tests/backend/` |
 
 `ui` and `backend` tests never name an agent. State the reason for each
 capability tag in `harness-ui` or `harness` in a line comment immediately
@@ -169,3 +169,13 @@ All Playwright specs and custom fixtures derive from the `test` exported by
 `tests/playwright-fixtures.ts`, directly or through a shared fixture. Use the
 root `agentType` fixture. The manifest check verifies the registered fixtures
 for every test. Set `CYDO_TEST_AGENT` explicitly when running Playwright directly.
+
+For a browserless test, add a `*.test.ts` file in `tests/harness/` or
+`tests/backend/` and register it with
+`harnessTest(title, options, async ({ client, agentType, backend }) => { … })`
+from `tests/lib/harness.ts`. Drive the backend through the client and use
+`client.waitFor` to assert on reduced task state. In `harness`, set `only` or
+`except` with a `because` string when an agent capability restricts the test.
+The runner checks backend exit and unknown agent data after the test.
+Use `allowUnknownAgentData` only in tests that assert on that data themselves.
+Run the cell by its `e2e-<kind>-<agent>-<stem>-<slug>` check name.

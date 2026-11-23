@@ -80,6 +80,26 @@ function getExtras(msg: {
   return undefined;
 }
 
+function mergeExtras(
+  earlier: Record<string, unknown> | undefined,
+  later: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  return earlier && later ? { ...earlier, ...later } : (later ?? earlier);
+}
+
+function contentExtras(content: unknown): Record<string, unknown> | undefined {
+  if (!Array.isArray(content)) return undefined;
+  let extras: Record<string, unknown> | undefined;
+  for (const block of content as unknown[]) {
+    if (typeof block === "object" && block !== null && "extras" in block)
+      extras = mergeExtras(
+        extras,
+        getExtras(block as import("./protocol").ContentBlock),
+      );
+  }
+  return extras;
+}
+
 /** Append `event` to `msg.rawSource` and accumulate its seq into `msg.seq`.
  *  Mutates `msg` in place — callers must already own the message. */
 function appendRawSource(
@@ -493,6 +513,7 @@ function reduceTaskLifecycle(
       id,
       type: "system" as const,
       subtype: "task_lifecycle" as const,
+      extraFields: getExtras(msg),
       content: [{ type: "text" as const, text }],
       rawSource: msg,
       seq,
@@ -510,7 +531,8 @@ function reduceTaskUpdated(
   msg: TaskUpdatedEvent,
 ): SessionState {
   const hasStateChange = msg.status !== undefined || msg.error !== undefined;
-  if (!hasStateChange && !msg.is_backgrounded) return s;
+  const hasExtras = !!getExtras(msg);
+  if (!hasStateChange && !msg.is_backgrounded && !hasExtras) return s;
   const change = {
     ...(msg.status !== undefined && { status: msg.status }),
     ...(msg.error !== undefined && { error: msg.error }),
@@ -519,7 +541,7 @@ function reduceTaskUpdated(
     withNativeTaskState(b, s, msg, {
       ...change,
       ...(msg.is_backgrounded && { foreground: false }),
-    }) ?? (hasStateChange ? withTaskState(b, s, msg, change) : s)
+    }) ?? (hasStateChange || hasExtras ? withTaskState(b, s, msg, change) : s)
   );
 }
 
@@ -544,6 +566,8 @@ function withTaskState(
   t.messages[index] = updated;
   updated.taskState = b.object(updated.taskState!);
   Object.assign(updated.taskState, change);
+  if (event.type === "task/updated")
+    updated.extraFields = mergeExtras(updated.extraFields, getExtras(event));
   return t;
 }
 
@@ -1198,7 +1222,7 @@ function reduceItemStartedUserMessage(
       mergedUuids,
       isCompactSummary: event.isCompactSummary || undefined,
       parentToolUseId: event.parent_tool_use_id,
-      extraFields: getExtras(event),
+      extraFields: mergeExtras(getExtras(event), contentExtras(content)),
       rawSource: event,
       seq,
       uuid: event.uuid,
@@ -1228,7 +1252,7 @@ function reduceItemStartedUserMessage(
       : event.is_steering || displacedPlaceholder?.isSteering || undefined,
     isCompactSummary: event.isCompactSummary || undefined,
     parentToolUseId: event.parent_tool_use_id,
-    extraFields: getExtras(event),
+    extraFields: mergeExtras(getExtras(event), contentExtras(content)),
     rawSource: event,
     seq,
     uuid: event.uuid,
@@ -1398,6 +1422,21 @@ export function reduceAgentAckIn(
   return t;
 }
 
+export const supportedItemTypes: ReadonlySet<string> = new Set([
+  "text",
+  "thinking",
+  "tool_use",
+  "unrecognized",
+  "user_message",
+]);
+
+export function resultTargetBlock(
+  s: SessionState,
+  itemId: string,
+): Block | undefined {
+  return s.blocks.get(s.itemIdMap.get(itemId) ?? itemId);
+}
+
 function reduceItemStarted(
   b: WriteBatch,
   s: SessionState,
@@ -1460,7 +1499,16 @@ function reduceItemStarted(
     state.itemIdMap = b.map(state.itemIdMap);
     state.itemIdMap.set(event.item_id, blockKey);
   }
-  if (isDuplicateBlockKey) return state;
+  const extras = mergeExtras(getExtras(event), contentExtras(event.content));
+  if (isDuplicateBlockKey) {
+    if (extras) {
+      const existing = b.object(state.blocks.get(blockKey)!);
+      existing.extras = mergeExtras(existing.extras, extras);
+      state.blocks = b.map(state.blocks);
+      state.blocks.set(blockKey, existing);
+    }
+    return state;
+  }
 
   const creationOrder = msg.nextCreationOrder ?? 0;
   msg.nextCreationOrder = creationOrder + 1;
@@ -1475,7 +1523,10 @@ function reduceItemStarted(
   const driver = s.driver ?? s.sessionInfo?.agent;
   const block = b.adopt<Block>({
     itemId: event.item_id,
-    type: blockType,
+    ...(blockType === "other"
+      ? { type: blockType, itemType: event.item_type }
+      : { type: blockType }),
+    extras,
     text: event.text ?? "",
     name: event.name,
     toolServer: event.tool_server,
@@ -1574,8 +1625,7 @@ function reduceItemCompleted(
   updated.completed = true;
   if (event.text !== undefined) updated.text = event.text;
   if (event.is_narration) updated.narration = true;
-  const completedExtras = getExtras(event);
-  if (completedExtras) updated.extras = completedExtras;
+  updated.extras = mergeExtras(block.extras, getExtras(event));
   if (isToolUse) updated.input = input;
 
   // Append to rawSource of the parent message
@@ -1830,6 +1880,10 @@ function reduceItemResult(
   t.blocks = b.map(t.blocks);
   const updated = b.object(block);
   t.blocks.set(blockKey, updated);
+  updated.extras = mergeExtras(
+    block.extras,
+    mergeExtras(getExtras(event), contentExtras(event.content)),
+  );
   updated.result = {
     toolUseId: event.item_id,
     content: event.content as import("./types").ToolResultContent,
@@ -1876,7 +1930,7 @@ function reduceTurnDelta(
     updated.parentToolUseId ??= event.parent_tool_use_id;
   if (event.is_sidechain) updated.isSidechain = event.is_sidechain;
   const deltaExtras = getExtras(event);
-  if (deltaExtras) updated.extraFields = deltaExtras;
+  updated.extraFields = mergeExtras(updated.extraFields, deltaExtras);
   if (event.uuid) updated.uuid = event.uuid;
 
   // Attach to rawSource for "View source" → "Raw".
@@ -1907,7 +1961,7 @@ function reduceTurnStop(
     updated.parentToolUseId ??= event.parent_tool_use_id;
   if (event.is_sidechain) updated.isSidechain ??= event.is_sidechain;
   const stopExtras = getExtras(event);
-  if (stopExtras) updated.extraFields ??= stopExtras;
+  updated.extraFields = mergeExtras(stopExtras, updated.extraFields);
   if (updated.nativeId !== undefined)
     throw new Error("Assistant message already has a native identity");
   updated.nativeId = event.uuid;

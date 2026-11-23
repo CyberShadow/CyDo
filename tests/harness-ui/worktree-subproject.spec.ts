@@ -2,7 +2,7 @@ import { test, expect, type AgentType } from "../playwright-fixtures";
 import { spawn, execFileSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 
 const BACKEND_URL = "http://localhost:3940";
 

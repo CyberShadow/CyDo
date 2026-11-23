@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "fs";
 import { basename, dirname, join, relative } from "path";
-import { writeTestConfig } from "./test-config";
+import { writeTestConfig } from "../lib/config";
 import {
   test,
   expect,
