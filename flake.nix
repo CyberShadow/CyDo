@@ -997,15 +997,8 @@ EOF
 
               export MOCK_ANTHROPIC_CAPTURE=/tmp/mock-anthropic-requests.ndjson
               rm -f "$MOCK_ANTHROPIC_CAPTURE"
-              ${lib.optionalString (
-                lib.hasPrefix "harness-ui/model-effort-reaches-api.spec.ts:" testMatch
-                || (agentType == "codex" && (
-                  lib.hasPrefix "harness-ui/continuation.spec.ts:" testMatch
-                  || lib.hasPrefix "harness-ui/resume.spec.ts:" testMatch))
-              ) ''
               export MOCK_OPENAI_CAPTURE=/tmp/mock-openai-requests.ndjson
               rm -f "$MOCK_OPENAI_CAPTURE"
-              ''}
               ${pkgs.nodejs_22}/bin/node $src/mock-api/server.mjs >/tmp/mock-api.log 2>&1 &
               MOCK_PID=$!
               for i in $(seq 1 15); do

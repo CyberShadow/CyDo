@@ -24,3 +24,13 @@ export function isTaskWaiting(
 ): boolean {
   return task !== undefined && computeStatusClass(task) === "waiting";
 }
+
+export function canKillTask({
+  alive,
+  canStop,
+}: {
+  alive: boolean;
+  canStop: boolean;
+}): boolean {
+  return alive && canStop;
+}

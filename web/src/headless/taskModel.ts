@@ -56,6 +56,7 @@ export class TaskModel {
       driver: task.driver,
       childCount: task.child_count,
       alive: task.alive,
+      canStop: task.canStop ?? false,
       stdinClosed: task.stdinClosed ?? false,
       resumable: task.resumable,
       isProcessing: task.isProcessing,

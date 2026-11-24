@@ -218,7 +218,8 @@ function assertRepairedContinuationHistory(
   tool: ContinuationTool,
 ) {
   const rows = parseHistoryJsonl(rawHistory);
-  const successPrefix = tool === "SwitchMode" ? "Mode switch to '" : "Handoff to '";
+  const successPrefix =
+    tool === "SwitchMode" ? "Mode switch to '" : "Handoff to '";
 
   if (agentType === "claude") {
     assertClaudeContinuationResult(rows, tool, successPrefix);
@@ -228,9 +229,10 @@ function assertRepairedContinuationHistory(
   }
 
   for (const fragment of rejectedContinuationHistoryFragments) {
-    expect(rawHistory, `Unexpected stale continuation history: ${fragment}`).not.toContain(
-      fragment,
-    );
+    expect(
+      rawHistory,
+      `Unexpected stale continuation history: ${fragment}`,
+    ).not.toContain(fragment);
   }
 }
 
@@ -268,7 +270,10 @@ test("keep_context continuation injects prompt template", async ({
     const first = captured!().find((request) =>
       request.userText?.startsWith(wrapper),
     );
-    expect(first, "Expected the first SwitchMode continuation request").toBeDefined();
+    expect(
+      first,
+      "Expected the first SwitchMode continuation request",
+    ).toBeDefined();
     const { input } = first!;
     const call = exactlyOne(
       input.filter(
@@ -309,10 +314,14 @@ test("keep_context continuation injects prompt template", async ({
             span.text.includes(promptTemplate),
         ),
     );
-    expect(correction, "Expected the developer correction after the native abort")
-      .toBeGreaterThan(input.indexOf(abort));
-    expect(prompt, "Expected the wrapped continuation prompt after the correction")
-      .toBeGreaterThan(correction);
+    expect(
+      correction,
+      "Expected the developer correction after the native abort",
+    ).toBeGreaterThan(input.indexOf(abort));
+    expect(
+      prompt,
+      "Expected the wrapped continuation prompt after the correction",
+    ).toBeGreaterThan(correction);
     return;
   }
 
@@ -465,7 +474,10 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
         }
         const interruptionUuid = interruptedClaudeUserUuid(frame);
         if (interruptionUuid && typeof frame.tid === "number") {
-          liveInterruptionMarkers.push({ tid: frame.tid, uuid: interruptionUuid });
+          liveInterruptionMarkers.push({
+            tid: frame.tid,
+            uuid: interruptionUuid,
+          });
         }
         const continuationReload = continuationReloadFromFrame(frame);
         if (continuationReload) continuationReloads.push(continuationReload);
@@ -498,8 +510,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
   // Handoff, so retain A's tid before navigation can move to its successor.
   const handingOffTasks = () =>
     taskCreatedEvents.filter(
-      (event) =>
-        event.relation_type === "subtask" && event.parent_tid === tidG,
+      (event) => event.relation_type === "subtask" && event.parent_tid === tidG,
     );
   await expect(async () => {
     expect(handingOffTasks()).toHaveLength(1);
@@ -565,13 +576,15 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
     const requests = captured!();
     const source = requests.find(
       (request) =>
-        request.userText?.startsWith("[SYSTEM: Task prompt: conversation -> test_handoff]") &&
-        request.userText.includes("\n\ncall handoff done test-prompt\n"),
+        request.userText?.startsWith(
+          "[SYSTEM: Task prompt: conversation -> test_handoff]",
+        ) && request.userText.includes("\n\ncall handoff done test-prompt\n"),
     );
     const successor = requests.find(
       (request) =>
-        request.userText?.startsWith("[SYSTEM: Handoff: test_handoff -> done]") &&
-        request.userText.includes("\n\ntest-prompt\n"),
+        request.userText?.startsWith(
+          "[SYSTEM: Handoff: test_handoff -> done]",
+        ) && request.userText.includes("\n\ntest-prompt\n"),
     );
     expect(source?.threadId).toBeTruthy();
     expect(successor?.threadId).toBeTruthy();
@@ -683,181 +696,81 @@ test("handoff replay rebuilds known system message metadata", async ({
   ).toBeVisible({ timeout });
 });
 
-test("SwitchMode from sub-task sends is_continuation flag", async ({
-  page,
-  agentType,
-}) => {
-  // Listen for websocket broadcast frames sent to ALL clients regardless
-  // of subscription. The process/exit event with is_continuation is only sent
-  // to subscribers of the child's tid, which is racy (the child can exit
-  // before any client subscribes). task_reload with reason "continuation" is
-  // the reliable broadcast equivalent.
-  const taskCreatedEvents: Array<{ tid: number; relation_type?: string }> = [];
-  const reloadEvents: Array<{ tid: number; reason?: string }> = [];
-  page.on("websocket", (ws) => {
-    ws.on("framereceived", (event) => {
-      try {
-        const data = JSON.parse(event.payload.toString());
-        if (data.type === "task_created") {
-          taskCreatedEvents.push({
-            tid: data.tid,
-            relation_type: data.relation_type,
-          });
-        } else if (data.type === "task_reload") {
-          reloadEvents.push({
-            tid: data.tid,
-            reason: data.reason,
-          });
-        }
-      } catch {
-        /* ignore non-JSON frames */
-      }
+// Codex can exit successfully on this stall before the test clicks Kill.
+test(
+  "on_yield does not fire on non-zero exit",
+  { tag: "@no-codex" },
+  async ({ page, agentType }) => {
+    // Keep Codex skipped for now: in this mocked stall path, Codex/mock behavior
+    // is not yet deterministic enough to keep the child stalled until kill assertion.
+
+    const taskCreatedEvents: Array<{
+      tid: number;
+      parent_tid: number;
+      relation_type: string;
+    }> = [];
+    const taskUpdatedEvents: Array<{ tid: number; alive: boolean }> = [];
+    page.on("websocket", (ws) => {
+      ws.on("framereceived", (event) => {
+        try {
+          const data = JSON.parse(event.payload.toString());
+          if (data.type === "task_created") {
+            taskCreatedEvents.push({
+              tid: data.tid,
+              parent_tid: data.parent_tid,
+              relation_type: data.relation_type,
+            });
+          } else if (data.type === "task_updated") {
+            taskUpdatedEvents.push({
+              tid: data.task.tid,
+              alive: data.task.alive,
+            });
+          }
+        } catch {}
+      });
     });
-  });
 
-  // Create root task G and enter its session.
-  await enterSession(page);
+    await enterSession(page);
 
-  // G creates child C of type blank. C's initial prompt is
-  // "call switchmode plan", triggering a keep_context continuation.
-  await sendMessage(page, "call task blank call switchmode plan");
+    // Create a sub-task of type test_on_yield with a stalling LLM response so
+    // the sub-task stays alive long enough for us to kill it.
+    await sendMessage(page, "call task test_on_yield stall session");
 
-  const timeout = responseTimeout(agentType);
-
-  // Wait for the child task to be created first; otherwise continuation reload
-  // checks can race ahead before the sub-task exists on slower MCP paths.
-  await expect(async () => {
-    const subTaskCreated = taskCreatedEvents.find(
+    // Wait for the sub-task to be created (task_created is broadcast to all clients).
+    await expect(async () => {
+      const subTask = taskCreatedEvents.find(
+        (e) => e.relation_type === "subtask",
+      );
+      expect(subTask).toBeTruthy();
+    }).toPass();
+    const subTaskTid = taskCreatedEvents.find(
       (e) => e.relation_type === "subtask",
-    );
-    expect(subTaskCreated).toBeTruthy();
-  }).toPass({ timeout });
+    )!.tid;
 
-  // Wait for a task_reload with reason "continuation" — this confirms the
-  // backend processed the SwitchMode and transitioned the task in-place.
-  await expect(async () => {
-    const continuationReload = reloadEvents.find(
-      (e) => e.reason === "continuation",
-    );
-    expect(continuationReload).toBeTruthy();
-  }).toPass({ timeout });
-});
+    await expect(
+      page.locator(`.sidebar-item[data-tid="${subTaskTid}"]`),
+    ).toHaveClass(/\bactive\b/);
 
-test("on_yield continuation auto-fires on clean exit", async ({
-  page,
-  agentType,
-}) => {
-  // Listen for task_created broadcast frames — sent to ALL clients regardless of subscription.
-  const taskCreatedEvents: Array<{
-    tid: number;
-    parent_tid: number;
-    relation_type: string;
-  }> = [];
-  page.on("websocket", (ws) => {
-    ws.on("framereceived", (event) => {
-      try {
-        const data = JSON.parse(event.payload.toString());
-        if (data.type === "task_created") {
-          taskCreatedEvents.push({
-            tid: data.tid,
-            parent_tid: data.parent_tid,
-            relation_type: data.relation_type,
-          });
-        }
-      } catch {
-        /* ignore non-JSON frames */
-      }
-    });
-  });
+    // Other task panes stay mounted while hidden, so scope Kill to the child.
+    await taskPane(page, subTaskTid)
+      .getByRole("button", { name: "Kill", exact: true })
+      .click();
 
-  await enterSession(page);
+    // Wait for the sub-task to show as dead via broadcast task_updated.
+    await expect(async () => {
+      const deadUpdate = taskUpdatedEvents.find(
+        (e) => e.tid === subTaskTid && !e.alive,
+      );
+      expect(deadUpdate).toBeTruthy();
+    }).toPass();
 
-  // Create a sub-task of type test_on_yield. The mock agent produces a text
-  // reply and exits cleanly (code 0) without calling SwitchMode/Handoff.
-  // The on_yield continuation should auto-fire, creating a blank successor.
-  await sendMessage(page, "call task test_on_yield hello");
-
-  // A task_created with relation_type "continuation" must appear.
-  await expect(async () => {
+    // No task_created with relation_type "continuation" should have appeared.
     const continuationCreated = taskCreatedEvents.find(
       (e) => e.relation_type === "continuation",
     );
-    expect(continuationCreated).toBeTruthy();
-  }).toPass();
-});
-
-// Codex excluded: Codex exited successfully after the mock stream error,
-// triggering on_yield before Kill (777f6f1b).
-test("on_yield does not fire on non-zero exit", { tag: "@no-codex" }, async ({ page, agentType }) => {
-  // Keep Codex skipped for now: in this mocked stall path, Codex/mock behavior
-  // is not yet deterministic enough to keep the child stalled until kill assertion.
-
-  const taskCreatedEvents: Array<{
-    tid: number;
-    parent_tid: number;
-    relation_type: string;
-  }> = [];
-  const taskUpdatedEvents: Array<{ tid: number; alive: boolean }> = [];
-  page.on("websocket", (ws) => {
-    ws.on("framereceived", (event) => {
-      try {
-        const data = JSON.parse(event.payload.toString());
-        if (data.type === "task_created") {
-          taskCreatedEvents.push({
-            tid: data.tid,
-            parent_tid: data.parent_tid,
-            relation_type: data.relation_type,
-          });
-        } else if (data.type === "task_updated") {
-          taskUpdatedEvents.push({
-            tid: data.task.tid,
-            alive: data.task.alive,
-          });
-        }
-      } catch {}
-    });
-  });
-
-  await enterSession(page);
-
-  // Create a sub-task of type test_on_yield with a stalling LLM response so
-  // the sub-task stays alive long enough for us to kill it.
-  await sendMessage(page, "call task test_on_yield stall session");
-
-  // Wait for the sub-task to be created (task_created is broadcast to all clients).
-  await expect(async () => {
-    const subTask = taskCreatedEvents.find(
-      (e) => e.relation_type === "subtask",
-    );
-    expect(subTask).toBeTruthy();
-  }).toPass();
-  const subTaskTid = taskCreatedEvents.find(
-    (e) => e.relation_type === "subtask",
-  )!.tid;
-
-  await expect(
-    page.locator(`.sidebar-item[data-tid="${subTaskTid}"]`),
-  ).toHaveClass(/\bactive\b/);
-
-  // Other task panes stay mounted while hidden, so scope Kill to the child.
-  await taskPane(page, subTaskTid)
-    .getByRole("button", { name: "Kill", exact: true })
-    .click();
-
-  // Wait for the sub-task to show as dead via broadcast task_updated.
-  await expect(async () => {
-    const deadUpdate = taskUpdatedEvents.find(
-      (e) => e.tid === subTaskTid && !e.alive,
-    );
-    expect(deadUpdate).toBeTruthy();
-  }).toPass();
-
-  // No task_created with relation_type "continuation" should have appeared.
-  const continuationCreated = taskCreatedEvents.find(
-    (e) => e.relation_type === "continuation",
-  );
-  expect(continuationCreated).toBeFalsy();
-});
+    expect(continuationCreated).toBeFalsy();
+  },
+);
 
 test("input box stays empty after mode switch", async ({ page, agentType }) => {
   const liveInterruptionUuids: string[] = [];

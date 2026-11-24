@@ -1,6 +1,7 @@
 import { dispatchServerFrame } from "../frameDispatch";
 import type { AgnosticEvent, ControlMessage } from "../protocol";
-import type { TaskState } from "../types";
+import { canonicalUserTextFromDisplayMessage } from "../userText";
+import type { DisplayMessage, TaskState } from "../types";
 import { toolIs } from "../toolIdentity";
 import { HistoryRequests } from "./historyRequests";
 import { TaskModel } from "./taskModel";
@@ -112,6 +113,70 @@ export class HarnessClient {
     );
   }
 
+  /** Mirror an unqualified Playwright toBeVisible locator's strictness. */
+  waitForOne<T>(label: string, find: () => T[], timeoutMs?: number) {
+    return this.waitFor(
+      label,
+      () => {
+        const matches = find();
+        if (matches.length > 1)
+          throw new Error(
+            `Expected one match for ${label}, found ${matches.length}`,
+          );
+        return matches[0];
+      },
+      timeoutMs,
+    );
+  }
+
+  /** Mirror assistantText: top-level text and command-output blocks in render order. */
+  assistantTexts(tid: number, after?: DisplayMessage) {
+    const task = this.tasks.get(tid);
+    if (!task) return [];
+    const messages = after
+      ? task.messages.slice(task.messages.indexOf(after) + 1)
+      : task.messages;
+    return messages.flatMap((message) =>
+      message.type === "assistant" && !message.parentToolUseId
+        ? (message.blockIds ?? []).flatMap((id) => {
+            const block = task.blocks.get(id);
+            return block?.type === "text" || block?.type === "command_output"
+              ? [block.text]
+              : [];
+          })
+        : [],
+    );
+  }
+
+  waitForAssistantText(tid: number, text: string) {
+    return this.waitForOne(`task ${tid} assistant text ${text}`, () =>
+      this.assistantTexts(tid).filter((value) => value.includes(text)),
+    );
+  }
+
+  /** Mirror .message.assistant-message, a superset including nested messages. */
+  assistantMessageCount(tid: number) {
+    return (
+      this.tasks
+        .get(tid)
+        ?.messages.filter((message) => message.type === "assistant").length ?? 0
+    );
+  }
+
+  /** Mirror .system-user-message hasText, including both the label and canonical body. */
+  systemMessages(target: number | TaskState, text: string) {
+    const task = typeof target === "number" ? this.tasks.get(target) : target;
+    return (
+      task?.messages.filter(
+        (message) =>
+          message.type === "user" &&
+          message.cydoMeta &&
+          (message.cydoMeta.label.includes(text) ||
+            canonicalUserTextFromDisplayMessage(message).includes(text)),
+      ) ?? []
+    );
+  }
+
   waitForTurnIdle(
     tid: number,
     timeoutMs: number,
@@ -168,6 +233,10 @@ export class HarnessClient {
       content: [{ type: "text", text }],
       correlation_id: crypto.randomUUID(),
     });
+  }
+
+  stopTask(tid: number) {
+    this.send({ type: "stop", tid });
   }
 
   childTids(parentTid: number, relationType: string) {
