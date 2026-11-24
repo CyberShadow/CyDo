@@ -225,12 +225,14 @@ async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
   expect(backups).toHaveLength(1);
 }
 
+// Checks the native Codex thread undo backup.
 test(
   "busy Codex undo rejects a second confirmation during backup",
   { tag: "@codex-only" },
   async ({ page }) => confirmUndoTwice(page, "busy"),
 );
 
+// Checks the native Codex thread undo backup.
 test(
   "stopped Codex undo rejects a second confirmation during backup",
   { tag: "@codex-only" },

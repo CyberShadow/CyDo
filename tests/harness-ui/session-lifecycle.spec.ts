@@ -110,6 +110,7 @@ test("sending message to stopped session auto-resumes it", async ({
   });
 });
 
+// Checks replay of Codex’s native fileChange item.
 test("codex reload replays a file change", { tag: "@codex-only" }, async ({
   page,
   agentType,

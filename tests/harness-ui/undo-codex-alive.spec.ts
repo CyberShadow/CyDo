@@ -1184,6 +1184,7 @@ codexProfileTest(
   },
 );
 
+// Uses Codex’s native steering and history boundaries.
 test(
   "bootstrap turn steer has no history actions after reload",
   { tag: "@codex-only" },

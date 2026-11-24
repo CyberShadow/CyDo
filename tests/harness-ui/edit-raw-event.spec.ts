@@ -227,6 +227,7 @@ test("edit raw JSON event persists to disk across reload", { tag: "@no-codex" },
   expect(reopenedValue).toContain(marker);
 });
 
+// Edits a writable JSONL transcript. Codex serves native conversation history.
 test("clearing raw JSON deletes the source line instead of writing null", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -248,6 +249,7 @@ test("clearing raw JSON deletes the source line instead of writing null", { tag:
   expect(rewrittenFile.length).toBeLessThan(originalFile.length);
 });
 
+// Edits a writable JSONL transcript. Codex serves native conversation history.
 test("editing raw JSON to two top-level objects expands into two history lines", { tag: "@no-codex" }, async ({
   page,
   agentType,
@@ -275,6 +277,7 @@ test("editing raw JSON to two top-level objects expands into two history lines",
   expect(rawLines.filter((line) => line.includes(secondText))).toHaveLength(1);
 });
 
+// Edits a writable JSONL transcript. Codex serves native conversation history.
 test("invalid raw JSON edit is rejected and leaves the JSONL file unchanged", { tag: "@no-codex" }, async ({
   page,
   agentType,

@@ -176,6 +176,7 @@ supports_websockets = false
   },
 });
 
+// Checks the native Codex function-call result used for the task error.
 test(
   "live invalid child task_type returns structured task error payload",
   { tag: "@codex-only" },

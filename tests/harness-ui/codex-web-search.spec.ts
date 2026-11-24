@@ -142,6 +142,7 @@ supports_websockets = false
   },
 });
 
+// Uses Codex’s native webSearch item and replay.
 test("codex web search renders query subtitle and formatted results", { tag: "@codex-only" }, async ({
   page,
   restartableBackend,

@@ -60,6 +60,7 @@ test("cumulative diff shows net change after codex create and update", { tag: "@
   );
 });
 
+// Checks streaming Markdown from Codex’s native fileChange item.
 test("live codex fileChange markdown add renders inline preview and rendered viewer tab", { tag: "@codex-only" }, async ({
   page,
   agentType,

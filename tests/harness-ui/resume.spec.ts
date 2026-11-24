@@ -727,6 +727,7 @@ test("waiting parent retains pre-restart completed child in batch results", { ta
   );
 });
 
+// Exercises restart delivery of Claude-created questions and their native history.
 test("restart restores a partial batch and outstanding questions", { tag: "@claude-only" }, async ({
   page,
   restartableBackend,
