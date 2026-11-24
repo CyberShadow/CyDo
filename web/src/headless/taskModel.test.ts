@@ -12,6 +12,19 @@ function userMessage(text: string): ItemStartedEvent {
 }
 
 describe("TaskModel", () => {
+  it("finds child IDs by both parent and relation", () => {
+    const model = new TaskModel();
+    model.create(1, undefined);
+    model.create(2, 1, "subtask");
+    model.create(3, 1, "continuation");
+    model.create(4, 2, "subtask");
+
+    expect(model.childTids(1, "subtask")).toEqual([2]);
+    expect(model.childTids(1, "continuation")).toEqual([3]);
+    expect(model.childTids(2, "subtask")).toEqual([4]);
+    expect(model.childTids(3, "subtask")).toEqual([]);
+  });
+
   it("reduces events into separate task transcripts even when sequence numbers coincide", () => {
     const model = new TaskModel();
     model.applyEvent(1, userMessage("Parent prompt"), 1, 1000);

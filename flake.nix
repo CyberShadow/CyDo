@@ -875,6 +875,13 @@ EOF
               ++ lib.optionals (kinds.${testFileKind specFile}.runner == "playwright") playwrightSupport
               ++ [ (specInputPath specFile) ] ++ (extraSpecPaths.${specFile} or []));
           });
+          playwrightResultSources = lib.fileset.toSource {
+            root = ./web;
+            fileset = lib.fileset.unions [
+              ./web/src/toolResultFields.ts
+              ./web/src/toolIdentity.ts
+            ];
+          };
 
           mkCell = {
             name,
@@ -1081,6 +1088,10 @@ EOF
               ''}
 
               cp -r $src /tmp/tests
+              ${lib.optionalString (builtins.elem "harness-ui/ask-answer-helpers.ts"
+                (extraSpecInputs.${specFile} or [])) ''
+              ln -s ${playwrightResultSources} /tmp/web
+              ''}
               chmod -R u+w /tmp/tests
               chmod +x /tmp/tests/extra-fields-wrapper.sh
               chmod +x /tmp/tests/claude-capture-wrapper.sh
@@ -1187,6 +1198,7 @@ EOF
             src = testListingSrc;
             nativeBuildInputs = [ pkgs.playwright-test pkgs.nodejs_22 ];
             buildPhase = ''
+              ln -s ${playwrightResultSources} ../web
               HOME=/tmp/pw-home
               mkdir -p $HOME
               playwright test --list --reporter=json,./check-test-root.ts > manifest.json || {

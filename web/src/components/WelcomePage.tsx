@@ -4,7 +4,7 @@ import type { TaskState } from "../types";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
 import { TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
-import { computeStatusClass } from "./Sidebar";
+import { computeStatusClass } from "../taskStatus";
 import { isInteractiveTarget, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
 import { LogoBanner } from "./LogoBanner";

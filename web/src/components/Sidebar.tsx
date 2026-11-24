@@ -1,6 +1,7 @@
 import type { TaskState } from "../types";
 import type { AgentUsageMessage, SidebarUiConfig, UiConfig } from "../protocol";
 import { AccountUsage } from "./AccountUsage";
+import { computeStatusClass } from "../taskStatus";
 import { memo } from "preact/compat";
 import {
   useCallback,
@@ -407,27 +408,6 @@ export function computeGlobalAttention(
     if (task.needsAttention) result = "attention";
   }
   return result;
-}
-
-export function computeStatusClass(t: {
-  isProcessing: boolean;
-  alive: boolean;
-  stdinClosed?: boolean;
-  resumable: boolean;
-  status?: string;
-  hasMessages?: boolean;
-}): string {
-  if (t.isProcessing) return t.status === "waiting" ? "waiting" : "processing";
-  if (t.alive && t.stdinClosed) return "ending";
-  // Between turns but not idle: its background work or sub-tasks will
-  // start the next turn.
-  if (t.alive) return t.status === "waiting" ? "waiting" : "alive";
-  if (t.status === "failed") return "failed";
-  if (t.resumable) return "resumable";
-  if (t.status === "importable") return "importable";
-  if (t.status === "completed") return "completed";
-  if (t.status === "pending" && !t.hasMessages) return "draft";
-  return "";
 }
 
 function collectTasks(node: TreeNode, skipArchived: boolean): SidebarTask[] {

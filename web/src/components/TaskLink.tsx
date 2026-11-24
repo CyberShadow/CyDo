@@ -2,7 +2,7 @@ import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { TypeInfo } from "../useSessionManager";
-import { computeStatusClass } from "./Sidebar";
+import { computeStatusClass } from "../taskStatus";
 import { TaskIcon } from "./TaskTypeIcon";
 
 export interface TaskLinkDirectory {

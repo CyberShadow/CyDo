@@ -32,6 +32,7 @@ import { useDevMode } from "../devMode";
 import { Markdown } from "./Markdown";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
 import { ReplacementEventsContext, SourceView } from "./SourceView";
+import { selectSystemUserMessageDisplay } from "../systemUserMessageDisplay";
 import { StatusBand } from "./StatusBand";
 import { UndoMenu, type UndoSelection } from "./UndoMenu";
 import editIcon from "../icons/edit.svg?raw";
@@ -297,9 +298,9 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
     </div>
   );
 
-  const hasVars = meta.vars && Object.keys(meta.vars).length > 0;
+  const display = selectSystemUserMessageDisplay(meta);
 
-  if (!hasVars) {
+  if (!display) {
     // Nudge-style: collapsed divider or expanded full text
     if (!showFull) {
       return (
@@ -349,11 +350,7 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
 
   // Template-style: default view shows label + vars (task_description etc.)
   // Keep "user-message" class for backward compatibility with existing selectors.
-  const bodyVar = meta.bodyVar;
-  const bodyValue = bodyVar && meta.vars ? meta.vars[bodyVar] : undefined;
-  const otherVars = meta.vars
-    ? Object.entries(meta.vars).filter(([k]) => k !== bodyVar)
-    : [];
+  const { body, otherVars } = display;
 
   return (
     <div
@@ -378,14 +375,14 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
         {meta.label}
       </div>
       {images}
-      {bodyValue !== undefined && (
+      {body && (
         <div class="system-user-body">
-          {meta.bodyMarkdown ? (
-            <Markdown text={bodyValue} />
+          {body.markdown ? (
+            <Markdown text={body.text} />
           ) : (
             <>
-              <CopyButton text={bodyValue} />
-              <div class="user-text">{bodyValue}</div>
+              <CopyButton text={body.text} />
+              <div class="user-text">{body.text}</div>
             </>
           )}
         </div>

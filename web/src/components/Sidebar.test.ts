@@ -4,6 +4,8 @@ import { h } from "preact";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 
+import { computeStatusClass, isTaskWaiting } from "../taskStatus";
+
 import sidebarStyles from "../styles.css?inline";
 
 vi.hoisted(() => {
@@ -13,7 +15,6 @@ vi.hoisted(() => {
 import {
   buildTree,
   computeGlobalAttention,
-  computeStatusClass,
   flatTaskOrder,
   flattenTree,
   Sidebar,
@@ -95,6 +96,12 @@ describe("computeStatusClass", () => {
 
   it("shows a live task between turns that waits for background work or sub-tasks as waiting", () => {
     expect(computeStatusClass({ ...live, status: "waiting" })).toBe("waiting");
+  });
+  it("shows a live idle task with closed stdin as ending even when its status is waiting", () => {
+    const ending = { ...live, status: "waiting", stdinClosed: true };
+    expect(computeStatusClass(ending)).toBe("ending");
+    expect(isTaskWaiting(ending)).toBe(false);
+    expect(isTaskWaiting({ ...ending, isProcessing: true })).toBe(true);
   });
 });
 

@@ -8,6 +8,15 @@ export class TaskModel {
   readonly tasks = new Map<number, TaskState>();
   private readonly findings = new Set<string>();
 
+  childTids(parentTid: number, relationType: string) {
+    return [...this.tasks.entries()]
+      .filter(
+        ([, task]) =>
+          task.parentTid === parentTid && task.relationType === relationType,
+      )
+      .map(([tid]) => tid);
+  }
+
   unknownAgentData(): string[] {
     return [...this.findings];
   }
@@ -43,9 +52,11 @@ export class TaskModel {
     this.update(task.tid, (state) => ({
       ...state,
       parentTid: task.parent_tid,
+      relationType: task.relation_type,
       driver: task.driver,
       childCount: task.child_count,
       alive: task.alive,
+      stdinClosed: task.stdinClosed ?? false,
       resumable: task.resumable,
       isProcessing: task.isProcessing,
       status: task.status ?? state.status,
@@ -53,8 +64,12 @@ export class TaskModel {
     }));
   }
 
-  create(tid: number, parentTid: TaskState["parentTid"]) {
-    this.update(tid, (state) => ({ ...state, parentTid }));
+  create(
+    tid: number,
+    parentTid: TaskState["parentTid"],
+    relationType?: TaskState["relationType"],
+  ) {
+    this.update(tid, (state) => ({ ...state, parentTid, relationType }));
   }
 
   startHistory(tid: number, total: number) {

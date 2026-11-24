@@ -1,5 +1,7 @@
 import { expect, sendMessage } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
+import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
+import type { ToolResultContent } from "../../web/src/types";
 
 export type TaskResultItem = Record<string, unknown>;
 export type TaskCreatedEventLike = {
@@ -49,52 +51,14 @@ export function lastTaskTool(page: Page): Locator {
     .last();
 }
 
-export function parseTaskResultItemsPayload(
-  payload: unknown,
-): TaskResultItem[] | null {
-  if (Array.isArray(payload)) return payload as TaskResultItem[];
-  if (payload && typeof payload === "object") {
-    const obj = payload as Record<string, unknown>;
-    if (obj.structuredContent !== undefined) {
-      const structured = parseTaskResultItemsPayload(obj.structuredContent);
-      if (structured) return structured;
-    }
-    if (Array.isArray(obj.tasks)) return obj.tasks as TaskResultItem[];
-    return [obj];
-  }
-  return null;
-}
-
 export function parseTaskResultItems(
   event: ItemResultEventLike,
 ): TaskResultItem[] | null {
-  const structured = parseTaskResultItemsPayload(event.tool_result);
-  if (structured) return structured;
-
-  const content = event.content;
-  const text =
-    typeof content === "string"
-      ? content
-      : Array.isArray(content)
-        ? content
-            .filter(
-              (block): block is { type: string; text: string } =>
-                typeof block === "object" &&
-                block !== null &&
-                (block as { type?: unknown }).type === "text" &&
-                typeof (block as { text?: unknown }).text === "string",
-            )
-            .map((block) => block.text)
-            .join("")
-        : null;
-  if (!text) return null;
-
-  try {
-    return parseTaskResultItemsPayload(JSON.parse(text) as unknown);
-  } catch {
-    // Ignore non-JSON tool result text.
-  }
-  return null;
+  return getCydoTaskResultItems({
+    toolUseId: "",
+    content: event.content as ToolResultContent,
+    toolResult: event.tool_result,
+  }) as TaskResultItem[] | null;
 }
 
 export function eventText(event: ItemResultEventLike): string {
@@ -184,7 +148,10 @@ export async function waitForTaskEvent(
   return matchedEvent!;
 }
 
-export function observeTaskResultEvents(page: Page, tid = 1): ItemResultEventLike[] {
+export function observeTaskResultEvents(
+  page: Page,
+  tid = 1,
+): ItemResultEventLike[] {
   const taskEvents: ItemResultEventLike[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
@@ -263,7 +230,10 @@ export async function waitForTaskResultEventAfter(
   return observed[observed.length - 1]!;
 }
 
-export function observeTaskResultItems(page: Page, tid = 1): TaskResultItem[][] {
+export function observeTaskResultItems(
+  page: Page,
+  tid = 1,
+): TaskResultItem[][] {
   const taskResults: TaskResultItem[][] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
@@ -379,4 +349,39 @@ export async function sidebarTids(page: Page): Promise<number[]> {
       .filter((tid) => Number.isInteger(tid))
       .sort((a, b) => a - b),
   );
+}
+
+export async function observeSelectionHistory(page: Page) {
+  const history = await page.evaluateHandle(() => {
+    const tids: string[] = [];
+    const record = () => {
+      const tid = document.querySelector<HTMLElement>(".sidebar-item.active")
+        ?.dataset.tid;
+      if (tid && tid !== tids.at(-1)) tids.push(tid);
+    };
+    record();
+    const observer = new MutationObserver(record);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return { observer, tids };
+  });
+  return {
+    async returnedFrom(childTid: number | null | undefined) {
+      const returned = await history.evaluate(
+        ({ observer, tids }, childTid) => {
+          const child = tids.indexOf(String(childTid));
+          const returned = child >= 0 && tids.slice(child + 1).includes("1");
+          if (returned) observer.disconnect();
+          return returned;
+        },
+        childTid,
+      );
+      if (returned) await history.dispose();
+      return returned;
+    },
+  };
 }

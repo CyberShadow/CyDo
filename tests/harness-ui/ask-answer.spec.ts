@@ -1,11 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 import {
-  type ObservedTaskEvent,
   currentMessageList,
   lastTaskTool,
+  observeTaskResultItems,
+  observeSelectionHistory,
+  waitForLatestTaskResultEvent,
+  openTask,
+  waitForTaskResultItem,
+  type ObservedTaskEvent,
   parseTaskResultItems,
   eventText,
   observeTaskEvents,
@@ -15,11 +17,106 @@ import {
   observeTaskCreatedEvents,
   observeTaskReloadEvents,
   waitForTaskResultEventAfter,
-  observeTaskResultItems,
-  waitForTaskResultItem,
-  waitForLatestTaskResultEvent,
-  openTask,
 } from "./ask-answer-helpers";
+import { randomUUID } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+test("Ask/Answer: completed task result exposes success status and preserved fields", async ({
+  page,
+  agentType,
+}) => {
+  const observedTaskResults = observeTaskResultItems(page);
+  const observedTaskEvents = observeTaskResultEvents(page);
+
+  await enterSession(page);
+  await sendMessage(page, 'call task research reply with "structured-success"');
+
+  const taskTool = lastTaskTool(page);
+  await expect(taskTool).toContainText("structured-success");
+
+  expect(
+    await waitForTaskResultItem(
+      observedTaskResults,
+      (item) =>
+        item["status"] === "success" &&
+        item["tid"] === 2 &&
+        item["summary"] === "structured-success",
+    ),
+  ).toMatchObject({
+    status: "success",
+    tid: 2,
+    summary: "structured-success",
+    note: "Read the output file for findings.",
+  });
+  if (agentType === "codex") {
+    expect(
+      parseTaskResultItems(
+        await waitForLatestTaskResultEvent(observedTaskEvents),
+      ),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          status: "success",
+          tid: 2,
+          summary: "structured-success",
+        }),
+      ]),
+    );
+  }
+});
+
+test("Ask/Answer: task validation errors expose error status and error field", async ({
+  page,
+  agentType,
+}) => {
+  const observedTaskResults = observeTaskResultItems(page);
+
+  await enterSession(page);
+  await sendMessage(page, "call task invalid_type reproduce the bug");
+
+  const taskTool = lastTaskTool(page);
+  await expect(taskTool).toContainText(/not in creatable_tasks/i);
+
+  expect(
+    await waitForTaskResultItem(
+      observedTaskResults,
+      (item) =>
+        item["status"] === "error" &&
+        typeof item["error"] === "string" &&
+        item["error"].includes("invalid_type"),
+    ),
+  ).toMatchObject({
+    status: "error",
+    error: expect.stringContaining("invalid_type"),
+  });
+});
+
+test("Ask/Answer: task summaries preserve literal JSON-looking child final text", async ({
+  page,
+  agentType,
+}) => {
+  const observedTaskResults = observeTaskResultItems(page);
+
+  await enterSession(page);
+  await sendMessage(page, "call task research reply with json-summary-fixture");
+
+  const taskTool = lastTaskTool(page);
+  await expect(taskTool).toContainText("qid");
+  expect(
+    await waitForTaskResultItem(
+      observedTaskResults,
+      (item) =>
+        item["status"] === "success" &&
+        item["tid"] === 2 &&
+        item["summary"] === '{"qid":3,"message":"**Summary**\\n\\nHello"}',
+    ),
+  ).toMatchObject({
+    status: "success",
+    tid: 2,
+    summary: '{"qid":3,"message":"**Summary**\\n\\nHello"}',
+  });
+});
 
 test("Ask/Answer: follow-up to completed sub-task", async ({
   page,
@@ -44,6 +141,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
     });
   });
   await enterSession(page);
+  const selectionHistory = await observeSelectionHistory(page);
 
   // Create a sub-task that completes normally.
   await sendMessage(page, 'call task research reply with "initial-result"');
@@ -84,6 +182,8 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
       )?.tid ?? null;
     expect(childTid).not.toBeNull();
   }).toPass();
+
+  await expect.poll(() => selectionHistory.returnedFrom(childTid)).toBe(true);
 
   const doneCountBeforeFollowUpAsk = await currentMessageList(page)
     .getByText("Done.", { exact: true })
@@ -171,7 +271,11 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   );
   expect(parseTaskResultItems(childAnswerResult.event)).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ status: "delivered", tid: 1, qid: Number(qid) }),
+      expect.objectContaining({
+        status: "delivered",
+        tid: 1,
+        qid: Number(qid),
+      }),
     ]),
   );
 
@@ -221,6 +325,12 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
       '[style*="display: contents"] .message-list .message.user-message.system-user-message',
       { hasText: "Follow-up from parent" },
     ),
+  ).toBeVisible();
+
+  await expect(
+    currentMessageList(page)
+      .locator('[data-testid="assistant-text"]')
+      .getByText("initial-result", { exact: true }),
   ).toBeVisible();
 
   await expect
@@ -412,102 +522,6 @@ test("Ask/Answer: parent can answer child question after another Task call", asy
   );
 });
 
-test("Ask/Answer: completed task result exposes success status and preserved fields", async ({
-  page,
-  agentType,
-}) => {
-  const observedTaskResults = observeTaskResultItems(page);
-  const observedTaskEvents = observeTaskResultEvents(page);
-
-  await enterSession(page);
-  await sendMessage(page, 'call task research reply with "structured-success"');
-
-  const taskTool = lastTaskTool(page);
-  await expect(taskTool).toContainText("structured-success");
-
-  expect(
-    await waitForTaskResultItem(
-      observedTaskResults,
-      (item) =>
-        item["status"] === "success" &&
-        item["tid"] === 2 &&
-        item["summary"] === "structured-success",
-    ),
-  ).toMatchObject({
-    status: "success",
-    tid: 2,
-    summary: "structured-success",
-    note: "Read the output file for findings.",
-  });
-  if (agentType === "codex") {
-    expect(
-      parseTaskResultItems(
-        await waitForLatestTaskResultEvent(observedTaskEvents),
-      ),
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          status: "success",
-          tid: 2,
-          summary: "structured-success",
-        }),
-      ]),
-    );
-  }
-});
-
-test("Ask/Answer: task validation errors expose error status and error field", async ({
-  page,
-  agentType,
-}) => {
-  const observedTaskResults = observeTaskResultItems(page);
-
-  await enterSession(page);
-  await sendMessage(page, "call task invalid_type reproduce the bug");
-
-  const taskTool = lastTaskTool(page);
-  await expect(taskTool).toContainText(/not in creatable_tasks/i);
-
-  expect(
-    await waitForTaskResultItem(
-      observedTaskResults,
-      (item) =>
-        item["status"] === "error" &&
-        typeof item["error"] === "string" &&
-        item["error"].includes("invalid_type"),
-    ),
-  ).toMatchObject({
-    status: "error",
-    error: expect.stringContaining("invalid_type"),
-  });
-});
-
-test("Ask/Answer: task summaries preserve literal JSON-looking child final text", async ({
-  page,
-  agentType,
-}) => {
-  const observedTaskResults = observeTaskResultItems(page);
-
-  await enterSession(page);
-  await sendMessage(page, "call task research reply with json-summary-fixture");
-
-  const taskTool = lastTaskTool(page);
-  await expect(taskTool).toContainText("qid");
-  expect(
-    await waitForTaskResultItem(
-      observedTaskResults,
-      (item) =>
-        item["status"] === "success" &&
-        item["tid"] === 2 &&
-        item["summary"] === '{"qid":3,"message":"**Summary**\\n\\nHello"}',
-    ),
-  ).toMatchObject({
-    status: "success",
-    tid: 2,
-    summary: '{"qid":3,"message":"**Summary**\\n\\nHello"}',
-  });
-});
-
 test("Ask/Answer: batch with one completing child and one asking child", async ({
   page,
   agentType,
@@ -534,7 +548,9 @@ test("Ask/Answer: batch with one completing child and one asking child", async (
 
   // The batch is still open while child B waits for an answer.
   await page.locator('.sidebar-item[data-tid="1"]').click();
-  await expect(page.locator('.sidebar-item[data-tid="1"].active')).toBeVisible();
+  await expect(
+    page.locator('.sidebar-item[data-tid="1"].active'),
+  ).toBeVisible();
 
   // Wait for child B's question to appear in parent's result.
   await expect(
@@ -566,7 +582,9 @@ test("Ask/Answer: batch with one completing child and one asking child", async (
     observedTaskResults,
     (item) => item["status"] === "success" && item["tid"] === 3,
   );
-  await expect(page.locator('.sidebar-item[data-tid="1"].active')).toBeVisible();
+  await expect(
+    page.locator('.sidebar-item[data-tid="1"].active'),
+  ).toBeVisible();
   const finalSpecs = page
     .locator(
       '[style*="display: contents"] .message-list .tool-result-container',
@@ -749,46 +767,6 @@ test("Ask/Answer: held question reaches a busy child at idle as a system message
   } finally {
     rmSync(releasePath, { force: true });
   }
-});
-
-test("Ask/Answer: question for a completed child arrives as a system message", async ({
-  page,
-}) => {
-  const childEvents = observeTaskEvents(page);
-  const parentResults = observeTaskResultItems(page);
-  await enterSession(page);
-  await sendMessage(page, 'call task research reply with "idle-child-ready"');
-  await expect(
-    currentMessageList(page)
-      .getByText("idle-child-ready", { exact: true })
-      .last(),
-  ).toBeVisible();
-  await openTask(page, 1);
-  await expect(
-    currentMessageList(page).getByText("Done.", { exact: true }).last(),
-  ).toBeVisible();
-
-  const boundary = childEvents.length;
-  await sendMessage(page, "call ask 2 idle-child-question?");
-  const delivered = await waitForTaskEvent(
-    childEvents,
-    ({ tid, event }) =>
-      tid === 2 &&
-      event.type === "item/started" &&
-      event.item_type === "user_message" &&
-      eventText(event).includes("idle-child-question?"),
-    { sinceIndex: boundary },
-  );
-  expect(eventText(delivered.event)).toContain(
-    "[SYSTEM: Follow-up question from parent task (qid=",
-  );
-  await waitForTaskResultItem(
-    parentResults,
-    (item) =>
-      item["status"] === "answered" &&
-      item["message"] === "follow-up-answered" &&
-      item["qid"] !== undefined,
-  );
 });
 
 test("Ask/Answer: yield enforcement steers parent with unanswered child question", async ({
@@ -1135,3 +1113,43 @@ test(
     ).toBeVisible();
   },
 );
+
+test("Ask/Answer: question for a completed child arrives as a system message", async ({
+  page,
+}) => {
+  const childEvents = observeTaskEvents(page);
+  const parentResults = observeTaskResultItems(page);
+  await enterSession(page);
+  await sendMessage(page, 'call task research reply with "idle-child-ready"');
+  await expect(
+    currentMessageList(page)
+      .getByText("idle-child-ready", { exact: true })
+      .last(),
+  ).toBeVisible();
+  await openTask(page, 1);
+  await expect(
+    currentMessageList(page).getByText("Done.", { exact: true }).last(),
+  ).toBeVisible();
+
+  const boundary = childEvents.length;
+  await sendMessage(page, "call ask 2 idle-child-question?");
+  const delivered = await waitForTaskEvent(
+    childEvents,
+    ({ tid, event }) =>
+      tid === 2 &&
+      event.type === "item/started" &&
+      event.item_type === "user_message" &&
+      eventText(event).includes("idle-child-question?"),
+    { sinceIndex: boundary },
+  );
+  expect(eventText(delivered.event)).toContain(
+    "[SYSTEM: Follow-up question from parent task (qid=",
+  );
+  await waitForTaskResultItem(
+    parentResults,
+    (item) =>
+      item["status"] === "answered" &&
+      item["message"] === "follow-up-answered" &&
+      item["qid"] !== undefined,
+  );
+});

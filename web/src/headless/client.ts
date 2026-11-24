@@ -1,11 +1,20 @@
 import { dispatchServerFrame } from "../frameDispatch";
-import type { ControlMessage } from "../protocol";
+import type { AgnosticEvent, ControlMessage } from "../protocol";
+import type { TaskState } from "../types";
+import { toolIs } from "../toolIdentity";
+import { HistoryRequests } from "./historyRequests";
 import { TaskModel } from "./taskModel";
+
+type ReceivedFrame = { tid: number; event: AgnosticEvent } | ControlMessage;
 
 export class HarnessClient {
   private readonly model = new TaskModel();
   readonly tasks = this.model.tasks;
-  private readonly historyRequests = new Map<number, "pending" | "complete">();
+  private readonly received: ReceivedFrame[] = [];
+  readonly frames: readonly ReceivedFrame[] = this.received;
+  private readonly historyRequests = new HistoryRequests((tid) => {
+    this.send({ type: "request_history", tid });
+  });
   private readonly createdTasks = new Map<string, number>();
   private failure?: Error;
   private ready = false;
@@ -26,9 +35,11 @@ export class HarnessClient {
         ) as Record<string, unknown>;
         dispatchServerFrame(raw, {
           onControlMessage: (msg) => {
+            this.received.push(msg);
             this.control(msg);
           },
           onTaskMessage: (tid, event, seq, ts) => {
+            this.received.push({ tid, event });
             this.model.applyEvent(tid, event, seq, ts);
           },
           onHistoryBoundaryReplaced: (tid, event, seq) => {
@@ -56,25 +67,27 @@ export class HarnessClient {
         this.ready ||= msg.complete;
         break;
       case "task_created":
-        this.model.create(msg.tid, msg.parent_tid);
+        this.model.create(msg.tid, msg.parent_tid, msg.relation_type);
         if (msg.correlation_id)
           this.createdTasks.set(msg.correlation_id, msg.tid);
-        this.requestHistory(msg.tid);
+        this.historyRequests.subscribe(msg.tid);
         break;
       case "task_updated": {
         this.model.snapshot(msg.task);
         if (msg.task.parent_tid !== undefined)
-          this.requestHistory(msg.task.tid);
+          this.historyRequests.subscribe(msg.task.tid);
         break;
       }
+      case "task_reload":
+        this.historyRequests.reload(msg.tid);
+        break;
       case "task_history_start":
         this.model.startHistory(msg.tid, msg.total);
         break;
       case "task_history_end":
-        if (this.historyRequests.get(msg.tid) !== "pending")
-          throw new Error(`Unexpected history end for tid ${msg.tid}`);
-        this.model.endHistory(msg.tid);
-        this.historyRequests.set(msg.tid, "complete");
+        this.historyRequests.complete(msg.tid, () => {
+          this.model.endHistory(msg.tid);
+        });
         break;
       case "error":
         throw new Error(JSON.stringify(msg));
@@ -84,8 +97,9 @@ export class HarnessClient {
   async waitFor<T>(
     label: string | (() => string),
     find: () => T | undefined | false,
+    timeoutMs = 540_000,
   ): Promise<T> {
-    const deadline = Date.now() + 540_000;
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       this.assertHealthy();
       const result = find();
@@ -94,6 +108,21 @@ export class HarnessClient {
     }
     throw new Error(
       `Timed out waiting for ${typeof label === "string" ? label : label()}`,
+    );
+  }
+
+  waitForTurnIdle(
+    tid: number,
+    timeoutMs: number,
+    match: (task: TaskState) => boolean = () => true,
+  ) {
+    return this.waitFor(
+      `task ${tid} finishes its turn`,
+      () => {
+        const task = this.tasks.get(tid);
+        return task !== undefined && !task.isProcessing && match(task);
+      },
+      timeoutMs,
     );
   }
 
@@ -111,7 +140,7 @@ export class HarnessClient {
     return this.model.unknownAgentData();
   }
 
-  async createTask(agentName: string, text: string) {
+  async createTask(agentName: string, text: string, timeoutMs?: number) {
     const correlation_id = crypto.randomUUID();
     this.send({
       type: "create_task",
@@ -122,27 +151,51 @@ export class HarnessClient {
       content: [{ type: "text", text }],
       correlation_id,
     });
-    const tid = await this.waitFor("task_created", () =>
-      this.createdTasks.get(correlation_id),
+    const tid = await this.waitFor(
+      "task_created",
+      () => this.createdTasks.get(correlation_id),
+      timeoutMs,
     );
     this.createdTasks.delete(correlation_id);
     return tid;
   }
 
-  private requestHistory(tid: number) {
-    if (this.historyRequests.has(tid)) return;
-    this.send({ type: "request_history", tid });
-    this.historyRequests.set(tid, "pending");
+  sendMessage(tid: number, text: string) {
+    this.send({
+      type: "message",
+      tid,
+      content: [{ type: "text", text }],
+      correlation_id: crypto.randomUUID(),
+    });
+  }
+
+  childTids(parentTid: number, relationType: string) {
+    return this.model.childTids(parentTid, relationType);
+  }
+
+  toolBlocks(tid: number, ...tools: string[]) {
+    return [...(this.tasks.get(tid)?.blocks.values() ?? [])].filter(
+      (block) =>
+        block.type === "tool_use" &&
+        block.name !== undefined &&
+        toolIs(block.name, block.driver, block.toolServer, ...tools),
+    );
+  }
+
+  async reloadHistory(tid: number, timeoutMs?: number) {
+    const replayFinished = this.historyRequests.reload(tid);
+    await this.waitFor(
+      `history reload for tid ${tid}`,
+      replayFinished,
+      timeoutMs,
+    );
   }
 
   async waitForHistory() {
-    const pending = () =>
-      [...this.historyRequests]
-        .filter(([, state]) => state === "pending")
-        .map(([tid]) => tid);
     await this.waitFor(
-      () => `history requests for tids ${pending().join(", ")}`,
-      () => pending().length === 0,
+      () =>
+        `history requests for tids ${this.historyRequests.pendingTids().join(", ")}`,
+      () => this.historyRequests.pendingTids().length === 0,
     );
   }
 
