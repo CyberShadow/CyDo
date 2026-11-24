@@ -52,6 +52,7 @@ export class TaskModel {
     this.update(task.tid, (state) => ({
       ...state,
       parentTid: task.parent_tid,
+      archived: task.archived,
       relationType: task.relation_type,
       driver: task.driver,
       childCount: task.child_count,
@@ -71,6 +72,10 @@ export class TaskModel {
     relationType?: TaskState["relationType"],
   ) {
     this.update(tid, (state) => ({ ...state, parentTid, relationType }));
+  }
+
+  setTitle(tid: number, title: string) {
+    this.update(tid, (state) => ({ ...state, title }));
   }
 
   startHistory(tid: number, total: number) {

@@ -1,3 +1,4 @@
+import { canKillTask, canResumeTask } from "../taskStatus";
 import type { GlobalAttention } from "./Sidebar";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
@@ -160,7 +161,7 @@ export function SystemBanner({
   const secondaryAction =
     !exportMode &&
     (alive
-      ? canStop && (
+      ? canKillTask({ alive, canStop: canStop === true }) && (
           <button
             class="btn-banner-stop"
             onClick={onStop}
@@ -283,7 +284,7 @@ export function SystemBanner({
               End
             </button>
           )}
-          {!alive && resumable && onResume && (
+          {canResumeTask({ alive: alive === true, resumable }) && onResume && (
             <button
               class="btn-banner-resume"
               onClick={onResume}

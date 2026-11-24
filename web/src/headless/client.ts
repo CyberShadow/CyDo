@@ -9,27 +9,41 @@ import { TaskModel } from "./taskModel";
 type ReceivedFrame = { tid: number; event: AgnosticEvent } | ControlMessage;
 
 export class HarnessClient {
-  private readonly model = new TaskModel();
-  readonly tasks = this.model.tasks;
+  private model = new TaskModel();
+  private readonly priorDiagnostics = new Set<string>();
+
+  get tasks() {
+    return this.model.tasks;
+  }
   private readonly received: ReceivedFrame[] = [];
   readonly frames: readonly ReceivedFrame[] = this.received;
-  private readonly historyRequests = new HistoryRequests((tid) => {
-    this.send({ type: "request_history", tid });
-  });
+  private historyRequests = this.createHistoryRequests();
   private readonly createdTasks = new Map<string, number>();
   private failure?: Error;
   private ready = false;
-  private readonly socket = new WebSocket("ws://127.0.0.1:3940/ws");
+  private socket: WebSocket | undefined;
 
   constructor() {
-    this.socket.binaryType = "arraybuffer";
-    this.socket.onclose = () => {
+    this.connect();
+  }
+
+  private createHistoryRequests() {
+    return new HistoryRequests((tid) => {
+      this.send({ type: "request_history", tid });
+    });
+  }
+
+  private connect() {
+    const socket = new WebSocket("ws://127.0.0.1:3940/ws");
+    this.socket = socket;
+    socket.binaryType = "arraybuffer";
+    socket.onclose = () => {
       this.failure ??= new Error("WebSocket closed");
     };
-    this.socket.onerror = () => {
+    socket.onerror = () => {
       this.failure ??= new Error("WebSocket error");
     };
-    this.socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+    socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
       try {
         const raw = JSON.parse(
           typeof data === "string" ? data : new TextDecoder().decode(data),
@@ -79,6 +93,9 @@ export class HarnessClient {
           this.historyRequests.subscribe(msg.task.tid);
         break;
       }
+      case "title_update":
+        this.model.setTitle(msg.tid, msg.title);
+        break;
       case "task_reload":
         this.historyRequests.reload(msg.tid);
         break;
@@ -193,7 +210,7 @@ export class HarnessClient {
   }
 
   private send(frame: Record<string, unknown>) {
-    if (this.socket.readyState !== WebSocket.OPEN)
+    if (this.socket?.readyState !== WebSocket.OPEN)
       throw new Error("WebSocket is not open");
     this.socket.send(JSON.stringify(frame));
   }
@@ -203,7 +220,9 @@ export class HarnessClient {
   }
 
   unknownAgentData(): string[] {
-    return this.model.unknownAgentData();
+    return [
+      ...new Set([...this.priorDiagnostics, ...this.model.unknownAgentData()]),
+    ];
   }
 
   async createTask(agentName: string, text: string, timeoutMs?: number) {
@@ -239,6 +258,10 @@ export class HarnessClient {
     this.send({ type: "stop", tid });
   }
 
+  resumeTask(tid: number) {
+    this.send({ type: "resume", tid });
+  }
+
   childTids(parentTid: number, relationType: string) {
     return this.model.childTids(parentTid, relationType);
   }
@@ -250,6 +273,24 @@ export class HarnessClient {
         block.name !== undefined &&
         toolIs(block.name, block.driver, block.toolServer, ...tools),
     );
+  }
+
+  /** Mirror a .tool-call matching the command text for the specified task. */
+  shellCommands(tid: number, command: string) {
+    return this.toolBlocks(
+      tid,
+      "claude/Bash",
+      "copilot/bash",
+      "codex/commandExecution",
+      "codex/local_shell_call",
+      "codex/exec_command",
+      "cydo:Bash",
+    ).filter(({ input }) => {
+      if (typeof input !== "object" || input === null) return false;
+      const { command: nativeCommand, cmd } = input as Record<string, unknown>;
+      const text = nativeCommand ?? cmd;
+      return typeof text === "string" && text.includes(command);
+    });
   }
 
   reloadHistory(tid: number, timeoutMs?: number) {
@@ -276,7 +317,30 @@ export class HarnessClient {
     if (this.failure) throw this.failure;
   }
 
+  disconnect() {
+    this.assertHealthy();
+    for (const diagnostic of this.model.unknownAgentData())
+      this.priorDiagnostics.add(diagnostic);
+    this.model = new TaskModel();
+    this.historyRequests = this.createHistoryRequests();
+    this.createdTasks.clear();
+    this.ready = false;
+    this.close();
+  }
+
+  async reconnect() {
+    if (this.socket) throw new Error("WebSocket is already connected");
+    this.connect();
+    await this.waitForTaskList();
+  }
+
   close() {
-    this.socket.close();
+    const socket = this.socket;
+    if (!socket) return;
+    socket.onclose = null;
+    socket.onerror = null;
+    socket.onmessage = null;
+    socket.close();
+    this.socket = undefined;
   }
 }

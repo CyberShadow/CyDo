@@ -34,3 +34,13 @@ export function canKillTask({
 }): boolean {
   return alive && canStop;
 }
+
+export function canResumeTask({
+  alive,
+  resumable,
+}: {
+  alive: boolean;
+  resumable?: boolean;
+}): boolean {
+  return !alive && resumable === true;
+}

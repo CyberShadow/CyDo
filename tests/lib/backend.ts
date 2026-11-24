@@ -1,19 +1,22 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { writeTestConfig } from "./config";
+import { setTimeout as delay } from "node:timers/promises";
 
 export interface TestBackend {
   port: number;
   baseURL: string;
-  pid: number;
-  wsDir: string;
+  readonly pid: number;
+  workDir: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   executable: string;
   controlSocket: string;
-  restart: () => Promise<void>;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  restart(): Promise<void>;
+  wsDir: string;
 }
 
 /** Stop the leader and kill leftover group members. Return cleanup details on budget expiry. */
@@ -93,6 +96,9 @@ export async function withBackend<T>(
   } = {},
 ): Promise<T> {
   const workDir = "/tmp/cydo-backend";
+  const wsDir = "/tmp/cydo-test-workspace";
+  const port = 3940;
+  const baseURL = `http://localhost:${port}`;
   const runtimeDir = `${workDir}/runtime`;
   mkdirSync(`${workDir}/data`, { recursive: true });
   symlinkSync("/tmp/cydo-test-workspace/defs", `${workDir}/defs`);
@@ -113,104 +119,130 @@ export async function withBackend<T>(
   if (auth.mode === "password")
     execFileSync(cydo, ["passwd"], { cwd: workDir, env, input: `${auth.password}\n` });
 
-  const baseURL = "http://localhost:3940";
+  let onDeadline: (() => void) | undefined;
+  const deadline =
+    budget &&
+    new Promise<never>((_, reject) => {
+      onDeadline = () => reject(budget.reason);
+      if (budget.aborted) onDeadline();
+      else budget.addEventListener("abort", onDeadline, { once: true });
+    });
+  let current:
+    | {
+        proc: ChildProcess;
+        shutdown?: Promise<void>;
+        exited: Promise<{
+          code: number | null;
+          signal: NodeJS.Signals | null;
+        }>;
+      }
+    | undefined;
+
+  let closed = false;
   const start = async () => {
+    budget?.throwIfAborted();
+    if (closed) throw new Error("Backend fixture has closed");
+    if (current) throw new Error("Backend is already running");
     const proc = spawn(cydo, [], {
       detached: true,
       cwd: workDir,
       env,
       stdio: ["ignore", "inherit", "inherit"],
     });
-
-    // Poll for readiness
-    const READY_TIMEOUT_MS = 60_000;
-    const pollInterval = 500;
-    const maxAttempts = READY_TIMEOUT_MS / pollInterval;
-    let ready = false;
-    try {
-      for (let i = 0; i < maxAttempts; i++) {
-        try {
-          const res = await fetch(baseURL, { signal: budget });
-          await res.body?.cancel();
-          if (res.ok || res.status < 500) {
-            ready = true;
-            return proc;
-          }
-        } catch {
-          budget?.throwIfAborted();
-        }
-        if (proc.exitCode !== null || proc.signalCode !== null) {
-          throw new Error(`CyDo backend exited before readiness: ${proc.signalCode ?? proc.exitCode}`);
-        }
-        await delay(pollInterval, undefined, { signal: budget });
+    const exited = new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolve, reject) => {
+      proc.once("error", reject);
+      proc.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    current = { proc, exited };
+    const readiness = new AbortController();
+    const waitUntilReady = async () => {
+      for (let attempt = 0; attempt < 120; attempt++) {
+        const response = await fetch(baseURL, {
+          signal: readiness.signal,
+        }).catch(() => undefined);
+        await response?.body?.cancel();
+        if (response && response.status < 500) return;
+        await delay(500, undefined, { signal: readiness.signal });
       }
-      throw new Error(`Backend did not become ready within ${READY_TIMEOUT_MS}ms`);
-    } catch (error) {
-      if (budget?.aborted) throw budget.reason;
-      throw error;
+      throw new Error("Backend did not become ready within 60000ms");
+    };
+    try {
+      await Promise.race([
+        ...(deadline ? [deadline] : []),
+        waitUntilReady(),
+        exited.then(({ code, signal }) => {
+          throw new Error(`Backend exited before readiness: ${code}/${signal}`);
+        }),
+      ]);
     } finally {
-      if (!ready) await killBackend(proc, budget && AbortSignal.timeout(600_000));
+      readiness.abort();
     }
   };
 
-  const stop = async (proc: ChildProcess, limit?: AbortSignal) => {
-    // SIGTERM the process group and wait for exit.
-    // Acceptable outcomes:
-    //   - clean exit (code === 0, signal === null) — backend handled SIGTERM.
-    //   - terminated by SIGTERM (signal === "SIGTERM", code === null) — kernel
-    //     delivered the signal before the backend's handler ran, or the handler
-    //     re-raised. Both are normal.
-    // Any other exit (non-zero code, or any other signal) indicates an abnormal
-    // shutdown — including uncaught Throwables escaping main() (which exit with
-    // a non-zero code and no signal).
-    const expired = await killBackend(proc, limit);
-    if (expired) {
-      const error = teardownTimeout(proc.pid!);
-      error.cause = expired.cleanupError;
-      throw error;
-    }
-    const { exitCode: code, signalCode: signal } = proc;
-    if (signal !== null && signal !== "SIGTERM") {
-      throw new Error(`Backend exited with unexpected signal: ${signal}`);
-    }
-    if (signal === null && code !== 0) {
-      throw new Error(`Backend exited abnormally with code ${code} (no signal)`);
-    }
+  const terminate = async (limit: AbortSignal | undefined, final: boolean) => {
+    const process = current;
+    if (!process) return;
+    const { proc, exited } = process;
+    process.shutdown ??= (async () => {
+      const expired =
+        proc.pid === undefined ? false : await killBackend(proc, limit);
+      if (expired) {
+        current = undefined;
+        const timeout: Error = final
+          ? teardownTimeout(proc.pid!)
+          : limit!.reason;
+        if (expired.cleanupError !== undefined)
+          timeout.cause = expired.cleanupError;
+        throw timeout;
+      }
+      const { code, signal } = await exited;
+      current = undefined;
+      if (code !== 0 && signal !== "SIGTERM")
+        throw new Error(`Backend exited abnormally: ${code}/${signal}`);
+    })();
+    await process.shutdown;
   };
 
-  let proc = await start();
-  let onDeadline: (() => void) | undefined;
-  const deadline = budget && new Promise<never>((_, reject) => {
-    onDeadline = () => reject(budget.reason);
-    if (budget.aborted) onDeadline();
-    else budget.addEventListener("abort", onDeadline, { once: true });
-  });
+  const stop = async () => {
+    await terminate(budget, false);
+    // Give agent children time to finish writing JSONL before the backend replays it.
+    if (budget) await delay(5_000, undefined, { signal: budget });
+  };
+
   let failed = false;
   try {
+    await start();
     const result = run({
-      port: 3940,
+      port,
       baseURL,
       get pid() {
-        return proc.pid!;
+        return current!.proc.pid!;
       },
-      wsDir: "/tmp/cydo-test-workspace",
+      wsDir,
+      workDir,
       cwd: workDir,
       env,
       executable: cydo,
       controlSocket,
-      restart: async () => {
-        await stop(proc, budget);
-        proc = await start();
+      start,
+      stop,
+      async restart() {
+        await stop();
+        await start();
       },
     });
-    return await (deadline ? Promise.race([deadline, result]) : result);
+    return await Promise.race(deadline ? [deadline, result] : [result]);
   } catch (error) {
     failed = true;
     throw error;
   } finally {
+    closed = true;
     if (onDeadline) budget?.removeEventListener("abort", onDeadline);
     try {
-      await stop(proc, budget && AbortSignal.timeout(600_000));
+      await terminate(budget && AbortSignal.timeout(600_000), true);
     } catch (error) {
       if (!failed) throw error;
       console.error("Backend teardown failed:", error);

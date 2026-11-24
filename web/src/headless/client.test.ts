@@ -42,6 +42,103 @@ afterEach(() => {
   sockets.length = 0;
 });
 
+it("waits for a complete task list on the new socket", async () => {
+  const client = new HarnessClient();
+  const oldSocket = sockets[0]!;
+  oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  await client.waitForTaskList();
+
+  client.disconnect();
+  expect(oldSocket.close).toHaveBeenCalledOnce();
+
+  const completed = vi.fn();
+  const reconnect = client.reconnect().then(completed);
+  expect(sockets).toHaveLength(2);
+  const newSocket = sockets[1]!;
+  expect(newSocket.url).toBe(oldSocket.url);
+
+  newSocket.receive({ type: "tasks_list", tasks: [], complete: false });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(completed).not.toHaveBeenCalled();
+
+  oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  oldSocket.onclose?.();
+  oldSocket.onerror?.();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(completed).not.toHaveBeenCalled();
+  expect(client.frames).toHaveLength(2);
+
+  newSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(completed).toHaveBeenCalledOnce();
+  await reconnect;
+});
+
+it("discards old tasks and subscriptions while retaining frames and unknown diagnostics", async () => {
+  const client = new HarnessClient();
+  const oldSocket = sockets[0]!;
+  oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  const taskCreated = { type: "task_created", tid: 2 } as const;
+  oldSocket.receive({ type: "task_created", tid: 1 });
+  oldSocket.receive(taskCreated);
+  const unknown = {
+    tid: 1,
+    event: {
+      type: "agent/unrecognized",
+      reason: "Unsupported event: vendor/old-connection",
+    },
+  } as const;
+  oldSocket.receive(unknown);
+  const oldFrames = [...client.frames];
+  expect(oldSocket.sentFrames()).toEqual([
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 2 },
+  ]);
+
+  client.disconnect();
+  const reconnect = client.reconnect();
+  const newSocket = sockets[1]!;
+  newSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  await vi.advanceTimersByTimeAsync(50);
+  await reconnect;
+
+  expect(client.tasks.size).toBe(0);
+  expect(client.frames).toEqual([
+    ...oldFrames,
+    { type: "tasks_list", tasks: [], complete: true },
+  ]);
+  expect(client.unknownAgentData()).toEqual([
+    'Task 1: Unrecognized agent data: "Unsupported event: vendor/old-connection"',
+  ]);
+
+  newSocket.receive(taskCreated);
+  expect(newSocket.sentFrames()).toEqual([{ type: "request_history", tid: 2 }]);
+  const replayCompleted = vi.fn();
+  const history = client.waitForHistory().then(replayCompleted);
+  newSocket.receive({ type: "task_history_start", tid: 2, total: 1 });
+  newSocket.receive({
+    tid: 2,
+    seq: 1,
+    event: {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "user-1",
+      content: [{ type: "text", text: "Stored prompt" }],
+    },
+  });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(replayCompleted).not.toHaveBeenCalled();
+
+  newSocket.receive({ type: "task_history_end", tid: 2 });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(replayCompleted).toHaveBeenCalledOnce();
+  await history;
+  expect(client.tasks.get(2)).toMatchObject({
+    historyLoaded: true,
+    messages: [{ type: "user", content: [{ text: "Stored prompt" }] }],
+  });
+});
+
 it("replaces live messages with the empty replay", async () => {
   const client = new HarnessClient();
   const socket = sockets[0]!;
