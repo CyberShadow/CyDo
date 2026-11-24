@@ -4582,7 +4582,7 @@ unittest
 		`,"narration_block_indexes":[0]`);
 	block(2, "thinking", `{"type":"thinking","thinking":"","signature":"s"}`,
 		`,"narration_block_indexes":[0]`);
-	block(3, "text", `{"type":"text","text":"done"}`, ``);
+	block(3, "text", `{"type":"text","text":"done","caller":{"type":"stage3-unknown-caller"}}`, ``);
 
 	CompletedProbe[string] completed;
 	foreach (ev; events)
@@ -4599,6 +4599,7 @@ unittest
 	assert(!completed["cc-block-2"].is_narration,
 		"a listed block without thinking text is ordinary thinking");
 	assert(!completed["cc-block-3"].is_narration);
+	assert(completed["cc-block-3"].extras.json == `{"caller":{"type":"stage3-unknown-caller"}}`);
 }
 
 unittest
@@ -5227,6 +5228,22 @@ unittest
 	assert(events[0].translated.canFind(`"item_id":"cc-hist-2"`));
 	assert(events[2].translated.canFind(`"item_id":"cc-hist-3"`));
 	assert(events[4].translated.canFind(`"item_id":"tool-id"`));
+}
+
+unittest
+{
+	@JSONPartial static struct CompletedProbe
+	{
+		string type;
+		@JSONOptional JSONFragment extras;
+	}
+
+	auto events = translateAssistantHistory(
+		`{"type":"assistant","message":{"id":"message","content":[{"type":"text","text":"done","caller":{"type":"stage3-unknown-caller"}}]}}`);
+	assert(events.length == 3);
+	auto completed = jsonParse!CompletedProbe(events[1].translated);
+	assert(completed.type == "item/completed");
+	assert(completed.extras.json == `{"caller":{"type":"stage3-unknown-caller"}}`);
 }
 
 unittest
@@ -6138,6 +6155,29 @@ private string translateSessionInit(string rawLine, string agentName)
 		@JSONOptional JSONFragment[] agents;
 		@JSONOptional JSONFragment[] plugins;
 		@JSONOptional string agent;
+		// Known CLI init metadata that CyDo does not use.
+		@JSONOptional string[] slash_commands;
+		@JSONOptional string[] terminal_slash_commands;
+		@JSONOptional string[] additional_directories;
+		@JSONOptional string[] capabilities;
+		@JSONOptional string[] user_message_uuids;
+		@JSONOptional string fast_mode_disabled_reason;
+		@JSONOptional string output_style;
+		@JSONOptional string messaging_socket_path;
+		@JSONOptional string original_cwd;
+		@JSONOptional string view_mode;
+		static struct MemoryPaths
+		{
+			@JSONName("auto") @JSONOptional string autoPath;
+			JSONExtras _extras;
+		}
+		@JSONOptional MemoryPaths memory_paths;
+		@JSONOptional bool analytics_disabled;
+		@JSONOptional bool product_feedback_disabled;
+		@JSONOptional bool served_by_anthropic;
+		@JSONOptional bool per_turn_effort_active;
+		@JSONOptional bool ultrathink_available;
+		@JSONOptional bool ultrathink_typed_raises;
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
 		@JSONOptional string subtype;
@@ -6190,6 +6230,16 @@ unittest
 		`{"type":"system","subtype":"init","session_id":"s","claude_code_version":"fixture"}`, "claude"));
 	assert(translated["type"].str == "session/init");
 	assert(translated["supports_tool_call_backgrounding"].boolean);
+}
+
+unittest
+{
+	auto translated = translateSessionInit(
+		`{"session_id":"session","model":"model","cwd":"/project","memory_paths":{"auto":"/project/memory","vendor_memory_path":"/project/vendor"}}`,
+		"claude");
+	auto event = jsonParse!SessionInitEvent(translated);
+	assert(event.type == "session/init");
+	assert(event.extras.json == `{"vendor_memory_path":"/project/vendor"}`);
 }
 
 /// Normalize a Claude result event to the agnostic TurnResultEvent format.
@@ -6532,6 +6582,11 @@ private string translateSystemStatus(string rawLine)
 	{
 		@JSONOptional string status;
 		@JSONOptional string permissionMode;
+		@JSONOptional string type;
+		@JSONOptional string subtype;
+		@JSONOptional string uuid;
+		@JSONOptional string session_id;
+		@JSONOptional string[] user_message_uuids;
 		JSONExtras _extras;
 	}
 	try
@@ -6549,8 +6604,6 @@ private string translateSystemStatus(string rawLine)
 
 unittest
 {
-	import std.algorithm : canFind;
-
 	@JSONPartial static struct StatusProbe
 	{
 		string type;
@@ -6561,13 +6614,14 @@ unittest
 
 	{
 		auto translated = translateSystemStatus(
-			`{"type":"system","subtype":"status","status":"compacting","permissionMode":"acceptEdits","foo":"bar"}`);
+			`{"type":"system","subtype":"status","status":"compacting","permissionMode":"acceptEdits",`
+				~ `"session_id":"s","uuid":"u","user_message_uuids":["m"],"foo":"bar"}`);
 		auto ev = jsonParse!StatusProbe(translated);
 		assert(ev.type == "session/status");
 		assert(ev.status == "compacting");
 		assert(ev.permission_mode == "acceptEdits");
 		assert(ev.extras.json !is null);
-		assert(ev.extras.json.canFind(`"foo":"bar"`));
+		assert(ev.extras.json == `{"foo":"bar"}`);
 	}
 
 	{
@@ -6869,6 +6923,9 @@ private string normalizeTaskStarted(string rawLine)
 		@JSONOptional bool is_backgrounded;
 		@JSONOptional string description;
 		@JSONOptional string task_type;
+		@JSONOptional string prompt;
+		@JSONOptional string subagent_type;
+		@JSONOptional int spawn_depth;
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
 		@JSONOptional string subtype;
@@ -7019,6 +7076,14 @@ private string normalizeTaskNotification(string rawLine)
 		string status;
 		@JSONOptional string output_file;
 		@JSONOptional string summary;
+		static struct Usage
+		{
+			@JSONOptional long total_tokens;
+			@JSONOptional long tool_uses;
+			@JSONOptional long duration_ms;
+			JSONExtras _extras;
+		}
+		@JSONOptional Usage usage;
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
 		@JSONOptional string subtype;
@@ -7062,6 +7127,15 @@ unittest
 	assert(translateClaudeEventInner(`{"type":"system","subtype":"task_notification","task_id":"a2",`
 		~ `"run_id":"r","tool_use_id":"toolu_1","status":"completed","uuid":"u","session_id":"s"}`, "claude")
 		== `{"type":"task/notification","task_id":"a2","run_id":"r","tool_use_id":"toolu_1","status":"completed"}`);
+}
+
+unittest
+{
+	auto translated = normalizeTaskNotification(
+		`{"task_id":"task","status":"completed","usage":{"total_tokens":120,"tool_uses":3,"duration_ms":450,"vendor_usage":7}}`);
+	auto event = jsonParse!TaskNotificationEvent(translated);
+	assert(event.type == "task/notification");
+	assert(event.extras.json == `{"vendor_usage":7}`);
 }
 
 /// Find the index of the closing brace matching the opening brace at pos.
