@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { writeTestConfig } from "./config";
 
 export interface TestBackend {
@@ -15,18 +16,66 @@ export interface TestBackend {
   restart: () => Promise<void>;
 }
 
-/** Send SIGTERM to a backend process group and wait for it to exit. */
-export async function killBackend(proc: ChildProcess): Promise<void> {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) =>
-    proc.once("exit", () => resolve()),
-  );
+/** Stop the leader and kill leftover group members. Return cleanup details on budget expiry. */
+export async function killBackend(
+  proc: ChildProcess,
+  budget?: AbortSignal,
+): Promise<false | { cleanupError?: unknown }> {
+  const pgid = proc.pid!;
+  const signalGroup = (signal: NodeJS.Signals) => {
+    try {
+      process.kill(-pgid, signal);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  };
+
+  let onExit: () => void;
+  const exited = new Promise<false>((resolve) => {
+    onExit = () => resolve(false);
+    if (proc.exitCode !== null || proc.signalCode !== null) onExit();
+    else proc.once("exit", onExit);
+  });
+  const waitForExit = async (limit?: AbortSignal) => {
+    if (!limit) return exited;
+    let onAbort!: () => void;
+    const expired = new Promise<true>((resolve) => {
+      onAbort = () => resolve(true);
+      if (limit.aborted) onAbort();
+      else limit.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([exited, expired]);
+    } finally {
+      limit.removeEventListener("abort", onAbort);
+    }
+  };
+
   try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    signalGroup("SIGTERM");
+    const expired = await waitForExit(budget);
+    if (!expired) {
+      signalGroup("SIGKILL");
+      return false;
+    }
+
+    try {
+      signalGroup("SIGKILL");
+      if (await waitForExit(AbortSignal.timeout(10_000)))
+        throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
+      return {};
+    } catch (cleanupError) {
+      return { cleanupError };
+    }
+  } finally {
+    proc.removeListener("exit", onExit!);
   }
-  await exited;
+}
+
+function teardownTimeout(pgid: number) {
+  return new Error(
+    `Backend teardown exceeded the 600000 ms timeout; killed process group ${pgid}`,
+  );
 }
 
 export type BackendAuth =
@@ -37,9 +86,10 @@ export type BackendAuth =
 export async function withBackend<T>(
   backendEnv: Record<string, string>,
   run: (backend: TestBackend) => Promise<T>,
-  { auth = { mode: "disabled" }, cydoConfig }: {
+  { auth = { mode: "disabled" }, cydoConfig, budget }: {
     auth?: BackendAuth;
     cydoConfig?: string;
+    budget?: AbortSignal;
   } = {},
 ): Promise<T> {
   const workDir = "/tmp/cydo-backend";
@@ -80,28 +130,30 @@ export async function withBackend<T>(
     try {
       for (let i = 0; i < maxAttempts; i++) {
         try {
-          const res = await fetch(baseURL);
+          const res = await fetch(baseURL, { signal: budget });
+          await res.body?.cancel();
           if (res.ok || res.status < 500) {
             ready = true;
             return proc;
           }
         } catch {
-          // not ready yet
+          budget?.throwIfAborted();
         }
         if (proc.exitCode !== null || proc.signalCode !== null) {
           throw new Error(`CyDo backend exited before readiness: ${proc.signalCode ?? proc.exitCode}`);
         }
-        await new Promise((r) => setTimeout(r, pollInterval));
+        await delay(pollInterval, undefined, { signal: budget });
       }
       throw new Error(`Backend did not become ready within ${READY_TIMEOUT_MS}ms`);
+    } catch (error) {
+      if (budget?.aborted) throw budget.reason;
+      throw error;
     } finally {
-      if (!ready && proc.exitCode === null && proc.signalCode === null) {
-        await killBackend(proc);
-      }
+      if (!ready) await killBackend(proc, budget && AbortSignal.timeout(600_000));
     }
   };
 
-  const stop = async (proc: ChildProcess) => {
+  const stop = async (proc: ChildProcess, limit?: AbortSignal) => {
     // SIGTERM the process group and wait for exit.
     // Acceptable outcomes:
     //   - clean exit (code === 0, signal === null) — backend handled SIGTERM.
@@ -111,8 +163,11 @@ export async function withBackend<T>(
     // Any other exit (non-zero code, or any other signal) indicates an abnormal
     // shutdown — including uncaught Throwables escaping main() (which exit with
     // a non-zero code and no signal).
-    if (proc.exitCode === null && proc.signalCode === null) {
-      await killBackend(proc);
+    const expired = await killBackend(proc, limit);
+    if (expired) {
+      const error = teardownTimeout(proc.pid!);
+      error.cause = expired.cleanupError;
+      throw error;
     }
     const { exitCode: code, signalCode: signal } = proc;
     if (signal !== null && signal !== "SIGTERM") {
@@ -124,8 +179,15 @@ export async function withBackend<T>(
   };
 
   let proc = await start();
+  let onDeadline: (() => void) | undefined;
+  const deadline = budget && new Promise<never>((_, reject) => {
+    onDeadline = () => reject(budget.reason);
+    if (budget.aborted) onDeadline();
+    else budget.addEventListener("abort", onDeadline, { once: true });
+  });
+  let failed = false;
   try {
-    return await run({
+    const result = run({
       port: 3940,
       baseURL,
       get pid() {
@@ -137,11 +199,21 @@ export async function withBackend<T>(
       executable: cydo,
       controlSocket,
       restart: async () => {
-        await stop(proc);
+        await stop(proc, budget);
         proc = await start();
       },
     });
+    return await (deadline ? Promise.race([deadline, result]) : result);
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    await stop(proc);
+    if (onDeadline) budget?.removeEventListener("abort", onDeadline);
+    try {
+      await stop(proc, budget && AbortSignal.timeout(600_000));
+    } catch (error) {
+      if (!failed) throw error;
+      console.error("Backend teardown failed:", error);
+    }
   }
 }

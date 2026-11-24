@@ -75,21 +75,38 @@ export async function runHarness(file: string) {
       !options.except?.includes(agentType),
     `${title} excludes agent ${agentType}`,
   );
+  // Match the per-test timeout in tests/playwright.config.ts.
+  const timeoutMs = 600_000;
+  const budget = new AbortController();
+  let closeClient: (() => void) | undefined;
+  const timer = setTimeout(() => {
+    budget.abort(
+      new Error(`Test "${title}" exceeded the ${timeoutMs} ms timeout`),
+    );
+    closeClient?.();
+  }, timeoutMs);
   const client = await withBackend(
     options.backendEnv ?? {},
     async (backend) => {
-      const client = new HarnessClient();
+      const connection = new HarnessClient();
+      closeClient = () => {
+        connection.close();
+      };
       try {
-        await client.waitForTaskList();
-        await body({ client, agentType, backend });
-        await client.waitForHistory();
-        client.assertHealthy();
-        return client;
+        await connection.waitForTaskList();
+        await body({ client: connection, agentType, backend });
+        await connection.waitForHistory();
+        connection.assertHealthy();
+        return connection;
       } finally {
-        client.close();
+        connection.close();
+        closeClient = undefined;
       }
     },
-  );
+    { budget: budget.signal },
+  ).finally(() => {
+    clearTimeout(timer);
+  });
   if (!options.allowUnknownAgentData) {
     const problems = client.unknownAgentData();
     assert.equal(
