@@ -560,16 +560,6 @@ class TransportAdapter
 				onNextTick(socketManager, () { result.settleDelivery(false); });
 		}
 
-		void sendTransportError(Exception e)
-		{
-			warningf("dispatchTool: unhandled error: %s", e.msg);
-			auto reply = McpResult("Internal MCP transport error", true);
-			bool connected = conn.connected;
-			if (connected)
-				sendResult(reply);
-			finishDelivery(reply, connected);
-		}
-
 		mcpCallbacks_.dispatchTool(call.tool, call.tid, call.item_id, call.args, cancellation).then((McpResult result) {
 			if (!conn.connected)
 			{
@@ -577,23 +567,14 @@ class TransportAdapter
 				return;
 			}
 			observed.onPendingCallDisconnect = null;
-			try
-			{
-				if (mcpCallbacks_.interruptForPendingContinuation(call.tid))
-				{
-					discardResult(result);
-					return;
-				}
-				sendResult(result);
-			}
-			catch (Exception e)
+			if (mcpCallbacks_.interruptForPendingContinuation(call.tid))
 			{
 				discardResult(result);
-				sendTransportError(e);
 				return;
 			}
+			sendResult(result);
 			finishDelivery(result, true);
-		}, &sendTransportError).except((Exception e) {
+		}).except((Exception e) {
 			onNextTick(socketManager, () { throw e; });
 		}).ignoreResult();
 	}
@@ -635,6 +616,8 @@ version (unittest) private HttpServer startMcpTransportTestServer(
 
 version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInFulfillment)
 {
+	import std.exception : collectException;
+
 	auto scenario = throwInFulfillment ? "callback" : "rejection";
 	auto socketPath = mcpTransportTestSocketPath(scenario);
 	if (exists(socketPath))
@@ -643,9 +626,7 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 		if (exists(socketPath))
 			remove(socketPath);
 
-	int deliveryFailedCalls;
-	int deliveredCalls;
-	bool[] settlements;
+	auto failure = new Exception("simulated MCP " ~ scenario ~ " failure");
 	auto adapter = new TransportAdapter(
 		"",
 		WebSocketCallbacks.init,
@@ -655,60 +636,38 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 			dispatchTool: (string tool, string tid, string itemId, JSONFragment args, ToolCallCancellation cancellation) {
 				auto promise = new Promise!McpResult;
 				if (throwInFulfillment)
-					promise.fulfill(McpResult("unused", false, JSONFragment.init,
-						(bool delivered) { settlements ~= delivered; }));
+					promise.fulfill(McpResult("unused", false));
 				else
-					promise.reject(new Exception("simulated dispatch rejection"));
+					promise.reject(failure);
 				return promise;
 			},
 			interruptForPendingContinuation: (string) {
 				if (throwInFulfillment)
-					throw new Exception("simulated fulfillment callback failure");
+					throw failure;
 				return false;
 			},
-			onDeliveryFailed: (string, McpResult result) {
-				if (result.settleDelivery !is null)
-					result.settleDelivery(false);
-				deliveryFailedCalls++;
-			},
-			onDelivered: (string, McpResult result) {
-				if (result.settleDelivery !is null)
-					result.settleDelivery(true);
-				deliveredCalls++;
-			},
+			onDeliveryFailed: (string, McpResult) {},
+			onDelivered: (string, McpResult) {},
 		),
 		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
 	auto server = startMcpTransportTestServer(adapter, socketPath);
 	HttpResponse observedResponse;
-	string disconnectReason;
 	auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
 	client.handleResponse = (HttpResponse response, string reason) {
-		observedResponse = response;
-		disconnectReason = reason;
+		if (response !is null)
+			observedResponse = response;
 		server.close();
 	};
 	client.request(mcpTransportTestRequest());
 
-	socketManager.loop();
-
-	auto description = throwInFulfillment
-		? "fulfillment callback exception"
-		: "dispatch rejection";
-	assert(observedResponse !is null,
-		format!"%s produced no terminal HTTP response: %s"(description, disconnectReason));
-	assert(observedResponse.status == HttpStatusCode.OK);
-	auto responseText = cast(string) observedResponse.data[].joinData().toGC();
-	auto result = responseText.jsonParse!McpContentResult;
-	assert(result.isError);
-	assert(result.content.length == 1);
-	assert(result.content[0].type == "text");
-	assert(result.content[0].text == "Internal MCP transport error");
-	assert(deliveredCalls == 1);
-	assert(deliveryFailedCalls == 0);
-	if (throwInFulfillment)
-		assert(settlements == [false], "The original result must settle once as undelivered");
+	auto escaped = collectException(socketManager.loop());
+	// Let the client observe any response already queued, or time out.
+	if (escaped !is null)
+		socketManager.loop();
+	assert(observedResponse is null, "An MCP dispatch failure must leave the client without a response");
+	assert(escaped is failure);
 }
 
 version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool settleBeforeDisconnect)

@@ -1789,6 +1789,11 @@ class App
 		// A singleton serves every task in its workspace, so it is nobody's
 		// child: its `parent_agent_type` is the workspace's default agent.
 		auto agentName = resolveAgent(typeDef.agent, defaultAgentName(workspace), workspace);
+		string prompt;
+		try
+			prompt = readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
+		catch (Exception e)
+			return reject!int(e);
 		// `caller` dangles from here on: creating a task grows `tasks`.
 		auto tid = createEntryPointTask(workspace, projectPath, agentName, ep);
 		tasks[tid].title = singleton.title;
@@ -1796,8 +1801,7 @@ class App
 		clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, workspace,
 			projectPath, 0, "")));
 		broadcastTaskUpdate(tid);
-		return submitInitialMessage(tid, [ContentBlock("text", readPromptFile(
-			"prompts/singleton_started_by_request.md", projectPath, null))],
+		return submitInitialMessage(tid, [ContentBlock("text", prompt)],
 			MessageSource.harness).then(() => true, (Exception) => false).then((bool accepted) {
 				enforce(accepted, format!"Could not start singleton %s (task %d): %s"(
 					name, tid, tasks[tid].error));
@@ -10595,4 +10599,79 @@ unittest
 		if (i > 0)
 			assert(diagnostic.body.canFind("UUID-less attachment row: "), diagnostic.body);
 	}
+}
+
+unittest
+{
+	import std.exception : collectException;
+
+	auto root = buildPath(tempDir(), "cydo-app-broken-singleton-start-prompt");
+	auto defs = buildPath(root, "defs");
+	auto project = buildPath(root, "project");
+	auto overrideDefs = buildPath(project, ".cydo", "defs");
+	mkdirRecurse(buildPath(defs, "prompts"));
+	mkdirRecurse(buildPath(overrideDefs, "prompts"));
+	scope (exit) rmdirRecurse(root);
+	auto startupPrompt = "prompts/singleton_started_by_request.md";
+	write(buildPath(defs, startupPrompt), "Start singleton");
+	write(buildPath(overrideDefs, startupPrompt), `{{ read_file("relative.md") }}`);
+	write(buildPath(defs, "prompts", "singleton_request.md"), "{{message}}");
+	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
+	auto configPath = buildPath(defs, "task-types.yaml");
+	write(configPath,
+		"task_types:\n"
+		~ "  caller:\n"
+		~ "    model_class: large\n"
+		~ "  worker:\n"
+		~ "    model_class: large\n"
+		~ "singletons:\n"
+		~ "  integrator:\n"
+		~ "    task_type: worker\n"
+		~ "    title: Integrator\n"
+		~ "    description: Integrator\n"
+		~ "    prompt_template: prompts/blank.md\n"
+		~ "    offered_to: all\n");
+
+	auto app = new App;
+	app.persistence = Persistence(":memory:");
+	AgentConfig claudeConfig;
+	claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
+	app.config.agents["claude"] = claudeConfig;
+	app.taskTypeCatalog = new TaskTypeCatalog(defs, configPath, &isKnownPromptParityAgent);
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init);
+	auto caller = app.createTask("", project, "claude");
+	app.tasks[caller].taskType = "caller";
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => tid in app.tasks,
+		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+		singletonsForProject: &app.taskTypeCatalog.singletonsForProject,
+		effectiveCwd: (const TaskData* task) => task.projectPath,
+		readPromptFile: &app.readPromptFile,
+		singletonForTask: &app.singletonForTask,
+	));
+
+	auto templateError = collectException(app.readPromptFile(startupPrompt, project, null));
+	assert(templateError !is null && templateError.msg.canFind("relative.md"));
+	Exception rejection;
+	auto thrown = collectException(app.singletonForTask(caller, "integrator").then(
+		(int) { assert(false, "Singleton startup should reject"); },
+		(Exception e) { rejection = e; },
+	).ignoreResult());
+	drainNextTicks();
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 1 && rows[0].tid == caller, "A broken startup prompt must not create a singleton row");
+	assert(thrown is null, thrown is null ? "" : thrown.msg);
+	assert(rejection !is null && rejection.msg == templateError.msg);
+
+	McpResult[] results;
+	app.dispatchTool("Request", caller.to!string, "singleton-request",
+		JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(results.length == 1 && results[0].isError);
+	assert(results[0].text == templateError.msg);
+	rows = app.persistence.loadTasks();
+	assert(rows.length == 1 && rows[0].tid == caller, "A broken startup prompt must not create a singleton row");
 }

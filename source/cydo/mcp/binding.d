@@ -224,10 +224,7 @@ struct McpToolDispatcher(I) if (is(I == interface))
 
 		static if (Params.length == 0)
 		{
-			try
-				return __traits(getMember, impl, memberName)();
-			catch (Exception e)
-				return McpResult("Tool error: " ~ e.msg, true);
+			return __traits(getMember, impl, memberName)();
 		}
 		else
 		{
@@ -259,10 +256,7 @@ struct McpToolDispatcher(I) if (is(I == interface))
 				}
 			}}
 
-			try
-				return __traits(getMember, impl, memberName)(callArgs);
-			catch (Exception e)
-				return McpResult("Tool error: " ~ e.msg, true);
+			return __traits(getMember, impl, memberName)(callArgs);
 		}
 	}
 }
@@ -308,4 +302,47 @@ string buildToolsListJson(I)(string[string] vars, string[] includeTools)
 	}
 
 	return toJson(ToolsList(result));
+}
+
+unittest
+{
+	import ae.net.asockets : onNextTick, socketManager;
+	import cydo.foundation.testing : drainPromiseNextTicks = drainNextTicks;
+	import std.algorithm.searching : startsWith;
+	import std.exception : collectException;
+
+	interface TestTools
+	{
+		McpResult noArgs();
+		McpResult withArg(int value);
+	}
+
+	final class ThrowingTools : TestTools
+	{
+		Exception failure;
+
+		this(Exception failure)
+		{
+			this.failure = failure;
+		}
+
+		McpResult noArgs() { throw failure; }
+		McpResult withArg(int value) { throw failure; }
+	}
+
+	auto failure = new Exception("simulated tool failure");
+	auto dispatcher = mcpToolDispatcher!TestTools(new ThrowingTools(failure));
+
+	auto malformed = dispatcher.dispatch("withArg", JSONFragment("{"));
+	assert(malformed.isError && malformed.text.startsWith("Invalid arguments: "));
+	auto invalid = dispatcher.dispatch("withArg", JSONFragment(`{"value":"invalid"}`));
+	assert(invalid.isError && invalid.text.startsWith("Invalid parameter 'value': "));
+	auto missing = dispatcher.dispatch("withArg", JSONFragment("{}"));
+	assert(missing.isError && missing.text == "Missing required parameter: value");
+	onNextTick(socketManager, () { dispatcher.dispatch("noArgs", JSONFragment("{}")); });
+	auto noArgsFailure = collectException(drainPromiseNextTicks());
+	onNextTick(socketManager, () { dispatcher.dispatch("withArg", JSONFragment(`{"value":1}`)); });
+	auto withArgFailure = collectException(drainPromiseNextTicks());
+	assert(noArgsFailure is failure);
+	assert(withArgFailure is failure);
 }

@@ -795,12 +795,11 @@ public:
 		if (td.launch.cmdPrefix is null && td.launch.workDir.length > 0)
 			workDir = td.launch.workDir;
 
-		auto terminal = new TerminalProcess(
-			args,
-			null,
-			workDir,
-			1024 * 1024,
-		);
+		TerminalProcess terminal;
+		try
+			terminal = new TerminalProcess(args, null, workDir, 1024 * 1024);
+		catch (Exception e)
+			return resolve(McpResult("Failed to start command: " ~ e.msg, true));
 
 		activeTerminals_ ~= terminal;
 
@@ -1137,11 +1136,16 @@ public:
 				~ "' is unavailable. Valid targets: " ~ (valid.length ? valid : "(none)"), true));
 		}
 
-		auto request = host_.readPromptFile("prompts/singleton_request.md", projectPath, [
+		auto vars = [
 			"message": message,
 			"singleton": target,
 			"directory": host_.effectiveCwd(callerTd),
-		]);
+		];
+		string request;
+		try
+			request = host_.readPromptFile("prompts/singleton_request.md", projectPath, vars);
+		catch (Exception e)
+			return resolve(McpResult(e.msg, true));
 		return host_.singletonForTask(callerTid, target).then(
 			(int targetTid) {
 				if (cancellation.cancelled)
@@ -1222,10 +1226,14 @@ public:
 				~ "': tasks can be started only in your own workspace ('" ~ caller.workspace
 				~ "'). Create it as a draft instead (omit `start`).", true));
 
-		auto attributedPrompt = host_.readPromptFile("prompts/created_by_task.md", projectPath, [
-			"prompt": prompt,
-			"creator_tid": callerTid.to!string,
-		]);
+		string attributedPrompt;
+		try
+			attributedPrompt = host_.readPromptFile("prompts/created_by_task.md", projectPath, [
+				"prompt": prompt,
+				"creator_tid": callerTid.to!string,
+			]);
+		catch (Exception e)
+			return resolve(McpResult(e.msg, true));
 		auto tid = host_.createUserTask(UserTaskSpec(workspace, projectPath, name, title,
 			start ? "" : attributedPrompt, callerTid));
 		if (!start)
@@ -3220,6 +3228,23 @@ unittest
 			assertCreatedTaskResult(results[0], tid, "local", f.tasks[1].projectPath, "started");
 		assert(f.createdUserTasks.length == 1 && f.startedUserTids == [tid]);
 	}
+}
+
+// A broken attribution template is a tool error and creates no task.
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	f.offerUserEntryPoint();
+	auto backend = f.makeBackend();
+	backend.host_.readPromptFile = (string path, string projectPath, string[string] vars) {
+		assert(path == "prompts/created_by_task.md");
+		throw new Exception("broken attribution template");
+	};
+
+	auto result = awaitCreateTaskResult(
+		backend.handleCreateUserTask("1", "Review this", "", "review", "", true));
+	assert(result.isError && result.text == "broken attribution template", result.text);
+	assert(f.createdUserTasks.length == 0 && f.startedUserTids.length == 0);
 }
 
 // An accepted SwitchMode waits for queue preparation and history correction.
@@ -6687,4 +6712,109 @@ unittest // A Claude classifier referral for the CyDo tool still prompts.
 	t.respond("classifier", `{"behavior":"deny","message":"Denied"}`);
 	socketManager.loop();
 	assert(decision == makePermissionDenyJson("Denied"));
+}
+
+
+version (unittest) private Promise!McpResult dispatchBatchFixtureTool(
+	WorkflowToolsBackend backend, string tool, string args)
+{
+	import cydo.mcp.binding : mcpToolDispatcher;
+	import cydo.mcp.tools : CydoTools, CydoToolsImpl;
+
+	auto dispatched = async({
+		auto dispatcher = mcpToolDispatcher!CydoTools(new CydoToolsImpl(backend, "1", new RecordingEnricher));
+		return dispatcher.dispatch(tool, JSONFragment(args));
+	});
+	// Use the transport's fail-fast rejection behavior when driving the dispatcher.
+	dispatched.except((Exception e) {
+		onNextTick(socketManager, () { throw e; });
+		return McpResult.init;
+	}).ignoreResult();
+	return dispatched;
+}
+
+unittest
+{
+	import std.exception : collectException;
+
+	auto f = new BatchInvariantFixture;
+	auto backend = f.makeBackend();
+	f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
+	auto failure = new Exception("second dependency insert failed");
+	backend.host_.persistAddTaskDep = (int parent, int child, ulong batch, size_t ordinal) {
+		if (ordinal == 1)
+			throw failure;
+		f.persistence.addTaskDep(parent, child, batch, ordinal);
+	};
+
+	McpResult[] results;
+	dispatchBatchFixtureTool(backend, "Task", `{"tasks":[
+		{"description":"first","task_type":"child","prompt":"first prompt"},
+		{"description":"second","task_type":"child","prompt":"second prompt"}
+	]}`).then((McpResult result) { results ~= result; }).ignoreResult();
+	assert(collectException(drainNextTicks()) is failure);
+	assert(results.length == 0);
+}
+
+unittest
+{
+	import std.algorithm.searching : startsWith;
+	import std.file : exists, tempDir;
+	import std.path : buildPath;
+	import std.process : thisProcessID;
+	import std.conv : to;
+
+	auto f = new BatchInvariantFixture;
+	auto workDir = buildPath(tempDir(), "cydo-bash-missing-" ~ thisProcessID.to!string);
+	assert(!exists(workDir));
+	f.tasks[1].launch.workDir = workDir;
+
+	McpResult[] results;
+	dispatchBatchFixtureTool(f.makeBackend(), "Bash", `{"command":"exit 0"}`)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(results.length == 1 && results[0].isError);
+	assert(results[0].text.startsWith("Failed to start command: "));
+}
+
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	auto f = new BatchInvariantFixture;
+	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+	auto backend = f.makeBackend();
+	auto failure = new Exception("singleton request template failed");
+	backend.host_.readPromptFile = (string relativePath, string, string[string]) {
+		assert(relativePath == "prompts/singleton_request.md");
+		throw failure;
+	};
+
+	McpResult[] results;
+	dispatchBatchFixtureTool(backend, "Request", `{"to":"integrator","message":"land this"}`)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(results.length == 1 && results[0].isError);
+	assert(results[0].text == failure.msg);
+	assert(f.singletonForTaskCalls == 0);
+}
+
+unittest
+{
+	import std.exception : collectException;
+
+	auto f = new BatchInvariantFixture;
+	f.tasks[1].status = TaskStatus.pending;
+	f.tasks[2].isProcessing = true;
+	auto backend = f.makeBackend();
+	auto failure = new Exception("Task transition origin mismatch");
+	backend.host_.transitionTaskFrom = (int tid, TaskStatus[] expectedFrom,
+		TaskStatus to, TaskNotificationChange notification) {
+		assert(tid == 1 && to == TaskStatus.waiting);
+		assert(!expectedFrom.canFind(f.tasks[tid].status));
+		throw failure;
+	};
+
+	dispatchBatchFixtureTool(backend, "Ask", `{"tid":2,"message":"question"}`).ignoreResult();
+	assert(collectException(drainNextTicks()) is failure);
 }

@@ -1656,7 +1656,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		}
 		enforce(params.toolCallId.length, "Copilot tool.call is missing toolCallId");
 		toolDispatch_(toolName, to!string(tid), params.toolCallId, JSONFragment(params.arguments.toJson()), new ToolCallCancellation)
-			.then(&finish, (Exception e) { finish(McpResult(e.msg, true)); })
+			.then(&finish)
 			.except((Exception e) {
 				onNextTick(socketManager, () { throw e; });
 			}).ignoreResult();
@@ -1745,25 +1745,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 					notifyDelivered(!response.isError, mcpResult);
 				}, (Exception) {
 					notifyDelivered(false, mcpResult);
-				}).except((Exception e) {
-					onNextTick(socketManager, () { throw e; });
-				}).ignoreResult();
-		}, (Exception e) {
-			auto reply = McpResult(e.msg, true);
-			if (!alive_ || server.dead)
-			{
-				notifyDelivered(false, reply);
-				return;
-			}
-			HandlePendingToolCallError tcpe;
-			tcpe.sessionId = sessionId;
-			tcpe.requestId = req.requestId;
-			tcpe.error     = reply.text;
-			server.sendRequest("session.tools.handlePendingToolCall", toJson(tcpe))
-				.then((JsonRpcResponse response) {
-					notifyDelivered(!response.isError, reply);
-				}, (Exception) {
-					notifyDelivered(false, reply);
 				}).except((Exception e) {
 					onNextTick(socketManager, () { throw e; });
 				}).ignoreResult();
@@ -2454,12 +2435,6 @@ private struct HandlePendingToolCallParams
 	string requestId;
 	ToolCallResultInner result;
 }
-private struct HandlePendingToolCallError
-{
-	string sessionId;
-	string requestId;
-	string error;
-}
 
 private struct PermissionDecision { string kind; }
 private enum PermissionDecision PermissionDecisionApproved = PermissionDecision("approved");
@@ -2539,6 +2514,54 @@ private PermissionDecision permissionDecisionForCopilotVersion(string versionTex
 		: PermissionDecisionApproved;
 }
 
+version (unittest) private void assertRejectedToolDispatchIsFatal(string[] messages...)
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : collectException;
+
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection);
+	auto dispatch = new Promise!McpResult;
+	size_t dispatches;
+	auto session = new CopilotSession(server, 7, "dispatch-failure",
+		"test-model", "/test/workdir", null,
+		(string tool, string tid, string itemId, JSONFragment args,
+			ToolCallCancellation cancellation) {
+			dispatches++;
+			return dispatch;
+		});
+	server.registerSession("dispatch-failure", session);
+	foreach (message; messages)
+		connection.receive(message);
+	drainNextTicks();
+	assert(dispatches == 1);
+
+	auto failure = new Exception("dispatch rejected");
+	dispatch.reject(failure);
+	auto escaped = collectException(drainNextTicks());
+	drainNextTicks();
+	assert(escaped is failure);
+	assert(connection.sentMessages.length == 0);
+}
+
+unittest
+{
+	assertRejectedToolDispatchIsFatal(
+		`{"jsonrpc":"2.0","id":1,"method":"tool.call","params":` ~
+		`{"sessionId":"dispatch-failure","toolCallId":"call-1","toolName":"cydo-Ask","arguments":{}}}`);
+}
+
+unittest
+{
+	assertRejectedToolDispatchIsFatal(
+		`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"dispatch-failure","event":` ~
+		`{"id":"event-1","timestamp":"2026-07-24T00:00:00Z","type":"tool.execution_start",` ~
+		`"data":{"toolCallId":"call-1","toolName":"cydo-Ask","arguments":{}}}}}`,
+		`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"dispatch-failure","event":` ~
+		`{"id":"event-2","timestamp":"2026-07-24T00:00:00Z","type":"external_tool.requested",` ~
+		`"data":{"requestId":"request-1","toolCallId":"call-1","toolName":"cydo-Ask","arguments":{}}}}}`);
+}
+
 unittest
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
@@ -2578,7 +2601,7 @@ unittest
 			assert(outcome.rejectionMessage == expectedMessage);
 	}
 
-	foreach (rejectDispatch; [false, true])
+	foreach (toolError; [false, true])
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
@@ -2594,8 +2617,8 @@ unittest
 
 		int delivered, failed, settlements;
 		session.onToolResultDelivered_ = (string tid, McpResult reply) {
-			assert(tid == "7" && reply.isError == rejectDispatch);
-			assert(reply.text == (rejectDispatch ? "dispatch rejected" : "mailbox event"));
+			assert(tid == "7" && reply.isError == toolError);
+			assert(reply.text == (toolError ? "tool error" : "mailbox event"));
 			if (reply.settleDelivery !is null)
 				reply.settleDelivery(true);
 			delivered++;
@@ -2610,14 +2633,14 @@ unittest
 		session.handleToolCall(request).ignoreResult();
 		drainNextTicksAndDueTimers();
 		server.shutdown();
-		if (rejectDispatch)
-			dispatch.reject(new Exception("dispatch rejected"));
+		if (toolError)
+			dispatch.fulfill(McpResult("tool error", true));
 		else
 			dispatch.fulfill(McpResult("mailbox event", false, JSONFragment.init,
 				(bool accepted) { assert(!accepted); settlements++; }));
 		drainNextTicksAndDueTimers();
 		assert(delivered == 1 && failed == 0);
-		assert(settlements == (rejectDispatch ? 0 : 1));
+		assert(settlements == (toolError ? 0 : 1));
 	}
 
 	// Withhold the auth response until the connection has no other requests.
