@@ -2155,7 +2155,8 @@ public:
 			int[] questionAskers;
 			foreach (event; drained)
 			{
-				assert(deliverable(tid, event));
+				if (!deliverable(tid, event))
+					assert(false, "Drained mailbox event is no longer deliverable");
 				KnownSystemMessageKind kind;
 				string body, subject, meta, nonce;
 				final switch (event.kind)
@@ -6834,6 +6835,31 @@ unittest
 
 	dispatchBatchFixtureTool(backend, "Ask", `{"tid":2,"message":"question"}`).ignoreResult();
 	assert(collectException(drainNextTicks()) is failure);
+}
+
+@("Ask from a completed task surfaces the lifecycle assertion")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : collectException;
+
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.mcp.binding : mcpToolDispatcher;
+	import cydo.mcp.tools : CydoTools, CydoToolsImpl;
+
+	auto f = new BatchInvariantFixture;
+	f.tasks[1].status = TaskStatus.completed;
+	f.tasks[2].isProcessing = true;
+	auto b = f.makeBackend();
+	auto lifecycle = TaskLifecycle(getTask: b.host_.getTask);
+	b.host_.transitionTaskFrom = &lifecycle.transitionTask;
+
+	auto dispatcher = mcpToolDispatcher!CydoTools(new CydoToolsImpl(b, "1", new RecordingEnricher));
+	resolve().then(() {
+		return dispatcher.dispatch("Ask", JSONFragment(`{"tid":2,"message":"question"}`));
+	}).ignoreResult();
+	auto failure = collectException!AssertError(drainNextTicks());
+	assert(failure !is null && failure.msg == "Task transition origin mismatch");
 }
 
 @("Task validates every description before creating children")

@@ -1785,8 +1785,9 @@ class App
 
 		auto typeDef = taskTypeCatalog.getTaskTypesForProject(caller.projectPath)
 			.byName(ep.resolvedType);
-		enforce(typeDef !is null, "Singleton entry point '" ~ ep.name
-			~ "' has unknown task type '" ~ ep.resolvedType ~ "'");
+		if (typeDef is null)
+			assert(false, "Singleton entry point '" ~ ep.name
+				~ "' has unknown task type '" ~ ep.resolvedType ~ "'");
 		auto workspace = caller.workspace;
 		auto projectPath = caller.projectPath;
 		// A singleton serves every task in its workspace, so it is nobody's

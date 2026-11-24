@@ -8,6 +8,7 @@ import std.logger : warningf;
 import std.string : representation;
 import std.typecons : Nullable;
 
+import ae.net.asockets : onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
@@ -1140,14 +1141,22 @@ private:
 			auto current = host_.getTask(tid);
 			assert(current !is null,
 				"Undo task must exist while auto-resume is scheduled");
-			host_.transitionTaskFrom(tid,
-				[TaskStatus.pending, TaskStatus.alive, TaskStatus.waiting,
-					TaskStatus.completed, TaskStatus.failed], TaskStatus.active,
-				TaskNotificationChange.preserve);
+			// A busy undo keeps the task active: the status of the process
+			// it stopped is dropped, so there is nothing to transition.
+			if (current.status != TaskStatus.active)
+				host_.transitionTaskFrom(tid,
+					[TaskStatus.pending, TaskStatus.alive, TaskStatus.waiting,
+						TaskStatus.completed, TaskStatus.failed], TaskStatus.active,
+					TaskNotificationChange.preserve);
 			try
 				host_.generateSuggestions(tid);
 			catch (Exception e)
 				warningf("Error generating suggestions: %s", e.msg);
+		}, (Exception) {
+			// The process queue refused to start the session; the session
+			// runner records a launch failure on the task.
+		}).except((Exception e) {
+			onNextTick(socketManager, { throw e; });
 		}).ignoreResult();
 	}
 
@@ -1656,6 +1665,45 @@ private:
 
 		host_.broadcastTaskUpdate(tid);
 	}
+}
+
+@("Resuming after an undo keeps an active task active and surfaces its exceptions")
+unittest
+{
+	import ae.utils.promise : reject, resolve;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : collectException;
+
+	enum tid = 71;
+	auto failure = new Exception("could not persist the resumed task");
+	foreach (startRefused; [false, true])
+		foreach (initialStatus; [TaskStatus.active, TaskStatus.waiting])
+		{
+			auto task = TaskData(tid, "local", "/tmp");
+			task.status = initialStatus;
+			task.processQueue = new StateQueue!ProcessState(
+				(ProcessState goal) => startRefused
+					? reject!ProcessState(new Exception("launch refused")) : resolve(goal),
+				ProcessState.Dead);
+			int transitions, suggestions;
+			TaskMutationServiceHost host;
+			host.getTask = (int id) => &task;
+			host.transitionTaskFrom = (int id, TaskStatus[] from, TaskStatus to,
+				TaskNotificationChange notification) {
+				transitions++;
+				throw failure;
+			};
+			host.generateSuggestions = (int id) { suggestions++; };
+
+			(new TaskMutationService(host)).resumeAfterUndo(tid);
+			auto escaped = collectException(drainNextTicks());
+
+			bool transitionNeeded = !startRefused && initialStatus != TaskStatus.active;
+			assert(transitions == (transitionNeeded ? 1 : 0));
+			assert(escaped is (transitionNeeded ? failure : null));
+			assert(suggestions
+				== (!startRefused && initialStatus == TaskStatus.active ? 1 : 0));
+		}
 }
 
 unittest

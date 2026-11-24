@@ -1,7 +1,6 @@
 module cydo.domain.tasks.lifecycle;
 
 import cydo.domain.tasks.model : TaskData, TaskStatus;
-import std.exception : enforce;
 
 enum TaskNotificationChange
 {
@@ -59,14 +58,18 @@ struct TaskLifecycle
 	void applyTransition(int tid, TaskStatus[] expectedFrom, TaskStatus to,
 		TaskNotificationChange notification)
 	{
-		enforce(expectedFrom.length > 0, "Task transition requires an expected origin");
+		if (expectedFrom.length == 0)
+			assert(false, "Task transition requires an expected origin");
 		auto td = getTask(tid);
-		enforce(td !is null, "Task transition requested for missing task");
+		if (td is null)
+			assert(false, "Task transition requested for missing task");
 		bool expected;
 		foreach (from; expectedFrom)
 			expected = expected || td.status == from;
-		enforce(expected, "Task transition origin mismatch");
-		enforce(isLegalTaskStatusTransition(td.status, to), "Illegal task status transition");
+		if (!expected)
+			assert(false, "Task transition origin mismatch");
+		if (!isLegalTaskStatusTransition(td.status, to))
+			assert(false, "Illegal task status transition");
 
 		bool attentionChanged = notification == TaskNotificationChange.clearAttention
 			&& td.needsAttention;
@@ -116,6 +119,7 @@ unittest
 
 unittest
 {
+	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
 	TaskData[int] tasks;
@@ -162,10 +166,10 @@ unittest
 	assert(events == ["status:alive", "snapshot"]);
 
 	events.length = 0;
-	assertThrown!Exception(lifecycle.transitionTask(1, TaskStatus.active, TaskStatus.alive));
+	assertThrown!AssertError(lifecycle.transitionTask(1, TaskStatus.active, TaskStatus.alive));
 	assert(events.length == 0);
-	assertThrown!Exception(lifecycle.transitionTask(1, TaskStatus.waiting, TaskStatus.waiting));
+	assertThrown!AssertError(lifecycle.transitionTask(1, TaskStatus.waiting, TaskStatus.waiting));
 	assert(events.length == 0);
-	assertThrown!Exception(lifecycle.transitionTask(2, TaskStatus.pending, TaskStatus.active));
+	assertThrown!AssertError(lifecycle.transitionTask(2, TaskStatus.pending, TaskStatus.active));
 	assert(events.length == 0);
 }
