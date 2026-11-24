@@ -39,6 +39,7 @@ struct QuestionRecord
 	int qid, askerTid, answererTid;
 	string text, answer;
 	QuestionState state;
+	bool presented; // in memory only
 }
 
 struct PersistedBatch

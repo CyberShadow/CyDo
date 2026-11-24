@@ -11,6 +11,7 @@ import std.string : splitLines, strip;
 
 import ae.utils.promise : Promise, resolve;
 
+import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.tasks.model : TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
@@ -35,7 +36,7 @@ struct SubtaskResultDeliveryHost
 	bool delegate(string projectPath, string taskTypeName) taskProducesCommitOutput;
 	void delegate(int tid, TaskStatus expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) transitionTask;
-	Promise!void delegate(int tid, KnownSystemMessageKind kind, string body) sendKnownSystemMessage;
+	Promise!SubmissionOutcome delegate(int tid, KnownSystemMessageKind kind, string body) sendKnownSystemMessage;
 	bool delegate(int tid) taskAlive;
 	void delegate(void delegate() cb) onNextTick;
 	void delegate(int tid, string subject, string body)
@@ -78,21 +79,14 @@ public:
 					: "Your recorded CyDo work is still in progress or awaiting delivery. ")
 				~ "Background commands and monitors you had started are gone and will not report: "
 				~ "start again the ones you still need.";
-			try
-			{
-				host_.sendKnownSystemMessage(tid, KnownSystemMessageKind.restartNudge,
-					nudgeBody).then(() {
-					attempt.fulfill();
-				}, (Exception e) {
-					handleRecoveryDeliveryFailure(tid, e);
-					attempt.fulfill();
-				}).ignoreResult();
-			}
-			catch (Exception e)
-			{
-				handleRecoveryDeliveryFailure(tid, e);
+			host_.sendKnownSystemMessage(tid, KnownSystemMessageKind.restartNudge,
+				nudgeBody).then((SubmissionOutcome outcome) {
+				if (outcome.rejection !is null)
+					handleRecoveryDeliveryFailure(tid, outcome.rejection);
 				attempt.fulfill();
-			}
+			}).except((Exception e) {
+				host_.onNextTick({ throw e; });
+			}).ignoreResult();
 		});
 		return attempt;
 	}

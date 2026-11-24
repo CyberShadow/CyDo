@@ -14,6 +14,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.await : async, await;
 
 import cydo.agent.contract : Agent;
+import cydo.agent.session : SubmissionOutcome;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallDecision, ToolCallRuling, evaluatePermissionPolicy,
@@ -32,7 +33,6 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	systemMessageSubject, taskPromptSubject, wrapKnownSystemMessage;
 import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
-import cydo.foundation.text.title : truncateTitle;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, LaunchedTask, ToolsBackend,
@@ -49,14 +49,6 @@ import cydo.workflow.workspace.worktree : worktreeBranchName;
 import cydo.workflow.workspace.worktree_allocator : WorktreePreparationFailure, createWorktreeUnavailableReason;
 
 package(cydo):
-
-final class AgentSubmissionRejected : Exception
-{
-	this(Exception cause)
-	{
-		super(cause.msg, __FILE__, __LINE__, cause);
-	}
-}
 
 struct UserTaskSpec
 {
@@ -112,7 +104,7 @@ struct WorkflowToolsHost
 	/// Tell the task's agent, if it keeps its own history, that the tool call
 	/// it recorded as aborted was accepted. Fulfilled at once for the others.
 	Promise!void delegate(int tid, string correction) correctAbortedToolCall;
-	Promise!void delegate(int tid, const(ContentBlock)[] content,
+	Promise!SubmissionOutcome delegate(int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent, string cydoMeta,
 		string nonce) sendTaskMessage;
 	void delegate(int tid, string reason, string excludedUserUuid) emitTaskReload;
@@ -126,15 +118,15 @@ struct WorkflowToolsHost
 	Promise!int delegate(int callerTid, string name) singletonForTask;
 	string[] delegate(string projectPath) workspacesWithProject;
 	int delegate(UserTaskSpec spec) createUserTask;
-	Promise!void delegate(int tid, string prompt) startUserTask;
+	Promise!SubmissionOutcome delegate(int tid, string prompt) startUserTask;
 	SingletonDef[] delegate(string projectPath) singletonsForProject;
 	string delegate(const TaskData* td) effectiveCwd;
 	bool delegate(int aTid, int bTid) tasksShareWorkspace;
 	string delegate(int tid) taskWorkspaceLabel;
 	Promise!void delegate(int tid) reactivateTask;
-	Promise!void delegate(int tid, KnownSystemMessageKind kind, string body)
+	Promise!SubmissionOutcome delegate(int tid, KnownSystemMessageKind kind, string body)
 		sendKnownSystemMessage;
-	Promise!void delegate(int tid, const(ContentBlock)[] blocks,
+	Promise!SubmissionOutcome delegate(int tid, const(ContentBlock)[] blocks,
 		string cydoMeta, string nonce) sendPreparedKnownSystemMessage;
 
 	void delegate(int parentTid, int childTid, ulong batchId, size_t ordinal) persistAddTaskDep;
@@ -158,7 +150,6 @@ struct WorkflowToolsHost
 
 	PermissionSettings delegate(string agentName, string workspaceName) permissionSettings;
 	void delegate(void delegate() cb) onNextTick;
-	void delegate(int tid, string prompt) generateTitle;
 }
 
 unittest
@@ -242,13 +233,13 @@ unittest
 				tasks[tid].status = TaskStatus.active;
 			return tid == 2 ? reject!void(new Exception("simulated child session startup failure")) : resolve();
 		},
-		sendTaskMessage: (int tid, const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce) { assert(tid == 3); return resolve(); },
+		sendTaskMessage: (int tid, const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce) { assert(tid == 3); return resolve(SubmissionOutcome()); },
 		emitTaskReload: (int tid, string reason, string excludedUserUuid) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		taskAlive: (int tid) => false, tasksShareWorkspace: (int aTid, int bTid) => true,
 		taskWorkspaceLabel: (int tid) => "local",
 		reactivateTask: (int tid) => resolve(),
-		sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind, string body) { return resolve(); },
+		sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind, string body) { return resolve(SubmissionOutcome()); },
 		persistAddTaskDep: (int parentTid, int childTid, ulong batchId, size_t ordinal) {},
 		persistReplaceTaskDepChild: (ulong, int, int) {},
 		persistRemoveTaskBatch: (ulong) {},
@@ -264,7 +255,7 @@ unittest
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
 		broadcastTaskCreated: (TaskCreatedMessage message) {}, permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
-		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); }, generateTitle: (int tid, string prompt) {},
+		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 	));
 
 	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher);
@@ -359,6 +350,9 @@ public:
 		if (parentTd is null)
 			return ValidatedTask(structuredTaskError("Calling task not found"));
 
+		if (description.length == 0)
+			return ValidatedTask(structuredTaskError("Task description must not be empty"));
+
 		auto parentTypeDef = host_.taskTypesForProject(parentTd.projectPath)
 			.byName(parentTd.taskType);
 		string resolvedTaskType = taskType;
@@ -412,9 +406,7 @@ public:
 			childTd.description = prompt;
 			childTd.parentTid = parentTid;
 			childTd.relationType = "subtask";
-			childTd.title = description.length > 0
-				? description
-				: truncateTitle(prompt, 80);
+			childTd.title = description;
 
 			host_.persistTaskType(childTid, resolvedTaskType);
 			host_.persistDescription(childTid, prompt);
@@ -522,13 +514,6 @@ public:
 					recordChildTerminal(childTid);
 				});
 
-			if (description.length == 0)
-			{
-				auto promptForTitle = prompt;
-				host_.ensureProcessQueueAlive(childTid).then(() {
-					host_.generateTitle(childTid, promptForTitle);
-				}).ignoreResult();
-			}
 			infof("Task: tid=%d type=%s parent=%d", childTid,
 				resolvedTaskType, parentTid);
 
@@ -959,7 +944,7 @@ public:
 							return;
 						}
 						run();
-					});
+					}).except(&failFast).ignoreResult();
 				break;
 		}
 		return result;
@@ -1097,7 +1082,7 @@ public:
 		pump(q.askerTid);
 		host_.broadcastFocusHint(answererTid, q.askerTid);
 		call.enrich(CydoItemEnrichedEvent(target_tid: q.askerTid));
-		if (hasOutstandingWait(answererTid) && presentedQuestionFor(answererTid) == 0)
+		if (hasOutstandingWait(answererTid) && !owesQuestion(answererTid))
 		{
 			if (answerer.status != TaskStatus.waiting)
 				host_.transitionTaskFrom(answererTid,
@@ -1239,10 +1224,12 @@ public:
 		if (!start)
 			return resolve(McpResult.structured(toJson(CreatedTaskResult(tid, workspace,
 				projectPath, name, "draft"))));
-		return host_.startUserTask(tid, attributedPrompt).then(
-			() => McpResult.structured(toJson(CreatedTaskResult(tid, workspace, projectPath, name, "started"))),
-			(Exception failure) => McpResult(format!"Task %d was created but could not start: %s"(
-				tid, failure.msg), true));
+		return host_.startUserTask(tid, attributedPrompt).then((SubmissionOutcome outcome) {
+			if (outcome.rejection !is null)
+				return McpResult(format!"Task %d was created but could not start: %s"(
+					tid, outcome.rejection.msg), true);
+			return McpResult.structured(toJson(CreatedTaskResult(tid, workspace, projectPath, name, "started")));
+		});
 	}
 
 	/// Decide a tool call the agent of `tid` asks about after the policy's
@@ -1618,10 +1605,24 @@ public:
 			"Reminder target must be a live parent task");
 		auto reminderSubject = subTaskWaitingForAnswerSubject(
 			childTd.title, childTid, qid);
-		auto reminderBody = host_.readPromptFile(
-			"prompts/sub_task_waiting_for_answer.md",
-			parentTd.projectPath,
-			["question": question, "qid": to!string(qid)]);
+		void failReminder(Exception e)
+		{
+			auto pending = qid in questions_;
+			if (pending !is null && pending.state == QuestionState.open)
+				pump(failQuestion(qid, "Failed to submit sub-task answer reminder: " ~ e.msg));
+		}
+
+		string reminderBody;
+		try
+			reminderBody = host_.readPromptFile(
+				"prompts/sub_task_waiting_for_answer.md",
+				parentTd.projectPath,
+				["question": question, "qid": to!string(qid)]);
+		catch (Exception e)
+		{
+			failReminder(e);
+			return;
+		}
 		auto reminder = wrapKnownSystemMessage(
 			host_.systemKeyword(),
 			KnownSystemMessageKind.subTaskWaitingForAnswer,
@@ -1631,12 +1632,8 @@ public:
 			KnownSystemMessageKind.subTaskWaitingForAnswer,
 			reminderSubject,
 			["question": question], "question");
-		host_.sendTaskMessage(tid, [ContentBlock("text", reminder)],
-			null, askReminderMeta, null).except((Exception e) {
-			auto pending = qid in questions_;
-			if (pending !is null && pending.state == QuestionState.open)
-				pump(failQuestion(qid, "Failed to submit sub-task answer reminder: " ~ e.msg));
-		}).ignoreResult();
+		observeSubmission(host_.sendTaskMessage(tid, [ContentBlock("text", reminder)],
+			null, askReminderMeta, null), &failReminder, {});
 	}
 
 	bool finalizeCompletedSubTask(int tid)
@@ -1864,6 +1861,22 @@ private:
 		return td;
 	}
 
+	void failFast(Exception e)
+	{
+		host_.onNextTick({ throw e; });
+	}
+
+	void observeSubmission(Promise!SubmissionOutcome submission,
+		void delegate(Exception) rejected, void delegate() accepted)
+	{
+		submission.then((SubmissionOutcome outcome) {
+			if (outcome.rejection !is null)
+				rejected(outcome.rejection);
+			else
+				accepted();
+		}).except(&failFast).ignoreResult();
+	}
+
 	void submitInitialTaskMessage(int tid, KnownSystemMessageKind kind, string prompt,
 		string subject, string meta, void delegate(Exception) failed,
 		void delegate() accepted = null, Promise!void delegate() beforeSubmit = null)
@@ -1872,22 +1885,12 @@ private:
 			return beforeSubmit is null ? resolve() : beforeSubmit();
 		}).then(() {
 			auto message = wrapKnownSystemMessage(host_.systemKeyword(), kind, prompt, subject);
-			return host_.sendTaskMessage(tid, [ContentBlock("text", message)],
-				null, meta, null).then(() {
+			observeSubmission(host_.sendTaskMessage(tid, [ContentBlock("text", message)],
+				null, meta, null), failed, () {
 				if (accepted !is null)
 					accepted();
-			}, (Exception e) {
-				if (auto rejection = cast(AgentSubmissionRejected) e)
-					failed(rejection);
-				else
-					throw e;
 			});
-		}, (Exception e) {
-			failed(e);
-			return resolve();
-		}).except((Exception e) {
-			host_.onNextTick({ throw e; });
-		}).ignoreResult();
+		}, failed).except(&failFast).ignoreResult();
 	}
 
 	McpResult childResult(int tid)
@@ -2001,10 +2004,18 @@ private:
 		foreach (qid, q; questions_)
 			if (q.answererTid == tid && q.state == QuestionState.open
 				&& (askerTid == 0 || q.askerTid == askerTid)
-				&& !hasEvent(tid, MailboxEvent.Kind.question, qid)
-				&& qid < earliest)
+				&& q.presented && qid < earliest)
 				earliest = qid;
 		return earliest == int.max ? 0 : earliest;
+	}
+
+	bool owesQuestion(int tid)
+	{
+		foreach (qid, q; questions_)
+			if (q.answererTid == tid && q.state == QuestionState.open
+				&& !hasEvent(tid, MailboxEvent.Kind.question, qid))
+				return true;
+		return false;
 	}
 
 	bool hasOutstandingWait(int tid)
@@ -2065,6 +2076,8 @@ private:
 						questions_.remove(event.qid);
 						break;
 					case MailboxEvent.Kind.question:
+						if (auto q = event.qid in questions_)
+							q.presented = true;
 						break;
 					}
 				}
@@ -2151,8 +2164,7 @@ public:
 			else
 				subtaskResultDelivery_.recoveryDeliveryFailed(tid, e);
 		}
-		void failFast(Exception e) { host_.onNextTick({ throw e; }); }
-		try host_.ensureProcessQueueAlive(tid).then(() {
+		host_.ensureProcessQueueAlive(tid).then(() {
 			if (host_.shuttingDown() || mailbox(tid).empty)
 			{
 				releaseClaim();
@@ -2164,6 +2176,7 @@ public:
 			ContentBlock[] blocks;
 			string[] nonces;
 			string firstMeta;
+			int[] questionAskers;
 			foreach (event; drained)
 			{
 				assert(deliverable(tid, event));
@@ -2189,15 +2202,21 @@ public:
 						: KnownSystemMessageKind.questionFromTask;
 					subject = followUp ? followUpFromParentSubject(q.qid)
 						: questionFromTaskSubject(q.askerTid, q.qid);
-					body = host_.readPromptFile(followUp
-						? "prompts/follow_up_from_parent.md"
-						: "prompts/question_from_task.md", td.projectPath,
-						["message": q.text, "qid": q.qid.to!string]);
+					try
+						body = host_.readPromptFile(followUp
+							? "prompts/follow_up_from_parent.md"
+							: "prompts/question_from_task.md", td.projectPath,
+							["message": q.text, "qid": q.qid.to!string]);
+					catch (Exception e)
+					{
+						deliveryFailed(e);
+						return;
+					}
 					meta = host_.buildKnownSystemMessageMeta(kind, subject,
 						["message": q.text], "message");
 					nonce = (followUp ? "follow-up:" : "question:")
 						~ q.qid.to!string;
-					host_.broadcastFocusHint(q.askerTid, tid);
+					questionAskers ~= q.askerTid;
 					break;
 				case MailboxEvent.Kind.answer:
 					auto q = questions_[event.qid];
@@ -2224,13 +2243,11 @@ public:
 				if (firstMeta.length == 0) firstMeta = meta;
 				nonces ~= nonce;
 			}
-			host_.sendPreparedKnownSystemMessage(tid, blocks,
-				firstMeta, nonces.join(";"))
-				.then(() { settleDelivery(true); }, &deliveryFailed)
-				.except(&failFast).ignoreResult();
-		}).except(&deliveryFailed).except(&failFast).ignoreResult();
-		catch (Exception e)
-			deliveryFailed(e);
+			foreach (askerTid; questionAskers)
+				host_.broadcastFocusHint(askerTid, tid);
+			observeSubmission(host_.sendPreparedKnownSystemMessage(tid, blocks,
+				firstMeta, nonces.join(";")), &deliveryFailed, () { settleDelivery(true); });
+		}, &deliveryFailed).except(&failFast).ignoreResult();
 		return true;
 	}
 
@@ -2655,7 +2672,7 @@ unittest
 			const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce) {
 			assert(tid == 3,
 				"startup failure should prevent sending the subtask prompt");
-			return resolve();
+			return resolve(SubmissionOutcome());
 		},
 		emitTaskReload: (int tid, string reason, string excludedUserUuid) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
@@ -2667,11 +2684,11 @@ unittest
 		taskWorkspaceLabel: (int tid) => "local",
 		reactivateTask: (int tid) => resolve(),
 		sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind,
-			string body) { return resolve(); },
+			string body) { return resolve(SubmissionOutcome()); },
 		sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
 			string cydoMeta, string nonce) {
 			assert(0, "results must reach the parent through its awaiting Task call, not a system message");
-			return resolve();
+			return resolve(SubmissionOutcome());
 		},
 		persistAddTaskDep: &persistence.addTaskDep,
 		persistReplaceTaskDepChild: (ulong, int, int) {},
@@ -2695,7 +2712,6 @@ unittest
 		},
 		permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
-		generateTitle: (int tid, string prompt) {},
 	));
 
 	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher);
@@ -2828,7 +2844,7 @@ version (unittest)
 		UserTaskSpec[] createdUserTasks;
 		int[] startedUserTids;
 		string[] startedUserPrompts;
-		Promise!void userTaskStartGate;
+		Promise!SubmissionOutcome userTaskStartGate;
 		size_t singletonForTaskCalls;
 		int waitingToActiveTransitions;
 		int activeToWaitingTransitions;
@@ -2843,7 +2859,7 @@ version (unittest)
 		size_t wakeCalls;
 		int[2][] focusHints;
 		Promise!void wakeGate;
-		Promise!void preparedSendGate;
+		Promise!SubmissionOutcome preparedSendGate;
 		string[] sentBodies;
 		string sendFailure;
 		string[] diagnosticSubjects;
@@ -2980,8 +2996,8 @@ version (unittest)
 					string cydoMeta, string nonce) {
 					sendCalls++;
 					if (sendFailure.length > 0)
-						return reject!void(new Exception(sendFailure));
-					return resolve();
+						return resolve(SubmissionOutcome(new Exception(sendFailure)));
+					return resolve(SubmissionOutcome());
 				},
 				emitTaskReload: (int tid, string reason, string excludedUserUuid) {
 					reloadTid = tid;
@@ -3045,14 +3061,16 @@ version (unittest)
 				},
 				broadcastTaskCreated: (TaskCreatedMessage message) {},
 				sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind,
-					string body) { return resolve(); },
+					string body) { return resolve(SubmissionOutcome()); },
 				sendPreparedKnownSystemMessage: (int tid,
 					const(ContentBlock)[] blocks, string cydoMeta, string nonce) {
 					sendCalls++;
 					sentTids ~= tid;
 					foreach (block; blocks) sentBodies ~= block.text;
-					return (preparedSendGate is null ? resolve() : preparedSendGate).then(() {
-						acceptedPreparedTids ~= tid;
+					return (preparedSendGate is null ? resolve(SubmissionOutcome()) : preparedSendGate).then((SubmissionOutcome outcome) {
+						if (outcome.rejection is null)
+							acceptedPreparedTids ~= tid;
+						return outcome;
 					});
 				},
 				sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
@@ -3062,7 +3080,6 @@ version (unittest)
 				clearPermissionPrompt: (int tid) {},
 				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
 				onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
-				generateTitle: (int tid, string prompt) {},
 			));
 		}
 	}
@@ -3202,7 +3219,7 @@ unittest
 	{
 		auto f = new BatchInvariantFixture;
 		f.offerUserEntryPoint();
-		f.userTaskStartGate = new Promise!void;
+		f.userTaskStartGate = new Promise!SubmissionOutcome;
 		auto tid = f.nextTid;
 		enum prompt = "Review this";
 		auto pending = f.makeBackend().handleCreateUserTask("1", prompt, "", "review", "", true);
@@ -3216,9 +3233,9 @@ unittest
 		assert(f.startedUserPrompts == [prompt ~ createTaskAttribution]);
 
 		if (fail)
-			f.userTaskStartGate.reject(new Exception("boom"));
+			f.userTaskStartGate.fulfill(SubmissionOutcome(new Exception("boom")));
 		else
-			f.userTaskStartGate.fulfill();
+			f.userTaskStartGate.fulfill(SubmissionOutcome());
 		drainNextTicks();
 		assert(results.length == 1);
 		if (fail)
@@ -3277,7 +3294,7 @@ unittest
 			const(ContentBlock)[] broadcastContent, string meta, string nonce) {
 			assert(tid == 1 && content.length == 1);
 			prompts ~= content[0].text;
-			return resolve();
+			return resolve(SubmissionOutcome());
 		};
 
 		b.spawnContinuation(1);
@@ -3507,7 +3524,7 @@ unittest
 		f.tasks[3].resultText = "successor result";
 		f.persistence.addTaskDep(1, 2, 2, 0);
 		f.persistence.replaceTaskDepChild(2, 2, 3);
-		f.preparedSendGate = new Promise!void;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
 
 		auto b = f.makeBackend();
 		b.host_.persistResultText = (int tid, string result) {
@@ -3525,7 +3542,7 @@ unittest
 		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [3])]);
 
 		f.tasks[1].status = TaskStatus.failed;
-		f.preparedSendGate.reject(new Exception("restored batch submission rejected"));
+		f.preparedSendGate.fulfill(SubmissionOutcome(new Exception("restored batch submission rejected")));
 		drainNextTicks();
 		assert(f.tasks[1].status == TaskStatus.failed
 			&& f.tasks[1].resultText == "existing failed result");
@@ -3892,8 +3909,8 @@ unittest
 	}
 
 	// Recovered batch rows survive until submission is accepted, including during retry.
-	enum RecoveredSubmission { accepted, synchronousRejection, asynchronousRejection, terminalRejection }
-	foreach (outcome; [RecoveredSubmission.accepted, RecoveredSubmission.synchronousRejection,
+	enum RecoveredSubmission { accepted, asynchronousRejection, terminalRejection }
+	foreach (outcome; [RecoveredSubmission.accepted,
 		RecoveredSubmission.asynchronousRejection, RecoveredSubmission.terminalRejection])
 	{
 		const caseName = format!"Recovered batch: %s"(outcome);
@@ -3915,7 +3932,7 @@ unittest
 
 		auto b = f.makeBackend();
 		auto send = b.host_.sendPreparedKnownSystemMessage;
-		auto gate = new Promise!void;
+		auto gate = new Promise!SubmissionOutcome;
 		string offeredBody;
 		int[] offeredTids;
 		int activations;
@@ -3924,13 +3941,14 @@ unittest
 				offeredTids ~= tid;
 				assert(blocks.length == 1, caseName);
 				offeredBody = blocks[0].text;
-				if (outcome == RecoveredSubmission.synchronousRejection)
-					throw new Exception(failureReason);
-				return gate.then(() {
+				return gate.then((SubmissionOutcome submission) {
+					if (submission.rejection !is null)
+						return submission;
 					assert(f.tasks[tid].status == TaskStatus.waiting, caseName);
 					activations++;
 					f.tasks[tid].status = TaskStatus.active;
 					f.tasks[tid].isProcessing = true;
+					return submission;
 				});
 			};
 		b.rebuildWaits();
@@ -3941,14 +3959,11 @@ unittest
 		assert(f.persistence.loadTaskDeps() == deps, caseName);
 		assert(activations == 0, caseName);
 
-		if (outcome != RecoveredSubmission.synchronousRejection)
-		{
-			assert(f.tasks[1].status == initialStatus && f.tasks[1].isProcessing, caseName);
-			assert(!b.pump(1) && f.recoveryDiagnosticTids.length == 0, caseName);
-		}
+		assert(f.tasks[1].status == initialStatus && f.tasks[1].isProcessing, caseName);
+		assert(!b.pump(1) && f.recoveryDiagnosticTids.length == 0, caseName);
 		if (outcome == RecoveredSubmission.accepted)
 		{
-			gate.fulfill();
+			gate.fulfill(SubmissionOutcome());
 			drainNextTicks();
 			assert(f.tasks[1].status == TaskStatus.active && f.tasks[1].isProcessing, caseName);
 			assert(activations == 1 && offeredTids == [1], caseName);
@@ -3962,11 +3977,8 @@ unittest
 			f.tasks[1].status = TaskStatus.failed;
 			f.tasks[1].resultText = "runner-owned failure";
 		}
-		if (outcome != RecoveredSubmission.synchronousRejection)
-		{
-			gate.reject(new Exception(failureReason));
-			drainNextTicks();
-		}
+		gate.fulfill(SubmissionOutcome(new Exception(failureReason)));
+		drainNextTicks();
 		assert(!f.tasks[1].isProcessing && activations == 0 && offeredTids == [1], caseName);
 		assert(f.persistence.loadTaskDeps() == deps, caseName);
 		assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, 2)], caseName);
@@ -4076,7 +4088,7 @@ unittest
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[4] = TaskData(4, "local", "/tmp/cydo-batch-invariants");
 		f.tasks[4].status = TaskStatus.active;
-		f.preparedSendGate = new Promise!void;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		BatchHandle handle;
 		string error;
@@ -4098,7 +4110,7 @@ unittest
 		assert(b.mailbox(2).empty && f.sentTids == [2]);
 
 		f.shuttingDown = true;
-		f.preparedSendGate.reject(new Exception("shutdown during submission"));
+		f.preparedSendGate.fulfill(SubmissionOutcome(new Exception("shutdown during submission")));
 		drainNextTicks();
 		assert(f.acceptedPreparedTids.length == 0);
 		assert(!f.tasks[2].isProcessing && f.tasks[2].status == TaskStatus.completed);
@@ -4275,13 +4287,13 @@ unittest
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].status = TaskStatus.completed;
 		f.persistence.addTaskDep(1, 2, 2, 0);
-		f.preparedSendGate = new Promise!void;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		b.rebuildWaits();
 		b.pumpRestoredMailboxes();
 		drainNextTicks();
 		assert(f.sentTids == [1] && f.focusHints.length == 0);
-		f.preparedSendGate.fulfill();
+		f.preparedSendGate.fulfill(SubmissionOutcome());
 		drainNextTicks();
 		assert(f.focusHints == [[2, 1]]);
 		assert(!b.hasBatchChild(2));
@@ -4494,6 +4506,7 @@ unittest
 		b.awaitEvent(2).then((McpResult r) { presented = r; }).ignoreResult();
 		drainNextTicks();
 		assert(presented.text.jsonParse!QuestionResult.status == "question");
+		b.onToolCallDelivered("2", presented);
 		assert(b.hasPendingChildQuestion(2));
 		b.handleAsk("3", new RecordingEnricher, "held question", 2).ignoreResult();
 		drainNextTicks();
@@ -4559,7 +4572,7 @@ unittest
 		auto f = new BatchInvariantFixture;
 		f.tasks[2].status = TaskStatus.completed;
 		f.wakeGate = new Promise!void;
-		f.preparedSendGate = new Promise!void;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "question during send", 2).ignoreResult();
 		f.wakeGate.fulfill();
@@ -4568,7 +4581,7 @@ unittest
 		f.tasks[1].status = TaskStatus.failed;
 		b.onTaskTerminal(1);
 		assert(b.questions_[1].state == QuestionState.cancelled);
-		f.preparedSendGate.reject(new Exception("send failed"));
+		f.preparedSendGate.fulfill(SubmissionOutcome(new Exception("send failed")));
 		drainNextTicks();
 		assert(b.questions_.length == 0);
 		assert(b.mailbox(1).empty && !b.mailbox(1).hasWaiter);
@@ -4589,6 +4602,7 @@ unittest
 		}).ignoreResult();
 		drainNextTicks();
 		assert(!presented.isError && presented.text.jsonParse!QuestionResult.qid > 0);
+		b.onToolCallDelivered("1", presented);
 		assert(b.hasPendingChildQuestion(1));
 		assert(f.focusHints == [[2, 1]]);
 		f.sendFailure = "injected answer-reminder rejection";
@@ -4597,6 +4611,7 @@ unittest
 		assert(failure.isError && failure.text.canFind("injected answer-reminder rejection"));
 		assert(!b.hasPendingChildQuestion(1));
 		b.onToolCallDelivered("2", failure);
+		assert(b.questions_.length == 0 && f.persistence.loadQuestions().length == 0);
 		assert(f.focusHints == [[2, 1], [1, 2]],
 			format!"reminder failure delivered to asker, focus hints were %s"(f.focusHints));
 	}
@@ -4683,7 +4698,7 @@ unittest
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].isProcessing = true;
 		f.wakeGate = new Promise!void;
-		f.preparedSendGate = new Promise!void;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		BatchHandle handle;
 		string error;
@@ -4708,7 +4723,7 @@ unittest
 
 		f.tasks[2].status = TaskStatus.failed;
 		b.onTaskTerminal(2);
-		f.preparedSendGate.reject(new Exception("send failed"));
+		f.preparedSendGate.fulfill(SubmissionOutcome(new Exception("send failed")));
 		drainNextTicks();
 		assert(first.length == 1 && first[0].isError
 			&& first[0].text.canFind("Session ended"));
@@ -4813,14 +4828,14 @@ unittest
 		auto acceptedQid = b.presentedQuestionFor(2);
 		assert(acceptedQid > 0);
 		f.tasks[2].isProcessing = false;
-		f.preparedSendGate = new Promise!void;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
 		b.handleAsk("3", new RecordingEnricher, "rejected question", 2).ignoreResult();
 		auto expected = b.mailbox(2).events.dup;
 		assert(expected.length == 1 && expected[0].qid != acceptedQid);
 		drainNextTicks();
 		assert(b.mailbox(2).empty && f.sentTids == [2, 2]);
 		f.shuttingDown = true;
-		f.preparedSendGate.reject(new Exception("shutdown during submission"));
+		f.preparedSendGate.fulfill(SubmissionOutcome(new Exception("shutdown during submission")));
 		drainNextTicks();
 		assert(b.mailbox(2).events == expected,
 			format!"Prepared rejection replayed a confirmed question: %s"(b.mailbox(2).events));
@@ -5204,12 +5219,10 @@ unittest
 		BatchHandle handle;
 		string error;
 		assert(b.batchRegistry_.create(1, [2], handle, error), error);
-		b.host_.persistRemoveTaskBatch = (ulong) {
-			throw new Exception("dependency removal failed");
-		};
+		auto failure = new Exception("dependency removal failed");
+		b.host_.persistRemoveTaskBatch = (ulong) { throw failure; };
 		assert(b.finalizeCompletedSubTask(2));
-		auto thrown = collectException!Exception(drainNextTicks());
-		assert(thrown !is null && thrown.msg == "dependency removal failed");
+		assert(collectException(drainNextTicks()) is failure);
 		assert(f.acceptedPreparedTids == [1]);
 		assert(f.recoveryDiagnosticBodies.length == 0 && b.mailbox(1).empty);
 		auto settle = b.deliveryAttempt(1, [MailboxEvent(MailboxEvent.Kind.batch, handle.batchId)]);
@@ -5452,7 +5465,7 @@ unittest
 	b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent, string meta, string nonce) {
 			sent ~= tid;
-			return resolve();
+			return resolve(SubmissionOutcome());
 		};
 	auto tools = new CydoToolsImpl(b, "1", new RecordingEnricher);
 	McpResult[] results;
@@ -5493,8 +5506,8 @@ unittest
 {
 	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
 
-	enum Failure { none, prompt, outputPath, submission, commit }
-	foreach (failure; [Failure.none, Failure.prompt, Failure.outputPath, Failure.submission, Failure.commit])
+	enum Failure { none, prompt, outputPath, submission, commit, persist }
+	foreach (failure; [Failure.none, Failure.prompt, Failure.outputPath, Failure.submission, Failure.commit, Failure.persist])
 	{
 		auto f = new BatchInvariantFixture;
 		f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
@@ -5526,14 +5539,20 @@ unittest
 				taskProducesCommitOutput: b.host_.taskProducesCommitOutput,
 			));
 		auto commitFailure = new Exception("accepted submission publication failed");
-		if (failure == Failure.submission || failure == Failure.commit)
+		auto persistFailure = new Exception("could not persist rejected child result");
+		if (failure == Failure.persist)
+			b.host_.persistResultText = (int tid, string result) {
+				assert(tid == 4 && result == "second child submission rejected");
+				throw persistFailure;
+			};
+		if (failure == Failure.submission || failure == Failure.commit || failure == Failure.persist)
 			b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
 				const(ContentBlock)[] broadcastContent, string meta, string nonce) {
 				if (tid == 3)
-					return resolve();
-				return reject!void(failure == Failure.submission
-					? new AgentSubmissionRejected(new Exception("second child submission rejected"))
-					: commitFailure);
+					return resolve(SubmissionOutcome());
+				return failure != Failure.commit
+					? resolve(SubmissionOutcome(new Exception("second child submission rejected")))
+					: reject!SubmissionOutcome(commitFailure);
 			};
 
 		auto tools = new CydoToolsImpl(b, "1", new RecordingEnricher);
@@ -5544,15 +5563,18 @@ unittest
 				TaskSpec("second", "child", "second prompt"),
 			]);
 		}).then((McpResult result) { results ~= result; }).ignoreResult();
-		if (failure == Failure.commit)
+		if (failure == Failure.commit || failure == Failure.persist)
 		{
 			import std.exception : collectException;
-			assert(collectException(drainNextTicks()) is commitFailure);
+			auto expected = failure == Failure.commit ? commitFailure : persistFailure;
+			assert(collectException(drainNextTicks()) is expected);
+			assert(results.length == 0 && b.hasBatchChild(4) && !b.batchRegistry_.isRecorded(4));
 			assert(f.tasks[4].status == TaskStatus.active);
 			continue;
 		}
 		drainNextTicks();
 		assert(results.length == 0, results.length ? results[0].text : null);
+		assert(f.tasks[3].title == "first" && f.tasks[4].title == "second");
 		assert(f.tasks[1].status == TaskStatus.waiting);
 		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 3, [3, 4])]);
 
@@ -5576,8 +5598,11 @@ unittest
 		case Failure.none: assert(second.summary == "second child result"); break;
 		case Failure.prompt: assert(second.error == "second child system prompt unavailable"); break;
 		case Failure.outputPath: assert(second.error == "second child output path unavailable"); break;
-		case Failure.submission: assert(second.error == "second child submission rejected"); break;
-		case Failure.commit: assert(0);
+		case Failure.submission:
+			assert(f.tasks[4].status == TaskStatus.failed);
+			assert(second.error == "second child submission rejected");
+			break;
+		case Failure.commit, Failure.persist: assert(0);
 		}
 		b.onToolCallDelivered("1", results[0]);
 		assert(f.persistence.loadTaskDeps().length == 0);
@@ -6817,4 +6842,281 @@ unittest
 
 	dispatchBatchFixtureTool(backend, "Ask", `{"tid":2,"message":"question"}`).ignoreResult();
 	assert(collectException(drainNextTicks()) is failure);
+}
+
+@("Task validates every description before creating children")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
+	auto b = f.makeBackend();
+	McpResult[] results;
+	dispatchBatchFixtureTool(b, "Task", `{"tasks":[
+		{"description":"named","task_type":"child","prompt":"first"},
+		{"description":"","task_type":"child","prompt":"second"}
+	]}`).then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(results.length == 1 && results[0].isError);
+	assert(results[0].text.canFind("Task description must not be empty"));
+	assert(f.nextTid == 3 && f.sendCalls == 0);
+}
+
+@("Mailbox pump recovers render failures and native refusals and surfaces unexpected exceptions")
+unittest
+{
+	import std.exception : collectException;
+
+	enum Failure { nativeRefusal, publication, render, sendException }
+	foreach (failure; [Failure.nativeRefusal, Failure.publication, Failure.render, Failure.sendException])
+	{
+		auto f = new BatchInvariantFixture;
+		f.tasks[1].isProcessing = true;
+		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
+		f.tasks[3].status = TaskStatus.active;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
+		auto b = f.makeBackend();
+		b.handleAsk("2", new RecordingEnricher, "first question", 1).ignoreResult();
+		b.handleAsk("3", new RecordingEnricher, "second question", 1).ignoreResult();
+		auto queued = b.mailbox(1).events.dup;
+		assert(queued.length == 2);
+		f.focusHints = null;
+
+		auto error = new Exception("injected mailbox delivery failure");
+		if (failure == Failure.render)
+			b.host_.readPromptFile = (string path, string project, string[string] vars) {
+				assert(path == "prompts/question_from_task.md");
+				if (vars["message"] == "second question")
+					throw error;
+				return vars["message"];
+			};
+		if (failure == Failure.sendException)
+			b.host_.sendPreparedKnownSystemMessage =
+				delegate Promise!SubmissionOutcome(int tid, const(ContentBlock)[] blocks, string meta, string nonce) {
+					throw error;
+				};
+		f.tasks[1].isProcessing = false;
+		assert(b.pump(1));
+		if (failure == Failure.sendException)
+		{
+			assert(collectException(drainNextTicks()) is error);
+			assert(b.mailbox(1).empty && f.recoveryDiagnosticBodies.length == 0);
+			continue;
+		}
+		drainNextTicks();
+
+		if (failure == Failure.publication)
+		{
+			assert(f.sentTids == [1] && b.mailbox(1).empty);
+			f.preparedSendGate.reject(error);
+			assert(collectException(drainNextTicks()) is error);
+			assert(b.mailbox(1).empty && f.recoveryDiagnosticBodies.length == 0);
+			continue;
+		}
+		if (failure == Failure.nativeRefusal)
+		{
+			assert(f.sentTids == [1] && b.mailbox(1).empty);
+			f.preparedSendGate.fulfill(SubmissionOutcome(error));
+			drainNextTicks();
+		}
+		else
+			assert(f.sentTids.length == 0 && f.focusHints.length == 0);
+		assert(b.mailbox(1).events == queued);
+		assert(f.recoveryDiagnosticTids == [1] && f.recoveryDiagnosticBodies == [error.msg]);
+		assert(f.wakeCalls == 1 && !f.tasks[1].isProcessing);
+	}
+}
+
+@("Answer reminder separates render and submission failures")
+unittest
+{
+	import std.exception : collectException;
+
+	enum Failure { publication, persist, render }
+	foreach (failure; [Failure.publication, Failure.persist, Failure.render])
+	{
+		auto f = new BatchInvariantFixture;
+		f.tasks[1].isProcessing = true;
+		auto b = f.makeBackend();
+		McpResult[] results;
+		b.handleAsk("2", new RecordingEnricher, "question", 1).then((McpResult result) {
+			results ~= result;
+		}).ignoreResult();
+		McpResult question;
+		b.awaitEvent(1).then((McpResult result) { question = result; }).ignoreResult();
+		drainNextTicks();
+		b.onToolCallDelivered("1", question);
+		auto qid = question.text.jsonParse!QuestionResult.qid;
+
+		auto error = new Exception("injected reminder failure");
+		final switch (failure)
+		{
+		case Failure.publication:
+			b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
+				const(ContentBlock)[] broadcastContent, string meta, string nonce) =>
+				reject!SubmissionOutcome(error);
+			break;
+		case Failure.persist:
+			f.sendFailure = "reminder rejected";
+			b.host_.persistDeleteQuestion = (int deletedQid) {
+				assert(deletedQid == qid);
+				throw error;
+			};
+			break;
+		case Failure.render:
+			b.host_.readPromptFile = (string path, string project, string[string] vars) {
+				assert(path == "prompts/sub_task_waiting_for_answer.md");
+				throw error;
+			};
+			break;
+		}
+		b.sendPendingChildAnswerReminder(1);
+		if (failure == Failure.render)
+		{
+			drainNextTicks();
+			assert(f.sendCalls == 0);
+			assert(results.length == 1 && results[0].isError && results[0].text.canFind(error.msg));
+		}
+		else
+		{
+			assert(collectException(drainNextTicks()) is error);
+			assert(results.length == 0 && b.questions_[qid].state == QuestionState.open);
+			assert(f.persistence.loadQuestions().length == 1);
+		}
+	}
+}
+
+@("Restart nudge handles native refusal and surfaces unexpected exceptions")
+unittest
+{
+	import std.exception : collectException;
+
+	enum Failure { nativeRefusal, publication, recovery }
+	foreach (failure; [Failure.nativeRefusal, Failure.publication, Failure.recovery])
+	{
+		auto f = new BatchInvariantFixture;
+		auto error = new Exception("injected nudge failure");
+		auto recoveryError = new Exception("could not publish recovery diagnostic");
+		auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			getTask: (int tid) => tid in f.tasks,
+			taskAlive: (int tid) => true,
+			onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
+			sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind, string body) {
+				assert(tid == 1 && kind == KnownSystemMessageKind.restartNudge);
+				return failure == Failure.publication
+					? reject!SubmissionOutcome(error) : resolve(SubmissionOutcome(error));
+			},
+			transitionTask: (int tid, TaskStatus from, TaskStatus to,
+				TaskNotificationChange change) {
+				assert(f.tasks[tid].status == from);
+				f.tasks[tid].status = to;
+			},
+			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
+				if (failure == Failure.recovery)
+					throw recoveryError;
+				f.recoveryDiagnosticTids ~= tid;
+				f.recoveryDiagnosticBodies ~= body;
+			},
+		));
+		bool finished;
+		delivery.sendSystemRestartNudge(1, false).then(() { finished = true; }).ignoreResult();
+		if (failure == Failure.nativeRefusal)
+		{
+			drainNextTicks();
+			assert(finished && f.tasks[1].status == TaskStatus.waiting);
+			assert(f.recoveryDiagnosticTids == [1] && f.recoveryDiagnosticBodies == [error.msg]);
+		}
+		else
+		{
+			auto expected = failure == Failure.publication ? error : recoveryError;
+			assert(collectException(drainNextTicks()) is expected);
+			assert(!finished && f.recoveryDiagnosticTids.length == 0);
+		}
+	}
+}
+
+@("An in-flight question blocks reciprocal Ask only once delivered")
+unittest
+{
+	foreach (taskCarrier; [false, true])
+	{
+		auto f = new BatchInvariantFixture;
+		f.tasks[1].isProcessing = taskCarrier;
+		f.tasks[2].isProcessing = true;
+		f.preparedSendGate = new Promise!SubmissionOutcome;
+		auto b = f.makeBackend();
+		b.handleAsk("2", new RecordingEnricher, "question for parent", 1).ignoreResult();
+		McpResult carrier;
+		if (taskCarrier)
+			b.registerBatchAndAwait("1", [LaunchedTask(2)])
+				.then((McpResult result) { carrier = result; }).ignoreResult();
+		drainNextTicks();
+		assert(b.mailbox(1).empty && !b.hasPendingChildQuestion(1));
+		assert(taskCarrier ? carrier.settleDelivery !is null : f.sentTids == [1]);
+		assert(!b.handleHandoff("1", "continue", "successor prompt").isError);
+
+		b.handleAsk("1", new RecordingEnricher, "reciprocal question before delivery", 2).ignoreResult();
+		auto persisted = f.persistence.loadQuestions();
+		assert(persisted.length == 2 && persisted[1].qid != persisted[0].qid);
+		auto qid = persisted[0].askerTid == 2 ? persisted[0].qid : persisted[1].qid;
+		if (taskCarrier)
+			b.onToolCallDelivered("1", carrier);
+		else
+			f.preparedSendGate.fulfill(SubmissionOutcome());
+		drainNextTicks();
+
+		import std.conv : to;
+		McpResult refused;
+		b.handleAsk("1", new RecordingEnricher, "reciprocal question after delivery", 2)
+			.then((McpResult result) { refused = result; }).ignoreResult();
+		drainNextTicks();
+		assert(refused.isError && refused.text.canFind("qid=" ~ qid.to!string));
+		assert(f.persistence.loadQuestions() == persisted);
+	}
+}
+
+@("Answer returns delivered while another question is in flight")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	f.tasks[1].isProcessing = true;
+	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
+	f.tasks[3].status = TaskStatus.active;
+	auto b = f.makeBackend();
+	b.handleAsk("2", new RecordingEnricher, "first question", 1).ignoreResult();
+	McpResult first;
+	b.awaitEvent(1).then((McpResult result) { first = result; }).ignoreResult();
+	drainNextTicks();
+	b.onToolCallDelivered("1", first);
+
+	b.handleAsk("3", new RecordingEnricher, "in-flight question", 1).ignoreResult();
+	McpResult pending;
+	b.registerBatchAndAwait("1", [LaunchedTask(2)])
+		.then((McpResult result) { pending = result; }).ignoreResult();
+	drainNextTicks();
+	assert(pending.settleDelivery !is null);
+	assert(b.mailbox(1).empty && b.pendingBatchParent(2) == 1);
+
+	McpResult answer;
+	b.handleAnswer("1", new RecordingEnricher, first.text.jsonParse!QuestionResult.qid, "answer")
+		.then((McpResult result) { answer = result; }).ignoreResult();
+	drainNextTicks();
+	assert(!answer.isError && answer.text.jsonParse!AnswerResult.status == "delivered");
+}
+
+@("Rebuilt questions become presented only when replay is confirmed")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	f.tasks[2].status = TaskStatus.waiting;
+	f.preparedSendGate = new Promise!SubmissionOutcome;
+	auto qid = f.persistence.insertQuestion(2, 1, "restored question");
+	auto b = f.makeBackend();
+	b.rebuildWaits();
+	assert(!b.hasPendingChildQuestion(1));
+	b.pumpRestoredMailboxes();
+	drainNextTicks();
+	assert(f.sentTids == [1] && !b.hasPendingChildQuestion(1));
+	f.preparedSendGate.fulfill(SubmissionOutcome());
+	drainNextTicks();
+	assert(b.presentedQuestionFor(1) == qid);
 }

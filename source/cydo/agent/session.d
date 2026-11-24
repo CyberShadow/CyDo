@@ -17,6 +17,11 @@ enum AgentSubmissionReceipt
 	appServerAccepted,
 }
 
+struct SubmissionOutcome
+{
+	Exception rejection;
+}
+
 /// The pending submission was cancelled by a change to task history.
 final class SubmissionHistoryCancelled : Exception
 {

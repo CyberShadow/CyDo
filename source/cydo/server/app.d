@@ -6,7 +6,7 @@ import core.time : seconds;
 import std.algorithm : sort;
 import std.array : appender;
 import std.exception : enforce;
-import std.file : exists, isFile, thisExePath;
+import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
 import std.logger : tracef, infof, warningf, errorf, fatalf;
 import std.stdio : File, stderr;
@@ -65,7 +65,7 @@ import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
-import cydo.workflow.tools.backend : AgentSubmissionRejected, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
+import cydo.workflow.tools.backend : UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
@@ -91,7 +91,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	extractContentText;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, SubmissionHistoryCancelled;
+	MessageSource, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PathMode, SandboxConfig, WorkspaceConfig, memoryLimitingInUse;
@@ -660,9 +660,6 @@ class App
 			permissionSettings: &findPermissionSettings,
 			onNextTick: (void delegate() cb) {
 				onNextTick(socketManager, cb);
-			},
-			generateTitle: (int tid, string prompt) {
-				derivedTextJobs.generateTitle(tid, prompt);
 			},
 		));
 		historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -1546,10 +1543,13 @@ class App
 		}
 	}
 
+	private void failFast(Exception e)
+	{
+		onNextTick(socketManager, { throw e; });
+	}
+
 	private static BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
 	{
-		if (auto rejection = cast(AgentSubmissionRejected) failure)
-			failure = cast(Exception) rejection.next;
 		if (cast(SubmissionHistoryCancelled) failure)
 			return BrowserSubmissionRejectionKind.history_cancelled;
 		if (cast(NativeUndoSubmissionRefusal) failure)
@@ -1716,10 +1716,11 @@ class App
 
 		// If content is provided, send it as the first message atomically
 		if (blocks.length > 0)
-			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id).except((Exception failure) {
-				sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
-					submissionRejectionKind(failure), failure.msg);
-			}).ignoreResult();
+			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id).then((SubmissionOutcome outcome) {
+				if (auto failure = outcome.rejection)
+					sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
+						submissionRejectionKind(failure), failure.msg);
+			}).except(&failFast).ignoreResult();
 	}
 
 	/// Create a top-level task at an entry point. It has no session until it
@@ -1757,7 +1758,7 @@ class App
 		return tid;
 	}
 
-	private Promise!void startUserTask(int tid, string prompt)
+	private Promise!SubmissionOutcome startUserTask(int tid, string prompt)
 	{
 		return submitInitialMessage(tid, [ContentBlock("text", prompt)], MessageSource.harness);
 	}
@@ -1802,32 +1803,34 @@ class App
 			projectPath, 0, "")));
 		broadcastTaskUpdate(tid);
 		return submitInitialMessage(tid, [ContentBlock("text", prompt)],
-			MessageSource.harness).then(() => true, (Exception) => false).then((bool accepted) {
-				enforce(accepted, format!"Could not start singleton %s (task %d): %s"(
+			MessageSource.harness).then((SubmissionOutcome outcome) {
+				enforce(outcome.rejection is null, format!"Could not start singleton %s (task %d): %s"(
 					name, tid, tasks[tid].error));
 				return tid;
 			});
 	}
 
 	/// Start a new top-level task's session with its first message: `blocks`,
-	/// wrapped in the prompt of the task's entry point. Record any failure
-	/// on the task before propagating it to the caller.
-	private Promise!void submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
+	/// wrapped in the prompt of the task's entry point.
+	private Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
 		string browserNonce = null)
 	{
-		Promise!void submission;
+		Promise!SubmissionOutcome submission;
 		try
 			submission = prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce);
 		catch (Exception e)
-			submission = reject!void(e);
+			submission = resolve(SubmissionOutcome(e));
 
-		return submission.except((Exception e) {
+		return submission.then((SubmissionOutcome outcome) {
+			auto e = outcome.rejection;
+			if (e is null)
+				return outcome;
 			auto failed = tid in tasks;
 			assert(failed !is null,
 				"Initial message submission task disappeared");
 			// TaskSessionRunner already owns a failed launch and its diagnostic.
 			if (failed.status == TaskStatus.failed)
-				throw e;
+				return outcome;
 			assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
 				"Initial message submission failed outside a pending or active task");
 			failed.error = e.msg;
@@ -1840,11 +1843,14 @@ class App
 			broadcastAppendedTaskEvent(tid, translated);
 			workflowTools.recordChildTerminal(tid);
 			broadcastTaskUpdate(tid);
-			throw e;
+			return outcome;
+		}).except((Exception e) {
+			failFast(e);
+			return new Promise!SubmissionOutcome;
 		});
 	}
 
-	private Promise!void prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
+	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
 		MessageSource source, string browserNonce)
 	{
 		auto td = &tasks[tid];
@@ -1899,7 +1905,7 @@ class App
 		return tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
 			return sendTaskMessage(tid, messageToSend, msgContent, msgMeta,
 				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0);
-		});
+		}, (Exception e) => resolve(SubmissionOutcome(e)));
 	}
 
 	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
@@ -2077,10 +2083,13 @@ class App
 		]);
 		// The person's decision, worded by CyDo.
 		sendKnownSystemMessage(tid, KnownSystemMessageKind.approveRetry, text,
-			MessageSource.user).except((Exception e) {
+			MessageSource.user).then((SubmissionOutcome outcome) {
+			auto e = outcome.rejection;
+			if (e is null)
+				return;
 			clientHub.sendToSubscribed(tid,
 				Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
-		}).ignoreResult();
+		}).except(&failFast).ignoreResult();
 	}
 
 	private struct BrowserSubmissionRefusal
@@ -2221,10 +2230,13 @@ class App
 		scope (failure) releaseUiNonceLease(td, msgNonce, submissionGeneration);
 		prepareBrowserSubmission(td, tid, msgNonce, submissionGeneration, blocks,
 			initializesDescription, draftAtSubmission)
-			.except(&rejectSubmission).ignoreResult();
+			.then((SubmissionOutcome outcome) {
+				if (outcome.rejection !is null)
+					rejectSubmission(outcome.rejection);
+			}).except(&failFast).ignoreResult();
 	}
 
-	private Promise!void prepareBrowserSubmission(TaskData* td, int tid, string msgNonce,
+	private Promise!SubmissionOutcome prepareBrowserSubmission(TaskData* td, int tid, string msgNonce,
 		ulong submissionGeneration, ContentBlock[] blocks, bool initializesDescription,
 		string draftAtSubmission)
 	{
@@ -2305,11 +2317,11 @@ class App
 			assert(queued !is null,
 				"User message submission task disappeared before dispatch");
 			if (queued.history.generation != submissionGeneration)
-				return reject!(void, Exception)(new SubmissionHistoryCancelled(
-					"Submission was cancelled because task history changed"));
+				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
+					"Submission was cancelled because task history changed")));
 			return sendTaskMessage(tid, messageToSend, blocks, userMsgMeta, msgNonce,
 				userMsgMeta.length > 0, &commitAcceptedBrowserSubmission, MessageSource.user, true);
-		});
+		}, (Exception e) => resolve(SubmissionOutcome(e)));
 	}
 
 	private void handleResumeMsg(WsMessage json)
@@ -2640,7 +2652,7 @@ class App
 	/// `broadcastContent` — if non-null, broadcast this to the UI instead of
 	/// `content`.  Use this when the agent receives a rendered prompt template
 	/// but the UI should display the user's original text.
-	private Promise!void sendTaskMessage(int tid, const(ContentBlock)[] content,
+	private Promise!SubmissionOutcome sendTaskMessage(int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
@@ -2654,7 +2666,7 @@ class App
 	///
 	/// System messages are ordinary prepared messages with a stable wrapper format
 	/// and CyDo metadata for collapsed rendering.
-	private Promise!void sendPreparedTaskMessage(int tid, const(ContentBlock)[] content,
+	private Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		bool captureUndoSnapshot = true, string nonce = null,
 		bool isContextBootstrap = false,
@@ -2667,11 +2679,9 @@ class App
 		auto td = tid in tasks;
 		assert(td !is null, "Task must exist when sending a message");
 		assert(td.taskType.length > 0, "Task must have a task_type when sending a message");
-		// Fail-closed backstop for internal and already-scheduled sends: a
-		// refused submission was never accepted, so it must reject.
+		// Backstop for internal and already-scheduled sends.
 		if (auto refusal = nativeUndoDeliveryRefusal(td))
-			return reject!(void, Exception)(
-				new AgentSubmissionRejected(new NativeUndoSubmissionRefusal(refusal)));
+			return resolve(SubmissionOutcome(new NativeUndoSubmissionRefusal(refusal)));
 
 		// --- send to agent ---
 		// Snapshot the JSONL before the agent processes the new message.
@@ -2679,7 +2689,12 @@ class App
 		// (response.created), invalidating line-based fork IDs.  Capturing here,
 		// before any agent write, preserves the pre-compaction content for undo.
 		if (captureUndoSnapshot)
-			jsonlTracker.captureUndoSnapshot(tid);
+		{
+			try
+				jsonlTracker.captureUndoSnapshot(tid);
+			catch (FileException e)
+				return resolve(SubmissionOutcome(e));
+		}
 		auto session = sessionForTask(tid);
 		assert(session !is null, "Task session must exist when sending a message");
 		const(ContentBlock)[] toSend = session.supportsImages
@@ -2693,15 +2708,23 @@ class App
 			nativeSubmissionUuid = browserOriginated ? nonce : randomUUID().toString();
 		if (nativeSubmissionUuid.length > 0)
 			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce);
+		void releaseReservation()
+		{
+			auto current = tid in tasks;
+			// A new lineage may have reserved the same browser UUID while
+			// this submission's receipt was pending.
+			if (current !is null && current.history.generation == submissionGeneration)
+				removeUnobservedNativeSubmissionReservation(current, nativeSubmissionUuid,
+					submissionGeneration);
+		}
 		Promise!AgentSubmissionReceipt submission;
 		try
 			submission = session.sendMessage(toSend, nonce, isContextBootstrap,
 				nativeSubmissionUuid, source);
 		catch (Exception e)
 		{
-			removeUnobservedNativeSubmissionReservation(td, nativeSubmissionUuid,
-				submissionGeneration);
-			return reject!(void, Exception)(new AgentSubmissionRejected(e));
+			releaseReservation();
+			return resolve(SubmissionOutcome(e));
 		}
 
 		return submission.then((AgentSubmissionReceipt receipt) {
@@ -2709,8 +2732,11 @@ class App
 			assert(accepted !is null,
 				"Task disappeared while committing accepted message submission");
 			if (accepted.history.generation != submissionGeneration)
-				throw new SubmissionHistoryCancelled(
-					"Message submission invalidated by history lineage reset");
+			{
+				releaseReservation();
+				return SubmissionOutcome(new SubmissionHistoryCancelled(
+					"Message submission invalidated by history lineage reset"));
+			}
 			assert(sessionForTask(tid) is session,
 				"Task session changed while committing accepted message submission");
 
@@ -2743,15 +2769,12 @@ class App
 			broadcastTaskUpdate(tid);
 			if (browserOriginated && receipt == AgentSubmissionReceipt.appServerAccepted)
 				sendAgentAck(tid, nonce);
+			return SubmissionOutcome();
 		}, (Exception e) {
-			throw new AgentSubmissionRejected(e);
-		}).except((Exception e) {
-			auto current = tid in tasks;
-			// A new lineage may have reserved the same browser UUID while
-			// this submission's receipt was pending.
-			if (current !is null && current.history.generation == submissionGeneration)
-				removeUnobservedNativeSubmissionReservation(current, nativeSubmissionUuid,
-					submissionGeneration);
+			releaseReservation();
+			return SubmissionOutcome(e);
+		}).except(delegate SubmissionOutcome(Exception e) {
+			releaseReservation();
 			throw e;
 		});
 	}
@@ -2931,7 +2954,10 @@ class App
 		auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.postCompactionTaskModeReminder);
 		sendPreparedTaskMessage(tid, reminderBlocks, null, reminderMeta, false)
-			.except((Exception e) {
+			.then((SubmissionOutcome outcome) {
+				auto e = outcome.rejection;
+				if (e is null)
+					return;
 				auto rejected = tid in tasks;
 				assert(rejected !is null,
 					"Compaction reminder task disappeared during submission");
@@ -2940,7 +2966,7 @@ class App
 					"Failed to deliver post-compaction reminder", e.msg);
 				broadcastAppendedTaskEvent(tid, translated);
 				broadcastTaskUpdate(tid);
-			}).ignoreResult();
+			}).except(&failFast).ignoreResult();
 		return true;
 	}
 
@@ -3641,10 +3667,13 @@ class App
 				.join("\n"),
 		]);
 		sendKnownSystemMessage(tid, KnownSystemMessageKind.backgroundWorkReminder, text)
-			.except((Exception e) {
+			.then((SubmissionOutcome outcome) {
+				auto e = outcome.rejection;
+				if (e is null)
+					return;
 				// The session is gone, and with it the work and the question.
 				warningf("Could not send background work reminder to tid=%d: %s", tid, e.msg);
-			}).ignoreResult();
+			}).except(&failFast).ignoreResult();
 	}
 
 	private void cancelExitBackgroundWork(int tid)
@@ -3741,13 +3770,20 @@ class App
 		if (finding.gate == YieldGate.outputs)
 			vars["missing_outputs"] = finding.detail;
 		tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
-			auto msg = wrapKnownSystemMessage(config.system_keyword,
-				kind, readPromptFile(templatePath, tasks[tid].projectPath, vars));
+			string body;
+			try
+				body = readPromptFile(templatePath, tasks[tid].projectPath, vars);
+			catch (Exception e)
+				return resolve(SubmissionOutcome(e));
+			auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
 			auto outputsMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 				kind);
 			return sendTaskMessage(tid, [ContentBlock("text", msg)], null,
 				outputsMeta);
-		}).except((Exception e) {
+		}, (Exception e) => resolve(SubmissionOutcome(e))).then((SubmissionOutcome outcome) {
+			auto e = outcome.rejection;
+			if (e is null)
+				return;
 			auto failed = tid in tasks;
 			assert(failed !is null,
 				"Missing-output retry task disappeared during submission");
@@ -3764,10 +3800,10 @@ class App
 			broadcastAppendedTaskEvent(tid, translated);
 			workflowTools.recordChildTerminal(tid);
 			broadcastTaskUpdate(tid);
-		}).ignoreResult();
+		}).except(&failFast).ignoreResult();
 	}
 
-	private Promise!void sendKnownSystemMessage(int tid, KnownSystemMessageKind kind,
+	private Promise!SubmissionOutcome sendKnownSystemMessage(int tid, KnownSystemMessageKind kind,
 		string body, MessageSource source = MessageSource.harness)
 	{
 		auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
@@ -3776,13 +3812,15 @@ class App
 			meta, null, source);
 	}
 
-	private Promise!void sendPreparedKnownSystemMessage(int tid,
+	private Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid,
 		const(ContentBlock)[] blocks, string cydoMeta, string nonce,
 		MessageSource source = MessageSource.harness)
 	{
 		assert((tid in tasks) !is null, "Known system message task must exist");
 		return sendTaskMessage(tid, blocks, null, cydoMeta, nonce, false, null, source)
-			.then(() {
+			.then((SubmissionOutcome outcome) {
+				if (outcome.rejection !is null)
+					return outcome;
 				auto accepted = tid in tasks;
 				assert(accepted !is null,
 					"Known system message task disappeared after acceptance");
@@ -3790,6 +3828,7 @@ class App
 					transitionTask(tid, [TaskStatus.pending, TaskStatus.alive,
 						TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
 						TaskStatus.active, TaskNotificationChange.preserve);
+				return outcome;
 			});
 	}
 
@@ -4798,22 +4837,20 @@ unittest
 	foreach (index; [0, 2])
 		assert(jsonParse!ErrorMessage(ws.sent[index]).message.canFind("in progress"));
 
-	// The final delivery funnel independently protects internal and already
-	// scheduled sends. It has no requesting socket, so it reports refusal the
-	// way every other non-acceptance does: by rejecting the submission promise,
-	// which the callers' `.except` handlers surface as a task diagnostic.
-	// Reaching the agent at all would trip the "session must exist" assert
-	// below it, so a silently-fulfilled refusal cannot pass this test either.
+	// The delivery funnel also reports undo refusal to internal callers.
 	import cydo.foundation.testing : drainNextTicks;
 
 	string[] funnelRefusals;
 	foreach (text; ["internal", "queued before undo"])
 		app.sendPreparedTaskMessage(tid, [ContentBlock("text", text)])
-			.except((Exception e) { funnelRefusals ~= e.msg; }).ignoreResult();
+			.then((SubmissionOutcome outcome) {
+				assert(outcome.rejection !is null);
+				funnelRefusals ~= outcome.rejection.msg;
+			}).ignoreResult();
 	drainNextTicks();
 	assert(funnelRefusals.length == 2 && funnelRefusals[0].canFind("not sent")
 		&& funnelRefusals[1].canFind("not sent"),
-		"Refused funnel delivery must reject the submission promise");
+		"Refused funnel delivery must report native rejection");
 	assert(ws.sent.length == 4, "Funnel refusal must not emit a socket error");
 
 	app.tasks[tid].markNativeUndoUnverified();
@@ -5283,6 +5320,7 @@ version (unittest) private final class GatedSubmissionFixture
 	string[] publicationOrder;
 	size_t titlePromptReads;
 	int[] titlePromptTids;
+	Exception submissionPublicationFailure;
 	int tid;
 
 	void attachClaudeMirror(int tid, string path = null)
@@ -5396,6 +5434,8 @@ version (unittest) private final class GatedSubmissionFixture
 				return toJson(event);
 			},
 			sendToSubscribed: (int broadcastTid, Data data) {
+				if (submissionPublicationFailure !is null)
+					throw submissionPublicationFailure;
 				submissionTids ~= broadcastTid;
 				submissionMessages ~= cast(string) data.toGC().as!string;
 				publicationOrder ~= "unconfirmed";
@@ -5430,6 +5470,26 @@ version (unittest) private final class GatedSubmissionFixture
 		session = new GatedSubmissionSession;
 		app.taskSessionRunner = new GatedSubmissionRunner(session);
 	}
+	void configureInitialSubmission(string workspaceRoot)
+	{
+		app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
+		app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+			getTask: (int tid) => tid in app.tasks,
+			workspaces: () => app.config.workspaces,
+			taskDirTemplate: () => app.taskDirTemplate,
+		));
+		app.taskLifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in app.tasks,
+			persistStatus: (int tid, string status) => app.persistence.setStatus(tid, status),
+			persistNeedsAttention: (int tid, bool needsAttention) =>
+				app.persistence.setNeedsAttention(tid, needsAttention),
+			publishSnapshot: &app.broadcastTaskUpdate,
+		);
+		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
+		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	}
+
 }
 
 // A turn/start reply received just before EOF must commit and ACK while
@@ -5460,7 +5520,10 @@ unittest
 	bool committed;
 	fixture.app.sendPreparedTaskMessage(fixture.tid, [ContentBlock("text", "last turn")],
 		null, null, false, nonce, false, null, MessageSource.user, true)
-		.then(() { committed = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		.then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			committed = true;
+		}).ignoreResult();
 	assert(fixture.publicationOrder.length == 0);
 	replyThenExit(42);
 	drainNextTicksAndDueTimers();
@@ -5484,7 +5547,10 @@ unittest
 	bool committed;
 	app.sendPreparedTaskMessage(tid, [ContentBlock("text", "accepted work")],
 		null, null, false, "last-active-nonce")
-		.then(() { committed = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		.then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			committed = true;
+		}).ignoreResult();
 	assert(fixture.session.gates.length == 1);
 	assert(app.persistence.loadTasks()[0].lastActive == previousActivity);
 
@@ -5819,7 +5885,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 				string meta, string nonce) {
 				assert(tid == parent && blocks.length == 1);
 				deliveries ~= blocks[0].text;
-				return resolve();
+				return resolve(SubmissionOutcome());
 			},
 			ensureProcessQueueAlive: (int tid) => resolve(),
 			outputPath: (const TaskData* td) => "",
@@ -5989,7 +6055,8 @@ unittest
 
 	bool fulfilled;
 	app.sendTaskMessage(tid, [ContentBlock("text", "gated submission")], null,
-		null, "submission-nonce", false, null, MessageSource.user, true).then(() {
+		null, "submission-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
 		fulfilled = true;
 	}).ignoreResult();
 
@@ -6016,7 +6083,8 @@ unittest
 
 	bool secondFulfilled;
 	app.sendTaskMessage(tid, [ContentBlock("text", "following submission")], null,
-		null, "following-nonce", false, null, MessageSource.user, true).then(() {
+		null, "following-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
 		secondFulfilled = true;
 	}).ignoreResult();
 	assert(session.sendCalls == 2);
@@ -7053,6 +7121,25 @@ unittest
 		"A disconnected client must not receive a submission rejection");
 	assert(disconnecting.status == TaskStatus.failed && disconnecting.history.length == 1);
 
+	{
+		import std.exception : collectException;
+
+		fixture.socket.sent = null;
+		auto submissionIndex = fixture.session.sendCalls;
+		fixture.app.handleCreateTaskMsg(fixture.socket,
+			createMessage("direct first message with publication failure", "00000000-0000-4000-8000-0000000000f1"));
+		auto tid = latestTid();
+		drainNextTicks();
+		assert(fixture.session.sendCalls == submissionIndex + 1);
+		auto error = new Exception("injected first-message publication failure");
+		fixture.submissionPublicationFailure = error;
+		scope (exit) fixture.submissionPublicationFailure = null;
+		fixture.session.accept(submissionIndex, AgentSubmissionReceipt.appServerAccepted);
+		assert(collectException(drainNextTicks()) is error);
+		assert(fixture.app.tasks[tid].status == TaskStatus.active);
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+	}
+
 	// Keep the production runner's launch failure bookkeeping and diagnostic.
 	enum launchFailure = "test session launch failed";
 	static class FailingLaunchRunner : TaskSessionRunner
@@ -7169,7 +7256,10 @@ unittest
 			UserTaskSpec("create", projectPath, "isolated", title, "", fixture.tid));
 		auto sendIndex = fixture.session.sendCalls;
 		bool finished;
-		fixture.app.startUserTask(tid, prompt).then(() { finished = true; }).ignoreResult();
+		fixture.app.startUserTask(tid, prompt).then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			finished = true;
+		}).ignoreResult();
 		drainNextTicks();
 
 		assert(fixture.session.sendCalls == sendIndex + 1 && !finished);
@@ -7962,9 +8052,8 @@ unittest
 	bool oldReceiptRejected;
 	fixture.app.sendTaskMessage(fixture.tid,
 		[ContentBlock("text", "old receipt prompt")], null, null,
-		"old-receipt-nonce").then(() {
-		assert(false, "stale submission receipt was committed");
-	}, (Exception error) {
+		"old-receipt-nonce").then((SubmissionOutcome outcome) {
+		assert(cast(SubmissionHistoryCancelled) outcome.rejection !is null);
 		oldReceiptRejected = true;
 	}).ignoreResult();
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
@@ -10632,15 +10721,19 @@ unittest
 		~ "    prompt_template: prompts/blank.md\n"
 		~ "    offered_to: all\n");
 
-	auto app = new App;
-	app.persistence = Persistence(":memory:");
-	AgentConfig claudeConfig;
-	claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
-	app.config.agents["claude"] = claudeConfig;
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	app.config.default_agent = "claude";
 	app.taskTypeCatalog = new TaskTypeCatalog(defs, configPath, &isKnownPromptParityAgent);
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
-	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init);
-	auto caller = app.createTask("", project, "claude");
+	auto caller = fixture.tid;
+	app.tasks[caller] = TaskData(caller, "local", project);
+	app.tasks[caller].agentName = "claude";
+	app.tasks[caller].status = TaskStatus.active;
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).onLaunch = (int tid) {
+		app.tasks[tid].status = TaskStatus.active;
+	};
 	app.tasks[caller].taskType = "caller";
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 		getTask: (int tid) => tid in app.tasks,
@@ -10674,4 +10767,374 @@ unittest
 	assert(results[0].text == templateError.msg);
 	rows = app.persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == caller, "A broken startup prompt must not create a singleton row");
+	remove(buildPath(overrideDefs, startupPrompt));
+	results = null;
+	app.dispatchTool("Request", caller.to!string, "singleton-request",
+		JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1 && results.length == 0);
+	fixture.session.reject(0, "native singleton refusal");
+	drainNextTicks();
+	assert(results.length == 1 && results[0].isError);
+	assert(results[0].text.canFind("Could not start singleton integrator")
+		&& results[0].text.canFind("native singleton refusal"));
+	auto refusedTid = caller + 1;
+	assert(app.tasks[refusedTid].status == TaskStatus.failed);
+	app.tasks[refusedTid].archived = true;
+
+	results = null;
+	app.dispatchTool("Request", caller.to!string, "singleton-request",
+		JSONFragment(`{"to":"integrator","message":"land this"}`), new ToolCallCancellation)
+		.then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 2 && results.length == 0);
+	auto publicationFailure = new Exception("could not publish singleton startup");
+	fixture.submissionPublicationFailure = publicationFailure;
+	fixture.session.accept(1, AgentSubmissionReceipt.localEnqueued);
+	assert(collectException(drainNextTicks()) is publicationFailure);
+	assert(results.length == 0);
+}
+
+@("Submission producer resolves native refusal and rejects publication failure")
+unittest
+{
+	foreach (accepted; [false, true])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto td = &fixture.app.tasks[fixture.tid];
+		td.agentName = "claude";
+		auto error = new Exception("injected submission failure");
+		SubmissionOutcome[] outcomes;
+		Exception[] failures;
+		fixture.app.sendPreparedTaskMessage(fixture.tid, [ContentBlock("text", "prompt")])
+			.then((SubmissionOutcome outcome) { outcomes ~= outcome; },
+				(Exception e) { failures ~= e; }).ignoreResult();
+		assert(td.nativeSubmissionCount == 1);
+		if (accepted)
+		{
+			fixture.submissionPublicationFailure = error;
+			fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		}
+		else
+			fixture.session.gates[0].reject(error);
+		drainNextTicks();
+		assert(td.nativeSubmissionCount == 0);
+		if (accepted)
+			assert(outcomes.length == 0 && failures == [error]);
+		else
+			assert(failures.length == 0 && outcomes.length == 1 && outcomes[0].rejection is error);
+	}
+}
+
+@("Browser submission surfaces unexpected publication failure without a rejection frame")
+unittest
+{
+	import std.exception : collectException;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto error = new Exception("could not publish accepted browser submission");
+	fixture.submissionPublicationFailure = error;
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(fixture.tid, "browser message", "00000000-0000-4000-8000-0000000000f2"));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	assert(collectException(drainNextTicks()) is error);
+	assert(submissionRejectionCount(fixture.socket.sent) == 0);
+	assert(!fixture.app.tasks[fixture.tid].history.lastEventContents().canFind("Failed to submit message"));
+}
+
+@("Initial submission and missing-output retry handle only native refusal")
+unittest
+{
+	import std.exception : collectException;
+
+	auto root = buildPath(tempDir(), "cydo-app-submission-error-boundaries");
+	mkdirRecurse(buildPath(root, "gates"));
+	mkdirRecurse(buildPath(root, "prompts"));
+	scope(exit) rmdirRecurse(root);
+	write(buildPath(root, "gates", "missing_outputs.md"), "{{missing_outputs}}");
+	write(buildPath(root, "prompts", "start.md"), "{{task_description}}");
+	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+	auto configPath = buildPath(root, "task-types.yaml");
+	write(configPath,
+		"user_entry_points:\n"
+		~ "  direct:\n"
+		~ "    task_type: test\n"
+		~ "    description: Direct\n"
+		~ "    prompt_template: prompts/start.md\n"
+		~ "task_types:\n"
+		~ "  test:\n"
+		~ "    model_class: large\n");
+	foreach (initial; [false, true])
+		foreach (accepted; [false, true])
+		{
+			auto fixture = new GatedSubmissionFixture(":memory:");
+			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+			fixture.configureInitialSubmission(root);
+			auto app = fixture.app;
+			auto td = &app.tasks[fixture.tid];
+			app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+			td.entryPoint = "direct";
+			td.projectPath = root;
+			SubmissionOutcome[] outcomes;
+			if (initial)
+				app.submitInitialMessage(fixture.tid, [ContentBlock("text", "first message")],
+					MessageSource.user).then((SubmissionOutcome outcome) { outcomes ~= outcome; }).ignoreResult();
+			else
+				app.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing report"));
+			drainNextTicks();
+			assert(fixture.session.sendCalls == 1);
+			auto error = new Exception("injected sender failure");
+			auto subject = initial ? "Failed to submit initial message" : "Failed to request missing outputs";
+			if (accepted)
+			{
+				fixture.submissionPublicationFailure = error;
+				fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+				assert(collectException(drainNextTicks()) is error);
+				assert(td.status == TaskStatus.active && outcomes.length == 0);
+				assert(!td.history.lastEventContents().canFind(subject));
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+			}
+			else
+			{
+				fixture.session.gates[0].reject(error);
+				drainNextTicks();
+				assert(td.status == TaskStatus.failed && td.resultText == error.msg);
+				assert(td.history.lastEventContents().canFind(subject));
+				if (initial)
+					assert(outcomes.length == 1 && outcomes[0].rejection is error);
+			}
+		}
+}
+
+@("System message senders surface unexpected publication failures")
+unittest
+{
+	import std.exception : collectException;
+	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
+
+	final class WarningLogger : Logger
+	{
+		string[] warnings;
+
+		this()
+		{
+			super(LogLevel.warning);
+		}
+
+		override protected void writeLogMsg(ref LogEntry entry) @safe
+		{
+			warnings ~= entry.msg;
+		}
+	}
+
+	auto root = buildPath(tempDir(), "cydo-app-system-submission-boundaries");
+	mkdirRecurse(buildPath(root, "prompts"));
+	mkdirRecurse(buildPath(root, "system_prompts"));
+	scope(exit) rmdirRecurse(root);
+	write(buildPath(root, "prompts", "approve_and_retry.md"), "Retry {{tool_name}}");
+	write(buildPath(root, "prompts", "background_work_reminder.md"), "{{background_work}}");
+	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+	write(buildPath(root, "system_prompts", "role.md"), "Task role");
+	write(buildPath(root, "system_prompts", "master.md"), "{{role_prompt}}");
+	auto configPath = buildPath(root, "task-types.yaml");
+	write(configPath,
+		"task_types:\n"
+		~ "  test:\n"
+		~ "    model_class: large\n"
+		~ "    system_prompt_template: system_prompts/role.md\n");
+
+	enum Sender { approveRetry, compaction, background }
+	foreach (sender; [Sender.approveRetry, Sender.compaction, Sender.background])
+		foreach (accepted; [false, true])
+		{
+			auto fixture = new GatedSubmissionFixture(":memory:");
+			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+			fixture.configureInitialSubmission(root);
+			auto app = fixture.app;
+			app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+			auto td = &app.tasks[fixture.tid];
+			td.projectPath = root;
+			td.agentName = "test";
+
+			final switch (sender)
+			{
+			case Sender.approveRetry:
+				app.handleApproveRetryMsg(WsMessage(tid: fixture.tid,
+					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
+				break;
+			case Sender.compaction:
+				assert(app.maybeSendCompactionReminderSteering(fixture.tid));
+				assert(td.compactionReminderInFlight);
+				break;
+			case Sender.background:
+				app.sendBackgroundWorkReminder(fixture.tid, [BackgroundWork("test", "build")]);
+				break;
+			}
+			assert(fixture.session.sendCalls == 1);
+			auto error = new Exception("injected system message failure");
+			enum compactionDiagnostic = "Failed to deliver post-compaction reminder";
+			if (accepted)
+			{
+				fixture.submissionPublicationFailure = error;
+				fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+				assert(collectException(drainNextTicks()) is error);
+				assert(fixture.socket.sent.length == 0);
+				assert(!td.history.lastEventContents().canFind(compactionDiagnostic));
+				assert(td.compactionReminderInFlight == (sender == Sender.compaction));
+			}
+			else
+			{
+				auto previous = stdThreadLocalLog;
+				scope (exit) stdThreadLocalLog = previous;
+				auto logger = new WarningLogger;
+				stdThreadLocalLog = logger;
+				fixture.session.gates[0].reject(error);
+				drainNextTicks();
+				assert(td.status == TaskStatus.active && !td.compactionReminderInFlight);
+				final switch (sender)
+				{
+				case Sender.approveRetry:
+					assert(fixture.socket.sent.length == 1 && fixture.socket.sent[0].canFind(error.msg));
+					break;
+				case Sender.compaction:
+					assert(td.history.lastEventContents().canFind(compactionDiagnostic));
+					break;
+				case Sender.background:
+					assert(fixture.socket.sent.length == 0 && td.history.length == 0);
+					assert(logger.warnings.length == 1);
+					assert(logger.warnings[0].canFind(format(
+						"Could not send background work reminder to tid=%d: %s", fixture.tid, error.msg)));
+					break;
+				}
+			}
+		}
+}
+
+@("Missing yield-gate template fails the child and delivers its batch result")
+unittest
+{
+	import std.exception : collectException;
+
+	auto root = buildPath(tempDir(), "cydo-app-missing-yield-template");
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	auto configPath = buildPath(root, "task-types.yaml");
+	write(configPath, "task_types: {}\n");
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+	auto child = fixture.tid;
+	auto parent = app.persistence.createTask();
+	app.tasks[parent] = TaskData(parent, "local", root);
+	app.tasks[parent].status = TaskStatus.active;
+	app.tasks[child].projectPath = root;
+	app.tasks[child].parentTid = parent;
+	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
+	string[] results;
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => tid in app.tasks,
+		loadTaskDeps: &app.persistence.loadTaskDeps,
+		loadQuestions: &app.persistence.loadQuestions,
+		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
+		broadcastFocusHint: (int fromTid, int toTid) {},
+		shuttingDown: () => false,
+		ensureProcessQueueAlive: (int tid) => resolve(),
+		systemKeyword: () => "SYSTEM",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+			string[string] vars, string bodyVar) => "{}",
+		sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
+			string meta, string nonce) {
+			assert(tid == parent && blocks.length == 1);
+			results ~= blocks[0].text;
+			return resolve(SubmissionOutcome());
+		},
+	));
+	app.workflowTools.rebuildWaits();
+	app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+	auto escaped = collectException(drainNextTicks());
+	assert(escaped is null, escaped.toString());
+
+	enum reason = "Prompt file not found: gates/missing_outputs.md";
+	assert(fixture.session.sendCalls == 0);
+	assert(app.tasks[child].status == TaskStatus.failed && app.tasks[child].resultText == reason);
+	assert(app.tasks[child].history.lastEventContents().canFind("Failed to request missing outputs"));
+	assert(results.length == 1 && results[0].canFind(reason));
+	assert(app.persistence.loadTaskDeps().length == 0);
+}
+
+@("Transcript snapshot I/O failure stays with the mailbox delivery owner")
+unittest
+{
+	import std.exception : collectException;
+	import std.file : remove;
+
+	auto root = buildPath(tempDir(), "cydo-app-missing-undo-transcript");
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	auto parent = fixture.tid;
+	auto child = app.persistence.createTask();
+	app.tasks[child] = TaskData(child, "local", root);
+	app.tasks[child].status = TaskStatus.failed;
+	app.tasks[child].resultText = "finished child result";
+	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
+	auto agent = app.agentsByName["claude"];
+	auto path = buildPath(root, "transcript.jsonl");
+	write(path, "{}\n");
+	auto history = TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), "session", path));
+	// Reproduce the transcript disappearing after history resolution.
+	remove(path);
+	app.jsonlTracker.resolveTaskHistory = (int tid) => history;
+
+	string[] diagnostics;
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => tid in app.tasks,
+		loadTaskDeps: &app.persistence.loadTaskDeps,
+		loadQuestions: &app.persistence.loadQuestions,
+		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
+		transitionTask: (int tid, TaskStatus from, TaskStatus to,
+			TaskNotificationChange notification) => app.transitionTask(tid, from, to, notification),
+		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastFocusHint: (int fromTid, int toTid) {},
+		shuttingDown: () => false,
+		ensureProcessQueueAlive: (int tid) => resolve(),
+		systemKeyword: () => "SYSTEM",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+			string[string] vars, string bodyVar) => "{}",
+		sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
+			string meta, string nonce) => app.sendPreparedKnownSystemMessage(tid, blocks, meta, nonce),
+		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
+			assert(tid == parent);
+			diagnostics ~= subject ~ ": " ~ body;
+		},
+		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
+	));
+	app.workflowTools.rebuildWaits();
+	assert(app.workflowTools.pump(parent));
+	auto escaped = collectException(drainNextTicks());
+	assert(escaped is null, escaped.toString());
+	assert(fixture.session.sendCalls == 0 && app.tasks[parent].status == TaskStatus.waiting);
+	assert(diagnostics.length == 1 && diagnostics[0].canFind("Failed to deliver recovered sub-task results")
+		&& diagnostics[0].canFind(path));
+	assert(app.persistence.loadTaskDeps().length == 1);
+
+	app.jsonlTracker.resolveTaskHistory = (int tid) => TaskHistoryResolution.noSession();
+	assert(app.workflowTools.pump(parent));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+	assert(extractContentText(fixture.session.contents[0]).canFind("finished child result"));
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(app.persistence.loadTaskDeps().length == 0);
 }

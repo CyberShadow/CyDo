@@ -10,6 +10,7 @@ import std.stdio : File;
 import std.logger : infof, tracef, warningf;
 import std.typecons : Nullable, Rebindable, rebindable;
 
+import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
@@ -56,6 +57,8 @@ import cydo.domain.task_types.definition : TaskTypeDef, formatCompactSingletonTo
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
+version (unittest) import cydo.agent.session : SubmissionOutcome;
+version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (unittest) import std.process : execute;
 version (unittest) import std.string : strip;
 version (unittest) import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -1562,11 +1565,7 @@ public:
 						if (shouldRetryYieldGate(task.naggedYieldGates, finding))
 						{
 							host_.markYieldGateNagged(tid, finding.gate);
-							try
-								host_.requestYieldGateRetry(tid, finding);
-							catch (Exception e)
-								failDiskGateEvaluation(tid, e,
-									"Failed to request disk cleanup");
+							host_.requestYieldGateRetry(tid, finding);
 						}
 						else
 						{
@@ -1584,7 +1583,7 @@ public:
 							return;
 						}
 						failDiskGateEvaluation(tid, e);
-					}).ignoreResult();
+					}).except(&failFast).ignoreResult();
 					return;
 				}
 			}
@@ -1777,6 +1776,11 @@ private:
 			host_.publishTaskSnapshot(tid);
 	}
 
+	void failFast(Exception e)
+	{
+		onNextTick(socketManager, { throw e; });
+	}
+
 	void observeRecoveryAttempt(int tid, Promise!void attempt)
 	{
 		attempt.then({}, (Exception e) {
@@ -1790,7 +1794,7 @@ private:
 			assert(current.status == TaskStatus.waiting
 				|| current.status == TaskStatus.failed,
 				"Recovered delivery rejection escaped its process owner state");
-		}).ignoreResult();
+		}).except(&failFast).ignoreResult();
 	}
 
 	TaskData* requireTask(int tid, string message)
@@ -1978,7 +1982,6 @@ private string execErrnoName(int errorNumber)
 unittest
 {
 	import ae.utils.statequeue : StateQueue;
-	import cydo.foundation.testing : drainNextTicks;
 
 	void assertRestart(TaskStatus before, bool singleton, bool restoredWork,
 		TaskStatus after, ProcessState expectedGoal, bool[] expectedNudges)
@@ -2584,7 +2587,6 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 
 unittest
 {
-	import cydo.foundation.testing : drainNextTicks;
 
 	withGitMetadataLaunchFixture("cydo-task-runner-cold-import-preview",
 		(GitMetadataLaunchFixture fixture) {
@@ -2940,7 +2942,6 @@ unittest
 	import std.algorithm : count;
 
 	import ae.utils.statequeue : StateQueue;
-	import cydo.foundation.testing : drainNextTicks;
 
 	foreach (replacementWorks; [false, true])
 	{
@@ -3992,6 +3993,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				continuations,
 				onYieldContinuations;
 			auto pendingScan = deferredScan ? new Promise!DiskEvaluation : null;
+			auto diskRetryError = new Exception("simulated disk retry failure");
 			DiskEvaluation diskEvaluation;
 			diskEvaluation.usage.totalBytes = highDisk ? 10_485_760 : 0;
 			YieldGate[] retryGates;
@@ -4108,7 +4110,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					if (retryFails && finding.gate == YieldGate.outputs)
 						throw new Exception("simulated retry submission failure");
 					if (diskRetryFails && finding.gate == YieldGate.diskCleanup)
-						throw new Exception("simulated disk retry failure");
+						throw diskRetryError;
 				},
 				spawnContinuation: (int tid) { continuations++; },
 				spawnOnYieldContinuation: (int tid) { onYieldContinuations++; },
@@ -4165,13 +4167,13 @@ version (unittest) private void assertYieldGateRunnerCase(
 						assert(tid == 1 && blocks.length == 1);
 						tasks[tid].status = TaskStatus.active;
 						presented ~= blocks[0].text;
-						return resolve();
+						return resolve(SubmissionOutcome());
 					},
 					sendTaskMessage: (int tid, const(ContentBlock)[] blocks,
 						const(ContentBlock)[] broadcastContent, string meta, string nonce) {
 						assert(tid == 1 && blocks.length == 1);
 						reminders ~= blocks[0].text;
-						return resolve();
+						return resolve(SubmissionOutcome());
 					},
 				));
 
@@ -4229,7 +4231,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 						assert(tid == 1 && blocks.length == 1);
 						assert(nonce == "answer:" ~ qid.to!string);
 						preparedAnswers ~= blocks[0].text;
-						return resolve();
+						return resolve(SubmissionOutcome());
 					},
 					onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 				));
@@ -4398,13 +4400,13 @@ version (unittest) private void assertYieldGateRunnerCase(
 				}
 				if (diskRetryFails)
 				{
-					import ae.net.asockets : socketManager;
-					socketManager.loop();
-					assert(tasks[1].status == TaskStatus.failed);
+					import std.exception : collectException;
+					assert(collectException(drainNextTicks()) is diskRetryError);
+					assert(tasks[1].status == TaskStatus.active);
 					assert(tasks[1].naggedYieldGates.bits == 2);
 					assert(Persistence(buildPath(fixture.root, "yield-gates.db"))
 						.loadTasks()[0].naggedYieldGates.bits == 2);
-					assert(failedDeliveries == 1 && retries == 1 && deliveries == 0);
+					assert(failedDeliveries == 0 && retries == 1 && deliveries == 0);
 					return;
 				}
 			}
@@ -4797,7 +4799,6 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import ae.utils.statequeue : StateQueue;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark, extractEventFromEnvelope;
-	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
@@ -5089,7 +5090,6 @@ unittest
 
 	import ae.utils.statequeue : StateQueue;
 	import cydo.domain.tasks.model : Watermark;
-	import cydo.foundation.testing : drainNextTicks;
 
 	auto root = buildPath(tempDir(), "cydo-resume-before-exit-" ~ thisProcessID.to!string);
 	auto workspace = buildPath(root, "workspace");
@@ -5182,7 +5182,6 @@ unittest
 
 	import ae.utils.statequeue : StateQueue;
 	import cydo.domain.tasks.model : Watermark;
-	import cydo.foundation.testing : drainNextTicks;
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
 
 	withGitMetadataLaunchFixture("cydo-task-runner-malformed-exit-history",
@@ -5448,4 +5447,27 @@ unittest
 			assert(trusted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.yes);
 		});
+}
+
+@("Recovery observer surfaces an exception from its rejection handler")
+unittest
+{
+	import std.exception : collectException;
+
+	auto task = TaskData(1, "local", "/tmp/cydo-recovery-observer");
+	task.status = TaskStatus.active;
+	auto failure = new Exception("failed to persist recovery transition");
+	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) {
+			assert(tid == 1);
+			return &task;
+		},
+		transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
+			TaskNotificationChange change) {
+			assert(tid == 1 && to == TaskStatus.waiting);
+			throw failure;
+		},
+	));
+	runner.observeRecoveryAttempt(1, reject!void(new Exception("resume rejected")));
+	assert(collectException(drainNextTicks()) is failure);
 }
