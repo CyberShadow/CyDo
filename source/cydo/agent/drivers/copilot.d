@@ -1452,7 +1452,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		SessionIdParams abortP;
 		abortP.sessionId = sessionId;
 		server.sendRequest("session.abort", toJson(abortP))
-		.then((JsonRpcResponse) {}, (Exception e) {
+		.then((JsonRpcResponse response) {
+			if (response.isError)
+				warningf("session.abort failed: %s", response.error.get.message);
+		}, (Exception e) {
 			warningf("session.abort failed: %s", e.msg);
 		}).ignoreResult();
 	}
@@ -1781,7 +1784,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		prp.requestId = req.requestId;
 		prp.result    = permissionDecisionForCopilotVersion(copilotVersion_);
 		server.sendRequest("session.permissions.handlePendingPermissionRequest", toJson(prp))
-			.then((JsonRpcResponse) {}, (Exception e) {
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					warningf("Copilot permission response failed: %s", response.error.get.message);
+			}, (Exception e) {
 				warningf("Copilot permission response failed: %s", e.msg);
 			}).ignoreResult();
 	}

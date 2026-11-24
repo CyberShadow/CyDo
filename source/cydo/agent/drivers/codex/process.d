@@ -296,7 +296,10 @@ class AppServerProcess
 
 	private void releaseThreadSubscription(string threadId)
 	{
-		unsubscribeThread(threadId).then((JsonRpcResponse) {}, (Exception e) {
+		unsubscribeThread(threadId).then((JsonRpcResponse response) {
+			if (response.isError)
+				warningf("thread/unsubscribe failed: %s", response.error.get.message);
+		}, (Exception e) {
 			warningf("thread/unsubscribe failed: %s", e.msg);
 		}).ignoreResult();
 	}

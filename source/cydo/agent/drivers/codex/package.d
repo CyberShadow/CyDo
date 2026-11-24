@@ -492,7 +492,10 @@ class CodexAgent : DriverServedHistoryAgent
 					}
 					catch (Exception e)
 					{
-						release.then((JsonRpcResponse) {}, (Exception releaseError) {
+						release.then((JsonRpcResponse response) {
+							if (response.isError)
+								warningf("thread/unsubscribe failed: %s", response.error.get.message);
+						}, (Exception releaseError) {
 							warningf("thread/unsubscribe failed: %s", releaseError.msg);
 						}).ignoreResult();
 						outcome.fulfill(ThreadForkOutcome(false, "",
@@ -2804,7 +2807,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			return;
 		server.sendRequest("turn/interrupt",
 			toJson(TurnInterruptParams(threadId, activeTurnId_)))
-			.then((JsonRpcResponse) {}, (Exception e) {
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					warningf("turn/interrupt failed: %s", response.error.get.message);
+			}, (Exception e) {
 				warningf("turn/interrupt failed: %s", e.msg);
 			}).ignoreResult();
 	}
