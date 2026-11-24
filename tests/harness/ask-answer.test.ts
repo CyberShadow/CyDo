@@ -9,7 +9,7 @@ import type {
 } from "../../web/src/generated/protocol";
 import { selectSystemUserMessageDisplay } from "../../web/src/systemUserMessageDisplay";
 import { isTaskWaiting } from "../../web/src/taskStatus";
-import type { ToolResultContent } from "../../web/src/types";
+import type { TaskState, ToolResultContent } from "../../web/src/types";
 import {
   getCydoTaskResultItems,
   extractResultText,
@@ -108,17 +108,20 @@ function waitForText(
   );
 }
 
+function hasLabel(task: TaskState, label: RegExp) {
+  return task.messages.some(
+    (message) =>
+      message.type === "user" && label.test(message.cydoMeta?.label ?? ""),
+  );
+}
+
 function waitForLabel(client: HarnessClient, tid: number, label: RegExp) {
   return client.waitFor(
     `task ${tid} system message ${label}`,
-    () =>
-      client.tasks
-        .get(tid)
-        ?.messages.some(
-          (message) =>
-            message.type === "user" &&
-            label.test(message.cydoMeta?.label ?? ""),
-        ),
+    () => {
+      const task = client.tasks.get(tid);
+      return task && hasLabel(task, label);
+    },
     askAnswerTimeout,
   );
 }
@@ -367,8 +370,8 @@ harnessTest(
         "type" in frame && frame.type === "task_reload" && frame.tid === child,
     );
     await waitForLabel(client, child, /^Follow-up from parent$/);
-    await client.reloadHistory(child, askAnswerTimeout);
-    await waitForLabel(client, child, /^Follow-up from parent$/);
+    const replay = await client.reloadHistory(child, askAnswerTimeout);
+    assert.ok(hasLabel(replay, /^Follow-up from parent$/));
   },
 );
 
@@ -748,8 +751,8 @@ harnessTest(
       askAnswerTimeout,
     );
     await waitForLabel(client, parent, /sub-task waiting for answer/i);
-    await client.reloadHistory(parent, askAnswerTimeout);
-    await waitForLabel(client, parent, /sub-task waiting for answer/i);
+    const replay = await client.reloadHistory(parent, askAnswerTimeout);
+    assert.ok(hasLabel(replay, /sub-task waiting for answer/i));
   },
 );
 
@@ -904,8 +907,8 @@ harnessTest(
       status: "success",
       tid: 2,
     });
-    await client.reloadHistory(parent, askAnswerTimeout);
-    await waitForLabel(client, parent, /Mode switch: plan/i);
+    const replay = await client.reloadHistory(parent, askAnswerTimeout);
+    assert.ok(hasLabel(replay, /Mode switch: plan/i));
   },
 );
 

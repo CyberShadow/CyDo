@@ -9,10 +9,12 @@ it("completes concurrent explicit reloads only after their replay", () => {
   const second = requests.reload(1);
 
   expect(send.mock.calls).toEqual([[1]]);
+  requests.start(1);
   requests.complete(1, () => {});
   expect([first(), second()]).toEqual([false, false]);
   expect(send.mock.calls).toEqual([[1], [1]]);
 
+  requests.start(1);
   requests.complete(1, () => {
     expect([first(), second()]).toEqual([false, false]);
   });
@@ -32,13 +34,40 @@ it("queues a server reload during a replay and tracks other tasks independently"
   requests.subscribe(2);
 
   expect(send.mock.calls).toEqual([[1], [2]]);
+  requests.start(1);
   requests.complete(1, () => {});
   expect(explicit()).toBe(true);
   expect(requests.pendingTids()).toEqual([1, 2]);
 
+  requests.start(2);
   requests.complete(2, () => {});
   expect(requests.pendingTids()).toEqual([1]);
+  requests.start(1);
   requests.complete(1, () => {});
   expect(requests.pendingTids()).toEqual([]);
   expect(send.mock.calls).toEqual([[1], [2], [1]]);
+});
+
+it("rejects a history end before its start", () => {
+  const requests = new HistoryRequests(vi.fn());
+  requests.subscribe(7);
+  expect(() => {
+    requests.complete(7, vi.fn());
+  }).toThrow("Unexpected history end for tid 7");
+});
+
+it("rejects a history start without a request", () => {
+  const requests = new HistoryRequests(vi.fn());
+  expect(() => {
+    requests.start(7);
+  }).toThrow("Unexpected history start for tid 7");
+});
+
+it("rejects a second start for the same history request", () => {
+  const requests = new HistoryRequests(vi.fn());
+  requests.subscribe(7);
+  requests.start(7);
+  expect(() => {
+    requests.start(7);
+  }).toThrow("Unexpected history start for tid 7");
 });

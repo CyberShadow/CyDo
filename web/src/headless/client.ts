@@ -82,6 +82,7 @@ export class HarnessClient {
         this.historyRequests.reload(msg.tid);
         break;
       case "task_history_start":
+        this.historyRequests.start(msg.tid);
         this.model.startHistory(msg.tid, msg.total);
         break;
       case "task_history_end":
@@ -182,11 +183,14 @@ export class HarnessClient {
     );
   }
 
-  async reloadHistory(tid: number, timeoutMs?: number) {
-    const replayFinished = this.historyRequests.reload(tid);
-    await this.waitFor(
+  reloadHistory(tid: number, timeoutMs?: number) {
+    let snapshot: TaskState | undefined;
+    this.historyRequests.reload(tid, () => {
+      snapshot = structuredClone(this.tasks.get(tid)!);
+    });
+    return this.waitFor(
       `history reload for tid ${tid}`,
-      replayFinished,
+      () => snapshot,
       timeoutMs,
     );
   }
