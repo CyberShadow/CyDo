@@ -7,6 +7,7 @@ import {
 import { parseCreatedTaskResult } from "../cydoToolResults";
 import {
   extractResultText,
+  getCydoTaskResultItems,
   unknownToolResultFields,
 } from "../toolResultFields";
 import { h, Fragment, ComponentChildren } from "preact";
@@ -1003,58 +1004,6 @@ function WebSearchResult({
       {content ?? ""}
     </CodePre>
   );
-}
-
-export function parseCydoTaskResultPayload(payload: unknown): unknown[] | null {
-  const parsedObj =
-    !Array.isArray(payload) && typeof payload === "object" && payload !== null
-      ? (payload as Record<string, unknown>)
-      : null;
-  if (parsedObj?.structuredContent !== undefined) {
-    const structuredItems = parseCydoTaskResultPayload(
-      parsedObj.structuredContent,
-    );
-    if (structuredItems) return structuredItems;
-  }
-  const arr: unknown[] | null = Array.isArray(payload)
-    ? payload
-    : Array.isArray(parsedObj?.tasks)
-      ? parsedObj.tasks
-      : parsedObj != null &&
-          [
-            "status",
-            "tid",
-            "qid",
-            "title",
-            "message",
-            "summary",
-            "error",
-            "note",
-            "output_file",
-            "worktree",
-            "commits",
-          ].some((key) => key in parsedObj)
-        ? [parsedObj]
-        : null;
-  return arr && arr.length > 0 ? arr : null;
-}
-
-export function parseCydoTaskResult(content: string): unknown[] | null {
-  try {
-    return parseCydoTaskResultPayload(JSON.parse(content) as unknown);
-  } catch {
-    return null;
-  }
-}
-
-export function getCydoTaskResultItems(
-  result: ToolResult | undefined,
-): unknown[] | null {
-  if (!result) return null;
-  const structuredItems = parseCydoTaskResultPayload(result.toolResult);
-  if (structuredItems) return structuredItems;
-  const resultText = extractResultText(result.content);
-  return resultText != null ? parseCydoTaskResult(resultText) : null;
 }
 
 export function formatCydoTaskResultItem(item: Record<string, unknown>): {

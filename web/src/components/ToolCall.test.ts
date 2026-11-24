@@ -33,6 +33,7 @@ import type { ParseResult } from "../lib/shellParser";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { loadParsedShellDocument } from "../lib/shellParser";
+import { getCydoTaskResultItems } from "../toolResultFields";
 import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { waitFor } from "../test-support/waitFor";
@@ -41,7 +42,6 @@ import {
   ToolCall,
   callTargetTid,
   formatCydoTaskResultItem,
-  getCydoTaskResultItems,
   toolInputView,
   toolInputViews,
 } from "./ToolCall";
