@@ -1,16 +1,130 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 import {
-  eventText,
-  observeTaskEvents,
-  waitForTaskEvent,
-  observeTaskCreatedEvents,
-  observeTaskResultItems,
-  waitForTaskResultItem,
-  extractLatestQuestionQid,
   activeTid,
   createTopLevelTask,
+  currentMessageList,
+  eventText,
+  extractLatestQuestionQid,
+  observeTaskCreatedEvents,
+  observeTaskEvents,
+  observeSelectionHistory,
   openTask,
+  waitForTaskEvent,
+  observeTaskResultItems,
+  waitForTaskResultItem,
 } from "../harness-ui/ask-answer-helpers";
+
+test("Ask/Answer: two children asking simultaneously are queued", async ({
+  page,
+  agentType,
+}) => {
+  const observedTaskResults = observeTaskResultItems(page);
+  const taskCreatedEvents = observeTaskCreatedEvents(page);
+  const events = observeTaskEvents(page);
+
+  await enterSession(page);
+
+  // Create two sub-tasks that both call Ask(question) with no tid (ask parent).
+  // The first child's question is the next event returned by the parent's Task call.
+  // The second question is queued and delivered after the first is answered.
+  await sendMessage(page, "call 2 tasks research call ask what approach?");
+
+  let secondChildTid: number | null = null;
+  await expect(async () => {
+    const subtaskTids = taskCreatedEvents
+      .filter(
+        (event) => event.relation_type === "subtask" && event.parent_tid === 1,
+      )
+      .map((event) => event.tid)
+      .sort((a, b) => a - b);
+    expect(subtaskTids.length).toBeGreaterThanOrEqual(2);
+    secondChildTid = subtaskTids[1] ?? null;
+    expect(secondChildTid).not.toBeNull();
+  }).toPass();
+
+  // Wait for both children to appear in the sidebar (confirms auto-focus to tid=2
+  // has settled), then navigate back to the parent (tid=1) to see the Task result.
+  await page.locator(`.sidebar-item[data-tid="${secondChildTid}"]`).waitFor({
+    state: "visible",
+  });
+  await page.locator('.sidebar-item[data-tid="1"]').click();
+  await expect(
+    page.locator('.sidebar-item[data-tid="1"].active'),
+  ).toBeVisible();
+
+  // Wait for parent's Turn 2 to complete (mock returns "Done." for the Task result).
+  await expect(
+    page
+      .locator('[style*="display: contents"] .message-list')
+      .getByText("Done.", { exact: true })
+      .last(),
+  ).toBeVisible();
+
+  // Capture qid of the first question from the observed task result.
+  const firstQuestion = await waitForTaskResultItem(
+    observedTaskResults,
+    (item) =>
+      item["status"] === "question" && item["message"] === "what approach?",
+  );
+  const firstQid = firstQuestion["qid"] as number;
+  const secondQuestion = await waitForTaskEvent(
+    events,
+    ({ tid, event }) =>
+      tid === 1 &&
+      event.type === "item/started" &&
+      event.item_type === "user_message" &&
+      eventText(event).includes("[SYSTEM: Question from task ") &&
+      eventText(event).includes("what approach?"),
+  );
+  const secondQid = Number(
+    eventText(secondQuestion.event).match(/qid=(\d+)/)?.[1],
+  );
+  expect(secondQid).toBeGreaterThan(firstQid);
+
+  // Answer the first child using the observed qid.
+  await sendMessage(page, `call answer ${firstQid} answer one`);
+
+  await waitForTaskResultItem(
+    observedTaskResults,
+    (item) => item["status"] === "delivered" && item["qid"] === firstQid,
+  );
+
+  // The first Answer focuses its child. The batch is still open, so
+  // select the parent to answer the other child.
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${firstQuestion["tid"]}"].active`),
+  ).toBeVisible();
+  await page.locator('.sidebar-item[data-tid="1"]').click();
+  await expect(
+    page.locator('.sidebar-item[data-tid="1"].active'),
+  ).toBeVisible();
+
+  // Answer the second child using the observed qid.
+  const selectionHistory = await observeSelectionHistory(page);
+  await sendMessage(page, `call answer ${secondQid} answer two`);
+
+  await waitForTaskResultItem(
+    observedTaskResults,
+    (item) => item["status"] === "success" && item["tid"] === 2,
+  );
+  await waitForTaskResultItem(
+    observedTaskResults,
+    (item) => item["status"] === "success" && item["tid"] === secondChildTid,
+  );
+  await expect(
+    page.locator('.sidebar-item[data-tid="1"].active'),
+  ).toBeVisible();
+  const answeredChildTid = taskCreatedEvents.find(
+    (event) =>
+      event.parent_tid === 1 &&
+      event.relation_type === "subtask" &&
+      event.tid !== firstQuestion.tid,
+  )?.tid;
+  expect(answeredChildTid).toBeDefined();
+  await expect
+    .poll(() => selectionHistory.returnedFrom(answeredChildTid))
+    .toBe(true);
+});
 
 test("Ask/Answer: same-workspace top-level peer Ask succeeds", async ({
   page,
@@ -256,102 +370,6 @@ test("Ask/Answer: invalid Ask target returns error", async ({
       .getByText(/not found/i)
       .last(),
   ).toBeVisible();
-});
-
-test("Ask/Answer: two children asking simultaneously are queued", async ({
-  page,
-  agentType,
-}) => {
-  const observedTaskResults = observeTaskResultItems(page);
-  const taskCreatedEvents = observeTaskCreatedEvents(page);
-  const events = observeTaskEvents(page);
-
-  await enterSession(page);
-
-  // Create two sub-tasks that both call Ask(question) with no tid (ask parent).
-  // The first child's question is the next event returned by the parent's Task call.
-  // The second question is queued and delivered after the first is answered.
-  await sendMessage(page, "call 2 tasks research call ask what approach?");
-
-  let secondChildTid: number | null = null;
-  await expect(async () => {
-    const subtaskTids = taskCreatedEvents
-      .filter(
-        (event) => event.relation_type === "subtask" && event.parent_tid === 1,
-      )
-      .map((event) => event.tid)
-      .sort((a, b) => a - b);
-    expect(subtaskTids.length).toBeGreaterThanOrEqual(2);
-    secondChildTid = subtaskTids[1] ?? null;
-    expect(secondChildTid).not.toBeNull();
-  }).toPass();
-
-  // Wait for both children to appear in the sidebar (confirms auto-focus to tid=2
-  // has settled), then navigate back to the parent (tid=1) to see the Task result.
-  await page.locator(`.sidebar-item[data-tid="${secondChildTid}"]`).waitFor({
-    state: "visible",
-  });
-  await page.locator('.sidebar-item[data-tid="1"]').click();
-  await expect(
-    page.locator('.sidebar-item[data-tid="1"].active'),
-  ).toBeVisible();
-
-  // Wait for parent's Turn 2 to complete (mock returns "Done." for the Task result).
-  await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("Done.", { exact: true })
-      .last(),
-  ).toBeVisible();
-
-  // Capture qid of the first question from the observed task result.
-  const firstQuestion = await waitForTaskResultItem(
-    observedTaskResults,
-    (item) =>
-      item["status"] === "question" && item["message"] === "what approach?",
-  );
-  const firstQid = firstQuestion["qid"] as number;
-  const secondQuestion = await waitForTaskEvent(
-    events,
-    ({ tid, event }) =>
-      tid === 1 &&
-      event.type === "item/started" &&
-      event.item_type === "user_message" &&
-      eventText(event).includes("[SYSTEM: Question from task ") &&
-      eventText(event).includes("what approach?"),
-  );
-  const secondQid = Number(eventText(secondQuestion.event).match(/qid=(\d+)/)?.[1]);
-  expect(secondQid).toBeGreaterThan(firstQid);
-
-  // Answer the first child using the observed qid.
-  await sendMessage(page, `call answer ${firstQid} answer one`);
-
-  await waitForTaskResultItem(
-    observedTaskResults,
-    (item) =>
-      item["status"] === "delivered" && item["qid"] === firstQid,
-  );
-
-  // The first Answer focuses its child. The batch is still open, so
-  // select the parent to answer the other child.
-  await expect(
-    page.locator(`.sidebar-item[data-tid="${firstQuestion["tid"]}"].active`),
-  ).toBeVisible();
-  await page.locator('.sidebar-item[data-tid="1"]').click();
-  await expect(page.locator('.sidebar-item[data-tid="1"].active')).toBeVisible();
-
-  // Answer the second child using the observed qid.
-  await sendMessage(page, `call answer ${secondQid} answer two`);
-
-  await waitForTaskResultItem(
-    observedTaskResults,
-    (item) => item["status"] === "success" && item["tid"] === 2,
-  );
-  await waitForTaskResultItem(
-    observedTaskResults,
-    (item) => item["status"] === "success" && item["tid"] === secondChildTid,
-  );
-  await expect(page.locator('.sidebar-item[data-tid="1"].active')).toBeVisible();
 });
 
 test("Ask/Answer: Ask to active sub-task delivers follow-up message", async ({
