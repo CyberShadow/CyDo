@@ -185,7 +185,9 @@ public:
 	{
 		BatchHandle handle;
 		size_t slot;
-		assert(findOwnerOfChild(oldTid, handle, slot));
+		bool found = findOwnerOfChild(oldTid, handle, slot);
+		if (!found)
+			assert(false, "Replaced batch child has no owner");
 		assert((newTid in ownerByChild_) is null);
 		batches_[handle.batchId].childTids[slot] = newTid;
 		ownerByChild_.remove(oldTid);
