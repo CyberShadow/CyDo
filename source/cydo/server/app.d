@@ -38,7 +38,8 @@ import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerH
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
 import cydo.runtime.storage.disk_usage : DiskScanInput;
-import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
+import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
+	WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
 import cydo.web.control : ControlServer, prepareControlDirectory;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
@@ -109,6 +110,7 @@ import cydo.runtime.launch.types : AgentScopeHost, NativeHistoryProfile, NativeH
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, renderPrompt, substituteVars,
 	loadProjectMemory, resolveAgent;
+import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	sessionStartSubject, systemMessagePrefix, wrapKnownSystemMessage,
@@ -1815,13 +1817,7 @@ class App
 	private Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
 		string browserNonce = null)
 	{
-		Promise!SubmissionOutcome submission;
-		try
-			submission = prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce);
-		catch (Exception e)
-			submission = resolve(SubmissionOutcome(e));
-
-		return submission.then((SubmissionOutcome outcome) {
+		return prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce).then((SubmissionOutcome outcome) {
 			auto e = outcome.rejection;
 			if (e is null)
 				return outcome;
@@ -1865,12 +1861,17 @@ class App
 		{
 			import std.algorithm : filter;
 			import std.array : array;
-			auto rendered = renderPrompt(*typeDef, textContent,
-				taskTypeCatalog.promptSearchPath(td.projectPath),
-				taskPathResolver.outputPath(td), epTemplate);
-			rendered = prependTaskFraming(rendered,
-				taskSystemPromptForMessage(tid, typeDef),
-				loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
+			string rendered;
+			auto preparation = preparePrompt({
+				rendered = renderPrompt(*typeDef, textContent,
+					taskTypeCatalog.promptSearchPath(td.projectPath),
+					taskPathResolver.outputPath(td), epTemplate);
+				rendered = prependTaskFraming(rendered,
+					taskSystemPromptForMessage(tid, typeDef),
+					loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
+			});
+			if (preparation.rejection !is null)
+				return resolve(preparation);
 			auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
 			sessionStartMsgSubject = sessionStartSubject(sessionStartMsgName);
 			// Preserve image blocks alongside the rendered text prompt.
@@ -1901,7 +1902,10 @@ class App
 				derivedTextJobs.generateTitle(tid, textContent);
 			}
 		}
-		materializePendingTask(tid);
+		try
+			materializePendingTask(tid);
+		catch (WorktreePreparationFailure e)
+			return resolve(SubmissionOutcome(e));
 		return tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
 			return sendTaskMessage(tid, messageToSend, msgContent, msgMeta,
 				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0);
@@ -2259,11 +2263,16 @@ class App
 					if (ep !is null)
 						entryPointTemplate = ep.prompt_template;
 				}
-				auto rendered = renderPrompt(*typeDef, textContent, taskTypeCatalog.promptSearchPath(td.projectPath),
-					taskPathResolver.outputPath(td), entryPointTemplate);
-				rendered = prependTaskFraming(rendered,
-					taskSystemPromptForMessage(tid, typeDef),
-					loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
+				string rendered;
+				auto preparation = preparePrompt({
+					rendered = renderPrompt(*typeDef, textContent, taskTypeCatalog.promptSearchPath(td.projectPath),
+						taskPathResolver.outputPath(td), entryPointTemplate);
+					rendered = prependTaskFraming(rendered,
+						taskSystemPromptForMessage(tid, typeDef),
+						loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
+				});
+				if (preparation.rejection !is null)
+					return resolve(preparation);
 				auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
 				auto sessionStartMsgSubject = sessionStartSubject(sessionStartMsgName);
 				// Preserve image blocks alongside the rendered text prompt.
@@ -2785,17 +2794,34 @@ class App
 			return null;
 
 		auto taskAgent = agentForTask(tid);
-		if (taskAgent.supportsDeveloperPrompt)
-			return null;
-
 		auto td = &tasks[tid];
 		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
 		auto singletons = singletonsOfferedTo(taskTypes,
 			taskTypeCatalog.getEntryPointsForProject(td.projectPath),
-			taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
-		return loadTaskTypeSystemPrompt(*typeDef, taskTypes, td.taskType,
+			taskTypeCatalog.singletonsForProject(td.projectPath), typeDef.name);
+		auto prompt = loadTaskTypeSystemPrompt(*typeDef, taskTypes, typeDef.name,
 			taskTypeCatalog.promptSearchPath(td.projectPath), taskPathResolver.outputPath(*td),
 			singletons: singletons);
+		return taskAgent.supportsDeveloperPrompt ? null : prompt;
+	}
+
+	/// Run a prompt preparation step, which persists and publishes nothing.
+	/// Broken prompt configuration and file errors refuse the submission.
+	private static SubmissionOutcome preparePrompt(scope void delegate() prepare)
+	{
+		import djinja.exception : JinjaException;
+
+		try
+			prepare();
+		catch (PromptConfigException e)
+			return SubmissionOutcome(e);
+		catch (ConfigFileException e)
+			return SubmissionOutcome(e);
+		catch (JinjaException e)
+			return SubmissionOutcome(e);
+		catch (FileException e)
+			return SubmissionOutcome(e);
+		return SubmissionOutcome();
 	}
 
 	/// Inject agent_name into session/init events whose translation pipeline
@@ -2824,19 +2850,11 @@ class App
 	}
 
 
-	private string buildPostCompactionReminder(int tid)
+	private string buildPostCompactionReminder(string taskType, string systemPrompt)
 	{
-		if (tid !in tasks)
-			return null;
-		auto td = &tasks[tid];
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-
-		auto systemPrompt = taskSystemPromptForMessage(tid, typeDef);
-		if (systemPrompt.length == 0)
-			return null;
 		auto body = "[CYDO TASK MODE REMINDER]\n\n"
 			~ "This is CyDo task metadata, not project or user content.\n\n"
-			~ "Active task mode: " ~ td.taskType
+			~ "Active task mode: " ~ taskType
 			~ "\n\n[TASK DESCRIPTION]\n" ~ systemPrompt
 			~ "\n[END TASK DESCRIPTION]\n\n"
 			~ "Use this as the active CyDo task mode metadata for interpreting what kind of work to do next.\n\n";
@@ -2943,18 +2961,26 @@ class App
 		if (td.processQueue.goalState != ProcessState.Alive)
 			return false;
 
-		auto reminder = buildPostCompactionReminder(tid);
-		if (reminder.length == 0)
+		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+		string systemPrompt;
+		auto preparation = preparePrompt({
+			systemPrompt = taskSystemPromptForMessage(tid, typeDef);
+		});
+		if (preparation.rejection is null && systemPrompt.length == 0)
 			return false;
 		td.compactionReminderInFlight = true;
-
-		import std.algorithm : filter;
-		import std.array : array;
-		auto reminderBlocks = [ContentBlock("text", reminder)];
-		auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
-			KnownSystemMessageKind.postCompactionTaskModeReminder);
-		sendPreparedTaskMessage(tid, reminderBlocks, null, reminderMeta, false)
-			.then((SubmissionOutcome outcome) {
+		Promise!SubmissionOutcome submission;
+		if (preparation.rejection !is null)
+			submission = resolve(preparation);
+		else
+		{
+			auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
+			auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
+				KnownSystemMessageKind.postCompactionTaskModeReminder);
+			submission = sendPreparedTaskMessage(tid, [ContentBlock("text", reminder)],
+				null, reminderMeta, false);
+		}
+		submission.then((SubmissionOutcome outcome) {
 				auto e = outcome.rejection;
 				if (e is null)
 					return;
@@ -2967,7 +2993,7 @@ class App
 				broadcastAppendedTaskEvent(tid, translated);
 				broadcastTaskUpdate(tid);
 			}).except(&failFast).ignoreResult();
-		return true;
+		return preparation.rejection is null;
 	}
 
 	private bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)
@@ -11137,4 +11163,199 @@ unittest
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 	assert(app.persistence.loadTaskDeps().length == 0);
+}
+
+@("Message system prompts validate Claude templates and use the requested Codex type")
+unittest
+{
+	import std.exception : collectException;
+
+	auto root = buildPath(tempDir(), "cydo-message-system-prompt-validation");
+	auto prompts = buildPath(root, "system_prompts");
+	mkdirRecurse(prompts);
+	mkdirRecurse(buildPath(root, "prompts"));
+	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+	auto rolePath = buildPath(prompts, "role.md");
+	write(rolePath, "Role marker");
+	write(buildPath(prompts, "master.md"), "{{role_prompt}}\n{{generated_guidance}}");
+	auto configPath = buildPath(root, "task-types.yaml");
+	write(configPath,
+		"task_types:\n"
+		~ "  caller:\n"
+		~ "    model_class: large\n"
+		~ "    system_prompt_template: system_prompts/role.md\n"
+		~ "  worker:\n"
+		~ "    model_class: large\n"
+		~ "    system_prompt_template: system_prompts/role.md\n"
+		~ "singletons:\n"
+		~ "  integrator:\n"
+		~ "    task_type: worker\n"
+		~ "    title: Integrator\n"
+		~ "    prompt_template: prompts/blank.md\n"
+		~ "    description: Singleton guidance marker\n"
+		~ "    offered_to: all\n");
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].projectPath = root;
+	app.tasks[tid].taskType = "caller";
+	app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, &isKnownPromptParityAgent);
+	auto types = app.taskTypeCatalog.getTaskTypesForProject(root);
+	auto caller = types.byName("caller");
+	auto worker = types.byName("worker");
+	assert(caller !is null && worker !is null);
+
+	app.tasks[tid].agentName = "claude";
+	assert(app.taskSystemPromptForMessage(tid, caller) is null);
+	write(rolePath, `{{ read_file("relative.md") }}`);
+	auto error = collectException(app.taskSystemPromptForMessage(tid, caller));
+	assert(error !is null && error.msg.canFind("relative.md"));
+
+	write(rolePath, "Role marker");
+	app.tasks[tid].agentName = "test";
+	auto callerPrompt = app.taskSystemPromptForMessage(tid, caller);
+	assert(callerPrompt.canFind("Role marker"));
+	assert(callerPrompt.canFind("Singleton guidance marker"));
+	auto workerPrompt = app.taskSystemPromptForMessage(tid, worker);
+	assert(workerPrompt.canFind("Role marker"));
+	assert(!workerPrompt.canFind("Singleton guidance marker"));
+	assert(app.tasks[tid].taskType == "caller");
+}
+
+@("Browser submissions and compaction reject broken system prompts before sending")
+unittest
+{
+	import std.algorithm : any, find;
+	import std.array : replicate;
+	import std.exception : collectException;
+	import std.process : execute;
+
+	auto root = buildPath(tempDir(), "cydo-app-broken-submission-system-prompt");
+	mkdirRecurse(buildPath(root, "prompts"));
+	mkdirRecurse(buildPath(root, "system_prompts"));
+	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, "prompts", "start.md"), "{{ task_description }}");
+	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+	auto roleFile = buildPath(root, "system_prompts", "role.md");
+	auto invalidFile = buildPath(root, "invalid-utf8.md");
+	write(invalidFile, "\xff");
+	write(buildPath(root, "system_prompts", "master.md"), "{{ role_prompt }}");
+	auto configPath = buildPath(root, "task-types.yaml");
+	write(configPath,
+		"user_entry_points:\n"
+		~ "  direct:\n"
+		~ "    task_type: test\n"
+		~ "    description: Direct\n"
+		~ "    worktree: fork\n"
+		~ "    prompt_template: prompts/start.md\n"
+		~ "task_types:\n"
+		~ "  test:\n"
+		~ "    model_class: large\n"
+		~ "    system_prompt_template: system_prompts/role.md\n");
+
+	auto project = buildPath(root, "project");
+	mkdirRecurse(project);
+	assert(execute(["git", "-C", project, "init", "-q"]).status == 0);
+	assert(execute(["git", "-C", project, "-c", "user.name=CyDo",
+		"-c", "user.email=cydo@example.org", "commit", "--allow-empty", "-qm", "init"]).status == 0);
+
+	enum Sender { create, message, compaction }
+	void checkSender(string agentName, Sender sender, string role, string reason)
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(root);
+		auto app = fixture.app;
+		app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+		write(roleFile, "Valid role");
+		assert(app.taskTypeCatalog.getTaskTypesForProject(project).byName("test") !is null);
+		write(roleFile, role);
+		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
+			getTask: (int tid) => tid in app.tasks,
+			taskDir: &app.taskPathResolver.taskDir,
+			persistWorktreeTid: &app.persistence.setWorktreeTid,
+		));
+		auto tid = fixture.tid;
+		int launches;
+		auto runner = new GatedSubmissionRunner(fixture.session, sender != Sender.compaction);
+		runner.onLaunch = (int launchedTid) { launches++; };
+		app.taskSessionRunner = runner;
+		auto td = &app.tasks[tid];
+		td.agentName = agentName;
+		td.projectPath = project;
+
+		string subject;
+		onNextTick(socketManager, {
+			final switch (sender)
+			{
+			case Sender.create:
+				auto message = testBrowserSubmission(0, "first message", "00000000-0000-4000-8000-0000000000f3");
+				message.type = "create_task";
+				message.agent_name = agentName;
+				message.project_path = project;
+				message.workspace = "local";
+				message.entry_point = "direct";
+				app.handleCreateTaskMsg(fixture.socket, message);
+				tid = fixture.tid + 1;
+				subject = "Failed to submit initial message";
+				break;
+			case Sender.message:
+				td.description = "";
+				td.entryPoint = "direct";
+				app.handleUserMessage(fixture.socket,
+					testBrowserSubmission(tid, "browser message", "00000000-0000-4000-8000-0000000000f3"));
+				subject = "Failed to submit message";
+				break;
+			case Sender.compaction:
+				assert(!app.maybeSendCompactionReminderSteering(tid));
+				subject = "Failed to deliver post-compaction reminder";
+				break;
+			}
+		});
+		auto escaped = collectException(drainNextTicks());
+		assert(escaped is null, escaped is null ? "" : escaped.msg);
+		assert(launches == 0 && fixture.session.sendCalls == 0);
+		auto task = &app.tasks[tid];
+		auto diagnostic = task.history.lastEventContents();
+		assert(diagnostic.canFind(subject) && diagnostic.canFind(reason), diagnostic);
+		assert(!task.compactionReminderInFlight);
+		auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
+		if (sender == Sender.create)
+		{
+			assert(task.status == TaskStatus.failed && task.resultText.canFind(reason));
+			assert(task.processQueue.goalState == ProcessState.Dead);
+			assert(task.worktreeTid == 0 && row.worktreeTid == 0);
+			assert(!exists(worktreePathForTaskDir(app.taskPathResolver.taskDir(task))));
+		}
+		else
+			assert(task.status == TaskStatus.active);
+		if (sender == Sender.message)
+			assert(task.description.length == 0 && row.description.length == 0);
+		if (sender == Sender.compaction)
+			assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		else
+		{
+			assert(submissionRejectionCount(fixture.socket.sent) == 1);
+			assert(fixture.socket.sent.any!(frame => frame.canFind("cydo/submission_rejected")
+				&& frame.canFind("00000000-0000-4000-8000-0000000000f3") && frame.canFind(reason)));
+		}
+	}
+
+	auto brokenRoles = [
+		`{{ read_file("relative.md") }}`: "relative.md",
+		"\xff": "role.md: invalid: ",
+		"{{ missing_var }}": "Unknown template variable: missing_var",
+		`{{ read_file("` ~ invalidFile ~ `") }}`: "invalid-utf8.md",
+		`{% include "` ~ invalidFile ~ `" %}`: "Invalid UTF-8 in prompt template",
+		"{{ 9223372036854775808 }}": "Invalid numeric literal",
+		"{{ " ~ "9".replicate(500) ~ ".0 }}": "Invalid numeric literal",
+	];
+	foreach (role, reason; brokenRoles)
+		foreach (agentName; ["claude", "test"])
+			foreach (sender; [Sender.create, Sender.message, Sender.compaction])
+				checkSender(agentName, sender, role, reason);
 }

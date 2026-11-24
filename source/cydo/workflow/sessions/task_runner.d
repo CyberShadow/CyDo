@@ -1070,7 +1070,21 @@ public:
 		return sharedTmpBaselines_[tid].get;
 	}
 
+	private struct StartedTaskSession
+	{
+		AgentSession session;
+		Agent agent;
+		TaskSessionLaunch launch;
+		string resumeSessionId;
+		Rebindable!(immutable(SharedTmpBaseline)) sharedBaseline;
+	}
+
 	void spawnTaskSession(int tid)
+	{
+		installTaskSession(tid, startTaskSession(tid));
+	}
+
+	private StartedTaskSession startTaskSession(int tid)
 	{
 		discardPendingExit(tid);
 		auto td = requireTask(tid, "Task must exist before spawning session");
@@ -1092,6 +1106,17 @@ public:
 		auto sharedBaseline = snapshotSharedTmp(launch.processLaunch.sandbox.sharedTmpPath);
 		auto session = taskAgent.createSession(tid, resumeSessionId,
 			launch.processLaunch, launch.sessionConfig);
+		return StartedTaskSession(session, taskAgent, launch, resumeSessionId,
+			rebindable(sharedBaseline));
+	}
+
+	private void installTaskSession(int tid, StartedTaskSession started)
+	{
+		auto td = requireTask(tid, "Task must exist before installing session");
+		auto session = started.session;
+		auto taskAgent = started.agent;
+		auto launch = started.launch;
+		auto resumeSessionId = started.resumeSessionId;
 		if (auto binding = tid in liveHistoryBindings_)
 		{
 			auto previous = tid in sessions_;
@@ -1099,7 +1124,7 @@ public:
 				liveHistoryBindings_.remove(tid);
 		}
 		sessions_[tid] = session;
-		sharedTmpBaselines_[tid] = rebindable(sharedBaseline);
+		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		host_.openToolCalls(tid);
 		session.onNativeSessionStarted = (string sessionId) {
 			enforce(sessionId.length > 0,
@@ -1624,29 +1649,46 @@ public:
 		return (ProcessState goal) => processTransition(tid, goal);
 	}
 
+	private Promise!ProcessState transitionToAlive(int tid)
+	{
+		if (host_.getTask(tid) is null)
+			return reject!ProcessState(new Exception("Task not found"));
+		if (host_.shuttingDown())
+			return reject!ProcessState(new Exception("Shutting down"));
+		if (tid in forkSourceOperations_)
+			return reject!ProcessState(new Exception(
+				"Codex fork source operation is in progress"));
+
+		StartedTaskSession started;
+		try
+			started = startTaskSession(tid);
+		catch (Exception e)
+		{
+			finalizeLaunchFailure(tid, e.msg,
+				"Failed to resume session", buildLaunchFailureBody(e));
+			return reject!ProcessState(e);
+		}
+		installTaskSession(tid, started);
+		return resolve(ProcessState.Alive);
+	}
+
 	Promise!ProcessState processTransition(int tid, ProcessState goal)
 	{
+		if (goal == ProcessState.Alive)
+		{
+			try
+				return transitionToAlive(tid);
+			catch (Exception e)
+			{
+				// StateQueue.onComplete can lose synchronous throws from the next transition.
+				onNextTick(socketManager, { throw e; });
+				return new Promise!ProcessState;
+			}
+		}
+
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return reject!ProcessState(new Exception("Task not found"));
-
-		if (goal == ProcessState.Alive)
-		{
-			if (host_.shuttingDown())
-				return reject!ProcessState(new Exception("Shutting down"));
-			if (tid in forkSourceOperations_)
-				return reject!ProcessState(new Exception(
-					"Codex fork source operation is in progress"));
-			try
-				spawnTaskSession(tid);
-			catch (Exception e)
-			{
-				finalizeLaunchFailure(tid, e.msg,
-					"Failed to resume session", buildLaunchFailureBody(e));
-				return reject!ProcessState(e);
-			}
-			return resolve(ProcessState.Alive);
-		}
 
 		// A session whose process has ended is gone only once its exit has
 		// been handled: what waits for Dead may open the task's thread anew.
@@ -4895,8 +4937,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	if (failDuringCreate || missingCredential)
 	{
 		string rejected;
-		runner.processTransition(1, ProcessState.Alive)
-			.then((ProcessState) { assert(false, "launch unexpectedly succeeded"); },
+		task.processQueue.setGoal(ProcessState.Alive)
+			.then(() { assert(false, "launch unexpectedly succeeded"); },
 				(Exception e) { rejected = e.msg; }).ignoreResult();
 		drainNextTicks();
 		if (missingCredential)
@@ -5470,4 +5512,100 @@ unittest
 	));
 	runner.observeRecoveryAttempt(1, reject!void(new Exception("resume rejected")));
 	assert(collectException(drainNextTicks()) is failure);
+}
+
+@("Runner installation and launch finalization exceptions escape")
+unittest
+{
+	import ae.utils.statequeue : StateQueue;
+	import std.exception : collectException;
+
+	enum Site { activate, publish, publishAfterDead, finalizeAfterDead }
+	foreach (site; [Site.activate, Site.publish, Site.publishAfterDead, Site.finalizeAfterDead])
+		withGitMetadataLaunchFixture("cydo-installation-failure",
+			(GitMetadataLaunchFixture fixture) {
+				auto catalog = gitMetadataTaskCatalog(fixture,
+					"task_types:\n  runner:\n    model_class: large\n");
+				TaskData[int] tasks;
+				tasks[1] = TaskData(1, "local", "");
+				auto task = &tasks[1];
+				task.taskType = "runner";
+				task.agentName = "claude";
+				// Installing a session activates a pending task, and only
+				// publishes the others.
+				auto initialStatus = site == Site.activate
+					? TaskStatus.pending : TaskStatus.active;
+				task.status = initialStatus;
+				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+					unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
+				scope (exit) runner.cleanupTaskLaunch(task);
+
+				auto agent = new DeferredExitTestAgent;
+				auto failure = new Exception("unexpected launch transition exception");
+				bool failsDuringFinalization = site == Site.finalizeAfterDead;
+				if (failsDuringFinalization)
+					agent.createFailure = "session creation failed";
+				int terminalCalls, activateCalls, publishCalls, persistCalls;
+				with (runner.host_)
+				{
+					agentForTask = (int tid) => agent;
+					shuttingDown = () => false;
+					openToolCalls = (int tid) {};
+					transitionTask = (int tid, TaskStatus from, TaskStatus to,
+						TaskNotificationChange notification) {
+						activateCalls++;
+						throw failure;
+					};
+					publishTaskSnapshot = (int tid) {
+						publishCalls++;
+						if (site == Site.publish || site == Site.publishAfterDead)
+							throw failure;
+					};
+					persistResultText = (int tid, string result) {
+						persistCalls++;
+						if (failsDuringFinalization)
+						{
+							assert(result == agent.createFailure);
+							throw failure;
+						}
+					};
+					transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
+						TaskNotificationChange notification) { task.status = to; };
+					appendTaskDiagnostic = (int tid, string subject, string body) => "";
+					broadcastAppendedTaskEvent = (int tid, string event) {};
+					recordChildTerminal = (int tid) {
+						terminalCalls++;
+						return true;
+					};
+				}
+
+				auto transition = runner.makeProcessQueueSF(1);
+				if (site == Site.publishAfterDead || failsDuringFinalization)
+				{
+					auto stopping = new Promise!ProcessState;
+					task.processQueue = new StateQueue!ProcessState(
+						(ProcessState goal) => goal == ProcessState.Dead
+							? stopping : transition(goal), ProcessState.Alive);
+					task.processQueue.setGoal(ProcessState.Dead).ignoreResult();
+					drainNextTicks();
+					task.processQueue.setGoal(ProcessState.Alive).ignoreResult();
+					drainNextTicks();
+					assert(agent.sessions.length == 0);
+					stopping.fulfill(ProcessState.Dead);
+				}
+				else
+				{
+					task.processQueue = new StateQueue!ProcessState(transition, ProcessState.Dead);
+					task.processQueue.setGoal(ProcessState.Alive).ignoreResult();
+				}
+				assert(collectException(drainNextTicks()) is failure);
+				assert(activateCalls == (site == Site.activate ? 1 : 0));
+				assert(publishCalls == (site == Site.publish || site == Site.publishAfterDead ? 1 : 0));
+				assert(persistCalls == (failsDuringFinalization ? 1 : 0));
+				assert(task.status == initialStatus && terminalCalls == 0);
+				if (failsDuringFinalization)
+					assert(agent.sessions.length == 0 && runner.sessionForTask(1) is null);
+				else
+					assert(agent.sessions.length == 1 && runner.sessionForTask(1) is agent.sessions[0]);
+			});
 }

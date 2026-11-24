@@ -8,6 +8,7 @@ import configy.attributes : Key, Name, Optional;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
 
+import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
 import std.algorithm : canFind, filter, map, reverse, sort;
@@ -1941,20 +1942,32 @@ unittest
 /// the given map, and `{{ read_file("path") }}` is the text of that file.
 string substituteVars(string text, string[string] vars)
 {
+	import std.conv : ConvException;
+	import std.utf : UTFException;
+
+	import djinja.ast : TemplateNode;
 	import djinja.ast.node : IdentNode;
 	import djinja.render : Render;
 	import uninode.serialization : serialize = serializeToUniNode;
 
 	import cydo.foundation.text.template_functions : loadTemplate, registerTemplateFunctions;
 
+	TemplateNode tmpl;
+	try
+		tmpl = loadTemplate(text);
+	catch (ConvException e)
+		throw new PromptConfigException("Invalid numeric literal in prompt template: " ~ e.msg, e);
+	catch (UTFException e)
+		throw new PromptConfigException("Invalid UTF-8 in prompt template: " ~ e.msg, e);
+
 	class StrictRenderer : Render
 	{
-		this() { super(loadTemplate(text)); }
+		this() { super(tmpl); }
 
 		override void visit(IdentNode node)
 		{
 			if (node.name.length != 0 && node.name !in vars)
-				throw new Exception("Unknown template variable: " ~ node.name ~ " in " ~ text);
+				throw new PromptConfigException("Unknown template variable: " ~ node.name ~ " in " ~ text);
 			super.visit(node);
 		}
 	}
@@ -2061,7 +2074,7 @@ string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
 	auto rolePrompt = substituteVars(rolePromptText, vars);
 
 	auto masterText = promptTemplateSource(typesDirs, "system_prompts/master.md");
-	enforce(masterText !is null, format(
+	enforce!PromptConfigException(masterText !is null, format(
 		"Task type '%s' could not resolve system prompt master template. Searched: %s",
 		def.name, typesDirs.map!(dir => buildPath(dir, "system_prompts/master.md")).join(", ")));
 
@@ -2079,6 +2092,7 @@ string loadProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDir
 	import std.file : exists, mkdirRecurse, readText;
 	import std.file : write;
 	import std.path : buildPath;
+	import std.utf : UTFException;
 
 	if (def is null || !def.memory)
 		return null;
@@ -2091,7 +2105,11 @@ string loadProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDir
 	if (!exists(memoryFile))
 		write(memoryFile, "");
 
-	auto raw = readText(memoryFile);
+	string raw;
+	try
+		raw = readText(memoryFile);
+	catch (UTFException e)
+		throw new PromptConfigException("Invalid UTF-8 in project memory '" ~ memoryFile ~ "': " ~ e.msg, e);
 	auto contents = raw.strip.length == 0
 		? "(Memory is currently empty.)"
 		: raw;
@@ -2407,7 +2425,7 @@ string renderContinuationPrompt(ref ContinuationDef contDef, string fallback, st
 		return fallback;
 
 	auto text = promptTemplateSource(typesDirs, contDef.prompt_template);
-	assert(text !is null, "Continuation prompt template not found: " ~ contDef.prompt_template);
+	enforce(text !is null, "Continuation prompt template not found: " ~ contDef.prompt_template);
 
 	if (extraVars.length > 0)
 		text = substituteVars(text, extraVars);

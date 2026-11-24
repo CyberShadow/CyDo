@@ -420,16 +420,6 @@ public:
 			host_.broadcastFocusHint(parentTid, childTid);
 			call.enrich(CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(specIndex, childTid)));
 
-			void failLaunch(TaskData* child, string message)
-			{
-				child.error = message;
-				child.resultText = message;
-				host_.persistResultText(childTid, message);
-				host_.transitionTaskFrom(childTid,
-					[TaskStatus.pending, TaskStatus.active], TaskStatus.failed,
-					TaskNotificationChange.preserve);
-			}
-
 			string edgeTemplate;
 			if (ptd !is null)
 			{
@@ -441,14 +431,14 @@ public:
 							["output_dir": host_.taskDir(pd)]);
 					catch (Exception e)
 					{
-						failLaunch(childTd, e.msg);
+						failLaunch(childTid, childTd, e.msg);
 						return LaunchedTask(childTid);
 					}
 					try
 						host_.setupWorktreeForEdge(childTid, parentTid, edge.worktree);
 					catch (WorktreePreparationFailure e)
 					{
-						failLaunch(childTd, e.msg);
+						failLaunch(childTid, childTd, e.msg);
 						return LaunchedTask(childTid);
 					}
 				}
@@ -466,13 +456,13 @@ public:
 				}
 				catch (Exception e)
 				{
-					failLaunch(childTd, e.msg);
+					failLaunch(childTid, childTd, e.msg);
 					return LaunchedTask(childTid);
 				}
 				auto taskStartHead = headResult.output.strip;
 				if (headResult.status != 0 || taskStartHead.length == 0)
 				{
-					failLaunch(childTd, format!"Failed to capture task start HEAD in %s (status %d): %s"(
+					failLaunch(childTid, childTd, format!"Failed to capture task start HEAD in %s (status %d): %s"(
 						worktreePath, headResult.status, taskStartHead));
 					return LaunchedTask(childTid);
 				}
@@ -483,17 +473,11 @@ public:
 			string renderedPrompt;
 			try
 			{
-				renderedPrompt = renderPrompt(*ctd, prompt,
-					host_.promptSearchPath(childTd.projectPath),
-					host_.outputPath(childTd), edgeTemplate);
-				renderedPrompt = prependTaskFraming(renderedPrompt,
-					host_.taskSystemPromptForMessage(childTid, ctd),
-					loadProjectMemory(ctd, childTd.repoPath,
-						host_.promptSearchPath(childTd.projectPath)));
+				renderedPrompt = frameChildPrompt(childTid, childTd, ctd, prompt, edgeTemplate);
 			}
 			catch (Exception e)
 			{
-				failLaunch(childTd, e.msg);
+				failLaunch(childTid, childTd, e.msg);
 				return LaunchedTask(childTid);
 			}
 			auto parentTypeForSubject =
@@ -510,7 +494,7 @@ public:
 					auto failed = requireTask(childTid,
 						"Created child task must exist when launch fails");
 					if (failed.status != TaskStatus.failed)
-						failLaunch(failed, e.msg);
+						failLaunch(childTid, failed, e.msg);
 					recordChildTerminal(childTid);
 				});
 
@@ -1749,24 +1733,16 @@ public:
 
 		if (typeDef is null)
 		{
-			errorf("spawnContinuation: unknown task type '%s' for tid=%d",
-				td.taskType, tid);
-			host_.transitionTaskFrom(tid,
-				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
-				TaskNotificationChange.preserve);
+			failContinuation(tid, "Continuation failed",
+				format!"Unknown task type '%s'"(td.taskType));
 			return;
 		}
 
 		auto contDefP = contKey in typeDef.continuations;
 		if (contDefP is null)
 		{
-			errorf("spawnContinuation: unknown continuation '%s' for type '%s' tid=%d",
-				contKey, td.taskType, tid);
-			host_.transitionTaskFrom(tid,
-				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
-				TaskNotificationChange.preserve);
+			failContinuation(tid, "Continuation failed",
+				format!"Unknown continuation '%s' for type '%s'"(contKey, td.taskType));
 			return;
 		}
 
@@ -2354,19 +2330,58 @@ private:
 		return true;
 	}
 
-	void failContinuationSubmission(int tid, string diagnostic, Exception error)
+	void failLaunch(int childTid, TaskData* child, string message)
 	{
-		auto failed = requireTask(tid, "Continuation task must exist when submission fails");
-		if (failed.status != TaskStatus.failed)
+		child.error = message;
+		child.resultText = message;
+		host_.persistResultText(childTid, message);
+		host_.transitionTaskFrom(childTid,
+			[TaskStatus.pending, TaskStatus.active], TaskStatus.failed,
+			TaskNotificationChange.preserve);
+	}
+
+	string frameChildPrompt(int tid, TaskData* td, TaskTypeDef* typeDef,
+		string prompt, string edgeTemplate, string[string] vars = null)
+	{
+		auto searchPath = host_.promptSearchPath(td.projectPath);
+		auto renderedPrompt = renderPrompt(*typeDef, prompt, searchPath,
+			host_.outputPath(td), edgeTemplate, vars);
+		return prependTaskFraming(renderedPrompt,
+			host_.taskSystemPromptForMessage(tid, typeDef),
+			loadProjectMemory(typeDef, td.repoPath, searchPath));
+	}
+
+	string prepareModeSwitchMessage(int tid, TaskData* td, TaskTypeDef* typeDef,
+		ContinuationDef contDef, string edgeName, string acceptedSwitchMode,
+		out string abortedToolCallCorrection)
+	{
+		auto searchPath = host_.promptSearchPath(td.projectPath);
+		auto prompt = renderContinuationPrompt(contDef,
+			"Continue from where you left off.", searchPath,
+			["result_text": td.resultText, "output_dir": host_.taskDir(td)]);
+		auto message = prependTaskFraming(
+			"`SwitchMode` to `" ~ edgeName ~ "` successful.\n\n" ~ prompt,
+			host_.taskSystemPromptForMessage(tid, typeDef),
+			loadProjectMemory(typeDef, td.repoPath, searchPath));
+		if (acceptedSwitchMode.length > 0)
+			abortedToolCallCorrection = host_.readPromptFile(
+				"prompts/aborted_tool_call_accepted.md", td.projectPath,
+				["tool_name": "SwitchMode", "result": acceptedSwitchMode]);
+		return message;
+	}
+
+	void failContinuation(int tid, string subject, string message)
+	{
+		auto td = requireTask(tid, "Task must exist when continuation fails");
+		if (td.status != TaskStatus.failed)
 		{
-			assert(failed.status == TaskStatus.active,
-				"Continuation submission failed outside an active task");
-			failed.error = error.msg;
-			failed.resultText = error.msg;
-			host_.persistResultText(tid, failed.resultText);
-			host_.transitionTask(tid, TaskStatus.active, TaskStatus.failed,
+			td.error = td.resultText = message;
+			host_.persistResultText(tid, message);
+			host_.transitionTaskFrom(tid,
+				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
+					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
 				TaskNotificationChange.preserve);
-			host_.appendTaskDiagnostic(tid, diagnostic, error.msg);
+			host_.appendTaskDiagnostic(tid, subject, message);
 		}
 		recordChildTerminal(tid);
 	}
@@ -2383,12 +2398,8 @@ private:
 			.byName(contDef.task_type);
 		if (newTypeDef is null)
 		{
-			errorf("executeContinuation: unknown successor type '%s' for tid=%d",
-				contDef.task_type, tid);
-			host_.transitionTaskFrom(tid,
-				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
-				TaskNotificationChange.preserve);
+			failContinuation(tid, "Continuation failed",
+				format!"Unknown successor type '%s'"(contDef.task_type));
 			return;
 		}
 
@@ -2399,6 +2410,16 @@ private:
 
 		if (contDef.keep_context)
 		{
+			string renderedContinuationPrompt, correction;
+			try
+				renderedContinuationPrompt = prepareModeSwitchMessage(tid, td,
+					newTypeDef, contDef, edgeName, acceptedSwitchMode, correction);
+			catch (Exception e)
+			{
+				failContinuation(tid, "Continuation failed", e.msg);
+				return;
+			}
+
 			auto sourceTaskType = td.taskType;
 			auto wasActive = td.status == TaskStatus.active;
 			td.taskType = contDef.task_type;
@@ -2411,18 +2432,6 @@ private:
 					TaskNotificationChange.preserve);
 			host_.emitTaskReload(tid, "continuation", excludedUserUuid);
 
-			auto renderedContinuationPrompt = renderContinuationPrompt(contDef,
-				"Continue from where you left off.",
-				host_.promptSearchPath(td.projectPath),
-				["result_text": resultText,
-					"output_dir": host_.taskDir(td)]);
-			renderedContinuationPrompt = "`SwitchMode` to `" ~ edgeName
-				~ "` successful.\n\n" ~ renderedContinuationPrompt;
-			renderedContinuationPrompt = prependTaskFraming(
-				renderedContinuationPrompt,
-				host_.taskSystemPromptForMessage(tid, newTypeDef),
-				loadProjectMemory(newTypeDef, td.repoPath,
-					host_.promptSearchPath(td.projectPath)));
 			auto modeSwitchMsgSubject = modeSwitchSubject(
 				sourceTaskType, edgeName);
 			auto contMeta = host_.buildKnownSystemMessageMeta(
@@ -2430,15 +2439,10 @@ private:
 				modeSwitchMsgSubject, null, null);
 			Promise!void delegate() beforeSubmit;
 			if (acceptedSwitchMode.length > 0)
-			{
-				auto projectPath = td.projectPath;
-				beforeSubmit = () => host_.correctAbortedToolCall(tid, host_.readPromptFile(
-					"prompts/aborted_tool_call_accepted.md", projectPath,
-					["tool_name": "SwitchMode", "result": acceptedSwitchMode]));
-			}
+				beforeSubmit = () => host_.correctAbortedToolCall(tid, correction);
 			submitInitialTaskMessage(tid, KnownSystemMessageKind.modeSwitch,
 				renderedContinuationPrompt, modeSwitchMsgSubject, contMeta,
-				(Exception e) { failContinuationSubmission(tid, "Continuation failed", e); },
+				(Exception e) { failContinuation(tid, "Continuation failed", e.msg); },
 				() { sendPendingChildAnswerReminder(tid); }, beforeSubmit);
 			if (wasActive)
 				host_.broadcastTaskUpdate(tid);
@@ -2450,15 +2454,9 @@ private:
 			if (contAgent.length == 0
 				|| !host_.isConfiguredAgentName(contAgent))
 			{
-				td.error = format(
+				failContinuation(tid, "Continuation failed", format(
 					"Successor type '%s' resolved agent to '%s' (parent='%s') — not a configured agent",
-					contDef.task_type, contAgent, td.agentName);
-				host_.transitionTaskFrom(tid,
-					[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-						TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
-					TaskNotificationChange.preserve);
-				host_.appendTaskDiagnostic(tid,
-					"Continuation failed", td.error);
+					contDef.task_type, contAgent, td.agentName));
 				return;
 			}
 
@@ -2486,19 +2484,26 @@ private:
 			host_.broadcastTaskUpdate(childTid);
 			host_.broadcastFocusHint(tid, childTid);
 
-			host_.setupWorktreeForEdge(childTid, tid, contDef.worktree);
+			try
+				host_.setupWorktreeForEdge(childTid, tid, contDef.worktree);
+			catch (WorktreePreparationFailure e)
+			{
+				failLaunch(childTid, childTd, e.msg);
+				failContinuation(tid, "Handoff failed", e.msg);
+				return;
+			}
 
-			auto renderedSuccessorPrompt = renderPrompt(*newTypeDef,
-				successorPrompt,
-				host_.promptSearchPath(childTd.projectPath),
-				host_.outputPath(childTd),
-				contDef.prompt_template,
-				["result_text": resultText]);
-			renderedSuccessorPrompt = prependTaskFraming(
-				renderedSuccessorPrompt,
-				host_.taskSystemPromptForMessage(childTid, newTypeDef),
-				loadProjectMemory(newTypeDef, childTd.repoPath,
-					host_.promptSearchPath(childTd.projectPath)));
+			string renderedSuccessorPrompt;
+			try
+				renderedSuccessorPrompt = frameChildPrompt(childTid, childTd,
+					newTypeDef, successorPrompt, contDef.prompt_template,
+					["result_text": resultText]);
+			catch (Exception e)
+			{
+				failLaunch(childTid, childTd, e.msg);
+				failContinuation(tid, "Handoff failed", e.msg);
+				return;
+			}
 			auto handoffMsgSubject = handoffSubject(td.taskType, edgeName);
 			auto handoffMeta = host_.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.handoff,
@@ -2507,7 +2512,7 @@ private:
 				"task_description");
 			submitInitialTaskMessage(childTid, KnownSystemMessageKind.handoff,
 				renderedSuccessorPrompt, handoffMsgSubject, handoffMeta,
-				(Exception e) { failContinuationSubmission(childTid, "Handoff failed", e); });
+				(Exception e) { failContinuation(childTid, "Handoff failed", e.msg); });
 
 			BatchHandle owner;
 			size_t slot;
@@ -3330,7 +3335,6 @@ unittest
 	import ae.utils.statequeue : StateQueue;
 	import cydo.domain.tasks.model : ProcessState;
 	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
-	import std.exception : assertThrown;
 
 	void assertRestart(BatchInvariantFixture f, int[] taskIds, int[] expectedNudges, int[] expectedRetries)
 	{
@@ -3390,8 +3394,8 @@ unittest
 			wait == ParentWait.beforeRegistration ? [1, 3, 4] : [3, 4]);
 	}
 
-	enum HandoffOutcome { started, renderFailure, startFailure }
-	foreach (outcome; [HandoffOutcome.started, HandoffOutcome.renderFailure, HandoffOutcome.startFailure])
+	enum HandoffOutcome { started, startFailure }
+	foreach (outcome; [HandoffOutcome.started, HandoffOutcome.startFailure])
 	{
 		auto f = new BatchInvariantFixture;
 		f.tasks[1].status = TaskStatus.waiting;
@@ -3406,18 +3410,6 @@ unittest
 			assert(f.tasks[successor].status == TaskStatus.active);
 			f.persistence.replaceTaskDepChild(batchId, source, successor);
 		};
-		if (outcome == HandoffOutcome.renderFailure)
-		{
-			b.host_.taskSystemPromptForMessage = (int tid, TaskTypeDef* typeDef) {
-				throw new Exception("successor system prompt unavailable");
-			};
-			assertThrown!Exception(b.spawnContinuation(2));
-			assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [2])]);
-			assert(f.tasks[2].status == TaskStatus.active);
-			assert(f.tasks[3].status == TaskStatus.pending && !b.hasBatchChild(3));
-			continue;
-		}
-
 		if (outcome == HandoffOutcome.startFailure)
 			b.host_.ensureProcessQueueAlive = (int tid) {
 				if (tid == 1)
@@ -7119,4 +7111,198 @@ unittest
 	f.preparedSendGate.fulfill(SubmissionOutcome());
 	drainNextTicks();
 	assert(b.presentedQuestionFor(1) == qid);
+}
+
+version (unittest) private WorkflowToolsBackend restoreContinuationBatch(
+	BatchInvariantFixture f, PendingContinuation continuation)
+{
+	f.tasks[1].status = TaskStatus.waiting;
+	f.tasks[2].taskType = "parent";
+	f.tasks[2].pendingContinuation = new PendingContinuation;
+	*f.tasks[2].pendingContinuation = continuation;
+	f.persistence.addTaskDep(1, 2, 2, 0);
+	auto b = f.makeBackend();
+	b.rebuildWaits();
+	return b;
+}
+
+version (unittest) private void assertContinuationFailureDelivered(
+	BatchInvariantFixture f, string error)
+{
+	import std.algorithm.searching : findSplit;
+
+	assert(f.tasks[2].status == TaskStatus.failed);
+	drainNextTicks();
+	assert(f.sentTids == [1] && f.sentBodies.length == 1);
+	auto opening = f.sentBodies[0].findSplit("<task_results>\n");
+	assert(opening[1].length > 0, f.sentBodies[0]);
+	auto closing = opening[2].findSplit("\n</task_results>");
+	assert(closing[1].length > 0, f.sentBodies[0]);
+	auto results = closing[0].jsonParse!(TaskResult[]);
+	assert(results.length == 1);
+	assert(results[0].tid == 2 && results[0].status == "error");
+	assert(results[0].error.canFind(error), results[0].error);
+	assert(f.persistence.loadTaskDeps().length == 0);
+}
+
+@("SwitchMode prepares prompts, memory and history correction before changing type")
+unittest
+{
+	import cydo.domain.task_types.definition : promptTemplateSource;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+
+	auto root = buildPath(tempDir(), "cydo-switchmode-preparation");
+	mkdirRecurse(buildPath(root, ".cydo"));
+	mkdirRecurse(buildPath(root, "prompts"));
+	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, ".cydo", "memory"), "blocks the memory directory");
+	write(buildPath(root, "prompts", "continuation.md"), "Continue: {{result_text}}");
+	write(buildPath(root, "prompts", "aborted_tool_call_accepted.md"),
+		`{{ read_file("relative.md") }}`);
+
+	enum Failure { prompt, memory, correction }
+	foreach (failure; [Failure.prompt, Failure.memory, Failure.correction])
+	{
+		auto f = new BatchInvariantFixture;
+		f.tasks[2].projectPath = root;
+		auto b = restoreContinuationBatch(f, PendingContinuation(
+			PendingContinuation.Kind.switchMode, "keep", null, "SwitchMode accepted"));
+		f.taskTypes[0].continuations["keep"].prompt_template = failure == Failure.prompt
+			? "prompts/missing.md" : "prompts/continuation.md";
+		f.taskTypes[1].memory = failure == Failure.memory;
+		b.host_.promptSearchPath = (string project) => [root];
+		auto readPrompt = b.host_.readPromptFile;
+		b.host_.readPromptFile = (string path, string project, string[string] vars) {
+			if (path == "prompts/aborted_tool_call_accepted.md")
+				return substituteVars(promptTemplateSource([root], path), vars);
+			return readPrompt(path, project, vars);
+		};
+		int typeWrites;
+		b.host_.persistTaskType = (int tid, string type) { typeWrites++; };
+		b.spawnContinuation(2);
+
+		assert(typeWrites == 0 && f.reloadTid == -1);
+		assert(f.tasks[2].taskType == "parent");
+		final switch (failure)
+		{
+		case Failure.prompt: assertContinuationFailureDelivered(f, "prompts/missing.md"); break;
+		case Failure.memory: assertContinuationFailureDelivered(f, ".cydo/memory"); break;
+		case Failure.correction: assertContinuationFailureDelivered(f, "relative.md"); break;
+		}
+		assert(f.sendCalls == 1);
+	}
+}
+
+@("SwitchMode native rejection fails the task after changing type")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	auto b = restoreContinuationBatch(f, PendingContinuation(
+		PendingContinuation.Kind.switchMode, "keep"));
+	f.sendFailure = "native SwitchMode refusal";
+	b.spawnContinuation(2);
+	drainNextTicks();
+	assert(f.tasks[2].taskType == "child" && f.reloadTid == 2);
+	assertContinuationFailureDelivered(f, f.sendFailure);
+}
+
+@("Handoff prepares the successor before replacing the source slot")
+unittest
+{
+	import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
+	import std.conv : to;
+	import std.exception : collectException;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+
+	auto root = buildPath(tempDir(), "cydo-handoff-preparation");
+	auto repo = buildPath(root, "repo");
+	mkdirRecurse(repo);
+	scope (exit) rmdirRecurse(root);
+	assert(execute(["git", "-C", repo, "init"]).status == 0);
+	assert(execute(["git", "-C", repo, "-c", "user.name=Verifier",
+		"-c", "user.email=verifier@example.org", "commit", "--allow-empty", "-m", "init"]).status == 0);
+
+	enum Failure { systemPrompt, worktree, ownership }
+	foreach (failure; [Failure.systemPrompt, Failure.worktree, Failure.ownership])
+	{
+		auto f = new BatchInvariantFixture;
+		f.tasks[2].projectPath = repo;
+		auto b = restoreContinuationBatch(f, PendingContinuation(
+			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
+		int replacements;
+		b.host_.persistReplaceTaskDepChild = (ulong batchId, int source, int successor) {
+			replacements++;
+			f.persistence.replaceTaskDepChild(batchId, source, successor);
+		};
+		auto ownerError = new Exception("Handoff worktree ownership write failed");
+		if (failure == Failure.systemPrompt)
+			b.host_.taskSystemPromptForMessage = (int tid, TaskTypeDef* type) {
+				assert(tid == 3);
+				throw new Exception("successor system prompt unavailable");
+			};
+		else
+		{
+			auto taskRoot = buildPath(root, failure.to!string);
+			if (failure == Failure.worktree)
+			{
+				auto destination = buildPath(taskRoot, "3", "worktree");
+				mkdirRecurse(destination);
+				write(buildPath(destination, "collision"), "keep");
+			}
+			f.taskTypes[0].continuations["continue"].worktree = WorktreeMode.fork;
+			auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
+				getTask: b.host_.getTask,
+				taskDir: (const TaskData* task) => buildPath(taskRoot, task.tid.to!string),
+				persistWorktreeTid: (int tid, int ownerTid) {
+					assert(failure == Failure.ownership && tid == 3 && ownerTid == 3);
+					throw ownerError;
+				},
+			));
+			b.host_.setupWorktreeForEdge = &allocator.setupForEdge;
+		}
+
+		if (failure == Failure.ownership)
+		{
+			b.host_.onNextTick(() { b.spawnContinuation(2); });
+			assert(collectException(drainNextTicks()) is ownerError);
+			assert(f.tasks[2].status == TaskStatus.active && b.hasBatchChild(2));
+			assert(f.tasks[3].status == TaskStatus.pending && f.sendCalls == 0);
+		}
+		else
+		{
+			b.spawnContinuation(2);
+			assert(f.tasks[3].status == TaskStatus.failed);
+		}
+		assert(replacements == 0 && !b.hasBatchChild(3));
+		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [2])]);
+		if (failure != Failure.ownership)
+			assertContinuationFailureDelivered(f, failure == Failure.systemPrompt
+				? "successor system prompt unavailable" : "already exists");
+	}
+}
+
+@("Unresolvable continuations settle the source slot with the error")
+unittest
+{
+	auto missing = ["missing-source-type", "missing-continuation",
+		"missing-successor-type", "missing-agent"];
+	foreach (i, error; missing)
+	{
+		auto f = new BatchInvariantFixture;
+		auto b = restoreContinuationBatch(f, PendingContinuation(
+			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
+		switch (i)
+		{
+		case 0: f.tasks[2].taskType = error; break;
+		case 1: f.tasks[2].pendingContinuation.key = error; break;
+		case 2: f.taskTypes[0].continuations["continue"].task_type = error; break;
+		case 3: b.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) => error; break;
+		default: assert(false);
+		}
+		b.spawnContinuation(2);
+		assertContinuationFailureDelivered(f, error);
+		assert(f.nextTid == 3 && f.sendCalls == 1);
+	}
 }
