@@ -1088,6 +1088,35 @@ describe("queue history reducer", () => {
     expect(() => reduceMessage(makeState(), merge)).toThrow(/canonical/i);
   });
 
+  it("keeps the provisional enqueue bubble when steering carries a native UUID", () => {
+    const queuedUser = {
+      id: "queued-user",
+      type: "user" as const,
+      content: [{ type: "text" as const, text: "steer the turn" }],
+      uuid: "enqueue-42",
+      pending: true,
+      isProvisional: true,
+    };
+    const state = { ...makeState(), messages: [queuedUser], msgIdCounter: 1 };
+
+    const next = reduceMessage(state, {
+      type: "user_message/consumed",
+      uuid: queuedUser.uuid,
+      native_uuid: "steering-command",
+      consumed_as: "steering",
+    });
+
+    expect(next.messages).toEqual([
+      expect.objectContaining({
+        id: queuedUser.id,
+        uuid: queuedUser.uuid,
+        content: queuedUser.content,
+        isSteering: true,
+        nativeSubmissionUuid: "steering-command",
+      }),
+    ]);
+  });
+
   it("replaces a provisional enqueue bubble with its canonical text and image echo", () => {
     const image = {
       type: "image" as const,

@@ -88,7 +88,8 @@ private TranslatedEvent[] queueConfirmations(const ClaudeQueueOutcome[int] outco
 		import std.conv : to;
 		auto enqueueLine = enqueueUuid["enqueue-".length .. $].to!int;
 		string consumedAs;
-		final switch (outcomes[enqueueLine].kind)
+		auto outcome = outcomes[enqueueLine];
+		final switch (outcome.kind)
 		{
 			case ClaudeQueueOutcomeKind.queued:
 				assert(false, "a queued message records no outcome");
@@ -98,7 +99,9 @@ private TranslatedEvent[] queueConfirmations(const ClaudeQueueOutcome[int] outco
 			case ClaudeQueueOutcomeKind.cancelled: consumedAs = "cancelled"; break;
 		}
 		result ~= TranslatedEvent(toJson(UserMessageConsumedEvent(
-			uuid: enqueueUuid, consumed_as: consumedAs)), null, AbsTime.init, lineNum);
+			uuid: enqueueUuid, consumed_as: consumedAs,
+			native_uuid: outcome.kind == ClaudeQueueOutcomeKind.steering ? outcome.nativeUuid : null)),
+			null, AbsTime.init, lineNum);
 	}
 	return result;
 }
@@ -1985,6 +1988,8 @@ unittest
 			sawRemoved = true;
 		if (confirmation.uuid == "enqueue-11" && confirmation.consumed_as == "steering")
 		{
+			assert(confirmation.native_uuid == "10000000-0000-4000-8000-000000000010",
+				"absorbed steering confirmation must carry the command UUID");
 			sawAbsorbed = true;
 		}
 		if (confirmation.uuid == "enqueue-12" && confirmation.consumed_as == "cancelled")
@@ -3052,7 +3057,7 @@ unittest
 		~ `"content":"reply with text 1","reason":"absorbed_mid_turn","commandUuid":"` ~ capturedCommandUuid
 		~ `","deliveryId":"042615af-f47a-4ee2-82fc-c9950b5e0fd7"}`;
 	check("byte-identical absorbed remove repeat confirms steering once",
-		[capturedEnqueue, capturedRemove, capturedRemove], null, null, "steering");
+		[capturedEnqueue, capturedRemove, capturedRemove], capturedCommandUuid, null, "steering");
 	check("byte-distinct absorbed remove reuses command UUID",
 		[capturedEnqueue, capturedRemove, "{ " ~ capturedRemove[1 .. $]], null, "[line 3, field content]", null);
 

@@ -1258,7 +1258,7 @@ function reduceUserMessageMerged(
 /// returns its text to the composer.
 ///
 /// When the confirmation targets a provisional enqueue-emitted bubble
-/// (identity "enqueue-N") and names a distinct native identity, the canonical
+/// (identity "enqueue-N") consumed as a turn opener with a distinct native identity, the canonical
 /// echo message follows in the same stream — drop the provisional bubble.
 /// Otherwise upgrade the bubble in place: clear the pending presentation and
 /// apply the consumption classification.
@@ -1277,15 +1277,13 @@ function reduceUserMessageConsumed(
 
   const target = s.messages[idx]!;
   const canonicalFollows =
+    event.consumed_as === "turn_start" &&
     event.native_uuid &&
     event.native_uuid !== event.uuid &&
     target.uuid?.startsWith("enqueue-");
   const t = b.object(s);
   t.messages = b.array(t.messages);
-  if (
-    event.consumed_as === "cancelled" ||
-    (canonicalFollows && event.consumed_as !== "removed")
-  ) {
+  if (event.consumed_as === "cancelled" || canonicalFollows) {
     t.messages.splice(idx, 1);
     return t;
   }
@@ -1301,8 +1299,10 @@ function reduceUserMessageConsumed(
       upgraded.expectedNativeUuid = undefined;
     }
   }
-  if (event.consumed_as === "steering") upgraded.isSteering = true;
-  else if (event.consumed_as === "removed") upgraded.removed = true;
+  if (event.consumed_as === "steering") {
+    upgraded.isSteering = true;
+    upgraded.nativeSubmissionUuid = event.native_uuid;
+  } else if (event.consumed_as === "removed") upgraded.removed = true;
   return t;
 }
 
