@@ -769,6 +769,7 @@ function OrdinaryInputBox({
         ref={textareaRef}
         class="text-input input-textarea"
         value={text}
+        aria-busy={Boolean(inputDraft)}
         onInput={(event) => {
           handleChange((event.target as HTMLTextAreaElement).value);
         }}
