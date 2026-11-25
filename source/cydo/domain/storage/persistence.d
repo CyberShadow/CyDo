@@ -186,6 +186,13 @@ struct Persistence
 			"DELETE FROM session_meta_cache WHERE driver IN ('codex', 'copilot');",
 			// Migration 26: creator of an independent user task.
 			"ALTER TABLE tasks ADD COLUMN creator_tid INTEGER NOT NULL DEFAULT 0;",
+			// Migration 27: persistent browser authentication sessions.
+			"CREATE TABLE auth_sessions (" ~
+			"token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, " ~
+			"auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), " ~
+			"created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL);",
+			// Migration 28: preserve existing persistent cookies.
+			"ALTER TABLE auth_sessions ADD COLUMN persistent INTEGER NOT NULL DEFAULT 1;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -696,7 +703,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 27);
+	assert(userVersion == 29);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -804,7 +811,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 27);
+	assert(userVersion == 29);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -829,6 +836,7 @@ unittest
 			"('claude', '/profiles/one', 'same-id', 3, '/workspace', 'Claude session', 1);"
 		);
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
+		legacy.db.db.exec("DROP TABLE auth_sessions;");
 		legacy.db.db.exec("PRAGMA user_version = 25;");
 	}
 
@@ -836,7 +844,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 27);
+	assert(userVersion == 29);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
 }
@@ -862,6 +870,7 @@ unittest
 		old.db.db.exec("DROP TABLE questions;");
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN batch_id;");
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN ordinal;");
+		old.db.db.exec("DROP TABLE auth_sessions;");
 		old.db.db.exec("PRAGMA user_version = 23;");
 	}
 	auto upgraded = Persistence(path);
@@ -923,6 +932,7 @@ unittest
 		auto legacy = Persistence(dbPath);
 		tid = legacy.createTask("workspace", "project");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
+		legacy.db.db.exec("DROP TABLE auth_sessions;");
 		legacy.db.db.exec("PRAGMA user_version = 26;");
 	}
 
@@ -930,7 +940,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 27);
+	assert(userVersion == 29);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1008,4 +1018,28 @@ unittest
 	auto row = persistence.loadTasks()[0];
 	assert(row.tid == tid);
 	assert(row.createdAt != 0 && row.lastActive == row.createdAt);
+}
+
+unittest // Existing sessions used persistent cookies before the flag became configurable.
+{
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto path = buildPath(tempDir(), "cydo-auth-migration-" ~ randomUUID().toString() ~ ".sqlite");
+	scope (exit) remove(path);
+	{
+		auto legacy = Database(path);
+		legacy.db.exec("CREATE TABLE auth_sessions ("
+			~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
+			~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
+			~ "created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL);");
+		legacy.db.exec("INSERT INTO auth_sessions VALUES ('legacy', 'epoch', 'password', 100, 200);");
+		legacy.db.exec("PRAGMA user_version = 28;");
+	}
+	auto migrated = Persistence(path);
+	int[] flags;
+	foreach (int persistent; migrated.db.stmt!"SELECT persistent FROM auth_sessions".iterate())
+		flags ~= persistent;
+	assert(flags == [1]);
 }
