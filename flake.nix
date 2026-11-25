@@ -479,9 +479,6 @@ EOF
             HTTPS_PROXY = "";
             NODE_TLS_REJECT_UNAUTHORIZED = "";
 
-            CYDO_AUTH_USER = "user";
-            CYDO_AUTH_PASS = "screenshot";
-
             MOCK_SUGGESTIONS = ''["investigate the write latency regression", "add rate limiting to the websocket handler", "run the full test suite"]'';
 
             buildPhase = let
@@ -601,10 +598,11 @@ EOF
 
               # ── Phase 1: Start CyDo to create DB schema ───────────────
               cd /tmp/ws/open-source/cydo
+              printf screenshot | ${cydo}/bin/cydo passwd
               CYDO_LISTEN_PORT=3950 ${cydo}/bin/cydo &
               CYDO_PID=$!
               for i in $(seq 1 30); do
-                if curl -sf http://user:screenshot@127.0.0.1:3950/ >/dev/null 2>&1; then break; fi
+                if curl -sf http://127.0.0.1:3950/auth/login >/dev/null 2>&1; then break; fi
                 sleep 1
               done
               kill $CYDO_PID
@@ -618,17 +616,23 @@ EOF
               CYDO_LISTEN_PORT=3950 ${cydo}/bin/cydo &
               CYDO_PID=$!
               for i in $(seq 1 30); do
-                if curl -sf http://user:screenshot@127.0.0.1:3950/ >/dev/null 2>&1; then break; fi
+                if curl -sf http://127.0.0.1:3950/auth/login >/dev/null 2>&1; then break; fi
                 sleep 1
               done
               # Give time for alive/waiting/active tasks to resume
               sleep 5
 
+              curl -fsS -c /tmp/cydo-screenshot-cookies \
+                -H 'Origin: http://127.0.0.1:3950' --data 'password=screenshot' \
+                http://127.0.0.1:3950/auth/login
+              CYDO_SCREENSHOT_COOKIE=$(awk '$6 ~ /^cydo-session-/ { print $6 "=" $7 }' /tmp/cydo-screenshot-cookies)
+              test -n "$CYDO_SCREENSHOT_COOKIE"
+
               # Send "stall session" to waiting chain tasks via WebSocket.
               # This makes their claude processes call the mock API, which stalls,
               # setting isProcessing=true — required for the "waiting" sidebar icon.
               printf '%s\n%s\n%s\n%s\n' '{"type":"message","tid":1658,"content":[{"type":"text","text":"stall session"}]}' '{"type":"message","tid":1676,"content":[{"type":"text","text":"stall session"}]}' '{"type":"message","tid":1677,"content":[{"type":"text","text":"stall session"}]}' '{"type":"message","tid":1700,"content":[{"type":"text","text":"stall session"}]}' \
-                | ${pkgs.websocat}/bin/websocat -n ws://user:screenshot@127.0.0.1:3950/ws &
+                | ${pkgs.websocat}/bin/websocat -n -H "Cookie: $CYDO_SCREENSHOT_COOKIE" ws://127.0.0.1:3950/ws &
               WSCAT_PID=$!
               # Wait for the stall to take effect (API calls reach mock, isProcessing=true)
               sleep 3
@@ -804,8 +808,6 @@ EOF
 
             # Fixed port env vars — fixtures inherit these
             CYDO_LISTEN_PORT = "3940";
-            CYDO_AUTH_USER = "";
-            CYDO_AUTH_PASS = "";
 
             buildPhase = runInTmpfsNs pkgs ''
               mkdir -p /tmp/playwright-home
@@ -1115,6 +1117,7 @@ EOF
 
             CYDO_TEST_PACKAGED_TASK_TYPES = "${./defs}/task-types.yaml";
             CYDO_TEST_TASK_TYPE_ICON_SOURCE = "${./web/src/components/TaskTypeIcon.tsx}";
+            CYDO_TEST_PWA_MANIFEST = "${./web/public/manifest.json}";
 
             # Provide git identity so worktree unit tests can create commits.
             GIT_AUTHOR_NAME = "CyDo Test";

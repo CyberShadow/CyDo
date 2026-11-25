@@ -217,6 +217,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
       cwd: workDir,
       env: {
         ...process.env,
+        CYDO_AUTH: "disabled",
         HOME: workerHome,
         CODEX_HOME: sharedHome,
         CYDO_CODEX_BIN: wrapperPath,
@@ -393,6 +394,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
       cwd: workDir,
       env: {
         ...process.env,
+        CYDO_AUTH: "disabled",
         HOME: workerHome,
         CODEX_HOME: codexHome,
         CYDO_CODEX_BIN: wrapperPath,

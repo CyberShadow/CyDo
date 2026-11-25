@@ -871,6 +871,16 @@ workspaces: {}
 #     order: oldest_first
 #     sort: creation
 
+## auth.session_lifetime
+## Purpose: Sets how long an unused sign-in remains valid. Changes apply
+##   to existing sessions when CyDo reloads the config.
+## Type: Duration in whole seconds, greater than one hour and at most
+##   400 days. Activity is recorded at most hourly, and browsers cap
+##   persistent cookies at 400 days.
+## Default: 7 days.
+# auth:
+#   session_lifetime: {days: 7}
+
 ## disk_cleanup_threshold_bytes
 ## Purpose: Sets the threshold for a task's disk cleanup request.
 ## Type: Positive integer number of bytes.
@@ -903,5 +913,7 @@ workspaces: {}
 #   sidebar:
 #     order: oldest_first
 #     sort: creation
+# auth:
+#   session_lifetime: {days: 7}
 # disk_cleanup_threshold_bytes: 10485760
 ## cydo-init: complete-example end

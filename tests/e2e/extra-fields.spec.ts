@@ -36,6 +36,7 @@ const test = base.extend<{ agentType: string }, WorkerFixtures>({
         cwd: workDir,
         env: {
           ...process.env,
+          CYDO_AUTH: "disabled",
           CYDO_CLAUDE_BIN: wrapperPath,
           CYDO_REAL_CLAUDE_BIN: "claude",
           XDG_DATA_HOME: `${workDir}/data`,

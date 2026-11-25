@@ -18,8 +18,8 @@ struct ServerEnvironment
 {
 	string tlsCert;
 	string tlsKey;
-	string authUser;
-	string authPass;
+	string authMode;
+	bool legacyAuthVariablesSet;
 	string listenSocket;
 	string listenAddress;
 	string listenPort;
@@ -36,11 +36,13 @@ ServerEnvironment consumeServerEnvironment()
 		return value;
 	}
 
+	auto legacyUser = take("CYDO_AUTH_USER");
+	auto legacyPassword = take("CYDO_AUTH_PASS");
 	return ServerEnvironment(
 		tlsCert: take("CYDO_TLS_CERT"),
 		tlsKey: take("CYDO_TLS_KEY"),
-		authUser: take("CYDO_AUTH_USER"),
-		authPass: take("CYDO_AUTH_PASS"),
+		authMode: take("CYDO_AUTH"),
+		legacyAuthVariablesSet: legacyUser !is null || legacyPassword !is null,
 		listenSocket: take("CYDO_LISTEN_SOCKET"),
 		listenAddress: take("CYDO_LISTEN_ADDRESS"),
 		listenPort: take("CYDO_LISTEN_PORT"),
@@ -53,6 +55,7 @@ unittest
 
 	environment["CYDO_AUTH_USER"] = "alice";
 	environment["CYDO_AUTH_PASS"] = "";
+	environment["CYDO_AUTH"] = "disabled";
 	environment["CYDO_LISTEN_PORT"] = "4000";
 	environment.remove("CYDO_TLS_CERT");
 	environment.remove("CYDO_TLS_KEY");
@@ -60,8 +63,8 @@ unittest
 	environment.remove("CYDO_LISTEN_ADDRESS");
 
 	auto serverEnv = consumeServerEnvironment();
-	assert(serverEnv.authUser == "alice");
-	assert(serverEnv.authPass !is null && serverEnv.authPass.length == 0);
+	assert(serverEnv.legacyAuthVariablesSet);
+	assert(serverEnv.authMode == "disabled");
 	assert(serverEnv.listenPort == "4000");
 	assert(serverEnv.tlsCert is null);
 	assert(serverEnv.tlsKey is null);
@@ -69,7 +72,7 @@ unittest
 	assert(serverEnv.listenAddress is null);
 
 	// Nothing consumed remains visible to the backend or to its children.
-	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_LISTEN_PORT"])
+	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_AUTH", "CYDO_LISTEN_PORT"])
 	{
 		assert(name !in environment, name);
 		assert(execute(["sh", "-c", "printf %s \"${" ~ name ~ "+set}\""]).output == "", name);

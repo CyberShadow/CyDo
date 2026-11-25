@@ -331,6 +331,7 @@ type TestFixtures = {
   };
   backendEnv: Record<string, string>;
   cydoConfig: string | undefined;
+  auth: { mode: "disabled" } | { mode: "locked" } | { mode: "password"; password: string };
 };
 
 /**
@@ -345,8 +346,9 @@ type TestFixtures = {
 export const test = base.extend<TestFixtures>({
   backendEnv: [{}, { option: true }],
   cydoConfig: [undefined, { option: true }],
+  auth: [{ mode: "disabled" }, { option: true }],
 
-  backend: async ({ backendEnv, cydoConfig }, use, testInfo: TestInfo) => {
+  backend: async ({ backendEnv, auth, cydoConfig }, use, testInfo: TestInfo) => {
     const workDir = "/tmp/cydo-backend";
     mkdirSync(`${workDir}/data`, { recursive: true });
     symlinkSync("/tmp/cydo-test-workspace/defs", `${workDir}/defs`);
@@ -355,16 +357,22 @@ export const test = base.extend<TestFixtures>({
       writeTestConfig("/tmp/playwright-home/.config/cydo/config.yaml", cydoConfig);
     }
 
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...backendEnv,
+      XDG_DATA_HOME: `${workDir}/data`,
+    };
+    const cydo = process.env.CYDO_BIN!;
+    if (auth.mode === "disabled") env.CYDO_AUTH = "disabled";
+    if (auth.mode === "password")
+      execFileSync(cydo, ["passwd"], { cwd: workDir, env, input: `${auth.password}\n` });
+
     const baseURL = "http://localhost:3940";
     const start = async () => {
-      const proc = spawn(process.env.CYDO_BIN!, [], {
+      const proc = spawn(cydo, [], {
         detached: true,
         cwd: workDir,
-        env: {
-          ...process.env,
-          ...backendEnv,
-          XDG_DATA_HOME: `${workDir}/data`,
-        },
+        env,
         stdio: ["ignore", "inherit", "inherit"],
       });
 

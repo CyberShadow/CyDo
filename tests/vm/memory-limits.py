@@ -2,6 +2,8 @@ import json
 import re
 import shlex
 
+password = "vm-test-password"
+
 start_all()
 machine.wait_for_unit("user@1000.service")
 machine.wait_for_unit("mock-api.service")
@@ -29,7 +31,7 @@ def properties(unit, *names):
 
 def client(*args):
     return json.loads(value(alice(shlex.join([
-        "python3", "/etc/cydo-vm/cydo-client.py", *map(str, args)
+        "python3", "/etc/cydo-vm/cydo-client.py", "--password", password, *map(str, args)
     ]))))
 
 
@@ -121,6 +123,7 @@ git -c user.name=Test -c user.email=test@test commit -q --allow-empty -m init
 """))
 
 listen_log = "CyDo server listening on"
+machine.succeed(alice(f"printf '%s\\n' {shlex.quote(password)} | cydo passwd"))
 
 with subtest("user service and instance slice"):
     assert value("loginctl show-user alice -p Linger") == "Linger=yes"

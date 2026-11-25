@@ -48,6 +48,7 @@ function spawnBackend(workDir: string): ChildProcess {
     cwd: workDir,
     env: {
       ...process.env,
+      CYDO_AUTH: "disabled",
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],

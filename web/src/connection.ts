@@ -56,6 +56,7 @@ export class Connection {
     | null = null;
   onAgentAck: ((tid: number, nonce: string) => void) | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
+  onSessionEnded: (() => void) | null = null;
   onStatusChange: ((connected: boolean) => void) | null = null;
   onClientError: ((message: string) => void) | null = null;
 
@@ -93,7 +94,7 @@ export class Connection {
     let secondAnimationFrame: number | null = null;
     let acceptingRawFrames = true;
     const isCurrent = () =>
-      this.socketGeneration === generation && this.ws === ws;
+      !this.disposed && this.socketGeneration === generation && this.ws === ws;
     const canDispatchRawFrames = () => acceptingRawFrames && isCurrent();
     const cancelGateFrames = () => {
       if (firstAnimationFrame !== null) {
@@ -261,11 +262,16 @@ export class Connection {
       this.onStatusChange?.(true);
     };
 
-    ws.onclose = () => {
+    ws.onclose = async () => {
       teardownRawFrameGate();
       if (!isCurrent()) return;
       this.onStatusChange?.(false);
-      this.scheduleReconnect();
+      const status = await fetch("/auth/status", { cache: "no-store" })
+        .then((response) => response.status)
+        .catch(() => null);
+      if (!isCurrent()) return;
+      if (status === 401) this.onSessionEnded?.();
+      else this.scheduleReconnect();
     };
 
     ws.onerror = () => {

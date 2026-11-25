@@ -26,14 +26,18 @@ private typeof(execute(["true"])) runCydo(string[] arguments)
 	return execute(command);
 }
 
-private typeof(execute(["true"])) runCydoWithoutAuth(string listenAddress)
+private string[string] startupEnvironment()
 {
 	auto env = environment.toAA();
-	env["CYDO_AUTH_PASS"] = "";
-	env["CYDO_LISTEN_ADDRESS"] = listenAddress;
-	env.remove("CYDO_AUTH_USER");
-	env.remove("CYDO_LISTEN_SOCKET");
-	return execute(["timeout", "30", "bash", "-c", "exec \"$1\" 2>&1", "cydo", cydoCli()],
+	foreach (name; ["CYDO_AUTH", "CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_LISTEN_SOCKET",
+		"CYDO_LISTEN_ADDRESS", "CYDO_LISTEN_PORT", "CYDO_TLS_CERT", "CYDO_TLS_KEY"])
+		env.remove(name);
+	return env;
+}
+
+private typeof(execute(["true"])) runCydoServer(string[string] env)
+{
+	return execute(["timeout", "30", "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cydoCli()],
 		env, Config.newEnv);
 }
 
@@ -91,10 +95,13 @@ unittest // The server refuses unauthenticated non-loopback TCP binds before ope
 	{
 		withInitCliFixture("cydo-main-unauthenticated-bind", (string root)
 		{
-			auto result = runCydoWithoutAuth(address);
+			auto env = startupEnvironment();
+			env["CYDO_AUTH"] = "disabled";
+			env["CYDO_LISTEN_ADDRESS"] = address;
+			auto result = runCydoServer(env);
 			assert(result.status != 0 && result.status != 124, result.output);
 			assert(result.output.canFind("CYDO_LISTEN_ADDRESS is '" ~ address ~ "'")
-				&& result.output.canFind("CYDO_AUTH_PASS"), result.output);
+				&& result.output.canFind("CYDO_AUTH=disabled") && result.output.canFind("cydo passwd"), result.output);
 			assert(!exists(buildPath(root, "data-home", "cydo", "cydo.db")), result.output);
 		});
 	}
@@ -102,9 +109,7 @@ unittest // The server refuses unauthenticated non-loopback TCP binds before ope
 
 private void assertServerRejectsConfig(string diagnostic)
 {
-	// A password gets the server past its listen-address checks to config loading.
-	auto result = execute(["bash", "-c", "exec timeout -k 5 30 \"$1\" server 2>&1",
-		"cydo", cydoCli()], ["CYDO_AUTH_PASS": "test-password"]);
+	auto result = runCydoServer(startupEnvironment());
 	assert(result.status != 0 && result.status != 124 && result.status != 137, result.output);
 	assert(result.output.canFind(configPath() ~ ": " ~ diagnostic ~ ":"), result.output);
 	assert(!exists(buildPath(environment["XDG_DATA_HOME"], "cydo", "cydo.db")));
@@ -145,6 +150,66 @@ unittest // A config that exists without read permission also aborts startup.
 		assert(chmod(path.toStringz(), 0) == 0);
 		assertServerRejectsConfig("cannot be read");
 	});
+}
+
+unittest // Startup rejects legacy auth variables, including empty values.
+{
+	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS"])
+		foreach (value; ["", "x"])
+			withInitCliFixture("cydo-main-legacy-auth", (string root) {
+				auto env = startupEnvironment();
+				env[name] = value;
+				auto result = runCydoServer(env);
+				assert(result.status != 0 && result.status != 124, result.output);
+				assert(result.output.canFind(name) && result.output.canFind("cydo passwd")
+					&& result.output.canFind("CYDO_AUTH=disabled"), result.output);
+				assert(!exists(buildPath(root, "data-home", "cydo", "cydo.db")), result.output);
+			});
+}
+
+unittest // Only the documented authentication opt-out is accepted.
+{
+	withInitCliFixture("cydo-main-invalid-auth", (string root) {
+		auto env = startupEnvironment();
+		env["CYDO_AUTH"] = "yes";
+		auto result = runCydoServer(env);
+		assert(result.status != 0 && result.status != 124, result.output);
+		assert(result.output.canFind("Invalid CYDO_AUTH value 'yes'"), result.output);
+	});
+}
+
+unittest // A Unix listener starts without any extra authentication settings.
+{
+	import std.file : symlink;
+	import std.path : absolutePath;
+
+	auto defs = absolutePath(environment.get("CYDO_TEST_DEFS", "defs"));
+	foreach (disabled; [false, true])
+		withInitCliFixture("cydo-main-unix-auth", (string root) {
+			import std.file : write;
+			import cydo.runtime.config.paths : configDir;
+
+			symlink(defs, "defs");
+			mkdirRecurse(configDir());
+			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
+			auto env = startupEnvironment();
+			env["CYDO_LISTEN_SOCKET"] = "http.sock";
+			if (disabled)
+				env["CYDO_AUTH"] = "disabled";
+			enum waitForSocket = `
+				"$1" server 2>&1 &
+				pid=$!
+				trap 'kill "$pid" 2>/dev/null; wait "$pid"' EXIT
+				until [ -S http.sock ]; do
+					kill -0 "$pid" 2>/dev/null || exit 1
+					sleep 0.05
+				done
+			`;
+			auto result = execute(["timeout", "30", "bash", "-c", waitForSocket, "cydo", cydoCli()],
+				env, Config.newEnv);
+			assert(result.status == 0, result.output);
+			assert(result.output.canFind("No password is set") == !disabled, result.output);
+		});
 }
 
 unittest // Actual Program/FunOpt root help documents init.

@@ -29,8 +29,6 @@ pkgs.testers.runNixOSTest {
         COPILOT_MODEL = "";
         HTTPS_PROXY = "";
         NODE_TLS_REJECT_UNAUTHORIZED = "";
-        CYDO_AUTH_USER = "";
-        CYDO_AUTH_PASS = "";
         CYDO_LISTEN_PORT = "3940";
       };
       envArgs = pkgs.lib.mapAttrsToList (name: value: "${name}=${value}") cydoEnv;

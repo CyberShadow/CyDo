@@ -715,6 +715,7 @@ function spawnCodexProfiledBackend(
     cwd: workDir,
     env: {
       ...process.env,
+      CYDO_AUTH: "disabled",
       HOME: workerHome,
       CODEX_HOME: backendProfileA,
       XDG_DATA_HOME: `${workDir}/data`,

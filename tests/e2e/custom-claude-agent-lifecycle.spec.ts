@@ -297,6 +297,7 @@ function spawnProfiledBackend(
     cwd: workDir,
     env: {
       ...process.env,
+      CYDO_AUTH: "disabled",
       HOME: workerHome,
       CLAUDE_CONFIG_DIR: backendProfileA,
       XDG_DATA_HOME: `${workDir}/data`,

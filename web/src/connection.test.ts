@@ -28,7 +28,7 @@ class MockWebSocket {
   }
 
   emitClose() {
-    this.onclose?.call(this as unknown as WebSocket, {} as CloseEvent);
+    return this.onclose?.call(this as unknown as WebSocket, {} as CloseEvent);
   }
 
   emitError() {
@@ -111,6 +111,7 @@ describe("Connection client behavior", () => {
     animationFrames.reset();
     visibilityListeners.clear();
     pageHidden = false;
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 204 }));
     vi.stubGlobal("location", { protocol: "http:", host: "localhost:3940" });
     vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
     vi.stubGlobal("document", {
@@ -133,6 +134,48 @@ describe("Connection client behavior", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("reports an ended session once and stops reconnecting after a 401 probe", async () => {
+    vi.useFakeTimers();
+    const probe = vi.fn().mockResolvedValue({ status: 401 });
+    vi.stubGlobal("fetch", probe);
+    const conn = new Connection();
+    const onSessionEnded = vi.fn();
+    conn.onSessionEnded = onSessionEnded;
+
+    conn.connect();
+    await MockWebSocket.instances[0]!.emitClose();
+
+    expect(probe).toHaveBeenCalledExactlyOnceWith("/auth/status", {
+      cache: "no-store",
+    });
+    expect(onSessionEnded).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it.each([
+    ["a 204 probe", () => Promise.resolve({ status: 204 })],
+    ["a failed probe", () => Promise.reject(new TypeError("offline"))],
+  ])("reconnects after %s", async (_description, probe) => {
+    vi.useFakeTimers();
+    const fetchProbe = vi.fn(probe);
+    vi.stubGlobal("fetch", fetchProbe);
+    const conn = new Connection();
+    const onSessionEnded = vi.fn();
+    conn.onSessionEnded = onSessionEnded;
+
+    conn.connect();
+    await MockWebSocket.instances[0]!.emitClose();
+    expect(fetchProbe).toHaveBeenCalledExactlyOnceWith("/auth/status", {
+      cache: "no-store",
+    });
+    expect(MockWebSocket.instances).toHaveLength(1);
+    await vi.runOnlyPendingTimersAsync();
+
+    expect(onSessionEnded).not.toHaveBeenCalled();
+    expect(MockWebSocket.instances).toHaveLength(2);
   });
 
   it("reports invalid JSON payloads through onClientError", () => {
@@ -335,7 +378,7 @@ describe("Connection client behavior", () => {
       ]);
     });
 
-    it("drops queued frames and stale release callbacks after close and reconnect", () => {
+    it("drops queued frames and stale release callbacks after close and reconnect", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const conn = new Connection();
       const received: string[] = [];
@@ -354,7 +397,7 @@ describe("Connection client behavior", () => {
       animationFrames.runNext();
       const staleRelease = animationFrames.pendingIds()[0]!;
       firstSocket.emitMessage(taskEvent(1));
-      firstSocket.emitClose();
+      await firstSocket.emitClose();
 
       expect(animationFrames.cancelled).toContain(staleRelease);
 

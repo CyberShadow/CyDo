@@ -245,9 +245,8 @@ class App
 	private SubmissionIntake submissionIntake;
 	// JSONL file tracking state
 	private JsonlTracker jsonlTracker;
-	// HTTP basic auth credentials (from environment)
-	private string authUser;
-	private string authPass;
+	// HTTP authentication mode
+	private bool authEnabled;
 	// Active notices keyed by notice ID
 	private Notice[string] activeNotices;
 	private ClaudeUsageService claudeUsageService;
@@ -289,50 +288,36 @@ class App
 		initLogger();
 		applyConfiguredLogLevel("info");
 
-		import core.sys.posix.unistd : isatty, STDERR_FILENO;
+		import cydo.auth.credential : loadCredential, PasswordCredential;
+		import cydo.web.auth_http : AuthGate;
 
-		auto userEnv = serverEnv.authUser;
-		auto passEnv = serverEnv.authPass;
-		bool generatedCredentials;
+		if (serverEnv.legacyAuthVariablesSet)
+			fatalf("CYDO_AUTH_USER/CYDO_AUTH_PASS are no longer supported: CyDo now uses a "
+				~ "login page with server-side sessions. Set a password with cydo passwd "
+				~ "(or log in locally via cydo open); to disable authentication set CYDO_AUTH=disabled.");
+		if (serverEnv.authMode !is null && serverEnv.authMode != "disabled")
+			fatalf("Invalid CYDO_AUTH value '%s'. Use CYDO_AUTH=disabled or unset CYDO_AUTH.", serverEnv.authMode);
+		authEnabled = serverEnv.authMode is null;
 
-		if (passEnv is null)
+		auto listenAddrEnv = serverEnv.listenAddress is null ? "localhost" : serverEnv.listenAddress;
+		if (!authEnabled && serverEnv.listenSocket is null && !isLoopbackListenAddress(listenAddrEnv))
+			fatalf("Authentication is disabled (CYDO_AUTH=disabled) but CYDO_LISTEN_ADDRESS is '%s'. "
+				~ "Without authentication CyDo only listens on localhost, 127.0.0.1 or ::1. "
+				~ "Set a password with cydo passwd and unset CYDO_AUTH, or set CYDO_LISTEN_ADDRESS to a loopback address.",
+				listenAddrEnv);
+
+		Nullable!PasswordCredential credential;
+		if (authEnabled)
 		{
-			if (!isatty(STDERR_FILENO))
-			{
-				fatalf("CYDO_AUTH_PASS not set and stderr is not a TTY — cannot safely communicate generated password. " ~
-					"Set CYDO_AUTH_PASS explicitly, or set CYDO_AUTH_PASS='' to disable authentication.");
-			}
-			import std.random : Random, unpredictableSeed, uniform;
-			auto rng = Random(unpredictableSeed);
-			enum chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-			char[16] buf;
-			foreach (ref c; buf)
-				c = chars[uniform(0, chars.length, rng)];
-			authPass = buf[].idup;
-			generatedCredentials = true;
+			credential = loadCredential();
+			if (credential.isNull)
+				warningf("No password is set. Run cydo passwd on the server, then restart to apply it.");
 		}
 		else
-			authPass = passEnv;
-
-		authUser = userEnv is null ? (authPass.length > 0 ? "user" : "") : userEnv;
-		if (userEnv is null && generatedCredentials)
-			warningf("CYDO_AUTH_USER not set — defaulting to 'user'.");
-
-		if (authUser.length == 0 && authPass.length == 0)
 			setNotice("auth_disabled", Nullable!Notice(Notice(NoticeLevel.warning,
 				"Authentication is disabled.",
 				"Any local user or process that can reach the server can view and control all sessions.",
-				"Set CYDO_AUTH_PASS to enable authentication.")));
-
-		auto listenAddrEnv = serverEnv.listenAddress is null ? "localhost" : serverEnv.listenAddress;
-		if (authUser.length == 0 && authPass.length == 0 && serverEnv.listenSocket is null)
-		{
-			if (!isLoopbackListenAddress(listenAddrEnv))
-				fatalf("Authentication is disabled (CYDO_AUTH_PASS is empty) but CYDO_LISTEN_ADDRESS is '%s'. " ~
-					"Without authentication CyDo only listens on localhost, 127.0.0.1 or ::1. " ~
-					"Set CYDO_AUTH_PASS to enable authentication, or set CYDO_LISTEN_ADDRESS to a loopback address.",
-					listenAddrEnv);
-		}
+				"Unset CYDO_AUTH and run cydo passwd to enable authentication.")));
 
 		config = loadRuntimeConfig();
 		configureHeicConverter();
@@ -375,6 +360,8 @@ class App
 			import cydo.runtime.launch.sandbox : runtimeDir;
 			createPidFile("cydo.pid", runtimeDir());
 		}
+		auto auth = new AuthGate(authEnabled, &persistence, credential,
+			lifetime: () => config.auth.lifetimeSeconds());
 		persistence.normalizeProjectPaths(&bestEffortProjectPathIdentity);
 		taskDirTemplate = config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate;
 		applyConfiguredLogLevel(config.log_level);
@@ -406,6 +393,7 @@ class App
 					workflowTools.onToolCallDelivered(callerTid, result);
 				},
 			),
+			auth,
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			tryGetTask: &tryGetArchiveTask,
@@ -1044,7 +1032,6 @@ class App
 
 		auto sslCert = serverEnv.tlsCert;
 		auto sslKey = serverEnv.tlsKey;
-		transport.setAuthCredentials(authUser, authPass);
 		transport.startHttpServer(sslCert, sslKey);
 		auto server = transport.server;
 
@@ -1073,13 +1060,7 @@ class App
 			auto port = server.listen(listenPort, listenAddr);
 			auto proto = sslCert ? "https" : "http";
 			auto addrStr = listenAddr ? listenAddr : "*";
-			if (generatedCredentials)
-			{
-				warningf("Generated random credentials for this session. Set CYDO_AUTH_PASS='' to disable authentication.");
-				infof("CyDo server listening on %s://%s:%s@%s:%d", proto, authUser, authPass, addrStr, port);
-			}
-			else
-				infof("CyDo server listening on %s://%s:%d", proto, addrStr, port);
+			infof("CyDo server listening on %s://%s:%d", proto, addrStr, port);
 		}
 	}
 
@@ -1115,6 +1096,7 @@ class App
 		auto server = transport is null ? null : transport.server;
 		if (server)
 		{
+			transport.stopAuthSweep();
 			server.close();
 			// server.close() only disconnects idle connections; force-close any
 			// remaining active ones (e.g. in-flight HTTP requests) so the event
@@ -1175,7 +1157,7 @@ class App
 		foreach (packet; taskListPackets)
 			ws.send(Data(packet.representation));
 		ws.send(Data(buildServerStatus(
-			authUser.length > 0 || authPass.length > 0,
+			authEnabled,
 			config.dev_mode,
 			webDistDir,
 			config.ui,
@@ -4075,10 +4057,13 @@ class App
 		}
 
 		auto jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
+		const authLifetimeChanged = candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds();
 		config = candidate;
 		if (jailChanged)
 			configureHeicConverter();
 		agentScopeHost_ = candidateHost;
+		if (authLifetimeChanged)
+			transport.sweepAuthSessions();
 		claudeUsageService.configChanged(config);
 		applyConfiguredLogLevel(config.log_level);
 		auto reloadedTaskDirTemplate = config.task_dir.length > 0
@@ -4121,7 +4106,7 @@ class App
 	private void broadcastServerStatus()
 	{
 		clientHub.broadcast(buildServerStatus(
-			authUser.length > 0 || authPass.length > 0,
+			authEnabled,
 			config.dev_mode,
 			webDistDir,
 			config.ui,
@@ -7937,8 +7922,12 @@ unittest
 unittest // Config reload publishes agent changes only after validation.
 {
 	import std.array : replace;
+	import std.datetime : Clock;
 	import std.logger : sharedLog;
+	import cydo.auth.credential : PasswordCredential;
+	import cydo.auth.sessions : AuthMethod, SessionStore;
 	import cydo.runtime.config : configPath;
+	import cydo.web.auth_http : AuthGate;
 
 	enum original = "workspaces: {}\ndefault_agent: work-claude\n"
 		~ "agents:\n  work-claude:\n    driver: claude\n"
@@ -8045,6 +8034,27 @@ unittest // Config reload publishes agent changes only after validation.
 	assert(app.agentsByName["other"] !is acceptedAgents["other"]);
 	assert(app.agentsByName["other"].driver == AgentDriver.codex);
 	assert(app.agent is app.agentsByName["other"]);
+
+	// Register a live socket before aging its session past the new lifetime.
+	auto persistence = Persistence(":memory:");
+	auto auth = new AuthGate(true, &persistence, Nullable!PasswordCredential.init,
+		lifetime: () => app.config.auth.lifetimeSeconds());
+	app.transport = new TransportAdapter(null, WebSocketCallbacks.init,
+		null, null, McpCallbacks.init, auth);
+	auto sessions = SessionStore(&persistence, () => Clock.currTime());
+	auto token = sessions.create(AuthMethod.password, "");
+	auto socket = new SubmissionCaptureWebSocket;
+	auth.register(socket, sessions.validate(token, "").get.hash);
+	persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 10800");
+	assert(!sessions.validate(token, "").isNull);
+	assert(socket.state == ConnectionState.connected);
+
+	write(configFile, original ~ "auth: {session_lifetime: {hours: 2}}\n");
+	assert(app.tryApplyRuntimeConfig());
+	foreach (string hash; persistence.db.stmt!"SELECT token_hash FROM auth_sessions".iterate())
+		assert(false, "Reload should delete the expired session: " ~ hash);
+	assert(socket.state == ConnectionState.disconnected,
+		"Reload should disconnect the expired session's WebSocket");
 }
 
 version (unittest) private struct TaskTypeLoadNoticeFixture

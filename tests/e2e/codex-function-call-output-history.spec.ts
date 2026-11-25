@@ -73,6 +73,7 @@ function spawnBackend(
     cwd: workDir,
     env: {
       ...process.env,
+      CYDO_AUTH: "disabled",
       HOME: workerHome,
       CODEX_HOME: codexHome,
       XDG_DATA_HOME: `${workDir}/data`,

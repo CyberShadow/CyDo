@@ -265,6 +265,7 @@ export interface TaskManager {
   serverError: { message: string; tid?: number } | null;
   dismissServerError: () => void;
   devMode: boolean;
+  authEnabled?: boolean;
   ui: UiConfig;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
@@ -763,6 +764,7 @@ export function useTaskManager(
     message: string;
     tid?: number;
   } | null>(null);
+  const [authEnabled, setAuthEnabled] = useState(false);
   const [devMode, setDevMode] = useState(false);
   const [ui, setUi] = useState<UiConfig>({});
   const [heicConversion, setHeicConversion] = useState<HeicConversionStatus>({
@@ -2321,6 +2323,7 @@ export function useTaskManager(
           break;
         }
         case "server_status": {
+          setAuthEnabled(msg.auth_enabled);
           setDevMode(msg.dev_mode ?? false);
           setUi(msg.ui);
           heicConversionRef.current = msg.heic_conversion;
@@ -2634,6 +2637,19 @@ export function useTaskManager(
         clearTimeout(runtime.handle);
       createRuntimeRef.current.clear();
       saveRuntimeRef.current.clear();
+    };
+
+    conn.onSessionEnded = () => {
+      setLocalNotices((prev) => ({
+        ...prev,
+        signed_out: {
+          level: "warning",
+          description: "Signed out",
+          impact: "Your session ended.",
+          action: "Log in",
+          action_kind: "login",
+        },
+      }));
     };
 
     conn.onStatusChange = (connected) => {
@@ -3500,6 +3516,7 @@ export function useTaskManager(
       setServerError(null);
     },
     devMode,
+    authEnabled,
     ui,
     heicConversion,
     getHeicConversion,

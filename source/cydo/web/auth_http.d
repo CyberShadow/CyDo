@@ -1,0 +1,354 @@
+/// HTTP password login and session enforcement, including live WebSocket revocation.
+module cydo.web.auth_http;
+
+import core.time : MonoTime, minutes;
+import std.datetime : Clock;
+import std.typecons : Nullable;
+
+import ae.net.http.common : HttpRequest, HttpStatusCode, UrlParameters, encodeUrlParameter;
+import ae.net.http.responseex : HttpResponseEx;
+import ae.net.http.server : HttpServerConnection;
+import ae.net.http.websocket : WebSocketAdapter;
+import ae.sys.timing : TimerTask, setInterval;
+import ae.utils.promise.concurrency : threadAsync;
+
+import cydo.auth.credential : PasswordCredential, verifyPassword;
+import cydo.auth.rate_limit : LoginRateLimiter;
+import cydo.auth.sessions : AuthMethod, SessionStore, defaultLifetimeSeconds;
+import cydo.domain.storage.persistence : Persistence;
+import cydo.web.request_policy : parseOrigin;
+
+package(cydo):
+
+private enum lockedText = "No password is set. Run cydo passwd on the server, or open CyDo with cydo open.";
+
+string sanitizeNext(string next)
+{
+	import std.algorithm : canFind;
+	import std.string : startsWith;
+
+	if (!next.startsWith("/") || next.startsWith("//", "/auth/") || next.canFind('\\'))
+		return "/";
+	foreach (char c; next)
+		if (c < 0x20 || c == 0x7f)
+			return "/";
+	return next;
+}
+
+final class AuthGate
+{
+	alias Verifier = bool delegate(string, PasswordCredential);
+
+	const bool enabled;
+	private SessionStore sessions;
+	private long delegate() lifetime;
+	private LoginRateLimiter limiter;
+	private Nullable!PasswordCredential credential;
+	private Verifier verify;
+	private string[2] cookieNames;
+	private string[WebSocketAdapter] sockets;
+	private TimerTask sweepTimer;
+
+	this(bool enabled, Persistence* persistence, Nullable!PasswordCredential credential,
+		Verifier verify = null, long delegate() lifetime = null)
+	{
+		import std.digest : LetterCase, toHexString;
+		import std.digest.sha : sha256Of;
+		import std.path : absolutePath;
+
+		this.enabled = enabled;
+		if (!enabled)
+			return;
+		this.verify = verify is null
+			? (string password, PasswordCredential saved) => verifyPassword(password, saved)
+			: verify;
+		auto suffix = toHexString!(LetterCase.lower)(sha256Of(absolutePath(persistence.db.dbFileName)))[0 .. 8].idup;
+		cookieNames[0] = "cydo-session-" ~ suffix;
+		cookieNames[1] = "__Host-" ~ cookieNames[0];
+		this.lifetime = lifetime is null ? () => cast(long) defaultLifetimeSeconds : lifetime;
+		sessions = SessionStore(persistence, () => Clock.currTime(), this.lifetime);
+		limiter = LoginRateLimiter(() => MonoTime.currTime());
+		setCredential(credential);
+	}
+
+	void setCredential(Nullable!PasswordCredential value)
+	{
+		credential = value;
+		disconnect(sessions.revokeOtherEpochs(epoch));
+	}
+
+	void startSweep()
+	{
+		if (enabled)
+			sweepTimer = setInterval(&sweepSessions, 10.minutes);
+	}
+
+	void sweepSessions()
+	{
+		if (enabled)
+			disconnect(sessions.sweep());
+	}
+
+	void stopSweep()
+	{
+		if (sweepTimer)
+			sweepTimer.cancel();
+	}
+
+	private string epoch() const
+	{
+		return credential.isNull ? "" : credential.get.epoch;
+	}
+
+	private alias CarriedCookies = string[][2];
+
+	private CarriedCookies readCookies(HttpRequest request)
+	{
+		import std.algorithm : splitter;
+		import std.string : indexOf, strip;
+
+		CarriedCookies carried;
+		foreach (field; request.headers.getAll("Cookie"))
+			foreach (pair; field.splitter(';'))
+			{
+				auto segment = pair.strip();
+				auto separator = segment.indexOf('=');
+				if (separator <= 0)
+					continue;
+				foreach (index, name; cookieNames)
+					if (segment[0 .. separator] == name)
+						carried[index] ~= segment[separator + 1 .. $];
+			}
+		return carried;
+	}
+
+	Nullable!string authenticate(HttpRequest request, HttpResponseEx response, bool refresh = false)
+	{
+		return authenticate(readCookies(request), response, refresh);
+	}
+
+	private Nullable!string authenticate(CarriedCookies carried, HttpResponseEx response = null, bool refresh = false)
+	{
+		foreach (index, tokens; carried)
+			foreach (token; tokens)
+			{
+				auto session = sessions.validate(token, epoch);
+				if (!session.isNull)
+				{
+					if (response !is null && (sessions.touch(session.get.hash) || refresh)
+						&& session.get.persistent)
+						response.headers["Set-Cookie"] = cookie(index != 0, token, Nullable!long(lifetime()));
+					return Nullable!string(session.get.hash);
+				}
+			}
+		return Nullable!string.init;
+	}
+
+	void register(WebSocketAdapter ws, string hash)
+	{
+		sockets[ws] = hash;
+		touch(ws);
+	}
+
+	void unregister(WebSocketAdapter ws)
+	{
+		sockets.remove(ws);
+	}
+
+	void touch(WebSocketAdapter ws)
+	{
+		sessions.touch(sockets[ws]);
+	}
+
+	private void disconnect(string[] hashes)
+	{
+		import std.algorithm : canFind;
+
+		foreach (ws; sockets.keys)
+			if (hashes.canFind(sockets[ws]))
+				ws.disconnect("session ended");
+	}
+
+	private void revokeCarried(CarriedCookies carried)
+	{
+		foreach (tokens; carried)
+			foreach (token; tokens)
+				disconnect(sessions.revoke(token));
+	}
+
+	private string cookie(bool secure, string token, Nullable!long maxAge)
+	{
+		import std.conv : to;
+
+		return cookieNames[secure] ~ "=" ~ token ~ "; Path=/; HttpOnly; SameSite=Strict"
+			~ (maxAge.isNull ? "" : "; Max-Age=" ~ maxAge.get.to!string) ~ (secure ? "; Secure" : "");
+	}
+
+	HttpResponseEx reject(HttpRequest request, bool navigation)
+	{
+		auto response = new HttpResponseEx;
+		response.headers["Cache-Control"] = "no-store";
+		if (navigation)
+			return response.redirect("/auth/login?next=" ~ encodeUrlParameter(request.resource));
+		response.setStatus(HttpStatusCode.Unauthorized);
+		return response;
+	}
+
+	bool handleRequest(HttpRequest request, HttpServerConnection conn)
+	{
+		switch (request.method ~ " " ~ request.path)
+		{
+			case "GET /auth/login":
+				if (!enabled)
+					conn.sendResponse((new HttpResponseEx).redirect("/"));
+				else
+				{
+					string next;
+					try
+						next = sanitizeNext(request.urlParameters.get("next", ""));
+					catch (Exception)
+					{
+						next = "/";
+					}
+					auto response = (new HttpResponseEx).redirect(next);
+					response.headers["Cache-Control"] = "no-store";
+					conn.sendResponse(authenticate(request, response, true).isNull
+						? loginPage(next, HttpStatusCode.OK) : response);
+				}
+				return true;
+			case "POST /auth/login":
+				login(request, conn);
+				return true;
+			case "GET /auth/status":
+				auto response = new HttpResponseEx;
+				response.headers["Cache-Control"] = "no-store";
+				response.setStatus(!enabled || !authenticate(request, response, true).isNull
+					? HttpStatusCode.NoContent : HttpStatusCode.Unauthorized);
+				conn.sendResponse(response);
+				return true;
+			case "POST /auth/logout":
+			case "POST /auth/logout-all":
+			{
+				auto carried = enabled ? readCookies(request) : CarriedCookies.init;
+				if (enabled && authenticate(carried).isNull)
+				{
+					conn.sendResponse(reject(request, false));
+					return true;
+				}
+				auto response = (new HttpResponseEx).redirect("/auth/login");
+				response.headers["Cache-Control"] = "no-store";
+				if (enabled)
+				{
+					if (request.path == "/auth/logout-all")
+						disconnect(sessions.revokeAll());
+					else
+						revokeCarried(carried);
+					foreach (secure, tokens; carried)
+						if (tokens.length)
+							response.headers.add("Set-Cookie", cookie(secure != 0, "", Nullable!long(0)));
+				}
+				conn.sendResponse(response);
+				return true;
+			}
+			default:
+				return false;
+		}
+	}
+
+	private void login(HttpRequest request, HttpServerConnection conn)
+	{
+		if (!enabled)
+		{
+			conn.sendResponse((new HttpResponseEx).redirect("/"));
+			return;
+		}
+		if (credential.isNull)
+		{
+			conn.sendResponse(loginPage("/", HttpStatusCode.Forbidden));
+			return;
+		}
+
+		UrlParameters form;
+		try
+			form = request.decodePostData();
+		catch (Exception)
+		{
+			conn.sendResponse(loginPage("/", HttpStatusCode.BadRequest, "Invalid login form."));
+			return;
+		}
+		auto next = sanitizeNext(form.get("next", ""));
+		auto wait = limiter.tryBegin(conn.remoteAddressStr(null));
+		if (wait > typeof(wait).zero)
+		{
+			import std.conv : to;
+
+			auto hnsecs = wait.total!"hnsecs";
+			enum perSecond = 10_000_000;
+			auto seconds = ((hnsecs + perSecond - 1) / perSecond).to!string;
+			auto response = loginPage(next, HttpStatusCode.TooManyRequests,
+				"Too many attempts; try again in " ~ seconds ~ " s");
+			response.headers["Retry-After"] = seconds;
+			conn.sendResponse(response);
+			return;
+		}
+		auto saved = credential.get;
+		auto password = form.get("password", "");
+		auto persistent = form.get("persistent", "") == "on";
+		auto secure = parseOrigin(request.headers.getAll("Origin")[0]).get.scheme == "https";
+
+		conn.conn.handleReadData = null;
+		threadAsync(() => verify(password, saved)).then((bool valid) {
+			limiter.finish();
+			if (!conn.connected)
+				return;
+			if (saved.epoch != epoch)
+			{
+				conn.sendResponse(loginPage(next, HttpStatusCode.Unauthorized, "The password was changed; try again."));
+				return;
+			}
+			if (!valid)
+			{
+				conn.sendResponse(loginPage(next, HttpStatusCode.Unauthorized, "Incorrect password."));
+				return;
+			}
+
+			revokeCarried(readCookies(request));
+			auto token = sessions.create(AuthMethod.password, epoch, persistent);
+			auto response = (new HttpResponseEx).redirect(next);
+			response.headers["Cache-Control"] = "no-store";
+			response.headers["Set-Cookie"] = cookie(secure, token, persistent ? Nullable!long(lifetime()) : Nullable!long.init);
+			conn.sendResponse(response);
+		}, (Exception e) {
+			limiter.finish();
+			if (conn.connected)
+				conn.sendResponse(null);
+			throw e;
+		}).ignoreResult();
+	}
+
+	private HttpResponseEx loginPage(string next, HttpStatusCode status, string error = "")
+	{
+		import std.format : format;
+		import ae.utils.xml : encodeEntities;
+
+		enum form = `<form action="/auth/login" method="post">
+<input type="hidden" name="username" value="cydo" autocomplete="username">
+<input type="hidden" name="next" value="%s">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+<label class="keep-signed-in"><input name="persistent" type="checkbox">Keep me signed in</label>
+<button type="submit">Log in</button>
+</form>`;
+		auto content = credential.isNull
+			? "<p>" ~ lockedText ~ "</p>"
+			: form.format(encodeEntities(next));
+		auto response = new HttpResponseEx;
+		response.setStatus(status);
+		response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; "
+			~ "img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+		response.headers["Cache-Control"] = "no-store";
+		response.headers["Referrer-Policy"] = "same-origin";
+		return response.serveData(import("login.html").format(
+			error.length ? "<p role=\"alert\">" ~ encodeEntities(error) ~ "</p>" : "", content));
+	}
+}

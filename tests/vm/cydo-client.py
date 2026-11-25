@@ -2,8 +2,11 @@ import argparse
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import Event
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from websockets.sync.client import connect
 
@@ -56,7 +59,15 @@ def observe_one_shot_cgroups(stop):
 
 
 def run(args):
-    with connect("ws://localhost:3940/ws") as ws:
+    origin = "http://localhost:3940"
+    cookies = CookieJar()
+    login = Request(origin + "/auth/login",
+                    data=urlencode({"password": args.password}).encode(),
+                    headers={"Origin": origin})
+    with build_opener(HTTPCookieProcessor(cookies)).open(login):
+        session = next(cookie for cookie in cookies if cookie.name.startswith("cydo-session-"))
+    with connect("ws://localhost:3940/ws", origin=origin,
+                 additional_headers={"Cookie": f"{session.name}={session.value}"}) as ws:
         wait_for(ws, "tasks_list", complete=True)
         creating = args.command == "create-and-send"
         if creating:
@@ -120,6 +131,7 @@ def run(args):
 
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--password", required=True)
 commands = parser.add_subparsers(dest="command", required=True)
 create = commands.add_parser("create-and-send")
 create.add_argument("workspace")

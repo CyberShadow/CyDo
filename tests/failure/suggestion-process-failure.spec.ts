@@ -112,6 +112,7 @@ supports_websockets = false
         cwd: workDir,
         env: {
           ...process.env,
+          CYDO_AUTH: "disabled",
           HOME: workerHome,
           CYDO_CLAUDE_BIN: wrapperPath,
           CYDO_REAL_CLAUDE_BIN: realClaudeBin,

@@ -1,0 +1,183 @@
+import type { BrowserContext, Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
+
+const password = "pw-auth-browser";
+const projectPath = "/local/cydo-test-workspace";
+const claudeOnly = { tag: "@claude-only" };
+
+const passwordTest = test.extend({ auth: { mode: "password", password } });
+// Let the unauthenticated upgrade reach the server through the login page CSP.
+const passwordWebSocketTest = passwordTest.extend({ bypassCSP: true });
+const lockedTest = test.extend({ auth: { mode: "locked" } });
+const disabledTest = test.extend({ auth: { mode: "disabled" } });
+
+function newTask(page: Page) {
+  return page.getByRole("link", { name: "New Task", exact: true });
+}
+
+async function submitPassword(page: Page, value = password) {
+  await page.getByLabel("Password").fill(value);
+  await page.getByRole("button", { name: "Log in" }).click();
+}
+
+async function sessionCookies(context: BrowserContext) {
+  return (await context.cookies()).filter(({ name }) =>
+    name.startsWith("cydo-session-"),
+  );
+}
+
+async function canOpenWebSocket(page: Page, url: string) {
+  return page.evaluate(
+    (url) =>
+      new Promise<boolean>((resolve) => {
+        const socket = new WebSocket(url);
+        socket.addEventListener("open", () => {
+          socket.close();
+          resolve(true);
+        });
+        socket.addEventListener("error", () => resolve(false));
+        socket.addEventListener("close", () => resolve(false));
+      }),
+    url,
+  );
+}
+
+async function expectLoginPwaAssets(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { data } = await cdp.send("Page.getAppManifest");
+    expect(data).toBeTruthy();
+    const { icons } = JSON.parse(data!) as { icons: { src: string }[] };
+    expect(icons.map(({ src }) => src)).toEqual([
+      "/icon-192.png",
+      "/icon-512.png",
+    ]);
+    const linkedIcons = await page
+      .locator('link[rel="icon"], link[rel="apple-touch-icon"]')
+      .evaluateAll((links: HTMLLinkElement[]) => links.map((link) => link.href));
+    expect(linkedIcons).toHaveLength(2);
+    for (const icon of [...icons.map(({ src }) => src), ...linkedIcons]) {
+      expect((await page.request.get(icon)).status(), icon).toBe(200);
+    }
+  } finally {
+    await cdp.detach();
+  }
+}
+
+passwordTest(
+  "login returns to the requested project and sets a Strict HTTP-only cookie",
+  claudeOnly,
+  async ({ page, context, baseURL }) => {
+    const target = projectPath + "?auth-test=1";
+    await page.goto(target);
+    await expect(page).toHaveURL(
+      baseURL + "/auth/login?next=" + encodeURIComponent(target),
+    );
+
+    await expectLoginPwaAssets(page);
+    await submitPassword(page, "wrong-password");
+    await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
+    expect(await context.cookies()).toEqual([]);
+
+    await submitPassword(page);
+    await expect(page).toHaveURL(baseURL + target);
+    await expect(newTask(page)).toBeVisible();
+    expect(await sessionCookies(context)).toEqual([
+      expect.objectContaining({
+        sameSite: "Strict",
+        httpOnly: true,
+        secure: false,
+      }),
+    ]);
+  },
+);
+
+passwordWebSocketTest(
+  "a visitor without a session cannot open a WebSocket",
+  claudeOnly,
+  async ({ page, request }) => {
+    await page.goto("/");
+    await expect(page).toHaveURL(/\/auth\/login\?/);
+    expect(await canOpenWebSocket(page, "/ws")).toBe(false);
+    expect((await request.get("/auth/status")).status()).toBe(401);
+  },
+);
+
+passwordTest(
+  "a same-site page on another origin cannot open an authenticated WebSocket",
+  claudeOnly,
+  async ({ page, baseURL }) => {
+    await page.goto(projectPath);
+    await submitPassword(page);
+    await expect(newTask(page)).toBeVisible();
+
+    const socketURL = new URL("/ws", baseURL);
+    socketURL.protocol = "ws:";
+    expect(await canOpenWebSocket(page, socketURL.href)).toBe(true);
+
+    // The ports differ, so this is cross-origin while remaining same-site.
+    const otherOrigin = "http://localhost:9555/evil";
+    await page.route(otherOrigin, (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<title>Other origin</title>",
+      }),
+    );
+    await page.goto(otherOrigin);
+    expect(await canOpenWebSocket(page, socketURL.href)).toBe(false);
+  },
+);
+
+passwordTest(
+  "login displays an error when the peer's attempt budget is exhausted",
+  claudeOnly,
+  async ({ page }) => {
+    await page.goto("/");
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await submitPassword(page, "wrong-password");
+      await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
+    }
+
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/auth/login" &&
+        response.request().method() === "POST",
+    );
+    await submitPassword(page);
+    const response = await responsePromise;
+    expect(response.status()).toBe(429);
+    expect(Number(response.headers()["retry-after"])).toBeGreaterThan(0);
+    await expect(page.getByRole("alert")).toContainText("Too many attempts");
+  },
+);
+
+lockedTest(
+  "locked startup gives setup instructions without a password form",
+  claudeOnly,
+  async ({ page, request, baseURL }) => {
+    await page.goto("/");
+    await expect(page).toHaveURL(/\/auth\/login\?/);
+    await expect(page.getByText(/No password is set/)).toBeVisible();
+    await expectLoginPwaAssets(page);
+    await expect(page.locator('input[type="password"]')).toHaveCount(0);
+
+    const response = await request.post("/auth/login", {
+      headers: { Origin: baseURL! },
+      form: { password: "x" },
+    });
+    expect(response.status()).toBe(403);
+    expect(await response.text()).toContain("No password is set");
+  },
+);
+
+disabledTest(
+  "explicit opt-out opens the app without a session",
+  claudeOnly,
+  async ({ page, context, request, baseURL }) => {
+    await page.goto(projectPath);
+    await expect(page).toHaveURL(baseURL + projectPath);
+    await expect(newTask(page)).toBeVisible();
+    expect(await sessionCookies(context)).toEqual([]);
+    expect((await request.get("/auth/status")).status()).toBe(204);
+  },
+);

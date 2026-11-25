@@ -201,6 +201,17 @@ struct UiConfig
 	@Optional SidebarUiConfig sidebar;
 }
 
+struct AuthConfig
+{
+	@Optional SetInfo!Duration session_lifetime;
+
+	long lifetimeSeconds() const
+	{
+		import cydo.auth.sessions : defaultLifetimeSeconds;
+		return session_lifetime.set ? session_lifetime.value.total!"seconds" : defaultLifetimeSeconds;
+	}
+}
+
 struct CydoConfig
 {
 	@Optional MemoryLimitsConfig total_agent_memory;
@@ -218,6 +229,7 @@ struct CydoConfig
 	@Optional bool dev_mode;
 	@Optional string log_level = "info";
 	@Optional UiConfig ui;
+	@Optional AuthConfig auth;
 	@Optional string system_keyword = "SYSTEM";
 	@Optional long disk_cleanup_threshold_bytes = 10_485_760;
 
@@ -238,6 +250,20 @@ struct CydoConfig
 				throw new Exception("memory limits (sandbox.memory, total_agent_memory) "
 					~ "are only supported on Linux with systemd");
 		total_agent_memory.validate("total_agent_memory");
+		if (auth.session_lifetime.set)
+		{
+			import core.time : days, seconds;
+			import cydo.auth.sessions : maxLifetimeDays, touchIntervalSeconds;
+
+			const lifetime = auth.session_lifetime.value;
+			if (lifetime > maxLifetimeDays.days)
+				throw new Exception(format("auth.session_lifetime must not exceed the browser cookie cap of %s days",
+					maxLifetimeDays));
+			if (lifetime != auth.lifetimeSeconds().seconds)
+				throw new Exception("auth.session_lifetime must be a whole number of seconds");
+			if (auth.lifetimeSeconds() <= touchIntervalSeconds)
+				throw new Exception("auth.session_lifetime must exceed one hour because sessions are touched at most hourly");
+		}
 		validateSandbox(sandbox, "sandbox");
 		foreach (ref ws; workspaces)
 			validateSandbox(ws.sandbox, format("workspaces['%s'].sandbox", ws.name));
@@ -1104,4 +1130,40 @@ unittest // Sidebar sort accepts both modes and rejects unknown values.
 		prefix ~ "activity } }\n", "config.yaml").ui.sidebar.sort == SidebarSort.activity);
 	assertThrown!Exception(parseYamlConfigString!CydoConfig(
 		prefix ~ "alphabetical } }\n", "config.yaml"));
+}
+
+unittest // Session lifetime defaults to seven days and accepts durations up to the cookie cap.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	enum yaml = "workspaces: {}\n";
+	assert(parseYamlConfigString!CydoConfig(yaml, "config.yaml").auth.lifetimeSeconds() == 604800);
+	assert(parseYamlConfigString!CydoConfig(
+		yaml ~ "auth: {session_lifetime: {days: 30}}\n", "config.yaml")
+		.auth.lifetimeSeconds() == 2592000);
+	assert(parseYamlConfigString!CydoConfig(
+		yaml ~ "auth: {session_lifetime: {days: 400}}\n", "config.yaml")
+		.auth.lifetimeSeconds() == 400L * 24 * 60 * 60);
+}
+
+unittest // Session lifetime must use whole seconds, exceed the touch interval, and fit the cookie cap.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	foreach (testCase; [
+		["{hours: 2, msecs: 1}", "must be a whole number of seconds"],
+		["{hours: 1}", "must exceed one hour"],
+		["{seconds: 0}", "must exceed one hour"],
+		["{seconds: -1}", "must exceed one hour"],
+		["{days: 400, seconds: 1}", "must not exceed the browser cookie cap of 400 days"],
+		["{days: 401}", "must not exceed the browser cookie cap of 400 days"],
+	])
+	{
+		auto error = collectException(parseYamlConfigString!CydoConfig(
+			"workspaces: {}\nauth: {session_lifetime: " ~ testCase[0] ~ "}\n", "config.yaml"));
+		assert(error, testCase[0]);
+		assert(error.toString().canFind("auth.session_lifetime " ~ testCase[1]), error.toString());
+	}
 }

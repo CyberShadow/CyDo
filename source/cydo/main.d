@@ -229,7 +229,10 @@ static:
 	@(`Install documented user configuration templates.`)
 	void init()
 	{
+		import std.stdio : writeln;
+
 		initializeUserConfiguration();
+		writeln("Run cydo passwd to set a password for signing in.");
 	}
 
 	@(`Set the password for signing in to CyDo.`)
@@ -487,7 +490,6 @@ static:
 		auto listenAddr = environment.get("CYDO_LISTEN_ADDRESS", "localhost");
 		if (listenAddr == "*") listenAddr = "localhost";
 		auto listenPort = environment.get("CYDO_LISTEN_PORT", "3940");
-		auto authUser = environment.get("CYDO_AUTH_USER", null);
 
 		string hostPort = listenAddr.indexOf(':') >= 0
 			? "[" ~ listenAddr ~ "]:" ~ listenPort
@@ -503,11 +505,7 @@ static:
 				urlPath ~= projectName.replace("/", ":");
 		}
 
-		string url;
-		if (authUser.length > 0)
-			url = proto ~ "://" ~ authUser ~ "@" ~ hostPort ~ urlPath;
-		else
-			url = proto ~ "://" ~ hostPort ~ urlPath;
+		auto url = proto ~ "://" ~ hostPort ~ urlPath;
 
 		// Try chromium --app mode first, fall back to browse()
 		auto chromiumResult = execute(["which", "chromium"]);

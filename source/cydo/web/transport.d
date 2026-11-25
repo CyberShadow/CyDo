@@ -1,9 +1,13 @@
 module cydo.web.transport;
 
 import std.conv : ConvException, to;
-import std.file : exists, isFile, remove;
+import core.stdc.limits : NAME_MAX, PATH_MAX;
+import std.algorithm : any, canFind, splitter;
+import std.file : attrIsDir, attrIsFile, exists, remove;
 import std.logger : infof, warningf;
 import std.path : buildPath;
+import std.string : startsWith;
+import std.typecons : Nullable;
 
 import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextTick, socketManager;
 import ae.net.http.common : HttpRequest, HttpStatusCode;
@@ -15,11 +19,15 @@ import ae.sys.dataset : joinData;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
+import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.runtime.launch.sandbox : runtimeDir;
+import cydo.web.auth_http : AuthGate;
 import cydo.web.request_policy : OriginRule, checkRequestPolicy;
 
+version (unittest) import cydo.auth.credential : PasswordCredential;
+version (unittest) import cydo.domain.storage.persistence : Persistence;
 version (unittest) import core.exception : AssertError;
 version (unittest) import core.time : msecs, seconds;
 version (unittest) import std.file : exists, remove, tempDir;
@@ -121,8 +129,8 @@ class TransportAdapter
 	private HttpServer mcpServer_;
 	private string mcpSocketPath_;
 	private string webDistDir_;
-	private string authUser_;
-	private string authPass_;
+	private AuthGate auth_;
+	private bool tls_;
 	private WebSocketCallbacks websocketCallbacks_;
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
 	private void delegate(int tid, string path, LiveFileReady ready) liveFileLookup_;
@@ -134,6 +142,7 @@ class TransportAdapter
 		void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup,
 		void delegate(int tid, string path, LiveFileReady ready) liveFileLookup,
 		McpCallbacks mcpCallbacks,
+		AuthGate auth,
 	)
 	{
 		webDistDir_ = webDistDir;
@@ -141,17 +150,13 @@ class TransportAdapter
 		rawSourceLookup_ = rawSourceLookup;
 		liveFileLookup_ = liveFileLookup;
 		mcpCallbacks_ = mcpCallbacks;
-	}
-
-	void setAuthCredentials(string user, string pass)
-	{
-		authUser_ = user;
-		authPass_ = pass;
+		auth_ = auth;
 	}
 
 	void startHttpServer(string sslCert, string sslKey)
 	{
-		if (sslCert || sslKey)
+		tls_ = !!(sslCert || sslKey);
+		if (tls_)
 		{
 			auto https = new HttpsServer();
 			https.ctx.setCertificate(sslCert);
@@ -162,6 +167,7 @@ class TransportAdapter
 			server_ = new HttpServer();
 
 		server_.handleRequest = &handleRequest;
+		auth_.startSweep();
 	}
 
 	void startMcpSocket()
@@ -205,21 +211,26 @@ class TransportAdapter
 		return mcpSocketPath_;
 	}
 
-	@property bool authEnabled() const
+	void sweepAuthSessions()
 	{
-		return authUser_.length > 0 || authPass_.length > 0;
+		auth_.sweepSessions();
+	}
+
+	void stopAuthSweep()
+	{
+		auth_.stopSweep();
 	}
 
 	private void handleRequest(HttpRequest request, HttpServerConnection conn)
 	{
 		auto originRule = OriginRule.none;
-		if (request.resource == webSocketResource)
+		if (request.method == "GET" && request.path == webSocketResource)
 			originRule = OriginRule.matchIfPresent;
 		else if (request.method != "GET" && request.method != "HEAD")
 			originRule = OriginRule.required;
 		auto rejection = checkRequestPolicy(request.headers.getAll("Host"),
 			request.headers.getAll("Origin"), originRule,
-			authEnabled, request.resource, request.method);
+			auth_.enabled, request.resource, request.method);
 		if (!rejection.isNull)
 		{
 			warningf("%s", rejection.get.logMessage);
@@ -229,46 +240,81 @@ class TransportAdapter
 			return;
 		}
 
-		auto resource = request.resource.length > 1 ? request.resource[1 .. $] : "";
+		auto resource = request.path.length > 1 ? request.path[1 .. $] : "";
+		if (resource.canFind('\\') || resource.splitter('/').canFind(".."))
+		{
+			auto response = new HttpResponseEx();
+			response.setStatus(HttpStatusCode.Forbidden);
+			conn.sendResponse(response);
+			return;
+		}
+
 		foreach (pub; pwaPublicFiles)
 		{
-			if (resource == pub)
+			if ((request.method == "GET" || request.method == "HEAD") && resource == pub)
 			{
 				auto response = new HttpResponseEx();
-				response.serveFile(pub, webDistDir_);
-				if (pub == "manifest.json")
-					response.headers["Content-Type"] = "application/manifest+json";
+				if (isStaticFile(pub))
+				{
+					response.serveFile(pub, webDistDir_);
+					if (pub == "manifest.json")
+						response.headers["Content-Type"] = "application/manifest+json";
+				}
+				else
+					response.setStatus(HttpStatusCode.NotFound);
 				conn.sendResponse(response);
 				return;
 			}
 		}
 
-		if (!checkAuth(request, conn))
+		if (auth_.handleRequest(request, conn))
 			return;
 
-		if (request.resource == webSocketResource)
+		const webSocket = request.path == webSocketResource;
+		const rawSource = request.path == "/api/raw-source";
+		const liveFile = request.path == "/api/live-file";
+		const staticFile = !webSocket && !rawSource && !liveFile && isStaticFile(resource);
+		auto response = webSocket ? null : new HttpResponseEx();
+		Nullable!string session;
+		if (auth_.enabled)
 		{
-			handleWebSocket(request, conn);
+			auto navigation = request.method == "GET" && !webSocket
+				&& !request.path.startsWith("/assets/", "/api/", "/auth/")
+				&& (resource == "index.html" || !staticFile);
+			session = auth_.authenticate(request, response, navigation);
+			if (session.isNull)
+			{
+				conn.sendResponse(auth_.reject(request, navigation));
+				return;
+			}
+			if (response !is null)
+				response.headers["Cache-Control"] = "no-store";
+		}
+
+		if (webSocket)
+		{
+			handleWebSocket(request, conn, session);
 			return;
 		}
 
-		if (request.path == "/api/raw-source")
+		if (rawSource)
 		{
-			handleRawSourceRequest(request, conn);
+			handleRawSourceRequest(request, conn, response);
 			return;
 		}
 
-		if (request.path == "/api/live-file")
+		if (liveFile)
 		{
-			handleLiveFileRequest(request, conn);
+			handleLiveFileRequest(request, conn, response);
 			return;
 		}
 
-		auto response = new HttpResponseEx();
-		auto path = request.resource[1 .. $];
-		if (path == "" || !exists(webDistDir_ ~ path) || !isFile(webDistDir_ ~ path))
-			path = "index.html";
-		response.serveFile(path, webDistDir_);
+		if (staticFile)
+			response.serveFile(resource, webDistDir_);
+		else if (resource != "index.html" && isStaticFile("index.html"))
+			response.serveFile("index.html", webDistDir_);
+		else
+			response.setStatus(HttpStatusCode.NotFound);
 		response.headers["Content-Security-Policy"] =
 			"default-src 'self'; " ~
 			"script-src 'self' 'wasm-unsafe-eval'; " ~
@@ -283,20 +329,31 @@ class TransportAdapter
 		conn.sendResponse(response);
 	}
 
-	private bool checkAuth(HttpRequest request, HttpServerConnection conn)
+	private bool isStaticFile(string path)
 	{
-		if (!authEnabled)
-			return true;
-		auto response = new HttpResponseEx();
-		if (!response.authorize(request, (reqUser, reqPass) => reqUser == authUser_ && reqPass == authPass_))
-		{
-			conn.sendResponse(response);
+		auto remaining = path.splitter('/');
+		// Long route names can miss the filesystem and still resolve in the SPA.
+		if (webDistDir_.length + path.length >= PATH_MAX
+			|| remaining.any!(component => component.length == 0 || component.length > NAME_MAX))
 			return false;
+
+		// The deployment may link the dist root. Do not follow links inside it.
+		auto prefix = webDistDir_;
+		while (!remaining.empty)
+		{
+			prefix ~= remaining.front;
+			remaining.popFront();
+			auto attributes = existingPathAttributes(prefix, false);
+			if (remaining.empty)
+				return attrIsFile(attributes);
+			if (!attrIsDir(attributes))
+				return false;
+			prefix ~= '/';
 		}
-		return true;
+		return false;
 	}
 
-	private void handleWebSocket(HttpRequest request, HttpServerConnection conn)
+	private void handleWebSocket(HttpRequest request, HttpServerConnection conn, Nullable!string session)
 	{
 		WebSocketAdapter ws;
 		try
@@ -305,24 +362,31 @@ class TransportAdapter
 		{
 			auto response = new HttpResponseEx();
 			response.setStatus(HttpStatusCode.BadRequest);
+			if (!session.isNull)
+				response.headers["Cache-Control"] = "no-store";
 			conn.sendResponse(response.serveData("Bad WebSocket request: " ~ e.msg));
 			return;
 		}
 
+		if (!session.isNull)
+			auth_.register(ws, session.get);
 		ws.sendBinary = true;
 		websocketCallbacks_.onAccepted(ws);
 		ws.handleReadData = (Data data) {
+			if (!session.isNull)
+				auth_.touch(ws);
 			auto text = cast(string) data.toGC();
 			websocketCallbacks_.onMessage(ws, text);
 		};
 		ws.handleDisconnect = (string reason, DisconnectType type) {
+			if (!session.isNull)
+				auth_.unregister(ws);
 			websocketCallbacks_.onDisconnected(ws, reason, type);
 		};
 	}
 
-	private void handleRawSourceRequest(HttpRequest request, HttpServerConnection conn)
+	private void handleRawSourceRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
 	{
-		auto response = new HttpResponseEx();
 		auto params = request.urlParameters;
 		auto tidStr = params.get("tid", "");
 		auto seqStr = params.get("seq", "");
@@ -377,13 +441,11 @@ class TransportAdapter
 		});
 	}
 
-	private void handleLiveFileRequest(HttpRequest request, HttpServerConnection conn)
+	private void handleLiveFileRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
 	{
 		import std.algorithm.searching : canFind;
 		import std.exception : enforce;
 		import std.path : isAbsolute;
-
-		auto response = new HttpResponseEx();
 		int tid;
 		string path;
 		try
@@ -608,6 +670,7 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 				deliveredCalls++;
 			},
 		),
+		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
 	auto server = startMcpTransportTestServer(adapter, socketPath);
@@ -689,6 +752,7 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 				deliveredCalls++;
 			},
 		),
+		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 	server = startMcpTransportTestServer(adapter, socketPath,
 		(HttpRequest request, HttpServerConnection conn) {
@@ -773,6 +837,7 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 				deliveredCalls++;
 			},
 		),
+		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
 	auto server = startMcpTransportTestServer(adapter, socketPath);
@@ -856,6 +921,7 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 				throwFromCleanup();
 			},
 		),
+		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 	server = startMcpTransportTestServer(adapter, socketPath,
 		(HttpRequest request, HttpServerConnection conn) {
@@ -968,11 +1034,12 @@ version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 		},
 		null,
 		McpCallbacks.init,
+		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
 	auto server = new HttpServer();
 	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
-		adapter.handleRawSourceRequest(request, conn);
+		adapter.handleRawSourceRequest(request, conn, new HttpResponseEx());
 	};
 	server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
 		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
@@ -1012,7 +1079,9 @@ unittest
 }
 
 version (unittest) private HttpResponse requestOverUnixSocket(
-	string user, string pass, string resource, string host, string origin = null, string method = "GET")
+	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
+	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
+	string extraCookieField = null)
 {
 	import std.file : mkdir, rmdirRecurse, write;
 	import std.uuid : randomUUID;
@@ -1021,10 +1090,31 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	mkdir(webDistDir);
 	scope (exit) rmdirRecurse(webDistDir);
 	write(buildPath(webDistDir, "index.html"), "<html>CyDo</html>");
-	write(buildPath(webDistDir, "manifest.json"), `{"name":"CyDo"}`);
+	mkdir(buildPath(webDistDir, "assets"));
+	write(buildPath(webDistDir, "assets", "app.js"), "export {};");
+	foreach (pub; TransportAdapter.pwaPublicFiles)
+		write(buildPath(webDistDir, pub), pub == "manifest.json" ? `{"name":"CyDo"}` : "asset");
 
-	auto adapter = new TransportAdapter(webDistDir ~ "/", WebSocketCallbacks.init, null, null, McpCallbacks.init);
-	adapter.setAuthCredentials(user, pass);
+	auto persistence = Persistence(":memory:");
+	if (gate is null)
+		gate = new AuthGate(authEnabled, &persistence, Nullable!PasswordCredential.init);
+
+	int accepted;
+	string websocketDisconnectReason;
+	WebSocketCallbacks callbacks;
+	callbacks.onAccepted = (WebSocketAdapter ws) { accepted++; };
+	callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
+		websocketDisconnectReason = reason;
+	};
+	auto adapter = new TransportAdapter(webDistDir ~ "/", callbacks,
+		(int tid, size_t seq, RawSourceReady ready) {
+			assert(tid == 17 && seq == 0);
+			ready(RawSourceLookupResult(RawSourceLookupStatus.ok, `{"event":true}`));
+		},
+		(int tid, string path, LiveFileReady ready) {
+			assert(tid == 17 && path == "/missing");
+			ready(LiveFileLookupResult(LiveFileLookupStatus.taskNotFound));
+		}, McpCallbacks.init, gate);
 	adapter.startHttpServer(null, null);
 
 	auto socketPath = buildPath(webDistDir, "http.sock");
@@ -1040,28 +1130,80 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	if (origin !is null)
 		request.headers["Origin"] = origin;
 
+	if (cookie !is null)
+		request.headers["Cookie"] = cookie;
+	if (extraCookieField !is null)
+		request.headers.add("Cookie", extraCookieField);
+	if (body !is null)
+	{
+		request.headers["Content-Type"] = "application/x-www-form-urlencoded";
+		request.data = DataVec(Data(body.asBytes));
+	}
+
+	import ae.net.http.websocket : WebSocketClient;
+
 	HttpResponse observedResponse;
 	string disconnectReason;
-	auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
-	client.handleResponse = (HttpResponse response, string reason) {
+	auto finish = (HttpResponse response, string reason) {
 		observedResponse = response;
 		disconnectReason = reason;
+		adapter.stopAuthSweep();
 		server.close();
 	};
-	client.request(request);
+
+	if (resource == webSocketResource)
+	{
+		auto client = new WebSocketClient(2.seconds, new UnixConnector(socketPath));
+		client.handleResponse = finish;
+		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+			if (logoutAllCookie is null)
+			{
+				ws.disconnect();
+				finish(response, null);
+				return;
+			}
+			auto logout = new HttpRequest();
+			logout.resource = "/auth/logout-all";
+			logout.method = "POST";
+			logout.headers["Host"] = host;
+			logout.headers["Origin"] = origin;
+			logout.headers["Cookie"] = logoutAllCookie;
+			auto logoutClient = new HttpClient(2.seconds, new UnixConnector(socketPath));
+			logoutClient.handleResponse = (HttpResponse result, string reason) {
+				ws.disconnect();
+				finish(response, reason);
+				assert(result !is null && result.status == HttpStatusCode.SeeOther, reason);
+			};
+			logoutClient.request(logout);
+		};
+		client.upgradeRequest(request);
+	}
+	else
+	{
+		auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
+		client.handleResponse = finish;
+		client.request(request);
+	}
 	socketManager.loop();
 
 	assert(observedResponse !is null,
 		format!"%s %s produced no HTTP response: %s"(method, resource, disconnectReason));
+	if (logoutAllCookie !is null)
+	{
+		assert(accepted == 1);
+		assert(websocketDisconnectReason == "session ended", websocketDisconnectReason);
+	}
+	else
+		assert(accepted == (observedResponse.status == HttpStatusCode.SwitchingProtocols ? 1 : 0));
 	return observedResponse;
 }
 
-// A cross-origin WebSocket request is rejected before Basic authentication.
+// A cross-origin WebSocket request is rejected before session authentication.
 unittest
 {
 	import cydo.web.request_policy : originMismatchText;
 
-	auto response = requestOverUnixSocket("user", "pass", webSocketResource, "cydo.example", "https://evil.example");
+	auto response = requestOverUnixSocket(true, webSocketResource, "cydo.example", "https://evil.example");
 	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
 	assert(response.headers.get("Content-Type", null) == "text/plain; charset=utf-8");
 	assert(cast(string) response.data[].joinData().toGC() == originMismatchText);
@@ -1070,24 +1212,25 @@ unittest
 // An arbitrary Host can reach the authentication challenge on a regular route.
 unittest
 {
-	auto response = requestOverUnixSocket("user", "pass", "/", "cydo.example");
-	assert(response.status == HttpStatusCode.Unauthorized, response.status.to!string);
+	auto response = requestOverUnixSocket(true, "/", "cydo.example");
+	assert(response.status == HttpStatusCode.SeeOther, response.status.to!string);
+	assert(response.headers.get("Location", "") == "/auth/login?next=%2F");
 }
 
-// A POST without Origin is rejected before Basic authentication.
+// A POST without Origin is rejected before session authentication.
 unittest
 {
 	import cydo.web.request_policy : unsafeOriginText;
 
-	auto response = requestOverUnixSocket("user", "pass", "/", "cydo.example", null, "POST");
+	auto response = requestOverUnixSocket(true, "/", "cydo.example", null, "POST");
 	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
 	assert(cast(string) response.data[].joinData().toGC() == unsafeOriginText);
 }
 
-// A POST with a matching Origin reaches Basic authentication.
+// A POST with a matching Origin reaches session authentication.
 unittest
 {
-	auto response = requestOverUnixSocket("user", "pass", "/", "cydo.example", "https://cydo.example", "POST");
+	auto response = requestOverUnixSocket(true, "/", "cydo.example", "https://cydo.example", "POST");
 	assert(response.status == HttpStatusCode.Unauthorized, response.status.to!string);
 }
 
@@ -1097,7 +1240,7 @@ unittest
 	import std.algorithm : canFind, map;
 	import std.string : split, strip;
 
-	auto response = requestOverUnixSocket("", "", "/", "localhost:3940");
+	auto response = requestOverUnixSocket(false, "/", "localhost:3940");
 	assert(response.status == HttpStatusCode.OK, response.status.to!string);
 	auto policy = response.headers.get("Content-Security-Policy", null);
 	assert(policy.split(";").map!(directive => directive.strip()).canFind("form-action 'self'"), policy);
@@ -1108,12 +1251,12 @@ unittest
 {
 	import cydo.web.request_policy : noAuthHostText;
 
-	auto allowed = requestOverUnixSocket("", "", "/manifest.json", "localhost:3940");
+	auto allowed = requestOverUnixSocket(false, "/manifest.json", "localhost:3940");
 	assert(allowed.status == HttpStatusCode.OK, allowed.status.to!string);
 	assert(allowed.headers.get("Content-Type", null) == "application/manifest+json");
 	assert(cast(string) allowed.data[].joinData().toGC() == `{"name":"CyDo"}`);
 
-	auto rejected = requestOverUnixSocket("", "", "/manifest.json", "evil.example:3940");
+	auto rejected = requestOverUnixSocket(false, "/manifest.json", "evil.example:3940");
 	assert(rejected.status == HttpStatusCode.Forbidden, rejected.status.to!string);
 	assert(cast(string) rejected.data[].joinData().toGC() == noAuthHostText);
 }
@@ -1123,7 +1266,7 @@ unittest
 {
 	import cydo.web.request_policy : noAuthHostText;
 
-	auto response = requestOverUnixSocket("", "", "/", null);
+	auto response = requestOverUnixSocket(false, "/", null);
 	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
 	assert(cast(string) response.data[].joinData().toGC() == noAuthHostText);
 }
@@ -1131,7 +1274,7 @@ unittest
 // An allowed Host reaches the application index without credentials.
 unittest
 {
-	auto response = requestOverUnixSocket("", "", "/", "localhost:3940");
+	auto response = requestOverUnixSocket(false, "/", "localhost:3940");
 	assert(response.status == HttpStatusCode.OK, response.status.to!string);
 	assert(cast(string) response.data[].joinData().toGC() == "<html>CyDo</html>");
 }
@@ -1180,7 +1323,7 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 			default:
 				assert(0, path);
 			}
-		}, McpCallbacks.init);
+		}, McpCallbacks.init, new AuthGate(false, null, Nullable!PasswordCredential.init));
 
 	string exchange(string query, bool close)
 	{
@@ -1233,4 +1376,436 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	assert(lookups == ["/file", "/unknown", "/archived"]);
 	assert(unavailable.startsWith("HTTP/1.1 422 ") && unavailable.endsWith("\r\n\r\n" ~ reason),
 		unavailable);
+}
+
+unittest // Login redirects are restricted to safe local paths.
+{
+	import cydo.web.auth_http : sanitizeNext;
+
+	foreach (next; ["", "//evil.com", "/\\evil", "https://evil", "/auth/logout",
+		"/\t/evil.com", "/line\rbreak", "/line\nbreak", "/delete\x7f"])
+		assert(sanitizeNext(next) == "/", next);
+	assert(sanitizeNext("/ws/proj:sub?x=1") == "/ws/proj:sub?x=1");
+}
+
+version (unittest) private final class AuthHttpFixture
+{
+	enum host = "localhost:3940";
+	enum origin = "http://" ~ host;
+	Persistence persistence;
+	AuthGate gate;
+
+	this(Nullable!PasswordCredential credential, AuthGate.Verifier verifier)
+	{
+		persistence = Persistence(":memory:");
+		gate = new AuthGate(true, &persistence, credential, verifier);
+	}
+
+	HttpResponse get(string resource, string cookie = null, string extraCookieField = null)
+	{
+		return requestOverUnixSocket(true, resource, host, null, "GET", gate, cookie, null, null, extraCookieField);
+	}
+
+	HttpResponse post(string resource, string body = null, string cookie = null,
+		string extraCookieField = null)
+	{
+		return requestOverUnixSocket(true, resource, host, origin, "POST", gate, cookie, body, null, extraCookieField);
+	}
+}
+
+version (unittest) private Nullable!PasswordCredential testPassword(string epoch = "first")
+{
+	return Nullable!PasswordCredential(PasswordCredential(epoch: epoch));
+}
+
+version (unittest) private string responseBody(HttpResponse response)
+{
+	return cast(string) response.data[].joinData().toGC();
+}
+
+version (unittest) private string sessionCookie(HttpResponse response, bool secure = false, bool persistent = false)
+{
+	import std.string : indexOf;
+	import std.algorithm.searching : endsWith;
+
+	assert(response.status == HttpStatusCode.SeeOther, responseBody(response));
+	auto headers = response.headers.getAll("Set-Cookie");
+	assert(headers.length == 1);
+	auto separator = headers[0].indexOf(';');
+	assert(separator > 0);
+	assert(headers[0].startsWith(secure ? "__Host-cydo-session-" : "cydo-session-"), headers[0]);
+	assert(headers[0][separator .. $] == "; Path=/; HttpOnly; SameSite=Strict"
+		~ (persistent ? "; Max-Age=604800" : "")
+		~ (secure ? "; Secure" : ""), headers[0]);
+	auto cookie = headers[0][0 .. separator];
+	assert(cookie.indexOf('=') > 0 && !cookie.endsWith("="), cookie);
+	return cookie;
+}
+
+unittest // Traversal returns the same response regardless of files outside dist.
+{
+	import std.file : write;
+	import std.uuid : randomUUID;
+
+	auto basename = "cydo-http-outside-" ~ randomUUID().toString();
+	auto outside = buildPath(tempDir(), basename);
+	write(outside, "outside dist");
+	scope (exit) remove(outside);
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
+	auto present = auth.get("/../" ~ basename);
+	auto missing = auth.get("/../" ~ basename ~ "-missing");
+	assert(present.status == HttpStatusCode.Forbidden);
+	assert(present.status == missing.status);
+	assert(present.headers.get("Location", "") == missing.headers.get("Location", ""));
+	assert(responseBody(present) == responseBody(missing));
+}
+
+unittest // Even the WebSocket path requires a matching Origin on unsafe methods.
+{
+	import cydo.web.request_policy : unsafeOriginText;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
+	foreach (enabled; [true, false])
+		foreach (path; ["/ws", "/ws?x"])
+			foreach (origin; [null, "https://other.example"])
+			{
+				auto response = requestOverUnixSocket(enabled, path, auth.host, origin, "POST",
+					enabled ? auth.gate : null);
+				assert(response.status == HttpStatusCode.Forbidden, path);
+				assert(responseBody(response) == unsafeOriginText, path);
+			}
+}
+
+unittest // Protected routes reject unauthenticated subresource and upgrade requests.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
+	auto home = auth.get("/");
+	assert(home.status == HttpStatusCode.SeeOther);
+	assert(home.headers.get("Location", "") == "/auth/login?next=%2F");
+	foreach (resource; ["/assets/x.js", "/api/raw-source?tid=1&seq=1", "/api/live-file?tid=1&path=/file", "/ws"])
+		assert(auth.get(resource).status == HttpStatusCode.Unauthorized, resource);
+}
+
+unittest // Overlong project routes still navigate to login or the SPA.
+{
+	import ae.net.http.common : encodeUrlParameter;
+	import std.array : replicate;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto path = "/" ~ "x".replicate(NAME_MAX + 1);
+	auto redirect = auth.get(path);
+	assert(redirect.status == HttpStatusCode.SeeOther);
+	assert(redirect.headers.get("Location", "") == "/auth/login?next=" ~ encodeUrlParameter(path));
+
+	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto index = auth.get(path, cookie);
+	assert(index.status == HttpStatusCode.OK);
+	assert(responseBody(index) == "<html>CyDo</html>");
+}
+
+unittest // PWA resources are public even while the server is locked.
+{
+	foreach (credential; [testPassword(), Nullable!PasswordCredential.init])
+	{
+		auto auth = new AuthHttpFixture(credential, (password, saved) => false);
+		foreach (pub; TransportAdapter.pwaPublicFiles)
+			assert(auth.get("/" ~ pub).status == HttpStatusCode.OK, pub);
+	}
+}
+
+unittest // Every icon in the shipped manifest is accessible before login.
+{
+	import std.algorithm : canFind;
+	import std.file : readText;
+	import std.json : parseJSON;
+	import std.process : environment;
+
+	auto path = environment.get("CYDO_TEST_PWA_MANIFEST", "web/public/manifest.json");
+	foreach (icon; parseJSON(readText(path))["icons"].array)
+	{
+		auto src = icon["src"].str;
+		assert(src.startsWith("/") && TransportAdapter.pwaPublicFiles.canFind(src[1 .. $]), src);
+	}
+}
+
+unittest // Login requires Origin and gives an error without a cookie on bad credentials.
+{
+	import std.algorithm : canFind;
+	import cydo.web.request_policy : unsafeOriginText;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => password == "correct");
+	auto noOrigin = requestOverUnixSocket(true, "/auth/login", auth.host, null, "POST", auth.gate,
+		null, "password=correct");
+	assert(noOrigin.status == HttpStatusCode.Forbidden);
+	assert(responseBody(noOrigin) == unsafeOriginText);
+
+	auto form = auth.get("/auth/login");
+	assert(form.headers.get("Referrer-Policy", "") == "same-origin");
+	auto wrong = auth.post("/auth/login", "password=wrong");
+	assert(wrong.status == HttpStatusCode.Unauthorized);
+	assert(wrong.headers.getAll("Set-Cookie").length == 0);
+	assert(responseBody(wrong).canFind("Incorrect password.") && responseBody(wrong).canFind("<form"));
+}
+
+unittest // Direct HTTP and HTTPS proxy origins issue distinct cookies, both accepted on replay.
+{
+	import std.string : indexOf;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => password == "correct");
+	string httpLogin() { return sessionCookie(auth.post("/auth/login", "password=correct")); }
+	auto plain = httpLogin();
+	assert(auth.get("/", plain).status == HttpStatusCode.OK);
+
+	auto secure = sessionCookie(requestOverUnixSocket(true, "/auth/login", "cydo.example",
+		"https://cydo.example", "POST", auth.gate, null, "password=correct"), true);
+	assert(requestOverUnixSocket(true, "/", "cydo.example", null, "GET", auth.gate, secure)
+		.status == HttpStatusCode.OK);
+
+	auto logout = auth.post("/auth/logout", null, plain);
+	assert(logout.status == HttpStatusCode.SeeOther);
+	assert(logout.headers.getAll("Set-Cookie") == [
+		plain[0 .. plain.indexOf('=')] ~ "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"]);
+	assert(auth.get("/auth/status", plain).status == HttpStatusCode.Unauthorized);
+	assert(auth.get("/", plain ~ "; " ~ secure).status == HttpStatusCode.OK);
+
+	plain = httpLogin();
+	logout = auth.post("/auth/logout", null, plain ~ "; " ~ secure);
+	assert(logout.status == HttpStatusCode.SeeOther);
+	auto expired = logout.headers.getAll("Set-Cookie");
+	assert(expired.length == 2);
+	import std.algorithm : canFind;
+	assert(expired.canFind(plain[0 .. plain.indexOf('=')] ~ "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
+	assert(expired.canFind(secure[0 .. secure.indexOf('=')] ~ "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"));
+	foreach (cookie; [plain, secure])
+		assert(auth.get("/auth/status", cookie).status == HttpStatusCode.Unauthorized);
+}
+
+unittest // Authentication checks both Cookie fields and duplicate names.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto plain = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto live = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto secure = sessionCookie(requestOverUnixSocket(true, "/auth/login", auth.host,
+		"https://" ~ auth.host, "POST", auth.gate, null, "password=correct"), true);
+
+	assert(auth.post("/auth/logout", null, plain).status == HttpStatusCode.SeeOther);
+	assert(auth.get("/auth/status", plain, secure).status == HttpStatusCode.NoContent,
+		"a valid session in a second Cookie field must authenticate");
+	assert(auth.get("/auth/status", live ~ "; " ~ plain).status == HttpStatusCode.NoContent,
+		"a stale duplicate must not hide a valid session");
+	assert(auth.get("/auth/status", plain ~ "; " ~ live).status == HttpStatusCode.NoContent,
+		"a stale first token must not hide a later valid session");
+}
+
+static foreach (logout; [true, false])
+{
+	unittest // Logout and login rotation revoke every carried token.
+	{
+		auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+		auto first = sessionCookie(auth.post("/auth/login", "password=correct"));
+		auto second = sessionCookie(auth.post("/auth/login", "password=correct"));
+		auto secure = sessionCookie(requestOverUnixSocket(true, "/auth/login", auth.host,
+			"https://" ~ auth.host, "POST", auth.gate, null, "password=correct"), true);
+
+		auto duplicates = first ~ "; " ~ second;
+		static if (logout)
+		{
+			auto response = auth.post("/auth/logout", null, duplicates, secure);
+			assert(response.status == HttpStatusCode.SeeOther);
+			assert(response.headers.getAll("Set-Cookie").length == 2,
+				"logout must expire each carried name once");
+		}
+		else
+		{
+			auto replacement = sessionCookie(auth.post("/auth/login", "password=correct", duplicates, secure));
+			assert(auth.get("/auth/status", replacement).status == HttpStatusCode.NoContent);
+		}
+		foreach (token; [first, second, secure])
+			assert(auth.get("/auth/status", token).status == HttpStatusCode.Unauthorized,
+				logout ? "logout must revoke every token" : "rotation must revoke every token");
+	}
+}
+
+unittest // Locked submissions neither invoke verification nor use the peer's login budget.
+{
+	import std.algorithm : canFind;
+
+	int verifications;
+	auto auth = new AuthHttpFixture(Nullable!PasswordCredential.init, (password, saved) {
+		verifications++;
+		return password == "correct";
+	});
+	auto locked = auth.get("/auth/login");
+	assert(locked.status == HttpStatusCode.OK);
+	auto body = responseBody(locked);
+	assert(body.canFind("cydo passwd") && body.canFind("cydo open"));
+	assert(!body.canFind("<form") && !body.canFind(`type="password"`));
+
+	foreach (attempt; 0 .. 20)
+	{
+		auto result = auth.post("/auth/login", "password=correct");
+		assert(result.status == HttpStatusCode.Forbidden);
+		assert(responseBody(result) == body);
+	}
+	assert(verifications == 0);
+
+	auth.gate.setCredential(testPassword());
+	assert(responseBody(auth.get("/auth/login")).canFind("<form"));
+	sessionCookie(auth.post("/auth/login", "password=correct"));
+	assert(verifications == 1);
+}
+
+unittest // A verifier already running at a credential swap cannot create a session.
+{
+	import ae.net.sync : ThreadAnchor;
+	import std.algorithm : canFind;
+
+	auto eventLoop = new ThreadAnchor;
+	scope (exit) eventLoop.close();
+	AuthGate gate;
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) {
+		eventLoop.runWait({ gate.setCredential(testPassword("second")); });
+		return true;
+	});
+	gate = auth.gate;
+
+	auto result = auth.post("/auth/login", "password=correct");
+	assert(result.status == HttpStatusCode.Unauthorized);
+	assert(result.headers.getAll("Set-Cookie").length == 0);
+	assert(responseBody(result).canFind("password was changed"));
+}
+
+unittest // The eleventh attempt from the same peer is rejected before verification.
+{
+	int verifications;
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) {
+		verifications++;
+		return false;
+	});
+	foreach (attempt; 0 .. 10)
+		assert(auth.post("/auth/login", "password=wrong").status == HttpStatusCode.Unauthorized);
+	assert(verifications == 10);
+
+	auto limited = auth.post("/auth/login", "password=wrong");
+	assert(limited.status == HttpStatusCode.TooManyRequests);
+	assert(limited.headers.get("Retry-After", "").to!int > 0);
+	assert(verifications == 10);
+}
+
+unittest // Log out everywhere disconnects a WebSocket authenticated with a different session.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto logoutCookie = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto response = requestOverUnixSocket(true, "/ws", auth.host, auth.origin, "GET",
+		auth.gate, cookie, null, logoutCookie);
+	assert(response.status == HttpStatusCode.SwitchingProtocols);
+}
+
+unittest // Only a persistent cookie is refreshed when an ordinary HTTP request touches a session.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	foreach (persistent; [false, true])
+	{
+		auto cookie = sessionCookie(auth.post("/auth/login",
+			persistent ? "password=correct&persistent=on" : "password=correct"), false, persistent);
+		enum resource = "/assets/missing.js";
+		assert(auth.get(resource, cookie).headers.getAll("Set-Cookie").length == 0);
+
+		auth.persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 7200;");
+		auto touched = auth.get(resource, cookie);
+		auto refreshed = persistent
+			? [cookie ~ "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"] : [];
+		assert(touched.headers.getAll("Set-Cookie") == refreshed);
+		assert(auth.get(resource, cookie).headers.getAll("Set-Cookie").length == 0);
+	}
+}
+
+version (unittest) private void assertAuthenticatedCachePolicy(
+	string resource, HttpStatusCode status, string body = null, bool refresh = false, string location = null)
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	foreach (persistent; [false, true])
+	{
+		auto cookie = sessionCookie(auth.post("/auth/login",
+			persistent ? "password=correct&persistent=on" : "password=correct"), false, persistent);
+		auto response = auth.get(resource, cookie);
+		assert(response.status == status, resource);
+		if (body !is null)
+			assert(responseBody(response) == body, resource);
+		if (location !is null)
+			assert(response.headers.get("Location", "") == location, resource);
+		assert(response.headers.get("Cache-Control", "") == "no-store", resource);
+		auto refreshed = persistent && refresh
+			? [cookie ~ "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"] : [];
+		assert(response.headers.getAll("Set-Cookie") == refreshed, resource);
+	}
+}
+
+unittest // SPA fallback must not be cached.
+{
+	assertAuthenticatedCachePolicy("/projects/example", HttpStatusCode.OK, "<html>CyDo</html>", true);
+}
+
+unittest // Protected static assets must not be cached.
+{
+	assertAuthenticatedCachePolicy("/assets/app.js", HttpStatusCode.OK, "export {};");
+}
+
+unittest // Raw source must not be cached.
+{
+	assertAuthenticatedCachePolicy("/api/raw-source?tid=17&seq=0", HttpStatusCode.OK, `{"event":true}`);
+}
+
+unittest // Live-file lookup failures must not be cached.
+{
+	assertAuthenticatedCachePolicy("/api/live-file?tid=17&path=/missing", HttpStatusCode.NotFound, "Task not found");
+}
+
+unittest // Authenticated status must not be cached.
+{
+	assertAuthenticatedCachePolicy("/auth/status", HttpStatusCode.NoContent, null, true);
+}
+
+unittest // The login page's authenticated redirect must not be cached.
+{
+	assertAuthenticatedCachePolicy("/auth/login?next=/projects/example", HttpStatusCode.SeeOther,
+		null, true, "/projects/example");
+}
+
+unittest // Authenticated WebSocket handshake errors must not be cached.
+{
+	assertAuthenticatedCachePolicy("/ws?without-upgrade", HttpStatusCode.BadRequest);
+}
+
+unittest // A rejected WebSocket handshake leaves renewal to the next HTTP request.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct&persistent=on"), false, true);
+	auth.persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 7200;");
+
+	auto rejected = auth.get("/ws?without-upgrade", cookie);
+	assert(rejected.status == HttpStatusCode.BadRequest);
+	assert(rejected.headers.getAll("Set-Cookie").length == 0);
+
+	auto response = auth.get("/assets/missing.js", cookie);
+	assert(response.headers.getAll("Set-Cookie") ==
+		[cookie ~ "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"]);
+}
+
+unittest // Navigation and status can refresh the persistent cookie after a WebSocket touch.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct&persistent=on"), false, true);
+	foreach (resource; ["/auth/status", "/"])
+	{
+		auth.persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 7200;");
+		auto upgrade = requestOverUnixSocket(true, "/ws", auth.host, auth.origin, "GET", auth.gate, cookie);
+		assert(upgrade.status == HttpStatusCode.SwitchingProtocols);
+		assert(auth.get("/assets/missing.js", cookie).headers.getAll("Set-Cookie").length == 0);
+		auto response = auth.get(resource, cookie);
+		assert(response.status == (resource == "/" ? HttpStatusCode.OK : HttpStatusCode.NoContent));
+		assert(response.headers.getAll("Set-Cookie") ==
+			[cookie ~ "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"]);
+	}
 }

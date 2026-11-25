@@ -22,6 +22,7 @@ import { RefreshWorkspacesButton } from "./components/RefreshWorkspacesButton";
 import { SearchPopup } from "./components/SearchPopup";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Toast } from "./components/Toast";
+import { NoticeBar } from "./components/NoticeBar";
 import { createdByLink } from "./createdByLink";
 import { subtaskResultParent } from "./subtaskResultParent";
 import {
@@ -122,9 +123,19 @@ function AppContent() {
       delete window.__cydoE2e?.undo;
     };
   }, [fork, undo]);
-  const mergedNotices = useMemo(
-    () => ({ ...notices, ...localNotices }),
-    [notices, localNotices],
+  const signedOut = localNotices.signed_out;
+  const mergedNotices = useMemo(() => {
+    const { signed_out: _, ...otherLocalNotices } = localNotices;
+    return { ...notices, ...otherLocalNotices };
+  }, [notices, localNotices]);
+  const connectionOverlay = (
+    <div class="connection-overlay">
+      {signedOut ? (
+        <NoticeBar notices={{ signed_out: signedOut }} />
+      ) : (
+        <span>Connecting…</span>
+      )}
+    </div>
   );
 
   const { theme, toggleTheme } = useTheme();
@@ -276,9 +287,7 @@ function AppContent() {
                 scanState={scanState}
               />
             ) : (
-              <div class="connection-overlay">
-                <span>Connecting…</span>
-              </div>
+              connectionOverlay
             )}
             {searchPopup}
             {serverError && (
@@ -471,6 +480,7 @@ function AppContent() {
           {sidebarOpen && (
             <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
           )}
+          {!connected && signedOut && connectionOverlay}
           <Sidebar
             tasks={sidebarTasks}
             tasksLoading={tasksLoading}

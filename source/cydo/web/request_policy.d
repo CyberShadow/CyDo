@@ -1,5 +1,5 @@
 /// Require same-origin unsafe requests and reject cross-site WebSocket upgrades.
-/// This prevents requests from reusing cached Basic-auth credentials across sites.
+/// This prevents requests from reusing the session cookie across sites.
 /// The no-auth Host and bind restrictions address DNS rebinding
 /// and LAN exposure. The loopback lists are deliberately non-configurable.
 module cydo.web.request_policy;
@@ -38,9 +38,9 @@ enum OriginRule { none, matchIfPresent, required }
 
 private enum loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
 
-enum noAuthHostText = "Authentication is disabled, so CyDo only accepts requests "
-	~ "addressed to localhost, 127.0.0.1 or [::1]. Set CYDO_AUTH_PASS to access CyDo "
-	~ "by other names.\n";
+enum noAuthHostText = "Authentication is disabled (CYDO_AUTH=disabled), so CyDo only accepts requests "
+	~ "addressed to localhost, 127.0.0.1 or [::1]. To access CyDo by other names, "
+	~ "set a password with cydo passwd and unset CYDO_AUTH.\n";
 
 enum originMismatchText = "WebSocket connection refused: the Origin header does "
 	~ "not match the Host header. If CyDo is behind a reverse proxy, the proxy must "

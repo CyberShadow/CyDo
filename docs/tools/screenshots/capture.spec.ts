@@ -1,10 +1,27 @@
-import { test } from '@playwright/test';
+import { test, type BrowserContext } from '@playwright/test';
 
 const OUTPUT_DIR = process.env.SCREENSHOT_OUTPUT || '/tmp/screenshots';
 
+let cookies: Awaited<ReturnType<BrowserContext['cookies']>>;
+
+test.beforeAll(async ({ browser, baseURL }) => {
+  const context = await browser.newContext({ baseURL });
+  try {
+    const page = await context.newPage();
+    await page.goto('/auth/login');
+    await page.getByLabel('Password').fill('screenshot');
+    await page.getByRole('button', { name: 'Log in' }).click();
+    await page.waitForURL('/');
+    cookies = await context.cookies();
+  } finally {
+    await context.close();
+  }
+});
+
 for (const theme of ['dark', 'light'] as const) {
   test.describe(`${theme} theme`, () => {
-    test.beforeEach(async ({ page }) => {
+    test.beforeEach(async ({ page, context }) => {
+      await context.addCookies(cookies);
       await page.addInitScript((t) => {
         localStorage.setItem('theme', t);
       }, theme);
