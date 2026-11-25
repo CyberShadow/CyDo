@@ -133,6 +133,80 @@ unittest
 	assert(agent.driver == AgentDriver.claude);
 }
 
+private struct PasswordPrompt
+{
+	import core.sys.posix.signal : SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM;
+	import core.sys.posix.termios : TCSANOW, tcsetattr, termios;
+	import core.sys.posix.unistd : STDIN_FILENO;
+
+	private enum terminatingSignals = [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGPIPE];
+	private static __gshared termios original;
+
+	extern (C) private static nothrow @nogc void restoreOnSignal(int signum)
+	{
+		import core.stdc.signal : raise;
+
+		tcsetattr(STDIN_FILENO, TCSANOW, &original);
+		// SA_RESETHAND has restored the default disposition. The signal
+		// stays pending until this handler returns.
+		raise(signum);
+	}
+
+	static char[] read()
+	{
+		import core.sys.posix.signal : SA_RESETHAND, SIGTTOU, sigaction, sigaction_t,
+			sigaddset, sigemptyset;
+		import core.sys.posix.termios : ECHO, tcgetattr;
+		import std.exception : enforce, errnoEnforce;
+		import std.stdio : stdin;
+
+		errnoEnforce(tcgetattr(STDIN_FILENO, &original) == 0, "Read terminal settings");
+		sigaction_t action;
+		action.sa_handler = &restoreOnSignal;
+		action.sa_flags = SA_RESETHAND;
+		sigemptyset(&action.sa_mask);
+		foreach (signum; terminatingSignals)
+			sigaddset(&action.sa_mask, signum);
+		sigaddset(&action.sa_mask, SIGTTOU);
+
+		// Arm every signal handler before changing the terminal. Scope exit
+		// restores the terminal before restoring the old signal dispositions.
+		sigaction_t[terminatingSignals.length] previous;
+		size_t installed;
+		scope (exit)
+			foreach (i; 0 .. installed)
+				errnoEnforce(sigaction(terminatingSignals[i], &previous[i], null) == 0,
+					"Restore password prompt signal disposition");
+		foreach (i, signum; terminatingSignals)
+		{
+			errnoEnforce(sigaction(signum, &action, &previous[i]) == 0,
+				"Install password prompt signal handler");
+			++installed;
+		}
+
+		auto hidden = original;
+		hidden.c_lflag &= ~ECHO;
+		scope (exit)
+			errnoEnforce(tcsetattr(STDIN_FILENO, TCSANOW, &original) == 0,
+				"Restore terminal echo");
+		errnoEnforce(tcsetattr(STDIN_FILENO, TCSANOW, &hidden) == 0, "Disable terminal echo");
+
+		stderr.write("New password: ");
+		stderr.flush();
+		char[] password;
+		stdin.readln(password, '\n');
+		stderr.writeln();
+
+		stderr.write("Confirm password: ");
+		stderr.flush();
+		char[] confirmation;
+		stdin.readln(confirmation, '\n');
+		stderr.writeln();
+		enforce(password == confirmation, "Passwords do not match.");
+		return password;
+	}
+}
+
 @(`CyDo backend and tooling.`)
 struct Program
 {
@@ -156,6 +230,26 @@ static:
 	void init()
 	{
 		initializeUserConfiguration();
+	}
+
+	@(`Set the password for signing in to CyDo.`)
+	void passwd()
+	{
+		import core.sys.posix.unistd : STDIN_FILENO, isatty;
+		import cydo.auth.credential : hashPassword, saveCredential;
+		import std.stdio : stdin, writeln;
+
+		char[] password;
+		if (isatty(STDIN_FILENO))
+			password = PasswordPrompt.read();
+		else
+			stdin.readln(password, '\n');
+
+		if (password.length && password[$ - 1] == '\n')
+			password = password[0 .. $ - 1];
+		auto credential = hashPassword(password);
+		saveCredential(credential);
+		writeln("Password saved. Restart the server to apply.");
 	}
 
 	@(`Start the CyDo backend.`)

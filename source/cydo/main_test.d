@@ -235,3 +235,120 @@ unittest // Init requires an existing absolute HOME before writing.
 		assertFixtureContents(root, ["cwd"]);
 	});
 }
+
+unittest // Passwd stores a verifier for the password read from stdin.
+{
+	import cydo.auth.credential : loadCredential, verifyPassword;
+
+	withInitCliFixture("cydo-main-passwd-cli-success", (string root)
+	{
+		enum password = "test password from stdin";
+		auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< \"$2\" 2>&1",
+			"cydo", cydoCli(), password]);
+		assert(result.status == 0, result.output);
+
+		auto path = buildPath(root, "data-home", "cydo", "password.json");
+		assert(!(cast(string) read(path)).canFind(password));
+		auto credential = loadCredential(path).get;
+		assert(verifyPassword(password, credential));
+	});
+}
+
+unittest // Passwd rejects an empty input line without creating a credential.
+{
+	withInitCliFixture("cydo-main-passwd-cli-empty", (string root)
+	{
+		auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< '' 2>&1",
+			"cydo", cydoCli()]);
+		assert(result.status != 0 && result.output.canFind("Password must not be empty."),
+			result.output);
+		assert(!exists(buildPath(root, "data-home", "cydo", "password.json")));
+	});
+}
+
+unittest // Interrupting passwd at either prompt restores terminal echo.
+{
+	import core.sys.posix.fcntl : O_CLOEXEC, O_NOCTTY, O_RDWR, open;
+	import core.sys.posix.poll : POLLIN, poll, pollfd;
+	import core.sys.posix.signal : SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM;
+	import core.sys.posix.stdlib : grantpt, posix_openpt, ptsname, unlockpt;
+	import core.sys.posix.termios : ECHO, tcgetattr, termios;
+	import core.sys.posix.unistd : close, read, write;
+	import core.thread : Thread;
+	import core.time : MonoTime, msecs, seconds;
+	import std.exception : errnoEnforce;
+	import std.process : kill, spawnProcess, tryWait, wait;
+	import std.stdio : File;
+
+	withInitCliFixture("cydo-main-passwd-cli-interrupt", (string root)
+	{
+		foreach (signal; [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGPIPE])
+		foreach (prompt; ["New password: ", "Confirm password: "])
+		{
+			auto master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+			errnoEnforce(master >= 0, "Open PTY master");
+			scope (exit) close(master);
+			errnoEnforce(grantpt(master) == 0 && unlockpt(master) == 0, "Unlock PTY slave");
+			auto path = ptsname(master);
+			errnoEnforce(path !is null, "Find PTY slave");
+			auto slave = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+			errnoEnforce(slave >= 0, "Open PTY slave");
+			File terminal;
+			terminal.fdopen(slave, "r+");
+			termios settings;
+			errnoEnforce(tcgetattr(terminal.fileno, &settings) == 0, "Read initial PTY settings");
+			assert(settings.c_lflag & ECHO);
+
+			auto child = spawnProcess([cydoCli(), "passwd"], terminal, terminal, terminal, null,
+				Config.retainStdin | Config.retainStdout | Config.retainStderr);
+			bool reaped;
+			scope (exit)
+				if (!reaped)
+				{
+					kill(child, SIGKILL);
+					wait(child);
+				}
+
+			string output;
+			auto deadline = MonoTime.currTime + 5.seconds;
+			while (!output.canFind(prompt))
+			{
+				auto remaining = deadline - MonoTime.currTime;
+				assert(remaining.total!"msecs" > 0, "Timed out waiting for " ~ prompt);
+				auto descriptor = pollfd(master, POLLIN, 0);
+				auto ready = poll(&descriptor, 1, cast(int) remaining.total!"msecs");
+				assert(ready == 1 && (descriptor.revents & POLLIN), "Waiting for " ~ prompt);
+				char[256] buffer;
+				auto size = read(master, buffer.ptr, buffer.length);
+				assert(size > 0);
+				output ~= buffer[0 .. size];
+				if (prompt == "Confirm password: " && output.canFind("New password: "))
+				{
+					enum input = "first password\n";
+					assert(write(master, input.ptr, input.length) == input.length);
+					output = "";
+				}
+			}
+			errnoEnforce(tcgetattr(terminal.fileno, &settings) == 0, "Read hidden PTY settings");
+			assert(!(settings.c_lflag & ECHO));
+
+			kill(child, signal);
+			auto exitDeadline = MonoTime.currTime + 5.seconds;
+			while (MonoTime.currTime < exitDeadline)
+			{
+				auto result = tryWait(child);
+				if (result.terminated)
+				{
+					reaped = true;
+					assert(result.status == -signal);
+					break;
+				}
+				Thread.sleep(10.msecs);
+			}
+			assert(reaped, "passwd did not terminate after signal");
+			errnoEnforce(tcgetattr(terminal.fileno, &settings) == 0, "Read restored PTY settings");
+			assert(settings.c_lflag & ECHO, "passwd left echo disabled after signal " ~ signal.to!string);
+			assert(!exists(buildPath(root, "data-home", "cydo", "password.json")));
+		}
+	});
+}
