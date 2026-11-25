@@ -74,6 +74,7 @@
         root = ./web;
         fileset = lib.fileset.unions [
           ./web/src
+          ./web/public
           ./web/scripts
           ./web/index.html
           ./web/export.html
@@ -259,6 +260,11 @@ EOF
               cp -r dist/. $out/dist/
               cp -r dist-export/. $out/dist-export/
               runHook postInstall
+            '';
+            postInstall = ''
+              for asset in manifest.json favicon.svg apple-touch-icon.png icon-192.png icon-512.png; do
+                test -f "$out/dist/$asset"
+              done
             '';
           };
 
