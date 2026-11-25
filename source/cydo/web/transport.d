@@ -18,7 +18,7 @@ import ae.utils.promise : Promise;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.runtime.launch.sandbox : runtimeDir;
-import cydo.web.request_policy : checkRequestPolicy;
+import cydo.web.request_policy : OriginRule, checkRequestPolicy;
 
 version (unittest) import core.exception : AssertError;
 version (unittest) import core.time : msecs, seconds;
@@ -212,9 +212,14 @@ class TransportAdapter
 
 	private void handleRequest(HttpRequest request, HttpServerConnection conn)
 	{
+		auto originRule = OriginRule.none;
+		if (request.resource == webSocketResource)
+			originRule = OriginRule.matchIfPresent;
+		else if (request.method != "GET" && request.method != "HEAD")
+			originRule = OriginRule.required;
 		auto rejection = checkRequestPolicy(request.headers.getAll("Host"),
-			request.headers.getAll("Origin"), request.resource == webSocketResource,
-			authEnabled, request.resource);
+			request.headers.getAll("Origin"), originRule,
+			authEnabled, request.resource, request.method);
 		if (!rejection.isNull)
 		{
 			warningf("%s", rejection.get.logMessage);
@@ -273,6 +278,7 @@ class TransportAdapter
 			"img-src 'self' data:; " ~
 			"object-src 'none'; " ~
 			"base-uri 'self'; " ~
+			"form-action 'self'; " ~
 			"frame-ancestors 'none'";
 		conn.sendResponse(response);
 	}
@@ -1006,7 +1012,7 @@ unittest
 }
 
 version (unittest) private HttpResponse requestOverUnixSocket(
-	string user, string pass, string resource, string host, string origin = null)
+	string user, string pass, string resource, string host, string origin = null, string method = "GET")
 {
 	import std.file : mkdir, rmdirRecurse, write;
 	import std.uuid : randomUUID;
@@ -1028,7 +1034,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 
 	auto request = new HttpRequest();
 	request.resource = resource;
-	request.method = "GET";
+	request.method = method;
 	if (host !is null)
 		request.headers["Host"] = host;
 	if (origin !is null)
@@ -1046,7 +1052,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	socketManager.loop();
 
 	assert(observedResponse !is null,
-		format!"GET %s produced no HTTP response: %s"(resource, disconnectReason));
+		format!"%s %s produced no HTTP response: %s"(method, resource, disconnectReason));
 	return observedResponse;
 }
 
@@ -1066,6 +1072,35 @@ unittest
 {
 	auto response = requestOverUnixSocket("user", "pass", "/", "cydo.example");
 	assert(response.status == HttpStatusCode.Unauthorized, response.status.to!string);
+}
+
+// A POST without Origin is rejected before Basic authentication.
+unittest
+{
+	import cydo.web.request_policy : unsafeOriginText;
+
+	auto response = requestOverUnixSocket("user", "pass", "/", "cydo.example", null, "POST");
+	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
+	assert(cast(string) response.data[].joinData().toGC() == unsafeOriginText);
+}
+
+// A POST with a matching Origin reaches Basic authentication.
+unittest
+{
+	auto response = requestOverUnixSocket("user", "pass", "/", "cydo.example", "https://cydo.example", "POST");
+	assert(response.status == HttpStatusCode.Unauthorized, response.status.to!string);
+}
+
+// The application index limits form submissions to its own origin.
+unittest
+{
+	import std.algorithm : canFind, map;
+	import std.string : split, strip;
+
+	auto response = requestOverUnixSocket("", "", "/", "localhost:3940");
+	assert(response.status == HttpStatusCode.OK, response.status.to!string);
+	auto policy = response.headers.get("Content-Security-Policy", null);
+	assert(policy.split(";").map!(directive => directive.strip()).canFind("form-action 'self'"), policy);
 }
 
 // The no-auth Host check runs before serving the public manifest.

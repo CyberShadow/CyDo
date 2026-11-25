@@ -1,5 +1,6 @@
-/// Reject cross-site WebSocket upgrades that could reuse cached Basic-auth
-/// credentials. The no-auth Host and bind restrictions address DNS rebinding
+/// Require same-origin unsafe requests and reject cross-site WebSocket upgrades.
+/// This prevents requests from reusing cached Basic-auth credentials across sites.
+/// The no-auth Host and bind restrictions address DNS rebinding
 /// and LAN exposure. The loopback lists are deliberately non-configurable.
 module cydo.web.request_policy;
 
@@ -33,6 +34,8 @@ struct RequestRejection
 	string logMessage;
 }
 
+enum OriginRule { none, matchIfPresent, required }
+
 private enum loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
 
 enum noAuthHostText = "Authentication is disabled, so CyDo only accepts requests "
@@ -41,6 +44,10 @@ enum noAuthHostText = "Authentication is disabled, so CyDo only accepts requests
 
 enum originMismatchText = "WebSocket connection refused: the Origin header does "
 	~ "not match the Host header. If CyDo is behind a reverse proxy, the proxy must "
+	~ "forward the original Host header.\n";
+
+enum unsafeOriginText = "Request refused: the Origin header is missing or does not "
+	~ "match the Host header. If CyDo is behind a reverse proxy, the proxy must "
 	~ "forward the original Host header.\n";
 
 /// Parse a Host header, keeping brackets around an IPv6 literal.
@@ -111,7 +118,7 @@ private string describeHeaders(const(string)[] values)
 
 Nullable!RequestRejection checkRequestPolicy(
 	const(string)[] hostHeaders, const(string)[] originHeaders,
-	bool webSocket, bool authEnabled, string resource)
+	OriginRule originRule, bool authEnabled, string resource, string method)
 {
 	auto host = hostHeaders.length == 1 ? parseHostHeader(hostHeaders[0]) : Nullable!Authority.init;
 	if (!authEnabled && (host.isNull || !loopbackHosts.canFind(host.get.host)))
@@ -119,7 +126,8 @@ Nullable!RequestRejection checkRequestPolicy(
 			format!"Rejected request for %s: Host %s is not a loopback name and authentication is disabled"(
 				resource, describeHeaders(hostHeaders))));
 
-	if (!webSocket || originHeaders.length == 0)
+	if (originRule == OriginRule.none
+		|| (originRule == OriginRule.matchIfPresent && originHeaders.length == 0))
 		return Nullable!RequestRejection.init;
 
 	auto origin = originHeaders.length == 1 ? parseOrigin(originHeaders[0]) : Nullable!Origin.init;
@@ -132,6 +140,11 @@ Nullable!RequestRejection checkRequestPolicy(
 		if (authority.host == host.get.host && originPort == hostPort)
 			return Nullable!RequestRejection.init;
 	}
+
+	if (originRule == OriginRule.required)
+		return Nullable!RequestRejection(RequestRejection(HttpStatusCode.Forbidden,
+			unsafeOriginText, format!"Rejected %s %s: Origin %s does not match Host %s"(
+				method, resource, describeHeaders(originHeaders), describeHeaders(hostHeaders))));
 
 	return Nullable!RequestRejection(RequestRejection(HttpStatusCode.Forbidden,
 		originMismatchText, format!"Rejected WebSocket upgrade: Origin %s does not match Host %s"(
@@ -212,11 +225,11 @@ unittest
 		assert(parseOrigin(value).isNull, format!"Accepted malformed Origin %s"(value));
 }
 
-// With auth enabled, only WebSocket requests carrying an Origin require a match.
+// With auth enabled, the WebSocket Origin rule checks the header if present.
 unittest
 {
-	assert(checkRequestPolicy(["cydo.example"], [], true, true, "/ws").isNull);
-	assert(checkRequestPolicy(["cydo.example"], ["https://evil.example"], false, true, "/").isNull);
+	assert(checkRequestPolicy(["cydo.example"], [], OriginRule.matchIfPresent, true, "/ws", "GET").isNull);
+	assert(checkRequestPolicy(["cydo.example"], ["https://evil.example"], OriginRule.none, true, "/", "GET").isNull);
 
 	struct TestCase
 	{
@@ -231,7 +244,7 @@ unittest
 		TestCase("cydo.example:80", "http://cydo.example"),
 		TestCase("[::1]:3940", "http://[::1]:3940"),
 	])
-		assert(checkRequestPolicy([test.host], [test.origin], true, true, "/ws").isNull,
+		assert(checkRequestPolicy([test.host], [test.origin], OriginRule.matchIfPresent, true, "/ws", "GET").isNull,
 			format!"Rejected Host %s with Origin %s"(test.host, test.origin));
 }
 
@@ -257,7 +270,7 @@ unittest
 		TestCase(["cydo.example", "cydo.example"], ["https://cydo.example"]),
 	])
 	{
-		auto rejection = checkRequestPolicy(test.hosts, test.origins, true, true, "/ws");
+		auto rejection = checkRequestPolicy(test.hosts, test.origins, OriginRule.matchIfPresent, true, "/ws", "GET");
 		assert(!rejection.isNull, format!"Accepted Host %s with Origin %s"(test.hosts, test.origins));
 		assert(rejection.get.status == HttpStatusCode.Forbidden);
 		assert(rejection.get.responseText == originMismatchText);
@@ -269,14 +282,57 @@ unittest
 	}
 }
 
+// A required Origin must be present, unambiguous, and match the Host authority.
+unittest
+{
+	struct TestCase
+	{
+		string host;
+		string[] origins;
+	}
+
+	foreach (test; [
+		TestCase("cydo.example", []),
+		TestCase("cydo.example", ["null"]),
+		TestCase("cydo.example", ["https://cydo.example", "https://cydo.example"]),
+		TestCase("localhost:3940", ["http://localhost:3941"]),
+		TestCase("cydo.example:80", ["https://cydo.example"]),
+		TestCase("cydo.example", ["http://evil.example"]),
+	])
+	{
+		auto rejection = checkRequestPolicy([test.host], test.origins, OriginRule.required, true, "/", "POST");
+		assert(!rejection.isNull, format!"Accepted Host %s with Origin %s"(test.host, test.origins));
+		assert(rejection.get.status == HttpStatusCode.Forbidden);
+		assert(rejection.get.responseText == unsafeOriginText);
+	}
+}
+
+// Matching Origins work behind a TLS-terminating proxy and on a loopback port.
+unittest
+{
+	assert(checkRequestPolicy(["cydo.example"], ["https://cydo.example"],
+		OriginRule.required, true, "/", "POST").isNull);
+	assert(checkRequestPolicy(["localhost:3940"], ["http://localhost:3940"],
+		OriginRule.required, false, "/", "POST").isNull);
+}
+
+// The unauthenticated Host restriction takes precedence over a missing required Origin.
+unittest
+{
+	auto rejection = checkRequestPolicy(["evil.example"], [], OriginRule.required, false, "/", "POST");
+	assert(!rejection.isNull);
+	assert(rejection.get.status == HttpStatusCode.Forbidden);
+	assert(rejection.get.responseText == noAuthHostText);
+}
+
 // Without auth, the same loopback names are accepted on HTTP and WebSocket routes.
 unittest
 {
 	foreach (host; ["localhost", "localhost:3940", "127.0.0.1", "127.0.0.1:80",
 		"[::1]", "[::1]:3940", "LOCALHOST:3940"])
 	{
-		assert(checkRequestPolicy([host], [], false, false, "/").isNull, host);
-		assert(checkRequestPolicy([host], [], true, false, "/ws").isNull, host);
+		assert(checkRequestPolicy([host], [], OriginRule.none, false, "/", "GET").isNull, host);
+		assert(checkRequestPolicy([host], [], OriginRule.matchIfPresent, false, "/ws", "GET").isNull, host);
 	}
 }
 
@@ -291,7 +347,8 @@ unittest
 	{
 		foreach (resource; ["/", "/manifest.json", "/ws"])
 		{
-			auto rejection = checkRequestPolicy(hosts, [], resource == "/ws", false, resource);
+			auto rule = resource == "/ws" ? OriginRule.matchIfPresent : OriginRule.none;
+			auto rejection = checkRequestPolicy(hosts, [], rule, false, resource, "GET");
 			assert(!rejection.isNull, format!"Accepted Host %s for %s"(hosts, resource));
 			assert(rejection.get.status == HttpStatusCode.Forbidden);
 			assert(rejection.get.responseText == noAuthHostText);
@@ -306,7 +363,7 @@ unittest
 // The Host rejection takes precedence over an Origin mismatch.
 unittest
 {
-	auto rejection = checkRequestPolicy(["evil.example"], ["http://localhost"], true, false, "/ws");
+	auto rejection = checkRequestPolicy(["evil.example"], ["http://localhost"], OriginRule.matchIfPresent, false, "/ws", "GET");
 	assert(!rejection.isNull);
 	assert(rejection.get.status == HttpStatusCode.Forbidden);
 	assert(rejection.get.responseText == noAuthHostText);
