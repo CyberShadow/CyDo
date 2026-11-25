@@ -662,7 +662,7 @@ describe("history replay reset", () => {
         item_type: "user_message",
         content: [{ type: "text", text: "local pending" }],
         is_replay: true,
-        correlation_id: "nonce-1",
+        browser_nonce: "nonce-1",
       }),
     );
 

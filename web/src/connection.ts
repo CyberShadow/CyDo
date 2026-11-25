@@ -52,7 +52,12 @@ export class Connection {
     | ((tid: number, event: AgnosticEvent, seq: number, ts?: number) => void)
     | null = null;
   onUnconfirmedUserMessage:
-    | ((tid: number, msg: AgnosticEvent, correlationId?: string) => void)
+    | ((
+        tid: number,
+        msg: AgnosticEvent,
+        browserNonce?: string,
+        nativeUuid?: string,
+      ) => void)
     | null = null;
   onAgentAck: ((tid: number, nonce: string) => void) | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
@@ -211,14 +216,15 @@ export class Connection {
           this.onControlMessage?.(raw as unknown as ControlMessage);
         } else if ("tid" in raw && typeof raw.tid === "number") {
           if ("unconfirmedUserEvent" in raw) {
-            const correlationId =
-              typeof raw.correlation_id === "string" && raw.correlation_id
-                ? raw.correlation_id
+            const browserNonce =
+              typeof raw.browser_nonce === "string"
+                ? raw.browser_nonce
                 : undefined;
             this.onUnconfirmedUserMessage?.(
               raw.tid,
               raw.unconfirmedUserEvent as AgnosticEvent,
-              correlationId,
+              browserNonce,
+              typeof raw.native_uuid === "string" ? raw.native_uuid : undefined,
             );
           } else if (
             "agentAck" in raw &&
@@ -299,13 +305,13 @@ export class Connection {
     return false;
   }
 
-  sendMessage(tid: number, content: ContentBlock[], nonce?: string) {
+  sendMessage(tid: number, content: ContentBlock[], nonce: string) {
     this.send(
       JSON.stringify({
         type: "message",
         tid,
         content,
-        ...(nonce ? { correlation_id: nonce } : {}),
+        correlation_id: nonce,
       }),
     );
   }

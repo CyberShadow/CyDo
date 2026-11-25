@@ -279,7 +279,6 @@ test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-o
 
   // Establish a real session by exchanging one message so the second message
   // uses the normal handleUserMessage path (which attaches a nonce).
-  // create_task (first message) sends no nonce, so no agentAck is emitted.
   await sendMessage(page, 'Please reply with "copilot-ack2-ready"');
   await expect(assistantText(page, "copilot-ack2-ready")).toBeVisible({
     timeout: responseTimeout(agentType),
@@ -481,13 +480,13 @@ test("identical-text messages use separate nonces (no placeholder collision)", {
       const entries = [
         {
           tid,
-          nonce: "nonce-dedup-aaa-111",
+          nonce: "00000000-0000-4000-8000-000000000001",
           content,
           createdAt: Date.now() - 2000,
         },
         {
           tid,
-          nonce: "nonce-dedup-bbb-222",
+          nonce: "00000000-0000-4000-8000-000000000002",
           content,
           createdAt: Date.now() - 1000,
         },

@@ -1,4 +1,5 @@
 import { test as base } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
 import { join } from "path";
@@ -216,6 +217,7 @@ test("two agents sharing a driver get separate sandbox envs", async ({
     ws.send(
       JSON.stringify({
         type: "message",
+        correlation_id: randomUUID(),
         tid,
         content: [{ type: "text", text: 'Please reply with "done"' }],
       }),

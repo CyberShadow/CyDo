@@ -631,8 +631,10 @@ EOF
               # Send "stall session" to waiting chain tasks via WebSocket.
               # This makes their claude processes call the mock API, which stalls,
               # setting isProcessing=true — required for the "waiting" sidebar icon.
-              printf '%s\n%s\n%s\n%s\n' '{"type":"message","tid":1658,"content":[{"type":"text","text":"stall session"}]}' '{"type":"message","tid":1676,"content":[{"type":"text","text":"stall session"}]}' '{"type":"message","tid":1677,"content":[{"type":"text","text":"stall session"}]}' '{"type":"message","tid":1700,"content":[{"type":"text","text":"stall session"}]}' \
-                | ${pkgs.websocat}/bin/websocat -n -H "Cookie: $CYDO_SCREENSHOT_COOKIE" ws://127.0.0.1:3950/ws &
+              for tid in 1658 1676 1677 1700; do
+                nonce=$(${pkgs.util-linux}/bin/uuidgen --random)
+                printf '{"type":"message","tid":%s,"correlation_id":"%s","content":[{"type":"text","text":"stall session"}]}\n' "$tid" "$nonce"
+              done | ${pkgs.websocat}/bin/websocat -n -H "Cookie: $CYDO_SCREENSHOT_COOKIE" ws://127.0.0.1:3950/ws &
               WSCAT_PID=$!
               # Wait for the stall to take effect (API calls reach mock, isProcessing=true)
               sleep 3

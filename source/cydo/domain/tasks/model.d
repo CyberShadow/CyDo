@@ -551,19 +551,31 @@ enum SubmissionTailState { pending, canonical, absorbed }
 struct NativeSubmissionObservation
 {
 	bool found;
-	string browserNonce;
+	bool browserOriginated;
+	string correlationId;
 	bool stdoutSeen;
 	SubmissionTailState tailState;
 }
 
+private struct AppServerAcceptedSubmission
+{
+	ulong generation;
+	bool browserOriginated;
+}
+
 private struct NativeSubmission
 {
-	string browserNonce;
+	bool browserOriginated;
+	string correlationId;
 	ulong generation;
 	bool stdoutSeen;
 	SubmissionTailState tailState;
-	/// The message text as displayed (pendingSteeringTexts entry).
+}
+
+struct PendingSubmission
+{
 	string text;
+	string nativeUuid;
 }
 
 struct GeneratedSuggestions
@@ -639,7 +651,7 @@ struct TaskData
 	/// Exact caller UUID registrations for this history lineage. Browser nonces
 	/// are correlation metadata only; UUID ownership is never FIFO-derived.
 	private NativeSubmission[string] nativeSubmissions;
-	private ulong[string] appServerAcceptedNonceGeneration;
+	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
 	/// Browser nonce delivery leases held until the matching submission settles.
 	ulong[string] inFlightUiNonceGeneration;
 	ProcessLaunch launch;
@@ -680,44 +692,38 @@ struct TaskData
 	void clearSubmissionCorrelationState()
 	{
 		nativeSubmissions = null;
-		appServerAcceptedNonceGeneration = null;
+		appServerAcceptedSubmissions = null;
 		inFlightUiNonceGeneration = null;
 	}
 
-	void reserveNativeSubmission(string uuid, string nonce, ulong generation,
-		string text)
+	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,
+		string correlationId = null)
 	{
 		assert(uuid.length > 0, "native submission UUID must not be empty");
 		assert(uuid !in nativeSubmissions, "duplicate native submission UUID");
-		nativeSubmissions[uuid] = NativeSubmission(nonce, generation, false,
-			SubmissionTailState.pending, text);
+		nativeSubmissions[uuid] = NativeSubmission(browserOriginated, correlationId, generation, false,
+			SubmissionTailState.pending);
 	}
 
-	/// The native UUID of the browser submission `nonce` while the agent has
-	/// neither replayed nor recorded consuming it, else null.
-	string unconsumedNativeSubmission(string nonce) const
+	/// Whether the browser submission under this UUID is still withdrawable.
+	bool unconsumedNativeSubmission(string uuid) const
 	{
-		assert(nonce.length > 0, "browser submission lookup requires a nonce");
-		foreach (uuid, ref submission; nativeSubmissions)
-			if (submission.browserNonce == nonce && !submission.stdoutSeen
-				&& submission.tailState == SubmissionTailState.pending)
-				return uuid;
-		return null;
+		auto submission = uuid in nativeSubmissions;
+		return submission !is null && submission.browserOriginated && !submission.stdoutSeen
+			&& submission.tailState == SubmissionTailState.pending;
 	}
 
-	/// The agent withdrew an unconsumed submission: forget it, and its text
-	/// as a pending steering text.
+	/// Forget the withdrawn submission and its pending history entry.
 	void withdrawNativeSubmission(string uuid, ulong generation)
 	{
 		import std.algorithm : countUntil, remove;
 
-		auto submission = uuid in nativeSubmissions;
-		assert(submission !is null, "withdrawn native submission must be reserved");
-		auto text = (*submission).text;
+		assert(uuid in nativeSubmissions, "withdrawn native submission must be reserved");
 		cancelUnobservedNativeSubmission(uuid, generation);
-		auto index = pendingSteeringTexts.countUntil(text);
+		auto index = pendingSubmissions.countUntil!(entry => entry.nativeUuid == uuid);
+		// Acceptance may still be pending when the CLI confirms withdrawal.
 		if (index >= 0)
-			pendingSteeringTexts = pendingSteeringTexts.remove(index);
+			pendingSubmissions = pendingSubmissions.remove(index);
 	}
 
 	NativeSubmissionObservation observeNativeStdout(string uuid, ulong generation)
@@ -727,7 +733,8 @@ struct TaskData
 		assert((*submission).generation == generation,
 			"native submission belongs to a stale history lineage");
 		(*submission).stdoutSeen = true;
-		auto result = NativeSubmissionObservation(true, (*submission).browserNonce,
+		auto result = NativeSubmissionObservation(true, (*submission).browserOriginated,
+			(*submission).correlationId,
 			true, (*submission).tailState);
 		if ((*submission).tailState != SubmissionTailState.pending)
 			nativeSubmissions.remove(uuid);
@@ -747,7 +754,8 @@ struct TaskData
 			|| (*submission).tailState == terminal,
 			"native submission has conflicting terminal observations");
 		(*submission).tailState = terminal;
-		auto result = NativeSubmissionObservation(true, (*submission).browserNonce,
+		auto result = NativeSubmissionObservation(true, (*submission).browserOriginated,
+			(*submission).correlationId,
 			(*submission).stdoutSeen, terminal);
 		if ((*submission).stdoutSeen)
 			nativeSubmissions.remove(uuid);
@@ -771,24 +779,26 @@ struct TaskData
 	{
 		auto submission = uuid in nativeSubmissions;
 		return submission is null ? NativeSubmissionObservation.init
-			: NativeSubmissionObservation(true, (*submission).browserNonce,
-				(*submission).stdoutSeen, (*submission).tailState);
+			: NativeSubmissionObservation(true, (*submission).browserOriginated,
+				(*submission).correlationId, (*submission).stdoutSeen, (*submission).tailState);
 	}
 
-	void reserveAppServerAcceptedNonce(string nonce, ulong generation)
+	void reserveAppServerAcceptedCorrelation(string correlationId, ulong generation, bool browserOriginated)
 	{
-		assert(nonce.length > 0, "app-server receipt requires a browser nonce");
-		assert(nonce !in appServerAcceptedNonceGeneration,
-			"duplicate app-server accepted browser nonce");
-		appServerAcceptedNonceGeneration[nonce] = generation;
+		assert(correlationId.length > 0, "app-server receipt requires a correlation key");
+		assert(correlationId !in appServerAcceptedSubmissions,
+			"duplicate app-server accepted correlation key");
+		appServerAcceptedSubmissions[correlationId] = AppServerAcceptedSubmission(generation, browserOriginated);
 	}
 
-	void consumeAppServerAcceptedNonce(string nonce, ulong generation)
+	bool consumeAppServerAcceptedCorrelation(string correlationId, ulong generation)
 	{
-		auto accepted = nonce in appServerAcceptedNonceGeneration;
-		assert(accepted !is null && *accepted == generation,
+		auto accepted = correlationId in appServerAcceptedSubmissions;
+		assert(accepted !is null && accepted.generation == generation,
 			"Agent user echo correlation does not match an accepted submission");
-		appServerAcceptedNonceGeneration.remove(nonce);
+		auto browserOriginated = accepted.browserOriginated;
+		appServerAcceptedSubmissions.remove(correlationId);
+		return browserOriginated;
 	}
 
 	@property bool nativeUndoBlocksDelivery() const
@@ -938,13 +948,9 @@ struct TaskData
 		return null;
 	}
 
-	/// Texts of all messages sent to this task, in send order.
-	/// Populated by sendPreparedTaskMessage; NOT cleared by history reset.
-	/// Consumed by ensureHistoryLoaded to supply text for queue-operation:enqueue
-	/// lines (which Claude's JSONL does not include a content field for), and for
-	/// reload replay of un-flushed user messages on agents without queue-ops
-	/// (e.g. Copilot).
-	string[] pendingSteeringTexts;
+	/// Accepted submissions in send order, retained across history resets to
+	/// reconstruct unflushed user messages in histories without queue records.
+	PendingSubmission[] pendingSubmissions;
 	string pendingAskToolUseId;  // correlation ID of a pending AskUserQuestion call
 	JSONFragment pendingAskQuestions;  // serialized questions for re-broadcast on reconnect
 	string error;  // last stderr text on non-zero exit; cleared on restart
@@ -957,7 +963,7 @@ unittest
 	import std.exception : assertThrown;
 
 	auto task = TaskData(1, "local", "/tmp");
-	task.reserveNativeSubmission("u-one", "", 4, "one");
+	task.reserveNativeSubmission("u-one", false, 4);
 	assert(task.nativeSubmissionCount == 1
 		&& task.nativeSubmission("u-one").found);
 	auto canonical = task.observeNativeTail("u-one", SubmissionTailState.canonical, 4);
@@ -965,12 +971,12 @@ unittest
 	auto stdout = task.observeNativeStdout("u-one", 4);
 	assert(stdout.found && stdout.tailState == SubmissionTailState.canonical
 		&& task.nativeSubmissionCount == 0);
-	task.reserveNativeSubmission("u-two", "browser", 4, "two");
+	task.reserveNativeSubmission("u-two", true, 4);
 	auto absorbed = task.observeNativeStdout("u-two", 4);
-	assert(absorbed.browserNonce == "browser");
+	assert(absorbed.browserOriginated);
 	task.observeNativeTail("u-two", SubmissionTailState.absorbed, 4);
 	assert(task.nativeSubmissionCount == 0);
-	task.reserveNativeSubmission("u-three", "", 4, "three");
+	task.reserveNativeSubmission("u-three", false, 4);
 	task.cancelUnobservedNativeSubmission("u-three", 4);
 	assert(task.nativeSubmissionCount == 0);
 	assert(task.nativeUndoState == NativeUndoState.idle

@@ -210,6 +210,44 @@ describe("Connection client behavior", () => {
     ]);
   });
 
+  it.each([
+    ["harness", "native-uuid", undefined],
+    ["browser", "browser-nonce", "browser-nonce"],
+  ])(
+    "routes the explicit browser nonce and native UUID for %s messages",
+    (_origin, correlationId, browserNonce) => {
+      const conn = new Connection();
+      const unconfirmed = vi.fn();
+      conn.onUnconfirmedUserMessage = unconfirmed;
+
+      const nativeUuid = "native-uuid";
+      const event = {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: nativeUuid,
+        content: [{ type: "text", text: "hello" }],
+        pending: true,
+      };
+      conn.connect();
+      MockWebSocket.instances[0]!.emitMessage(
+        JSON.stringify({
+          tid: 7,
+          unconfirmedUserEvent: event,
+          correlation_id: correlationId,
+          browser_nonce: browserNonce,
+          native_uuid: nativeUuid,
+        }),
+      );
+
+      expect(unconfirmed).toHaveBeenCalledExactlyOnceWith(
+        7,
+        event,
+        browserNonce,
+        nativeUuid,
+      );
+    },
+  );
+
   it("reports unknown top-level websocket messages", () => {
     const conn = new Connection();
     const errors: string[] = [];

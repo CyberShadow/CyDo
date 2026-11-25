@@ -26,7 +26,7 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	HistoryBoundaryKind, extractContentText;
 import cydo.runtime.config : AgentDriver;
 import cydo.domain.storage.persistence : LoadedHistory;
-import cydo.domain.tasks.model : QueueOperationProbe, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : PendingSubmission, QueueOperationProbe, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent, extractEventFromEnvelope,
 	extractTsFromEnvelope, isQueueOperation, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
@@ -436,12 +436,15 @@ class HistoryEventPipeline
 				buildOrphanAgentBody(td.agentName,
 					host_.configuredAgentNames is null ? null : host_.configuredAgentNames()));
 
-		if (!hasQueueOps && td.pendingSteeringTexts.length > userMsgFromJsonl)
+		if (!hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
 		{
 			import std.datetime : Clock;
-			foreach (text; td.pendingSteeringTexts[cast(size_t) userMsgFromJsonl .. $])
+			foreach (submission; td.pendingSubmissions[cast(size_t) userMsgFromJsonl .. $])
 			{
-				auto uuid = randomUUID().toString();
+				// Claude already assigned an identity before delivery.
+				auto uuid = submission.nativeUuid.length > 0
+					? submission.nativeUuid : randomUUID().toString();
+				auto text = submission.text;
 				// The row is Copilot's events.jsonl format, so undo can cut a
 				// Copilot history at it. Other agents' files neither use this
 				// format nor are CyDo's to append to.
@@ -631,7 +634,7 @@ class HistoryEventPipeline
 
 	void appendUnconfirmedUserMessage(int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
-		string nonce = null)
+		string nonce = null, string nativeUuid = null, string browserNonce = null)
 	{
 		import cydo.protocol : ItemStartedEvent;
 
@@ -649,7 +652,7 @@ class HistoryEventPipeline
 		auto userEvent = toJson(ev);
 		if (cydoMeta.length > 0)
 			userEvent = userEvent[0 .. $ - 1] ~ `,"meta":` ~ cydoMeta ~ `}`;
-		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce);
+		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid);
 		auto data = Data(toJson(envelope).representation);
 		// File-backed history loads here. A driver read only starts: the
 		// message takes its place among the live events buffered behind it,
@@ -660,7 +663,7 @@ class HistoryEventPipeline
 			return;
 		if (td.history.appendLive(data, null) != cast(size_t) -1)
 			host_.sendToSubscribed(tid, data);
-		td.pendingSteeringTexts ~= ev.text;
+		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
 	}
 
 	string appendTaskDiagnostic(int tid, string subject, string body)
@@ -2292,7 +2295,7 @@ unittest
 	fixture.pipeline.appendUnconfirmedUserMessage(fixture.tid,
 		[ContentBlock("text", "provisional")], null, null, "nonce");
 	assert(fixture.reads.length == 1 && fixture.sent.length == 0);
-	assert(fixture.task.pendingSteeringTexts == ["provisional"]);
+	assert(fixture.task.pendingSubmissions == [PendingSubmission("provisional")]);
 	fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid,
 		TranslatedEvent(`{"type":"turn/stop"}`, "agent raw"));
 	fixture.reads[0].fulfill(DriverHistory(

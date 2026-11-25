@@ -4,6 +4,9 @@ import {
   enterSession,
   responseTimeout,
   assistantText,
+  currentTaskTid,
+  historyPathForTask,
+  readHistoryFile,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 
@@ -163,6 +166,19 @@ test("multiple draft create-delete cycles", async ({ page }) => {
 });
 
 test("fast type and send before task_created", async ({ page, agentType }) => {
+  type ContentBlock = { type: string; text?: string };
+  const sends: Array<{
+    type: string;
+    correlation_id?: string;
+    content?: ContentBlock[];
+  }> = [];
+  page.on("websocket", (socket) => {
+    if (socket.url().endsWith("/ws")) {
+      socket.on("framesent", ({ payload }) =>
+        sends.push(JSON.parse(payload.toString())),
+      );
+    }
+  });
   await enterSession(page);
 
   const before = await snapshotTids(page);
@@ -170,9 +186,13 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
 
-  // Type and immediately send (no delay for task_created)
+  const clockStart = new Date();
+  await page.clock.install({ time: clockStart });
+  await page.clock.pauseAt(new Date(clockStart.getTime() + 60_000));
+  // Keep the draft-creation timer pending until this first send.
   await input.fill('Please reply with "fast-send-test"');
   await input.press("Enter");
+  await page.clock.resume();
   await expect(page).toHaveURL(/\/task\/\d+/, { timeout: 15_000 });
   await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
   await expect(input).toHaveValue("");
@@ -186,6 +206,44 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
   await expect(assistantText(page, "fast-send-test")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
+
+  const atomic = sends.find(
+    (frame) =>
+      frame.type === "create_task" &&
+      frame.content?.some(
+        (block) =>
+          block.type === "text" && block.text?.includes("fast-send-test"),
+      ),
+  );
+  expect(atomic?.correlation_id).toBeTruthy();
+  if (agentType === "claude") {
+    await expect
+      .poll(
+        () => {
+          const rows: Array<{
+            type: string;
+            uuid?: string;
+            message?: { content: string | ContentBlock[] };
+          }> = readHistoryFile(historyPathForTask(currentTaskTid(page)))
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line));
+          return rows.find(({ type, message }) => {
+            if (type !== "user" || !message) return false;
+            const { content } = message;
+            return typeof content === "string"
+              ? content.includes("fast-send-test")
+              : content.some(
+                  (block) =>
+                    block.type === "text" &&
+                    block.text?.includes("fast-send-test"),
+                );
+          })?.uuid;
+        },
+        { timeout: responseTimeout(agentType) },
+      )
+      .toBe(atomic?.correlation_id);
+  }
 
   // Assert no zombie draft tasks remain — any new sidebar items should not
   // have .draft-label (the sent task becomes active, not a lingering draft).

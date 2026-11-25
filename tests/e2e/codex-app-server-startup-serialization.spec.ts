@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import {
@@ -272,6 +273,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
         ws.send(
           JSON.stringify({
             type: "message",
+            correlation_id: randomUUID(),
             tid,
             content: [{ type: "text", text: 'Please reply with "done"' }],
           }),
@@ -439,6 +441,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
       ws.send(
         JSON.stringify({
           type: "message",
+          correlation_id: randomUUID(),
           tid,
           content: [{ type: "text", text: 'Please reply with "done"' }],
         }),

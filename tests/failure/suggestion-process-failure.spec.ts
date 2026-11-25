@@ -1,4 +1,5 @@
 import { test as base, expect } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "child_process";
 import { mkdirSync, cpSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -189,6 +190,7 @@ test("suggestion one-shot rejection keeps session responsive", async ({
     ws.send(
       JSON.stringify({
         type: "message",
+        correlation_id: randomUUID(),
         tid,
         content: [{ type: "text", text: 'Please reply with "done"' }],
       }),

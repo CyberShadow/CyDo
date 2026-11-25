@@ -59,7 +59,12 @@ const testState = vi.hoisted(() => {
         | null;
       onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null;
       onUnconfirmedUserMessage:
-        | ((tid: number, event: AgnosticEvent, correlationId?: string) => void)
+        | ((
+            tid: number,
+            event: AgnosticEvent,
+            correlationId?: string,
+            nativeUuid?: string,
+          ) => void)
         | null;
       onAgentAck: ((tid: number, nonce: string) => void) | null;
       onControlMessage: ((message: ControlMessage) => void) | null;
@@ -668,6 +673,33 @@ describe("submission acknowledgement routing", () => {
     vi.useRealTimers();
     testState.hidden = true;
     testState.animationFrames.clear();
+  });
+
+  it("records a harness message's native UUID on its provisional bubble", async () => {
+    const { connection } = await seedOrdinaryTask(42);
+    const nativeUuid = "a32a27af-7cc1-429d-888d-637c6cfcf9dd";
+
+    await act(() => {
+      connection.onUnconfirmedUserMessage?.(
+        42,
+        {
+          type: "item/started",
+          item_id: "harness-user",
+          item_type: "user_message",
+          content: [{ type: "text", text: "harness prompt" }],
+        },
+        undefined,
+        nativeUuid,
+      );
+    });
+
+    const messages = manager!.getByTid(42)?.messages;
+    expect(messages).toMatchObject([
+      { type: "user", isProvisional: true, nativeSubmissionUuid: nativeUuid },
+    ]);
+    expect(messages?.[0]?.uuid).toBeUndefined();
+    expect(messages?.[0]?.nonce).toBeUndefined();
+    expect(testState.outbox.acceptSend).not.toHaveBeenCalled();
   });
 
   it("allocates one composition UUID on New Task before typing", async () => {

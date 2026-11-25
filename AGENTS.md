@@ -123,7 +123,7 @@ All source in `web/src/`. Pure functional components with hooks.
 
 ### Message Flow
 
-1. Browser sends WebSocket JSON `{type: "message", sid, content}` to backend
+1. Browser sends WebSocket JSON `{type: "message", tid, content, correlation_id}` to the backend with a fresh UUID for each new send.
 2. Backend writes NDJSON to claude's stdin
 3. Claude outputs NDJSON on stdout
 4. Backend wraps each line with `{sid, timestamp, event}` envelope and broadcasts to all WebSocket clients

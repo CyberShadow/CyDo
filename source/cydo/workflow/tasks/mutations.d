@@ -1499,7 +1499,7 @@ private:
 		import cydo.foundation.text.jsonl : jsonlRows;
 
 		auto td = host_.getTask(tid);
-		if (td.pendingSteeringTexts.length == 0 || !exists(access.path))
+		if (td.pendingSubmissions.length == 0 || !exists(access.path))
 			return;
 		auto content = readText(access.path);
 		auto inactive = access.agent.inactiveHistoryLines(content);
@@ -1507,8 +1507,8 @@ private:
 		foreach (i, line; content.jsonlRows.enumerate(1))
 			if (cast(int) i !in inactive && access.agent.isHistoryPrompt(line))
 				remaining++;
-		if (remaining < cast(int) td.pendingSteeringTexts.length)
-			td.pendingSteeringTexts = td.pendingSteeringTexts[0 .. remaining].dup;
+		if (remaining < cast(int) td.pendingSubmissions.length)
+			td.pendingSubmissions = td.pendingSubmissions[0 .. remaining].dup;
 	}
 
 	/// Preserve the history about to be undone as a completed "(pre-undo)"

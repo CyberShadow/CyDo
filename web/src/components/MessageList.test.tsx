@@ -1236,7 +1236,7 @@ describe("MessageList approval reconciliation", () => {
           item_id: "native-user",
           item_type: "user_message",
           content,
-          ...(replay ? { is_replay: true } : { correlation_id: "n1" }),
+          ...(replay ? { is_replay: true } : { browser_nonce: "n1" }),
           uuid: "native-approval",
           meta: { label },
         };

@@ -1050,29 +1050,42 @@ function reduceItemStartedUserMessage(
       ? (content as AssistantContentBlock[])
       : [{ type: "text" as const, text: "" }];
 
-  const eventNonce = (event as unknown as { correlation_id?: string })
-    .correlation_id;
+  const eventNonce = event.browser_nonce;
   const eventCydoMeta = (event as unknown as { meta?: CydoMeta }).meta;
   const eventUserText = canonicalUserTextFromContentAndMeta(
     blocks,
     eventCydoMeta,
   );
+  // An internal correlation key cannot settle any browser placeholder.
   const hasSameContent = (m: DisplayMessage) =>
+    (eventNonce !== undefined ||
+      !event.correlation_id ||
+      m.nonce === undefined) &&
     canonicalUserTextFromDisplayMessage(m) === eventUserText;
-  // Only local optimistic/unconfirmed bubbles are displaced by a replay.
-  // Queue-emitted history bubbles retain their enqueue-N identity until their
-  // own user_message/consumed confirmation removes them.
-  const isReplayDisposableProvisionalUserMsg = (m: DisplayMessage) =>
-    m.isProvisional === true &&
-    m.expectedNativeUuid === undefined &&
-    (eventNonce ? m.nonce === eventNonce : !m.nonce || hasSameContent(m));
-  const isExpectedReplayProvisionalUserMsg = (m: DisplayMessage) =>
-    m.isProvisional === true &&
-    m.expectedNativeUuid !== undefined &&
-    m.expectedNativeUuid === event.uuid;
+  const echoUuid = event.uuid;
+  const claude = s.driver === "claude";
+  const matchesIdentity = (message: DisplayMessage) =>
+    (eventNonce !== undefined && message.nonce === eventNonce) ||
+    (echoUuid !== undefined &&
+      (message.expectedNativeUuid === echoUuid ||
+        message.nativeSubmissionUuid === echoUuid ||
+        (claude && message.nonce === echoUuid)));
+  // Claude's echo UUID identifies the send; fallback is only for placeholders
+  // whose send identity is unknown. Other drivers can assign their own UUIDs.
+  const permitsFallback = (message: DisplayMessage) =>
+    !eventNonce &&
+    (!claude ||
+      (message.nonce === undefined &&
+        message.nativeSubmissionUuid === undefined));
+  // Queue-emitted history bubbles await their own consumed confirmation.
+  const isReplayDisposable = (message: DisplayMessage) =>
+    message.isProvisional === true &&
+    message.expectedNativeUuid === undefined &&
+    permitsFallback(message) &&
+    (!message.nonce || hasSameContent(message));
 
-  let pendingMsg: DisplayMessage | undefined;
-  let expectedDropIdx = -1;
+  let exactIdx = -1;
+  let pendingFallback: DisplayMessage | undefined;
   let disposableDropIdx = -1;
   let matchIdx = -1;
   const disposableIndices: number[] = [];
@@ -1081,48 +1094,50 @@ function reduceItemStartedUserMessage(
     const message = s.messages[i]!;
     if (message.type !== "user") continue;
     const isPending = message.ackState !== undefined && message.ackState > 1;
-
-    // Read pending metadata before removing the matched placeholder.
     if (
-      !pendingMsg &&
+      exactIdx < 0 &&
+      (isPending || message.isProvisional) &&
+      matchesIdentity(message)
+    )
+      exactIdx = i;
+    if (
+      !pendingFallback &&
       isPending &&
-      (eventNonce
-        ? message.nonce === eventNonce
-        : !message.nonce || hasSameContent(message))
-    ) {
-      pendingMsg = message;
-    }
-
-    if (event.is_replay) {
-      // An exact native UUID wins over the first disposable placeholder.
-      if (expectedDropIdx < 0 && isExpectedReplayProvisionalUserMsg(message))
-        expectedDropIdx = i;
-      if (
-        disposableDropIdx < 0 &&
-        isReplayDisposableProvisionalUserMsg(message)
-      )
-        disposableDropIdx = i;
-    } else if (!event.pending && matchIdx < 0) {
-      if (
-        isPending &&
-        !message.uuid &&
-        (eventNonce ? message.nonce === eventNonce : hasSameContent(message))
-      ) {
-        matchIdx = i;
-      } else if (!eventNonce && isReplayDisposableProvisionalUserMsg(message)) {
+      permitsFallback(message) &&
+      (!message.nonce || hasSameContent(message))
+    )
+      pendingFallback = message;
+    if (isReplayDisposable(message)) {
+      if (disposableDropIdx < 0) disposableDropIdx = i;
+      if (!event.is_replay && !event.pending && !claude)
         disposableIndices.push(i);
-      }
     }
+    if (
+      !event.is_replay &&
+      !event.pending &&
+      matchIdx < 0 &&
+      isPending &&
+      !message.uuid &&
+      permitsFallback(message) &&
+      hasSameContent(message)
+    )
+      matchIdx = i;
   }
+  const pendingMsg = exactIdx >= 0 ? s.messages[exactIdx] : pendingFallback;
 
   let state = s;
   let displacedPlaceholder: DisplayMessage | undefined;
   let reconciled: DisplayMessage | undefined;
-  const dropIdx = event.is_replay
-    ? expectedDropIdx >= 0
-      ? expectedDropIdx
-      : disposableDropIdx
-    : matchIdx;
+  const dropIdx =
+    event.is_replay || !event.pending
+      ? exactIdx >= 0
+        ? exactIdx
+        : event.is_replay
+          ? disposableDropIdx
+          : matchIdx >= 0 || !claude
+            ? matchIdx
+            : disposableDropIdx
+      : -1;
   if (dropIdx >= 0) {
     reconciled = s.messages[dropIdx];
     if (event.is_replay) displacedPlaceholder = reconciled;
@@ -1196,6 +1211,7 @@ function reduceItemStartedUserMessage(
     nonce: event.is_replay ? undefined : pendingMsg?.nonce,
     cydoMeta:
       displacedPlaceholder?.cydoMeta ?? pendingMsg?.cydoMeta ?? eventCydoMeta,
+    nativeSubmissionUuid: reconciled?.nativeSubmissionUuid,
     removed: displacedPlaceholder?.removed,
     ts,
   });

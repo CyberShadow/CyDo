@@ -709,13 +709,68 @@ describe("live user echo reconciliation", () => {
       asEvent({
         ...replayUserEvent,
         is_replay: false,
-        correlation_id: "another-client",
+        browser_nonce: "another-client",
       }),
       replaySeq,
     );
     expect(echoed.messages).toHaveLength(2);
     expect(echoed.messages[0]).toBe(placeholder);
     expect(echoed.messages[1]?.id).toBe("user-echo-2");
+  });
+
+  it.each([true, false])(
+    "matches the second ordinary Claude harness send by native UUID (replay=%s)",
+    (isReplay) => {
+      const content = [{ type: "text" as const, text: "same harness prompt" }];
+      const first = {
+        id: "first-harness",
+        type: "user" as const,
+        content,
+        nativeSubmissionUuid: "first-uuid",
+        pending: true,
+        isProvisional: true,
+        ackState: 3 as const,
+      };
+      const second = {
+        ...first,
+        id: "second-harness",
+        nativeSubmissionUuid: "second-uuid",
+      };
+      const state: TaskState = {
+        ...makeState(),
+        driver: "claude",
+        messages: [first, second],
+      };
+      const echoed = reduceMessage(state, {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "cc-user-msg",
+        uuid: second.nativeSubmissionUuid,
+        is_replay: isReplay,
+        content,
+      });
+
+      expect(echoed.messages).toEqual([
+        first,
+        expect.objectContaining({
+          id: second.id,
+          uuid: second.nativeSubmissionUuid,
+          nativeSubmissionUuid: second.nativeSubmissionUuid,
+        }),
+      ]);
+    },
+  );
+
+  it("keeps a browser placeholder when a harness echo uses the same key", () => {
+    const state = makeUnconfirmedState();
+    const echoed = reduceMessage(state, {
+      ...replayUserEvent,
+      is_replay: false,
+      correlation_id: correlationId,
+    });
+
+    expect(echoed.messages).toHaveLength(2);
+    expect(echoed.messages[0]).toBe(state.messages[0]);
   });
 
   it.each([
@@ -889,7 +944,7 @@ describe("live user echo reconciliation", () => {
         item_type: "user_message",
         item_id: "native-user",
         content: [{ type: "text", text: "steered-reply" }],
-        correlation_id: nonce,
+        browser_nonce: nonce,
       }),
     );
     expect(echoed.messages[0]?.id).toBe("pending");

@@ -108,8 +108,8 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             }
             if (
               event.is_replay &&
-              event.correlation_id &&
-              localNonces.has(event.correlation_id)
+              event.browser_nonce &&
+              localNonces.has(event.browser_nonce)
             ) {
               cases.add("item/started:user_message:optimistic-echo");
               if (event.pending)
@@ -230,7 +230,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
           ) {
             const placeholder = state.messages.find(
               (message) =>
-                message.isProvisional && message.nonce === event.correlation_id,
+                message.isProvisional && message.nonce === event.browser_nonce,
             );
             expect(placeholder).toMatchObject({ pending: true });
             state = reduceMessage(state, event, seq, ts);

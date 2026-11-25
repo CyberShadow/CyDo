@@ -1502,7 +1502,7 @@ export function useTaskManager(
   // Reduces against the mutable liveStates map (synchronous), fires
   // notifications, then enqueues a Preact state update for rendering.
   const handleUnconfirmedUserMessage = useCallback(
-    (tid: number, msg: AgnosticEvent, correlationId?: string) => {
+    (tid: number, msg: AgnosticEvent, nonce?: string, nativeUuid?: string) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
       const effects = editorId
@@ -1533,9 +1533,9 @@ export function useTaskManager(
       // If a local ackState=4 placeholder with this nonce exists, upgrade it
       // to ackState=3 (backend acked). Otherwise insert a fresh ackState=3 bubble.
       let messages = prev.messages;
-      if (correlationId) {
+      if (nonce) {
         const idx = messages.findIndex(
-          (m) => m.type === "user" && m.nonce === correlationId,
+          (m) => m.type === "user" && m.nonce === nonce,
         );
         if (idx >= 0) {
           messages = messages.map((m, i) =>
@@ -1544,6 +1544,7 @@ export function useTaskManager(
                   ...m,
                   ackState: 3 as const,
                   pending: true,
+                  nativeSubmissionUuid: nativeUuid,
                   isProvisional: true,
                 }
               : m,
@@ -1567,7 +1568,8 @@ export function useTaskManager(
             content,
             ackState: 3 as const,
             pending: true,
-            nonce: correlationId,
+            nonce,
+            nativeSubmissionUuid: nativeUuid,
             cydoMeta: meta,
             isProvisional: true,
           },
@@ -2178,9 +2180,8 @@ export function useTaskManager(
             break;
           }
 
-          // Cycle is closing — compute inputDraft by multiset-subtracting the
-          // pre-reload snapshot against the canonical user texts in the final
-          // replayed messages (both sides use canonicalUserTextFromDisplayMessage).
+          // Reconcile the saved drafts against the completed transcript
+          // before publishing the loaded history.
           const inputDraft = reconcileInputDraft(t0);
 
           const t = {
@@ -2446,7 +2447,8 @@ export function useTaskManager(
           kind: "unconfirmed";
           tid: number;
           msg: AgnosticEvent;
-          correlationId?: string;
+          browserNonce?: string;
+          nativeUuid?: string;
         }
       | { kind: "agentAck"; tid: number; nonce: string }
       | {
@@ -2510,7 +2512,12 @@ export function useTaskManager(
           handleDraftUpdatedMessage(item.msg, item.receipt);
         else if (item.kind === "control") handleControlMessage(item.msg);
         else if (item.kind === "unconfirmed")
-          handleUnconfirmedUserMessage(item.tid, item.msg, item.correlationId);
+          handleUnconfirmedUserMessage(
+            item.tid,
+            item.msg,
+            item.browserNonce,
+            item.nativeUuid,
+          );
         else if (item.kind === "agentAck")
           handleAgentAck(dirty, item.tid, item.nonce);
         else if (item.kind === "historyBoundary") {
@@ -2715,11 +2722,11 @@ export function useTaskManager(
         throw new Error("Replacement event has no history boundary");
       enqueue({ kind: "historyBoundary", tid, msg, seq });
     };
-    conn.onUnconfirmedUserMessage = (tid, msg, correlationId) => {
+    conn.onUnconfirmedUserMessage = (tid, msg, browserNonce, nativeUuid) => {
       // Settle delivery immediately while keeping history replay batched.
-      if (correlationId && isCurrentOpenEpoch(openConnectionEpochRef.current))
-        outbox.acceptSend(tid, correlationId);
-      enqueue({ kind: "unconfirmed", tid, msg, correlationId });
+      if (browserNonce && isCurrentOpenEpoch(openConnectionEpochRef.current))
+        outbox.acceptSend(tid, browserNonce);
+      enqueue({ kind: "unconfirmed", tid, msg, browserNonce, nativeUuid });
     };
     conn.onAgentAck = (tid, nonce) => {
       enqueue({ kind: "agentAck", tid, nonce });

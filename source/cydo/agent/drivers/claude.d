@@ -4401,6 +4401,13 @@ unittest
 	}
 
 	{
+		enum nonce = "a32a27af-7cc1-429d-888d-637c6cfcf9dd";
+		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
+			[ContentBlock("text", "browser prompt")], nonce, MessageSource.user));
+		assert(input.uuid == nonce);
+	}
+
+	{
 		enum supplied = "A32A27AF-7CC1-429D-888D-637C6CFCF9DD";
 		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
 			[ContentBlock("text", "uuid transport")], supplied, MessageSource.harness));

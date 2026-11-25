@@ -1563,7 +1563,8 @@ class App
 		if (kind == BrowserSubmissionRejectionKind.native_undo_refused)
 			clientHub.sendToSubscribed(tid,
 				Data(toJson(ErrorMessage("error", reason, tid)).representation));
-		if (correlationId.length == 0)
+		// Malformed message requests can lack the very field being rejected.
+		if (correlationId.length == 0 && kind != BrowserSubmissionRejectionKind.invalid_message_nonce)
 			return;
 		BrowserSubmissionRejectedEvent event;
 		event.correlation_id = correlationId;
@@ -1659,6 +1660,8 @@ class App
 		ContentBlock[] blocks;
 		if (json.content.json !is null)
 			blocks = jsonParse!(ContentBlock[])(json.content.json);
+		if (blocks.length > 0 && !validateBrowserMessageNonce(ws, json.correlation_id, -1))
+			return;
 		if (!needsNormalization(blocks))
 			return createBrowserTask(ws, json, projectPath, at, ep, blocks);
 
@@ -1711,7 +1714,7 @@ class App
 
 		// If content is provided, send it as the first message atomically
 		if (blocks.length > 0)
-			submitInitialMessage(tid, blocks, MessageSource.user).except((Exception failure) {
+			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id).except((Exception failure) {
 				sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
 					submissionRejectionKind(failure), failure.msg);
 			}).ignoreResult();
@@ -1803,11 +1806,12 @@ class App
 	/// Start a new top-level task's session with its first message: `blocks`,
 	/// wrapped in the prompt of the task's entry point. Record any failure
 	/// on the task before propagating it to the caller.
-	private Promise!void submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source)
+	private Promise!void submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
+		string browserNonce = null)
 	{
 		Promise!void submission;
 		try
-			submission = prepareAndSubmitInitialMessage(tid, blocks, source);
+			submission = prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce);
 		catch (Exception e)
 			submission = reject!void(e);
 
@@ -1835,7 +1839,7 @@ class App
 	}
 
 	private Promise!void prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
-		MessageSource source)
+		MessageSource source, string browserNonce)
 	{
 		auto td = &tasks[tid];
 		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
@@ -1888,7 +1892,7 @@ class App
 		materializePendingTask(tid);
 		return tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
 			return sendTaskMessage(tid, messageToSend, msgContent, msgMeta,
-				null, true, &commitAcceptedInitialSubmission, source);
+				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0);
 		});
 	}
 
@@ -1995,17 +1999,23 @@ class App
 				&& probe.item_type == "user_message"
 				&& !probe.is_meta && !probe.pending)
 			{
-					auto local = td.observeNativeStdout(probe.uuid, td.history.generation);
-					if (local.found)
-					{
-						plan.localUserProvenance = LocalUserProvenance.registeredLocal;
-						if (local.browserNonce.length > 0)
-							plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
-								~ `,"correlation_id":` ~ toJson(local.browserNonce) ~ `}`;
-					}
-				if (!probe.is_replay && probe.correlation_id.length > 0)
-					td.consumeAppServerAcceptedNonce(probe.correlation_id,
-						td.history.generation);
+				auto local = td.observeNativeStdout(probe.uuid, td.history.generation);
+				if (local.found)
+				{
+					plan.localUserProvenance = LocalUserProvenance.registeredLocal;
+					if (local.correlationId.length > 0)
+						plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
+							~ `,"correlation_id":` ~ toJson(local.correlationId) ~ `}`;
+				}
+				string browserNonce;
+				if (local.browserOriginated)
+					browserNonce = local.correlationId;
+				if (!probe.is_replay && probe.correlation_id.length > 0
+					&& td.consumeAppServerAcceptedCorrelation(probe.correlation_id, td.history.generation))
+					browserNonce = probe.correlation_id;
+				if (browserNonce.length > 0)
+					plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
+						~ `,"browser_nonce":` ~ toJson(browserNonce) ~ `}`;
 			}
 		}
 
@@ -2101,6 +2111,26 @@ class App
 					td.inFlightUiNonceGeneration.remove(nonce);
 	}
 
+	private bool validateBrowserMessageNonce(WebSocketAdapter ws, string nonce, int tid)
+	{
+		import std.uuid : UUIDParsingException, parseUUID;
+		try
+		{
+			auto range = nonce;
+			auto uuid = parseUUID(range);
+			if (!uuid.empty && uuid.toString() == nonce)
+				return true;
+		}
+		catch (UUIDParsingException)
+		{
+			// Report malformed input through the same rejection path.
+		}
+		sendBrowserSubmissionRejected(ws, nonce, tid,
+			BrowserSubmissionRejectionKind.invalid_message_nonce,
+			"Message correlation id must be a canonical lowercase non-nil UUID");
+		return false;
+	}
+
 	private void handleUserMessage(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
@@ -2113,16 +2143,14 @@ class App
 				"Task is no longer available");
 			return;
 		}
-
+		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
+			return;
 		auto submissionGeneration = td.history.generation;
-		if (msgNonce.length > 0)
-		{
-			if (msgNonce in td.recentNonces)
+		if (msgNonce in td.recentNonces)
+			return;
+		if (auto leasedGeneration = msgNonce in td.inFlightUiNonceGeneration)
+			if (*leasedGeneration == submissionGeneration)
 				return;
-			if (auto leasedGeneration = msgNonce in td.inFlightUiNonceGeneration)
-				if (*leasedGeneration == submissionGeneration)
-					return;
-		}
 
 		auto refusal = browserSubmissionRefusal(tid, submissionGeneration);
 		if (refusal.reason.length)
@@ -2169,9 +2197,11 @@ class App
 			auto rejected = tid in tasks;
 			assert(rejected !is null,
 				"User message submission task disappeared");
+			// A reload can resend the same UUID under a new history generation.
+			if (rejected.history.generation != submissionGeneration)
+				return;
 			releaseUiNonceLease(rejected, msgNonce, submissionGeneration);
-			if (rejected.history.generation == submissionGeneration
-				&& rejected.status != TaskStatus.failed)
+			if (rejected.status != TaskStatus.failed)
 			{
 				auto translated = historyPipeline.appendTaskDiagnostic(tid,
 					"Failed to submit message", e.msg);
@@ -2272,7 +2302,7 @@ class App
 				return reject!(void, Exception)(new SubmissionHistoryCancelled(
 					"Submission was cancelled because task history changed"));
 			return sendTaskMessage(tid, messageToSend, blocks, userMsgMeta, msgNonce,
-				userMsgMeta.length > 0, &commitAcceptedBrowserSubmission, MessageSource.user);
+				userMsgMeta.length > 0, &commitAcceptedBrowserSubmission, MessageSource.user, true);
 		});
 	}
 
@@ -2340,30 +2370,31 @@ class App
 		auto claude = cast(ClaudeCodeSession) sessionForTask(tid);
 		if (claude is null)
 			return refuse("Only messages queued in a running Claude session can be un-sent");
-		auto nonce = json.correlation_id;
-		auto uuid = td.unconsumedNativeSubmission(nonce);
-		if (uuid is null)
+		auto uuid = json.correlation_id;
+		if (!td.unconsumedNativeSubmission(uuid))
 			return refuse("The message was already delivered");
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
 			import std.datetime : Clock;
 
 			auto current = tid in tasks;
-			if (current is null)
+			// A reload can reuse the UUID before the withdrawal settles.
+			if (current is null || current.history.generation != generation)
 				return;
 			if (!withdrawn)
 				return refuse("The message was already delivered");
-			// A history reload meanwhile forgets submissions; the CLI still
-			// withdrew the message, so the confirmation goes out regardless.
 			if (current.nativeSubmission(uuid).found)
 				current.withdrawNativeSubmission(uuid, generation);
 			auto translated = toJson(UserMessageConsumedEvent(uuid: uuid,
-				consumed_as: "cancelled", correlation_id: nonce));
+				consumed_as: "cancelled", correlation_id: uuid));
 			current.history.appendLive(Data(toJson(TaskEventEnvelope(tid,
 				Clock.currStdTime, JSONFragment(translated))).representation), null);
 			broadcastAppendedTaskEvent(tid, translated);
 		}, (Exception e) {
-			refuse("Un-send failed: " ~ e.msg);
+			// Errors from a previous lineage cannot settle the current attempt.
+			if (auto current = tid in tasks)
+				if (current.history.generation == generation)
+					refuse("Un-send failed: " ~ e.msg);
 		}).ignoreResult();
 	}
 
@@ -2586,10 +2617,10 @@ class App
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
-		MessageSource source = MessageSource.harness)
+		MessageSource source = MessageSource.harness, bool browserOriginated = false)
 	{
 		return sendPreparedTaskMessage(tid, content, broadcastContent, cydoMeta, true, nonce,
-			isContextBootstrap, acceptedSubmissionMutation, source);
+			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated);
 	}
 
 	/// Send a prepared message to the agent and emit the matching pending UI echo.
@@ -2601,7 +2632,7 @@ class App
 		bool captureUndoSnapshot = true, string nonce = null,
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
-		MessageSource source = MessageSource.harness)
+		MessageSource source = MessageSource.harness, bool browserOriginated = false)
 	{
 		import std.algorithm : min, filter;
 		import std.array : array;
@@ -2629,12 +2660,12 @@ class App
 			: content.filter!(b => b.type != "image").array;
 		auto submissionGeneration = td.history.generation;
 		import std.uuid : randomUUID;
-		auto nativeSubmissionUuid = agentForTask(tid).driver == AgentDriver.claude
-			? randomUUID().toString() : null;
+		string nativeSubmissionUuid;
+		// Only browser correlation IDs are native Claude send identities.
+		if (agentForTask(tid).driver == AgentDriver.claude)
+			nativeSubmissionUuid = browserOriginated ? nonce : randomUUID().toString();
 		if (nativeSubmissionUuid.length > 0)
-			td.reserveNativeSubmission(nativeSubmissionUuid,
-				nonce is null ? "" : nonce, submissionGeneration,
-				extractContentText(broadcastContent !is null ? broadcastContent : content));
+			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce);
 		Promise!AgentSubmissionReceipt submission;
 		try
 			submission = session.sendMessage(toSend, nonce, isContextBootstrap,
@@ -2662,15 +2693,15 @@ class App
 				break;
 			case AgentSubmissionReceipt.appServerAccepted:
 				if (nonce.length > 0)
-					accepted.reserveAppServerAcceptedNonce(nonce, submissionGeneration);
+					accepted.reserveAppServerAcceptedCorrelation(nonce, submissionGeneration, browserOriginated);
 				break;
 			}
 
 			if (acceptedSubmissionMutation !is null)
 				acceptedSubmissionMutation(accepted);
 			historyPipeline.appendUnconfirmedUserMessage(tid, content,
-				broadcastContent, cydoMeta, nonce);
-			if (nonce.length > 0)
+				broadcastContent, cydoMeta, nonce, nativeSubmissionUuid, browserOriginated ? nonce : null);
+			if (browserOriginated)
 			{
 				accepted.recentNonces[nonce] = true;
 				releaseUiNonceLease(accepted, nonce, submissionGeneration);
@@ -2683,12 +2714,15 @@ class App
 			derivedTextJobs.clearSuggestions(tid);
 			derivedTextJobs.discardInFlightSuggestions(tid);
 			broadcastTaskUpdate(tid);
-			if (receipt == AgentSubmissionReceipt.appServerAccepted)
+			if (browserOriginated && receipt == AgentSubmissionReceipt.appServerAccepted)
 				sendAgentAck(tid, nonce);
 		}, (Exception e) {
 			throw new AgentSubmissionRejected(e);
 		}).except((Exception e) {
-			if (auto current = tid in tasks)
+			auto current = tid in tasks;
+			// A new lineage may have reserved the same browser UUID while
+			// this submission's receipt was pending.
+			if (current !is null && current.history.generation == submissionGeneration)
 				removeUnobservedNativeSubmissionReservation(current, nativeSubmissionUuid,
 					submissionGeneration);
 			throw e;
@@ -4624,11 +4658,14 @@ unittest
 
 	// The entry guard precedes idle-start/active-steer work. It rejects both
 	// paths to the task's subscribers without materializing a message.
-	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid));
+	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
+		correlation_id: "00000000-0000-4000-8000-000000000020"));
 	app.tasks[tid].isProcessing = true;
-	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid));
-	assert(ws.sent.length == 2 && ws.sent[0].canFind("in progress")
-		&& ws.sent[1].canFind("in progress"));
+	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
+		correlation_id: "00000000-0000-4000-8000-000000000020"));
+	assert(ws.sent.length == 4);
+	foreach (index; [0, 2])
+		assert(jsonParse!ErrorMessage(ws.sent[index]).message.canFind("in progress"));
 
 	// The final delivery funnel independently protects internal and already
 	// scheduled sends. It has no requesting socket, so it reports refusal the
@@ -4646,18 +4683,19 @@ unittest
 	assert(funnelRefusals.length == 2 && funnelRefusals[0].canFind("not sent")
 		&& funnelRefusals[1].canFind("not sent"),
 		"Refused funnel delivery must reject the submission promise");
-	assert(ws.sent.length == 2, "Funnel refusal must not emit a socket error");
+	assert(ws.sent.length == 4, "Funnel refusal must not emit a socket error");
 
 	app.tasks[tid].markNativeUndoUnverified();
 	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
-		correlation_id: "native-undo-nonce"));
-	assert(ws.sent.length == 4
-		&& ws.sent[$ - 2].canFind("may already have changed or lost history")
-		&& ws.sent[$ - 2].canFind("blocked only in this running CyDo process")
-		&& ws.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& ws.sent[$ - 1].canFind(`"correlation_id":"native-undo-nonce"`)
-		&& parseJSON(ws.sent[$ - 1])["tid"].integer == tid
-		&& ws.sent[$ - 1].canFind(`"kind":"native_undo_refused"`));
+		correlation_id: "00000000-0000-4000-8000-000000000001"));
+	assert(ws.sent.length == 6);
+	auto error = jsonParse!ErrorMessage(ws.sent[$ - 2]);
+	assert(error.message.canFind("may already have changed or lost history")
+		&& error.message.canFind("blocked only in this running CyDo process"));
+	auto receipt = jsonParse!SubmissionRejectionProbe(ws.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-000000000001"
+		&& receipt.tid == tid && receipt.kind == "native_undo_refused");
 }
 
 /// Install robust logger implementation once.
@@ -4707,7 +4745,7 @@ version (unittest)
 	import configy.attributes : SetInfo;
 	import core.exception : AssertError;
 	import core.time : Duration;
-	import std.algorithm : canFind, count, countUntil;
+	import std.algorithm : canFind, count;
 	import std.conv : to;
 	import std.exception : assertThrown;
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
@@ -5165,16 +5203,18 @@ version (unittest) private final class GatedSubmissionFixture
 		app.taskTypeCatalog = new TaskTypeCatalog(bundled, definitions, (string name) => true);
 		app.taskTypeCatalog.reloadGlobal();
 		socket = new SubmissionCaptureWebSocket((string payload) {
-			if (payload.canFind(`"type":"task_updated"`))
-				publicationOrder ~= "task_update";
-			else if (payload.canFind(`"agentAck"`))
-				publicationOrder ~= "agent_ack";
-			else if (payload.canFind(`"type":"task_reload"`))
-				publicationOrder ~= "task_reload";
-			else if (payload.canFind(`"type":"title_update"`))
-				publicationOrder ~= "title_update";
-			else if (payload.canFind(`"type":"draft_updated"`))
-				publicationOrder ~= "draft_updated";
+			auto publication = jsonParse!TestPublicationProbe(payload);
+			switch (publication.type)
+			{
+			case "task_updated": publicationOrder ~= "task_update"; break;
+			case "task_reload", "title_update", "draft_updated":
+				publicationOrder ~= publication.type;
+				break;
+			default:
+				if (publication.agentAck.length > 0)
+					publicationOrder ~= "agent_ack";
+				break;
+			}
 		});
 		app.clientHub.add(socket);
 		app.clientHub.subscribe(socket, tid);
@@ -5287,7 +5327,7 @@ unittest
 
 	bool committed;
 	fixture.app.sendPreparedTaskMessage(fixture.tid, [ContentBlock("text", "last turn")],
-		null, null, false, nonce)
+		null, null, false, nonce, false, null, MessageSource.user, true)
 		.then(() { committed = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
 	assert(fixture.publicationOrder.length == 0);
 	replyThenExit(42);
@@ -5376,7 +5416,7 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	task.agentName = "test";
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "duplicate-photo");
+	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000050");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	assert(message.correlation_id in task.inFlightUiNonceGeneration);
@@ -5399,7 +5439,7 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.session.acceptsImages = true;
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "normalized-photo");
+	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000051");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	fixture.converter.gates[0].fulfill(testJpegBytes);
@@ -5421,14 +5461,14 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserHeicSubmission(fixture.tid, "first", "first-photo"));
+		testBrowserHeicSubmission(fixture.tid, "first", "00000000-0000-4000-8000-000000000052"));
 	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(fixture.tid, "second", "second-text"));
+		testBrowserSubmission(fixture.tid, "second", "00000000-0000-4000-8000-000000000053"));
 	drainNextTicks();
 	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0);
 	fixture.converter.gates[0].fulfill(testJpegBytes);
 	drainNextTicks();
-	assert(fixture.session.correlations == ["first-photo", "second-text"]);
+	assert(fixture.session.correlations == ["00000000-0000-4000-8000-000000000052", "00000000-0000-4000-8000-000000000053"]);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	fixture.session.accept(1, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
@@ -5453,16 +5493,16 @@ unittest
 
 	saveDraft(submittedDraft);
 	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserHeicSubmission(fixture.tid, submittedDraft, "photo-with-draft"));
+		testBrowserHeicSubmission(fixture.tid, submittedDraft, "00000000-0000-4000-8000-000000000054"));
 	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(fixture.tid, submittedDraft, "queued-text-with-draft"));
+		testBrowserSubmission(fixture.tid, submittedDraft, "00000000-0000-4000-8000-000000000055"));
 	drainNextTicks();
 	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0);
 
 	saveDraft(newerDraft);
 	fixture.converter.gates[0].fulfill(testJpegBytes);
 	drainNextTicks();
-	assert(fixture.session.correlations == ["photo-with-draft", "queued-text-with-draft"]);
+	assert(fixture.session.correlations == ["00000000-0000-4000-8000-000000000054", "00000000-0000-4000-8000-000000000055"]);
 	foreach (i, nonce; fixture.session.correlations)
 	{
 		fixture.session.accept(i, AgentSubmissionReceipt.appServerAccepted);
@@ -5486,7 +5526,7 @@ unittest
 			task.beginConfirmedNativeUndo();
 		else
 			task.archiving = true;
-		auto message = testBrowserHeicSubmission(fixture.tid, "blocked photo", "blocked-photo");
+		auto message = testBrowserHeicSubmission(fixture.tid, "blocked photo", "00000000-0000-4000-8000-000000000056");
 		fixture.app.handleUserMessage(fixture.socket, message);
 		assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid, undo
 			? BrowserSubmissionRejectionKind.native_undo_refused
@@ -5503,7 +5543,7 @@ unittest
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.heicConverter = new UnavailableHeicConverter("no bwrap");
 	fixture.app.submissionIntake = new SubmissionIntake(fixture.app.heicConverter);
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "unavailable-photo");
+	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000057");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
@@ -5523,7 +5563,7 @@ version (linux) unittest
 	fixture.app.heicConverter = makeGatedStartupConverter(gate, &fixture.app.broadcastServerStatus);
 	fixture.app.submissionIntake = new SubmissionIntake(fixture.app.heicConverter);
 
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "checking-photo");
+	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000058");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
@@ -5809,19 +5849,15 @@ unittest
 		userEchoes ~= plan.currentEvent;
 	};
 
-	void assertSingleCorrelation(TranslatedEvent event, string expectedNonce)
+	void assertCorrelation(TranslatedEvent event, string expectedNonce)
 	{
-		enum marker = `"correlation_id"`;
-		auto first = event.translated.countUntil(marker);
-		assert(first >= 0);
-		assert(event.translated[first + marker.length .. $].countUntil(marker) < 0);
 		auto user = jsonParse!ItemStartedEvent(event.translated);
-		assert(user.correlation_id == expectedNonce);
+		assert(user.correlation_id == expectedNonce && user.browser_nonce == expectedNonce);
 	}
 
 	bool fulfilled;
 	app.sendTaskMessage(tid, [ContentBlock("text", "gated submission")], null,
-		null, "submission-nonce").then(() {
+		null, "submission-nonce", false, null, MessageSource.user, true).then(() {
 		fulfilled = true;
 	}).ignoreResult();
 
@@ -5831,7 +5867,7 @@ unittest
 	assert(app.tasks[tid].history.length == 0);
 	assert(("submission-nonce" in app.tasks[tid].recentNonces) is null);
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
-	assert(app.tasks[tid].pendingSteeringTexts.length == 0);
+	assert(app.tasks[tid].pendingSubmissions.length == 0);
 	assert(userEventBroadcasts == 0);
 
 	session.acceptAndEmitUserEcho(0, "gated submission");
@@ -5843,12 +5879,12 @@ unittest
 	assert(("submission-nonce" in app.tasks[tid].recentNonces) !is null);
 	assert(userEventBroadcasts == 1);
 	assert(userEchoes.length == 1);
-	assertSingleCorrelation(userEchoes[0], "submission-nonce");
+	assertCorrelation(userEchoes[0], "submission-nonce");
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
 
 	bool secondFulfilled;
 	app.sendTaskMessage(tid, [ContentBlock("text", "following submission")], null,
-		null, "following-nonce").then(() {
+		null, "following-nonce", false, null, MessageSource.user, true).then(() {
 		secondFulfilled = true;
 	}).ignoreResult();
 	assert(session.sendCalls == 2);
@@ -5860,8 +5896,69 @@ unittest
 	assert(app.tasks[tid].history.length == 2);
 	assert(userEventBroadcasts == 2);
 	assert(userEchoes.length == 2);
-	assertSingleCorrelation(userEchoes[1], "following-nonce");
+	assertCorrelation(userEchoes[1], "following-nonce");
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
+}
+
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+	import std.uuid : UUID;
+
+	auto dbPath = buildPath(tempDir(), "cydo-app-harness-native-uuid.sqlite");
+	if (exists(dbPath))
+		remove(dbPath);
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto fixture = new GatedSubmissionFixture(dbPath);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	fixture.app.sendTaskMessage(fixture.tid,
+		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
+	assert(fixture.session.sendCalls == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+
+	assert(fixture.submissionMessages.length == 1);
+	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+	assert(envelope.correlation_id == "question:1" && envelope.browser_nonce.length == 0);
+	assert(envelope.native_uuid.length > 0);
+	assert(!UUID(envelope.native_uuid).empty);
+	assert(envelope.native_uuid == fixture.session.nativeSubmissionUuids[0]);
+	assert(!fixture.app.tasks[fixture.tid].unconsumedNativeSubmission(envelope.native_uuid));
+	auto echo = fixture.app.planHistoryBroadcast(fixture.tid,
+		fixture.session.nativeUserEcho("harness prompt", null, envelope.native_uuid));
+	assert(testUserCorrelation(echo.currentEvent) == "question:1");
+	assert(jsonParse!ItemStartedEvent(echo.currentEvent.translated).browser_nonce.length == 0);
+}
+
+unittest
+{
+	auto dbPath = buildPath(tempDir(), "cydo-app-invalid-browser-nonce.sqlite");
+	if (exists(dbPath))
+		remove(dbPath);
+	scope(exit) if (exists(dbPath)) remove(dbPath);
+
+	auto fixture = new GatedSubmissionFixture(dbPath);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.agentName = "claude";
+	foreach (nonce; ["not-a-uuid", "", "A32A27AF-7CC1-429D-888D-637C6CFCF9DD",
+		"00000000-0000-0000-0000-000000000000"])
+	{
+		fixture.socket.sent = null;
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(fixture.tid, "invalid browser submission", nonce));
+		assert(td.inFlightUiNonceGeneration.length == 0);
+		assert(td.nativeSubmissionCount == 0);
+		drainNextTicks();
+		assert(fixture.session.sendCalls == 0);
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		auto rejection = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+		assert(rejection.kind == "invalid_message_nonce");
+		assert(rejection.correlation_id == nonce);
+		assert(rejection.tid == fixture.tid);
+	}
 }
 
 unittest
@@ -5875,30 +5972,31 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	auto message = testBrowserSubmission(fixture.tid, "browser submission",
-		"browser-nonce");
+		"00000000-0000-4000-8000-000000000002");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	fixture.app.handleUserMessage(fixture.socket, message);
 
-	assert(("browser-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) !is null);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && fixture.session.gates.length == 1);
+	assert(fixture.session.nativeSubmissionUuids == [message.correlation_id]);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1
 		&& !fixture.app.tasks[fixture.tid].nativeSubmission(
 			fixture.session.nativeSubmissionUuids[0]).stdoutSeen);
 
 	fixture.session.reject(0, "submission rejected");
 	drainNextTicks();
-	assert(("browser-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) is null);
-	assert(("browser-nonce" in fixture.app.tasks[fixture.tid].recentNonces)
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid].recentNonces)
 		is null);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
 
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 2 && fixture.session.gates.length == 2);
-	assert(("browser-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) !is null);
 }
 
@@ -5923,17 +6021,17 @@ unittest
 	setDraft.content = JSONFragment(toJson("first draft"));
 	fixture.app.handleSetDraftMsg(draftSender, setDraft);
 	assert(draftSender.sent.length == 0);
-	assert(fixture.socket.sent.length == 1
-		&& fixture.socket.sent[0].canFind(`"old_draft":""`)
-		&& fixture.socket.sent[0].canFind(`"new_draft":"first draft"`));
+	assert(fixture.socket.sent.length == 1);
+	auto firstDraft = jsonParse!DraftUpdatedMessage(fixture.socket.sent[0]);
+	assert(firstDraft.old_draft.length == 0 && firstDraft.new_draft == "first draft");
 	setDraft.content = JSONFragment(toJson("recovered draft"));
 	setDraft.correlation_id = "draft-write";
 	fixture.app.handleSetDraftMsg(draftSender, setDraft);
-	assert(draftSender.sent.length == 1
-		&& draftSender.sent[0].canFind(`"correlation_id":"draft-write"`)
-		&& draftSender.sent[0].canFind(`"new_draft":"recovered draft"`));
+	assert(draftSender.sent.length == 1);
+	auto savedDraft = jsonParse!DraftUpdatedMessage(draftSender.sent[0]);
+	assert(savedDraft.correlation_id == "draft-write" && savedDraft.new_draft == "recovered draft");
 	assert(fixture.socket.sent.length == 2
-		&& !fixture.socket.sent[1].canFind("draft-write"));
+		&& jsonParse!DraftUpdatedMessage(fixture.socket.sent[1]).correlation_id.length == 0);
 	fixture.socket.sent = null;
 	fixture.publicationOrder = null;
 	td.status = TaskStatus.waiting;
@@ -5954,7 +6052,7 @@ unittest
 		assert(false, "Expected persisted browser task row");
 	}
 	auto message = testBrowserSubmission(fixture.tid, "first browser message",
-		"first-browser-nonce");
+		"00000000-0000-4000-8000-000000000003");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 
@@ -5963,9 +6061,9 @@ unittest
 	assert(td.description.length == 0 && td.title.length == 0
 		&& td.draft == "saved retry draft");
 	assert(td.history.length == 0 && !td.isProcessing);
-	assert(("first-browser-nonce" in td.recentNonces) is null);
+	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) is null);
 	assert(td.nativeSubmissionCount == 0
-		&& td.pendingSteeringTexts.length == 0);
+		&& td.pendingSubmissions.length == 0);
 	assert(fixture.submissionMessages.length == 0 && fixture.socket.sent.length == 0
 		&& fixture.titlePromptReads == 0);
 	assert(td.lastSuggestions.items == ["pending suggestion"]
@@ -5982,31 +6080,33 @@ unittest
 	assert(td.description.length == 0 && td.title.length == 0
 		&& td.draft == "saved retry draft");
 	assert(td.history.length == 1 && !td.isProcessing);
-	assert(td.history.lastEventContents().canFind(`"type":"cydo/task_diagnostic"`)
-		&& td.history.lastEventContents().canFind(`"subject":"Failed to submit message"`)
-		&& td.history.lastEventContents().canFind(`"body":"first submission rejected"`));
-	assert(("first-browser-nonce" in td.recentNonces) is null
-		&& ("first-browser-nonce" in td.inFlightUiNonceGeneration) is null);
+	auto storedEvent = jsonParse!TestPublicationProbe(td.history.lastEventContents()).event;
+	auto diagnostic = jsonParse!TestDiagnosticProbe(storedEvent.json);
+	assert(diagnostic.type == "cydo/task_diagnostic"
+		&& diagnostic.subject == "Failed to submit message"
+		&& diagnostic.body == "first submission rejected");
+	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) is null
+		&& ("00000000-0000-4000-8000-000000000003" in td.inFlightUiNonceGeneration) is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 0);
 	assert(td.lastSuggestions.items == ["pending suggestion"]
 		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	assert(readPersistedTask().draft == "saved retry draft");
 	assert(fixture.socket.sent.length == 3);
-	assert(fixture.socket.sent[0].canFind(`"type":"cydo/task_diagnostic"`)
-		&& fixture.socket.sent[0].canFind(`"subject":"Failed to submit message"`)
-		&& fixture.socket.sent[0].canFind(`"body":"first submission rejected"`));
-	assert(fixture.socket.sent[1].canFind(`"type":"task_updated"`));
-	assert(fixture.socket.sent[2].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[2].canFind(`"correlation_id":"first-browser-nonce"`)
-		&& parseJSON(fixture.socket.sent[2])["tid"].integer == fixture.tid
-		&& fixture.socket.sent[2].canFind(`"kind":"delivery_failed"`)
-		&& fixture.socket.sent[2].canFind(`"reason":"first submission rejected"`));
+	auto sentEvent = jsonParse!TestPublicationProbe(fixture.socket.sent[0]).event;
+	assert(jsonParse!TestDiagnosticProbe(sentEvent.json) == diagnostic);
+	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[1]).type == "task_updated");
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[2]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-000000000003"
+		&& receipt.tid == fixture.tid
+		&& receipt.kind == "delivery_failed"
+		&& receipt.reason == "first submission rejected");
 	foreach (payload; fixture.socket.sent)
 	{
-		assert(!payload.canFind(`"type":"task_reload"`));
-		assert(!payload.canFind(`"type":"unconfirmedUserEvent"`));
-		assert(!payload.canFind(`"type":"agentAck"`));
+		auto publication = jsonParse!TestPublicationProbe(payload);
+		assert(publication.type != "task_reload" && publication.agentAck.length == 0
+			&& publication.unconfirmedUserEvent.json.length == 0);
 	}
 
 	fixture.publicationOrder = null;
@@ -6033,7 +6133,7 @@ unittest
 	assert(td.description == "first browser message");
 	assert(td.title == truncateTitle("first browser message", 80));
 	assert(td.draft.length == 0 && td.history.length == 2 && td.isProcessing);
-	assert(("first-browser-nonce" in td.recentNonces) !is null);
+	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) !is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 1);
 	assert(td.lastSuggestions.items.length == 0 && td.suggestGenHandle is null
@@ -6044,14 +6144,18 @@ unittest
 	bool sentDraftClear;
 	foreach (payload; fixture.socket.sent)
 	{
-		if (payload.canFind(`"type":"draft_updated"`))
+		auto publication = jsonParse!TestPublicationProbe(payload);
+		if (publication.type == "draft_updated")
 		{
-			assert(payload.canFind(`"old_draft":"saved retry draft"`));
-			assert(payload.canFind(`"new_draft":""`));
+			auto draft = jsonParse!DraftUpdatedMessage(payload);
+			assert(draft.old_draft == "saved retry draft" && draft.new_draft.length == 0);
 			sentDraftClear = true;
 		}
-		if (payload.canFind(`"type":"task_updated"`))
-			assert(payload.canFind(`"status":"waiting"`) && payload.canFind(`"isProcessing":true`));
+		if (publication.type == "task_updated")
+		{
+			auto task = jsonParse!TaskUpdatedMessage(payload).task;
+			assert(task.status == "waiting" && task.isProcessing);
+		}
 	}
 	assert(sentDraftClear);
 
@@ -6072,7 +6176,7 @@ unittest
 	fixture.app.persistence.setStatus(fixture.tid, cast(string) td.status);
 	td.isProcessing = false;
 	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(fixture.tid, "new turn", "new-turn-nonce"));
+		testBrowserSubmission(fixture.tid, "new turn", "00000000-0000-4000-8000-000000000004"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 3 && td.status == TaskStatus.alive);
 	fixture.session.accept(2, AgentSubmissionReceipt.appServerAccepted);
@@ -6101,7 +6205,7 @@ unittest
 	td.title = "";
 
 	auto message = testBrowserSubmission(fixture.tid, "disconnecting message",
-		"disconnecting-nonce");
+		"00000000-0000-4000-8000-000000000005");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
@@ -6120,13 +6224,37 @@ unittest
 	assert(fixture.socket.sent.length == 0,
 		"A disconnected client must not receive a submission rejection");
 	assert(td.status == TaskStatus.waiting);
-	assert(("disconnecting-nonce" in td.recentNonces) is null
-		&& ("disconnecting-nonce" in td.inFlightUiNonceGeneration) is null);
+	assert(("00000000-0000-4000-8000-000000000005" in td.recentNonces) is null
+		&& ("00000000-0000-4000-8000-000000000005" in td.inFlightUiNonceGeneration) is null);
+}
+
+version (unittest) @JSONPartial private struct TestDiagnosticProbe
+{
+	string type;
+	string subject;
+	string body;
+}
+
+version (unittest) @JSONPartial private struct TestPublicationProbe
+{
+	@JSONOptional string type;
+	@JSONOptional string agentAck;
+	@JSONOptional JSONFragment unconfirmedUserEvent;
+	@JSONOptional JSONFragment event;
+}
+
+version (unittest) @JSONPartial private struct SubmissionRejectionProbe
+{
+	@JSONOptional string type;
+	@JSONOptional string correlation_id;
+	@JSONOptional int tid;
+	@JSONOptional string kind;
+	@JSONOptional string reason;
 }
 
 version (unittest) private size_t submissionRejectionCount(string[] frames)
 {
-	return frames.count!(frame => frame.canFind(`"type":"cydo/submission_rejected"`));
+	return frames.count!(frame => jsonParse!SubmissionRejectionProbe(frame).type == "cydo/submission_rejected");
 }
 
 unittest
@@ -6139,17 +6267,14 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto message = testBrowserSubmission(fixture.tid, "cancelled browser submission",
-		"history-cancelled-nonce");
+		"00000000-0000-4000-8000-000000000006");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
 	drainNextTicks();
 
 	assert(fixture.session.sendCalls == 0);
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"history-cancelled-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == fixture.tid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"history_cancelled"`));
+	assert(submissionRejectionCount(fixture.socket.sent) == 0);
+	assert(fixture.app.tasks[fixture.tid].history.length == 0);
 }
 
 unittest
@@ -6173,7 +6298,7 @@ unittest
 		// invalidates those messages before stopping the session.
 		fixture.app.taskSessionRunner = new GatedSubmissionRunner(session);
 		fixture.socket.sent = null;
-		enum nonce = "undo-invalidated-send";
+		enum nonce = "00000000-0000-4000-8000-000000000007";
 		fixture.app.handleWsMessage(fixture.socket,
 			toJson(testBrowserSubmission(fixture.tid, "queued before undo", nonce)));
 		drainNextTicks();
@@ -6184,12 +6309,7 @@ unittest
 		fixture.app.resetHistoryWatermarkOnly(fixture.tid);
 		drainNextTicks();
 
-		assert(submissionRejectionCount(fixture.socket.sent) == 1);
-		auto receipt = parseJSON(fixture.socket.sent[$ - 1]);
-		assert(receipt["type"].str == "cydo/submission_rejected"
-			&& receipt["correlation_id"].str == nonce && receipt["tid"].integer == fixture.tid
-			&& receipt["kind"].str == "history_cancelled"
-			&& receipt["reason"].str.canFind("message submission was invalidated"));
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
 		assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceGeneration);
 	}
 }
@@ -6203,7 +6323,7 @@ unittest
 
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	enum nonce = "queued-native-undo-nonce";
+	enum nonce = "00000000-0000-4000-8000-000000000008";
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(fixture.tid, "queued before undo", nonce));
 	fixture.app.tasks[fixture.tid].beginConfirmedNativeUndo();
@@ -6226,7 +6346,7 @@ unittest
 
 	assertPairedRefusal(nonce);
 	fixture.socket.sent = null;
-	enum entryNonce = "entry-native-undo-nonce";
+	enum entryNonce = "00000000-0000-4000-8000-000000000009";
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(fixture.tid, "new send during undo", entryNonce));
 	assert(fixture.session.sendCalls == 0);
@@ -6249,15 +6369,16 @@ unittest
 	auto missingTid = fixture.tid + 1;
 	assert(missingTid !in fixture.app.tasks);
 	auto message = testBrowserSubmission(missingTid, "message for a missing task",
-		"task-unavailable-nonce");
+		"00000000-0000-4000-8000-00000000000a");
 	fixture.app.handleUserMessage(fixture.socket, message);
 
 	assert(fixture.session.sendCalls == 0);
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"task-unavailable-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == missingTid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"task_unavailable"`));
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000a"
+		&& receipt.tid == missingTid
+		&& receipt.kind == "task_unavailable");
 }
 
 unittest
@@ -6271,15 +6392,16 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].archiving = true;
 	auto message = testBrowserSubmission(fixture.tid, "message during archiving",
-		"task-archiving-nonce");
+		"00000000-0000-4000-8000-00000000000b");
 	fixture.app.handleUserMessage(fixture.socket, message);
 
 	assert(fixture.session.sendCalls == 0);
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"task-archiving-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == fixture.tid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"task_archiving"`));
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000b"
+		&& receipt.tid == fixture.tid
+		&& receipt.kind == "task_archiving");
 }
 
 unittest
@@ -6303,15 +6425,16 @@ unittest
 	fixture.app.tasks[fixture.tid].archiving = true;
 
 	auto message = testBrowserSubmission(fixture.tid, "message during archiving",
-		"sender-only-nonce");
+		"00000000-0000-4000-8000-00000000000c");
 	fixture.app.handleUserMessage(fixture.socket, message);
 
 	assert(fixture.session.sendCalls == 0);
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == fixture.tid
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"sender-only-nonce"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"task_archiving"`));
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.tid == fixture.tid
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000c"
+		&& receipt.kind == "task_archiving");
 	assert(submissionRejectionCount(bystander.sent) == 0,
 		"A submission rejection must be sender-only");
 }
@@ -6516,15 +6639,22 @@ unittest
 		auto previousTid = latestTid();
 		fixture.socket.sent = null;
 		fixture.app.handleCreateTaskMsg(fixture.socket, message);
-		assert(fixture.socket.sent.length == 2
-			&& fixture.socket.sent[0].canFind(`"type":"error"`)
-			&& fixture.socket.sent[1].canFind(`"type":"cydo/submission_rejected"`)
-			&& fixture.socket.sent[1].canFind(`"correlation_id":` ~ toJson(message.correlation_id))
-			&& fixture.socket.sent[1].canFind(`"kind":"validation"`)
-			&& fixture.socket.sent[1].canFind(`"reason":` ~ toJson(reason))
-			&& !fixture.socket.sent[1].canFind(`"tid":`));
+		assert(fixture.socket.sent.length == 2);
+		auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[1]);
+		assert(error.type == "error" && error.message == reason);
+		assert(receipt.type == "cydo/submission_rejected"
+			&& receipt.correlation_id == message.correlation_id
+			&& receipt.kind == "validation" && receipt.reason == reason && receipt.tid == 0);
 		assert(latestTid() == previousTid);
 	}
+
+	auto beforeInvalidNonce = latestTid();
+	fixture.app.handleCreateTaskMsg(fixture.socket,
+		createMessage("invalid nonce submission", "invalid-create-nonce"));
+	assert(latestTid() == beforeInvalidNonce
+		&& fixture.socket.sent.length == 1
+		&& jsonParse!SubmissionRejectionProbe(fixture.socket.sent[0]).kind == "invalid_message_nonce");
 
 	auto invalid = createMessage("invalid submission", "create-invalid-path-nonce");
 	invalid.project_path = buildPath(root, "missing-project");
@@ -6547,7 +6677,7 @@ unittest
 
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket,
-		createMessage("cancelled direct first message", "create-history-nonce"));
+		createMessage("cancelled direct first message", "00000000-0000-4000-8000-000000000030"));
 	assert(fixture.socket.sent.length > 0
 		&& fixture.socket.sent[0].canFind(`"type":"task_created"`)
 		&& fixture.converter.inputs.length == 0, "Text-only creation is synchronous");
@@ -6563,26 +6693,26 @@ unittest
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(cancelled.status == TaskStatus.failed && cancelled.history.length == 1
-		&& fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"create-history-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == cancelledTid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"history_cancelled"`));
+	assert(cancelled.status == TaskStatus.failed && cancelled.history.length == 1);
+	auto cancelledReceipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(cancelledReceipt.type == "cydo/submission_rejected"
+		&& cancelledReceipt.correlation_id == "00000000-0000-4000-8000-000000000030"
+		&& cancelledReceipt.tid == cancelledTid && cancelledReceipt.kind == "history_cancelled");
 
 	fixture.publicationOrder = null;
 	fixture.submissionMessages = null;
 	fixture.submissionTids = null;
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket,
-		createMessage("rejected direct first message", "create-rejection-nonce"));
+		createMessage("rejected direct first message", "00000000-0000-4000-8000-000000000031"));
 	auto rejectedTid = latestTid();
 	fixture.app.clientHub.subscribe(fixture.socket, rejectedTid);
 	auto rejected = &fixture.app.tasks[rejectedTid];
 	auto rejectedCreationPublications = fixture.socket.sent.dup;
 	assert(rejectedCreationPublications.length == 3
-		&& rejectedCreationPublications[0].canFind(`"type":"task_created"`)
-		&& rejectedCreationPublications[1].canFind(`"type":"focus_hint"`)
-		&& rejectedCreationPublications[2].canFind(`"type":"task_updated"`));
+		&& jsonParse!TaskCreatedMessage(rejectedCreationPublications[0]).type == "task_created"
+		&& jsonParse!FocusHintMessage(rejectedCreationPublications[1]).type == "focus_hint"
+		&& jsonParse!TaskUpdatedMessage(rejectedCreationPublications[2]).type == "task_updated");
 	assert(rejected.worktreeTid == rejectedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(rejected)));
 	auto beforeRejectedReceipt = rowFor(rejectedTid);
@@ -6597,7 +6727,7 @@ unittest
 	assert(launchSawAssignedWorktree && fixture.session.sendCalls == 2);
 	assert(rejected.status == TaskStatus.active && rejected.history.length == 0
 		&& rejected.nativeSubmissionCount == 1
-		&& rejected.pendingSteeringTexts.length == 0 && rejected.recentNonces.length == 0
+		&& rejected.pendingSubmissions.length == 0 && rejected.recentNonces.length == 0
 		&& !rejected.isProcessing && rejected.lastSuggestions.items.length == 0
 		&& fixture.titlePromptReads == 0 && fixture.socket.sent.length == 0
 		&& fixture.submissionMessages.length == 0 && fixture.publicationOrder.length == 0);
@@ -6615,11 +6745,11 @@ unittest
 		&& rejected.worktreeTid == rejectedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(rejected)));
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"create-rejection-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == rejectedTid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"delivery_failed"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"reason":"initial direct submission rejected"`));
+	auto rejectedReceipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(rejectedReceipt.type == "cydo/submission_rejected"
+		&& rejectedReceipt.correlation_id == "00000000-0000-4000-8000-000000000031"
+		&& rejectedReceipt.tid == rejectedTid && rejectedReceipt.kind == "delivery_failed"
+		&& rejectedReceipt.reason == "initial direct submission rejected");
 
 	// A failed, promoted task remains a valid draft target. This is what lets
 	// browser recovery persist its retained editor text before a retry/reload.
@@ -6634,7 +6764,7 @@ unittest
 	fixture.submissionTids = null;
 	fixture.socket.sent = null;
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(rejectedTid,
-		"rejected direct first message", "retry-rejected-create-nonce"));
+		"rejected direct first message", "00000000-0000-4000-8000-00000000000d"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 3 && rejected.status == TaskStatus.failed);
 	fixture.session.accept(2, AgentSubmissionReceipt.appServerAccepted);
@@ -6644,7 +6774,7 @@ unittest
 		&& rejected.title == truncateTitle("rejected direct first message", 80)
 		&& rejected.draft.length == 0 && rowFor(rejectedTid).draft.length == 0
 		&& rejected.history.length == 2 && rejected.isProcessing
-		&& ("retry-rejected-create-nonce" in rejected.recentNonces) !is null);
+		&& ("00000000-0000-4000-8000-00000000000d" in rejected.recentNonces) !is null);
 
 	fixture.publicationOrder = null;
 	fixture.submissionMessages = null;
@@ -6653,15 +6783,15 @@ unittest
 	fixture.titlePromptReads = 0;
 	fixture.titlePromptTids = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket,
-		createMessage("accepted direct first message", "create-acceptance-nonce"));
+		createMessage("accepted direct first message", "00000000-0000-4000-8000-000000000032"));
 	auto acceptedTid = latestTid();
 	fixture.app.clientHub.subscribe(fixture.socket, acceptedTid);
 	auto accepted = &fixture.app.tasks[acceptedTid];
 	auto acceptedCreationPublications = fixture.socket.sent.dup;
 	assert(acceptedCreationPublications.length == 3
-		&& acceptedCreationPublications[0].canFind(`"type":"task_created"`)
-		&& acceptedCreationPublications[1].canFind(`"type":"focus_hint"`)
-		&& acceptedCreationPublications[2].canFind(`"type":"task_updated"`));
+		&& jsonParse!TaskCreatedMessage(acceptedCreationPublications[0]).type == "task_created"
+		&& jsonParse!FocusHintMessage(acceptedCreationPublications[1]).type == "focus_hint"
+		&& jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]).type == "task_updated");
 	assert(accepted.worktreeTid == acceptedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(accepted)));
 	auto beforeAcceptedReceipt = rowFor(acceptedTid);
@@ -6674,13 +6804,14 @@ unittest
 	fixture.socket.sent = null;
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 4 && accepted.status == TaskStatus.active);
+	assert(fixture.session.nativeSubmissionUuids[3] == "00000000-0000-4000-8000-000000000032");
 	assert(accepted.history.length == 0 && accepted.nativeSubmissionCount == 1
 		&& accepted.recentNonces.length == 0
-		&& accepted.pendingSteeringTexts.length == 0 && !accepted.isProcessing
+		&& accepted.pendingSubmissions.length == 0 && !accepted.isProcessing
 		&& accepted.lastSuggestions.items.length == 0 && fixture.titlePromptReads == 0
 		&& fixture.socket.sent.length == 0 && fixture.submissionMessages.length == 0
 		&& fixture.publicationOrder.length == 0);
-	fixture.session.accept(3, AgentSubmissionReceipt.appServerAccepted);
+	fixture.session.accept(3, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
 	auto afterAcceptedReceipt = rowFor(acceptedTid);
 	assert(accepted.description == "accepted direct first message"
@@ -6688,12 +6819,10 @@ unittest
 		&& afterAcceptedReceipt.description == accepted.description
 		&& afterAcceptedReceipt.title == accepted.title);
 	assert(accepted.history.length == 1 && accepted.nativeSubmissionCount == 1
-		&& accepted.pendingSteeringTexts.length == 1);
+		&& accepted.pendingSubmissions.length == 1);
 	assert(fixture.titlePromptReads == 1 && fixture.titlePromptTids == [acceptedTid]);
 	assert(fixture.submissionTids == [acceptedTid]);
 	assert(fixture.publicationOrder == ["title_update", "unconfirmed", "task_update"]);
-	foreach (payload; fixture.socket.sent)
-		assert(!payload.canFind(`"agentAck"`));
 
 	fixture.publicationOrder = null;
 	fixture.submissionMessages = null;
@@ -6703,10 +6832,10 @@ unittest
 	fixture.titlePromptTids = null;
 	auto orderedStart = fixture.session.sendCalls;
 	fixture.app.handleCreateTaskMsg(fixture.socket,
-		createMessage("ordered atomic first", "ordered-create-nonce"));
+		createMessage("ordered atomic first", "00000000-0000-4000-8000-00000000003a"));
 	auto orderedTid = latestTid();
 	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(orderedTid, "ordered normal second", "ordered-normal-nonce"));
+		testBrowserSubmission(orderedTid, "ordered normal second", "00000000-0000-4000-8000-00000000000e"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == orderedStart + 2);
 	assert(extractContentText(fixture.session.contents[orderedStart]).canFind("ordered atomic first"));
@@ -6724,7 +6853,7 @@ unittest
 	fixture.app.persistence.setDraft(browserTid, "browser worktree retry draft");
 	fixture.app.clientHub.subscribe(fixture.socket, browserTid);
 	auto browserMessage = testBrowserSubmission(browserTid,
-		"browser worktree retry message", "browser-worktree-nonce");
+		"browser worktree retry message", "00000000-0000-4000-8000-00000000000f");
 	fixture.app.handleUserMessage(fixture.socket, browserMessage);
 	drainNextTicks();
 	auto browser = &fixture.app.tasks[browserTid];
@@ -6750,13 +6879,14 @@ unittest
 		&& afterBrowserRejection.description.length == 0
 		&& afterBrowserRejection.title.length == 0
 		&& afterBrowserRejection.draft == "browser worktree retry draft"
-		&& ("browser-worktree-nonce" in browser.recentNonces) is null
-		&& ("browser-worktree-nonce" in browser.inFlightUiNonceGeneration) is null);
+		&& ("00000000-0000-4000-8000-00000000000f" in browser.recentNonces) is null
+		&& ("00000000-0000-4000-8000-00000000000f" in browser.inFlightUiNonceGeneration) is null);
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"browser-worktree-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == browserTid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"delivery_failed"`));
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected"
+		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000f"
+		&& receipt.tid == browserTid
+		&& receipt.kind == "delivery_failed");
 
 	fixture.app.handleUserMessage(fixture.socket, browserMessage);
 	drainNextTicks();
@@ -6778,7 +6908,7 @@ unittest
 		fixture.app.onWebSocketDisconnected(disconnectingSocket, reason, type);
 	};
 	fixture.app.handleCreateTaskMsg(disconnectingSocket,
-		createMessage("disconnected direct first message", "create-disconnect-nonce"));
+		createMessage("disconnected direct first message", "00000000-0000-4000-8000-000000000033"));
 	auto disconnectingTid = latestTid();
 	auto disconnecting = &fixture.app.tasks[disconnectingTid];
 	drainNextTicks();
@@ -6830,28 +6960,27 @@ unittest
 		drainNextTicks();
 		auto task = &fixture.app.tasks[tid];
 		assert(task.status == TaskStatus.failed && rowFor(tid).resultText == launchFailure);
-		assert(task.history.length == 1
-			&& task.history.lastEventContents().canFind(`"subject":"Failed to resume session"`));
+		assert(task.history.length == 1);
+		auto storedEvent = jsonParse!TestPublicationProbe(task.history.lastEventContents()).event;
+		assert(jsonParse!TestDiagnosticProbe(storedEvent.json).subject == "Failed to resume session");
 		assert(fixture.session.sendCalls == sendsBeforeLaunchFailures);
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
-		assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-			&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":` ~ toJson(correlationId))
-			&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == tid
-			&& fixture.socket.sent[$ - 1].canFind(`"kind":"delivery_failed"`)
-			&& fixture.socket.sent[$ - 1].canFind(`"reason":` ~ toJson(launchFailure)));
+		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+		assert(receipt.type == "cydo/submission_rejected" && receipt.correlation_id == correlationId
+			&& receipt.tid == tid && receipt.kind == "delivery_failed" && receipt.reason == launchFailure);
 	}
 
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket,
-		createMessage("atomic launch failure", "create-launch-failure-nonce"));
-	assertLaunchRejected(latestTid(), "create-launch-failure-nonce");
+		createMessage("atomic launch failure", "00000000-0000-4000-8000-000000000034"));
+	assertLaunchRejected(latestTid(), "00000000-0000-4000-8000-000000000034");
 
 	auto normalTid = fixture.app.createTask("create", projectPath, "claude", "isolated");
 	fixture.app.tasks[normalTid].taskType = "direct_test";
 	fixture.app.persistence.setTaskType(normalTid, "direct_test");
 	fixture.app.clientHub.subscribe(fixture.socket, normalTid);
 	fixture.socket.sent = null;
-	enum normalLaunchNonce = "browser-launch-failure-nonce";
+	enum normalLaunchNonce = "00000000-0000-4000-8000-000000000010";
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(normalTid, "normal launch failure", normalLaunchNonce));
 	assertLaunchRejected(normalTid, normalLaunchNonce);
@@ -6933,7 +7062,7 @@ unittest
 
 	// Reuse the real entry point and worktree fixture for the attachment cases.
 	fixture.session.acceptsImages = true;
-	auto photoCreate = createMessage("first photo", "create-photo");
+	auto photoCreate = createMessage("first photo", "00000000-0000-4000-8000-000000000059");
 	photoCreate.content = JSONFragment(toJson([ContentBlock("text", "first photo"), testHeicBlock()]));
 	auto beforePhotoTid = latestTid();
 	auto beforePhotoTaskCount = fixture.app.tasks.length;
@@ -6960,7 +7089,7 @@ unittest
 	drainNextTicks();
 
 	import cydo.runtime.image.bounded_filter : FilterFailure, FilterFailureKind;
-	photoCreate.correlation_id = "create-photo-refused";
+	photoCreate.correlation_id = "00000000-0000-4000-8000-00000000005a";
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
 	drainNextTicks();
@@ -6981,7 +7110,7 @@ unittest
 		auto task = &fixture.app.tasks[tid];
 		fixture.app.clientHub.subscribe(fixture.socket, tid);
 		fixture.socket.sent = null;
-		auto message = testBrowserHeicSubmission(tid, "pending photo", "pending-photo");
+		auto message = testBrowserHeicSubmission(tid, "pending photo", "00000000-0000-4000-8000-00000000005b");
 		auto sends = fixture.session.sendCalls;
 		auto launches = launchCount;
 		auto gateIndex = fixture.converter.gates.length;
@@ -7050,13 +7179,13 @@ unittest
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
 		auto synchronous = collectException(fixture.app.handleCreateTaskMsg(fixture.socket,
-			createMessage("cannot insert text task", "insert-text-failure")));
+			createMessage("cannot insert text task", "00000000-0000-4000-8000-00000000005c")));
 		assert(synchronous !is null && synchronous.msg.canFind(insertFailure));
 		assert(fixture.socket.sent.length == 0 && latestTid() == previousTid
 			&& fixture.app.tasks.length == taskCount && fixture.session.sendCalls == sends);
 
 		auto gateIndex = fixture.converter.gates.length;
-		photoCreate.correlation_id = "insert-photo-failure";
+		photoCreate.correlation_id = "00000000-0000-4000-8000-00000000005d";
 		fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
 		drainNextTicks();
 		assert(fixture.converter.gates.length == gateIndex + 1 && fixture.socket.sent.length == 0);
@@ -7085,15 +7214,15 @@ unittest
 		auto sends = fixture.session.sendCalls;
 		auto launches = launchCount;
 		auto gateIndex = fixture.converter.gates.length;
-		auto text = testBrowserSubmission(tid, "text to unborn repo", "unborn-fast-text");
+		auto text = testBrowserSubmission(tid, "text to unborn repo", "00000000-0000-4000-8000-00000000005e");
 		auto synchronous = collectException(fixture.app.handleUserMessage(fixture.socket, text));
 		assert(synchronous !is null && synchronous.msg.canFind("Failed to create required worktree"));
 		assert(text.correlation_id !in task.inFlightUiNonceGeneration);
 		assert(fixture.socket.sent.length == 0 && task.history.length == 0
 			&& fixture.converter.gates.length == gateIndex);
 
-		auto photo = testBrowserHeicSubmission(tid, "photo to unborn repo", "unborn-photo");
-		auto queued = testBrowserSubmission(tid, "text to unborn repo", "unborn-queued-text");
+		auto photo = testBrowserHeicSubmission(tid, "photo to unborn repo", "00000000-0000-4000-8000-00000000005f");
+		auto queued = testBrowserSubmission(tid, "text to unborn repo", "00000000-0000-4000-8000-000000000060");
 		fixture.app.handleUserMessage(fixture.socket, photo);
 		fixture.app.handleUserMessage(fixture.socket, queued);
 		drainNextTicks();
@@ -7297,6 +7426,7 @@ unittest
 	message.workspace = "test";
 	message.project_path = projectPath;
 	message.agent_name = "codex";
+	message.correlation_id = "00000000-0000-4000-8000-00000000003b";
 	message.entry_point = "direct";
 	message.content = JSONFragment(toJson(
 		[ContentBlock("text", "first Codex message")]));
@@ -7348,13 +7478,16 @@ unittest
 		fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
 		drainNextTicks();
 	}
-	assert(td.nativeSubmissionCount == 3 && td.pendingSteeringTexts == [
-		"accepted queue message queue-one-nonce",
-		"accepted queue message queue-two-nonce",
-		"accepted queue message queue-three-nonce",
+	assert(td.nativeSubmissionCount == 3 && td.pendingSubmissions == [
+		PendingSubmission("accepted queue message queue-one-nonce",
+			fixture.session.nativeSubmissionUuids[0]),
+		PendingSubmission("accepted queue message queue-two-nonce",
+			fixture.session.nativeSubmissionUuids[1]),
+		PendingSubmission("accepted queue message queue-three-nonce",
+			fixture.session.nativeSubmissionUuids[2]),
 	]);
 
-	auto pendingSteeringTexts = td.pendingSteeringTexts.dup;
+	auto pendingSubmissions = td.pendingSubmissions.dup;
 	auto nativeSubmissionCount = td.nativeSubmissionCount;
 	auto historyGeneration = td.history.generation;
 	string[] historyPrefix;
@@ -7362,33 +7495,36 @@ unittest
 		historyPrefix ~= cast(string) td.history.opIndex(index).toGC().as!string;
 
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"rejected newer message", "rejected-newer-nonce"));
+		"rejected newer message", "00000000-0000-4000-8000-000000000011"));
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"unrelated pending message", "unrelated-nonce"));
+		"unrelated pending message", "00000000-0000-4000-8000-000000000012"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 5);
-	assert(("rejected-newer-nonce" in td.inFlightUiNonceGeneration) !is null
-		&& ("unrelated-nonce" in td.inFlightUiNonceGeneration) !is null);
+	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceGeneration) !is null
+		&& ("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceGeneration) !is null);
 
 	fixture.session.reject(3, "newer submission rejected");
 	drainNextTicks();
-	assert(td.pendingSteeringTexts == pendingSteeringTexts);
+	assert(td.pendingSubmissions == pendingSubmissions);
 	assert(td.nativeSubmissionCount == nativeSubmissionCount + 1);
 	assert(td.history.generation == historyGeneration
 		&& td.history.length == historyPrefix.length + 1);
 	foreach (index; 0 .. historyPrefix.length)
 		assert(cast(string) td.history.opIndex(index).toGC().as!string == historyPrefix[index]);
-	assert(td.history.lastEventContents().canFind(`"subject":"Failed to submit message"`)
-		&& td.history.lastEventContents().canFind(`"body":"newer submission rejected"`));
-	assert(("rejected-newer-nonce" in td.inFlightUiNonceGeneration) is null);
-	assert(("rejected-newer-nonce" in td.recentNonces) is null);
-	assert(("unrelated-nonce" in td.inFlightUiNonceGeneration) !is null);
+	auto storedEvent = jsonParse!TestPublicationProbe(td.history.lastEventContents()).event;
+	auto diagnostic = jsonParse!TestDiagnosticProbe(storedEvent.json);
+	assert(diagnostic.type == "cydo/task_diagnostic"
+		&& diagnostic.subject == "Failed to submit message"
+		&& diagnostic.body == "newer submission rejected");
+	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceGeneration) is null);
+	assert(("00000000-0000-4000-8000-000000000011" in td.recentNonces) is null);
+	assert(("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceGeneration) !is null);
 
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"rejected newer message", "rejected-newer-nonce"));
+		"rejected newer message", "00000000-0000-4000-8000-000000000011"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 6 && fixture.session.gates.length == 6);
-	assert(("rejected-newer-nonce" in td.inFlightUiNonceGeneration) !is null);
+	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceGeneration) !is null);
 }
 
 unittest
@@ -7419,7 +7555,7 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 3);
 	assert(fixture.session.nativeSubmissionUuids.length == 3);
 	foreach (payload; fixture.socket.sent)
-		assert(!payload.canFind(`"agentAck"`));
+		assert(jsonParse!TestPublicationProbe(payload).agentAck.length == 0);
 
 	auto first = fixture.app.planHistoryBroadcast(fixture.tid,
 		fixture.session.nativeUserEcho("first local prompt", null,
@@ -7523,8 +7659,8 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	fixture.attachClaudeMirror(fixture.tid);
-	td.reserveNativeSubmission("local-one", "one", td.history.generation, "one");
-	td.reserveNativeSubmission("local-two", "two", td.history.generation, "two");
+	td.reserveNativeSubmission("local-one", true, td.history.generation);
+	td.reserveNativeSubmission("local-two", true, td.history.generation);
 
 	// Attachments carry the only native identity for absorption. Their order is
 	// independent from queue presentation, so each retires only its exact UUID.
@@ -7573,15 +7709,15 @@ unittest
 	{
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
-		td.reserveNativeSubmission("native-one", "one", td.history.generation, "one");
-		td.reserveNativeSubmission("native-two", "two", td.history.generation, "two");
+		td.reserveNativeSubmission("native-one", true, td.history.generation);
+		td.reserveNativeSubmission("native-two", true, td.history.generation);
 		auto path = buildPath(tempDir(), "cydo-app-attachment-frame-equivalence.jsonl");
 		if (split)
 			write(path, "");
 		scope(exit) if (split) remove(path);
 		fixture.attachClaudeMirror(tid, split ? path : null);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
-		td.reserveNativeSubmission("native-user", "turn opener", td.history.generation, "turn opener");
+		td.reserveNativeSubmission("native-user", true, td.history.generation);
 		auto publicationStart = fixture.submissionMessages.length;
 		string[] rows = [
 			`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-06-11T06:00:00Z","sessionId":"S","content":"turn opener"}`,
@@ -7620,31 +7756,40 @@ unittest
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
 		assert(td.nativeSubmission("native-one").tailState == SubmissionTailState.absorbed
 			&& td.nativeSubmission("native-two").tailState == SubmissionTailState.absorbed);
+		import cydo.protocol : HistoryBoundaryKind, TaskHistoryBoundaryReplacedEnvelope;
+
 		size_t canonicalBoundaries;
 		foreach (index; 0 .. td.history.length)
 		{
-			auto event = cast(string) td.history.opIndex(index).unsafeContents;
-			if (event.canFind(`"history_boundary"`))
-			{
-				assert(!event.canFind(`native-one`) && !event.canFind(`native-two`), event);
-				if (event.canFind(`"type":"item/started"`)
-					&& event.canFind(`"item_type":"user_message"`)
-					&& event.canFind(`"uuid":"native-user"`)
-					&& event.canFind(`"kind":"user"`)
-					&& event.canFind(`"anchor":"native-user"`))
-					++canonicalBoundaries;
-			}
+			auto envelope = jsonParse!TestPublicationProbe(cast(string) td.history.opIndex(index).unsafeContents);
+			if (envelope.event.json.length == 0)
+				continue;
+			auto type = jsonParse!TestPublicationProbe(envelope.event.json).type;
+			// The live queue lifecycle is read from stdout; the tail reports none.
+			assert(type != "user_message/consumed");
+			if (type != "item/started")
+				continue;
+			auto item = jsonParse!ItemStartedEvent(envelope.event.json);
+			if (item.history_boundary.anchor.length == 0)
+				continue;
+			assert(item.uuid != "native-one" && item.uuid != "native-two");
+			assert(item.history_boundary.anchor != "native-one"
+				&& item.history_boundary.anchor != "native-two");
+			if (item.item_type == "user_message" && item.uuid == "native-user"
+				&& item.history_boundary.kind == HistoryBoundaryKind.user
+				&& item.history_boundary.anchor == "native-user")
+				++canonicalBoundaries;
 		}
 		assert(canonicalBoundaries == 1);
 		size_t canonicalReplacements;
 		foreach (message; fixture.submissionMessages[publicationStart .. $])
 		{
-			if (!message.canFind(`"type":"task_history_boundary_replaced"`))
+			if (jsonParse!TestPublicationProbe(message).type != "task_history_boundary_replaced")
 				continue;
-			assert(!message.canFind(`native-one`) && !message.canFind(`native-two`), message);
-			assert(message.canFind(`"uuid":"native-user"`)
-				&& message.canFind(`"kind":"user"`)
-				&& message.canFind(`"anchor":"native-user"`), message);
+			auto envelope = jsonParse!TaskHistoryBoundaryReplacedEnvelope(message);
+			auto item = jsonParse!ItemStartedEvent(envelope.event.json);
+			assert(item.uuid == "native-user" && item.history_boundary.kind == HistoryBoundaryKind.user
+				&& item.history_boundary.anchor == "native-user");
 			++canonicalReplacements;
 		}
 		assert(canonicalReplacements == 1);
@@ -7660,6 +7805,7 @@ unittest
 
 unittest
 {
+	enum browserNonce = "00000000-0000-4000-8000-000000000013";
 	auto dbPath = buildPath(tempDir(), "cydo-app-submission-lineage.sqlite");
 	if (exists(dbPath))
 		remove(dbPath);
@@ -7685,10 +7831,10 @@ unittest
 		oldReceiptRejected = true;
 	}).ignoreResult();
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"old rejected prompt", "old-rejection-nonce"));
+		"old rejected prompt", "00000000-0000-4000-8000-000000000013"));
 	drainNextTicks();
 	assert(fixture.session.gates.length == 3);
-	assert(("old-rejection-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) !is null);
 
 	auto oldGeneration = fixture.app.tasks[fixture.tid].history.generation;
@@ -7701,46 +7847,80 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].inFlightUiNonceGeneration.length == 0);
 
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"new generation prompt", "old-rejection-nonce"));
+		"new generation prompt", "00000000-0000-4000-8000-000000000013"));
 	drainNextTicks();
 	assert(fixture.session.gates.length == 4);
-	assert(("old-rejection-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) !is null);
 
+	assert(fixture.session.nativeSubmissionUuids[2] == browserNonce
+		&& fixture.session.nativeSubmissionUuids[3] == browserNonce);
+	auto beforeStaleReceipts = fixture.socket.sent.length;
 	fixture.session.accept(1, AgentSubmissionReceipt.appServerAccepted);
 	fixture.session.reject(2, "old submission rejected");
 	drainNextTicks();
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(fixture.socket.sent[$ - 1].canFind(`"type":"cydo/submission_rejected"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"correlation_id":"old-rejection-nonce"`)
-		&& parseJSON(fixture.socket.sent[$ - 1])["tid"].integer == fixture.tid
-		&& fixture.socket.sent[$ - 1].canFind(`"kind":"delivery_failed"`)
-		&& fixture.socket.sent[$ - 1].canFind(`"reason":"old submission rejected"`));
+	assert(fixture.socket.sent.length == beforeStaleReceipts);
 	assert(oldReceiptRejected);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmission(browserNonce).found,
+		"The stale receipt must leave the new reservation under the same UUID intact");
 	assert(fixture.app.tasks[fixture.tid].history.length == 0);
 	assert(("old-receipt-nonce" in fixture.app.tasks[fixture.tid].recentNonces)
 		is null);
-	assert(("old-rejection-nonce" in fixture.app.tasks[fixture.tid].recentNonces)
+	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid].recentNonces)
 		is null);
-	assert(("old-rejection-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) !is null);
 
 	fixture.session.accept(3, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
 	assert(fixture.app.tasks[fixture.tid].history.length == 1);
-	assert(("old-rejection-nonce" in fixture.app.tasks[fixture.tid].recentNonces)
+	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid].recentNonces)
 		!is null);
-	assert(("old-rejection-nonce" in fixture.app.tasks[fixture.tid]
+	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
 		.inFlightUiNonceGeneration) is null);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1);
 
 	auto newEcho = fixture.app.planHistoryBroadcast(fixture.tid,
 		fixture.session.nativeUserEcho("new generation prompt", null,
 			fixture.session.nativeSubmissionUuids[3]));
-	assert(testUserCorrelation(newEcho.currentEvent) == "old-rejection-nonce");
+	assert(testUserCorrelation(newEcho.currentEvent) == "00000000-0000-4000-8000-000000000013");
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1
 		&& fixture.app.tasks[fixture.tid].nativeSubmission(
 			fixture.session.nativeSubmissionUuids[3]).stdoutSeen);
+}
+
+@("stale Claude withdrawals cannot settle a reused UUID")
+unittest
+{
+	static class WithdrawalSession : ClaudeCodeSession
+	{
+		Promise!bool withdrawal;
+		this() { super("true"); }
+		override Promise!bool withdrawQueuedMessage(string uuid)
+		{
+			withdrawal = new Promise!bool;
+			return withdrawal;
+		}
+	}
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto session = new WithdrawalSession;
+	scope(exit) session.stop();
+	auto app = fixture.app;
+	app.taskSessionRunner = new GatedSubmissionRunner(session);
+	auto td = &app.tasks[fixture.tid];
+	enum uuid = "00000000-0000-4000-8000-000000000099";
+	td.reserveNativeSubmission(uuid, true, td.history.generation);
+	app.handleUnsendMessage(fixture.socket,
+		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: uuid));
+	app.resetHistoryWatermarkOnly(fixture.tid);
+	td.reserveNativeSubmission(uuid, true, td.history.generation);
+	auto frames = fixture.socket.sent.length;
+	session.withdrawal.fulfill(true);
+	drainNextTicks();
+	assert(td.unconsumedNativeSubmission(uuid));
+	assert(td.history.length == 0 && fixture.socket.sent.length == frames);
 }
 
 version (unittest) private bool isKnownPromptParityAgent(string name)
@@ -8319,8 +8499,9 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.clientHub.add(socket);
 	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 
-	app.handleUserMessage(socket, testBrowserSubmission(tid, "Start work", "send-with-broken-task-types"));
-	fixture.assertSubmissionRefused(socket, "send-with-broken-task-types", tid);
+	enum nonce = "00000000-0000-4000-8000-00000000003c";
+	app.handleUserMessage(socket, testBrowserSubmission(tid, "Start work", nonce));
+	fixture.assertSubmissionRefused(socket, nonce, tid);
 	auto rows = app.persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid);
 	assert(rows[0].status == TaskStatus.pending && rows[0].description.length == 0);
@@ -9007,7 +9188,7 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	fixture.attachClaudeMirror(fixture.tid);
-	td.reserveNativeSubmission("local-echo", "next", td.history.generation, "next");
+	td.reserveNativeSubmission("local-echo", true, td.history.generation);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
 		`{"type":"assistant","uuid":"assistant-row","apiBlockIndex":0,"message":{"id":"msg_api","content":[{"type":"tool_use","id":"tool-id","name":"mcp__test__save","input":{"type":"user","nested":{"type":"assistant","isMeta":true,"isSidechain":true,"subtype":"compact_boundary","operation":"queue-operation"}}}]}}`]);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
@@ -9845,7 +10026,7 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title",
 		tid: fixture.tid, title: "Preset title")));
 	app.handleUserMessage(socket,
-		testBrowserSubmission(fixture.tid, "First prompt", "title-clear-race"));
+		testBrowserSubmission(fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.description == "");
 	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title",

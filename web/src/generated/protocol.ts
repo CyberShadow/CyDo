@@ -2,7 +2,7 @@ export type TurnEndReason = "unspecified" | "completed" | "interrupted" | "hook_
 
 export type TaskDiagnosticSeverity = "info" | "warning" | "error";
 
-export type BrowserSubmissionRejectionKind = "validation" | "task_unavailable" | "task_archiving" | "native_undo_refused" | "history_cancelled" | "delivery_failed" | "attachment_rejected";
+export type BrowserSubmissionRejectionKind = "validation" | "invalid_message_nonce" | "task_unavailable" | "task_archiving" | "native_undo_refused" | "history_cancelled" | "delivery_failed" | "attachment_rejected";
 
 export type ItemDenier = "classifier" | "settingsRule" | "backgroundAgent";
 
@@ -249,6 +249,7 @@ export interface ItemStartedEvent {
   parent_tool_use_id?: string;
   is_sidechain?: boolean;
   correlation_id?: string;
+  browser_nonce?: string;
   extras?: Record<string, unknown>;
 }
 

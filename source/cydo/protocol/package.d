@@ -302,6 +302,7 @@ struct TurnRetractedEvent
 enum BrowserSubmissionRejectionKind : string
 {
 	validation = "validation",
+	invalid_message_nonce = "invalid_message_nonce",
 	task_unavailable = "task_unavailable",
 	task_archiving = "task_archiving",
 	native_undo_refused = "native_undo_refused",
@@ -362,6 +363,8 @@ struct ItemStartedEvent
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool is_sidechain;
 	@JSONOptional string correlation_id;
+	/// Present only for submissions from a browser.
+	@JSONOptional string browser_nonce;
 	@JSONOptional JSONFragment extras;
 }
 
@@ -651,12 +654,16 @@ struct TaskHistoryBoundaryReplacedEnvelope
 }
 
 /// Envelope for an unconfirmed user event broadcast.
-/// For type:"message" sends, correlation_id is the message nonce (optional).
+/// Browser `message` sends carry their required correlation UUID here.
+/// Harness sends have no browser correlation ID.
 struct UnconfirmedUserEventEnvelope
 {
 	int tid;
 	@JSONName("unconfirmedUserEvent") JSONFragment unconfirmedUserEvent;
 	@JSONOptional string correlation_id;
+	/// Present only for submissions from a browser.
+	@JSONOptional string browser_nonce;
+	@JSONOptional string native_uuid;
 }
 
 /// Envelope signaling that the agent has acknowledged receipt of a user

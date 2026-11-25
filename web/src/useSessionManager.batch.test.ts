@@ -738,7 +738,7 @@ describe("task event batches", () => {
     await act(() => {
       manager.send(currentTask().uuid, text);
     });
-    const nonce = connection.sendMessage.mock.lastCall![2]!;
+    const nonce = connection.sendMessage.mock.lastCall![2];
     await act(() => {
       manager.unsendMessage(tid, nonce);
     });
