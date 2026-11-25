@@ -22,7 +22,7 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeQueueH
 	classifyClaudeQueueRecords;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
-	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, HistoryBoundary,
+	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText;
 import cydo.runtime.config : AgentDriver;
 import cydo.domain.storage.persistence : LoadedHistory;
@@ -388,6 +388,14 @@ class HistoryEventPipeline
 								consumed.native_uuid = echo.uuid;
 								confirmation.translated = toJson(consumed);
 							}
+						}
+						// Only merged prompts need an explicit link to the other sends.
+						if (merged !is null)
+						{
+							auto link = UserMessageMergedEvent(uuid: echo.uuid, merged_uuids: *merged);
+							confirmations ~= event;
+							confirmations ~= TranslatedEvent(toJson(link), null, AbsTime.init, lineNum);
+							return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i + 1 .. $]);
 						}
 						return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
 					}
@@ -2687,10 +2695,11 @@ unittest
 	}
 }
 
-@("Claude history confirms both queued sends before emitting their canonical user item")
+@("Claude history confirms both queued sends before emitting their canonical user item and merge")
 unittest
 {
 	import std.algorithm : sort;
+	import std.array : replace;
 	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.array : array;
@@ -2702,6 +2711,7 @@ unittest
 	enum tid = 1;
 	enum sessionId = "0ff13be1-89bf-4350-91df-7b3539acf68b";
 	enum canonicalUuid = "00000000-0000-4000-8000-000000000002";
+	enum memberUuid = "00000000-0000-4000-8000-000000000001";
 	auto dir = buildPath(tempDir(), "cydo-history-merge-" ~ randomUUID().toString());
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
@@ -2739,6 +2749,8 @@ unittest
 	string[] sequence;
 	ItemStartedEvent[] users;
 	UserMessageConsumedEvent[] confirmations;
+	UserMessageMergedEvent[] merges;
+	size_t canonicalIndex;
 	foreach (i, ref event; task.history)
 	{
 		auto json = extractEventFromEnvelope(cast(string) event.toGC());
@@ -2750,15 +2762,25 @@ unittest
 				continue;
 			users ~= user;
 			sequence ~= "user";
+			if (user.uuid == canonicalUuid)
+				canonicalIndex = i;
 		}
 		else if (probe.type == "user_message/consumed")
 		{
 			confirmations ~= jsonParse!UserMessageConsumedEvent(json);
 			sequence ~= "consumed";
 		}
+		else if (probe.type == "user_message/merged")
+		{
+			assert(i == canonicalIndex + 1);
+			merges ~= jsonParse!UserMessageMergedEvent(json);
+			sequence ~= "merged";
+		}
 	}
 
-	assert(sequence == ["user", "user", "consumed", "consumed", "user"]);
+	assert(sequence == ["user", "user", "consumed", "consumed", "user", "merged"]);
+	assert(merges[0].uuid == canonicalUuid);
+	assert(merges[0].merged_uuids == [memberUuid]);
 	assert(users[0].uuid == "enqueue-1" && users[0].pending);
 	assert(users[1].uuid == "enqueue-2" && users[1].pending);
 	assert(users[2].uuid == canonicalUuid && !users[2].pending);
@@ -2773,6 +2795,38 @@ unittest
 	}
 	string[] targets = [confirmations[0].uuid, confirmations[1].uuid];
 	assert(sort(targets).release == ["enqueue-1", "enqueue-2"]);
+
+	foreach (marker; ["[Request interrupted by user]", "[Request interrupted by user for tool use]"])
+	{
+		write(jsonlPath, claudeTwoSendMergeFixture.replace(
+			`"content":"reply with text 1\nreply with text 2"`, `"content":` ~ toJson(marker)));
+		task.history.reset(Watermark.atBytes(getSize(jsonlPath)));
+		pipeline.ensureHistoryLoaded(tid);
+
+		size_t canonicalSeq = size_t.max;
+		size_t mergeSeq = size_t.max;
+		foreach (i, ref event; task.history)
+		{
+			auto json = extractEventFromEnvelope(cast(string) event.toGC());
+			auto probe = jsonParse!EventProbe(json);
+			if (probe.type == "item/started" && probe.item_type == "user_message")
+			{
+				auto user = jsonParse!ItemStartedEvent(json);
+				if (user.uuid == canonicalUuid)
+				{
+					assert(extractContentText(user.content) == marker);
+					canonicalSeq = i;
+				}
+			}
+			else if (probe.type == "user_message/merged")
+			{
+				auto merge = jsonParse!UserMessageMergedEvent(json);
+				assert(merge.uuid == canonicalUuid && merge.merged_uuids == [memberUuid]);
+				mergeSeq = i;
+			}
+		}
+		assert(canonicalSeq != size_t.max && mergeSeq == canonicalSeq + 1);
+	}
 }
 
 @("an inconsistent Claude steering edit reports a history diagnostic on its task")

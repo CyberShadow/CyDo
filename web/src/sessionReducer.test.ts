@@ -1032,6 +1032,62 @@ describe("rejectOrdinarySubmission", () => {
 });
 
 describe("queue history reducer", () => {
+  const merge = {
+    type: "user_message/merged" as const,
+    uuid: "send-2",
+    merged_uuids: ["send-1"],
+  };
+
+  it("replays two merged queued sends as one user message with both identities", () => {
+    let state: TaskState = makeState();
+    for (const [uuid, text] of [
+      ["enqueue-1", "reply with text 1"],
+      ["enqueue-2", "reply with text 2"],
+    ] as const) {
+      state = reduceMessage(state, {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: uuid,
+        uuid,
+        pending: true,
+        content: [{ type: "text", text }],
+      });
+    }
+    for (const uuid of ["enqueue-1", "enqueue-2"]) {
+      state = reduceMessage(state, {
+        type: "user_message/consumed",
+        uuid,
+        native_uuid: merge.uuid,
+        consumed_as: "turn_start",
+      });
+    }
+    const content = [
+      { type: "text" as const, text: "reply with text 1\nreply with text 2" },
+    ];
+    state = reduceMessage(state, {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: merge.uuid,
+      uuid: merge.uuid,
+      content,
+    });
+
+    const next = reduceMessage(state, merge);
+
+    expect(next.messages).toEqual([
+      expect.objectContaining({
+        type: "user",
+        uuid: "send-2",
+        content,
+        mergedUuids: ["send-1"],
+      }),
+    ]);
+  });
+
+  it("rejects a merge when its canonical user message is missing", () => {
+    expect(() => reduceMessage(makeState(), merge)).toThrow(/canonical/i);
+  });
+
   it("replaces a provisional enqueue bubble with its canonical text and image echo", () => {
     const image = {
       type: "image" as const,

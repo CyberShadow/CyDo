@@ -305,6 +305,12 @@ export interface UserMessageConsumedEvent {
   native_uuid?: string;
 }
 
+export interface UserMessageMergedEvent {
+  type: "user_message/merged";
+  uuid: string;
+  merged_uuids: string[];
+}
+
 export interface TurnStopEvent {
   type: "turn/stop";
   model?: string;

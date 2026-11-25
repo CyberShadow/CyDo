@@ -45,6 +45,7 @@ import type {
   TurnStopEvent,
   TurnDeltaEvent,
   UserMessageConsumedEvent,
+  UserMessageMergedEvent,
   StderrMessage,
   CydoItemEnrichedEvent,
 } from "./protocol";
@@ -59,6 +60,7 @@ import {
 import {
   canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
+  submissionIdentities,
 } from "./userText";
 
 function getExtras(msg: {
@@ -1218,6 +1220,35 @@ function reduceItemStartedUserMessage(
   return state;
 }
 
+function reduceUserMessageMerged(
+  s: SessionState,
+  event: UserMessageMergedEvent,
+): SessionState {
+  const canonical = s.messages.find(
+    (message) =>
+      message.type === "user" &&
+      submissionIdentities(message).includes(event.uuid),
+  );
+  if (!canonical) {
+    throw new Error(`Missing canonical user message for merge ${event.uuid}`);
+  }
+
+  const members = new Set(event.merged_uuids);
+  const messages = s.messages.flatMap((message) => {
+    if (message === canonical) {
+      return [{ ...message, mergedUuids: event.merged_uuids }];
+    }
+    if (
+      message.type === "user" &&
+      submissionIdentities(message).some((uuid) => members.has(uuid))
+    ) {
+      return [];
+    }
+    return [message];
+  });
+  return { ...s, messages };
+}
+
 /// A queue confirmation reported what became of a previously displayed user
 /// message: consumed as a steering injection, consumed as a turn opener,
 /// removed without being consumed, or cancelled (withdrawn by CyDo).
@@ -1931,6 +1962,8 @@ export function reduceMessageIn(
     case "item/started":
       return reduceItemStarted(b, s, msg, seq, ts);
 
+    case "user_message/merged":
+      return reduceUserMessageMerged(s, msg);
     case "user_message/consumed":
       return reduceUserMessageConsumed(b, s, msg);
 

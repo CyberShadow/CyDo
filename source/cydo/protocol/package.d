@@ -467,6 +467,14 @@ struct UserMessageConsumedEvent
 	@JSONOptional string native_uuid;
 }
 
+/// The canonical user message is the last send. Members are in send order.
+struct UserMessageMergedEvent
+{
+	string type = "user_message/merged";
+	string uuid;
+	string[] merged_uuids;
+}
+
 /// turn/stop — the assistant turn has finished (replaces stream/turn_stop + message/assistant).
 struct TurnStopEvent
 {

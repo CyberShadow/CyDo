@@ -48,6 +48,7 @@ export type {
   TurnStopEvent,
   TurnDeltaEvent,
   UserMessageConsumedEvent,
+  UserMessageMergedEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
 } from "./generated/protocol";
@@ -83,6 +84,7 @@ import type {
   TurnStopEvent,
   TurnDeltaEvent,
   UserMessageConsumedEvent,
+  UserMessageMergedEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
 } from "./generated/protocol";
@@ -176,6 +178,7 @@ export type AgnosticEvent =
   | TurnDeltaEvent
   | TurnStopEvent
   | UserMessageConsumedEvent
+  | UserMessageMergedEvent
   | ControlResponseEvent
   | ProcessExitEvent
   | TaskDiagnosticEvent

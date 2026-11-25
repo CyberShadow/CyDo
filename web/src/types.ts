@@ -56,6 +56,8 @@ export interface DisplayMessage {
   ackState?: 1 | 2 | 3 | 4;
   /** Nonce correlating this message to a send; present on ackState≥3 messages. */
   nonce?: string;
+  nativeSubmissionUuid?: string;
+  mergedUuids?: string[];
   pending?: boolean;
   /** Agent echoed this message on receipt (submitted to the harness), but no
    *  assistant output has proven it reached the LLM's context yet. */

@@ -31,3 +31,12 @@ export function canonicalUserTextFromDisplayMessage(
 ): string {
   return canonicalUserTextFromContentAndMeta(message.content, message.cydoMeta);
 }
+
+export function submissionIdentities(message: DisplayMessage): string[] {
+  return [
+    message.uuid,
+    message.nativeSubmissionUuid,
+    message.nonce,
+    ...(message.mergedUuids ?? []),
+  ].filter((identity) => identity !== undefined);
+}
