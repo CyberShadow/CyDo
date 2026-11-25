@@ -2,7 +2,7 @@ module cydo.agent.drivers.codex.app_server;
 
 import ae.net.jsonrpc.binding : RPCName, RPCNamedParams;
 import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
-import ae.utils.promise : Promise, resolve;
+import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.drivers.codex.rpc;
 import cydo.protocol : SessionCompactedEvent, TaskDiagnosticEvent,
@@ -32,6 +32,7 @@ package struct CodexServerOwner
 	CodexSessionRouteTarget delegate(string) sessionForThread;
 	CodexSessionRouteTarget[] delegate() allSessions;
 	void delegate() onLoginCompleted;
+	bool delegate() inputClosed;
 }
 
 // ---------------------------------------------------------------------------
@@ -465,11 +466,15 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!ApprovalDecision commandExecutionApproval(ItemStartedParams params)
 	{
+		if (owner.inputClosed())
+			return reject!ApprovalDecision(new Exception("agent input is closed"));
 		return resolve(ApprovalDecision("acceptForSession"));
 	}
 
 	Promise!ApprovalDecision fileChangeApproval(ItemStartedParams params)
 	{
+		if (owner.inputClosed())
+			return reject!ApprovalDecision(new Exception("agent input is closed"));
 		return resolve(ApprovalDecision("acceptForSession"));
 	}
 }
@@ -486,4 +491,28 @@ unittest
 {
 	assert(isSilentlyIgnoredCodexNotificationMethod("codex/event/item.started"));
 	assert(!isSilentlyIgnoredCodexNotificationMethod("mcpServer/other"));
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	bool closed;
+	CodexServerOwner owner;
+	owner.inputClosed = () => closed;
+	auto router = new CodexServerRouter(owner);
+	string[] decisions;
+	int refusals;
+	void check(Promise!ApprovalDecision approval)
+	{
+		approval.then((ApprovalDecision value) { decisions ~= value.decision; },
+			(Exception e) { ++refusals; }).ignoreResult();
+	}
+	foreach (state; [false, true])
+	{
+		closed = state;
+		check(router.commandExecutionApproval(ItemStartedParams.init));
+		check(router.fileChangeApproval(ItemStartedParams.init));
+		drainNextTicks();
+	}
+	assert(decisions == ["acceptForSession", "acceptForSession"] && refusals == 2);
 }

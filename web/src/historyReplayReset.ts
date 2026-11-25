@@ -12,6 +12,10 @@ function isRecoverableUserInput(message: DisplayMessage): boolean {
   );
 }
 
+function isOutboxOwnedUserInput(message: DisplayMessage): boolean {
+  return message.type === "user" && message.ackState === 4 && !!message.nonce;
+}
+
 /** Remove only a draft tied to the exact native user UUID removed from JSONL. */
 export function excludeReloadDraftUuid(
   drafts: PreReloadDraft[] | undefined,
@@ -29,7 +33,10 @@ export function snapshotUserDrafts(
   excludedNativeUuid?: string | null,
 ): PreReloadDraft[] | undefined {
   const drafts = task.messages
-    .filter(isRecoverableUserInput)
+    .filter(
+      (message) =>
+        isRecoverableUserInput(message) && !isOutboxOwnedUserInput(message),
+    )
     .flatMap((message) => {
       const identities = submissionIdentities(message);
       // A confirmed UUID-less Claude transcript item comes from a legacy
@@ -154,10 +161,7 @@ export function resetTaskForHistoryReplay(
   task: TaskState,
   total: number,
 ): TaskState {
-  const pendingUserMessages = task.messages.filter(
-    (message) =>
-      message.type === "user" && message.ackState === 4 && message.nonce,
-  );
+  const pendingUserMessages = task.messages.filter(isOutboxOwnedUserInput);
 
   const reset = resetTaskTimeline(task, {
     alive: task.alive,

@@ -70,7 +70,7 @@ test("End button shows ending state then session exits", { tag: "@no-codex" }, a
   const stop = page.locator(".btn-banner-stop");
   const archive = page.locator(".btn-banner-archive");
 
-  // End transitions to either ending state or direct completion.
+  // Claude must expose the ending state before completion.
   const deadline = Date.now() + 5_000;
   let sawEnding = false;
   let sawArchive = false;
@@ -80,9 +80,9 @@ test("End button shows ending state then session exits", { tag: "@no-codex" }, a
     if (sawEnding || sawArchive) break;
     await page.waitForTimeout(25);
   }
-  expect(sawEnding || sawArchive).toBe(true);
+  expect(sawEnding || (agentType !== "claude" && sawArchive)).toBe(true);
 
-  if (sawEnding && agentType === "claude") {
+  if (agentType === "claude") {
     await expect(async () => {
       expect(await ending.isVisible()).toBe(true);
       expect(await stop.isVisible()).toBe(true);

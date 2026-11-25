@@ -11,14 +11,14 @@ import std.stdio : File;
 import std.typecons : Nullable;
 
 import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType,
-    disconnectable, Duplex, FileConnection, IConnection, LineBufferedAdapter,
+    disconnectable, FileConnection, IConnection, LineBufferedAdapter,
 	onNextTick, socketManager;
 import ae.sys.data : Data;
 import ae.sys.process : asyncWait;
 import ae.sys.timing : setTimeout, TimerTask;
 import ae.utils.array : asBytes;
 import ae.utils.jsonrpc : JsonRpcRequest, JsonRpcResponse;
-import ae.utils.promise : Promise;
+import ae.utils.promise : Promise, reject;
 
 import ae.net.jsonrpc.codec : JsonRpcCodec;
 import ae.net.jsonrpc.contentlength : ContentLengthAdapter;
@@ -103,9 +103,12 @@ unittest
 package(cydo.agent) final class AgentRpcCodec
 {
 	private JsonRpcCodec codec;
+	private bool delegate() inputClosed;
 
-	this(IConnection connection, IConnection.DisconnectHandler onDisconnect = null)
+	this(IConnection connection, IConnection.DisconnectHandler onDisconnect,
+		bool delegate() inputClosed = null)
 	{
+		this.inputClosed = inputClosed;
 		codec = new JsonRpcCodec(connection);
 		codec.handleDisconnect = onDisconnect;
 	}
@@ -117,7 +120,13 @@ package(cydo.agent) final class AgentRpcCodec
 
 	Promise!JsonRpcResponse sendRequest(JsonRpcRequest request)
 	{
-		return codec.sendRequest(request);
+		// The codec registers the request before writing. Check writability first.
+		if (inputClosed && inputClosed())
+			return reject!JsonRpcResponse(new Exception("agent input is closed"));
+		try
+			return codec.sendRequest(request);
+		catch (Exception e)
+			return reject!JsonRpcResponse(e);
 	}
 
 	void sendNotification(JsonRpcRequest request)
@@ -198,19 +207,72 @@ package(cydo.agent) struct ReadinessQueue
 /// Grace before starting escalation for an RPC child.
 package(cydo.agent) enum RpcRetirement { codex, copilot }
 
+private final class AgentInputPipe : FileConnection
+{
+	this(int fd) { super(fd); }
+
+	void forceClose(string reason)
+	{
+		// The socket error path also closes a connection awaiting a flush.
+		if (state == ConnectionState.disconnecting)
+			onError(reason);
+		else if (state.disconnectable)
+			disconnect(reason, DisconnectType.error);
+	}
+}
+
+/// Read-side lifetime follows stdout. Closing or losing stdin leaves stdout open.
+private final class AgentDuplex : ConnectionAdapter
+{
+	private AgentInputPipe writer;
+
+	this(FileConnection reader, AgentInputPipe writer)
+	{
+		super(reader);
+		this.writer = writer;
+		writer.handleBufferFlushed = &onBufferFlushed;
+	}
+
+	@property bool inputClosed() { return !writer.state.disconnectable; }
+
+	void closeInput()
+	{
+		if (!inputClosed)
+			writer.disconnect("closing stdin", DisconnectType.requested);
+	}
+
+	override void send(scope Data[] data, int priority)
+	{
+		// RPC replies may settle asynchronously after input closes. Requests
+		// and line-based writes check the input before entering the transport.
+		if (!inputClosed)
+			writer.send(data, priority);
+	}
+
+	override void disconnect(string reason = defaultDisconnectReason,
+		DisconnectType type = DisconnectType.requested)
+	{
+		if (state.disconnectable)
+			super.disconnect(reason, type);
+	}
+
+	override protected void onDisconnect(string reason, DisconnectType type)
+	{
+		closeInput();
+		super.onDisconnect(reason, type);
+	}
+}
+
 /// Manages a child process with event-loop-integrated I/O.
 /// Uses FileConnection to wrap pipe fds, Duplex to combine stdin/stdout,
 /// and a framing adapter (LineBufferedAdapter or ContentLengthAdapter) for message splitting.
 class AgentProcess
 {
 	private Pid pid;
-	private FileConnection stdinConn;
-	private bool independentPipes;
-	private bool stdinClosed;
 	private ConnectionAdapter stdoutLines;
 	private ConnectionAdapter stderrLines;
-	private Duplex duplex;
-	private bool exited;
+	private AgentDuplex duplex;
+	private bool reaped;
 	private int exitStatus;
 	private bool stdoutEOF;
 	private bool stderrEOF;
@@ -218,11 +280,10 @@ class AgentProcess
 	private bool codecAttached;
 	private bool retiring;
 	private bool exitFired;
-	private TimerTask stderrDrainTimer;
+	private TimerTask pipeDrainTimer;
 	private TimerTask killTimer;
 	private TimerTask killForcedTimer;
 	private TimerTask killStdoutDrainTimer;
-	private bool waitForPipeDrain;
 	private bool execStatusSettled = true;
 	private Nullable!ExecFailure execFailure_;
 
@@ -242,22 +303,17 @@ class AgentProcess
 	/// If noStdin is true, stdin is redirected from /dev/null (no Duplex needed).
 	/// If logName is non-empty, a LoggingAdapter is inserted above the framing adapter
 	/// to trace-log logical messages at the trace level.
-	/// With independentPipes, this process owns all three endpoints until they
-	/// close. Stdin never enters disconnecting, so forceClosePipes can abort it
-	/// even while queued writes are pending.
+	/// Closing input preserves stdout and stderr. rawStderr bypasses line buffering.
 	this(string[] args, string[string] env = null, string workDir = null, bool noStdin = false,
 		FramingMode mode = FramingMode.ndjson, string logName = null,
-		bool waitForPipeDrain = true, ProcessResourceLimits resourceLimits = ProcessResourceLimits.init,
-		bool independentPipes = false)
+		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false)
 	{
-		initialize(args, Config.none, env, workDir, noStdin, mode, logName, waitForPipeDrain,
-			resourceLimits, independentPipes);
+		initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr);
 	}
 
 	this(SandboxInitLaunch launch, string[string] env = null, string workDir = null,
 		bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
-		bool waitForPipeDrain = true, ProcessResourceLimits resourceLimits = ProcessResourceLimits.init,
-		bool independentPipes = false)
+		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false)
 	{
 		version (linux)
 		{
@@ -280,25 +336,20 @@ class AgentProcess
 					&& fcntl(writer, F_SETFD, 0) == 0;
 			};
 			auto args = launch.wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
-			initialize(args, config, env, workDir, noStdin, mode, logName, waitForPipeDrain,
-				resourceLimits, independentPipes, fds[0], launch.command[0]);
+			initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr, fds[0], launch.command[0]);
 		}
 		else
 		{
 			// A native Windows port could report CreateProcess's ERROR_FILE_NOT_FOUND.
 			initialize(launch.wrapper ~ launch.command, Config.none, env, workDir, noStdin,
-				mode, logName, waitForPipeDrain, resourceLimits, independentPipes);
+				mode, logName, resourceLimits, rawStderr);
 		}
 	}
 
 	private void initialize(string[] args, Config config, string[string] env, string workDir,
-		bool noStdin, FramingMode mode, string logName, bool waitForPipeDrain,
-		ProcessResourceLimits resourceLimits, bool independentPipes,
+		bool noStdin, FramingMode mode, string logName, ProcessResourceLimits resourceLimits, bool rawStderr,
 		int execStatusFd = -1, string executable = null)
 	{
-		enforce(!(noStdin && independentPipes), "Independent pipes require stdin");
-		this.independentPipes = independentPipes;
-		this.waitForPipeDrain = waitForPipeDrain;
 		Pipe stdinPipe;
 		if (!noStdin)
 			stdinPipe = pipe();
@@ -362,23 +413,19 @@ class AgentProcess
 			stderrPipe.readEnd.close();
 
 			// Wrap fds into event loop
-			stdinConn = new FileConnection(stdinFd);
+			auto stdinConn = new AgentInputPipe(stdinFd);
 			auto stdoutConn = new FileConnection(stdoutFd);
 
-			IConnection transport = stdoutConn;
-			if (!independentPipes)
-			{
-				duplex = new Duplex(stdoutConn, stdinConn);
-				transport = duplex;
-			}
+			// Duplex for stdin (write) / stdout (read)
+			duplex = new AgentDuplex(stdoutConn, stdinConn);
 
 			ConnectionAdapter framedConn;
 			if (mode == FramingMode.contentLength)
-				framedConn = new ContentLengthAdapter(transport);
+				framedConn = new ContentLengthAdapter(duplex);
 			else if (mode == FramingMode.raw)
-				framedConn = new ConnectionAdapter(transport);
+				framedConn = new ConnectionAdapter(duplex);
 			else
-				framedConn = new LineBufferedAdapter(transport, "\n");
+				framedConn = new LineBufferedAdapter(duplex, "\n");
 
 			// Optionally log logical messages above the framing adapter.
 			stdoutLines = logName.length ? new LoggingAdapter(framedConn, logName) : framedConn;
@@ -417,7 +464,7 @@ class AgentProcess
 
 		stdoutLines.handleDisconnect = &onStdoutDisconnect;
 
-		if (independentPipes)
+		if (rawStderr)
 			stderrLines = new ConnectionAdapter(stderrConn);
 		else
 			stderrLines = new LineBufferedAdapter(stderrConn, "\n");
@@ -441,7 +488,7 @@ class AgentProcess
 		// buffered in the kernel.  Defer onExit until both the process
 		// has exited AND stdout has reached EOF so all output is drained.
 		asyncWait(pid, (int status) {
-			exited = true;
+			reaped = true;
 			exitStatus = status;
 			tryFireExit();
 		});
@@ -481,58 +528,53 @@ class AgentProcess
 		runContainedLineHandler(source, handler, onLineHandlerError);
 	}
 
-	/// Fire onExit only once all conditions are met:
-	/// the process has exited AND both stdout and stderr have been fully drained (EOF).
-	/// If stderr is slow to drain (e.g. child processes hold the fd), a short
-	/// timer fires onExit anyway to avoid blocking indefinitely.
+	/// Deliver exit after reaping the child and draining both read pipes.
 	private void tryFireExit()
 	{
-		import core.time : msecs;
-
-		if (exitFired || !execStatusSettled)
+		if (!reaped || exitFired || !execStatusSettled)
 			return;
-		if (exited && (!waitForPipeDrain || (stdoutEOF && stderrEOF)))
-			fireExit();
-		else if (waitForPipeDrain && exited && stdoutEOF && !stderrEOF && stderrDrainTimer is null)
-			stderrDrainTimer = setTimeout({
-				stderrDrainTimer = null;
-				fireExit(closeStderr: true);
-			}, 2000.msecs);
-	}
-
-	private void fireExit(bool closeStderr = false)
-	{
-		exitFired = true;
-		foreach (timer; [&stderrDrainTimer, &killTimer, &killForcedTimer, &killStdoutDrainTimer])
-			if (*timer !is null)
-			{
-				(*timer).cancel();
-				*timer = null;
-			}
-		if (closeStderr && stderrLines !is null)
+		if (stdoutEOF && stderrEOF)
 		{
-			auto lines = stderrLines;
-			stderrLines = null;
-			if (lines.state.disconnectable)
-				lines.disconnect("stderr drain timeout");
+			if (duplex !is null)
+				duplex.writer.forceClose("child exited");
+			exitFired = true;
+			if (pipeDrainTimer !is null)
+			{
+				pipeDrainTimer.cancel();
+				pipeDrainTimer = null;
+			}
+			if (killTimer !is null)
+			{
+				killTimer.cancel();
+				killTimer = null;
+			}
+			if (killForcedTimer !is null)
+			{
+				killForcedTimer.cancel();
+				killForcedTimer = null;
+			}
+			if (killStdoutDrainTimer !is null)
+			{
+				killStdoutDrainTimer.cancel();
+				killStdoutDrainTimer = null;
+			}
+			if (onExit)
+				onExit(exitStatus);
 		}
-		if (onExit)
-			onExit(exitStatus);
+		else if (pipeDrainTimer is null)
+		{
+			pipeDrainTimer = setTimeout({
+				pipeDrainTimer = null;
+				disconnectReadPipes("pipe drain after exit");
+			}, 2.seconds);
+		}
 	}
 
 	/// Send a message to the process stdin. The framing adapter handles encoding.
 	void sendMessage(string line)
 	{
-		if (dead)
-			throw new Exception("Agent process is no longer running");
-		// Independent pipes keep stdout open when the stdin writer disconnects.
-		if (independentPipes)
-		{
-			enforce(!stdinClosed, "Process stdin is closed");
-			stdinConn.send(Data(line.asBytes));
-		}
-		else
-			stdoutLines.send(Data(line.asBytes));
+		enforce(!inputClosed, "agent input is closed");
+		stdoutLines.send(Data(line.asBytes));
 	}
 
 	private void onStdoutDisconnect(string, DisconnectType)
@@ -541,93 +583,58 @@ class AgentProcess
 		tryFireExit();
 	}
 
-	private @property bool stdoutDisconnected() { return stdoutEOF; }
-	/// Pipe liveness for line-based drivers. RPC owners use their own lifecycle.
-	@property bool dead() { return stdoutDisconnected || exited; }
+	@property bool inputClosed() { return duplex is null || duplex.inputClosed; }
+	@property bool exited() { return exitFired; }
 
 	/// Transfer the framed transport to a codec, forwarding disconnect after
 	/// the codec settles its pending requests.
 	package(cydo.agent) AgentRpcCodec attachJsonRpcCodec(
 		IConnection.DisconnectHandler onDisconnect = null)
 	{
-		enforce(!codecAttached && !stdoutDisconnected,
+		enforce(!codecAttached && !stdoutEOF,
 			"JSON-RPC codec requires an open process transport without a codec");
 		codecAttached = true;
 		return new AgentRpcCodec(stdoutLines, (string reason, DisconnectType type) {
-			if (stdoutEOF)
-				return;
 			stdoutEOF = true;
 			scope (exit) tryFireExit();
 			if (onDisconnect !is null)
 				onDisconnect(reason, type);
-		});
+		}, () => inputClosed);
 	}
 
 	/// The underlying process PID, for use with asyncWait.
 	@property Pid processId() { return pid; }
 
-	/// Close all remaining endpoints, discarding queued input in independent mode.
-	/// Safe after exit, including when descendants still hold inherited pipe FDs.
+	/// Request stdin closure and force-disconnect the read pipes.
+	/// Used after SIGKILL to unblock the event loop when orphaned grandchildren
+	/// hold pipe FDs open.
 	void forceClosePipes()
 	{
-		if (independentPipes)
-		{
-			if (stdinConn.state == ConnectionState.connected)
-				stdinConn.disconnect("force close", DisconnectType.error);
-		}
-		else
-			closeStdin();
-		if (stdoutLines !is null)
-		{
-			auto lines = stdoutLines;
-			stdoutLines = null;
-			if (lines.state.disconnectable)
-				lines.disconnect("force close after SIGKILL");
-		}
-		if (stderrLines !is null)
-		{
-			auto lines = stderrLines;
-			stderrLines = null;
-			if (lines.state.disconnectable)
-				lines.disconnect("force close after SIGKILL");
-		}
-		stdoutEOF = true;
-		stderrEOF = true;
-		tryFireExit();
+		enum reason = "force close after SIGKILL";
+		closeInput();
+		disconnectReadPipes(reason);
+	}
+
+	private void disconnectReadPipes(string reason)
+	{
+		if (!stdoutEOF)
+			stdoutLines.disconnect(reason, DisconnectType.error);
+		if (!stderrEOF)
+			stderrLines.disconnect(reason, DisconnectType.error);
+	}
+
+	/// Close stdin while preserving stdout and stderr.
+	void closeInput()
+	{
+		if (duplex !is null)
+			duplex.closeInput();
 	}
 
 	/// Send a signal to the child process.
 	void sendSignal(int sig)
 	{
-		if (!exited)
+		if (!reaped)
 			kill(pid, sig);
-	}
-
-	/// Close stdin to signal EOF — the process will exit gracefully.
-	void closeStdin()
-	{
-		if (independentPipes)
-			return finishStdin();
-		if (stdinConn !is null)
-		{
-			if (stdinConn.state.disconnectable)
-				stdinConn.disconnect("closing stdin");
-			stdinConn = null;
-		}
-	}
-
-	private void finishStdin()
-	{
-		enforce(!stdinClosed, "Process stdin is closed");
-		stdinClosed = true;
-		if (stdinConn.state != ConnectionState.connected)
-			return;
-		// ae cannot abort a disconnecting writer. Wait for the queue to drain
-		// before requesting a disconnect so forceClosePipes can still abort it.
-		if (stdinConn.writePending)
-			stdinConn.handleBufferFlushed = { stdinConn.disconnect("closing stdin"); };
-		else
-			stdinConn.disconnect("closing stdin");
 	}
 
 	/// Send SIGINT.
@@ -647,7 +654,7 @@ class AgentProcess
 		if (retiring)
 			return;
 		retiring = true;
-		closeStdin();
+		closeInput();
 		terminate();
 		final switch (policy)
 		{
@@ -741,7 +748,7 @@ unittest
 	child.onExit = (int status) { statuses ~= status; };
 	socketManager.loop();
 
-	assert(child.stdoutDisconnected, "stdout EOF must reach AgentProcess");
+	assert(child.stdoutEOF, "stdout EOF must reach AgentProcess");
 	assert(statuses == [23], "EOF and child exit must produce one onExit callback");
 }
 
@@ -796,6 +803,8 @@ unittest
 		child.retire(RpcRetirement.codex);
 	});
 	child.onExit = (int status) { statuses ~= status; };
+	child.closeInput();
+	assert(disconnects == 0);
 	socketManager.loop();
 
 	assert(disconnects == 1);
@@ -811,7 +820,7 @@ version (linux)
 		import std.exception : assertThrown;
 
 		auto connectionCount = socketManager.size();
-		auto child = new AgentProcess(SandboxInitLaunch([], command), waitForPipeDrain: false);
+		auto child = new AgentProcess(SandboxInitLaunch([], command));
 		assertThrown!Exception(child.execFailure);
 
 		int[] statuses;
@@ -908,4 +917,177 @@ version (linux)
 		assert(descriptors == ["0", "1", "2"], "The agent inherited extra file descriptors");
 		assert(socketManager.size() == connectionCount, "Agent launch leaked a connection");
 	}
+}
+
+unittest
+{
+	import std.conv : to;
+	import std.exception : collectException;
+
+	auto child = new AgentProcess(["sh", "-c",
+		"echo ready; cat >/dev/null; for i in $(seq 1 50); do echo line$i; sleep 0.02; done; exit 3"]);
+	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 8.seconds);
+	string[] lines;
+	int[] statuses;
+	child.onStdoutLine = (string line) {
+		assert(!child.exited);
+		if (line == "ready")
+		{
+			child.closeInput();
+			assert(!child.exited);
+			auto error = collectException(child.sendMessage("too late"));
+			assert(error !is null && error.msg == "agent input is closed");
+		}
+		else
+			lines ~= line;
+	};
+	child.onExit = (int status) {
+		if (watchdog.isWaiting)
+			watchdog.cancel();
+		assert(child.exited);
+		assert(lines.length == 50);
+		statuses ~= status;
+	};
+	socketManager.loop();
+
+	assert(statuses == [3]);
+	foreach (i, line; lines)
+		assert(line == "line" ~ to!string(i + 1), line);
+}
+
+unittest
+{
+	import core.sys.posix.signal : killPid = kill;
+	import core.sys.posix.sys.types : pid_t;
+	import core.time : MonoTime, msecs;
+	import std.conv : to;
+
+	// The shell exits immediately after reporting the PID. The descendant
+	// keeps both read pipes open until the test cleans it up.
+	auto child = new AgentProcess(["sh", "-c", "exec 3<&0; sleep 30 <&3 3<&- & echo $!; exit 7"]);
+	pid_t descendant;
+	MonoTime reportedAt;
+	Duration drainTime;
+	bool descendantAlive;
+	int[] statuses;
+	scope (exit) if (descendant > 0) killPid(descendant, SIGKILL);
+	auto watchdog = setTimeout(&child.forceClosePipes, 5.seconds);
+	child.onStdoutLine = (string line) {
+		descendant = line.to!pid_t;
+		import std.array : replicate;
+		child.sendMessage("x".replicate(1024 * 1024));
+		child.closeInput();
+		assert(child.duplex.writer.state == ConnectionState.disconnecting);
+		reportedAt = MonoTime.currTime;
+		assert(!child.exited);
+	};
+	child.onExit = (int status) {
+		if (watchdog.isWaiting)
+			watchdog.cancel();
+		statuses ~= status;
+		assert(descendant > 0);
+		assert(child.duplex.writer.state == ConnectionState.disconnected);
+		drainTime = MonoTime.currTime - reportedAt;
+		descendantAlive = killPid(descendant, 0) == 0;
+	};
+	socketManager.loop();
+
+	assert(statuses == [7]);
+	assert(drainTime >= 1500.msecs && drainTime <= 2500.msecs,
+		"post-exit drain took " ~ drainTime.to!string);
+	assert(descendantAlive, "the descendant must survive the drain timeout");
+}
+
+unittest
+{
+	import core.sys.posix.signal : killPid = kill;
+	import core.sys.posix.sys.types : pid_t;
+	import std.array : replicate;
+	import std.conv : to;
+
+	// The shell ignores SIGTERM. Its descendant holds all three pipes open
+	// without reading stdin after SIGKILL reaps the shell.
+	auto child = new AgentProcess(["sh", "-c",
+		"trap '' TERM; exec 3<&0; sleep 30 <&3 3<&- & echo $!; wait"]);
+	pid_t descendant;
+	string[] disconnectReasons;
+	ConnectionState[] writerStatesAtDisconnect;
+	ConnectionState[] writerStatesAtExit;
+	int[] statuses;
+	bool watchdogFired;
+	scope (exit) if (descendant > 0) killPid(descendant, SIGKILL);
+	auto watchdog = setTimeout({
+		watchdogFired = true;
+		child.sendSignal(SIGKILL);
+		child.forceClosePipes();
+	}, 7.seconds);
+	child.onStdoutLine = (string line) {
+		descendant = line.to!pid_t;
+		child.attachJsonRpcCodec((string reason, DisconnectType) {
+			disconnectReasons ~= reason;
+			writerStatesAtDisconnect ~= child.duplex.writer.state;
+		});
+		child.sendMessage("x".replicate(1024 * 1024));
+		child.killAfterTimeout(0.seconds);
+	};
+	child.onExit = (int status) {
+		if (watchdog.isWaiting)
+			watchdog.cancel();
+		statuses ~= status;
+		writerStatesAtExit ~= child.duplex.writer.state;
+	};
+	socketManager.loop();
+
+	assert(!watchdogFired);
+	assert(disconnectReasons == ["force close after SIGKILL"]);
+	assert(writerStatesAtDisconnect == [ConnectionState.disconnecting],
+		"stdout must disconnect while stdin is still flushing");
+	assert(statuses == [-SIGKILL]);
+	assert(writerStatesAtExit == [ConnectionState.disconnected]);
+}
+
+unittest
+{
+	import std.array : replicate;
+	import std.conv : to;
+
+	enum bytes = 1024 * 1024;
+	auto child = new AgentProcess(["sh", "-c", "echo ready; sleep 0.2; wc -c"]);
+	string[] output;
+	int[] exits;
+	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 5.seconds);
+	child.onStdoutLine = (string line) {
+		if (line == "ready")
+		{
+			child.sendMessage("x".replicate(bytes));
+			child.closeInput();
+			assert(child.inputClosed);
+		}
+		else
+			output ~= line;
+	};
+	child.onExit = (int status) {
+		watchdog.cancel();
+		exits ~= status;
+	};
+	socketManager.loop();
+	assert(exits == [0] && output.length == 1);
+	assert(output[0].to!int == bytes + 1);
+}
+
+unittest
+{
+	enum bytes = 96 * 1024;
+	auto child = new AgentProcess(["sh", "-c", "head -c 98304 /dev/zero >&2"],
+		noStdin: true, rawStderr: true);
+	size_t received;
+	size_t chunks;
+	int[] statuses;
+	child.onStderrLine = (string chunk) {
+		received += chunk.length;
+		++chunks;
+	};
+	child.onExit = (int status) { statuses ~= status; };
+	socketManager.loop();
+	assert(received == bytes && chunks > 1 && statuses == [0]);
 }

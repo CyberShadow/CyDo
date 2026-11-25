@@ -758,6 +758,7 @@ enum BrowserSubmissionRejectionKind : string
 	history_cancelled = "history_cancelled",
 	delivery_failed = "delivery_failed",
 	attachment_rejected = "attachment_rejected",
+	session_ended = "session_ended",
 }
 
 /// cydo/submission_rejected — sender-only terminal disposition for a browser

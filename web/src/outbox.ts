@@ -1,6 +1,6 @@
-// Per-browser outbox for unsent messages, stored in localStorage.
-// Replayed on reconnect/reload to guarantee at-least-once delivery;
-// the backend deduplicates via the nonce (correlation_id).
+// The shared outbox owns each unresolved send until acceptance, a claimed
+// rejection, or task deletion. A recovered draft remains until acknowledged.
+// History reloads leave these entries available to every tab.
 
 const STORAGE_KEY = "cydo.outbox.v1";
 
@@ -11,6 +11,11 @@ export interface OutboxEntry {
   createdAt: number;
   recoveredDraft?: string;
   attachmentNames?: string[];
+  cancelledWithAttachments?: true;
+}
+
+export function isPendingSend(entry: OutboxEntry): boolean {
+  return entry.recoveredDraft === undefined && !entry.cancelledWithAttachments;
 }
 
 type Listener = () => void;
@@ -51,17 +56,20 @@ export const outbox = {
     return read();
   },
 
-  add(entry: OutboxEntry): void {
-    const entries = read().filter(
-      (e) =>
-        e.nonce !== entry.nonce &&
-        !(
-          e.tid === entry.tid &&
-          e.recoveredDraft !== undefined &&
-          entry.recoveredDraft !== undefined
-        ),
-    );
-    entries.push(entry);
+  add(...additions: OutboxEntry[]): void {
+    let entries = read();
+    for (const entry of additions) {
+      entries = entries.filter(
+        (e) =>
+          e.nonce !== entry.nonce &&
+          !(
+            e.tid === entry.tid &&
+            e.recoveredDraft !== undefined &&
+            entry.recoveredDraft !== undefined
+          ),
+      );
+      entries.push(entry);
+    }
     write(entries);
     notify();
   },
@@ -75,9 +83,7 @@ export const outbox = {
   acceptSend(tid: number, nonce: string): void {
     removeMatching(
       (entry) =>
-        entry.tid === tid &&
-        entry.nonce === nonce &&
-        entry.recoveredDraft === undefined,
+        entry.tid === tid && entry.nonce === nonce && isPendingSend(entry),
     );
   },
 

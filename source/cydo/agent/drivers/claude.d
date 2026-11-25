@@ -1680,6 +1680,7 @@ struct ToolPermissionRequest
 /// Claude Code session using stream-json protocol.
 class ClaudeCodeSession : AgentSession, UsageSource
 {
+	private bool forcedStop_;
 	private AgentProcess process;
 	private string nativeSessionId_;
 	private string resumeSessionId_;
@@ -1907,7 +1908,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			foreach (_, promise; unanswered)
 				promise.reject(new Exception("Claude exited before answering"));
 			if (exitHandler)
-				exitHandler(status);
+				exitHandler(forcedStop_ && status == 0 ? 1 : status);
 		};
 
 		process.onLineHandlerError = (string source, Exception e) {
@@ -2033,6 +2034,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// This tells Claude Code to cancel the current turn gracefully without killing the process.
 	void interrupt()
 	{
+		if (inputClosed)
+			return;
 		import std.uuid : randomUUID;
 		ClaudeControlRequest req;
 		req.request_id = randomUUID().toString();
@@ -2047,12 +2050,17 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	void stop()
 	{
+		forcedStop_ = true;
 		process.terminate();
 	}
 
 	void closeStdin()
 	{
-		process.closeStdin();
+		process.closeInput();
+		auto pending = pendingPermissionRequests_;
+		pendingPermissionRequests_ = null;
+		foreach (toolUseId; pending)
+			withdrawPermissionRequest(toolUseId);
 	}
 
 	void killAfterTimeout(Duration timeout)
@@ -2144,9 +2152,11 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	}
 
 	@property bool toolCallsSurviveStdinClose() { return true; }
+	@property bool inputClosed() { return process.inputClosed; }
+
 	@property bool alive()
 	{
-		return !process.dead;
+		return !process.exited;
 	}
 
 	@property const(BackgroundWork)[] backgroundWork()
@@ -2159,6 +2169,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// subtype is refused.
 	private void handleCliControlRequest(string rawLine)
 	{
+		if (inputClosed)
+			return;
 		@JSONPartial static struct Request
 		{
 			string subtype;
@@ -2235,8 +2247,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	{
 		assert(requestId !in answeredPermissionRequests_,
 			"Claude permission request answered twice");
-		sendControlResponse(ClaudeControlResponse.success(requestId,
-			JSONFragment(answer)));
+		if (!sendControlResponse(ClaudeControlResponse.success(requestId,
+			JSONFragment(answer))))
+			return;
 		answeredPermissionRequests_[requestId] = toolUseId;
 		emitPermissionStage(toolUseId, ItemPermissionStage.answered);
 	}
@@ -2336,8 +2349,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			return;
 		auto withdrawn = *toolUseId;
 		pendingPermissionRequests_.remove(requestId);
-		emitPermissionStage(withdrawn, ItemPermissionStage.withdrawn, rawLine);
-		permissionRequestWithdrawnHandler_(withdrawn);
+		withdrawPermissionRequest(withdrawn, rawLine);
+	}
+
+	private void withdrawPermissionRequest(string toolUseId, string rawLine = null)
+	{
+		emitPermissionStage(toolUseId, ItemPermissionStage.withdrawn, rawLine);
+		permissionRequestWithdrawnHandler_(toolUseId);
 	}
 
 	/// Withdraw a user message the CLI has queued but not yet consumed
@@ -2380,7 +2398,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// the latter itself and refuses a rewind racing a submission.
 	@property bool canRewindConversation()
 	{
-		return alive && !rewindSupported_.isNull && rewindSupported_.get
+		return !inputClosed && !rewindSupported_.isNull && rewindSupported_.get
 			&& startedCommands_.length == 0 && queuedCommands_.length == 0;
 	}
 
@@ -2460,7 +2478,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		import std.uuid : randomUUID;
 
 		enforce(version_.length > 0, "Claude init event carries no claude_code_version");
-		if (!rewindSupported_.isNull || rewindProbe_ !is null)
+		if (inputClosed || !rewindSupported_.isNull || rewindProbe_ !is null)
 			return;
 		if (auto known = version_ in rewindSupportByVersion_)
 		{
@@ -2489,6 +2507,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private Promise!JSONFragment sendControlRequest(Request)(Request request)
 	{
+		if (inputClosed)
+			return reject!JSONFragment(new Exception("agent input is closed"));
 		import std.uuid : randomUUID;
 
 		static struct Envelope { string type; string request_id; Request request; }
@@ -2584,9 +2604,12 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		return startedCommands_.length > 0;
 	}
 
-	private void sendControlResponse(ClaudeControlResponse response)
+	private bool sendControlResponse(ClaudeControlResponse response)
 	{
+		if (inputClosed)
+			return false;
 		process.sendMessage(toJson(response));
+		return true;
 	}
 
 	// ── Stateful per-line translation ──────────────────────────────────────
@@ -3677,6 +3700,36 @@ unittest
 // (the echo itself is not forwarded), or withdrawn when the CLI cancels.
 unittest
 {
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setTimeout;
+	import core.sys.posix.signal : SIGKILL;
+	import core.time : seconds;
+
+	foreach (stopAfterClose; [false, true])
+	{
+		auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+			"trap 'exit 0' TERM; echo ready; cat >/dev/null; sleep 0.1; exit 0"]);
+		int[] statuses;
+		auto timeout = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
+		session.process.onStdoutLine = (string line) {
+			assert(line == "ready");
+			session.closeStdin();
+			assert(session.alive && session.inputClosed);
+			if (stopAfterClose)
+				session.stop();
+		};
+		session.onExit = (int status) {
+			timeout.cancel();
+			statuses ~= status;
+		};
+		socketManager.loop();
+		assert(statuses == [stopAfterClose ? 1 : 0]);
+	}
+}
+
+unittest
+{
+	import ae.net.asockets : socketManager;
 
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -4710,6 +4763,7 @@ unittest
 
 unittest
 {
+	import ae.net.asockets : socketManager;
 
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -4773,19 +4827,48 @@ unittest
 		assert(rejected);
 	}
 
-	// A disconnected local transport rejects through the returned promise.
+	// Closing input rejects new messages while the existing child can still exit.
 	{
-		auto session = new ClaudeCodeSession("true");
-		scope(exit) stopAndAwaitExit(session);
-		session.process.forceClosePipes();
+		auto session = new ClaudeCodeSession("claude", null, ["sh", "-c", "exec cat >&2"]);
+		int[] statuses;
+		session.onExit = (int status) {
+			assert(!session.alive);
+			statuses ~= status;
+		};
+		auto decision = new Promise!string;
+		int prompts;
+		string[] withdrawn;
+		string[] permissionEvents;
+		session.onOutput = (TranslatedEvent event) { permissionEvents ~= event.translated; };
+		session.onToolPermissionRequestWithdrawn = (string id) { withdrawn ~= id; };
+		session.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+			++prompts;
+			return decision;
+		};
+		enum request = `{"type":"control_request","request_id":"pending","request":`
+			~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1","input":{}}}`;
+		session.translateLiveLine(request);
+		assert(prompts == 1);
+		session.closeStdin();
+		assert(session.alive && session.inputClosed);
+		session.interrupt();
+		session.translateLiveLine(`{"type":"control_request","request_id":"late","request":`
+			~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_2","input":{}}}`);
+		session.translateLiveLine(`{"type":"control_request","request_id":"hook","request":`
+			~ `{"subtype":"hook_callback"}}`);
+		decision.fulfill("{}");
+		drainNextTicks();
+		assert(prompts == 1 && session.answeredPermissionRequests_.length == 0);
+		assert(withdrawn == ["toolu_1"] && permissionEvents == [
+			toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.asked)),
+			toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.withdrawn)),
+		]);
+		assertRejected(session.sendMessage([ContentBlock("text", "too late")]),
+			"agent input is closed");
 
-		Promise!AgentSubmissionReceipt submission;
-		try
-			submission = session.sendMessage([ContentBlock("text", "dead")]);
-		catch (Exception error)
-			assert(false, "sendMessage threw instead of returning a rejection: "
-				~ error.msg);
-		assertRejected(submission, "Agent process is no longer running");
+		session.killAfterTimeout(3.seconds);
+		socketManager.loop();
+		assert(statuses == [0]);
 	}
 
 	// Content conversion failures likewise belong to the promise contract,

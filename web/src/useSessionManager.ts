@@ -73,7 +73,7 @@ import {
 import { deepFreeze } from "./testing/deepFreeze";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { WriteBatch } from "./writeBatch";
-import { outbox } from "./outbox";
+import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
 import {
   canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
@@ -131,6 +131,42 @@ function buildContentBlocks(
     }
   }
   return blocks;
+}
+
+function bindDraftRecovery(tid: number, text: string): string | undefined {
+  const recovery = outbox
+    .byTid(tid)
+    .find((entry) => entry.recoveredDraft !== undefined);
+  if (!recovery || recovery.recoveredDraft === text) return recovery?.nonce;
+  const entry = {
+    ...recovery,
+    nonce: crypto.randomUUID(),
+    recoveredDraft: text,
+  };
+  outbox.add(entry);
+  return entry.nonce;
+}
+
+function stageSubmissionRecovery(
+  entry: OutboxEntry,
+  draft: string | undefined,
+) {
+  const attachments = (entry.content as ContentBlock[]).some(
+    (block) => block.type === "image",
+  );
+  const recovery: OutboxEntry[] = [];
+  if (attachments) recovery.push({ ...entry, cancelledWithAttachments: true });
+  if (draft !== undefined) {
+    recovery.push({
+      tid: entry.tid,
+      nonce: attachments ? crypto.randomUUID() : entry.nonce,
+      content: [],
+      createdAt: entry.createdAt,
+      recoveredDraft: draft,
+    });
+  }
+  if (recovery.length > 0) outbox.add(...recovery);
+  else outbox.remove(entry.nonce);
 }
 
 function assertNeverDraftEffect(effect: never): never {
@@ -1143,11 +1179,10 @@ export function useTaskManager(
   const requestTaskHistory = useCallback((tid: number) => {
     const task = findByTid(tid);
     if (!task) throw new Error(`History request requires task ${tid}`);
-    if (requestedHistoryRef.current.get(task.uuid) === "") return;
-    if (!connRef.current?.requestHistory(tid, "")) {
-      throw new Error(`History request failed for ${tid}`);
-    }
+    if (requestedHistoryRef.current.get(task.uuid) === "") return true;
+    if (!connRef.current?.requestHistory(tid, "")) return false;
     requestedHistoryRef.current.set(task.uuid, "");
+    return true;
   }, []);
 
   const sendMessageAttempt = useCallback(
@@ -1155,14 +1190,14 @@ export function useTaskManager(
       tid: number,
       content: ContentBlock[],
       nonce: string,
-      attachmentNames?: string[],
+      options?: { attachmentNames?: string[] },
     ) => {
       outbox.add({
         tid,
         nonce,
         content,
         createdAt: Date.now(),
-        attachmentNames,
+        ...options,
       });
       if (outboxReplayedEpochRef.current !== openConnectionEpochRef.current) {
         outboxAttemptedNoncesRef.current.add(nonce);
@@ -1182,12 +1217,9 @@ export function useTaskManager(
       const displayContent =
         content as import("./protocol").AssistantContentBlock[];
       const nonce = crypto.randomUUID();
-      sendMessageAttempt(
-        task.tid,
-        content,
-        nonce,
-        images?.map(({ name }) => name),
-      );
+      sendMessageAttempt(task.tid, content, nonce, {
+        attachmentNames: images?.map(({ name }) => name),
+      });
       const msgIdCounter = task.msgIdCounter + 1;
       const updated: TaskState = {
         ...task,
@@ -1239,7 +1271,12 @@ export function useTaskManager(
     new Map<
       string,
       | { kind: "recovered-draft"; tid: number; recoveryNonce: string }
-      | { kind: "draft"; editorId: EditorId; tid: number }
+      | {
+          kind: "draft";
+          editorId: EditorId;
+          tid: number;
+          recoveryNonce?: string;
+        }
       | { kind: "panel-settings"; tid: number; field: "overrides" }
       | {
           kind: "panel-title";
@@ -1250,25 +1287,14 @@ export function useTaskManager(
   );
   const saveDraft = useCallback(
     (tid: number, draft: string, trigger: DraftSaveTrigger) => {
-      const recovery = outbox
-        .byTid(tid)
-        .find((entry) => entry.recoveredDraft !== undefined);
+      const recoveryNonce = bindDraftRecovery(tid, draft);
       let sent: boolean | undefined;
-      if (recovery) {
-        const entry =
-          recovery.recoveredDraft === draft
-            ? recovery
-            : {
-                ...recovery,
-                nonce: crypto.randomUUID(),
-                recoveredDraft: draft,
-              };
-        if (entry !== recovery) outbox.add(entry);
+      if (recoveryNonce !== undefined) {
         const id = crypto.randomUUID();
         writeOwnersRef.current.set(id, {
           kind: "recovered-draft",
           tid,
-          recoveryNonce: entry.nonce,
+          recoveryNonce,
         });
         sent = connRef.current?.saveDraft(tid, draft, trigger, id);
       } else {
@@ -1410,7 +1436,14 @@ export function useTaskManager(
 
           case "write-field": {
             const { tid, field, value, id, editorId } = effect;
-            writeOwnersRef.current.set(id, { kind: "draft", editorId, tid });
+            const recoveryNonce =
+              field === "text" ? bindDraftRecovery(tid, value) : undefined;
+            writeOwnersRef.current.set(id, {
+              kind: "draft",
+              editorId,
+              tid,
+              recoveryNonce,
+            });
             const conn = connRef.current;
             switch (field) {
               case "entryPoint":
@@ -1784,10 +1817,13 @@ export function useTaskManager(
     (
       editorId: EditorId,
       tid?: number,
+      receipt?: Extract<ControlMessage, { type: "cydo/submission_rejected" }>,
       reason?: string,
-      errorField?: string,
     ) => {
-      const { desired, remote } = getEditor(draftStateRef.current, editorId);
+      const { desired, remote, observed } = getEditor(
+        draftStateRef.current,
+        editorId,
+      );
       if (desired.kind !== "submitting") {
         if (remote.kind === "creating" && tid === undefined)
           executeDraftEffects(
@@ -1795,17 +1831,46 @@ export function useTaskManager(
               type: "submission-rejected",
               editorId,
               reason,
-              errorField,
+              errorField: receipt?.error_field,
             }).effects,
           );
-        return;
+        return false;
       }
       const boundTid = remote.kind === "present" ? remote.tid : undefined;
       if (tid !== boundTid)
         throw new Error("Submission rejection has the wrong task ID");
       const { attempt } = desired;
-      if (attempt.delivery === "send-when-present") {
-        outbox.remove(attempt.messageCorrelationId);
+      if (remote.kind === "present") {
+        const nonce =
+          attempt.delivery === "atomic-create"
+            ? attempt.correlationId
+            : attempt.messageCorrelationId;
+        const existing = outbox
+          .byTid(remote.tid)
+          .find((entry) => entry.nonce === nonce && isPendingSend(entry));
+        if (receipt?.kind === "task_unavailable") {
+          if (existing) outbox.remove(nonce);
+        } else {
+          const mayBeCancelled =
+            receipt === undefined ||
+            receipt.kind === "session_ended" ||
+            receipt.kind === "history_cancelled";
+          const draft =
+            mayBeCancelled && observed.text !== desired.text
+              ? desired.text
+              : undefined;
+          if (existing || desired.images.length > 0 || draft !== undefined) {
+            stageSubmissionRecovery(
+              existing ?? {
+                tid: remote.tid,
+                nonce,
+                content: buildContentBlocks(desired.text, desired.images),
+                createdAt: Date.now(),
+              },
+              draft,
+            );
+          }
+        }
       }
       executeDraftEffects(
         applyDraftEvent({
@@ -1813,9 +1878,10 @@ export function useTaskManager(
           editorId,
           tid,
           reason,
-          errorField,
+          errorField: receipt?.error_field,
         }).effects,
       );
+      return desired;
     },
     [applyDraftEvent, executeDraftEffects],
   );
@@ -1842,9 +1908,10 @@ export function useTaskManager(
           if (!owner || owner.tid !== msg.tid)
             throw new Error(`Unknown task write result: ${msg.correlation_id}`);
           writeOwnersRef.current.delete(msg.correlation_id);
+          if ("recoveryNonce" in owner && owner.recoveryNonce !== undefined)
+            outbox.acknowledgeDraft(msg.tid, owner.recoveryNonce);
           switch (owner.kind) {
             case "recovered-draft":
-              outbox.acknowledgeDraft(msg.tid, owner.recoveryNonce);
               break;
             case "draft":
               if (draftStateRef.current.editors[owner.editorId])
@@ -2104,7 +2171,7 @@ export function useTaskManager(
                 tid,
               });
             } else if (status === "failed" && previousStatus !== "failed") {
-              recoverSubmission(owner.editorId, tid, error);
+              recoverSubmission(owner.editorId, tid, undefined, error);
             }
           }
           break;
@@ -2132,50 +2199,58 @@ export function useTaskManager(
                       : images?.[attachment]?.name,
                   )
                 : reason;
-            recoverSubmission(
+            const recovered = recoverSubmission(
               editorId,
               tid,
-              kind === "native_undo_refused" ? undefined : display,
-              msg.error_field,
+              msg,
+              kind === "native_undo_refused" || kind === "session_ended"
+                ? undefined
+                : display,
             );
+            if (recovered && kind === "session_ended")
+              addToastRef.current("error", reason);
             break;
           }
           if (tid === undefined) break;
           const entry = outbox
             .byTid(tid)
             .find(
-              ({ nonce, recoveredDraft }) =>
-                nonce === correlation_id && recoveredDraft === undefined,
+              (entry) => entry.nonce === correlation_id && isPendingSend(entry),
             );
-          // A history reload may already have retired the entry and taken
-          // ownership of restoring the displaced text.
+          // Another tab may have claimed the entry, or acceptance may
+          // already have settled it.
           if (!entry) break;
           const task = findByTid(tid);
-          let recovered = false;
           if (task) {
             const updated = applyTaskControl(task, msg);
             if (updated !== task) commitTask(task.uuid, updated);
-
-            if (kind !== "task_unavailable") {
-              const text = canonicalUserTextFromContentAndMeta(
-                entry.content as ContentBlock[],
-              );
-              if (text) {
-                const current = ordinaryDraftStore.ensure(
-                  task.uuid,
-                  task.serverDraft ?? "",
-                );
-                const draft = current ? `${current}\n\n${text}` : text;
-                // Replace the replayable entry before attempting the network write.
-                outbox.add({ ...entry, content: [], recoveredDraft: draft });
-                ordinaryDraftStore.write(task.uuid, draft);
-                saveDraft(tid, draft, "recovery");
-                recovered = true;
-              }
-            }
           }
-          if (!recovered) outbox.remove(correlation_id);
+          if (task && kind !== "task_unavailable") {
+            const text = canonicalUserTextFromContentAndMeta(
+              entry.content as ContentBlock[],
+            );
+            const current = ordinaryDraftStore.ensure(
+              task.uuid,
+              task.serverDraft ?? "",
+            );
+            const draft = text
+              ? current
+                ? `${current}\n\n${text}`
+                : text
+              : undefined;
+            stageSubmissionRecovery(entry, draft);
+            if (draft !== undefined) {
+              ordinaryDraftStore.write(task.uuid, draft);
+              saveDraft(tid, draft, "recovery");
+            }
+          } else {
+            outbox.remove(correlation_id);
+          }
           if (!task) break;
+          if (kind === "session_ended") {
+            addToastRef.current("error", reason);
+            break;
+          }
           if (kind === "attachment_rejected") {
             showServerError(
               attachmentError(
@@ -2228,7 +2303,6 @@ export function useTaskManager(
           if (tombstoneTidToEditorRef.current.has(tid)) break;
           const t = findByTid(tid);
           if (!t) break;
-          outbox.removeForTask(tid, true);
           requestedHistoryRef.current.delete(t.uuid);
 
           const reset = applyTaskControl(t, msg);
@@ -2236,7 +2310,10 @@ export function useTaskManager(
           // Re-request history if this is the active task — the useEffect
           // won't re-fire because activeTaskId hasn't changed.
           let final = reset;
-          if (String(tid) === getActiveTaskId()) {
+          if (
+            String(tid) === getActiveTaskId() ||
+            outbox.byTid(tid).some(isPendingSend)
+          ) {
             const workspace =
               t.status === "importable"
                 ? (readBrowserRoute().workspace ?? "")
@@ -2844,8 +2921,7 @@ export function useTaskManager(
         { kind: "control", msg },
         msg.type === "task_write_result" ||
           msg.type === "cydo/submission_rejected" ||
-          ((msg.type === "task_deleted" || msg.type === "task_reload") &&
-            outbox.byTid(msg.tid).length > 0),
+          (msg.type === "task_deleted" && outbox.byTid(msg.tid).length > 0),
       );
     };
     conn.onClientError = (message) => {
@@ -2953,7 +3029,12 @@ export function useTaskManager(
         saveDraft(entry.tid, entry.recoveredDraft, "recovery-replay");
         continue;
       }
-      if (outboxAttemptedNoncesRef.current.has(entry.nonce)) continue;
+      if (
+        !isPendingSend(entry) ||
+        outboxAttemptedNoncesRef.current.has(entry.nonce)
+      )
+        continue;
+      if (!requestTaskHistory(entry.tid)) break;
       outboxAttemptedNoncesRef.current.add(entry.nonce);
       connRef.current?.sendMessage(
         entry.tid,
@@ -2975,6 +3056,7 @@ export function useTaskManager(
     isCurrentOpenEpoch,
     ordinaryDraftStore,
     saveDraft,
+    requestTaskHistory,
   ]);
 
   const routeDraftProject = useMemo(

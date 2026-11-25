@@ -11,7 +11,7 @@ import std.string : splitLines, strip;
 
 import ae.utils.promise : Promise, resolve;
 
-import cydo.agent.session : SubmissionOutcome;
+import cydo.agent.session : AgentSession, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.tasks.model : TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
@@ -48,8 +48,9 @@ struct SubtaskResultDeliveryHost
 	bool delegate(string projectPath, string taskTypeName) taskProducesCommitOutput;
 	void delegate(int tid, TaskStatus expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) transitionTask;
-	Promise!SubmissionOutcome delegate(int tid, KnownSystemMessageKind kind, string body) sendKnownSystemMessage;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession target, KnownSystemMessageKind kind, string body) sendKnownSystemMessage;
 	bool delegate(int tid) taskAlive;
+	bool delegate(int tid, AgentSession target) canWrite;
 	void delegate(void delegate() cb) onNextTick;
 	void delegate(int tid, string subject, string body)
 		appendAndBroadcastRecoveryDeliveryDiagnostic;
@@ -66,19 +67,11 @@ public:
 		host_ = host;
 	}
 
-	Promise!void sendSystemRestartNudge(int tid, bool retryToolCall)
+	Promise!void sendSystemRestartNudge(int tid, AgentSession target, bool retryToolCall)
 	{
-		if (host_.getTask(tid) is null)
-			return resolve();
-
 		auto attempt = new Promise!void;
 		host_.onNextTick(() {
-			if (host_.getTask(tid) is null)
-			{
-				attempt.fulfill();
-				return;
-			}
-			if (!host_.taskAlive(tid))
+			if (!host_.canWrite(tid, target) || !host_.taskAlive(tid))
 			{
 				attempt.fulfill();
 				return;
@@ -91,9 +84,9 @@ public:
 					: "Your recorded CyDo work is still in progress or awaiting delivery. ")
 				~ "Background commands and monitors you had started are gone and will not report: "
 				~ "start again the ones you still need.";
-			host_.sendKnownSystemMessage(tid, KnownSystemMessageKind.restartNudge,
+			host_.sendKnownSystemMessage(tid, target, KnownSystemMessageKind.restartNudge,
 				nudgeBody).then((SubmissionOutcome outcome) {
-				if (outcome.rejection !is null)
+				if (outcome.rejection !is null && !outcome.cancelled)
 					handleRecoveryDeliveryFailure(tid, outcome.rejection);
 				attempt.fulfill();
 			}).except((Exception e) {
@@ -207,6 +200,7 @@ private:
 	{
 		auto parent = requireTask(parentTid,
 			"Recovered delivery parent must exist when handling submission failure");
+		assert(!cast(SessionSubmissionCancelled) error);
 		if (parent.status == TaskStatus.failed)
 			return;
 		assert(parent.status == TaskStatus.waiting || parent.status == TaskStatus.active
@@ -218,7 +212,6 @@ private:
 		else if (parent.status == TaskStatus.alive)
 			host_.transitionTask(parentTid, TaskStatus.alive, TaskStatus.waiting,
 				TaskNotificationChange.preserve);
-		parent.isProcessing = false;
 		host_.appendAndBroadcastRecoveryDeliveryDiagnostic(parentTid,
 			"Failed to deliver recovered sub-task results", error.msg);
 	}
@@ -385,4 +378,33 @@ unittest
 	assert(result.summary == "legacy summary");
 	assert(result.output_file == output);
 	assert(result.worktree == repo);
+}
+
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+
+	TaskData task = TaskData(1, "local", "/tmp");
+	task.status = TaskStatus.active;
+	void delegate(int) replyThenExit;
+	auto old = makeCodexSubmissionSessionForTest(1, replyThenExit);
+	auto replacement = makeCodexSubmissionSessionForTest(1, replyThenExit);
+	AgentSession mapped = old;
+	void delegate() tick;
+	int sends;
+	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		getTask: (int tid) => &task,
+		taskAlive: (int tid) => mapped.alive,
+		canWrite: (int tid, AgentSession target) => target is mapped && !target.inputClosed,
+		onNextTick: (void delegate() callback) { tick = callback; },
+		sendKnownSystemMessage: (int tid, AgentSession target, KnownSystemMessageKind kind, string body) {
+			++sends;
+			return resolve(SubmissionOutcome());
+		},
+	));
+	delivery.sendSystemRestartNudge(1, old, true).ignoreResult();
+	old.closeStdin();
+	mapped = replacement;
+	tick();
+	assert(sends == 0 && task.status == TaskStatus.active);
 }

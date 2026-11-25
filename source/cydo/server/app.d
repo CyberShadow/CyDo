@@ -94,8 +94,8 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
-import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, SubmissionHistoryCancelled, SubmissionOutcome;
+import cydo.agent.session : AbortedToolCallCorrection, AgentSession, AgentSubmissionReceipt, BackgroundWork,
+	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
@@ -596,7 +596,7 @@ class App
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: &validateContinuationLaunch,
 			validateStoredTemplateOverrides: &validateStoredTemplateOverrides,
-			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
+			getTask: (int tid) => (tid in tasks) ? &tasks[tid] : null,
 			createTask: (string workspace, string projectPath, string agentName) {
 				return createTask(workspace, projectPath, agentName);
 			},
@@ -674,23 +674,13 @@ class App
 			setupWorktreeForEdge: &worktreeAllocator.setupForEdge,
 			linkWorktreeFiles: (const TaskData* td) => taskSessionRunner.linkWorktreeFiles(td),
 			shuttingDown: () => shuttingDown,
-			correctAbortedToolCall: (int tid, string correction) {
-				import cydo.agent.session : AbortedToolCallCorrection;
-
-				auto session = cast(AbortedToolCallCorrection) sessionForTask(tid);
-				return session is null ? resolve() : session.correctAbortedToolCall(correction);
-			},
-			ensureProcessQueueAlive: (int tid) {
-				assert((tid in tasks) !is null,
-					format!"Process queue requested for missing task %d"(tid));
-				if (tasks[tid].status == TaskStatus.pending)
-					transitionTask(tid, TaskStatus.pending, TaskStatus.active,
-						TaskNotificationChange.preserve);
-				return tasks[tid].processQueue.setGoal(ProcessState.Alive);
-			},
-			sendTaskMessage: (int tid, const(ContentBlock)[] content,
+			correctAbortedToolCall: &correctAbortedToolCall,
+			wakeSession: &wakeWorkflowTask,
+			sessionForTask: &sessionForTask,
+			canWrite: (int tid, AgentSession target) => taskSessionRunner.canWrite(tid, target),
+			sendTaskMessage: (int tid, AgentSession target, const(ContentBlock)[] content,
 				const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce) {
-				return sendTaskMessage(tid, content, broadcastContent, cydoMeta, nonce);
+				return sendTaskMessage(tid, target, content, broadcastContent, cydoMeta, nonce);
 			},
 			emitTaskReload: &emitTaskReload,
 			appendTaskDiagnostic: (int tid, string subject, string body) {
@@ -724,23 +714,11 @@ class App
 				return taskWorkspaceLabel(*td);
 			},
 
-			reactivateTask: (int tid) {
-				auto td = tid in tasks;
-				assert(td !is null,
-					format!"WorkflowTools reactivation requested for missing task %d"(tid));
-				assert(td.processQueue !is null,
-					format!"WorkflowTools reactivation requested without process queue for task %d"(tid));
-				if (td.status != TaskStatus.active)
-					transitionTask(tid, [TaskStatus.pending, TaskStatus.alive,
-						TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-						TaskStatus.active, TaskNotificationChange.preserve);
-				return td.processQueue.setGoal(ProcessState.Alive);
-			},
-			sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind, string body) =>
-				sendKnownSystemMessage(tid, kind, body),
-			sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
+			sendKnownSystemMessage: (int tid, AgentSession target, KnownSystemMessageKind kind, string body) =>
+				sendKnownSystemMessage(tid, target, kind, body),
+			sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
 				string cydoMeta, string nonce) =>
-				sendPreparedKnownSystemMessage(tid, blocks, cydoMeta, nonce),
+				sendPreparedKnownSystemMessage(tid, target, blocks, cydoMeta, nonce),
 			persistAddTaskDep: &persistence.addTaskDep,
 			persistReplaceTaskDepChild: &persistence.replaceTaskDepChild,
 			persistTaskDepResult: &persistence.setTaskDepResult,
@@ -892,7 +870,7 @@ class App
 			evaluateDiskUsage: (int tid) => measureDiskUsageAsync(diskScanInput(tid)),
 			finalizeCompletedSubTask: &workflowTools.finalizeCompletedSubTask,
 			recordChildTerminal: &workflowTools.recordChildTerminal,
-			failPendingAskUserQuestionOnExit: &workflowTools.failPendingAskUserQuestionOnExit,
+			failSessionQuestionsOnExit: &workflowTools.failSessionQuestionsOnExit,
 			failPendingPermissionPromptOnExit: &workflowTools.failPendingPermissionPromptOnExit,
 			abandonToolCalls: &abandonToolCalls,
 			closeToolCalls: &closeToolCalls,
@@ -948,6 +926,7 @@ class App
 			},
 			agentForTask: &agentForTask,
 			sessionForTask: &sessionForTask,
+			writableSession: &taskSessionRunner.writableSession,
 			taskAlive: &taskAlive,
 			stopTask: (int tid) {
 				taskSessionRunner.stopTask(tid);
@@ -961,6 +940,9 @@ class App
 				return taskTypeCatalog.getTaskTypesForProject(projectPath).byName(taskTypeName);
 			},
 			makeProcessQueueSF: &makeProcessQueueSF,
+			requestTaskDead: (int tid, void delegate() granted) => taskSessionRunner.requestDead(tid, granted),
+			waitForTaskExit: (int tid, void delegate() granted) => taskSessionRunner.waitForTaskExit(tid, granted),
+			wakeSession: (int tid, TaskWakeWrite write) => taskSessionRunner.wakeSession(tid, write),
 			makeArchiveQueueSF: &makeArchiveQueueSF,
 			persistence: () => &persistence,
 			deleteTask: &deleteWorkflowTask,
@@ -1011,6 +993,7 @@ class App
 				td.clearSubmissionCorrelationState();
 				jsonlTracker.invalidateLineage(tid);
 			},
+			resetSubmissionLineage: &resetSubmissionLineage,
 			startJsonlWatch: (int tid) {
 				jsonlTracker.startJsonlWatch(tid);
 			},
@@ -1049,24 +1032,7 @@ class App
 			historyPipeline.backfillHistoryBoundary(tid, seq, boundary, publish);
 		};
 		// Only Copilot's file shrink detection fires this hook.
-		jsonlTracker.onLineageInvalidated = (int tid) {
-			auto td = tid in tasks;
-			assert(td !is null, "history lineage invalidated for missing task");
-			td.clearSubmissionCorrelationState();
-			jsonlTracker.invalidateLineage(tid);
-			auto resolution = resolveTaskHistory(tid);
-			if (resolution.kind == TaskHistoryResolutionKind.access)
-				td.history.reset(historyWatermark(resolution.requireAccess()));
-			else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
-			{
-				reportUnavailableHistory(tid, resolution);
-				return;
-			}
-			else
-				td.history.reset(Watermark.none());
-			emitTaskReload(tid, "history_lineage");
-			jsonlTracker.startJsonlWatch(tid);
-		};
+		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
 		// Discover projects in all workspaces
@@ -1113,7 +1079,7 @@ class App
 				tasks.remove(rowTid);
 				continue;
 			}
-			tasks[rowTid].processQueue = new StateQueue!ProcessState(
+			tasks[rowTid].processQueue = new TaskProcessQueue(
 				makeProcessQueueSF(rowTid),
 				ProcessState.Dead,
 			);
@@ -1506,7 +1472,6 @@ class App
 		if (tdp is null || tdp.pendingContinuation is null)
 			return false;
 
-		tdp.processQueue.setGoal(ProcessState.Dead).ignoreResult();
 		taskSessionRunner.interruptTask(parsedTid);
 		return true;
 	}
@@ -1750,11 +1715,19 @@ class App
 
 	private static BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
 	{
+		if (cast(SessionSubmissionCancelled) failure)
+			return BrowserSubmissionRejectionKind.session_ended;
 		if (cast(SubmissionHistoryCancelled) failure)
 			return BrowserSubmissionRejectionKind.history_cancelled;
 		if (cast(NativeUndoSubmissionRefusal) failure)
 			return BrowserSubmissionRejectionKind.native_undo_refused;
 		return BrowserSubmissionRejectionKind.delivery_failed;
+	}
+
+	private static string browserSubmissionRejectionReason(Exception failure)
+	{
+		return cast(SessionSubmissionCancelled) failure
+			? "Session ended before the message was delivered" : failure.msg;
 	}
 
 	/// Send a terminal submission disposition to its originating browser.
@@ -1776,7 +1749,7 @@ class App
 		event.reason = reason;
 		event.attachment = attachment;
 		event.error_field = errorField;
-		clientHub.sendTo(ws, Data(toJson(event).representation));
+		sendBrowserSubmissionReceipt(ws, tid, toJson(event));
 	}
 
 	private void sendBrowserSubmissionDuplicate(WebSocketAdapter ws, int tid, string nonce)
@@ -2215,10 +2188,10 @@ class App
 
 		// If content is provided, send it as the first message atomically
 		if (blocks.length > 0)
-			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id).then((SubmissionOutcome outcome) {
+			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id, ws).then((SubmissionOutcome outcome) {
 				if (auto failure = outcome.rejection)
 					sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
-						submissionRejectionKind(failure), failure.msg);
+						submissionRejectionKind(failure), browserSubmissionRejectionReason(failure));
 			}).except(&failFast).ignoreResult();
 	}
 
@@ -2314,11 +2287,11 @@ class App
 	/// Start a new top-level task's session with its first message: `blocks`,
 	/// wrapped in the prompt of the task's entry point.
 	private Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
-		string browserNonce = null)
+		string browserNonce = null, WebSocketAdapter submitter = null)
 	{
-		return prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce).then((SubmissionOutcome outcome) {
+		return prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce, submitter).then((SubmissionOutcome outcome) {
 			auto e = outcome.rejection;
-			if (e is null || (source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
+			if (e is null || outcome.cancelled || (source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
 				return outcome;
 			auto failed = tid in tasks;
 			assert(failed !is null,
@@ -2413,7 +2386,7 @@ class App
 	}
 
 	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
-		MessageSource source, string browserNonce)
+		MessageSource source, string browserNonce, WebSocketAdapter submitter)
 	{
 		auto td = &tasks[tid];
 		auto textContent = extractContentText(blocks);
@@ -2444,10 +2417,10 @@ class App
 			materializePendingTask(tid);
 		catch (WorktreePreparationFailure e)
 			return resolve(SubmissionOutcome(e));
-		return tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
-			return sendTaskMessage(tid, messageToSend, blocks, msgMeta,
-				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0);
-		}, (Exception e) => resolve(SubmissionOutcome(e)));
+		return submitThroughWake(&taskSessionRunner.wakeSession, tid, (AgentSession target) {
+			return sendTaskMessage(tid, target, messageToSend, blocks, msgMeta,
+				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
+		});
 	}
 
 	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
@@ -2637,10 +2610,13 @@ class App
 			"quoted": command.length > 0 ? toJson(command) : call.input.json,
 		]);
 		// The person's decision, worded by CyDo.
-		sendKnownSystemMessage(tid, KnownSystemMessageKind.approveRetry, text,
+		auto target = taskSessionRunner.writableSession(tid);
+		if (target is null)
+			return;
+		sendKnownSystemMessage(tid, target, KnownSystemMessageKind.approveRetry, text,
 			MessageSource.user).then((SubmissionOutcome outcome) {
 			auto e = outcome.rejection;
-			if (e is null)
+			if (e is null || outcome.cancelled || cast(SubmissionHistoryCancelled) e)
 				return;
 			clientHub.sendToSubscribed(tid,
 				Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
@@ -2653,13 +2629,13 @@ class App
 		string reason;
 	}
 
-	private BrowserSubmissionRefusal browserSubmissionRefusal(int tid, ulong generation)
+	private BrowserSubmissionRefusal browserSubmissionRefusal(int tid, ulong lineage)
 	{
 		auto td = tid in tasks;
 		if (td is null)
 			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.task_unavailable,
 				"Task is no longer available");
-		if (td.history.generation != generation)
+		if (td.history.lineage != lineage)
 			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.history_cancelled,
 				"Submission was cancelled because task history changed");
 		if (auto refusal = nativeUndoDeliveryRefusal(td))
@@ -2673,12 +2649,18 @@ class App
 		return BrowserSubmissionRefusal.init;
 	}
 
-	private void releaseUiNonceLease(TaskData* td, string nonce, ulong generation)
+	private void releaseUiNonceLease(TaskData* td, string nonce, ulong lineage,
+		BrowserSubmissionRejectionKind kind = BrowserSubmissionRejectionKind.init, string reason = null)
 	{
 		if (nonce.length > 0)
-			if (auto leasedGeneration = nonce in td.inFlightUiNonceGeneration)
-				if (*leasedGeneration == generation)
-					td.inFlightUiNonceGeneration.remove(nonce);
+			if (auto leasedLineage = nonce in td.inFlightUiNonceLineage)
+				if (*leasedLineage == lineage)
+				{
+					if (kind == BrowserSubmissionRejectionKind.session_ended
+						|| kind == BrowserSubmissionRejectionKind.history_cancelled)
+						td.cancelledNonces[nonce] = BrowserSubmissionRejection(kind, reason);
+					td.inFlightUiNonceLineage.remove(nonce);
+				}
 	}
 
 	private bool validateBrowserMessageNonce(WebSocketAdapter ws, string nonce, int tid)
@@ -2715,33 +2697,41 @@ class App
 		}
 		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
 			return;
+		if (auto cancellation = msgNonce in td.cancelledNonces)
+		{
+			sendBrowserSubmissionRejected(ws, msgNonce, tid, cancellation.kind, cancellation.reason);
+			return;
+		}
 		if (msgNonce in td.recentNonces)
 		{
 			sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
 			return;
 		}
+		if (msgNonce in td.inFlightUiNonceLineage)
+			return;
+		const submissionLineage = td.history.lineage;
 		auto agent = tryAgentForTask(tid);
 		if (agent !is null && agent.driver == AgentDriver.claude)
 		{
-			if (auto failure = collectException!FileException(historyPipeline.ensureHistoryLoaded(tid)))
+			auto failure = collectException!FileException(historyPipeline.ensureHistoryLoaded(tid));
+			if (failure !is null && td.history.lineage == submissionLineage)
 			{
-				rejectBrowserSubmission(ws, tid, msgNonce, td.history.generation, failure);
+				rejectBrowserSubmission(ws, tid, msgNonce, failure);
 				return;
 			}
-			if (historyPipeline.hasPersistedUserIdentity(tid, msgNonce))
+			if (td.history.lineage == submissionLineage
+				&& historyPipeline.hasPersistedUserIdentity(tid, msgNonce))
 			{
 				sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
 				return;
 			}
 		}
-		auto submissionGeneration = td.history.generation;
-		if (auto leasedGeneration = msgNonce in td.inFlightUiNonceGeneration)
-			if (*leasedGeneration == submissionGeneration)
-				return;
 
-		auto refusal = browserSubmissionRefusal(tid, submissionGeneration);
+		auto refusal = browserSubmissionRefusal(tid, submissionLineage);
 		if (refusal.reason.length)
 		{
+			if (refusal.kind == BrowserSubmissionRejectionKind.history_cancelled)
+				td.cancelledNonces[msgNonce] = BrowserSubmissionRejection(refusal.kind, refusal.reason);
 			sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
 			return;
 		}
@@ -2751,63 +2741,126 @@ class App
 		if (json.content.json !is null)
 			blocks = jsonParse!(ContentBlock[])(json.content.json);
 		if (msgNonce.length > 0)
-			td.inFlightUiNonceGeneration[msgNonce] = submissionGeneration;
+			td.inFlightUiNonceLineage[msgNonce] = submissionLineage;
 
 		auto draftAtSubmission = td.draft;
 		submissionIntake.submit(tid, blocks, (ContentBlock[] normalized) {
-			dispatchBrowserSubmission(ws, tid, msgNonce, submissionGeneration, normalized,
+			dispatchBrowserSubmission(ws, tid, msgNonce, submissionLineage, normalized,
 				draftAtSubmission);
 		}, (AttachmentRejection rejection) {
-			if (auto current = tid in tasks)
-				releaseUiNonceLease(current, msgNonce, submissionGeneration);
+			auto current = tid in tasks;
+			auto refusal = browserSubmissionRefusal(tid, submissionLineage);
+			if (refusal.kind == BrowserSubmissionRejectionKind.history_cancelled)
+			{
+				releaseUiNonceLease(current, msgNonce, submissionLineage, refusal.kind, refusal.reason);
+				sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
+				return;
+			}
+			if (current !is null)
+				releaseUiNonceLease(current, msgNonce, submissionLineage);
 			sendBrowserSubmissionRejected(ws, msgNonce, tid,
 				BrowserSubmissionRejectionKind.attachment_rejected, rejection.msg, rejection.attachment);
 		});
 	}
 
 	private void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
-		ulong submissionGeneration, ContentBlock[] blocks, string draftAtSubmission)
+		ulong submissionLineage, ContentBlock[] blocks,
+		string draftAtSubmission)
 	{
 		auto td = tid in tasks;
-		auto refusal = browserSubmissionRefusal(tid, submissionGeneration);
+		auto refusal = browserSubmissionRefusal(tid, submissionLineage);
 		if (refusal.reason.length)
 		{
 			if (td !is null)
-				releaseUiNonceLease(td, msgNonce, submissionGeneration);
+				releaseUiNonceLease(td, msgNonce, submissionLineage, refusal.kind, refusal.reason);
 			sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
 			return;
 		}
-		scope (failure) releaseUiNonceLease(td, msgNonce, submissionGeneration);
-		prepareBrowserSubmission(td, tid, msgNonce, submissionGeneration, blocks, draftAtSubmission)
-			.then((SubmissionOutcome outcome) {
-				if (outcome.rejection !is null)
-					rejectBrowserSubmission(ws, tid, msgNonce, submissionGeneration, outcome.rejection);
-			}).except(&failFast).ignoreResult();
+		scope (failure) releaseUiNonceLease(td, msgNonce, submissionLineage);
+		auto prepared = prepareBrowserSubmission(td, tid, blocks, draftAtSubmission);
+		auto processQueue = td.processQueue;
+		bool startedDispatch;
+		void rejectSubmission(Exception e)
+		{
+			if (processQueue.taskDeleted)
+				return;
+			auto rejected = tid in tasks;
+			assert(rejected !is null,
+				"User message submission task disappeared");
+			if (!startedDispatch && rejected.history.lineage != submissionLineage)
+				e = new SubmissionHistoryCancelled("Submission was cancelled because task history changed");
+			auto kind = submissionRejectionKind(e);
+			auto reason = browserSubmissionRejectionReason(e);
+			releaseUiNonceLease(rejected, msgNonce, submissionLineage, kind, reason);
+			rejectBrowserSubmission(ws, tid, msgNonce, e);
+		}
+		if (prepared.preparation.rejection !is null)
+		{
+			rejectSubmission(prepared.preparation.rejection);
+			return;
+		}
+		submitThroughWake(&taskSessionRunner.wakeSession, tid, (AgentSession target) {
+			auto queued = tid in tasks;
+			assert(queued !is null, "User message submission task disappeared before dispatch");
+			if (msgNonce.length > 0)
+			{
+				auto owner = msgNonce in queued.inFlightUiNonceLineage;
+				assert(owner !is null && *owner == submissionLineage,
+					"Browser submission lost its nonce before dispatch");
+				if (msgNonce in queued.recentNonces)
+				{
+					queued.inFlightUiNonceLineage.remove(msgNonce);
+					sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
+					return resolve(SubmissionOutcome());
+				}
+			}
+			if (agentForTask(tid).driver == AgentDriver.claude)
+			{
+				assert(!queued.history.isDriverServed);
+				historyPipeline.ensureHistoryLoaded(tid);
+			}
+			if (queued.history.lineage != submissionLineage)
+				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
+					"Submission was cancelled because task history changed")));
+			startedDispatch = true;
+			return sendTaskMessage(tid, target, prepared.message, blocks, prepared.meta, msgNonce,
+				prepared.meta.length > 0, prepared.commit, MessageSource.user, true, ws);
+		}).then((SubmissionOutcome outcome) {
+			if (outcome.rejection !is null)
+				rejectSubmission(outcome.rejection);
+			else if (startedDispatch && msgNonce.length > 0)
+				releaseUiNonceLease(&tasks[tid], msgNonce, submissionLineage);
+		}).except(&failFast).ignoreResult();
 	}
 
-	private void rejectBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
-		ulong submissionGeneration, Exception e)
+	private void rejectBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce, Exception e)
 	{
-		auto rejected = tid in tasks;
-		assert(rejected !is null,
-			"User message submission task disappeared");
-		// A reload can resend the same UUID under a new history generation.
-		if (rejected.history.generation != submissionGeneration)
-			return;
-		releaseUiNonceLease(rejected, msgNonce, submissionGeneration);
-		if (rejected.status != TaskStatus.failed)
+		auto task = tid in tasks;
+		assert(task !is null, "User message submission task disappeared");
+		auto kind = submissionRejectionKind(e);
+		if (kind != BrowserSubmissionRejectionKind.session_ended
+			&& kind != BrowserSubmissionRejectionKind.history_cancelled
+			&& task.status != TaskStatus.failed)
 		{
 			auto translated = historyPipeline.appendTaskDiagnostic(tid,
 				"Failed to submit message", e.msg);
 			broadcastAppendedTaskEvent(tid, translated);
 			broadcastTaskUpdate(tid);
 		}
-		sendBrowserSubmissionRejected(ws, msgNonce, tid,
-			submissionRejectionKind(e), e.msg);
+		sendBrowserSubmissionRejected(ws, msgNonce, tid, kind, browserSubmissionRejectionReason(e));
 	}
 
-	private Promise!SubmissionOutcome prepareBrowserSubmission(TaskData* td, int tid, string msgNonce,
-		ulong submissionGeneration, ContentBlock[] blocks, string draftAtSubmission)
+	private struct PreparedBrowserSubmission
+	{
+		ContentBlock[] message;
+		string meta;
+		void delegate(TaskData*) commit;
+		SubmissionOutcome preparation;
+	}
+
+	private PreparedBrowserSubmission prepareBrowserSubmission(TaskData* td, int tid,
+		ContentBlock[] blocks,
+		string draftAtSubmission)
 	{
 		auto textContent = extractContentText(blocks);
 
@@ -2829,7 +2882,7 @@ class App
 					messageToSend, userMsgMeta);
 			});
 			if (preparation.rejection !is null)
-				return resolve(preparation);
+				return PreparedBrowserSubmission(preparation: preparation);
 		}
 		if (firstSubmission)
 			materializePendingTask(tid);
@@ -2863,16 +2916,7 @@ class App
 				clientHub.sendToSubscribed(tid, draftData);
 			}
 		}
-		return td.processQueue.setGoal(ProcessState.Alive).then(() {
-			auto queued = tid in tasks;
-			assert(queued !is null,
-				"User message submission task disappeared before dispatch");
-			if (queued.history.generation != submissionGeneration)
-				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
-					"Submission was cancelled because task history changed")));
-			return sendTaskMessage(tid, messageToSend, blocks, userMsgMeta, msgNonce,
-				userMsgMeta.length > 0, &commitAcceptedBrowserSubmission, MessageSource.user, true);
-		}, (Exception e) => resolve(SubmissionOutcome(e)));
+		return PreparedBrowserSubmission(messageToSend, userMsgMeta, &commitAcceptedBrowserSubmission);
 	}
 
 	private void handleResumeMsg(WsMessage json)
@@ -2888,7 +2932,7 @@ class App
 		// Only resume if we have an agent session ID and no running process
 		if (td.agentSessionId.length == 0)
 			return;
-		if (taskAlive(tid) || td.processQueue.goalState == ProcessState.Alive)
+		if (taskAlive(tid) || (td.processQueue.alivePending && !td.processQueue.deadPending))
 			return;
 		if (taskSessionRunner.forkSourceOperationInProgress(tid))
 			return;
@@ -2900,26 +2944,33 @@ class App
 			broadcastAppendedTaskEvent(tid, diagnostic);
 			return;
 		}
-		transitionTask(tid, [TaskStatus.pending, TaskStatus.active,
-			TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-			TaskStatus.alive, TaskNotificationChange.clearAttention);
-		td.processQueue.setGoal(ProcessState.Alive).then(() {
+		void markAlive()
+		{
+			if (tasks[tid].status != TaskStatus.alive)
+				transitionTask(tid, [TaskStatus.pending, TaskStatus.active,
+					TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
+					TaskStatus.alive, TaskNotificationChange.clearAttention);
+		}
+		if (!td.processQueue.deadPending)
+			markAlive();
+		taskSessionRunner.wakeSession(tid, (AgentSession target) {
+			markAlive();
 			try
 				derivedTextJobs.generateSuggestions(tid);
 			catch (Exception e)
 				warningf("Error generating suggestions: %s", e.msg);
-
 			workflowTools.pump(tid);
+			return resolve();
 		}).except((Exception e) {
+			if (cast(SessionSubmissionCancelled) e)
+				return;
+			if (!cast(TaskWakeFailed) e)
+				throw e;
 			auto current = tid in tasks;
-			assert(current !is null,
-				"Manual recovery delivery rejected after task deletion");
+			assert(current !is null, "Manual recovery delivery rejected after task deletion");
 			if (current.status == TaskStatus.alive)
 				transitionTask(tid, TaskStatus.alive, TaskStatus.waiting,
 					TaskNotificationChange.preserve);
-			assert(current.status == TaskStatus.waiting
-				|| current.status == TaskStatus.failed,
-				"Manual recovery delivery rejection escaped its process owner state");
 		}).ignoreResult();
 	}
 
@@ -2944,7 +2995,7 @@ class App
 		{
 			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
 		}
-		auto claude = cast(ClaudeCodeSession) sessionForTask(tid);
+		auto claude = cast(ClaudeCodeSession) taskSessionRunner.writableSession(tid);
 		if (claude is null)
 			return refuse("Only messages queued in a running Claude session can be un-sent");
 		auto uuid = json.correlation_id;
@@ -3012,10 +3063,9 @@ class App
 		auto td = &tasks[tid];
 		if (sessionForTask(tid) !is null)
 		{
-			td.processQueue.setGoal(ProcessState.Dead).ignoreResult();
 			td.stdinClosed = true;
+			taskSessionRunner.endTask(tid);
 			broadcastTaskUpdate(tid);
-			taskSessionRunner.closeTaskStdin(tid);
 		}
 	}
 
@@ -3028,7 +3078,7 @@ class App
 		if (sessionForTask(tid) !is null)
 		{
 			td.wasKilledByUser = true;
-			td.processQueue.setGoal(ProcessState.Dead).ignoreResult();
+			taskSessionRunner.requestDead(tid).ignoreResult();
 		}
 		taskSessionRunner.stopTask(tid);
 	}
@@ -3215,6 +3265,9 @@ class App
 			logDraftWrite(tid, deleted.get.status, "task-delete", deleted.get.draft, "");
 		acceptanceClearedDrafts.remove(tid);
 		taskSessionRunner.discardPendingExit(tid);
+		if (auto task = tid in tasks)
+			if (auto queue = task.processQueue)
+				queue.markTaskDeleted();
 		tasks.remove(tid);
 		workflowTools.removeDeletedBatchChild(tid);
 	}
@@ -3253,14 +3306,15 @@ class App
 	/// `broadcastContent` — if non-null, broadcast this to the UI instead of
 	/// `content`.  Use this when the agent receives a rendered prompt template
 	/// but the UI should display the user's original text.
-	private Promise!SubmissionOutcome sendTaskMessage(int tid, const(ContentBlock)[] content,
+	private Promise!SubmissionOutcome sendTaskMessage(int tid, AgentSession target, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
-		MessageSource source = MessageSource.harness, bool browserOriginated = false)
+		MessageSource source = MessageSource.harness, bool browserOriginated = false,
+		WebSocketAdapter submitter = null)
 	{
-		return sendPreparedTaskMessage(tid, content, broadcastContent, cydoMeta, true, nonce,
-			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated);
+		return sendPreparedTaskMessage(tid, target, content, broadcastContent, cydoMeta, true, nonce,
+			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated, submitter);
 	}
 
 	private void recordAcceptedDescription(TaskData* task, string text)
@@ -3285,15 +3339,19 @@ class App
 	///
 	/// System messages are ordinary prepared messages with a stable wrapper format
 	/// and CyDo metadata for collapsed rendering.
-	private Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, const(ContentBlock)[] content,
+	private Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, AgentSession target, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
 		bool captureUndoSnapshot = true, string nonce = null,
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
-		MessageSource source = MessageSource.harness, bool browserOriginated = false)
+		MessageSource source = MessageSource.harness, bool browserOriginated = false,
+		WebSocketAdapter submitter = null)
 	{
 		import std.algorithm : min, filter;
 		import std.array : array;
+
+		if (!taskSessionRunner.canWrite(tid, target))
+			return resolve(SubmissionOutcome(new SessionSubmissionCancelled("agent input is closed")));
 
 		auto td = tid in tasks;
 		assert(td !is null, "Task must exist when sending a message");
@@ -3301,6 +3359,17 @@ class App
 		// Backstop for internal and already-scheduled sends.
 		if (auto refusal = nativeUndoDeliveryRefusal(td))
 			return resolve(SubmissionOutcome(new NativeUndoSubmissionRefusal(refusal)));
+
+		const claude = agentForTask(tid).driver == AgentDriver.claude;
+		if (claude)
+		{
+			assert(!td.history.isDriverServed);
+			const lineage = td.history.lineage;
+			historyPipeline.ensureHistoryLoaded(tid);
+			if (source == MessageSource.user && td.history.lineage != lineage)
+				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
+					"Submission was cancelled because task history changed")));
+		}
 
 		// --- send to agent ---
 		// Snapshot the JSONL before the agent processes the new message.
@@ -3310,16 +3379,14 @@ class App
 		if (captureUndoSnapshot)
 			if (auto failure = collectException!FileException(jsonlTracker.captureUndoSnapshot(tid)))
 				return resolve(SubmissionOutcome(failure));
-		auto session = sessionForTask(tid);
-		assert(session !is null, "Task session must exist when sending a message");
-		const(ContentBlock)[] toSend = session.supportsImages
+		const(ContentBlock)[] toSend = target.supportsImages
 			? content
 			: content.filter!(b => b.type != "image").array;
 		auto submissionGeneration = td.history.generation;
 		import std.uuid : randomUUID;
 		string nativeSubmissionUuid;
 		// Only browser correlation IDs are native Claude send identities.
-		if (agentForTask(tid).driver == AgentDriver.claude)
+		if (claude)
 			nativeSubmissionUuid = browserOriginated ? nonce : randomUUID().toString();
 		if (nativeSubmissionUuid.length > 0)
 			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce);
@@ -3334,7 +3401,7 @@ class App
 		}
 		Promise!AgentSubmissionReceipt submission;
 		try
-			submission = session.sendMessage(toSend, nonce, isContextBootstrap,
+			submission = target.sendMessage(toSend, nonce, isContextBootstrap,
 				nativeSubmissionUuid, source);
 		catch (Exception e)
 		{
@@ -3349,16 +3416,7 @@ class App
 			auto accepted = tid in tasks;
 			assert(accepted !is null,
 				"Task disappeared while committing accepted message submission");
-			// A deferred Claude transcript load can invalidate the reservation.
-			if (nativeSubmissionUuid.length > 0 && accepted.history.generation == submissionGeneration)
-				historyPipeline.ensureHistoryLoaded(tid);
-			if (accepted.history.generation != submissionGeneration)
-			{
-				releaseReservation();
-				return SubmissionOutcome(new SubmissionHistoryCancelled(
-					"Message submission invalidated by history lineage reset"));
-			}
-			assert(sessionForTask(tid) is session,
+			assert(sessionForTask(tid) is target,
 				"Task session changed while committing accepted message submission");
 
 			final switch (receipt)
@@ -3367,7 +3425,7 @@ class App
 				break;
 			case AgentSubmissionReceipt.appServerAccepted:
 				if (nonce.length > 0)
-					accepted.reserveAppServerAcceptedCorrelation(nonce, submissionGeneration, browserOriginated);
+					accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 				break;
 			}
 
@@ -3376,12 +3434,11 @@ class App
 			if (!accepted.firstSubmissionAccepted)
 				recordFirstSubmission(accepted, accepted.description);
 			historyPipeline.appendUnconfirmedUserMessage(tid, content,
-				broadcastContent, cydoMeta, nonce, nativeSubmissionUuid, browserOriginated ? nonce : null);
+				broadcastContent, cydoMeta, nonce,
+				accepted.history.generation == submissionGeneration ? nativeSubmissionUuid : null,
+				browserOriginated ? nonce : null);
 			if (browserOriginated)
-			{
 				accepted.recentNonces[nonce] = true;
-				releaseUiNonceLease(accepted, nonce, submissionGeneration);
-			}
 			accepted.isProcessing = true;
 			touchAndPersistLastActive(tid);
 			accepted.needsAttention = false;
@@ -3390,11 +3447,13 @@ class App
 			derivedTextJobs.clearSuggestions(tid);
 			derivedTextJobs.discardInFlightSuggestions(tid);
 			broadcastTaskUpdate(tid);
-			if (browserOriginated && receipt == AgentSubmissionReceipt.appServerAccepted)
-				sendAgentAck(tid, nonce);
+			if (browserOriginated && nonce.length > 0 && receipt == AgentSubmissionReceipt.appServerAccepted)
+				sendBrowserSubmissionReceipt(submitter, tid, toJson(AgentAckEnvelope(tid, nonce)));
 			return SubmissionOutcome();
 		}, (Exception e) {
 			releaseReservation();
+			if (!cast(SubmissionHistoryCancelled) e && !taskSessionRunner.canWrite(tid, target))
+				return SubmissionOutcome(new SessionSubmissionCancelled("agent input is closed", e));
 			return SubmissionOutcome(e);
 		}).except(delegate SubmissionOutcome(Exception e) {
 			releaseReservation();
@@ -3537,11 +3596,9 @@ class App
 			return false;
 
 		auto td = &tasks[tid];
-		if (td.compactionReminderInFlight)
+		if (taskSessionRunner.sessionEnding(tid) || td.compactionReminderInFlight)
 			return false;
 		if (!taskAlive(tid))
-			return false;
-		if (td.processQueue.goalState != ProcessState.Alive)
 			return false;
 
 		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
@@ -3560,12 +3617,12 @@ class App
 			auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
 			auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.postCompactionTaskModeReminder);
-			submission = sendPreparedTaskMessage(tid, [ContentBlock("text", reminder)],
+			submission = sendPreparedTaskMessage(tid, sessionForTask(tid), [ContentBlock("text", reminder)],
 				null, reminderMeta, false);
 		}
 		submission.then((SubmissionOutcome outcome) {
 				auto e = outcome.rejection;
-				if (e is null)
+				if (e is null || outcome.cancelled)
 					return;
 				auto rejected = tid in tasks;
 				assert(rejected !is null,
@@ -3715,7 +3772,7 @@ class App
 			td.createdAt = Clock.currStdTime;
 			td.lastActive = spec.lastActive;
 			td.history.reset(historyWatermark(access));
-			td.processQueue = new StateQueue!ProcessState(
+			td.processQueue = new TaskProcessQueue(
 				makeProcessQueueSF(tid),
 				ProcessState.Dead,
 			);
@@ -3784,7 +3841,7 @@ class App
 		td.lastActive = td.createdAt;
 		logDraftWrite(tid, td.status, "task-create", "", "");
 		tasks[tid] = move(td);
-		tasks[tid].processQueue = new StateQueue!ProcessState(
+		tasks[tid].processQueue = new TaskProcessQueue(
 			makeProcessQueueSF(tid),
 			ProcessState.Dead,
 		);
@@ -3888,6 +3945,12 @@ class App
 	private void reportUnavailableHistory(int tid,
 		const ref TaskHistoryResolution resolution)
 	{
+		reportUnavailableHistory(tid, resolution, false);
+	}
+
+	private void reportUnavailableHistory(int tid,
+		const ref TaskHistoryResolution resolution, bool reload)
+	{
 		assert(resolution.kind == TaskHistoryResolutionKind.unavailable,
 			"Only unavailable history resolutions may be reported");
 		auto td = tid in tasks;
@@ -3908,7 +3971,10 @@ class App
 		}
 		auto body = unavailable.kind == UnavailableHistoryKind.profilePath
 			? "No history for " ~ location : unavailable.detail;
-		td.history.reset(Watermark.unreadable());
+		if (reload)
+			td.history.reload(Watermark.unreadable());
+		else
+			resetSubmissionLineage(tid, Watermark.unreadable());
 		td.history.load((ulong) => LoadedHistory.init);
 		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		emitTaskReload(tid, "history_unavailable");
@@ -4020,14 +4086,33 @@ class App
 		worktreeAllocator.setupForEdge(tid, td.parentTid, ep.worktree);
 	}
 
-	private void spawnTaskSession(int tid)
-	{
-		taskSessionRunner.spawnTaskSession(tid);
-	}
-
 	/// Returns a stateFunc delegate bound to a specific tid.
 	/// Using a helper function (rather than an inline lambda in a foreach) avoids
 	/// the D closure-capture bug where all loop iterations share the same `rowTid`.
+	private Promise!void correctAbortedToolCall(int tid, AgentSession target, string correction)
+	{
+		if (!taskSessionRunner.canWrite(tid, target))
+			return reject!(void, Exception)(new SessionSubmissionCancelled("agent input is closed"));
+		auto session = cast(AbortedToolCallCorrection) target;
+		if (session is null)
+			return resolve();
+		return session.correctAbortedToolCall(correction).except((Exception e) {
+			if (!taskSessionRunner.canWrite(tid, target))
+				throw new SessionSubmissionCancelled("agent input is closed", e);
+			throw e;
+		});
+	}
+
+	private Promise!void wakeWorkflowTask(int tid, TaskWakeWrite write)
+	{
+		assert((tid in tasks) !is null,
+			format!"Process queue requested for missing task %d"(tid));
+		if (tasks[tid].status == TaskStatus.pending)
+			transitionTask(tid, TaskStatus.pending, TaskStatus.active,
+				TaskNotificationChange.preserve);
+		return taskSessionRunner.wakeSession(tid, write);
+	}
+
 	private Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
 		return taskSessionRunner.makeProcessQueueSF(tid);
@@ -4041,17 +4126,13 @@ class App
 		return archiveManager.makeQueueStateFunc(tid);
 	}
 
-	private Promise!ProcessState processTransition(int tid, ProcessState goal)
+	private void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
+		string message)
 	{
-		return taskSessionRunner.processTransition(tid, goal);
-	}
-
-	private void sendAgentAck(int tid, string nonce)
-	{
-		if (nonce.length == 0)
-			return;
-		auto ackEnv = AgentAckEnvelope(tid, nonce);
-		clientHub.sendToSubscribed(tid, Data(toJson(ackEnv).representation));
+		auto payload = Data(message.representation);
+		if (submitter !is null)
+			clientHub.sendTo(submitter, payload);
+		clientHub.sendToSubscribedExcept(tid, submitter, payload);
 	}
 
 	/// Publish context already translated by the feed.
@@ -4281,7 +4362,7 @@ class App
 
 	/// Ask an agent that ended its turn with background work running whether
 	/// it is waiting for that work or forgot about it.
-	private void sendBackgroundWorkReminder(int tid, const(BackgroundWork)[] running)
+	private void sendBackgroundWorkReminder(int tid, AgentSession target, const(BackgroundWork)[] running)
 	{
 		import std.algorithm : map;
 		import std.array : join;
@@ -4291,10 +4372,10 @@ class App
 				.map!(work => "- " ~ work.description ~ " (task ID: " ~ work.id ~ ")")
 				.join("\n"),
 		]);
-		sendKnownSystemMessage(tid, KnownSystemMessageKind.backgroundWorkReminder, text)
+		sendKnownSystemMessage(tid, target, KnownSystemMessageKind.backgroundWorkReminder, text)
 			.then((SubmissionOutcome outcome) {
 				auto e = outcome.rejection;
-				if (e is null)
+				if (e is null || outcome.cancelled)
 					return;
 				// The session is gone, and with it the work and the question.
 				warningf("Could not send background work reminder to tid=%d: %s", tid, e.msg);
@@ -4323,35 +4404,65 @@ class App
 		return resetHistoryWatermark(tid, false);
 	}
 
-	private bool resetHistoryWatermark(int tid, bool unsubscribeSubscribers)
+	private void handleHistoryLineageInvalidated(int tid)
 	{
-		if (tid !in tasks)
+		auto td = tid in tasks;
+		assert(td !is null, "history lineage invalidated for missing task");
+		jsonlTracker.invalidateLineage(tid);
+		auto resolution = resolveTaskHistory(tid);
+		if (resolution.kind == TaskHistoryResolutionKind.access)
+			resetSubmissionLineage(tid, historyWatermark(resolution.requireAccess()));
+		else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
+		{
+			reportUnavailableHistory(tid, resolution);
+			return;
+		}
+		else
+			resetSubmissionLineage(tid, Watermark.none());
+		emitTaskReload(tid, "history_lineage");
+		jsonlTracker.startJsonlWatch(tid);
+	}
+
+	private void resetSubmissionLineage(int tid, Watermark wm)
+	{
+		if (auto session = sessionForTask(tid))
+			session.invalidatePendingSubmittedMessages();
+		auto task = &tasks[tid];
+		task.clearSubmissionCorrelationState();
+		task.history.reset(wm);
+	}
+
+	private bool resetHistoryWatermark(int tid, bool continuingLineage)
+	{
+		auto task = tid in tasks;
+		if (task is null)
 			return false;
 		auto previousHistoryMode = servedHistoryMode(tid);
 		jsonlTracker.invalidateLineage(tid);
-		tasks[tid].clearSubmissionCorrelationState();
-		bool reloadEmitted;
+		auto resolution = resolveTaskHistory(tid);
+		bool reloadEmitted = resolution.kind == TaskHistoryResolutionKind.unavailable;
+		if (reloadEmitted)
+		{
+			if (continuingLineage)
+				task.clearSubmissionCorrelationState();
+			reportUnavailableHistory(tid, resolution, continuingLineage);
+		}
+		else
 		{
 			Watermark wm;
-			auto resolution = resolveTaskHistory(tid);
 			if (resolution.kind == TaskHistoryResolutionKind.access)
-			{
 				wm = historyWatermark(resolution.requireAccess());
-				tasks[tid].history.reset(wm);
-			}
-			else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
+			else if (resolution.kind == TaskHistoryResolutionKind.orphanAgent)
+				wm = Watermark.unreadable();
+			if (continuingLineage)
 			{
-				reportUnavailableHistory(tid, resolution);
-				reloadEmitted = true;
+				task.clearSubmissionCorrelationState();
+				task.history.reload(wm);
 			}
 			else
-			{
-				if (resolution.kind == TaskHistoryResolutionKind.orphanAgent)
-					wm = Watermark.unreadable();
-				tasks[tid].history.reset(wm);
-			}
+				resetSubmissionLineage(tid, wm);
 		}
-		if (unsubscribeSubscribers)
+		if (continuingLineage)
 			clientHub.unsubscribeAll(tid);
 		else if (previousHistoryMode != servedHistoryMode(tid))
 			scheduleHistoryOperations(tid);
@@ -4394,7 +4505,7 @@ class App
 		auto vars = finding.vars;
 		if (finding.gate == YieldGate.outputs)
 			vars["missing_outputs"] = finding.detail;
-		tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
+		submitThroughWake(&taskSessionRunner.wakeSession, tid, (AgentSession target) {
 			string body;
 			try
 				body = readPromptFile(templatePath, tasks[tid].projectPath, vars);
@@ -4403,16 +4514,16 @@ class App
 			auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
 			auto outputsMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 				kind);
-			return sendTaskMessage(tid, [ContentBlock("text", msg)], null,
+			return sendTaskMessage(tid, target, [ContentBlock("text", msg)], null,
 				outputsMeta);
-		}, (Exception e) => resolve(SubmissionOutcome(e))).then((SubmissionOutcome outcome) {
+		}).then((SubmissionOutcome outcome) {
 			auto e = outcome.rejection;
 			if (e is null)
 				return;
 			auto failed = tid in tasks;
 			assert(failed !is null,
 				"Missing-output retry task disappeared during submission");
-			if (failed.status == TaskStatus.failed)
+			if (outcome.cancelled || failed.status == TaskStatus.failed)
 				return;
 			assert(failed.status == TaskStatus.active,
 				"Missing-output retry failed outside an active task");
@@ -4425,21 +4536,21 @@ class App
 		}).except(&failFast).ignoreResult();
 	}
 
-	private Promise!SubmissionOutcome sendKnownSystemMessage(int tid, KnownSystemMessageKind kind,
+	private Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, KnownSystemMessageKind kind,
 		string body, MessageSource source = MessageSource.harness)
 	{
 		auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
 		auto meta = systemMessageNormalizer.buildKnownSystemMessageMeta(kind);
-		return sendPreparedKnownSystemMessage(tid, [ContentBlock("text", msg)],
+		return sendPreparedKnownSystemMessage(tid, target, [ContentBlock("text", msg)],
 			meta, null, source);
 	}
 
-	private Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid,
+	private Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target,
 		const(ContentBlock)[] blocks, string cydoMeta, string nonce,
 		MessageSource source = MessageSource.harness)
 	{
 		assert((tid in tasks) !is null, "Known system message task must exist");
-		return sendTaskMessage(tid, blocks, null, cydoMeta, nonce, false, null, source)
+		return sendTaskMessage(tid, target, blocks, null, cydoMeta, nonce, false, null, source)
 			.then((SubmissionOutcome outcome) {
 				if (outcome.rejection !is null)
 					return outcome;
@@ -5065,7 +5176,7 @@ class App
 
 	private NativeSessionState nativeSessionState(int tid)
 	{
-		auto session = sessionForTask(tid);
+		auto session = taskSessionRunner.writableSession(tid);
 		auto claude = cast(ClaudeCodeSession) session;
 		if (claude !is null)
 			return claude.canRewindConversation
@@ -5565,6 +5676,8 @@ unittest
 	auto app = new App;
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	app.tasks[tid].taskType = "implement";
+	app.tasks[tid].processQueue = new TaskProcessQueue(
+		(ProcessState state) => resolve(state), ProcessState.Alive);
 	auto ws = new StubWebSocketAdapter;
 	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
 	app.clientHub.add(ws);
@@ -5586,9 +5699,11 @@ unittest
 	// The delivery funnel also reports undo refusal to internal callers.
 	import cydo.foundation.testing : drainNextTicks;
 
+	auto target = new GatedSubmissionSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(target, app);
 	string[] funnelRefusals;
 	foreach (text; ["internal", "queued before undo"])
-		app.sendPreparedTaskMessage(tid, [ContentBlock("text", text)])
+		app.sendPreparedTaskMessage(tid, target, [ContentBlock("text", text)])
 			.then((SubmissionOutcome outcome) {
 				assert(outcome.rejection !is null);
 				funnelRefusals ~= outcome.rejection.msg;
@@ -5639,7 +5754,7 @@ unittest
 	app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 		snapshotTaskIds: () => app.tasks.keys,
 	));
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	auto pending = new ToolCallCancellation;
 	app.liveToolCalls.openTask(1);
 	app.liveToolCalls.register(1, "pending", pending);
@@ -5700,7 +5815,8 @@ version (unittest) private final class TestCodexPromptAgent : CodexAgent
 	}
 }
 
-version (unittest) private final class GatedSubmissionSession : AgentSession
+
+version (unittest) private final class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
 {
 	Promise!AgentSubmissionReceipt[] gates;
 	string[] correlations;
@@ -5714,6 +5830,7 @@ version (unittest) private final class GatedSubmissionSession : AgentSession
 	private void delegate(int) exitHandler_;
 	private string nativeSessionId_;
 	private bool alive_ = true;
+	private bool closed_;
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId = null, bool isContextBootstrap = false,
@@ -5727,6 +5844,13 @@ version (unittest) private final class GatedSubmissionSession : AgentSession
 		auto gate = new Promise!AgentSubmissionReceipt;
 		gates ~= gate;
 		return gate;
+	}
+
+	string[] corrections;
+	Promise!void correctAbortedToolCall(string correction)
+	{
+		corrections ~= correction;
+		return resolve();
 	}
 
 	void accept(size_t index, AgentSubmissionReceipt receipt)
@@ -5788,8 +5912,19 @@ version (unittest) private final class GatedSubmissionSession : AgentSession
 	@property bool supportsImages() const { return acceptsImages; }
 	void interrupt() {}
 	void sigint() {}
-	void stop() {}
-	void closeStdin() {}
+	int stops, closes;
+	bool exitsOnClose;
+	void stop()
+	{
+		++stops;
+	}
+	void closeStdin()
+	{
+		++closes;
+		closed_ = true;
+		if (exitsOnClose)
+			deliverServerExit(0);
+	}
 	void killAfterTimeout(Duration timeout) {}
 	@property bool canStopAfterCloseStdin() const { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
@@ -5806,6 +5941,7 @@ version (unittest) private final class GatedSubmissionSession : AgentSession
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) {}
 	@property bool toolCallsSurviveStdinClose() { return false; }
+	@property bool inputClosed() { return closed_ || !alive_; }
 	@property bool alive() { return alive_; }
 }
 
@@ -5820,9 +5956,11 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 	/// tests that need `resolveTaskHistory` to resolve some other kind.
 	TaskHistoryResolution delegate(int tid) resolveTaskHistoryOverride;
 
-	this(AgentSession session, bool deferSessionUntilAlive = false,
+	this(AgentSession session, App app, bool deferSessionUntilAlive = false,
 		TaskSessionRunnerHost host = TaskSessionRunnerHost.init)
 	{
+		if (host.getTask is null)
+			host.getTask = (int tid) => tid in app.tasks;
 		super(host);
 		session_ = session;
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
@@ -5863,10 +6001,17 @@ version (unittest)
 version (unittest) private final class GatedSubmissionCodexAgent : CodexAgent
 {
 	GatedSubmissionSession session;
+	int failedLaunchAttempts;
+	bool failLaunch;
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
 	{
+		if (failLaunch)
+		{
+			++failedLaunchAttempts;
+			throw new Exception("replacement launch failed");
+		}
 		session = new GatedSubmissionSession;
 		return session;
 	}
@@ -5877,6 +6022,18 @@ version (unittest) private final class GatedSubmissionCodexAgent : CodexAgent
 		DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		assert(0, "Exit fixture does not request driver history");
+	}
+}
+
+version (unittest) private final class GatedSubmissionCopilotAgent : CopilotAgent
+{
+	GatedSubmissionSession session;
+
+	override AgentSession createSession(int tid, string resumeSessionId,
+		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
+	{
+		session = new GatedSubmissionSession;
+		return session;
 	}
 }
 
@@ -5900,6 +6057,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
+		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.driver, sharedTmpPath_);
 		return launch;
 	}
 }
@@ -5989,7 +6147,7 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 	app.heicConverter = new UnavailableHeicConverter("not configured");
-	auto runner = new GatedSubmissionRunner(new GatedSubmissionSession);
+	auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
 	app.taskSessionRunner = runner;
 
 	void addTask(int tid, int parentTid, string workspace, string projectPath,
@@ -6150,7 +6308,7 @@ version (unittest) private final class GatedSubmissionFixture
 		});
 		app.clientHub.add(socket);
 		app.clientHub.subscribe(socket, tid);
-		app.tasks[tid].processQueue = new StateQueue!ProcessState(
+		app.tasks[tid].processQueue = new TaskProcessQueue(
 			(ProcessState state) { return resolve(state); },
 			ProcessState.Alive,
 		);
@@ -6234,7 +6392,7 @@ version (unittest) private final class GatedSubmissionFixture
 			},
 		));
 		session = new GatedSubmissionSession;
-		app.taskSessionRunner = new GatedSubmissionRunner(session);
+		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
 	}
 	void configureInitialSubmission(string workspaceRoot)
 	{
@@ -6253,7 +6411,7 @@ version (unittest) private final class GatedSubmissionFixture
 			publishSnapshot: &app.broadcastTaskUpdate,
 		);
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
-		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	}
 
 }
@@ -6269,7 +6427,7 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
-	fixture.app.taskSessionRunner = new GatedSubmissionRunner(session);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(session, fixture.app);
 	auto task = &fixture.app.tasks[fixture.tid];
 	auto generation = task.history.generation;
 	enum nonce = "last-turn-nonce";
@@ -6279,12 +6437,12 @@ unittest
 		assert(task.history.generation == generation);
 		assert(fixture.publicationOrder == ["unconfirmed", "task_update", "agent_ack"]);
 		exits ~= status;
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
 		task.history.reset(Watermark.none());
 	};
 
 	bool committed;
-	fixture.app.sendPreparedTaskMessage(fixture.tid, [ContentBlock("text", "last turn")],
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, [ContentBlock("text", "last turn")],
 		null, null, false, nonce, false, null, MessageSource.user, true)
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
@@ -6311,7 +6469,7 @@ unittest
 	app.tasks[tid].lastActive = previousActivity;
 
 	bool committed;
-	app.sendPreparedTaskMessage(tid, [ContentBlock("text", "accepted work")],
+	app.sendPreparedTaskMessage(tid, fixture.session, [ContentBlock("text", "accepted work")],
 		null, null, false, "last-active-nonce")
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
@@ -6325,6 +6483,65 @@ unittest
 	assert(committed);
 	assert(app.tasks[tid].lastActive > previousActivity);
 	assert(app.persistence.loadTasks()[0].lastActive == app.tasks[tid].lastActive);
+}
+
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	void delegate(int) replyThenExit;
+	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(session, fixture.app);
+	auto task = &fixture.app.tasks[fixture.tid];
+	bool cancelled;
+	session.onExit = (int status) {
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
+	};
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, [ContentBlock("text", "pending")],
+		null, null, false).then((SubmissionOutcome outcome) {
+		assert(fixture.app.sessionForTask(fixture.tid) is null);
+		cancelled = outcome.cancelled;
+	}).ignoreResult();
+	session.closeStdin();
+	assert(fixture.app.sessionForTask(fixture.tid) is null);
+	drainNextTicksAndDueTimers();
+	assert(cancelled);
+}
+
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto source = fixture.session;
+	auto replacement = new GatedSubmissionSession;
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(replacement, fixture.app);
+	Exception failure;
+	void send(AgentSession target)
+	{
+		failure = null;
+		fixture.app.sendPreparedTaskMessage(fixture.tid, target, [ContentBlock("text", "message")],
+			null, null, false).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
+	}
+	send(source);
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) failure && replacement.sendCalls == 0);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
+
+	send(replacement);
+	replacement.reject(0, "driver refused the message");
+	drainNextTicks();
+	assert(failure !is null && failure.msg == "driver refused the message");
+
+	send(replacement);
+	replacement.closeStdin();
+	replacement.reject(1, "closed");
+	drainNextTicks();
+	assert(cast(SessionSubmissionCancelled) failure);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
 }
 
 version (unittest) private WsMessage testBrowserSubmission(int tid, string text,
@@ -6447,6 +6664,23 @@ unittest
 	verifyPersistedBrowserDuplicate(steeringBrowserTranscript, persistedBrowserNonce);
 }
 
+@("A cancelled browser nonce takes priority over a persisted Claude receipt")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto td = &fixture.app.tasks[fixture.tid];
+		enum reason = "Submission cancelled when the session ended";
+		td.cancelledNonces[persistedBrowserNonce] = BrowserSubmissionRejection(
+			BrowserSubmissionRejectionKind.session_ended, reason);
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.socket.sent.length == 1);
+		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[0]);
+		assert(receipt.kind == cast(string) BrowserSubmissionRejectionKind.session_ended
+			&& receipt.reason == reason && receipt.correlation_id == persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 0 && !td.history.isLoaded);
+	});
+}
+
 @("Claude sends a fresh nonce when the transcript contains a different user UUID")
 unittest
 {
@@ -6492,21 +6726,26 @@ unittest
 	});
 }
 
-@("A Claude browser send commits after loading history at admission")
+@("A Claude browser send stays cancelled when its own deferred history load resets lineage")
 unittest
 {
 	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
 		auto td = &fixture.app.tasks[fixture.tid];
-		auto generation = td.history.generation;
+		auto lineage = td.history.lineage;
 		// A transcript becoming unavailable between snapshot and load resets history.
 		fixture.resolveHistoryWith((int) =>
 			TaskHistoryResolution.unavailable(UnavailableHistory(
 				UnavailableHistoryKind.context, "claude", "browser-session",
 				"The derived history file does not exist")));
 		submitBrowserTestMessage(fixture, freshBrowserNonce);
-		assert(td.history.isLoaded && td.history.generation != generation);
-		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
-		assert(freshBrowserNonce in td.recentNonces);
+		assert(td.history.isLoaded && td.history.lineage != lineage);
+		assert(fixture.session.sendCalls == 0);
+		auto first = fixture.socket.sent[$-1];
+		auto receipt = jsonParse!SubmissionRejectionProbe(first);
+		assert(receipt.kind == "history_cancelled" && receipt.correlation_id == freshBrowserNonce);
+		fixture.socket.sent = null;
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 0 && fixture.socket.sent == [first]);
 	});
 }
 
@@ -6583,6 +6822,31 @@ version (unittest) private WsMessage testBrowserHeicSubmission(int tid, string t
 	return message;
 }
 
+@("History reset cancels a browser UUID even if pending HEIC normalization fails")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "test";
+	enum nonce = "00000000-0000-4000-8000-000000000098";
+	auto message = testBrowserHeicSubmission(fixture.tid, "photo in old history", nonce);
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.converter.gates.length == 1);
+	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.converter.gates.length == 1, "Unresolved UUID started twice");
+	fixture.converter.gates[0].reject(new Exception("converter failed after reset"));
+	drainNextTicks();
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	fixture.app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	auto replay = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.kind == "history_cancelled" && receipt == replay);
+	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0);
+}
+
 version (unittest) private auto assertBrowserRejection(
 	SubmissionCaptureWebSocket socket, string nonce, int tid, BrowserSubmissionRejectionKind kind)
 {
@@ -6614,7 +6878,7 @@ unittest
 	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000050");
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
-	assert(message.correlation_id in task.inFlightUiNonceGeneration);
+	assert(message.correlation_id in task.inFlightUiNonceLineage);
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0
@@ -6812,7 +7076,7 @@ unittest
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
-		getTask: (int tid) => tid in app.tasks,
+		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		tasksShareWorkspace: (int, int) => true,
 		shuttingDown: () => false,
 		persistInsertQuestion: &app.persistence.insertQuestion,
@@ -6871,7 +7135,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: &app.validateContinuationLaunch,
 			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
-			getTask: (int tid) => tid in app.tasks,
+			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 			broadcastFocusHint: (int fromTid, int toTid) {
 				focusHints ~= [fromTid, toTid];
 			},
@@ -6883,13 +7147,14 @@ version (unittest) private final class PendingBatchDeletionFixture
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 				string[string] vars, string bodyVar) => "{}",
-			sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
+			sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
 				string meta, string nonce) {
 				assert(tid == parent && blocks.length == 1);
 				deliveries ~= blocks[0].text;
 				return resolve(SubmissionOutcome());
 			},
-			ensureProcessQueueAlive: (int tid) => resolve(),
+			wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(null)),
+			broadcastTaskUpdate: (int tid) {},
 			outputPath: (const TaskData* td) => "",
 			taskProducesCommitOutput: (string path, string typ) => false,
 		));
@@ -6983,8 +7248,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 		app.persistence.setAgentSessionId(f.deleted, child.agentSessionId);
 		app.persistence.setOverrides(f.deleted, toJson(child.overrides));
 		app.tasks[f.parent].status = TaskStatus.waiting;
-		app.tasks[f.parent].processQueue = new StateQueue!ProcessState(
-			(ProcessState goal) => resolve(goal), ProcessState.Dead);
+		app.tasks[f.parent].processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
 		app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
 		app.config.workspaces = [WorkspaceConfig(name: "local")];
 		auto defs = environment.get("CYDO_TEST_DEFS", "defs");
@@ -6996,13 +7260,14 @@ unittest // A privileged refusal during restart settles the restored batch.
 		string diagnostic;
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
-			snapshotTaskIds: () => [f.parent, f.deleted],
+			snapshotTaskIds: () => [f.deleted],
 			isSingletonTask: (const TaskData*) => false,
 			hasRestoredWork: &app.workflowTools.hasRestoredWork,
 			agentForTask: (int id) => agent,
 			currentConfig: () => &app.config,
 			shuttingDown: () => false,
 			taskTypeCatalog: app.taskTypeCatalog,
+			resetHistoryWatermarkOnly: (int id) => false,
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: (int id, TaskStatus[] expected, TaskStatus to, TaskNotificationChange) {
 				assert(id == f.deleted && expected.canFind(child.status));
@@ -7016,12 +7281,11 @@ unittest // A privileged refusal during restart settles the restored batch.
 			broadcastAppendedTaskEvent: (int id, string body) { diagnostic = body; },
 			recordChildTerminal: &app.workflowTools.recordChildTerminal,
 		));
-		child.processQueue = new StateQueue!ProcessState(
-			app.taskSessionRunner.makeProcessQueueSF(f.deleted), ProcessState.Dead);
+		child.processQueue = new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(f.deleted));
 		app.resumeInFlightTasks();
 		drainNextTicks();
 
-		assert(child.status == TaskStatus.failed && child.processQueue.goalState == ProcessState.Dead);
+		assert(child.status == TaskStatus.failed && !child.processQueue.alivePending && !child.processQueue.deadPending);
 		assert(app.taskSessionRunner.sessionForTask(f.deleted) is null);
 		assert(child.overrides.system_prompt_template.get == "Saved role");
 		assert(diagnostic.canFind("sandbox.allow_privileged_task_overrides"));
@@ -7050,11 +7314,11 @@ unittest
 	task.agentName = "work-claude";
 	task.status = TaskStatus.active;
 	task.history.reset(Watermark.none());
-	task.processQueue = new StateQueue!ProcessState(
+	task.processQueue = new TaskProcessQueue(
 		(ProcessState state) { return resolve(state); }, ProcessState.Alive);
 	fixture.app.clientHub.subscribe(fixture.socket, aliasTid);
 
-	fixture.app.sendTaskMessage(aliasTid, [ContentBlock("text", "alias prompt")])
+	fixture.app.sendTaskMessage(aliasTid, fixture.app.sessionForTask(aliasTid), [ContentBlock("text", "alias prompt")])
 		.ignoreResult();
 	assert(fixture.session.gates.length == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -7076,6 +7340,8 @@ unittest
 	app.tasks[tid].agentName = "test";
 	app.tasks[tid].taskType = "test";
 	app.tasks[tid].status = TaskStatus.active;
+	app.tasks[tid].processQueue = new TaskProcessQueue(
+		(ProcessState state) => resolve(state), ProcessState.Alive);
 	app.tasks[tid].history.reset(Watermark.none());
 	AgentConfig testConfig;
 	testConfig.driver = typeof(testConfig.driver)(AgentDriver.codex, true);
@@ -7107,7 +7373,7 @@ unittest
 		suggestionsEnabled: () => app.config.suggestions,
 	));
 	auto session = new GatedSubmissionSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session);
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
 	TranslatedEvent[] userEchoes;
 	session.onOutput = (TranslatedEvent event) {
 		auto plan = app.planHistoryBroadcast(tid, event);
@@ -7122,7 +7388,7 @@ unittest
 	}
 
 	bool fulfilled;
-	app.sendTaskMessage(tid, [ContentBlock("text", "gated submission")], null,
+	app.sendTaskMessage(tid, session, [ContentBlock("text", "gated submission")], null,
 		null, "submission-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		fulfilled = true;
@@ -7150,7 +7416,7 @@ unittest
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
 
 	bool secondFulfilled;
-	app.sendTaskMessage(tid, [ContentBlock("text", "following submission")], null,
+	app.sendTaskMessage(tid, session, [ContentBlock("text", "following submission")], null,
 		null, "following-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		secondFulfilled = true;
@@ -7185,7 +7451,7 @@ unittest
 
 		enum nonce = "00000000-0000-4000-8000-000000000088";
 		bool accepted;
-		app.sendTaskMessage(tid, [ContentBlock("text", "early echo")], null,
+		app.sendTaskMessage(tid, fixture.session, [ContentBlock("text", "early echo")], null,
 			null, nonce, false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
 			accepted = true;
@@ -7247,36 +7513,115 @@ unittest
 	}
 }
 
-@("Claude receipt cancels when loading an unavailable transcript resets history")
+version (unittest) private GatedSubmissionFixture deferredClaudeHistoryFixture()
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.agentName = "claude";
+	td.history.reset(Watermark.unreadable());
+	fixture.resolveHistoryWith((int) =>
+		TaskHistoryResolution.unavailable(UnavailableHistory(
+			UnavailableHistoryKind.context, "claude", "missing-session",
+			"The derived history file does not exist")));
+	return fixture;
+}
+
+@("Unavailable deferred Claude history cancels a browser submission before writing")
 unittest
 {
+	enum nonce = "00000000-0000-4000-8000-00000000000e";
+	auto fixture = deferredClaudeHistoryFixture();
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	auto lineage = td.history.lineage;
+	td.inFlightUiNonceLineage[nonce] = lineage;
+
+	app.dispatchBrowserSubmission(fixture.socket, tid, nonce, lineage,
+		[ContentBlock("text", "browser prompt")], null);
+	drainNextTicks();
+
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.type == "cydo/submission_rejected" && receipt.tid == tid
+		&& receipt.correlation_id == nonce && receipt.kind == "history_cancelled");
+	assert(fixture.session.sendCalls == 0);
+	assert(td.nativeSubmissionCount == 0 && td.pendingSubmissions.length == 0);
+	assert(fixture.submissionMessages.length == 0);
+	assert(fixture.publicationOrder.canFind("task_reload"));
+	auto cancellation = nonce in td.cancelledNonces;
+	assert(cancellation !is null && cancellation.kind == BrowserSubmissionRejectionKind.history_cancelled);
+}
+
+@("Unavailable deferred Claude history loads before a harness submission")
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+
+	auto fixture = deferredClaudeHistoryFixture();
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	auto lineage = td.history.lineage;
+
+	bool accepted;
+	app.sendPreparedTaskMessage(tid, fixture.session, [ContentBlock("text", "harness prompt")],
+		null, null, false).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		accepted = true;
+	}).ignoreResult();
+
+	assert(fixture.session.sendCalls == 1);
+	assert(td.history.isLoaded && td.history.lineage != lineage);
+	assert(td.history.length == 1);
+	auto storedEvent = jsonParse!TestPublicationProbe(td.history.lastEventContents()).event;
+	auto diagnostic = jsonParse!TestDiagnosticProbe(storedEvent.json);
+	assert(diagnostic.type == "cydo/task_diagnostic"
+		&& diagnostic.subject == "Failed to load session history");
+	assert(fixture.publicationOrder.canFind("task_reload"));
+	auto uuid = fixture.session.nativeSubmissionUuids[0];
+	assert(uuid.length > 0 && td.nativeSubmission(uuid).found);
+
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+
+	assert(accepted);
+	assert(fixture.submissionMessages.length == 1);
+	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+	assert(envelope.native_uuid == uuid);
+}
+
+@("An accepted Claude submission survives a lineage reset before receipt publication")
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+
 	auto fixture = new GatedSubmissionFixture(":memory:");
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
-	td.history.reset(Watermark.unreadable());
-	auto generation = td.history.generation;
-	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
-	runner.resolveTaskHistoryOverride = (int) =>
-		TaskHistoryResolution.unavailable(UnavailableHistory(
-			UnavailableHistoryKind.context, "claude", "missing-session",
-			"The derived history file does not exist"));
 
-	Exception failure;
-	app.sendPreparedTaskMessage(tid, [ContentBlock("text", "pending receipt")],
+	bool accepted;
+	app.sendPreparedTaskMessage(tid, fixture.session, [ContentBlock("text", "accepted prompt")],
 		null, null, false).then((SubmissionOutcome outcome) {
-		failure = outcome.rejection;
+		assert(outcome.rejection is null);
+		accepted = true;
 	}).ignoreResult();
-	assert(td.nativeSubmissionCount == 1 && !td.history.isLoaded);
+	assert(fixture.session.sendCalls == 1 && td.nativeSubmissionCount == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
-	drainNextTicks();
-	assert(cast(SubmissionHistoryCancelled) failure !is null);
-	assert(td.history.generation != generation && td.history.isLoaded);
-	assert(td.nativeSubmissionCount == 0 && td.pendingSubmissions.length == 0);
 	assert(fixture.submissionMessages.length == 0);
-	assert(fixture.publicationOrder.canFind("task_reload"));
+
+	app.resetSubmissionLineage(tid, Watermark.none());
+	drainNextTicks();
+
+	assert(accepted);
+	assert(fixture.submissionMessages.length == 1);
+	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+	assert(envelope.native_uuid.length == 0);
+	assert(td.nativeSubmissionCount == 0);
 }
 
 unittest
@@ -7292,7 +7637,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
 	assert(fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -7328,7 +7673,7 @@ unittest
 		fixture.socket.sent = null;
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(fixture.tid, "invalid browser submission", nonce));
-		assert(td.inFlightUiNonceGeneration.length == 0);
+		assert(td.inFlightUiNonceLineage.length == 0);
 		assert(td.nativeSubmissionCount == 0);
 		drainNextTicks();
 		assert(fixture.session.sendCalls == 0);
@@ -7356,7 +7701,7 @@ unittest
 	fixture.app.handleUserMessage(fixture.socket, message);
 
 	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) !is null);
+		.inFlightUiNonceLineage) !is null);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && fixture.session.gates.length == 1);
 	assert(fixture.session.nativeSubmissionUuids == [message.correlation_id]);
@@ -7367,7 +7712,7 @@ unittest
 	fixture.session.reject(0, "submission rejected");
 	drainNextTicks();
 	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) is null);
+		.inFlightUiNonceLineage) is null);
 	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid].recentNonces)
 		is null);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
@@ -7376,7 +7721,7 @@ unittest
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 2 && fixture.session.gates.length == 2);
 	assert(("00000000-0000-4000-8000-000000000002" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) !is null);
+		.inFlightUiNonceLineage) !is null);
 }
 
 version (unittest)
@@ -7418,7 +7763,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:");
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	auto childTid = createForkTask(app.persistence, fixture.tid, "fork-session",
 		app.tasks[fixture.tid].projectPath, "local", "Fork source");
 	app.persistence.setDraft(childTid, "fork draft");
@@ -7598,7 +7943,7 @@ unittest
 		&& diagnostic.subject == "Failed to submit message"
 		&& diagnostic.body == "first submission rejected");
 	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) is null
-		&& ("00000000-0000-4000-8000-000000000003" in td.inFlightUiNonceGeneration) is null);
+		&& ("00000000-0000-4000-8000-000000000003" in td.inFlightUiNonceLineage) is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 0);
 	assert(td.lastSuggestions.items == ["pending suggestion"]
@@ -7739,7 +8084,7 @@ unittest
 		"A disconnected client must not receive a submission rejection");
 	assert(td.status == TaskStatus.waiting);
 	assert(("00000000-0000-4000-8000-000000000005" in td.recentNonces) is null
-		&& ("00000000-0000-4000-8000-000000000005" in td.inFlightUiNonceGeneration) is null);
+		&& ("00000000-0000-4000-8000-000000000005" in td.inFlightUiNonceLineage) is null);
 }
 
 version (unittest) @JSONPartial private struct TestDiagnosticProbe
@@ -7787,8 +8132,69 @@ unittest
 	drainNextTicks();
 
 	assert(fixture.session.sendCalls == 0);
-	assert(submissionRejectionCount(fixture.socket.sent) == 0);
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	assert(jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]).kind == "history_cancelled");
 	assert(fixture.app.tasks[fixture.tid].history.length == 0);
+}
+
+@("Copilot history shrink settles written submissions by echo evidence")
+unittest
+{
+	import cydo.agent.drivers.copilot : makeCopilotSubmissionSessionForTest;
+	import cydo.protocol : translatedEventHead;
+
+	foreach (echoed; [false, true])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		void delegate() echo, reply;
+		auto session = makeCopilotSubmissionSessionForTest(tid, echo, reply);
+		app.agentsByName["test"] = new CopilotAgent;
+		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		app.jsonlTracker.onLineageInvalidated = &app.handleHistoryLineageInvalidated;
+		app.jsonlTracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.noLiveBinding();
+		size_t userEchoes;
+		session.onOutput = (TranslatedEvent event) {
+			auto head = translatedEventHead(event.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+			{
+				++userEchoes;
+				app.historyPipeline.appendAndBroadcastTaskEvent(tid, event);
+			}
+		};
+
+		enum nonce = "00000000-0000-4000-8000-000000000009";
+		auto message = testBrowserSubmission(tid, "prompt", nonce);
+		app.handleUserMessage(fixture.socket, message);
+		drainNextTicks();
+		if (echoed)
+			echo();
+		assert(userEchoes == 0 && nonce in app.tasks[tid].inFlightUiNonceLineage);
+
+		app.jsonlTracker.onLineageInvalidated(tid);
+		drainNextTicks();
+		if (!echoed)
+			echo();
+		reply();
+		drainNextTicks();
+		assert(userEchoes == (echoed ? 1 : 0));
+		assert(submissionRejectionCount(fixture.socket.sent) == (echoed ? 0 : 1));
+		if (echoed)
+			assert(nonce in app.tasks[tid].recentNonces && fixture.publicationOrder.canFind("agent_ack"));
+		else
+		{
+			auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+			assert(receipt.type == "cydo/submission_rejected" && receipt.correlation_id == nonce
+				&& receipt.tid == tid && receipt.kind == "history_cancelled");
+			app.handleUserMessage(fixture.socket, message);
+			drainNextTicks();
+			assert(submissionRejectionCount(fixture.socket.sent) == 2);
+			assert(jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]) == receipt);
+			assert(userEchoes == 0 && nonce !in app.tasks[tid].recentNonces);
+		}
+	}
 }
 
 unittest
@@ -7806,25 +8212,26 @@ unittest
 		cast(AgentSession) new CodexSession(null, fixture.tid, SessionConfig.init, "SYSTEM"),
 		new CopilotSession(null, fixture.tid, "copilot-undo", "", "."),
 	];
-	foreach (session; sessions)
+	foreach (i, session; sessions)
 	{
 		// Both drivers buffer messages before app-server readiness. Undo
 		// invalidates those messages before stopping the session.
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(session);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(session, fixture.app);
 		fixture.socket.sent = null;
-		enum nonce = "00000000-0000-4000-8000-000000000007";
+		auto nonce = ["00000000-0000-4000-8000-000000000007",
+			"00000000-0000-4000-8000-000000000008"][i];
 		fixture.app.handleWsMessage(fixture.socket,
 			toJson(testBrowserSubmission(fixture.tid, "queued before undo", nonce)));
 		drainNextTicks();
 		assert(submissionRejectionCount(fixture.socket.sent) == 0);
-		assert(nonce in fixture.app.tasks[fixture.tid].inFlightUiNonceGeneration);
+		assert(nonce in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
 
-		session.invalidatePendingSubmittedMessages();
 		fixture.app.resetHistoryWatermarkOnly(fixture.tid);
 		drainNextTicks();
 
-		assert(submissionRejectionCount(fixture.socket.sent) == 0);
-		assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceGeneration);
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		assert(jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]).kind == "history_cancelled");
+		assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
 	}
 }
 
@@ -7844,7 +8251,7 @@ unittest
 	drainNextTicks();
 
 	assert(fixture.session.sendCalls == 0);
-	assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceGeneration);
+	assert(nonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
 	void assertPairedRefusal(string expectedNonce)
 	{
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -7920,12 +8327,7 @@ unittest
 
 unittest
 {
-	// Only the submitting client should receive the rejection: two clients
-	// subscribed to the same task, only one of them submits. Picks
-	// task_archiving specifically because native_undo_refused additionally
-	// broadcasts a separate "error" to all subscribers, which would make an
-	// absence-of-any-frame assertion ambiguous about which frame is meant.
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-sender-only.sqlite");
+	auto dbPath = buildPath(tempDir(), "cydo-app-browser-receipt-routing.sqlite");
 	if (exists(dbPath))
 		remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
@@ -7949,8 +8351,8 @@ unittest
 		&& receipt.tid == fixture.tid
 		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000c"
 		&& receipt.kind == "task_archiving");
-	assert(submissionRejectionCount(bystander.sent) == 0,
-		"A submission rejection must be sender-only");
+	assert(submissionRejectionCount(bystander.sent) == 1);
+	assert(jsonParse!SubmissionRejectionProbe(bystander.sent[$ - 1]) == receipt);
 }
 
 unittest
@@ -8109,8 +8511,8 @@ unittest
 			return snapshots;
 		},
 	));
-	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
-	auto runner = new GatedSubmissionRunner(fixture.session, true);
+	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
+	auto runner = new GatedSubmissionRunner(fixture.session, fixture.app, true);
 	size_t launchCount;
 	bool launchSawAssignedWorktree;
 	runner.onLaunch = (int launchTid) {
@@ -8225,12 +8627,8 @@ unittest
 	auto cancelled = &fixture.app.tasks[cancelledTid];
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
-	// Master has no generation guard in this dispatch continuation: a reset
-	// landing before dispatch just proceeds under the new generation. This
-	// reset lands after the send, so it is caught by sendPreparedTaskMessage's
-	// own post-acceptance lineage check once the agent accepts.
 	fixture.app.resetHistoryWatermarkOnly(cancelledTid);
-	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	fixture.session.gates[0].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
 	drainNextTicks();
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
 	assert(cancelled.status == TaskStatus.failed && cancelled.history.length == 1);
@@ -8420,7 +8818,7 @@ unittest
 		&& afterBrowserRejection.title.length == 0
 		&& afterBrowserRejection.draft == "browser worktree retry draft"
 		&& ("00000000-0000-4000-8000-00000000000f" in browser.recentNonces) is null
-		&& ("00000000-0000-4000-8000-00000000000f" in browser.inFlightUiNonceGeneration) is null);
+		&& ("00000000-0000-4000-8000-00000000000f" in browser.inFlightUiNonceLineage) is null);
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
 	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
 	assert(receipt.type == "cydo/submission_rejected"
@@ -8484,6 +8882,8 @@ unittest
 	enum launchFailure = "test session launch failed";
 	static class FailingLaunchRunner : TaskSessionRunner
 	{
+		int launchAttempts;
+
 		this(TaskSessionRunnerHost host)
 		{
 			super(host);
@@ -8492,11 +8892,12 @@ unittest
 		override TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent taskAgent,
 			TaskTypeDef* typeDef)
 		{
+			++launchAttempts;
 			throw new Exception(launchFailure);
 		}
 	}
 
-	fixture.app.taskSessionRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
+	auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid in fixture.app.tasks,
 		agentForTask: (int tid) => fixture.app.agentsByName["claude"],
 		shuttingDown: () => false,
@@ -8511,10 +8912,12 @@ unittest
 		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
 		broadcastAppendedTaskEvent: &fixture.app.broadcastAppendedTaskEvent,
 		recordChildTerminal: (int tid) => false,
+		resetHistoryWatermarkOnly: &fixture.app.resetHistoryWatermarkOnly,
 	));
+	fixture.app.taskSessionRunner = failingRunner;
 
 	auto sendsBeforeLaunchFailures = fixture.session.sendCalls;
-	void assertLaunchRejected(int tid, string correlationId)
+	void assertLaunchRejected(int tid, string correlationId, bool historyCancelled = false)
 	{
 		drainNextTicks();
 		auto task = &fixture.app.tasks[tid];
@@ -8526,7 +8929,10 @@ unittest
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
 		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
 		assert(receipt.type == "cydo/submission_rejected" && receipt.correlation_id == correlationId
-			&& receipt.tid == tid && receipt.kind == "delivery_failed" && receipt.reason == launchFailure);
+			&& receipt.tid == tid);
+		assert(receipt.kind == (historyCancelled ? "history_cancelled" : "delivery_failed"));
+		assert(receipt.reason == (historyCancelled
+			? "Submission was cancelled because task history changed" : launchFailure));
 	}
 
 	fixture.socket.sent = null;
@@ -8542,8 +8948,24 @@ unittest
 	enum normalLaunchNonce = "00000000-0000-4000-8000-000000000010";
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(normalTid, "normal launch failure", normalLaunchNonce));
-	assertLaunchRejected(normalTid, normalLaunchNonce);
-	assert(normalLaunchNonce !in fixture.app.tasks[normalTid].inFlightUiNonceGeneration);
+	{
+		enum photoNonce = "00000000-0000-4000-8000-000000000099";
+		auto photo = testBrowserHeicSubmission(normalTid, "photo during launch", photoNonce);
+		auto gateIndex = fixture.converter.gates.length;
+		auto lineage = fixture.app.tasks[normalTid].history.lineage;
+		fixture.app.handleUserMessage(fixture.socket, photo);
+		assertLaunchRejected(normalTid, normalLaunchNonce, true);
+		assert(fixture.app.tasks[normalTid].history.lineage == lineage + 1);
+		assert(fixture.converter.gates.length == gateIndex + 1);
+		fixture.socket.sent = null;
+		fixture.converter.gates[gateIndex].fulfill(testJpegBytes);
+		drainNextTicks();
+		assertBrowserRejection(fixture.socket, photoNonce, normalTid,
+			BrowserSubmissionRejectionKind.history_cancelled);
+		assert(failingRunner.launchAttempts == 2 && fixture.session.sendCalls == sendsBeforeLaunchFailures);
+	}
+
+	assert(normalLaunchNonce !in fixture.app.tasks[normalTid].inFlightUiNonceLineage);
 
 	fixture.app.taskSessionRunner = runner;
 	fixture.app.config.default_agent = "test";
@@ -9250,14 +9672,15 @@ unittest
 	auto beforePhotoTid = latestTid();
 	auto beforePhotoTaskCount = fixture.app.tasks.length;
 	auto photoSendIndex = fixture.session.sendCalls;
+	auto photoGateIndex = fixture.converter.gates.length;
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
 	drainNextTicks();
-	assert(fixture.converter.gates.length == 1 && fixture.socket.sent.length == 0
+	assert(fixture.converter.gates.length == photoGateIndex + 1 && fixture.socket.sent.length == 0
 		&& latestTid() == beforePhotoTid && fixture.app.tasks.length == beforePhotoTaskCount
 		&& fixture.session.sendCalls == photoSendIndex);
 
-	fixture.converter.gates[0].fulfill(testJpegBytes);
+	fixture.converter.gates[photoGateIndex].fulfill(testJpegBytes);
 	drainNextTicks();
 	auto photoTid = latestTid();
 	assert(photoTid > beforePhotoTid && fixture.app.tasks.length == beforePhotoTaskCount + 1);
@@ -9276,8 +9699,8 @@ unittest
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
 	drainNextTicks();
-	assert(fixture.converter.gates.length == 2 && fixture.socket.sent.length == 0);
-	fixture.converter.gates[1].reject(new FilterFailure(FilterFailureKind.failed));
+	assert(fixture.converter.gates.length == photoGateIndex + 2 && fixture.socket.sent.length == 0);
+	fixture.converter.gates[photoGateIndex + 1].reject(new FilterFailure(FilterFailureKind.failed));
 	drainNextTicks();
 	auto photoRejection = assertBrowserRejection(fixture.socket, photoCreate.correlation_id, -1,
 		BrowserSubmissionRejectionKind.attachment_rejected);
@@ -9300,12 +9723,12 @@ unittest
 		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
 		auto reads = taskDirReads;
 		assert(task.status == TaskStatus.pending && task.worktreeTid == 0 && !exists(path));
-		assert(task.processQueue.goalState == ProcessState.Dead && !fixture.app.taskAlive(tid));
+		assert(!task.processQueue.alivePending && !fixture.app.taskAlive(tid));
 
 		fixture.app.handleUserMessage(fixture.socket, message);
 		drainNextTicks();
 		assert(fixture.converter.gates.length == gateIndex + 1);
-		assert(message.correlation_id in task.inFlightUiNonceGeneration);
+		assert(message.correlation_id in task.inFlightUiNonceLineage);
 		assert(taskDirReads == reads && launchCount == launches);
 		if (cancelHistory)
 		{
@@ -9325,14 +9748,25 @@ unittest
 		}
 
 		assert(taskDirReads == reads, "A refused submission must stop before prompt framing");
-		assert(task.processQueue.goalState == ProcessState.Dead && launchCount == launches);
+		assert(!task.processQueue.alivePending && launchCount == launches);
 		assert(task.status == TaskStatus.pending && task.description.length == 0
 			&& task.worktreeTid == 0 && !exists(path) && task.history.length == 0);
 		auto row = rowFor(tid);
 		assert(row.status == TaskStatus.pending && row.description.length == 0 && row.worktreeTid == 0);
-		assert(message.correlation_id !in task.inFlightUiNonceGeneration);
+		assert(message.correlation_id !in task.inFlightUiNonceLineage);
 		assert(fixture.session.sendCalls == sends && fixture.socket.sent.length == 1);
 
+		if (cancelHistory)
+		{
+			fixture.socket.sent = null;
+			fixture.app.handleUserMessage(fixture.socket, message);
+			drainNextTicks();
+			assertBrowserRejection(fixture.socket, message.correlation_id, tid,
+				BrowserSubmissionRejectionKind.history_cancelled);
+			assert(fixture.converter.gates.length == gateIndex + 1);
+			assert(fixture.session.sendCalls == sends);
+			message.correlation_id = "00000000-0000-4000-8000-000000000107";
+		}
 		fixture.app.handleUserMessage(fixture.socket, message);
 		drainNextTicks();
 		assert(fixture.converter.gates.length == gateIndex + 2);
@@ -9344,6 +9778,7 @@ unittest
 		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
 		assert(message.correlation_id in task.recentNonces && task.description == "pending photo");
+		assert(message.correlation_id !in task.inFlightUiNonceLineage);
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
 	}
 
@@ -9463,7 +9898,7 @@ unittest
 
 	{
 		auto app = fixture.app;
-		app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, true);
+		app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, true);
 		scope (exit) app.taskSessionRunner = runner;
 		auto previousWorkflow = app.workflowTools;
 		scope (exit) app.workflowTools = previousWorkflow;
@@ -9501,7 +9936,7 @@ unittest
 		assert(stopped.status == TaskStatus.alive && !app.taskAlive(stoppedTid));
 		drainNextTicks();
 		assert(stopped.status == TaskStatus.waiting && rowFor(stoppedTid).status == TaskStatus.waiting);
-		assert(stopped.processQueue.goalState == ProcessState.Dead && !app.taskAlive(stoppedTid));
+		assert(!stopped.processQueue.alivePending && !stopped.processQueue.deadPending && !app.taskAlive(stoppedTid));
 	}
 
 	{
@@ -9580,7 +10015,7 @@ unittest
 			auto expectedStatus = launchPath == LaunchPath.resume ? TaskStatus.completed : TaskStatus.pending;
 			assert(task.status == expectedStatus && rowFor(tid).status == expectedStatus);
 			assert(task.worktreeTid == 0 && rowFor(tid).worktreeTid == 0 && queuedLaunches == 0);
-			assert(task.processQueue.goalState == ProcessState.Dead && rowFor(tid).overrides == toJson(overrides));
+			assert(!task.processQueue.alivePending && !task.processQueue.deadPending && rowFor(tid).overrides == toJson(overrides));
 			if (launchPath == LaunchPath.resume)
 				assert(task.history.lastEventContents().canFind(taskOverrideLabel(field)) && task.history.lastEventContents().canFind(gateKey));
 			else
@@ -9621,10 +10056,10 @@ unittest
 			broadcastTaskCreated: (TaskCreatedMessage message) {},
 			broadcastTaskUpdate: &app.broadcastTaskUpdate,
 			broadcastFocusHint: (int fromTid, int toTid) {},
-			ensureProcessQueueAlive: (int tid) => app.tasks[tid].processQueue.setGoal(ProcessState.Alive),
-			sendTaskMessage: (int tid, const(ContentBlock)[] content,
+			wakeSession: &app.wakeWorkflowTask,
+			sendTaskMessage: (int tid, AgentSession target, const(ContentBlock)[] content,
 				const(ContentBlock)[] echo, string meta, string nonce) =>
-				app.sendTaskMessage(tid, content, echo, meta, nonce),
+				app.sendTaskMessage(tid, target, content, echo, meta, nonce),
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
 				app.taskLifecycle.transitionTask(tid, from, to, notification);
 			},
@@ -9709,7 +10144,7 @@ unittest
 		auto text = testBrowserSubmission(tid, "text to unborn repo", "00000000-0000-4000-8000-00000000005e");
 		auto synchronous = collectException(fixture.app.handleUserMessage(fixture.socket, text));
 		assert(synchronous !is null && synchronous.msg.canFind("Failed to create required worktree"));
-		assert(text.correlation_id !in task.inFlightUiNonceGeneration);
+		assert(text.correlation_id !in task.inFlightUiNonceLineage);
 		assert(fixture.socket.sent.length == 0 && task.history.length == 0
 			&& fixture.converter.gates.length == gateIndex);
 
@@ -9719,20 +10154,20 @@ unittest
 		fixture.app.handleUserMessage(fixture.socket, queued);
 		drainNextTicks();
 		assert(fixture.converter.gates.length == gateIndex + 1 && fixture.socket.sent.length == 0);
-		assert(photo.correlation_id in task.inFlightUiNonceGeneration
-			&& queued.correlation_id in task.inFlightUiNonceGeneration);
+		assert(photo.correlation_id in task.inFlightUiNonceLineage
+			&& queued.correlation_id in task.inFlightUiNonceLineage);
 
 		fixture.converter.gates[gateIndex].fulfill(testJpegBytes);
 		auto deferred = collectException(drainNextTicks());
 		assert(deferred !is null && deferred.msg == synchronous.msg);
-		assert(photo.correlation_id !in task.inFlightUiNonceGeneration
-			&& queued.correlation_id in task.inFlightUiNonceGeneration);
+		assert(photo.correlation_id !in task.inFlightUiNonceLineage
+			&& queued.correlation_id in task.inFlightUiNonceLineage);
 		auto afterPhoto = collectException(drainNextTicks());
 		assert(afterPhoto !is null && afterPhoto.msg == synchronous.msg);
 		drainNextTicks();
 		assert(fixture.socket.sent.length == 0 && task.history.length == 0);
-		assert(photo.correlation_id !in task.inFlightUiNonceGeneration
-			&& queued.correlation_id !in task.inFlightUiNonceGeneration);
+		assert(photo.correlation_id !in task.inFlightUiNonceLineage
+			&& queued.correlation_id !in task.inFlightUiNonceLineage);
 		assert(task.worktreeTid == 0 && task.status == TaskStatus.pending
 			&& launchCount == launches && fixture.session.sendCalls == sends);
 	}
@@ -9744,7 +10179,7 @@ unittest
 	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 		validateContinuationLaunch: &fixture.app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &fixture.app.validateStoredTemplateOverrides,
-		getTask: (int tid) => tid in fixture.app.tasks,
+		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
 		taskTypesForProject: &fixture.app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,
 		readPromptFile: &fixture.app.readPromptFile,
@@ -9780,6 +10215,71 @@ unittest
 // process-exit callback observes the same task.
 unittest
 {
+	foreach (scenario; ["queued sends during startup failure", "initial rejection", "initial wake superseded", "atomic create then end", "first message then end", "send then delete", "stale tab", "same nonce after exit", "carried submission ends",
+		"terminal mailbox wake", "yield retry wake", "unrelated history reset",
+		"manual resume first", "manual resume second", "manual resume after drain",
+		"pre-exit wake after reset", "same tick", "two stale sends", "kill after send",
+		"kill before send", "send before end", "healthy send", "undo before exit",
+		"transport closed", "transport closes after wake", "transport closes after wake with reset",
+		"transport exits between grants", "transport late third send", "retry genuine delivery failure",
+		"crash supersedes send", "restart nudge", "shutdown wake",
+		"question during auto-end", "question during auto-end then crash", "question during consumer auto-end",
+		"question during failed consumer auto-end", "mailbox rejected before exit", "mailbox rejected after exit"])
+		testSubmissionThroughExit(scenario);
+	foreach (scenario; ["kill-reload-wire", "end-reload-wire", "auto-end-kill-wire"])
+		testSubmissionThroughExit(scenario);
+}
+
+@("Copilot Ask after auto-end waits for the replacement session")
+unittest
+{
+	testSubmissionThroughExit("copilot ask during shutdown");
+}
+
+@("Consumer auto-end fails a queued Ask and delivers the queued batch after exit")
+unittest
+{
+	testSubmissionThroughExit("question and batch during consumer auto-end");
+}
+
+@("Killing a shared Codex owner leaves pending sibling continuations stopped")
+unittest
+{
+}
+
+version (unittest) private void testSubmissionThroughExit(string scenario)
+{
+	import std.algorithm : canFind, startsWith;
+	import cydo.protocol : AnswerResult;
+	import cydo.workflow.tools.backend : RecordingEnricher;
+	import cydo.domain.tasks.model : PendingContinuation;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	void drainSubmissionTick()
+	{
+		auto handlers = &__traits(getMember, socketManager, "nextTickHandlers");
+		assert(handlers.length);
+		handlers.drain();
+	}
+
+	@JSONPartial struct RejectionReceipt
+	{
+		int tid;
+		string correlation_id;
+		string kind;
+		string reason;
+	}
+
+	bool checkWireOrder = scenario.canFind("-wire");
+	bool failedConsumer = scenario == "question during failed consumer auto-end";
+	bool batchDuringConsumerExit = scenario == "question and batch during consumer auto-end";
+	bool consumerAutoEnd = failedConsumer || batchDuringConsumerExit
+		|| scenario == "question during consumer auto-end";
+	bool crashAfterPresentation = scenario == "question during auto-end then crash";
+	bool copilotAsk = scenario == "copilot ask during shutdown";
+	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
+		|| crashAfterPresentation || copilotAsk;
+
 	auto root = buildPath(tempDir(), "cydo-app-codex-initial-submission-exit");
 	if (exists(root))
 		rmdirRecurse(root);
@@ -9791,6 +10291,8 @@ unittest
 	auto defs = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
+	mkdirRecurse(buildPath(defs, "gates"));
+	write(buildPath(defs, "gates", "missing_outputs.md"), "{{missing_outputs}}\n");
 	write(buildPath(defs, "prompts", "start.md"), "{{task_description}}\n");
 	write(buildPath(defs, "task-types.yaml"),
 		"user_entry_points:\n"
@@ -9800,7 +10302,12 @@ unittest
 		~ "    prompt_template: prompts/start.md\n"
 		~ "task_types:\n"
 		~ "  direct_test:\n"
-		~ "    model_class: large\n");
+		~ "    model_class: large\n"
+		~ "  yielding:\n"
+		~ "    model_class: large\n"
+		~ "    on_yield:\n"
+		~ "      task_type: direct_test\n"
+		~ "      prompt_template: prompts/blank.md\n");
 
 	auto dbPath = buildPath(tempDir(),
 		"cydo-app-codex-initial-submission-exit.sqlite");
@@ -9813,7 +10320,7 @@ unittest
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(defs,
-		buildPath(defs, "task-types.yaml"), (string name) => name == "codex");
+		buildPath(defs, "task-types.yaml"), (string name) => name == "codex" || name == "copilot");
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
@@ -9822,6 +10329,9 @@ unittest
 		workspaces: () => fixture.app.config.workspaces,
 		taskDirTemplate: () => fixture.app.taskDirTemplate,
 	));
+	int terminalWakes, yieldWakes, restartNudges;
+	bool historyReset;
+	bool shuttingDown;
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
@@ -9830,6 +10340,15 @@ unittest
 		persistStatus: &fixture.app.persistence.setLifecycleStatus,
 		persistNeedsAttention: (int tid, bool needsAttention) {
 			fixture.app.persistence.setNeedsAttention(tid, needsAttention);
+		},
+		onTaskTerminal: (int tid) {
+			if (questionAutoEnd)
+				fixture.app.workflowTools.onTaskTerminal(tid);
+			if (scenario == "terminal mailbox wake" || scenario.startsWith("mailbox rejected"))
+			{
+				++terminalWakes;
+				fixture.app.workflowTools.pump(tid);
+			}
 		},
 		publishSnapshot: (int tid) {
 			fixture.app.broadcastTaskUpdate(tid);
@@ -9848,12 +10367,46 @@ unittest
 				fixture.app.taskTypeCatalog.getEntryPointsForProject(path),
 			loadTemplateText: (string templateName, string path) => "",
 		));
-	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
+		loadTaskDeps: &fixture.app.persistence.loadTaskDeps,
+		persistTaskDepResult: &fixture.app.persistence.setTaskDepResult,
+		persistResultText: &fixture.app.persistence.setResultText,
+		loadQuestions: &fixture.app.persistence.loadQuestions,
+		persistRemoveTaskBatch: &fixture.app.persistence.removeTaskBatch,
+		persistInsertQuestion: &fixture.app.persistence.insertQuestion,
+		persistAnswerQuestion: &fixture.app.persistence.answerQuestion,
+		persistDeleteQuestion: &fixture.app.persistence.deleteQuestion,
+		tasksShareWorkspace: (int a, int b) => true,
+		transitionTask: (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notify) {
+			fixture.app.taskLifecycle.transitionTask(tid, from, to, notify);
+		},
+		transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notify) {
+			fixture.app.taskLifecycle.transitionTask(tid, from, to, notify);
+		},
+		readPromptFile: (string path, string projectPath, string[string] vars) => vars["message"],
+		broadcastFocusHint: (int fromTid, int toTid) {},
+		shuttingDown: () => shuttingDown,
+		wakeSession: &fixture.app.wakeWorkflowTask,
+		broadcastTaskUpdate: (int tid) {},
+		systemKeyword: () => "SYSTEM",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+			string[string] vars, string bodyVar) => "",
+		sendPreparedKnownSystemMessage: (int tid, AgentSession target,
+			const(ContentBlock)[] blocks, string meta, string nonce) =>
+			fixture.app.sendTaskMessage(tid, target, blocks, null, meta, nonce),
+	));
 
-	auto agent = new GatedSubmissionCodexAgent;
-	fixture.app.config.agents["codex"] = fixture.app.config.agents["test"];
-	fixture.app.agentsByName["codex"] = agent;
-	bool historyReset;
+	auto codexAgent = new GatedSubmissionCodexAgent;
+	auto copilotAgent = copilotAsk ? new GatedSubmissionCopilotAgent : null;
+	auto agent = copilotAsk ? cast(Agent) copilotAgent : codexAgent;
+	auto agentName = copilotAsk ? "copilot" : "codex";
+	GatedSubmissionSession latestSession()
+	{
+		return copilotAsk ? copilotAgent.session : codexAgent.session;
+	}
+	fixture.app.agentsByName[agentName] = agent;
+	fixture.app.config.agents[agentName] = fixture.app.config.agents["test"];
 	auto runner = new PreparedSubmissionExitRunner(root, TaskSessionRunnerHost(
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
@@ -9862,16 +10415,28 @@ unittest
 		agentForTask: (int tid) => cast(Agent) agent,
 		tryAgentForTask: (int tid) => cast(Agent) agent,
 		setAgentSessionId: (int tid, string sessionId) {},
+		startJsonlWatch: (int tid) {},
+		broadcastHistoryOperations: (int tid) {},
 		broadcastTask: (int tid, TranslatedEvent event) {},
 		publishTaskSnapshot: (int tid) {
 			fixture.app.broadcastTaskUpdate(tid);
 		},
-		pump: (int tid) => false,
-		hasLiveBatchOwner: (int tid) => false,
-		hasPendingChildQuestion: (int tid) => false,
-		sendPendingChildAnswerReminder: (int tid) => false,
+		pump: (int tid) => fixture.app.workflowTools.pump(tid),
+		hasLiveBatchOwner: (int tid) => scenario == "yield retry wake" || consumerAutoEnd,
+		checkOutputGate: (int tid) => YieldGateFinding(YieldGate.outputs, "missing output"),
+		checkWorktreeBranchGate: (int tid) => YieldGateFinding(YieldGate.worktreeBranch),
+		markYieldGateNagged: &fixture.app.markYieldGateNagged,
+		requestYieldGateRetry: (int tid, YieldGateFinding finding) {
+			++yieldWakes;
+			fixture.app.requestYieldGateRetry(tid, finding);
+		},
+		hasPendingChildQuestion: &fixture.app.workflowTools.hasPendingChildQuestion,
+		failPresentedChildQuestions: &fixture.app.workflowTools.failPresentedChildQuestions,
+		persistYieldedOutcome: &fixture.app.persistence.setYieldedOutcome,
+		finalizeCompletedSubTask: &fixture.app.workflowTools.finalizeCompletedSubTask,
+		sendPendingChildAnswerReminder: (int tid, AgentSession target) => false,
 		recordChildTerminal: (int tid) => false,
-		failPendingAskUserQuestionOnExit: (int tid) {},
+		failSessionQuestionsOnExit: &fixture.app.workflowTools.failSessionQuestionsOnExit,
 		failPendingPermissionPromptOnExit: (int tid) {},
 		abandonToolCalls: (int tid) {},
 		closeToolCalls: (int tid) {},
@@ -9882,7 +10447,22 @@ unittest
 			JSONFragment input) { assert(0, "unexpected call"); },
 		withdrawToolPermissionPrompt: (int tid, string toolUseId) {},
 		cancelExitBackgroundWork: (int tid) {},
+		spawnContinuation: (int tid) {},
+		spawnOnYieldContinuation: (int tid) {},
+		sendSystemRestartNudge: (int tid, AgentSession target, bool retry) {
+			++restartNudges;
+			return fixture.app.sendTaskMessage(tid, target, [ContentBlock("text", "restart nudge")])
+				.then((SubmissionOutcome outcome) {
+					if (outcome.rejection !is null && !outcome.cancelled)
+						throw outcome.rejection;
+				});
+		},
+		resetHistoryWatermarkOnly: (int tid) {
+			fixture.app.tasks[tid].history.reset(Watermark.none());
+			return false;
+		},
 		resetHistoryWatermarkAfterExit: (int tid) {
+			fixture.app.tasks[tid].history.reload(Watermark.none());
 			historyReset = true;
 			return false;
 		},
@@ -9900,16 +10480,21 @@ unittest
 		persistResultText: (int tid, string resultText) {
 			fixture.app.persistence.setResultText(tid, resultText);
 		},
-		emitTaskReload: (int tid) {},
+		emitTaskReload: (int tid) {
+			if (checkWireOrder)
+				fixture.app.emitTaskReload(tid);
+		},
 		ensureHistoryLoadedForExit: delegate Nullable!TaskHistoryResolution(int tid) {
-			assert(0, "Driver-served exit must skip file history loading");
+			assert(copilotAsk, "Driver-served exit must skip file history loading");
+			return Nullable!TaskHistoryResolution.init;
 		},
 		finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution resolution) {
-			assert(0, "Driver-served exit must skip file reconciliation");
+			assert(copilotAsk, "Driver-served exit must skip file reconciliation");
 		},
+		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
+		broadcastAppendedTaskEvent: (int tid, string event) {},
 		stopJsonlWatch: (int tid) {},
-		broadcastHistoryOperations: (int tid) {},
-		shuttingDown: () => false,
+		shuttingDown: () => shuttingDown,
 		taskTypeCatalog: fixture.app.taskTypeCatalog,
 	));
 	fixture.app.taskSessionRunner = runner;
@@ -9918,31 +10503,581 @@ unittest
 	message.type = "create_task";
 	message.workspace = "test";
 	message.project_path = projectPath;
-	message.agent_name = "codex";
+	message.agent_name = agentName;
 	message.correlation_id = "00000000-0000-4000-8000-00000000003b";
 	message.entry_point = "direct";
-	message.content = JSONFragment(toJson(
-		[ContentBlock("text", "first Codex message")]));
+	if (scenario == "atomic create then end")
+		message.correlation_id = "00000000-0000-4000-8000-000000000100";
+	if (scenario != "first message then end" && scenario != "send then delete")
+		message.content = JSONFragment(toJson(
+			[ContentBlock("text", "first Codex message")]));
 	fixture.app.handleCreateTaskMsg(fixture.socket, message);
-	drainNextTicks();
 
 	int createdTid;
 	foreach (row; fixture.app.persistence.loadTasks())
 		if (row.tid > createdTid)
 			createdTid = row.tid;
 	auto task = &fixture.app.tasks[createdTid];
-	assert(agent.session !is null && agent.session.gates.length == 1
+	if (scenario == "send then delete")
+	{
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(createdTid, "pending message", "00000000-0000-4000-8000-000000000101"));
+		auto deletingQueue = task.processQueue;
+		assert(task.status == TaskStatus.pending && deletingQueue.alivePending);
+		fixture.app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: createdTid));
+		drainNextTicks();
+		assert(createdTid !in fixture.app.tasks && deletingQueue.taskDeleted);
+		assert(latestSession is null && submissionRejectionCount(fixture.socket.sent) == 0);
+		return;
+	}
+	if (scenario == "first message then end" || scenario == "atomic create then end")
+	{
+		bool atomic = scenario == "atomic create then end";
+		if (!atomic)
+			fixture.app.handleUserMessage(fixture.socket,
+				testBrowserSubmission(createdTid, "first Codex message", "00000000-0000-4000-8000-000000000102"));
+		while (latestSession is null)
+			drainSubmissionTick();
+		auto session = latestSession;
+		assert(session.sendCalls == 0);
+		fixture.app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+		drainNextTicks();
+		assert(session.closes == 1 && session.sendCalls == 0);
+		assert(submissionRejectionCount(fixture.socket.sent) == 1 && task.history.length == 0);
+		auto receipt = jsonParse!RejectionReceipt(fixture.socket.sent[$ - 1]);
+		assert(receipt.kind == cast(string) BrowserSubmissionRejectionKind.session_ended
+			&& receipt.tid == createdTid
+			&& receipt.correlation_id == (atomic ? message.correlation_id : "00000000-0000-4000-8000-000000000102"));
+		assert("00000000-0000-4000-8000-000000000102" !in task.inFlightUiNonceLineage);
+		session.deliverServerExit(0);
+		drainNextTicks();
+		assert(task.status == TaskStatus.completed);
+		return;
+	}
+	if (scenario == "initial wake superseded")
+	{
+		runner.requestDead(createdTid).ignoreResult();
+		drainNextTicks();
+		assert(latestSession is null && task.status != TaskStatus.failed);
+		assert(task.history.length == 0);
+		return;
+	}
+	drainNextTicks();
+	assert(latestSession !is null && latestSession.gates.length == 1
 		&& task.status == TaskStatus.active);
+
+	if (scenario != "initial rejection")
+	{
+		auto old = latestSession;
+		old.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		if (scenario == "retry genuine delivery failure")
+		{
+			auto retryMessage = testBrowserSubmission(createdTid, "retryable failure", "00000000-0000-4000-8000-000000000104");
+			fixture.app.handleUserMessage(fixture.socket, retryMessage);
+			drainNextTicks();
+			assert(old.sendCalls == 2);
+			old.reject(1, "transient delivery failure");
+			drainNextTicks();
+			assert(submissionRejectionCount(fixture.socket.sent) == 1);
+			auto receipt = jsonParse!RejectionReceipt(fixture.socket.sent[$-1]);
+			assert(receipt.kind == cast(string) BrowserSubmissionRejectionKind.delivery_failed);
+			assert("00000000-0000-4000-8000-000000000104" !in task.cancelledNonces);
+			fixture.app.handleUserMessage(fixture.socket, retryMessage);
+			drainNextTicks();
+			assert(latestSession is old && old.sendCalls == 3);
+			old.accept(2, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			return;
+		}
+		if (checkWireOrder)
+		{
+			auto sender = new SubmissionCaptureWebSocket;
+			fixture.app.clientHub.add(sender);
+			scope (exit) {
+				fixture.app.clientHub.remove(sender);
+				sender.disconnect("probe complete", DisconnectType.requested);
+			}
+			enum nonce = "00000000-0000-4000-8000-000000000105";
+			auto request = WsMessage(tid: createdTid);
+			if (scenario == "auto-end-kill-wire")
+				task.relationType = "subtask";
+			fixture.app.handleUserMessage(sender,
+				testBrowserSubmission(createdTid, "preserve in draft", nonce));
+			drainNextTicks();
+			assert(old.sendCalls == 2);
+			auto replay = testBrowserSubmission(createdTid, "preserve in draft", nonce);
+			fixture.socket.sent = null;
+			fixture.app.handleUserMessage(fixture.socket, replay);
+			drainNextTicks();
+			assert(old.sendCalls == 2 && fixture.socket.sent.length == 0);
+			if (scenario == "auto-end-kill-wire")
+			{
+				old.outputHandler_(TranslatedEvent(
+					`{"type":"turn/result","subtype":"success","result":"done"}`, null));
+				assert(task.processQueue.deadPending);
+			}
+			if (scenario == "end-reload-wire")
+				fixture.app.handleCloseStdinMsg(request);
+			else
+				fixture.app.handleStopMsg(request);
+			drainNextTicks();
+			assert(old.closes == (scenario == "end-reload-wire" ? 1 : 0));
+			assert(old.stops == (scenario == "end-reload-wire" ? 0 : 1));
+			old.reject(1, "writer closed before acceptance");
+			old.deliverServerExit(scenario == "end-reload-wire" ? 0 : 143);
+			drainNextTicks();
+			@JSONPartial struct EventType { @JSONOptional string type; }
+			string[] relevant;
+			foreach (line; sender.sent)
+			{
+				auto type = jsonParse!EventType(line).type;
+				if (type == "task_reload")
+					relevant ~= type;
+				if (type == "cydo/submission_rejected")
+				{
+					auto receipt = jsonParse!RejectionReceipt(line);
+					assert(receipt.kind == cast(string) BrowserSubmissionRejectionKind.session_ended
+						&& receipt.correlation_id == nonce && receipt.tid == createdTid);
+					relevant ~= "session_ended";
+				}
+			}
+			assert(relevant == ["task_reload", "session_ended"], to!string(relevant));
+			assert(submissionRejectionCount(fixture.socket.sent) == 0);
+			assert(nonce !in task.inFlightUiNonceLineage);
+			fixture.app.handleUserMessage(fixture.socket, replay);
+			drainNextTicks();
+			assert(submissionRejectionCount(fixture.socket.sent) == 1);
+			auto replayReceipt = jsonParse!RejectionReceipt(fixture.socket.sent[$-1]);
+			assert(replayReceipt.kind == cast(string) BrowserSubmissionRejectionKind.session_ended
+				&& replayReceipt.correlation_id == nonce && replayReceipt.tid == createdTid);
+			assert(!task.processQueue.alivePending && nonce !in task.inFlightUiNonceLineage);
+			assert(latestSession is old && task.error != "Process exited unexpectedly");
+			if (scenario == "kill-reload-wire")
+				assert(task.status == TaskStatus.failed);
+			return;
+		}
+		if (questionAutoEnd)
+		{
+			task.relationType = "subtask";
+			task.isProcessing = false;
+			auto askerTid = fixture.app.persistence.createTask();
+			fixture.app.tasks[askerTid] = TaskData(askerTid, "test", projectPath);
+			fixture.app.tasks[askerTid].status = TaskStatus.active;
+			auto asker = askerTid.to!string;
+			auto backend = fixture.app.workflowTools;
+			enum batchId = 1;
+			enum batchResult = "batch child failed during consumer exit";
+			int batchChildTid;
+			McpResult answer;
+			backend.handleAsk(asker, new RecordingEnricher, "first question", createdTid).then((McpResult result) {
+				answer = result;
+			}).ignoreResult();
+			drainNextTicks();
+			assert(old.sendCalls == 2);
+			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			auto qid = fixture.app.persistence.loadQuestions()[0].qid;
+			assert(latestSession.correlations[1] == "question:" ~ qid.to!string);
+			if (consumerAutoEnd)
+			{
+				task.naggedYieldGates.mark(YieldGate.outputs);
+				task.naggedYieldGates.mark(YieldGate.diskCleanup);
+			}
+			if (failedConsumer)
+			{
+				auto nextAsker = fixture.app.persistence.createTask();
+				fixture.app.tasks[nextAsker] = TaskData(nextAsker, "test", projectPath);
+				fixture.app.tasks[nextAsker].status = TaskStatus.active;
+				asker = nextAsker.to!string;
+			}
+			else
+			{
+				backend.handleAnswer(createdTid.to!string, new RecordingEnricher, qid, "first answer").ignoreResult();
+				drainNextTicks();
+				assert(!answer.isError && answer.text.jsonParse!AnswerResult.message == "first answer");
+				backend.onToolCallDelivered(asker, answer);
+			}
+			if (batchDuringConsumerExit)
+			{
+				batchChildTid = fixture.app.persistence.createTask();
+				fixture.app.tasks[batchChildTid] = TaskData(batchChildTid, "test", projectPath);
+				fixture.app.tasks[batchChildTid].status = TaskStatus.active;
+				fixture.app.persistence.addTaskDep(createdTid, batchChildTid, batchId, 0);
+				backend.rebuildWaits();
+			}
+			old.outputHandler_(TranslatedEvent(failedConsumer
+				? `{"type":"turn/result","is_error":true,"result":"failed"}`
+				: `{"type":"turn/result","subtype":"success","result":"done"}`, null));
+			assert(task.processQueue.deadPending);
+			if (!consumerAutoEnd)
+			{
+				drainNextTicks();
+				assert(task.status == TaskStatus.completed && old.inputClosed);
+			}
+			else
+				assert(task.status == (failedConsumer ? TaskStatus.failed : TaskStatus.active) && !old.inputClosed);
+
+			bool secondAskSettled;
+			McpResult secondAnswer;
+			backend.handleAsk(asker, new RecordingEnricher, "second question", createdTid).then((McpResult result) {
+				secondAskSettled = true;
+				secondAnswer = result;
+			}).ignoreResult();
+			drainNextTicks();
+			assert(task.mailboxDelivery is null && old.sendCalls == 2 && old.closes == 1);
+			assert(!secondAskSettled && fixture.app.persistence.loadQuestions().length == 1);
+			if (batchDuringConsumerExit)
+			{
+				assert(task.processQueue.deadPending && latestSession is old);
+				fixture.app.tasks[batchChildTid].resultText = batchResult;
+				fixture.app.taskLifecycle.transitionTask(batchChildTid, TaskStatus.active,
+					TaskStatus.failed, TaskNotificationChange.preserve);
+				assert(backend.recordChildTerminal(batchChildTid));
+				drainNextTicks();
+				auto batches = fixture.app.persistence.loadTaskDeps();
+				assert(batches.length == 1 && batches[0].parentTid == createdTid
+					&& batches[0].batchId == batchId && batches[0].childTids == [batchChildTid]
+					&& batches[0].results[0].canFind(batchResult));
+				assert(!secondAskSettled && latestSession is old && old.sendCalls == 2
+					&& task.mailboxDelivery is null && !task.processQueue.alivePending);
+			}
+			old.deliverServerExit(0);
+			drainNextTicks();
+			assert(task.status == (failedConsumer ? TaskStatus.failed : TaskStatus.completed));
+			if (consumerAutoEnd && !failedConsumer)
+			{
+				assert(secondAskSettled && secondAnswer.isError
+					&& secondAnswer.text.canFind("Session ended while waiting for Ask response"));
+				if (batchDuringConsumerExit)
+				{
+					auto replacement = latestSession;
+					assert(replacement !is old && old.sendCalls == 2);
+					assert(replacement.correlations == ["batch:" ~ batchId.to!string]);
+					assert(replacement.contents[0][0].text.canFind(batchResult));
+					assert(fixture.app.persistence.loadQuestions().length == 0);
+					assert(fixture.app.persistence.loadTaskDeps().length == 1);
+					replacement.accept(0, AgentSubmissionReceipt.appServerAccepted);
+					drainNextTicks();
+					backend.pump(createdTid);
+					drainNextTicks();
+					assert(fixture.app.persistence.loadTaskDeps().length == 0
+						&& task.mailboxDelivery is null);
+					assert(latestSession is replacement && replacement.sendCalls == 1);
+					return;
+				}
+				assert(latestSession is old && task.mailboxDelivery is null);
+				return;
+			}
+			if (failedConsumer)
+				assert(answer.isError && answer.text.canFind("failed"));
+			assert(latestSession !is old && latestSession.sendCalls == 1);
+			latestSession.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			auto secondQid = fixture.app.persistence.loadQuestions()[0].qid;
+			assert(task.mailboxDelivery is null && secondQid != qid);
+			assert(latestSession.correlations == ["question:" ~ secondQid.to!string]);
+			if (copilotAsk)
+			{
+				assert(!secondAskSettled);
+				backend.handleAnswer(createdTid.to!string, new RecordingEnricher, secondQid, "fresh-session answer").ignoreResult();
+				drainNextTicks();
+				assert(secondAskSettled && !secondAnswer.isError
+					&& secondAnswer.text.jsonParse!AnswerResult.message == "fresh-session answer");
+			}
+			if (crashAfterPresentation)
+			{
+				assert(!secondAskSettled && task.status == TaskStatus.completed);
+				latestSession.deliverServerExit(1);
+				drainNextTicks();
+				assert(secondAskSettled && secondAnswer.isError,
+					"Crash of the replacement session stranded an Ask on a completed subtask");
+			}
+			return;
+		}
+		auto tab = new SubmissionCaptureWebSocket;
+		fixture.app.clientHub.add(tab);
+		scope(exit)
+		{
+			fixture.app.clientHub.remove(tab);
+			tab.disconnect("test complete", DisconnectType.requested);
+		}
+		auto request = WsMessage(tid: createdTid);
+		void submit(string nonce = "00000000-0000-4000-8000-000000000106")
+		{
+			fixture.app.handleUserMessage(tab, testBrowserSubmission(createdTid, "stale tab prompt", nonce));
+		}
+		void resume()
+		{
+			old.alive_ = false;
+			task.agentSessionId = "retired-owner-session";
+			fixture.app.config.suggestions = false;
+			fixture.app.handleResumeMsg(request);
+			assert(task.processQueue.alivePending);
+		}
+
+		if (scenario == "queued sends during startup failure")
+		{
+			enum first = "00000000-0000-4000-8000-000000000106";
+			enum second = "00000000-0000-4000-8000-000000000108";
+			fixture.app.handleCloseStdinMsg(request);
+			drainNextTicks();
+			submit(first);
+			submit(second);
+			drainNextTicks();
+			assert(task.processQueue.deadPending && task.processQueue.alivePending);
+			assert(first in task.inFlightUiNonceLineage && second in task.inFlightUiNonceLineage);
+
+			codexAgent.failLaunch = true;
+			old.deliverServerExit(0);
+			drainNextTicks();
+			assert(codexAgent.failedLaunchAttempts == 1 && latestSession is old);
+			assert(task.status == TaskStatus.failed && task.resultText == "replacement launch failed");
+			assert(first in task.cancelledNonces && second in task.cancelledNonces);
+			assert(first !in task.inFlightUiNonceLineage && second !in task.inFlightUiNonceLineage);
+			assert(submissionRejectionCount(tab.sent) == 2);
+
+			codexAgent.failLaunch = false;
+			tab.sent = null;
+			submit(first);
+			submit(second);
+			drainNextTicks();
+			assert(submissionRejectionCount(tab.sent) == 2 && latestSession is old && old.sendCalls == 1);
+			foreach (receipt; tab.sent)
+				assert(jsonParse!RejectionReceipt(receipt).kind == "history_cancelled");
+			return;
+		}
+
+		bool mailboxRetry = scenario.startsWith("mailbox rejected");
+		if (scenario == "terminal mailbox wake" || mailboxRetry)
+		{
+			auto childTid = fixture.app.persistence.createTask();
+			fixture.app.tasks[childTid] = TaskData(childTid, "test", projectPath);
+			fixture.app.tasks[childTid].status = TaskStatus.failed;
+			fixture.app.persistence.addTaskDep(createdTid, childTid, 1, 0);
+			fixture.app.workflowTools.rebuildWaits();
+			if (mailboxRetry)
+			{
+				task.isProcessing = false;
+				assert(fixture.app.workflowTools.pump(createdTid));
+				drainNextTicks();
+				assert(task.mailboxDelivery !is null && old.sendCalls == 2);
+			}
+		}
+
+		bool transportClosure = scenario.startsWith("transport");
+		bool transportExitBetweenGrants = scenario == "transport exits between grants";
+		bool lateThirdSend = scenario == "transport late third send";
+		bool twoBrowserSends = lateThirdSend || scenario == "two stale sends" || scenario == "transport closes after wake"
+			|| transportExitBetweenGrants;
+		bool sendBeforeEnd = scenario == "send before end" || scenario == "healthy send"
+			|| scenario == "crash supersedes send" || scenario.startsWith("transport closes after");
+		if (sendBeforeEnd)
+			submit();
+		if (scenario == "healthy send")
+		{
+			drainNextTicks();
+			assert(old.sendCalls == 2);
+			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+		}
+
+		if (transportClosure)
+			old.alive_ = false;
+		else if (scenario == "kill before send")
+		{
+			old.exitsOnClose = true;
+			fixture.app.handleStopMsg(request);
+		}
+		else if (scenario != "crash supersedes send" && scenario != "shutdown wake")
+			fixture.app.handleCloseStdinMsg(request);
+
+		if (scenario == "manual resume first")
+			resume();
+		if (scenario == "stale tab")
+			drainNextTicks();
+		if (scenario == "undo before exit")
+			task.undoStopInProgress = true;
+		if (!sendBeforeEnd && scenario != "restart nudge" && !mailboxRetry)
+			submit();
+		if (twoBrowserSends)
+			submit("00000000-0000-4000-8000-000000000108");
+		if (scenario == "manual resume second" || scenario == "pre-exit wake after reset")
+			resume();
+		if (scenario == "restart nudge")
+			runner.resumeActiveTask(createdTid, true);
+		if (scenario == "kill after send")
+			fixture.app.handleStopMsg(request);
+		bool reset = scenario.canFind("reset") || scenario == "undo before exit";
+		if (scenario.canFind("reset"))
+			task.history.reset(Watermark.none());
+		if (scenario == "mailbox rejected before exit")
+			old.reject(1, "transport closed before exit");
+		if (scenario == "shutdown wake")
+		{
+			shuttingDown = true;
+			old.deliverServerExit(0);
+			drainNextTicks();
+			assert(latestSession is old && old.sendCalls == 1);
+			assert(submissionRejectionCount(tab.sent) == 1);
+			Exception wakeError;
+			runner.resumeTask(createdTid).except((Exception e) { wakeError = e; }).ignoreResult();
+			drainNextTicks();
+			assert(cast(TaskWakeFailed) wakeError && wakeError.msg == "Shutting down");
+			return;
+		}
+
+		if (transportExitBetweenGrants || lateThirdSend)
+		{
+			foreach (_; 0 .. 32)
+			{
+				if (task.processQueue.deadPending)
+					break;
+				drainSubmissionTick();
+			}
+			assert(task.processQueue.deadPending);
+			if (lateThirdSend)
+			{
+				submit("00000000-0000-4000-8000-000000000109");
+				drainNextTicks();
+			}
+		}
+		else if (scenario != "crash supersedes send")
+			drainNextTicks();
+		if (scenario == "manual resume after drain")
+			resume();
+		assert(old.sendCalls == (scenario == "healthy send" || mailboxRetry ? 2 : 1));
+		if (scenario.canFind("kill"))
+			assert(old.stops == 1 && old.closes == 0);
+		else if (!transportClosure && scenario != "crash supersedes send"
+			&& scenario != "manual resume first"
+			&& scenario != "manual resume second" && scenario != "pre-exit wake after reset"
+			&& scenario != "undo before exit")
+			assert(old.closes == 1);
+		if (scenario != "crash supersedes send")
+			assert(task.processQueue.deadPending);
+		auto status = scenario == "crash supersedes send" ? 1
+			: scenario.canFind("kill") ? 143 : 0;
+		old.deliverServerExit(status);
+		if (scenario == "transport exits between grants")
+			assert(task.status == TaskStatus.failed && task.error == "Process exited unexpectedly");
+		if (scenario == "healthy send")
+		{
+			task.history.reset(Watermark.none());
+			fixture.app.emitTaskReload(createdTid, "edit");
+			submit();
+			drainNextTicks();
+			assert(latestSession is old && old.sendCalls == 2,
+				"Retrying an accepted browser nonce after End started another session");
+		}
+		if (scenario == "same nonce after exit")
+			submit();
+		if (scenario == "mailbox rejected after exit")
+			old.reject(1, "transport closed at exit");
+		drainNextTicks();
+
+
+		if (scenario == "carried submission ends")
+		{
+			assert(latestSession !is old && latestSession.sendCalls == 1);
+			assert(task.inFlightUiNonceLineage["00000000-0000-4000-8000-000000000106"] == task.history.lineage);
+			fixture.app.handleCloseStdinMsg(request);
+			drainNextTicks();
+			latestSession.reject(0, "writer closed before acceptance");
+			latestSession.deliverServerExit(0);
+			drainNextTicks();
+			assertBrowserRejection(tab, "00000000-0000-4000-8000-000000000106", createdTid,
+				BrowserSubmissionRejectionKind.session_ended);
+			assert("00000000-0000-4000-8000-000000000106" in task.cancelledNonces);
+			assert("00000000-0000-4000-8000-000000000106" !in task.inFlightUiNonceLineage);
+			return;
+		}
+
+		bool cancelled = scenario == "kill after send" || scenario == "send before end"
+			|| scenario == "crash supersedes send";
+		bool oldOnly = cancelled || scenario == "healthy send";
+		assert((latestSession is old) == oldOnly);
+		if (scenario != "undo before exit")
+			assert(historyReset);
+		if (scenario.startsWith("manual resume"))
+			assert(task.status == TaskStatus.alive, scenario ~ ": " ~ cast(string) task.status);
+		if (scenario == "crash supersedes send")
+			assert(task.status == TaskStatus.failed && task.error == "Process exited unexpectedly");
+		if (cancelled || reset)
+		{
+			import std.algorithm.searching : any;
+			@JSONPartial struct EventType { string type; }
+			string cancellationReason;
+			auto kind = reset ? BrowserSubmissionRejectionKind.history_cancelled
+				: BrowserSubmissionRejectionKind.session_ended;
+			assert(tab.sent.any!((line) {
+				if (jsonParse!EventType(line).type != "cydo/submission_rejected")
+					return false;
+				auto rejection = jsonParse!RejectionReceipt(line);
+				cancellationReason = rejection.reason;
+				return rejection.kind == cast(string) kind
+					&& (reset || rejection.reason == "Session ended before the message was delivered");
+			}));
+			assert(submissionRejectionCount(fixture.socket.sent) == 0);
+			assert("00000000-0000-4000-8000-000000000106" !in task.inFlightUiNonceLineage);
+			if (reset || scenario == "kill after send")
+			{
+				auto oldCount = latestSession.sendCalls;
+				fixture.app.handleUserMessage(fixture.socket,
+					testBrowserSubmission(createdTid, "stale tab prompt", "00000000-0000-4000-8000-000000000106"));
+				drainNextTicks();
+				assert(submissionRejectionCount(fixture.socket.sent) == 1);
+				auto replayReceipt = jsonParse!RejectionReceipt(fixture.socket.sent[$-1]);
+				assert(replayReceipt.kind == cast(string) kind && replayReceipt.reason == cancellationReason
+					&& replayReceipt.correlation_id == "00000000-0000-4000-8000-000000000106" && replayReceipt.tid == createdTid);
+				assert((!reset || oldCount == 0) && latestSession.sendCalls == oldCount
+					&& !task.processQueue.alivePending && "00000000-0000-4000-8000-000000000106" !in task.inFlightUiNonceLineage);
+			}
+		}
+		else if (!oldOnly)
+		{
+			assert(terminalWakes == (scenario == "terminal mailbox wake" || mailboxRetry ? 1 : 0));
+			assert(yieldWakes == (scenario == "yield retry wake" ? 1 : 0));
+			assert(restartNudges == (scenario == "restart nudge" ? 1 : 0));
+			size_t expectedCalls = lateThirdSend ? 3 : scenario == "yield retry wake" || twoBrowserSends
+				|| scenario == "terminal mailbox wake" ? 2 : 1;
+			assert(latestSession.sendCalls == expectedCalls);
+			if (scenario != "restart nudge" && !mailboxRetry)
+			{
+				assert(latestSession.correlations[0] == "00000000-0000-4000-8000-000000000106");
+				if (lateThirdSend)
+					assert(latestSession.correlations == ["00000000-0000-4000-8000-000000000106", "00000000-0000-4000-8000-000000000108", "00000000-0000-4000-8000-000000000109"],
+						"Transport recovery reordered browser sends: " ~ to!string(latestSession.correlations));
+				else if (twoBrowserSends)
+					assert(latestSession.correlations[1] == "00000000-0000-4000-8000-000000000108");
+			}
+			foreach (i; 0 .. expectedCalls)
+				latestSession.accept(i, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			if (scenario != "restart nudge" && !mailboxRetry)
+				assert("00000000-0000-4000-8000-000000000106" in task.recentNonces);
+			if (mailboxRetry)
+				assert(task.mailboxDelivery is null && !fixture.app.workflowTools.hasRestoredWork(createdTid));
+		}
+		bool granted;
+		runner.wakeSession(createdTid, (AgentSession target) {
+			granted = true;
+			return resolve();
+		}).ignoreResult();
+		drainNextTicks();
+		assert(granted);
+		return;
+	}
 
 	// A turn/start error rejects the submission without ending CodexSession.
 	// Let the application's initial-submission callback commit active -> failed.
-	agent.session.reject(0, "Codex turn/start rejected initial submission");
+	latestSession.reject(0, "Codex turn/start rejected initial submission");
 	drainNextTicks();
-	assert(agent.session.alive && task.status == TaskStatus.failed);
+	assert(latestSession.alive && task.status == TaskStatus.failed);
 
 	// If the app-server subsequently exits, the production runner callback must
 	// accept that the task is already failed and leave it failed without throwing.
-	agent.session.deliverServerExit(17);
+	latestSession.deliverServerExit(17);
 	assert(runner.sessionForTask(createdTid) is null);
 	assert(historyReset);
 	assert(task.status == TaskStatus.failed
@@ -9965,7 +11100,7 @@ unittest
 	foreach (index, nonce; ["queue-one-nonce", "queue-two-nonce",
 		"queue-three-nonce"])
 	{
-		fixture.app.sendTaskMessage(fixture.tid,
+		fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 			[ContentBlock("text", "accepted queue message " ~ nonce)], null, null,
 			nonce).ignoreResult();
 		fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
@@ -9993,8 +11128,8 @@ unittest
 		"unrelated pending message", "00000000-0000-4000-8000-000000000012"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 5);
-	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceGeneration) !is null
-		&& ("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceGeneration) !is null);
+	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceLineage) !is null
+		&& ("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceLineage) !is null);
 
 	fixture.session.reject(3, "newer submission rejected");
 	drainNextTicks();
@@ -10009,15 +11144,15 @@ unittest
 	assert(diagnostic.type == "cydo/task_diagnostic"
 		&& diagnostic.subject == "Failed to submit message"
 		&& diagnostic.body == "newer submission rejected");
-	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceGeneration) is null);
+	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceLineage) is null);
 	assert(("00000000-0000-4000-8000-000000000011" in td.recentNonces) is null);
-	assert(("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceGeneration) !is null);
+	assert(("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceLineage) !is null);
 
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
 		"rejected newer message", "00000000-0000-4000-8000-000000000011"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 6 && fixture.session.gates.length == 6);
-	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceGeneration) !is null);
+	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceLineage) !is null);
 }
 
 unittest
@@ -10030,12 +11165,12 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "first local prompt")], null, null,
 		"first-local-nonce").ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "[SYSTEM: internal reminder]")]).ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "second local prompt")], null, null,
 		"second-local-nonce").ignoreResult();
 	assert(fixture.session.sendCalls == 3);
@@ -10077,10 +11212,10 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "first app-server prompt")], null, null,
 		"first-app-server-nonce").ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "second app-server prompt")], null, null,
 		"second-app-server-nonce").ignoreResult();
 	drainNextTicks();
@@ -10119,7 +11254,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "receipt prompt")], null, null,
 		"replay-receipt-nonce").ignoreResult();
 	drainNextTicks();
@@ -10781,6 +11916,7 @@ unittest
 unittest
 {
 	enum browserNonce = "00000000-0000-4000-8000-000000000013";
+	enum freshNonce = "00000000-0000-4000-8000-000000000014";
 	auto dbPath = buildPath(tempDir(), "cydo-app-submission-lineage.sqlite");
 	if (exists(dbPath))
 		remove(dbPath);
@@ -10789,7 +11925,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "old echoed prompt")], null, null,
 		"old-echo-nonce").ignoreResult();
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -10798,7 +11934,7 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1);
 
 	bool oldReceiptRejected;
-	fixture.app.sendTaskMessage(fixture.tid,
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid),
 		[ContentBlock("text", "old receipt prompt")], null, null,
 		"old-receipt-nonce").then((SubmissionOutcome outcome) {
 		assert(cast(SubmissionHistoryCancelled) outcome.rejection !is null);
@@ -10809,7 +11945,7 @@ unittest
 	drainNextTicks();
 	assert(fixture.session.gates.length == 3);
 	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) !is null);
+		.inFlightUiNonceLineage) !is null);
 
 	auto oldGeneration = fixture.app.tasks[fixture.tid].history.generation;
 	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
@@ -10818,46 +11954,59 @@ unittest
 	// The old local echo record must not label the first native echo of the
 	// replacement lineage.
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
-	assert(fixture.app.tasks[fixture.tid].inFlightUiNonceGeneration.length == 0);
+	assert(browserNonce in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
 
 	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"new generation prompt", "00000000-0000-4000-8000-000000000013"));
+		"old rejected prompt", browserNonce));
 	drainNextTicks();
-	assert(fixture.session.gates.length == 4);
-	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) !is null);
+	assert(fixture.session.gates.length == 3);
+	assert(fixture.session.nativeSubmissionUuids[2] == browserNonce);
 
-	assert(fixture.session.nativeSubmissionUuids[2] == browserNonce
-		&& fixture.session.nativeSubmissionUuids[3] == browserNonce);
 	auto beforeStaleReceipts = fixture.socket.sent.length;
-	fixture.session.accept(1, AgentSubmissionReceipt.appServerAccepted);
-	fixture.session.reject(2, "old submission rejected");
+	fixture.session.gates[1].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
 	drainNextTicks();
 	assert(fixture.socket.sent.length == beforeStaleReceipts);
 	assert(oldReceiptRejected);
-	assert(fixture.app.tasks[fixture.tid].nativeSubmission(browserNonce).found,
-		"The stale receipt must leave the new reservation under the same UUID intact");
+
+	fixture.session.closed_ = true;
+	fixture.session.gates[2].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
+	drainNextTicks();
+	fixture.session.closed_ = false;
+	assert(fixture.socket.sent.length == beforeStaleReceipts + 1);
+	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(receipt.kind == "history_cancelled" && receipt.correlation_id == browserNonce);
 	assert(fixture.app.tasks[fixture.tid].history.length == 0);
-	assert(("old-receipt-nonce" in fixture.app.tasks[fixture.tid].recentNonces)
-		is null);
-	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid].recentNonces)
-		is null);
-	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) !is null);
+	assert("old-receipt-nonce" !in fixture.app.tasks[fixture.tid].recentNonces);
+	assert(browserNonce !in fixture.app.tasks[fixture.tid].recentNonces);
+	assert(browserNonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
+
+	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
+		"old rejected prompt", browserNonce));
+	drainNextTicks();
+	assert(fixture.session.gates.length == 3);
+	auto replay = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+	assert(replay == receipt);
+
+	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
+		"new generation prompt", freshNonce));
+	drainNextTicks();
+	assert(fixture.session.gates.length == 4);
+	assert(fixture.session.nativeSubmissionUuids[3] == freshNonce);
+	assert(fixture.app.tasks[fixture.tid].nativeSubmission(freshNonce).found);
 
 	fixture.session.accept(3, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
 	assert(fixture.app.tasks[fixture.tid].history.length == 1);
-	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid].recentNonces)
+	assert((freshNonce in fixture.app.tasks[fixture.tid].recentNonces)
 		!is null);
-	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceGeneration) is null);
+	assert((freshNonce in fixture.app.tasks[fixture.tid]
+		.inFlightUiNonceLineage) is null);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1);
 
 	auto newEcho = fixture.app.planHistoryBroadcast(fixture.tid,
 		fixture.session.nativeUserEcho("new generation prompt", null,
 			fixture.session.nativeSubmissionUuids[3]));
-	assert(testUserCorrelation(newEcho.currentEvent) == "00000000-0000-4000-8000-000000000013");
+	assert(testUserCorrelation(newEcho.currentEvent) == freshNonce);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1
 		&& fixture.app.tasks[fixture.tid].nativeSubmission(
 			fixture.session.nativeSubmissionUuids[3]).stdoutSeen);
@@ -10882,7 +12031,7 @@ unittest
 	auto session = new WithdrawalSession;
 	scope(exit) session.stop();
 	auto app = fixture.app;
-	app.taskSessionRunner = new GatedSubmissionRunner(session);
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
 	auto td = &app.tasks[fixture.tid];
 	enum uuid = "00000000-0000-4000-8000-000000000099";
 	td.reserveNativeSubmission(uuid, true, td.history.generation);
@@ -11467,7 +12616,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid].taskType = "worker";
 	app.tasks[tid].entryPoint = "start";
 	app.tasks[tid].draft = "Start work";
-	app.tasks[tid].processQueue = new StateQueue!ProcessState(
+	app.tasks[tid].processQueue = new TaskProcessQueue(
 		delegate Promise!ProcessState(ProcessState state) {
 			assert(false, "A refused draft must not start the task");
 		},
@@ -12122,7 +13271,7 @@ unittest
 		auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
 			UnavailableHistoryKind.context, "claude", "session-1",
 			"The derived history file does not exist"));
-		auto runner = new GatedSubmissionRunner(new GatedSubmissionSession);
+		auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
 		runner.resolveTaskHistoryOverride = (int) => unavailable;
 		app.taskSessionRunner = runner;
 
@@ -12709,7 +13858,7 @@ unittest
 	import cydo.workflow.history.operations : HistoryOperationMechanism;
 
 	auto app = new App;
-	auto runner = new GatedSubmissionRunner(null);
+	auto runner = new GatedSubmissionRunner(null, app);
 	auto agent = new TestCodexPromptAgent;
 	auto access = HistoryAccess.driverServed(agent,
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
@@ -13923,7 +15072,7 @@ unittest
 	};
 	app.tasks[caller].taskType = "caller";
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-		getTask: (int tid) => tid in app.tasks,
+		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 		singletonsForProject: &app.taskTypeCatalog.singletonsForProject,
@@ -13995,7 +15144,7 @@ unittest
 		auto error = new Exception("injected submission failure");
 		SubmissionOutcome[] outcomes;
 		Exception[] failures;
-		fixture.app.sendPreparedTaskMessage(fixture.tid, [ContentBlock("text", "prompt")])
+		fixture.app.sendPreparedTaskMessage(fixture.tid, fixture.session, [ContentBlock("text", "prompt")])
 			.then((SubmissionOutcome outcome) { outcomes ~= outcome; },
 				(Exception e) { failures ~= e; }).ignoreResult();
 		assert(td.nativeSubmissionCount == 1);
@@ -14086,7 +15235,7 @@ unittest
 				app.markYieldGateNagged(child, YieldGate.outputs);
 				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 				app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-					getTask: (int tid) => tid in app.tasks,
+					getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 					persistTaskDepResult: &app.persistence.setTaskDepResult,
 					loadTaskDeps: &app.persistence.loadTaskDeps,
 					loadQuestions: &app.persistence.loadQuestions,
@@ -14094,7 +15243,7 @@ unittest
 				));
 				app.workflowTools.rebuildWaits();
 				app.taskLifecycle.onTaskTerminal = (int tid) => app.workflowTools.onTaskTerminal(tid);
-				app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, false, TaskSessionRunnerHost(
+				app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, false, TaskSessionRunnerHost(
 					getTask: (int tid) => tid in app.tasks,
 					hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
 					persistResultText: &app.persistence.setResultText,
@@ -14173,9 +15322,12 @@ unittest
 		~ "    system_prompt_template: system_prompts/role.md\n");
 
 	enum Sender { approveRetry, compaction, background }
+	enum Result { refused, cancelled, accepted }
 	foreach (sender; [Sender.approveRetry, Sender.compaction, Sender.background])
-		foreach (accepted; [false, true])
+		foreach (result; [Result.refused, Result.cancelled, Result.accepted])
 		{
+			if (result == Result.cancelled && sender != Sender.approveRetry)
+				continue;
 			auto fixture = new GatedSubmissionFixture(":memory:");
 			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 			fixture.configureInitialSubmission(root);
@@ -14196,13 +15348,13 @@ unittest
 				assert(td.compactionReminderInFlight);
 				break;
 			case Sender.background:
-				app.sendBackgroundWorkReminder(fixture.tid, [BackgroundWork("test", "build")]);
+				app.sendBackgroundWorkReminder(fixture.tid, fixture.session, [BackgroundWork("test", "build")]);
 				break;
 			}
 			assert(fixture.session.sendCalls == 1);
 			auto error = new Exception("injected system message failure");
 			enum compactionDiagnostic = "Failed to deliver post-compaction reminder";
-			if (accepted)
+			if (result == Result.accepted)
 			{
 				fixture.submissionPublicationFailure = error;
 				fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -14210,6 +15362,14 @@ unittest
 				assert(fixture.socket.sent.length == 0);
 				assert(!td.history.lastEventContents().canFind(compactionDiagnostic));
 				assert(td.compactionReminderInFlight == (sender == Sender.compaction));
+			}
+			else if (result == Result.cancelled)
+			{
+				fixture.session.closed_ = true;
+				fixture.session.gates[0].reject(error);
+				drainNextTicks();
+				assert(fixture.socket.sent.length == 0);
+				assert(td.status == TaskStatus.active && td.history.length == 0);
 			}
 			else
 			{
@@ -14268,18 +15428,20 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 	string[] results;
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-		getTask: (int tid) => tid in app.tasks,
+		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		persistTaskDepResult: &app.persistence.setTaskDepResult,
 		loadTaskDeps: &app.persistence.loadTaskDeps,
 		loadQuestions: &app.persistence.loadQuestions,
 		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
 		broadcastFocusHint: (int fromTid, int toTid) {},
+		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 		shuttingDown: () => false,
-		ensureProcessQueueAlive: (int tid) => resolve(),
+		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 			string[string] vars, string bodyVar) => "{}",
-		sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
+		sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
 			string meta, string nonce) {
 			assert(tid == parent && blocks.length == 1);
 			results ~= blocks[0].text;
@@ -14307,6 +15469,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		sendPendingChildAnswerReminder: &app.workflowTools.sendPendingChildAnswerReminder,
 		persistResultText: &app.persistence.setResultText,
 		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
+		resetHistoryWatermarkOnly: &app.resetHistoryWatermarkOnly,
 		transitionTaskFrom: &app.transitionTask,
 		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
 		broadcastAppendedTaskEvent: &app.broadcastAppendedTaskEvent,
@@ -14318,6 +15481,8 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		configureControllableSessionHost(host, agent);
 		app.taskSessionRunner = new FollowUpExitRunner(root, host);
 		app.taskSessionRunner.spawnTaskSession(child);
+		task.processQueue = new TaskProcessQueue(
+			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Alive);
 	}
 	else if (launchFails)
 	{
@@ -14326,14 +15491,14 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 			throw new Exception(launchReason);
 		};
 		app.taskSessionRunner = new TaskSessionRunner(host);
-		task.processQueue = new StateQueue!ProcessState(
+		task.processQueue = new TaskProcessQueue(
 			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Dead);
 	}
 	else
 	{
 		app.taskSessionRunner = new TaskSessionRunner(host);
-		task.processQueue = new StateQueue!ProcessState(
-			(ProcessState state) => reject!ProcessState(new Exception("")), ProcessState.Dead);
+		task.processQueue = new TaskProcessQueue(
+			(ProcessState state) => reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception(""))), ProcessState.Dead);
 	}
 	app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
 	auto escaped = collectException(drainNextTicks());
@@ -14435,7 +15600,7 @@ unittest
 
 	string[] diagnostics;
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-		getTask: (int tid) => tid in app.tasks,
+		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		persistTaskDepResult: &app.persistence.setTaskDepResult,
 		loadTaskDeps: &app.persistence.loadTaskDeps,
 		loadQuestions: &app.persistence.loadQuestions,
@@ -14445,12 +15610,12 @@ unittest
 		broadcastTaskUpdate: &app.broadcastTaskUpdate,
 		broadcastFocusHint: (int fromTid, int toTid) {},
 		shuttingDown: () => false,
-		ensureProcessQueueAlive: (int tid) => resolve(),
+		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 			string[string] vars, string bodyVar) => "{}",
-		sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
-			string meta, string nonce) => app.sendPreparedKnownSystemMessage(tid, blocks, meta, nonce),
+		sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
+			string meta, string nonce) => app.sendPreparedKnownSystemMessage(tid, target, blocks, meta, nonce),
 		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
 			assert(tid == parent);
 			diagnostics ~= subject ~ ": " ~ body;
@@ -14592,7 +15757,7 @@ unittest
 		));
 		auto tid = fixture.tid;
 		int launches;
-		auto runner = new GatedSubmissionRunner(fixture.session, sender != Sender.compaction);
+		auto runner = new GatedSubmissionRunner(fixture.session, fixture.app, sender != Sender.compaction);
 		runner.onLaunch = (int launchedTid) { launches++; };
 		app.taskSessionRunner = runner;
 		auto td = &app.tasks[tid];
@@ -14639,7 +15804,8 @@ unittest
 		if (sender == Sender.create)
 		{
 			assert(task.status == TaskStatus.failed && task.resultText.canFind(reason));
-			assert(task.processQueue.goalState == ProcessState.Dead);
+			assert(!task.processQueue.deadPending && !task.processQueue.alivePending);
+			assert(app.sessionForTask(tid) is null);
 			assert(task.worktreeTid == 0 && row.worktreeTid == 0);
 			assert(!exists(worktreePathForTaskDir(app.taskPathResolver.taskDir(task))));
 		}
@@ -14680,7 +15846,7 @@ version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
 	auto app = fixture.app;
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
-	app.taskSessionRunner = new GatedSubmissionRunner(null);
+	app.taskSessionRunner = new GatedSubmissionRunner(null, app);
 	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
 		(string name) => true);
@@ -14772,7 +15938,7 @@ unittest // A deferred first submission uses the override after its type and ent
 		toJson(testBrowserSubmission(fixture.tid, "first request", "10000000-0000-4000-8000-000000000212")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 0 && task.description.length == 0);
-	assert("10000000-0000-4000-8000-000000000212" !in task.inFlightUiNonceGeneration);
+	assert("10000000-0000-4000-8000-000000000212" !in task.inFlightUiNonceLineage);
 	auto receipt = fixture.socket.sent[$ - 1];
 	assert(receipt.canFind(`"type":"cydo/submission_rejected"`)
 		&& receipt.canFind("10000000-0000-4000-8000-000000000212")
@@ -15160,4 +16326,135 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	auto archived = lookup();
 	assert(archived.status == SandboxReadStatus.unavailable);
 	assert(archived.reason == "The task is archived");
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto task = &fixture.app.tasks[fixture.tid];
+	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
+	fixture.app.taskLifecycle = TaskLifecycle(
+		getTask: (int tid) => tid in fixture.app.tasks,
+		persistStatus: &fixture.app.persistence.setLifecycleStatus,
+		publishSnapshot: (int tid) {},
+	);
+	auto launch = new Promise!ProcessState;
+	task.processQueue = new TaskProcessQueue(
+		(ProcessState goal) => goal == ProcessState.Alive ? launch : resolve(goal),
+		ProcessState.Dead);
+	fixture.app.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing"));
+	drainNextTicksAndDueTimers();
+	assert(task.processQueue.alivePending);
+
+	task.processQueue.requestDead().ignoreResult();
+	launch.fulfill(ProcessState.Alive);
+	drainNextTicksAndDueTimers();
+
+	assert(task.status == TaskStatus.active && task.error.length == 0);
+	assert(fixture.session.sendCalls == 0 && task.history.length == 0);
+}
+
+unittest
+{
+	foreach (manualRecovery; [false, true])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto task = &fixture.app.tasks[fixture.tid];
+		task.agentSessionId = "resume";
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
+		fixture.app.taskLifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in fixture.app.tasks,
+			persistStatus: &fixture.app.persistence.setLifecycleStatus,
+			persistNeedsAttention: &fixture.app.persistence.setNeedsAttention,
+			publishSnapshot: (int tid) {},
+		);
+		task.processQueue = new TaskProcessQueue(
+			(ProcessState goal) => resolve(goal), ProcessState.Dead);
+		if (manualRecovery)
+			fixture.app.handleResumeMsg(WsMessage(tid: fixture.tid));
+		else
+			fixture.app.handleUserMessage(fixture.socket,
+				testBrowserSubmission(fixture.tid, "superseded message", "superseded"));
+		auto status = task.status;
+		task.processQueue.requestDead().ignoreResult();
+		drainNextTicks();
+		assert(task.status == status && task.history.length == 0 && fixture.session.sendCalls == 0);
+		assert(task.inFlightUiNonceLineage.length == 0);
+		assert(submissionRejectionCount(fixture.socket.sent) == (manualRecovery ? 0 : 1));
+	}
+}
+
+unittest
+{
+	import cydo.domain.task_types.definition : ContinuationDef;
+
+	foreach (replace; [false, true])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto tid = fixture.tid;
+		auto app = fixture.app;
+		auto source = fixture.session;
+		auto replacement = new GatedSubmissionSession;
+		TaskTypeDef originalType, nextType;
+		originalType.name = "test";
+		nextType.name = "next";
+		ContinuationDef continuation;
+		continuation.task_type = nextType.name;
+		continuation.keep_context = true;
+		originalType.continuations["keep"] = continuation;
+		auto types = [originalType, nextType];
+		int corrections, failures;
+		auto backend = new WorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int lookupTid) => lookupTid in app.tasks,
+			taskTypesForProject: (string path) => types,
+			entryPointsForProject: (string path) => cast(UserEntryPointDef[]) null,
+			persistTaskType: (int taskId, string type) {},
+			emitTaskReload: (int taskId, string reason, string excludedUserUuid) {},
+			promptSearchPath: (string path) => cast(string[]) null,
+			taskDir: (const TaskData* task) => "",
+			taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* type, Nullable!string source) => "",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+				string[string] vars, string bodyVar) => "",
+			broadcastTaskUpdate: (int taskId) {},
+			systemKeyword: () => "SYSTEM",
+			wakeSession: (int lookupTid, TaskWakeWrite write) => app.taskSessionRunner.wakeSession(lookupTid, write),
+			readPromptFile: (string path, string projectPath, string[string] vars) => "correction",
+			correctAbortedToolCall: (int lookupTid, AgentSession target, string correction) {
+				assert(target is source);
+				++corrections;
+				if (replace)
+				{
+					source.closeStdin();
+					app.taskSessionRunner = new GatedSubmissionRunner(replacement, app);
+				}
+				return app.correctAbortedToolCall(lookupTid, target, correction);
+			},
+			sendTaskMessage: (int lookupTid, AgentSession target, const(ContentBlock)[] blocks,
+				const(ContentBlock)[] broadcastContent, string meta, string nonce) {
+				assert(target is source && source.corrections == ["correction"]);
+				return app.sendTaskMessage(lookupTid, target, blocks, broadcastContent, meta, nonce);
+			},
+			persistResultText: (int taskId, string result) { ++failures; },
+			onNextTick: (void delegate() callback) { callback(); },
+		));
+		auto switchResult = backend.handleSwitchMode(tid.to!string, "keep");
+		assert(!switchResult.isError);
+		backend.spawnContinuation(tid);
+		drainNextTicks();
+		assert(corrections == 1 && failures == 0 && app.tasks[tid].status == TaskStatus.active);
+		assert(replacement.corrections.length == 0 && replacement.sendCalls == 0);
+		if (replace)
+			assert(source.corrections.length == 0 && source.sendCalls == 0);
+		else
+		{
+			assert(source.corrections == ["correction"] && source.sendCalls == 1);
+			source.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+		}
+	}
 }

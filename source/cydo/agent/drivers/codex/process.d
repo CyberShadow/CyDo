@@ -101,7 +101,7 @@ class AppServerProcess
 	private void installDispatcher()
 	{
 		// Dispatcher for incoming notifications/requests from Codex.
-		auto owner = CodexServerOwner(&sessionForThread, &allSessions, &onLoginCompleted);
+		auto owner = CodexServerOwner(&sessionForThread, &allSessions, &onLoginCompleted, () => inputClosed);
 		auto router = new CodexServerRouter(owner);
 		serverDispatcher = jsonRpcDispatcher!ICodexServer(router);
 		codec.handleRequest = &handleServerRequest;
@@ -263,6 +263,7 @@ class AppServerProcess
 	}
 
 	@property bool dead() const { return state_ >= State.retiring; }
+	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 
 	/// Evict the retiring server and cancel its startup if it was queued.
 	package void delegate() onShutdown_;

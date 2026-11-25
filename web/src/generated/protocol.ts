@@ -6,7 +6,7 @@ export type ContextOwnerKind = "message" | "tool";
 
 export type ContextRecordKind = "model_context" | "bookkeeping";
 
-export type BrowserSubmissionRejectionKind = "validation" | "invalid_message_nonce" | "task_unavailable" | "task_archiving" | "native_undo_refused" | "history_cancelled" | "delivery_failed" | "attachment_rejected";
+export type BrowserSubmissionRejectionKind = "validation" | "invalid_message_nonce" | "task_unavailable" | "task_archiving" | "native_undo_refused" | "history_cancelled" | "delivery_failed" | "attachment_rejected" | "session_ended";
 
 export type ItemDenier = "classifier" | "settingsRule" | "backgroundAgent";
 
@@ -594,4 +594,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "250cbd5669956070";
+export const PROTOCOL_FINGERPRINT = "3a2f9001eabfae7b";

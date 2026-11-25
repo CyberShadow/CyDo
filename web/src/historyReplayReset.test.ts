@@ -229,7 +229,6 @@ describe("history replay reset", () => {
 
     expect(preReloadDrafts).toEqual([
       { text: "unreplayed input", identities: [] },
-      { text: "optimistic input", identities: ["nonce-1"] },
     ]);
     expect(reset.messages).toEqual([before.messages[1]]);
     expect(
@@ -411,7 +410,7 @@ describe("history replay reset", () => {
             {
               ...user("pending", "undelivered draft"),
               nonce: "send-1",
-              ackState: 4 as const,
+              ackState: 3 as const,
             },
           ],
         };

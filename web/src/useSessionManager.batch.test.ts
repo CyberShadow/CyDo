@@ -65,7 +65,8 @@ vi.mock("./connection", () => ({
   },
 }));
 
-vi.mock("./outbox", () => ({
+vi.mock("./outbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./outbox")>()),
   outbox: {
     all: () => [],
     byTid: () => [],

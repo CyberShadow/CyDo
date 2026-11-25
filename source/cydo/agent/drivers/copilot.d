@@ -11,7 +11,7 @@ import std.typecons : Nullable;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
-import ae.utils.promise : Promise, resolve;
+import ae.utils.promise : Promise, reject, resolve;
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.agent.session_output : SessionOutput;
 
@@ -1083,7 +1083,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private string startupFailure_;
 	private bool turnInProgress;
 	private bool replayMode; // true during session.resume replay
-	private bool gracefulShutdown_; // true after closeStdin() — handleExit reports 0
+	private bool closing_; // true after closeStdin() — handleExit reports 0
 	private bool forcedStop_;       // true after stop() — handleExit always reports 1
 	// Tool dispatch is unordered by contract, like the MCP side channel.
 	private ToolDispatchFn toolDispatch_;
@@ -1141,6 +1141,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		bool settled;
 		bool nativeEchoSeen;
 		SessionOutput.Barrier echoBarrier;
+		bool cancelled;
 
 		this(const(ContentBlock)[] content, string text, string correlationId,
 			bool isContextBootstrap)
@@ -1248,20 +1249,24 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void fulfillSubmission(PendingMessage submission)
 	{
-		assert(!submission.settled,
-			"Copilot submission settled more than once");
+		if (submission.settled)
+			return;
 		submission.settled = true;
 		submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
 		output_.commit(submission.echoBarrier);
 	}
 
-	private void rejectUnsettledMessages(Exception error)
+	private void rejectQueuedMessages(Exception error)
 	{
 		auto queued = pendingMessages;
 		pendingMessages = null;
 		foreach (submission; queued)
 			rejectSubmission(submission, error);
+	}
 
+	private void rejectUnsettledMessages(Exception error)
+	{
+		rejectQueuedMessages(error);
 		auto inFlight = inFlightMessages;
 		inFlightMessages = null;
 		expectedUserMessages = null;
@@ -1292,7 +1297,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void drainReady()
 	{
-		if (!alive || !sessionReady_ || turnInProgress
+		if (inputClosed || !sessionReady_ || turnInProgress
 			|| pendingMessages.length == 0)
 			return;
 		auto submission = pendingMessages[0];
@@ -1321,7 +1326,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 				.then((JsonRpcResponse response) {
 					if (response.isError && submission.nativeEchoSeen)
 						assert(false, "Copilot rejected a submission it already echoed");
-					if (submission.settled)
+					if (!alive_)
 						return;
 					removeInFlightMessage(submission);
 					if (response.isError)
@@ -1335,14 +1340,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 					}
 					fulfillSubmission(submission);
 				}, (Exception e) {
-					if (submission.settled)
+					// Transport retirement leaves written submissions to confirmed exit.
+					if (server.dead || !alive_)
 						return;
 					removeInFlightMessage(submission);
-					if (submission.nativeEchoSeen)
-					{
-						fulfillSubmission(submission);
-						return;
-					}
 					removeExpectedUserMessage(submission);
 					resetRejectedSubmission();
 					rejectSubmission(submission, e);
@@ -1367,6 +1368,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)
 	{
+		if (inputClosed)
+			return reject!AgentSubmissionReceipt(new Exception(
+				closing_ ? "Copilot session input is closed" : "Copilot session is no longer alive"));
+
 		// Extract text (only text blocks supported; throw on others).
 		string text;
 		foreach (ref b; content)
@@ -1377,12 +1382,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 		auto submission = new PendingMessage(content, text, correlationId,
 			isContextBootstrap);
-		if (!alive)
-		{
-			submission.promise.reject(new Exception(
-				"Copilot session is no longer alive"));
-			return submission.promise;
-		}
 
 		pendingMessages ~= submission;
 		drainPendingMessages();
@@ -1391,19 +1390,31 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	void invalidatePendingSubmittedMessages()
 	{
-		if (!alive)
+		if (!alive_)
 			return;
-		// An in-flight submission with a native echo settles as accepted.
-		// Undo then removes it like any other later message.
-		rejectUnsettledMessages(new SubmissionHistoryCancelled(
-			"Copilot message submission was invalidated"));
+		auto error = new SubmissionHistoryCancelled("Copilot message submission was invalidated");
+		rejectQueuedMessages(error);
+		foreach (submission; expectedUserMessages)
+		{
+			submission.cancelled = true;
+			rejectSubmission(submission, error);
+		}
+		foreach (submission; inFlightMessages)
+			if (submission.nativeEchoSeen && !submission.settled)
+				fulfillSubmission(submission);
 	}
 
 	@property bool supportsImages() const { return false; }
 
 	void interrupt()
 	{
-		if (!alive || sessionId.length == 0)
+		if (!inputClosed)
+			abortTurn();
+	}
+
+	private void abortTurn()
+	{
+		if (server.inputClosed || sessionId.length == 0)
 			return;
 		SessionIdParams abortP;
 		abortP.sessionId = sessionId;
@@ -1425,24 +1436,22 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		if (!alive)
 			return;
-		rejectUnsettledMessages(new Exception(
+		rejectQueuedMessages(new Exception(
 			"Copilot session closed before accepting message submission"));
 		interrupt();
-		alive_ = false;
 		forcedStop_ = true;
 		server.shutdown();
 	}
 
 	void closeStdin()
 	{
-		if (!alive)
+		if (!alive || closing_)
 			return;
-		rejectUnsettledMessages(new Exception(
+		closing_ = true;
+		scope (exit) server.shutdown();
+		rejectQueuedMessages(new Exception(
 			"Copilot session closed before accepting message submission"));
-		interrupt();
-		alive_ = false;
-		gracefulShutdown_ = true;
-		server.shutdown();
+		abortTurn();
 	}
 
 	void killAfterTimeout(Duration timeout) {} // no-op: server.shutdown handles graceful exit
@@ -1484,7 +1493,11 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
-	@property bool alive() { return alive_ && (server is null || !server.dead); }
+	@property bool inputClosed()
+	{
+		return !alive_ || closing_ || (server !is null && server.inputClosed);
+	}
+	@property bool alive() { return alive_ && (closing_ || server is null || !server.dead); }
 
 	// ----- SdkSessionHandler interface -----
 
@@ -1581,6 +1594,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params)
 	{
+		if (inputClosed)
+			return resolve(SdkToolCallResult(SdkToolResult("agent input is closed", "failure")));
 		if (toolDispatch_ is null)
 			return resolve(SdkToolCallResult(SdkToolResult(
 				"Tool dispatch not configured", "failure")));
@@ -1599,19 +1614,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			result.fulfill(SdkToolCallResult(SdkToolResult(
 				reply.text, reply.isError ? "failure" : "success")));
 			onNextTick(socketManager, {
-				// Snapshot liveness on the post-reply tick, before later exit I/O.
-				const failed = !alive_ || server.dead;
-				auto callback = onToolResultDelivered_;
-				auto callerTid = to!string(tid);
-				output_.afterHeld(() {
-					if (failed && reply.settleDelivery !is null)
-					{
-						reply.settleDelivery(false);
-						reply.settleDelivery = null;
-					}
-					if (callback)
-						callback(callerTid, reply);
-				});
+				// Snapshot delivery before later exit I/O can change liveness.
+				const delivered = !inputClosed;
+				if (!delivered && onToolResultDeliveryFailed_ is null && reply.settleDelivery !is null)
+					output_.afterHeld(() { reply.settleDelivery(false); });
+				else
+					notifyDelivered(delivered, reply);
 			});
 		}
 		enforce(params.toolCallId.length, "Copilot tool.call is missing toolCallId");
@@ -1645,7 +1653,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		import std.algorithm : startsWith;
 
-		if (toolDispatch_ is null)
+		if (inputClosed || toolDispatch_ is null)
 			return;
 
 		@JSONPartial static struct ExtToolReq
@@ -1691,7 +1699,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			extResEv.content = JSONFragment(toJson(mcpResult.text));
 			emitEvent(toJson(extResEv), rawJson);
 
-			if (!alive_ || server.dead)
+			if (inputClosed)
 			{
 				notifyDelivered(false, mcpResult);
 				return;
@@ -1735,7 +1743,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		if (req.resolvedByHook)
 			return;
 
-		if (!alive_ || server.dead) return;
+		if (inputClosed) return;
 		HandlePermissionRequestParams prp;
 		prp.sessionId = sessionId;
 		prp.requestId = req.requestId;
@@ -1776,7 +1784,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		startupFailure_ = error.msg;
 		// Queued submissions cannot reach the wire after setup fails.
-		rejectUnsettledMessages(error);
+		rejectQueuedMessages(error);
 	}
 
 	void handleStartupFailure(Exception error)
@@ -1804,7 +1812,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			return;
 		auto cb = exitHandler_;
 		exitHandler_ = null;
-		int code = gracefulShutdown_ ? 0 : (forcedStop_ ? 1 : status);
+		int code = forcedStop_ ? 1 : (closing_ ? 0 : status);
 		output_.afterHeld(() { cb(code); });
 	}
 
@@ -2014,6 +2022,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		auto submission = expectedUserMessages[0];
 		assert(message.content == submission.text,
 			"Copilot user.message content differs from its originating send");
+		if (submission.cancelled)
+		{
+			expectedUserMessages = expectedUserMessages[1 .. $];
+			matchedUserEchoIds[eventId] = true;
+			return;
+		}
 		ContentBlock content;
 		content.type = "text";
 		content.text = message.content;
@@ -2245,6 +2259,8 @@ private final class OneShotCopilotSession : SdkSessionHandler
 				break;
 		}
 	}
+
+	@property bool inputClosed() { return settled_; }
 
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params)
 	{
@@ -2594,6 +2610,9 @@ unittest
 			delivered++;
 		};
 		session.onToolResultDeliveryFailed_ = (string tid, McpResult reply) {
+			assert(tid == "7" && reply.isError == toolError);
+			if (reply.settleDelivery !is null)
+				reply.settleDelivery(false);
 			failed++;
 		};
 		SdkToolCallRequest request;
@@ -2609,7 +2628,7 @@ unittest
 			dispatch.fulfill(McpResult("mailbox event", false, JSONFragment.init,
 				(bool accepted) { assert(!accepted); settlements++; }));
 		drainNextTicksAndDueTimers();
-		assert(delivered == 1 && failed == 0);
+		assert(delivered == 0 && failed == 1);
 		assert(settlements == (toolError ? 0 : 1));
 	}
 
@@ -2790,6 +2809,7 @@ unittest
 		auto session = new CopilotSession(server, 3, "lifecycle-" ~ label,
 			"test-model", "/test/workdir");
 		session.onSessionStarted("test-model", "/test/workdir");
+		server.registerSession("lifecycle-" ~ label, session);
 
 		auto inFlight = new TestCopilotSubmissionOutcome(
 			session.sendMessage([ContentBlock("text", label ~ " in flight")],
@@ -2807,9 +2827,14 @@ unittest
 		assertRejectedOnce(inFlight);
 		assertRejectedOnce(queued);
 		assert(session.alive_ == remainsAlive);
-		assert(session.expectedUserMessages.length == 0
+		assert(session.expectedUserMessages.length == (remainsAlive ? 1 : 0)
 			&& session.pendingMessages.length == 0);
 
+		if (remainsAlive)
+		{
+			session.onOutput = (TranslatedEvent) { assert(false, "invalidated echo was published"); };
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"echo","timestamp":"2026-01-01T00:00:00Z","type":"user.message","data":{"content":"invalidation in flight"}}}}`);
+		}
 		connection.respond(captured,
 			acceptedResponse(`{"messageId":"late-` ~ label ~ `"}`));
 		drainNextTicksAndDueTimers();
@@ -2819,6 +2844,26 @@ unittest
 			&& session.pendingMessages.length == 0);
 		assert(connection.sentMessages.length == 0,
 			"late response drained or resurrected a submission");
+
+		if (remainsAlive)
+		{
+			session.onOutput = null;
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"idle","timestamp":"2026-01-01T00:00:00Z","type":"session.idle","data":{}}}}`);
+			auto successor = new TestCopilotSubmissionOutcome(
+				session.sendMessage([ContentBlock("text", "successor")]));
+			auto request = connection.takeRequest("session.send");
+			string[] echoes;
+			session.onOutput = (TranslatedEvent event) {
+				auto item = jsonParse!ItemStartedEvent(event.translated);
+				echoes ~= item.content[0].text;
+			};
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"lifecycle-invalidation","event":{"id":"successor","timestamp":"2026-01-01T00:00:00Z","type":"user.message","data":{"content":"successor"}}}}`);
+			connection.respond(request, acceptedResponse(`{"messageId":"successor"}`));
+			drainNextTicksAndDueTimers();
+			assertAcceptedOnce(successor);
+			assertRejectedOnce(inFlight);
+			assert(echoes == ["successor"]);
+		}
 	}
 
 	exerciseLifecycleLoss("invalidation",
@@ -2843,7 +2888,7 @@ unittest
 		void delegate(CopilotSession) closeOwner, int expectedExitStatus)
 	{
 		auto connection = new TestCopilotConnection;
-		auto server = makeTestSdkProcess(connection);
+		auto server = makeTestSdkProcess(connection, false, false);
 		auto sessionId = "close-" ~ label;
 		auto session = new CopilotSession(server, 4, sessionId,
 			"test-model", "/test/workdir");
@@ -2861,22 +2906,28 @@ unittest
 				label ~ "-queued"));
 
 		closeOwner(session);
+		if (label == "stdin")
+			assert(session.alive && exitStatuses.length == 0);
+		auto afterClose = new TestCopilotSubmissionOutcome(
+			session.sendMessage([ContentBlock("text", "too late")]));
 		closeOwner(session);
 		auto abortRequest = connection.takeRequest("session.abort");
 		auto abortParams = jsonParse!SessionIdParams(toJson(abortRequest.params));
 		assert(abortParams.sessionId == sessionId);
 		assert(connection.sentMessages.length == 0);
 		drainNextTicksAndDueTimers();
-		assertRejectedOnce(inFlight);
+		assertPending(inFlight);
 		assertRejectedOnce(queued);
-		assert(exitStatuses == [expectedExitStatus]);
-		assert(server.dead && !session.alive);
+		assertRejectedOnce(afterClose);
+		assert(exitStatuses.length == 0 && server.dead);
 
 		connection.respond(captured,
 			acceptedResponse(`{"messageId":"late-close"}`));
+		server.confirmedExit(0);
 		drainNextTicksAndDueTimers();
-		assertRejectedOnce(inFlight);
+		assertAcceptedOnce(inFlight);
 		assertRejectedOnce(queued);
+		assert(exitStatuses == [expectedExitStatus] && !session.alive);
 		assert(connection.sentMessages.length == 0);
 	}
 
@@ -2884,6 +2935,30 @@ unittest
 		(CopilotSession session) { session.closeStdin(); }, 0);
 	exerciseCloseOwner("stop",
 		(CopilotSession session) { session.stop(); }, 1);
+
+	foreach (killAfterClose; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection);
+		auto session = new CopilotSession(server, 7, "close-then-stop",
+			"test-model", "/test/workdir");
+		server.registerSession("close-then-stop", session);
+		session.onSessionStarted("test-model", "/test/workdir");
+		int[] statuses;
+		session.onExit = (int status) { statuses ~= status; };
+
+		session.closeStdin();
+		assert(session.alive && session.inputClosed && statuses.length == 0);
+		if (killAfterClose)
+		{
+			session.stop();
+			assert(session.forcedStop_);
+		}
+		server.confirmedExit(143);
+		drainNextTicksAndDueTimers();
+		assert(statuses == [killAfterClose ? 1 : 0],
+			"Copilot lost the forced-stop outcome after graceful close: " ~ to!string(statuses));
+	}
 
 	// Ping rejection exercises SdkProcess.failStartup and the registered
 	// session callback, including a message queued before SDK readiness.
@@ -3198,6 +3273,25 @@ unittest
 		&& session.expectedUserMessages.length == 0);
 }
 
+version (unittest) package(cydo) CopilotSession makeCopilotSubmissionSessionForTest(
+	int tid, out void delegate() echo, out void delegate() reply)
+{
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	auto session = new CopilotSession(server, tid, "shrink", "model", "/work");
+	server.registerSession("shrink", session);
+	session.onSessionStarted("model", "/work");
+	echo = {
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"shrink","event":{"id":"native","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
+	};
+	reply = {
+		JsonRpcResponse response;
+		response.result = jsonParse!(typeof(response.result))("{}");
+		connection.respond(connection.takeRequest("session.send"), response);
+	};
+	return session;
+}
+
 version (unittest) private final class TestCopilotEchoOrder
 {
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
@@ -3264,9 +3358,9 @@ version (unittest) private final class TestCopilotEchoOrder
 		return response;
 	}
 
-	void submit(string prompt)
+	void submit(string prompt, string nonce = null)
 	{
-		session.sendMessage([ContentBlock("text", prompt)], prompt)
+		session.sendMessage([ContentBlock("text", prompt)], nonce.length ? nonce : prompt)
 			.then((AgentSubmissionReceipt) { order ~= "accepted " ~ prompt; },
 				(Exception error) { rejections ~= error.msg; }).ignoreResult();
 	}
@@ -3652,8 +3746,76 @@ unittest // A sink installed before release receives the entire held batch.
 	assert(test.order == ["accepted", "echo", "Answer"], toJson(test.order));
 }
 
+@("Copilot Undo accepts an echo held before its send reply and removes it from replay")
+unittest
+{
+	import std.file : mkdir, readText, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.workflow.history.jsonl_store : truncateJsonl;
+
+	auto test = new TestCopilotEchoOrder;
+	test.echo();
+	assert(test.order.length == 0 && test.rejections.length == 0);
+	test.session.invalidatePendingSubmittedMessages();
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message"] && test.rejections.length == 0);
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message"] && test.rejections.length == 0);
+	assert(test.session.inFlightMessages.length == 0);
+
+	auto root = buildPath(tempDir(), "cydo-copilot-echo-undo-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto path = buildPath(root, "events.jsonl");
+	enum retained = `{"type":"user.message","id":"first","data":{"content":"retained"}}`;
+	enum removed = `{"type":"user.message","id":"native","data":{"content":"prompt"}}`;
+	auto agent = new CopilotAgent;
+	assert(CopilotAgent.translateHistoryLine(removed, 2).length == 1);
+	write(path, retained ~ "\n" ~ removed ~ "\n");
+	assert(truncateJsonl(path, "native", &agent.forkIdMatchesLine,
+		&agent.historyLinesDependentOn, true) == 1);
+	auto replayed = CopilotAgent.translateHistoryLine(readText(path), 1);
+	assert(replayed.length == 1);
+	assert(jsonParse!ItemStartedEvent(replayed[0].translated).uuid == "first");
+}
+
+@("Copilot RPC errors release cancelled expectations")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (prompt; ["prompt", "successor"])
+	{
+		auto test = new TestCopilotEchoOrder;
+		test.session.invalidatePendingSubmittedMessages();
+		drainNextTicks();
+		assert(test.rejections == ["Copilot message submission was invalidated"]);
+		test.reject();
+		drainNextTicks();
+		assert(test.session.inFlightMessages.length == 0);
+		assert(test.order.length == 0 && test.session.expectedUserMessages.length == 0);
+
+		string[] echoes;
+		test.session.onOutput = (TranslatedEvent event) {
+			auto head = translatedEventHead(event.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+				echoes ~= translatedEventAs!ItemStartedEvent(event.translated).correlation_id;
+		};
+		test.submit(prompt, "successor");
+		auto request = test.connection.takeRequest("session.send");
+		test.connection.respond(request, test.success());
+		drainNextTicks();
+		test.event("user.message", "successor", `{"content":` ~ toJson(prompt) ~ `}`);
+		assert(echoes == ["successor"] && test.order == ["accepted " ~ prompt]);
+		assert(test.rejections == ["Copilot message submission was invalidated"]);
+	}
+}
+
 // Test confirmed exit with a pending RPC independently of connection loss.
-// With EOF first, the RPC continuation can settle before the owner exits.
+// EOF keeps written submissions and any held output pending until confirmed exit.
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
@@ -3673,10 +3835,8 @@ unittest
 		{
 			test.connection.disconnect("submission EOF", DisconnectType.graceful);
 			drainNextTicks();
-			assert(test.order == (echoed ? accepted : null), toJson(test.order));
-			if (!echoed)
-				assert(test.rejections == ["JSON-RPC connection closed: submission EOF"],
-					toJson(test.rejections));
+			assert(test.order.length == 0, toJson(test.order));
+			assert(test.rejections.length == 0, toJson(test.rejections));
 		}
 		test.server.confirmedExit(42);
 		drainNextTicksAndDueTimers();
@@ -4488,12 +4648,13 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	foreach (retireAction; [
+	foreach (actionIndex, retireAction; [
 		(CopilotSession session) { session.stop(); },
 		(CopilotSession session) { session.closeStdin(); },
 		(CopilotSession session) { session.invalidatePendingSubmittedMessages(); },
 	])
 	{
+		bool invalidatesHistory = actionIndex == 2;
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
 		auto session = new CopilotSession(server, 1, "send-after-exit", "model", "/work");
@@ -4510,7 +4671,11 @@ unittest
 				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 				assert(exits.length == 0, "The send consumer must run before session exit");
 				order ~= "accepted";
-			}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+			}, (Exception e) {
+				assert(invalidatesHistory && cast(SubmissionHistoryCancelled) e, e.msg);
+				assert(exits.length == 0);
+				order ~= "cancelled";
+			}).ignoreResult();
 		JsonRpcResponse response;
 		response.result = jsonParse!(typeof(response.result))("{}");
 		connection.respond(connection.takeRequest("session.send"), response);
@@ -4521,7 +4686,7 @@ unittest
 		assert(exits.length == 0);
 		drainNextTicksAndDueTimers();
 		assert(exits == [42]);
-		assert(order == ["accepted", "exit"]);
+		assert(order == [invalidatesHistory ? "cancelled" : "accepted", "exit"]);
 		assert(connection.sentMessages.length == 0);
 	}
 }
@@ -4957,5 +5122,144 @@ unittest
 		auto started = jsonParse!ItemStartedEvent(output[0]);
 		assert(started.type == "item/started" && started.item_type == "tool_use");
 		assert(started.item_id == "call" && started.input.json == arguments);
+	}
+}
+
+unittest
+{
+	import ae.sys.timing : setTimeout;
+	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
+	import core.time : msecs;
+
+	auto previous = signal(SIGPIPE, SIG_IGN);
+	scope (exit) signal(SIGPIPE, previous);
+	auto server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", "exec 0<&-; exec sleep 5"]), null, null, null);
+	auto session = new CopilotSession(server, 1, "broken-pipe", "test-model", "/test");
+	server.registerSession("broken-pipe", session);
+
+	bool rejected;
+	setTimeout({
+		server.sendRequest("ping", "{}").ignoreResult();
+	}, 150.msecs);
+	setTimeout({
+		assert(!server.dead && session.inputClosed);
+		server.sendRequest("ping", "{}").then((JsonRpcResponse) {
+			assert(false, "closed SDK stdin accepted a request");
+		}, (Exception e) {
+			assert(e.msg == "agent input is closed");
+			rejected = true;
+		}).ignoreResult();
+		session.closeStdin();
+		assert(server.dead && session.alive);
+	}, 350.msecs);
+	socketManager.loop();
+	assert(rejected && !session.alive);
+}
+
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.protocol : ItemStartedEvent;
+	@JSONPartial struct EventType { string type; }
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	enum Outcome { accepted, rejected, exited }
+	foreach (outcome; [Outcome.accepted, Outcome.rejected, Outcome.exited])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto session = new CopilotSession(server, 1, "late-echo", "model", "/work");
+		server.registerSession("late-echo", session);
+		session.onSessionStarted("model", "/work");
+		string[] echoed;
+		session.onOutput = (TranslatedEvent event) {
+			if (jsonParse!EventType(event.translated).type == "item/started")
+			{
+				auto item = jsonParse!ItemStartedEvent(event.translated);
+				assert(item.item_type == "user_message");
+				echoed ~= item.content[0].text;
+			}
+		};
+		int eventId;
+		void sdkEvent(string eventType, string data)
+		{
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":`
+				~ `{"sessionId":"late-echo","event":{"id":` ~ toJson(to!string(++eventId))
+				~ `,"timestamp":"2026-01-01T00:00:00Z","type":`
+				~ toJson(eventType) ~ `,"data":` ~ data ~ `}}}`);
+		}
+		JsonRpcResponse accepted;
+		accepted.result = jsonParse!(typeof(accepted.result))("{}");
+
+		auto a = new TestCopilotSubmissionOutcome(session.sendMessage([ContentBlock("text", "A")]));
+		connection.respond(connection.takeRequest("session.send"), accepted);
+		drainNextTicksAndDueTimers();
+		sdkEvent("session.idle", "{}");
+		auto b = new TestCopilotSubmissionOutcome(session.sendMessage([ContentBlock("text", "B")]));
+		auto request = connection.takeRequest("session.send");
+		auto c = new TestCopilotSubmissionOutcome(session.sendMessage([ContentBlock("text", "C")]));
+
+		session.closeStdin();
+		connection.takeRequest("session.abort");
+		drainNextTicksAndDueTimers();
+		assert(a.acceptedCount == 1 && b.acceptedCount == 0 && b.rejectedCount == 0);
+		assert(c.rejectedCount == 1 && session.expectedUserMessages.length == 2);
+		sdkEvent("user.message", `{"content":"A"}`);
+		if (outcome == Outcome.accepted)
+		{
+			connection.respond(request, accepted);
+			drainNextTicksAndDueTimers();
+			sdkEvent("user.message", `{"content":"B"}`);
+		}
+		else if (outcome == Outcome.rejected)
+		{
+			JsonRpcResponse rejection;
+			rejection.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "rejected");
+			connection.respond(request, rejection);
+		}
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(echoed.length == (outcome == Outcome.accepted ? 2 : 1));
+		assert(echoed == (outcome == Outcome.accepted ? ["A", "B"] : ["A"]));
+		assert(b.acceptedCount == (outcome == Outcome.accepted ? 1 : 0));
+		assert(b.rejectedCount == (outcome == Outcome.accepted ? 0 : 1));
+		assert(session.expectedUserMessages.length == 0);
+	}
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (closure; ["retirement", "end", "route exit"])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto session = new CopilotSession(server, 1, "permission-test", "model", "/work");
+		server.registerSession("permission-test", session);
+		session.onSessionStarted("model", "/work");
+		JsonRpcResponse permission()
+		{
+			connection.receive(`{"jsonrpc":"2.0","id":103,"method":"permission.request","params":{"sessionId":"permission-test","kind":"shell","toolCallId":"test"}}`);
+			drainNextTicksAndDueTimers();
+			assert(connection.sentMessages.length == 1);
+			auto response = jsonParse!JsonRpcResponse(connection.sentMessages[0]);
+			connection.sentMessages = null;
+			return response;
+		}
+		auto response = permission();
+		assert(!response.isError && jsonParse!SdkPermissionResult(toJson(response.result)).kind == "approved");
+		if (closure == "retirement")
+			server.shutdown();
+		else if (closure == "route exit")
+			session.handleExit(0);
+		else
+		{
+			session.closeStdin();
+			connection.takeRequest("session.abort");
+		}
+		assert(permission().isError);
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
 	}
 }

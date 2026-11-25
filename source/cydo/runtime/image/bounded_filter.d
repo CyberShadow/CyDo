@@ -64,7 +64,7 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	AgentProcess process;
 	try
 		process = new AgentProcess(command, mode: FramingMode.raw,
-			resourceLimits: limits.resources, independentPipes: true);
+			resourceLimits: limits.resources, rawStderr: true);
 	catch (Exception e)
 	{
 		warningf("Could not start filter: %s", e.msg);
@@ -105,7 +105,7 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	};
 	process.killAfterTimeout(max(0.seconds, limits.deadline - MonoTime.currTime), { stop(FilterFailureKind.timedOut, false); });
 	process.sendMessage(cast(string) input);
-	process.closeStdin();
+	process.closeInput();
 	return result;
 }
 

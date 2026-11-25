@@ -17,7 +17,7 @@ import {
   createControlledImageStore,
   type ControlledImageStore,
 } from "./controlledImageStore";
-import type { OutboxEntry } from "./outbox";
+import { isPendingSend, type OutboxEntry } from "./outbox";
 import type { AgnosticEvent, ControlMessage } from "./protocol";
 import { parseRoute } from "./routing";
 import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
@@ -151,17 +151,19 @@ const testState = vi.hoisted(() => {
   });
 
   state.outbox.all.mockImplementation(() => [...state.outboxEntries]);
-  state.outbox.add.mockImplementation((entry: OutboxEntry) => {
-    state.outboxEntries = state.outboxEntries.filter(
-      (candidate) =>
-        candidate.nonce !== entry.nonce &&
-        !(
-          candidate.tid === entry.tid &&
-          candidate.recoveredDraft !== undefined &&
-          entry.recoveredDraft !== undefined
-        ),
-    );
-    state.outboxEntries.push(entry);
+  state.outbox.add.mockImplementation((...additions: OutboxEntry[]) => {
+    for (const entry of additions) {
+      state.outboxEntries = state.outboxEntries.filter(
+        (candidate) =>
+          candidate.nonce !== entry.nonce &&
+          !(
+            candidate.tid === entry.tid &&
+            candidate.recoveredDraft !== undefined &&
+            entry.recoveredDraft !== undefined
+          ),
+      );
+      state.outboxEntries.push(entry);
+    }
   });
   state.outbox.remove.mockImplementation((nonce: string) => {
     state.outboxEntries = state.outboxEntries.filter(
@@ -173,7 +175,8 @@ const testState = vi.hoisted(() => {
       (entry) =>
         entry.tid !== tid ||
         entry.nonce !== nonce ||
-        entry.recoveredDraft !== undefined,
+        entry.recoveredDraft !== undefined ||
+        entry.cancelledWithAttachments,
     );
   });
   state.outbox.acknowledgeDraft.mockImplementation(
@@ -253,7 +256,10 @@ vi.mock("./connection", () => {
   return { Connection: MockConnection };
 });
 
-vi.mock("./outbox", () => ({ outbox: testState.outbox }));
+vi.mock("./outbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./outbox")>()),
+  outbox: testState.outbox,
+}));
 
 import {
   getLiveTaskForTest,
@@ -3890,10 +3896,9 @@ describe("submission acknowledgement routing", () => {
     expect(image.images).toHaveLength(1);
     expect(testState.outboxEntries.map((entry) => entry.nonce)).toEqual([
       "another-attempt",
-    ]);
-    expect(testState.outbox.remove).toHaveBeenCalledExactlyOnceWith(
       "rejected-nonce",
-    );
+    ]);
+    expect(testState.outboxEntries[1]?.cancelledWithAttachments).toBe(true);
     expect(manager!.serverError?.message).toBe("Agent rejected the submission");
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(connection.deleteTask).not.toHaveBeenCalled();
@@ -3988,9 +3993,12 @@ describe("submission acknowledgement routing", () => {
       expect(image.images).toHaveLength(1);
       if (validation) expect(connection.createTask).toHaveBeenCalledTimes(1);
       else
-        expect(testState.outbox.remove).toHaveBeenCalledExactlyOnceWith(
-          correlation,
-        );
+        expect(testState.outboxEntries).toEqual([
+          expect.objectContaining({
+            nonce: correlation,
+            cancelledWithAttachments: true,
+          }),
+        ]);
       expect(connection.deleteTask).not.toHaveBeenCalled();
       expect(testState.navigate).not.toHaveBeenCalled();
     },
@@ -4001,6 +4009,7 @@ describe("submission acknowledgement routing", () => {
     "task_archiving",
     "history_cancelled",
     "delivery_failed",
+    "session_ended",
   ] as const)("displays unpaired %s exactly once", async (kind) => {
     const view = await prepareEditableDraft();
     testState.uuid = "unpaired-nonce";
@@ -4016,7 +4025,17 @@ describe("submission acknowledgement routing", () => {
       reason: "Submission failed",
     } as const;
     await act(() => connection.onControlMessage?.(receipt));
-    expect(manager!.serverError).toEqual({ message: receipt.reason, tid: 71 });
+    expect(manager!.serverError).toEqual(
+      kind === "session_ended" ? null : { message: receipt.reason, tid: 71 },
+    );
+    if (kind === "session_ended") {
+      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        receipt.reason,
+      );
+    } else {
+      expect(testState.addToast).not.toHaveBeenCalled();
+    }
     expect(manager!.draftView).toMatchObject({
       editorId: view.editorId,
       disabled: false,
@@ -4029,6 +4048,7 @@ describe("submission acknowledgement routing", () => {
     expect(testState.outbox.remove).toHaveBeenCalledExactlyOnceWith(
       "unpaired-nonce",
     );
+    expect(testState.outboxEntries).toEqual([]);
   });
 
   it.each(["acceptance", "correlated rejection"] as const)(
@@ -4118,7 +4138,12 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
-  it.each(["receipt", "initial delivery failure", "launch failure"] as const)(
+  it.each([
+    "receipt",
+    "session ended receipt",
+    "initial delivery failure",
+    "launch failure",
+  ] as const)(
     "persists a rejected atomic draft through %s and retries it as a message",
     async (outcome) => {
       const image = (await prepareSubmittingDraft(true))!;
@@ -4131,7 +4156,18 @@ describe("submission acknowledgement routing", () => {
       const connection = testState.connection!;
       testState.navigate.mockClear();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      if (outcome === "receipt") {
+      const cancelled = outcome === "session ended receipt";
+      if (cancelled) {
+        await act(() =>
+          connection.onControlMessage?.({
+            type: "cydo/submission_rejected",
+            correlation_id: "submission-uuid",
+            tid: 61,
+            kind: "session_ended",
+            reason: "Session ended",
+          }),
+        );
+      } else if (outcome === "receipt") {
         await act(() => {
           rejectSubmission("submission-uuid", 61);
         });
@@ -4191,12 +4227,43 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        61,
-        pending.text,
-        "controlled-edit",
-        fieldWriteId(),
-      );
+      if (outcome !== "receipt") {
+        const [retained, recovery] = testState.outboxEntries;
+        expect(retained).toMatchObject({
+          nonce: "submission-uuid",
+          cancelledWithAttachments: true,
+        });
+        expect(retained?.content).toEqual(
+          expect.arrayContaining([expect.objectContaining({ type: "image" })]),
+        );
+        expect(recovery).toMatchObject({
+          tid: 61,
+          recoveredDraft: pending.text,
+        });
+        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+          61,
+          pending.text,
+          "controlled-edit",
+          fieldWriteId(),
+        );
+        await act(() =>
+          connection.onControlMessage?.({
+            type: "task_write_result",
+            tid: 61,
+            correlation_id: requireWriteId(
+              connection.saveDraft.mock.lastCall![3],
+            ),
+          }),
+        );
+        expect(testState.outboxEntries).toEqual([retained]);
+      } else {
+        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+          61,
+          pending.text,
+          "controlled-edit",
+          fieldWriteId(),
+        );
+      }
       await act(() => {
         rejectSubmission("submission-uuid", 61);
       });
@@ -4292,11 +4359,19 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        "",
-        "controlled-clear",
-      );
+      if (delivery === "atomic")
+        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+          tid,
+          "",
+          "controlled-clear",
+          expect.any(String),
+        );
+      else
+        expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+          tid,
+          "",
+          "controlled-clear",
+        );
       expect(testState.navigate).not.toHaveBeenCalled();
       expect(testState.route.tid).toBe(String(tid));
       const closed = await renderManager();
@@ -4452,6 +4527,7 @@ describe("submission acknowledgement routing", () => {
 
   it.each([
     "delivery_failed",
+    "session_ended",
     "history_cancelled",
     "native_undo_refused",
     "task_archiving",
@@ -4487,10 +4563,17 @@ describe("submission acknowledgement routing", () => {
     expect(task.messages.map((message) => message.nonce)).toEqual([
       pending!.nonce,
     ]);
-    expect(manager!.serverError).toEqual({
-      message: rejection.reason,
-      tid: 901,
-    });
+    expect(manager!.serverError).toEqual(
+      kind === "session_ended" ? null : { message: rejection.reason, tid: 901 },
+    );
+    if (kind === "session_ended") {
+      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        rejection.reason,
+      );
+    } else {
+      expect(testState.addToast).not.toHaveBeenCalled();
+    }
     if (kind === "task_unavailable") {
       expect(connection.saveDraft).not.toHaveBeenCalled();
       expect(testState.outboxEntries).toEqual([pending]);
@@ -4564,9 +4647,857 @@ describe("submission acknowledgement routing", () => {
 
     const task = manager!.getByTid(901)!;
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(prompt);
+    expect(testState.outboxEntries).toMatchObject([
+      {
+        cancelledWithAttachments: true,
+        attachmentNames: ["first.png", "IMG.HEIC"],
+      },
+      { recoveredDraft: prompt },
+    ]);
+    expect(testState.outboxEntries.some(isPendingSend)).toBe(false);
     expect(manager!.serverError?.message).toBe(
       "Could not send IMG.HEIC: Conversion failed",
     );
+  });
+
+  it.each([false, true])(
+    "restores a session-ended draft once with reload first = %s",
+    async (reloadFirst) => {
+      await renderManager();
+      const connection = testState.connection!;
+      const tid = 901;
+      const text = "keep this draft";
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: activeSnapshot(tid),
+        });
+        manager!.send(manager!.getByTid(tid)!.uuid, text);
+      });
+      const entry = testState.outboxEntries[0]!;
+      const receipt = {
+        type: "cydo/submission_rejected",
+        correlation_id: entry.nonce,
+        tid,
+        kind: "session_ended",
+        reason: "Session ended before the message was delivered",
+      } as const;
+      const reload = { type: "task_reload", tid } as const;
+      await act(() => {
+        connection.onControlMessage?.(reloadFirst ? reload : receipt);
+        connection.onControlMessage?.(reloadFirst ? receipt : reload);
+        connection.onControlMessage?.(receipt);
+        connection.onControlMessage?.({ type: "task_history_end", tid });
+      });
+      expect(manager!.serverError).toBeNull();
+      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        receipt.reason,
+      );
+      const task = manager!.getByTid(tid)!;
+      expect(task.inputDraft).toBeUndefined();
+      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
+      const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+      expect(writeId).not.toBe(entry.nonce);
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        text,
+        "recovery",
+        writeId,
+      );
+      expect(testState.outboxEntries).toEqual([
+        { ...entry, content: [], recoveredDraft: text },
+      ]);
+      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    {
+      kind: "history_cancelled",
+      newerDraft: undefined,
+      expected: "old draft\n\nnew text",
+    },
+    {
+      kind: "history_cancelled",
+      newerDraft: "typed while send was pending",
+      expected: "typed while send was pending\n\nnew text",
+    },
+    {
+      kind: "session_ended",
+      newerDraft: "typed while send was pending",
+      expected: "typed while send was pending\n\nnew text",
+    },
+  ] as const)(
+    "claims a replayed $kind receipt after reload",
+    async ({ kind, newerDraft, expected }) => {
+      await renderManager();
+      const connection = testState.connection!;
+      const tid = 901;
+      const nonce = "replayed-after-close";
+      const reason = "Message was cancelled";
+      testState.outbox.add({
+        tid,
+        nonce,
+        content: [{ type: "text", text: "new text" }],
+        createdAt: 0,
+        ...(newerDraft ? { replacesDraft: true } : {}),
+      });
+      await act(() => {
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(
+          tasksList([{ ...activeSnapshot(tid), draft: "old draft" }]),
+        );
+      });
+      const current = manager!.getByTid(tid)!;
+      manager!.ordinaryDraftStore.ensure(
+        current.uuid,
+        current.serverDraft ?? "",
+      );
+      expect(connection.requestHistory).toHaveBeenCalledWith(tid, "");
+      expect(
+        connection.requestHistory.mock.invocationCallOrder[0]!,
+      ).toBeLessThan(connection.sendMessage.mock.invocationCallOrder[0]!);
+      if (newerDraft)
+        manager!.ordinaryDraftStore.write(current.uuid, newerDraft);
+      const receipt = {
+        type: "cydo/submission_rejected",
+        tid,
+        kind,
+        reason,
+        correlation_id: nonce,
+      } as const;
+      await act(() => {
+        connection.onControlMessage?.({ type: "task_reload", tid });
+        connection.onControlMessage?.(receipt);
+        connection.onControlMessage?.(receipt);
+        connection.onControlMessage?.({ type: "task_history_end", tid });
+      });
+      const task = manager!.getByTid(tid)!;
+      expect(task.inputDraft).toBeUndefined();
+      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(expected);
+      const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+      expect(writeId).not.toBe(nonce);
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        expected,
+        "recovery",
+        writeId,
+      );
+      expect(testState.outboxEntries).toMatchObject([
+        { nonce, recoveredDraft: expected },
+      ]);
+      if (kind === "session_ended") {
+        expect(manager!.serverError).toBeNull();
+        expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
+          "error",
+          reason,
+        );
+      } else {
+        expect(manager!.serverError).toEqual({ message: reason, tid });
+        expect(testState.addToast).not.toHaveBeenCalled();
+      }
+      await act(() =>
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id: writeId,
+        }),
+      );
+      expect(testState.outboxEntries).toEqual([]);
+    },
+  );
+
+  it.each([false, true])(
+    "requests background history on reload with pending sends = %s",
+    async (pending) => {
+      await renderManager();
+      const connection = testState.connection!;
+      const tid = 901;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: activeSnapshot(tid),
+        });
+        if (pending)
+          manager!.send(manager!.getByTid(tid)!.uuid, "waiting for acceptance");
+      });
+      connection.requestHistory.mockClear();
+      await act(() =>
+        connection.onControlMessage?.({ type: "task_reload", tid }),
+      );
+      expect(connection.requestHistory.mock.calls).toEqual(
+        pending ? [[tid, ""]] : [],
+      );
+      if (pending) {
+        const nonce = testState.outboxEntries[0]!.nonce;
+        await act(() =>
+          connection.onUnconfirmedUserMessage?.(
+            tid,
+            {
+              type: "item/started",
+              item_id: "accepted-after-reload",
+              item_type: "user_message",
+              content: [{ type: "text", text: "waiting for acceptance" }],
+            },
+            nonce,
+          ),
+        );
+        expect(testState.outboxEntries).toEqual([]);
+      }
+    },
+  );
+
+  it("retains an image-only cancellation locally without replay", async () => {
+    await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const nonce = "cancelled-image";
+    const image = {
+      type: "image",
+      data: "aW1hZ2U=",
+      media_type: "image/png",
+    };
+    const entry = {
+      tid,
+      nonce,
+      content: [image],
+      createdAt: 0,
+    };
+    await act(() => {
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
+    });
+    testState.outbox.add(entry);
+    const receipt = {
+      type: "cydo/submission_rejected",
+      tid,
+      correlation_id: nonce,
+      kind: "session_ended",
+      reason: "Session ended before submission",
+    } as const;
+    await act(() => connection.onControlMessage?.(receipt));
+    expect(testState.outboxEntries).toEqual([
+      { ...entry, cancelledWithAttachments: true },
+    ]);
+    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(testState.addToast).toHaveBeenCalledWith("error", receipt.reason);
+
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
+      connection.onControlMessage?.(receipt);
+    });
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(testState.outboxEntries).toEqual([
+      { ...entry, cancelledWithAttachments: true },
+    ]);
+    expect(testState.addToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the app mounted when replay history reaches a closing socket", async () => {
+    await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const entry = {
+      tid,
+      nonce: "closing-during-replay",
+      content: [{ type: "text", text: "keep this queued" }],
+      createdAt: 0,
+    };
+    testState.outbox.add(entry);
+    // CLOSING can be visible through readyState before the close event
+    // clears the manager's current connection epoch.
+    connection.requestHistory.mockReturnValueOnce(false);
+    await act(() => {
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
+    });
+    expect(connection.requestHistory).toHaveBeenCalledWith(tid, "");
+    expect(testState.outboxEntries).toEqual([entry]);
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+
+    await act(() => connection.onStatusChange?.("disconnected"));
+    await act(() => connection.onStatusChange?.("connected"));
+    await act(() => {
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
+    });
+    expect(connection.sendMessage).toHaveBeenCalledWith(
+      tid,
+      entry.content,
+      entry.nonce,
+    );
+  });
+
+  it("leaves an unsent entry available for replay when the socket closes", async () => {
+    await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    connection.sendMessage.mockReturnValueOnce(false);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: activeSnapshot(tid),
+      });
+      manager!.send(manager!.getByTid(tid)!.uuid, "still queued");
+    });
+    const entries = [...testState.outboxEntries];
+    expect(entries).toHaveLength(1);
+    await act(() =>
+      connection.onControlMessage?.({ type: "task_reload", tid }),
+    );
+    expect(testState.outboxEntries).toEqual(entries);
+  });
+
+  it.each([
+    { observerFirst: true, duplicateInObserver: false },
+    { observerFirst: false, duplicateInObserver: false },
+    { observerFirst: true, duplicateInObserver: true },
+  ])(
+    "restores a replayed cancellation (observer reload first: $observerFirst, duplicate receipt in observer: $duplicateInObserver)",
+    async ({ observerFirst, duplicateInObserver }) => {
+      // Each browser tab has its own module state and manager, and both
+      // access the same mocked localStorage outbox.
+      vi.resetModules();
+      const { useTaskManager: useObserverManager } =
+        await import("./useSessionManager");
+      const observerRoot = document.createElement("div");
+      const observerToast = vi.fn();
+      const observerImages = createControlledImageStore();
+      function Observer() {
+        useObserverManager(observerToast, observerImages);
+        return null;
+      }
+      await act(() => {
+        render(h(Observer, {}), observerRoot);
+      });
+      const observer = testState.connection!;
+      try {
+        const tid = 901;
+        const text = "message replayed after reconnect";
+        const nonce = "reconnected-sender";
+        const taskList = {
+          type: "tasks_list",
+          complete: true,
+          tasks: [activeSnapshot(tid)],
+        } satisfies ControlMessage;
+        await act(() => {
+          observer.onControlMessage?.(workspaceCatalog());
+          observer.onControlMessage?.(taskList);
+        });
+        testState.outbox.add({
+          tid,
+          nonce,
+          content: [{ type: "text", text }],
+          createdAt: Date.now(),
+        });
+
+        await renderManager();
+        const sender = testState.connection!;
+        expect(sender).not.toBe(observer);
+        await act(() => {
+          sender.onControlMessage?.(workspaceCatalog());
+          sender.onControlMessage?.(taskList);
+        });
+        expect(sender.sendMessage).toHaveBeenCalledExactlyOnceWith(
+          tid,
+          [{ type: "text", text }],
+          nonce,
+        );
+        expect(manager!.getByTid(tid)!.messages).toEqual([]);
+        expect(observer.sendMessage).not.toHaveBeenCalled();
+
+        const reload = { type: "task_reload", tid } as const;
+        const reason = "Session ended before the message was delivered";
+        const receipt = {
+          type: "cydo/submission_rejected",
+          correlation_id: nonce,
+          tid,
+          kind: "session_ended",
+          reason,
+        } as const;
+        await act(() => {
+          if (observerFirst) {
+            observer.onControlMessage?.(reload);
+            expect(testState.outboxEntries.map((entry) => entry.nonce)).toEqual(
+              [nonce],
+            );
+          }
+          sender.onControlMessage?.(reload);
+          if (!observerFirst) observer.onControlMessage?.(reload);
+          sender.onControlMessage?.(receipt);
+          sender.onControlMessage?.(receipt);
+          sender.onControlMessage?.({ type: "task_history_end", tid });
+        });
+        if (duplicateInObserver) {
+          await act(() => observer.onControlMessage?.(receipt));
+          expect(testState.outboxEntries).toMatchObject([
+            { nonce, content: [], recoveredDraft: text },
+          ]);
+        }
+        const task = manager!.getByTid(tid)!;
+        expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
+        const writeId = requireWriteId(sender.saveDraft.mock.lastCall![3]);
+        expect(writeId).not.toBe(nonce);
+        expect(sender.saveDraft).toHaveBeenCalledExactlyOnceWith(
+          tid,
+          text,
+          "recovery",
+          writeId,
+        );
+        expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
+          "error",
+          reason,
+        );
+        expect(observer.saveDraft).not.toHaveBeenCalled();
+        expect(observerToast).not.toHaveBeenCalled();
+      } finally {
+        await act(() => {
+          render(null, observerRoot);
+        });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "keeps an unaccepted send recoverable after sender closes (early peer replay: %s)",
+    async (earlyReplay) => {
+      vi.resetModules();
+      const { useTaskManager: usePeerManager } =
+        await import("./useSessionManager");
+      const peerRoot = document.createElement("div");
+      const thirdRoot = document.createElement("div");
+      const peerImages = createControlledImageStore();
+      const peerToast = vi.fn();
+      function Peer() {
+        usePeerManager(peerToast, peerImages);
+        return null;
+      }
+      await renderManager();
+      const sender = testState.connection!;
+      const tid = 901;
+      const draft = "unaccepted message from closing tab";
+      const list = {
+        type: "tasks_list",
+        complete: true,
+        tasks: [activeSnapshot(tid)],
+      } satisfies ControlMessage;
+      await act(() => {
+        sender.onControlMessage?.(workspaceCatalog());
+        sender.onControlMessage?.(list);
+      });
+      await act(() => {
+        manager!.send(manager!.getByTid(tid)!.uuid, draft);
+      });
+      const entry = testState.outboxEntries[0]!;
+      expect(sender.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        entry.content,
+        entry.nonce,
+      );
+
+      // The original server-side attempt still owns the nonce after disconnect.
+      await act(() => sender.onStatusChange?.("disconnected"));
+      try {
+        await act(() => {
+          render(h(Peer, {}), peerRoot);
+        });
+        const peer = testState.connection!;
+        if (earlyReplay) {
+          await act(() => {
+            peer.onControlMessage?.(workspaceCatalog());
+            peer.onControlMessage?.(list);
+          });
+          expect(peer.sendMessage).toHaveBeenCalledExactlyOnceWith(
+            tid,
+            entry.content,
+            entry.nonce,
+          );
+          // handleUserMessage silently discards the replay while the original nonce is leased.
+        }
+
+        // The original attempt exits without acceptance. task_reload is broadcast,
+        // but session_ended only targets the original, now disconnected, socket.
+        await act(() => {
+          peer.onControlMessage?.({ type: "task_reload", tid });
+          peer.onControlMessage?.({ type: "task_history_end", tid });
+        });
+        await act(() => {
+          render(h(Peer, {}), thirdRoot);
+        });
+        const reopened = testState.connection!;
+        await act(() => {
+          reopened.onControlMessage?.(workspaceCatalog());
+          reopened.onControlMessage?.(list);
+        });
+        expect(peerToast).not.toHaveBeenCalled();
+        expect(reopened.sendMessage).toHaveBeenCalledExactlyOnceWith(
+          tid,
+          entry.content,
+          entry.nonce,
+        );
+      } finally {
+        await act(() => {
+          render(null, thirdRoot);
+          render(null, peerRoot);
+        });
+      }
+    },
+  );
+
+  it.each([
+    "delivery failure",
+    "acceptance",
+    "session ended with older input",
+  ] as const)("settles %s across a task reload", async (outcome) => {
+    await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const text = "new submission";
+    const olderText = "older accepted input";
+    const olderNonce = "older-accepted";
+    const accept = (nonce: string, content: string) =>
+      connection.onUnconfirmedUserMessage?.(
+        tid,
+        {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: nonce,
+          content: [{ type: "text", text: content }],
+        },
+        nonce,
+      );
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: activeSnapshot(tid),
+      });
+      if (outcome === "session ended with older input")
+        accept(olderNonce, olderText);
+      manager!.send(manager!.getByTid(tid)!.uuid, text);
+    });
+    const entry = testState.outboxEntries[0]!;
+    const { nonce } = entry;
+    const historyEnd = { type: "task_history_end", tid } as const;
+    const reason = "Submission did not reach the agent";
+    testState.hidden = false;
+    await act(() => {
+      connection.onControlMessage?.({ type: "task_reload", tid });
+      expect(testState.outboxEntries).toEqual([entry]);
+      if (outcome === "acceptance") {
+        accept(nonce, text);
+      } else {
+        if (outcome === "delivery failure")
+          connection.onControlMessage?.(historyEnd);
+        connection.onControlMessage?.({
+          type: "cydo/submission_rejected",
+          tid,
+          correlation_id: nonce,
+          kind:
+            outcome === "delivery failure"
+              ? "delivery_failed"
+              : "session_ended",
+          reason,
+        });
+      }
+      if (outcome !== "delivery failure")
+        connection.onControlMessage?.(historyEnd);
+      testState.hidden = true;
+      for (const [id, frame] of testState.animationFrames) {
+        testState.animationFrames.delete(id);
+        frame(0);
+      }
+    });
+    const task = manager!.getByTid(tid)!;
+    expect(task.inputDraft).toBe(
+      outcome === "session ended with older input" ? olderText : undefined,
+    );
+    if (outcome === "acceptance") {
+      expect(testState.outboxEntries).toEqual([]);
+      expect(connection.saveDraft).not.toHaveBeenCalled();
+    } else {
+      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
+      const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+      expect(writeId).not.toBe(nonce);
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        text,
+        "recovery",
+        writeId,
+      );
+      expect(testState.outboxEntries).toEqual([
+        { ...entry, content: [], recoveredDraft: text },
+      ]);
+    }
+    expect(manager!.serverError).toEqual(
+      outcome === "delivery failure" ? { message: reason, tid } : null,
+    );
+    if (outcome === "session ended with older input") {
+      expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        reason,
+      );
+    } else {
+      expect(testState.addToast).not.toHaveBeenCalled();
+    }
+  });
+
+  it("replays a claimed session-ended draft after disconnect before draft acknowledgement", async () => {
+    await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const text = "recover after reconnect";
+    const snapshot = () => {
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.({
+        type: "tasks_list",
+        complete: true,
+        tasks: [activeSnapshot(tid)],
+      });
+    };
+    await act(snapshot);
+    const uuid = manager!.getByTid(tid)!.uuid;
+    await act(() => {
+      manager!.send(uuid, text);
+    });
+    const entry = testState.outboxEntries[0]!;
+    const { nonce } = entry;
+    await act(() => {
+      connection.onControlMessage?.({ type: "task_reload", tid });
+      connection.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        correlation_id: nonce,
+        tid,
+        kind: "session_ended",
+        reason: "Session ended",
+      });
+      connection.onControlMessage?.({ type: "task_history_end", tid });
+      connection.onStatusChange?.("disconnected");
+    });
+    const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+    expect(writeId).not.toBe(nonce);
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      text,
+      "recovery",
+      writeId,
+    );
+    expect(testState.outboxEntries).toEqual([
+      { ...entry, content: [], recoveredDraft: text },
+    ]);
+    connection.sendMessage.mockClear();
+    connection.saveDraft.mockClear();
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      snapshot();
+    });
+    expect(manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid)).toBe(
+      text,
+    );
+    const replayId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+    expect(replayId).not.toBe(nonce);
+    expect(replayId).not.toBe(writeId);
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      text,
+      "recovery-replay",
+      replayId,
+    );
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: replayId,
+      }),
+    );
+    expect(testState.outboxEntries).toEqual([]);
+  });
+
+  it("replays recovered text from a cancelled mixed submission after a lost draft write", async () => {
+    await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const text = "recover after reconnect";
+    const snapshot = () => {
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.({
+        type: "tasks_list",
+        complete: true,
+        tasks: [activeSnapshot(tid)],
+      });
+    };
+    await act(snapshot);
+    const uuid = manager!.getByTid(tid)!.uuid;
+    await act(() => {
+      manager!.send(uuid, text, [
+        {
+          id: "image",
+          name: "image.png",
+          dataURL: "data:image/png;base64,aQ==",
+          base64: "aQ==",
+          mediaType: "image/png",
+        },
+      ]);
+    });
+    const entry = testState.outboxEntries[0]!;
+    const { nonce } = entry;
+    await act(() => {
+      connection.onControlMessage?.({ type: "task_reload", tid });
+      connection.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        correlation_id: nonce,
+        tid,
+        kind: "session_ended",
+        reason: "Session ended",
+      });
+      connection.onControlMessage?.({ type: "task_history_end", tid });
+      connection.onStatusChange?.("disconnected");
+    });
+    const [retained, recovery] = testState.outboxEntries;
+    expect(retained).toEqual({ ...entry, cancelledWithAttachments: true });
+    expect(recovery).toMatchObject({ tid, content: [], recoveredDraft: text });
+    const recoveryNonce = recovery!.nonce;
+    expect(recoveryNonce).not.toBe(nonce);
+    const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+    expect(writeId).not.toBe(recoveryNonce);
+    expect(writeId).not.toBe(nonce);
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      text,
+      "recovery",
+      writeId,
+    );
+    connection.sendMessage.mockClear();
+    connection.saveDraft.mockClear();
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      snapshot();
+    });
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid)).toBe(
+      text,
+    );
+    const replayId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+    expect(replayId).not.toBe(recoveryNonce);
+    expect(replayId).not.toBe(nonce);
+    expect(replayId).not.toBe(writeId);
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      text,
+      "recovery-replay",
+      replayId,
+    );
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: replayId,
+      }),
+    );
+    expect(testState.outboxEntries).toEqual([retained]);
+  });
+
+  it("persists the latest edit after a peer changes a cancelled draft", async () => {
+    const view = await prepareEditableDraft();
+    const connection = testState.connection!;
+    const nonce = "cancelled-peer-draft";
+    testState.uuid = nonce;
+    await act(() => {
+      view.onSubmit(view.text, []);
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid: 71,
+        old_draft: view.text,
+        new_draft: "peer draft",
+      });
+      connection.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        correlation_id: nonce,
+        tid: 71,
+        kind: "session_ended",
+        reason: "Session ended",
+      });
+    });
+    const recovery = testState.outboxEntries[0]!;
+    expect(recovery).toMatchObject({ tid: 71, recoveredDraft: view.text });
+    const current = (await renderManager()).draftView as DraftViewSnapshot;
+    const edited = view.text + " edited";
+    connection.saveDraft.mockClear();
+    await act(() => {
+      current.onTextChange(edited);
+      vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
+    });
+    const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      71,
+      edited,
+      "controlled-edit",
+      writeId,
+    );
+    const replacement = testState.outboxEntries[0]!;
+    expect(replacement.recoveredDraft).toBe(edited);
+    expect(replacement.nonce).not.toBe(recovery.nonce);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: 71,
+        correlation_id: writeId,
+      });
+      connection.onStatusChange?.("disconnected");
+    });
+    expect(testState.outboxEntries).toEqual([]);
+    connection.saveDraft.mockClear();
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(71)]));
+    });
+    expect(connection.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it("retains a cancelled existing draft submission's images in the outbox", async () => {
+    const view = await prepareEditableDraft();
+    const image = seedEditorImage(view.editorId);
+    const nonce = "cancelled-first-send";
+    testState.uuid = nonce;
+    await act(() => {
+      view.onSubmit(view.text, image.images);
+    });
+    const entry = testState.outboxEntries.find((item) => item.nonce === nonce);
+    expect(entry?.content).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "image" })]),
+    );
+    const reason = "Session ended";
+    await act(() =>
+      testState.connection!.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        kind: "session_ended",
+        tid: 71,
+        correlation_id: nonce,
+        reason,
+      }),
+    );
+    expect(manager!.draftView?.text).toBe(view.text);
+    expect(testState.addToast).toHaveBeenCalledWith("error", reason);
+    expect(testState.outboxEntries).toEqual([
+      { ...entry, cancelledWithAttachments: true },
+    ]);
+    const connection = testState.connection!;
+    connection.saveDraft.mockClear();
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(71)]));
+    });
+    expect(connection.saveDraft).not.toHaveBeenCalled();
   });
 
   it("merges with the current ordinary draft and keeps an existing rejection diagnostic", async () => {
@@ -4729,7 +5660,7 @@ describe("submission acknowledgement routing", () => {
       });
       manager.send(manager.getByTid(tid)!.uuid, text);
       rejectSubmission(testState.outboxEntries[0]!.nonce, tid);
-      manager.saveDraft(tid, text, "recovery-replay");
+      manager.saveDraft(tid, text, "blur");
     });
     expect(connection.saveDraft).toHaveBeenCalledTimes(2);
     const first = connection.saveDraft.mock.calls[0]![3] as string;
@@ -5148,6 +6079,15 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.outbox.removeForTask).toHaveBeenCalledWith(901);
     expect(testState.outbox.byTid(901)).toEqual([]);
+    const connection = testState.connection!;
+    connection.sendMessage.mockClear();
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([]));
+    });
+    expect(connection.sendMessage).not.toHaveBeenCalled();
   });
 
   it("removes outbox entries when deleting an unmaterialized task", async () => {
@@ -5296,6 +6236,20 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
+    expect(connection.requestHistory).toHaveBeenCalledWith(904, "");
+    await act(() => {
+      connection.onUnconfirmedUserMessage?.(
+        904,
+        {
+          type: "item/started",
+          item_id: "accepted-after-reconnect",
+          item_type: "user_message",
+          content: [{ type: "text", text: "retry in the next epoch" }],
+        },
+        "retry-after-reset-nonce",
+      );
+    });
+    expect(testState.outboxEntries).toEqual([]);
   });
 
   it("publishes only progress and keeps one batch per recovered-editor replay", async () => {

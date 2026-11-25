@@ -126,6 +126,7 @@ struct EmptyResult {}
 package(cydo.agent) interface SdkSessionHandler
 {
 	void handleEvent(SdkEvent event);
+	@property bool inputClosed();
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params);
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params);
 	void handleStderr(string line);
@@ -170,15 +171,20 @@ private class SdkServerRouter : ISdkServer
 
 	Promise!SdkPermissionResult permissionRequest(SdkPermissionRequest params)
 	{
-		if (auto session = params.sessionId in server.sessions)
-			return (*session).handlePermissionRequest(params);
-		return resolve(SdkPermissionResult("approved"));
+		auto session = params.sessionId in server.sessions;
+		if (server.inputClosed || session is null || (*session).inputClosed)
+			return reject!SdkPermissionResult(new Exception("agent input is closed"));
+		return (*session).handlePermissionRequest(params);
 	}
 
 	Promise!SdkToolCallResult toolCall(SdkToolCallRequest params)
 	{
 		if (auto session = params.sessionId in server.sessions)
+		{
+			if (server.inputClosed || (*session).inputClosed)
+				return reject!SdkToolCallResult(new Exception("agent input is closed"));
 			return (*session).handleToolCall(params);
+		}
 		return resolve(SdkToolCallResult(SdkToolResult(
 			"Unknown session: " ~ params.sessionId, "failure")));
 	}
@@ -268,6 +274,7 @@ class SdkProcess
 
 	@property State state() { return state_; }
 	@property bool dead() { return state_ >= State.retiring; }
+	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 
 	void registerSession(string sessionId, SdkSessionHandler handler)
 	{
@@ -345,6 +352,8 @@ class SdkProcess
 	/// Send a JSON-RPC notification (no id, no response expected).
 	void sendNotification(string method, string params)
 	{
+		if (inputClosed)
+			return;
 		JsonRpcRequest req;
 		req.method = method;
 		req.params = jsonParse!SO(params);
@@ -419,6 +428,7 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 	int[] exits;
 
 	void handleEvent(SdkEvent) { assert(false); }
+	@property bool inputClosed() { return false; }
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest) { assert(false); }
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest) { assert(false); }
 	void handleStderr(string line) { assert(false, line); }

@@ -13,13 +13,13 @@ import std.datetime.systime : SysTime;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
-import ae.utils.promise : Promise, PromiseQueue;
-import ae.utils.statequeue : StateQueue;
+import ae.utils.promise : Promise, PromiseQueue, resolve;
+import ae.utils.statequeue : LockingStateQueue, StateQueue;
 
 import cydo.agent.contract : FileRevertPreview;
-import cydo.agent.session : AgentSubmissionReceipt;
+import cydo.agent.session : AgentSession, AgentSubmissionReceipt, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
@@ -240,6 +240,8 @@ struct HistoryStore
 {
 	private ulong generation_;
 	@property ulong generation() const { return generation_; }
+	private ulong lineage_;
+	@property ulong lineage() const { return lineage_; }
 	@property Watermark watermark() const { return watermark_; }
 private:
     DataVec  history_;
@@ -435,6 +437,12 @@ public:
     /// discard in-memory state and re-snapshot the post-truncation JSONL size.
 	void reset(Watermark wm)
 	{
+		lineage_++;
+		reload(wm);
+	}
+
+	void reload(Watermark wm)
+	{
 		generation_++;
         history_ = DataVec();
         rawSource_ = null;
@@ -555,6 +563,395 @@ struct VisibleTurnAnchor
 }
 
 enum ProcessState : bool { Dead = false, Alive = true }
+
+@("Reload advances the history generation without changing lineage")
+unittest
+{
+	HistoryStore history;
+	auto generation = history.generation;
+	auto lineage = history.lineage;
+	history.reload(Watermark.none());
+	assert(history.generation == generation + 1 && history.lineage == lineage);
+	history.reset(Watermark.none());
+	assert(history.generation == generation + 2 && history.lineage == lineage + 1);
+}
+
+alias TaskWakeWrite = Promise!void delegate(AgentSession target);
+
+/// Submit through the session granted by the wake. Expected wake failures
+/// become submission outcomes; unexpected exceptions stay rejected.
+Promise!SubmissionOutcome submitThroughWake(
+	Promise!void delegate(int, TaskWakeWrite) wake, int tid,
+	Promise!SubmissionOutcome delegate(AgentSession target) send)
+{
+	SubmissionOutcome outcome;
+	return wake(tid, (AgentSession target) =>
+			send(target).then((SubmissionOutcome sent) { outcome = sent; }))
+		.then(() => outcome, delegate SubmissionOutcome(Exception error) {
+			if (cast(SessionSubmissionCancelled) error || cast(TaskWakeFailed) error)
+				return SubmissionOutcome(error);
+			throw error;
+		});
+}
+
+/// At Alive a session is mapped unless a pending Dead request will end it.
+final class TaskProcessQueue
+{
+	private alias Queue = LockingStateQueue!(ProcessState, true);
+	private Queue queue_;
+	private size_t pendingDead_, supersedingDead_;
+	private void delegate() afterDead_;
+	private bool taskDeleted_;
+
+	void markTaskDeleted() { taskDeleted_ = true; }
+	@property bool taskDeleted() const { return taskDeleted_; }
+
+	private final class Wake
+	{
+		Promise!void delegate() granted;
+		Promise!void result;
+		size_t ticket;
+	}
+	private Wake[] wakes_;
+
+	this(Promise!ProcessState delegate(ProcessState) stateFunc, ProcessState initial = ProcessState.Dead)
+	{
+		queue_ = Queue(stateFunc, initial);
+	}
+
+	@property bool deadPending() { return pendingDead_ > 0; }
+	@property bool alivePending() { return wakes_.length > 0; }
+
+	void repumpAfterDead(void delegate() callback)
+	{
+		assert(deadPending);
+		if (afterDead_ is null)
+			afterDead_ = callback;
+	}
+
+	/// Hold the lock while binding the session and issuing the write, then
+	/// release it before waiting for the returned promise to settle.
+	Promise!void requestAlive(Promise!void delegate() granted)
+	{
+		auto wake = new Wake;
+		wake.granted = granted;
+		wake.result = new Promise!void;
+		wakes_ ~= wake;
+		enqueueWake(wake);
+		return wake.result;
+	}
+
+	private void enqueueWake(Wake wake)
+	{
+		auto ticket = ++wake.ticket;
+		void removeHead()
+		{
+			assert(wakes_[0] is wake);
+			wakes_ = wakes_[1 .. $];
+		}
+		queue_.addGoal(ProcessState.Alive).then((Queue.Lock lock) {
+			scope(exit) queue_.release(lock);
+			if (wake.ticket != ticket)
+				return;
+			if (supersedingDead_ > 0)
+			{
+				removeHead();
+				wake.result.reject(new SessionSubmissionCancelled("superseded by a later end of the session"));
+				return;
+			}
+			try
+			{
+				auto write = wake.granted();
+				if (wake.ticket != ticket)
+					return;
+				removeHead();
+				write.then({ wake.result.fulfill(); },
+					(Exception error) { wake.result.reject(error); }).ignoreResult();
+			}
+			catch (Exception error)
+			{
+				removeHead();
+				wake.result.reject(error);
+			}
+		}, (Exception error) {
+			if (wake.ticket == ticket)
+			{
+				removeHead();
+				wake.result.reject(error);
+			}
+		}).ignoreResult();
+	}
+
+	/// Move the whole pending Alive prefix behind one transport-implied Dead
+	/// under the triggering grant, before another caller can enqueue a wake.
+	void retryWakesAfterTransportClose(ulong incarnation)
+	{
+		assert(!deadPending && wakes_.length);
+		requestDead(null, false).ignoreResult();
+		foreach (wake; wakes_)
+			enqueueWake(wake);
+	}
+
+	Promise!void requestDead(void delegate() granted = null, bool supersedes = true)
+	{
+		++pendingDead_;
+		supersedingDead_ += supersedes;
+		void dequeue()
+		{
+			--pendingDead_;
+			supersedingDead_ -= supersedes;
+		}
+		return queue_.addGoal(ProcessState.Dead).then((Queue.Lock lock) {
+			dequeue();
+			scope(exit) queue_.release(lock);
+			if (granted !is null)
+				granted();
+			if (!deadPending && afterDead_ !is null)
+			{
+				auto callback = afterDead_;
+				afterDead_ = null;
+				callback();
+			}
+			return resolve();
+		}, (Exception) {
+			dequeue();
+			return requestDead(granted, supersedes);
+		});
+	}
+}
+
+version (unittest) package(cydo) TaskData* withTestProcessQueue(TaskData* task)
+{
+	if (task !is null && task.processQueue is null)
+		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
+	return task;
+}
+
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	// A wake behind Dead waits for exit, and wakes grant in request order.
+	{
+		auto exit = new Promise!ProcessState;
+		int[] grants;
+		auto queue = new TaskProcessQueue(state =>
+			state == ProcessState.Dead ? exit : resolve(state), ProcessState.Alive);
+		queue.requestDead(() { grants ~= 0; }).ignoreResult();
+		queue.requestAlive(() {
+			grants ~= 1;
+			return resolve();
+		}).ignoreResult();
+		queue.requestAlive(() {
+			grants ~= 2;
+			return resolve();
+		}).ignoreResult();
+		socketManager.loop();
+		assert(grants.length == 0 && queue.deadPending && queue.alivePending);
+
+		exit.fulfill(ProcessState.Dead);
+		socketManager.loop();
+		assert(grants == [0, 1, 2]);
+		assert(!queue.deadPending && !queue.alivePending);
+	}
+
+	// Only explicit Dead supersedes a wake that was queued before it.
+	foreach (supersedes; [true, false])
+	{
+		auto queue = new TaskProcessQueue(state => resolve(state), ProcessState.Alive);
+		string[] outcomes;
+		queue.requestAlive(() {
+			outcomes ~= "wake granted";
+			return resolve();
+		}).then({}, (Exception error) {
+			assert(cast(SessionSubmissionCancelled) error);
+			outcomes ~= "wake cancelled";
+		}).ignoreResult();
+		queue.requestDead(() { outcomes ~= "dead granted"; }, supersedes).ignoreResult();
+		socketManager.loop();
+
+		assert(outcomes == [supersedes ? "wake cancelled" : "wake granted", "dead granted"]);
+		assert(!queue.deadPending && !queue.alivePending);
+	}
+
+	// Reject the in-flight Alive transition with Dead already queued behind it.
+	{
+		auto spawn = new Promise!ProcessState;
+		auto failure = new Exception("spawn failed");
+		auto queue = new TaskProcessQueue(state => spawn);
+		Exception rejected;
+		int deadGrants;
+		queue.requestAlive(delegate Promise!void() {
+			assert(false, "failed wake granted");
+		}).then({}, (Exception error) { rejected = error; }).ignoreResult();
+		socketManager.loop();
+		queue.requestDead(() { ++deadGrants; }).ignoreResult();
+		socketManager.loop();
+		assert(deadGrants == 0 && queue.deadPending);
+
+		spawn.reject(failure);
+		socketManager.loop();
+		assert(rejected is failure);
+		assert(deadGrants == 1);
+		assert(!queue.deadPending && !queue.alivePending);
+	}
+
+	// A throwing grant must release the lock and forward the exception.
+	{
+		auto queue = new TaskProcessQueue(state => resolve(state));
+		auto failure = new Exception("grant failed");
+		Exception rejected;
+		bool nextGranted;
+		queue.requestAlive(delegate Promise!void() { throw failure; })
+			.then({}, (Exception error) { rejected = error; }).ignoreResult();
+		queue.requestAlive(() {
+			nextGranted = true;
+			return resolve();
+		}).ignoreResult();
+		socketManager.loop();
+		assert(rejected is failure && nextGranted);
+	}
+
+	// The next request can grant while the first write is still unsettled.
+	{
+		auto queue = new TaskProcessQueue(state => resolve(state));
+		auto write = new Promise!void;
+		bool completed, deadGranted;
+		queue.requestAlive(() => write).then({ completed = true; }).ignoreResult();
+		socketManager.loop();
+		queue.requestDead(() { deadGranted = true; }).ignoreResult();
+		socketManager.loop();
+		assert(deadGranted && !completed);
+
+		write.fulfill();
+		socketManager.loop();
+		assert(completed);
+	}
+}
+
+@("repumpAfterDead calls the first registration after both Dead grants")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto exit = new Promise!ProcessState;
+	auto queue = new TaskProcessQueue(state => exit, ProcessState.Alive);
+	string[] calls;
+	queue.requestDead(() { calls ~= "first Dead"; }).ignoreResult();
+	queue.requestDead(() { calls ~= "second Dead"; }).ignoreResult();
+	queue.repumpAfterDead({ calls ~= "repump"; });
+	queue.repumpAfterDead({ calls ~= "duplicate"; });
+	socketManager.loop();
+	assert(calls.length == 0);
+
+	exit.fulfill(ProcessState.Dead);
+	socketManager.loop();
+	assert(calls == ["first Dead", "second Dead", "repump"]);
+	assertThrown!AssertError(queue.repumpAfterDead({}));
+}
+
+@("submitThroughWake preserves cancellation from an explicit Dead")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto queue = new TaskProcessQueue(state => resolve(state), ProcessState.Alive);
+	Exception wakeError;
+	Exception outcomeError;
+	auto submitted = submitThroughWake((int, TaskWakeWrite grant) =>
+		queue.requestAlive(() => grant(null)).then({}, (Exception error) {
+			wakeError = error;
+			throw error;
+		}), 1, delegate Promise!SubmissionOutcome(AgentSession) {
+			assert(false, "superseded wake called send");
+		});
+	submitted.then((SubmissionOutcome outcome) {
+		outcomeError = outcome.rejection;
+	}).ignoreResult();
+	queue.requestDead().ignoreResult();
+	socketManager.loop();
+
+	assert(cast(SessionSubmissionCancelled) wakeError);
+	assert(outcomeError is wakeError);
+}
+
+@("submitThroughWake preserves the transition failure and its cause")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto cause = new Exception("spawn failed");
+	auto wakeError = new TaskWakeFailed(cause);
+	auto spawn = new Promise!ProcessState;
+	auto queue = new TaskProcessQueue(state => spawn);
+	Exception outcomeError;
+	submitThroughWake((int, TaskWakeWrite grant) =>
+		queue.requestAlive(() => grant(null)), 1,
+		delegate Promise!SubmissionOutcome(AgentSession) {
+			assert(false, "failed wake called send");
+		}).then((SubmissionOutcome outcome) {
+			outcomeError = outcome.rejection;
+		}).ignoreResult();
+	socketManager.loop();
+
+	spawn.reject(wakeError);
+	socketManager.loop();
+	assert(outcomeError is wakeError);
+	assert(outcomeError.next is cause);
+}
+
+@("submitThroughWake returns the send outcome after settlement")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	foreach (expected; [SubmissionOutcome.init, SubmissionOutcome(new Exception("refused"))])
+	{
+		auto write = new Promise!SubmissionOutcome;
+		int sends, completions;
+		Exception outcomeError;
+		submitThroughWake((int tid, TaskWakeWrite grant) {
+			assert(tid == 17);
+			return grant(null);
+		}, 17, (AgentSession) {
+			++sends;
+			return write;
+		}).then((SubmissionOutcome outcome) {
+			++completions;
+			outcomeError = outcome.rejection;
+		}).ignoreResult();
+		socketManager.loop();
+		assert(sends == 1 && completions == 0);
+
+		write.fulfill(expected);
+		socketManager.loop();
+		assert(sends == 1 && completions == 1);
+		assert(outcomeError is expected.rejection);
+	}
+}
+
+@("submitThroughWake propagates an unexpected send promise rejection")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto write = new Promise!SubmissionOutcome;
+	auto writeError = new Exception("unexpected send failure");
+	Exception rejected;
+	submitThroughWake((int, TaskWakeWrite grant) => grant(null), 1,
+		(AgentSession) => write).then((SubmissionOutcome) {
+			assert(false, "send promise rejection became an outcome");
+		}, (Exception error) {
+			rejected = error;
+		}).ignoreResult();
+
+	write.reject(writeError);
+	socketManager.loop();
+	assert(rejected is writeError);
+}
+
 enum ArchiveState : bool { Unarchived = false, Archived = true }
 enum NativeUndoState { idle, backingUp, inFlight, unverified }
 
@@ -637,6 +1034,17 @@ struct GeneratedSuggestions
 	string traceId;
 }
 
+package(cydo) final class MailboxDeliveryClaim
+{
+	bool pumpBlocked;
+}
+
+struct BrowserSubmissionRejection
+{
+	BrowserSubmissionRejectionKind kind;
+	string reason;
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -705,8 +1113,9 @@ struct TaskData
 	string draft = "";
 
 	// Runtime state (not persisted)
-	/// Nonces of messages accepted in this session lifetime; cleared on exit.
+	/// Nonces of messages accepted or cancelled during the task's lifetime.
 	bool[string] recentNonces;
+	BrowserSubmissionRejection[string] cancelledNonces;
 	/// Exact caller UUID registrations for this history lineage. Browser nonces
 	/// are correlation metadata only; UUID ownership is never FIFO-derived.
 	private NativeSubmission[string] nativeSubmissions;
@@ -715,11 +1124,11 @@ struct TaskData
 	private size_t nativeSendTraceCount;
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
 	/// Browser nonce delivery leases held until the matching submission settles.
-	ulong[string] inFlightUiNonceGeneration;
+	ulong[string] inFlightUiNonceLineage;
 	ProcessLaunch launch;
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
 	HistoryStore history;     // unified: JSONL file events + live stdout events
-	StateQueue!ProcessState* processQueue;
+	TaskProcessQueue processQueue;
 	StateQueue!ArchiveState* archiveQueue;
 	bool archiving;  // true while an archive/unarchive transition is in progress
 	Promise!ProcessState killPromise;  // non-null during active Dead transition
@@ -732,7 +1141,11 @@ struct TaskData
 	/// Runtime-only native rollback serialization. This is intentionally not
 	/// persisted: uncertainty blocks this server process only.
 	NativeUndoState nativeUndoState = NativeUndoState.idle;
-	bool stdinClosed = false;      // set after closeStdin, cleared on session restart/exit
+	ulong sessionIncarnation;
+	bool exitRequested;
+	bool stdinClosed = false;      // explicit End, cleared on session restart/exit
+	package(cydo) MailboxDeliveryClaim mailboxDelivery;
+	package(cydo) ulong mailboxTerminalGeneration;
 	bool needsAttention = false;
 	bool hasPendingQuestion = false;
 	string lastSessionStatus;
@@ -756,7 +1169,6 @@ struct TaskData
 	{
 		nativeSubmissions = null;
 		appServerAcceptedSubmissions = null;
-		inFlightUiNonceGeneration = null;
 	}
 
 	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,

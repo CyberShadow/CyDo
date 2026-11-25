@@ -19,7 +19,7 @@ import type {
 } from "../types";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { AgnosticEvent, TurnEndReason } from "../protocol";
-import { outbox, type OutboxEntry } from "../outbox";
+import { isPendingSend, outbox, type OutboxEntry } from "../outbox";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
@@ -1052,10 +1052,7 @@ export function MessageList({
       ),
     );
     const extras = pending
-      .filter(
-        (e) =>
-          e.recoveredDraft === undefined && !existingIdentities.has(e.nonce),
-      )
+      .filter((e) => isPendingSend(e) && !existingIdentities.has(e.nonce))
       .map(makeOutboxPlaceholder);
     return extras.length === 0 ? messages : [...messages, ...extras];
   }, [messages, taskTid, outboxTick]);

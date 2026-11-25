@@ -19,6 +19,7 @@ enum AgentSubmissionReceipt
 
 struct SubmissionOutcome
 {
+	@property bool cancelled() const { return cast(const SessionSubmissionCancelled) rejection !is null; }
 	Exception rejection;
 }
 
@@ -28,6 +29,24 @@ final class SubmissionHistoryCancelled : Exception
 	this(string reason)
 	{
 		super(reason);
+	}
+}
+
+/// The session that owned the submission closed its input or exited.
+package(cydo) final class SessionSubmissionCancelled : Exception
+{
+	this(string reason, Exception cause = null)
+	{
+		super(reason, __FILE__, __LINE__, cause);
+	}
+}
+
+/// The process queue's transition failed before reaching its goal.
+package(cydo) final class TaskWakeFailed : Exception
+{
+	this(Exception cause)
+	{
+		super(cause.msg, cause.file, cause.line, cause);
 	}
 }
 
@@ -97,7 +116,8 @@ interface AgentSession
 	/// Stop the agent (SIGTERM).
 	void stop();
 
-	/// Close stdin to signal EOF — agent exits gracefully.
+	/// Stop protocol writes and withdraw prompts that require an input reply.
+	/// Retain correlation for written requests and late events until exit.
 	void closeStdin();
 
 	/// Whether force-stop remains actionable after closeStdin() has been requested.
@@ -134,6 +154,11 @@ interface AgentSession
 
 	/// Whether in-flight tool calls are still awaited after closeStdin returns.
 	@property bool toolCallsSurviveStdinClose();
+
+	/// Closure is observable before any rejection it causes. Requests and
+	/// submissions reject through their promises, and fire-and-forget writes
+	/// do nothing once input is closed.
+	@property bool inputClosed();
 
 	/// The work the agent started that is still running outside its turns.
 	/// The agent starts a turn of its own when that work reports, so a

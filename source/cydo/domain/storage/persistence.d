@@ -57,7 +57,8 @@ struct QuestionRecord
 	int qid, askerTid, answererTid;
 	string text, answer;
 	QuestionState state;
-	bool presented; // in memory only
+	// Runtime delivery state. Open questions are queued again after restart.
+	bool presented;
 	bool reminded;
 }
 
