@@ -3842,6 +3842,12 @@ pre.extra-field-value {
   margin-bottom: 32px;
 }
 
+.welcome-page > .welcome-page-header {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+}
+
 .logo-banner {
   width: 300px;
   height: auto;
@@ -4126,6 +4132,38 @@ pre.extra-field-value {
 
 .sidebar-header-right {
   justify-content: flex-end;
+}
+
+.account-sign-in {
+  display: grid;
+  gap: 4px;
+}
+
+.account-sign-in-label {
+  color: var(--text-dim);
+  font-size: 0.75rem;
+}
+
+.account-sign-in-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.account-sign-in-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.account-sign-in-actions button:hover {
+  background: var(--bg-tertiary);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .sidebar-search-btn {

@@ -181,3 +181,63 @@ disabledTest(
     expect((await request.get("/auth/status")).status()).toBe(204);
   },
 );
+
+passwordTest(
+  "Log out revokes the current session",
+  claudeOnly,
+  async ({ page, context, baseURL }) => {
+    await page.goto(projectPath);
+    await submitPassword(page);
+    await expect(newTask(page)).toBeVisible();
+    const cookies = await sessionCookies(context);
+    expect(cookies).toHaveLength(1);
+
+    await page.getByRole("button", { name: "Log out", exact: true }).click();
+    await expect(page).toHaveURL(baseURL + "/auth/login");
+    expect(await sessionCookies(context)).toEqual([]);
+
+    await page.goto("/");
+    await expect(page).toHaveURL(baseURL + "/auth/login?next=%2F");
+    await context.addCookies(cookies);
+    await page.goto("/");
+    await expect(page).toHaveURL(baseURL + "/auth/login?next=%2F");
+  },
+);
+
+passwordTest(
+  "Log out everywhere signs out a second browser and preserves its return path",
+  claudeOnly,
+  async ({ page, browser, baseURL }) => {
+    const otherContext = await browser.newContext({ baseURL });
+    try {
+      const otherPage = await otherContext.newPage();
+      const otherPath = projectPath + "?browser=second";
+      await page.goto(projectPath);
+      await submitPassword(page);
+      await expect(newTask(page)).toBeVisible();
+      await otherPage.goto(otherPath);
+      await submitPassword(otherPage);
+      await expect(otherPage).toHaveURL(baseURL + otherPath);
+      await expect(newTask(otherPage)).toBeVisible();
+
+      await page
+        .getByRole("button", { name: "Log out everywhere", exact: true })
+        .click();
+      await expect(page).toHaveURL(baseURL + "/auth/login");
+      await expect(
+        otherPage.getByText("Signed out", { exact: true }),
+      ).toBeVisible();
+      await otherPage
+        .getByRole("link", { name: "Log in", exact: true })
+        .click();
+      await expect(otherPage).toHaveURL(
+        baseURL + "/auth/login?next=" + encodeURIComponent(otherPath),
+      );
+      await submitPassword(otherPage);
+      await expect(otherPage).toHaveURL(baseURL + otherPath);
+      await expect(newTask(otherPage)).toBeVisible();
+    } finally {
+      await otherContext.close();
+    }
+  },
+);

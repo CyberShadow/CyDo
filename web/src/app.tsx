@@ -84,6 +84,7 @@ function AppContent() {
     serverError,
     dismissServerError,
     devMode,
+    authEnabled,
     ui,
     heicConversion,
     getHeicConversion,
@@ -273,6 +274,7 @@ function AppContent() {
             <ThemeToggle corner theme={theme} onToggle={toggleTheme} />
             {connected ? (
               <WelcomePage
+                authEnabled={authEnabled}
                 workspaces={workspaces}
                 tasks={tasks}
                 tasksLoaded={tasksLoaded}
@@ -482,6 +484,7 @@ function AppContent() {
           )}
           {!connected && signedOut && connectionOverlay}
           <Sidebar
+            authEnabled={authEnabled}
             tasks={sidebarTasks}
             tasksLoading={tasksLoading}
             activeTaskId={activeTaskId}

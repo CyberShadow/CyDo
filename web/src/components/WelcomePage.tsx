@@ -6,10 +6,12 @@ import { TaskTypeIcon, hasTaskTypeIcon } from "./TaskTypeIcon";
 import { computeStatusClass } from "./Sidebar";
 import { isPlainLeftClick, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
+import { AccountMenu } from "./AccountMenu";
 import { LogoBanner } from "./LogoBanner";
 import { RefreshWorkspacesButton } from "./RefreshWorkspacesButton";
 
 interface Props {
+  authEnabled?: boolean;
   workspaces: WorkspaceInfo[];
   tasks: Map<string, TaskState>;
   tasksLoaded: boolean;
@@ -246,6 +248,7 @@ function ActiveSessions({
 }
 
 export function WelcomePage({
+  authEnabled,
   workspaces,
   tasks,
   tasksLoaded,
@@ -465,6 +468,7 @@ export function WelcomePage({
     <div class="welcome-page">
       <header class="welcome-page-header">
         <LogoBanner />
+        {authEnabled && <AccountMenu />}
       </header>
       <NoticeBar notices={notices} />
       <div class="welcome-filter-row">
