@@ -222,8 +222,8 @@ version (unittest) enum claudeQueueRewindRows = claudeQueueCutRows[0 .. 3]
 	`{"type":"file-history-snapshot","messageId":"x"}`,
 	`{"type":"api-request","version":"2.1.330"}`,
 	`{"type":"queue-operation","operation":"enqueue","content":"steer abandoned turn"}`,
-	`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"steer abandoned turn","commandUuid":"S"}`,
-	`{"type":"attachment","uuid":"attach","parentUuid":"x","attachment":{"type":"queued_command","prompt":"steer abandoned turn","source_uuid":"S"}}`,
+	`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"steer abandoned turn","commandUuid":"10000000-0000-4000-8000-000000000013"}`,
+	`{"type":"attachment","uuid":"attach","parentUuid":"x","attachment":{"type":"queued_command","prompt":"steer abandoned turn","source_uuid":"10000000-0000-4000-8000-000000000013"}}`,
 	claudeQueueCutRows[7],
 	`{"type":"last-prompt","lastPrompt":"X","rewound":true,"leafUuid":"A","cutUuid":"x"}`,
 ];

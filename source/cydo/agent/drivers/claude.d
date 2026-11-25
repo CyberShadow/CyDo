@@ -711,9 +711,13 @@ class ClaudeCodeAgent : Agent
 
 			if (kind == HistoryRowKind.assistant)
 			{
-				assert(row.message.id.length > 0, "Claude assistant message ID is required");
 				@JSONPartial static struct StopProbe { string type; }
-				assert(jsonParse!StopProbe(events[$ - 1].translated).type == "turn/stop");
+				auto end = jsonParse!StopProbe(events[$ - 1].translated);
+				// Parse diagnostics are standalone events, not assistant fragments.
+				if (events.length == 1 && end.type == "agent/unrecognized")
+					return events;
+				assert(row.message.id.length > 0, "Claude assistant message ID is required");
+				assert(end.type == "turn/stop");
 				auto items = events[0 .. $ - 1];
 				assert(items.length % 2 == 0);
 				TranslatedEvent[] previous;
@@ -771,10 +775,12 @@ class ClaudeCodeAgent : Agent
 	{
 		import cydo.protocol : parseIso8601Timestamp;
 
-		auto record = jsonParse!ClaudeRecordProbe(rawLine);
+		import cydo.agent.drivers.claude_history_user : ClaudeHistoryRecord;
+		auto record = ClaudeHistoryRecord.parse(rawLine);
 		enforce(record.type.length != 0, "Claude history record has no type");
-		auto timestamp = record.timestamp.isNull ? Nullable!AbsTime.init
-			: Nullable!AbsTime(parseIso8601Timestamp(record.timestamp.get));
+		auto rawTimestamp = record.timestampText();
+		auto timestamp = rawTimestamp.isNull ? Nullable!AbsTime.init
+			: Nullable!AbsTime(parseIso8601Timestamp(rawTimestamp.get));
 		if (record.type != "user" && record.type != "assistant")
 			return Nullable!AbsTime.init;
 		enforce(!timestamp.isNull, "Claude work record has no timestamp");
@@ -4659,13 +4665,6 @@ private JSONFragment buildClaudeContentBlocks(const(ContentBlock)[] blocks)
 
 // ─── History translation (stateless — complete JSONL messages) ────────────
 
-@JSONPartial
-private struct ClaudeRecordProbe
-{
-	string type;
-	string subtype;
-	@JSONOptional Nullable!string timestamp;
-}
 
 unittest
 {
@@ -4704,9 +4703,15 @@ private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine, size_t blo
 {
 	import cydo.protocol : parseIso8601Timestamp;
 
-	ClaudeRecordProbe probe;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryRecord;
+
+	ClaudeHistoryRecord probe;
+	Nullable!string rawTimestamp;
 	try
-		probe = jsonParse!ClaudeRecordProbe(rawLine);
+	{
+		probe = ClaudeHistoryRecord.parse(rawLine);
+		rawTimestamp = probe.timestampText();
+	}
 	catch (Exception e)
 	{
 		import cydo.protocol : makeUnrecognizedEvent;
@@ -4714,7 +4719,7 @@ private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine, size_t blo
 		return [TranslatedEvent(makeUnrecognizedEvent("history parse error: " ~ e.msg), rawLine)];
 	}
 
-	auto ts = probe.timestamp.isNull ? AbsTime.init : parseIso8601Timestamp(probe.timestamp.get);
+	auto ts = rawTimestamp.isNull ? AbsTime.init : parseIso8601Timestamp(rawTimestamp.get);
 
 	TranslatedEvent[] result;
 	switch (probe.type)
@@ -5058,53 +5063,64 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 /// Translate a Claude history user message to item/result + item/started events.
 private TranslatedEvent[] normalizeUserHistory(string rawLine)
 {
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
 	import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent;
 
-	@JSONPartial static struct ClaudeUserMsg { JSONFragment content; }
-	@JSONPartial static struct ClaudeUser
-	{
-		ClaudeUserMsg message;
-		@JSONOptional bool isReplay;
-		@JSONOptional bool isSynthetic;
-		@JSONOptional bool isMeta;
-		@JSONOptional bool isSteering;
-		@JSONOptional bool pending;
-		@JSONOptional string uuid;
-		@JSONOptional string parent_tool_use_id;
-		@JSONOptional bool isSidechain;
-		@JSONOptional JSONFragment toolUseResult;
-		@JSONOptional JSONFragment tool_use_result;
-	}
-
-	ClaudeUser raw;
-	try
-		raw = jsonParse!ClaudeUser(rawLine);
-	catch (Exception e)
-	{ tracef("normalizeUserHistory: parse error: %s", e.msg); return []; }
-
-	auto contentJson = raw.message.content.json;
-	if (contentJson is null || contentJson.length == 0)
+	ClaudeHistoryUser.Item[] items;
+	ClaudeHistoryUser raw;
+	try raw = ClaudeHistoryUser.parse(rawLine, items);
+	catch (Exception error)
+	{ tracef("normalizeUserHistory: parse error: %s", error.msg); return []; }
+	// Claude hides string caveats but renders caveat blocks in an array.
+	auto content = raw.message.content.json;
+	if (raw.isMeta && content.length && content[0] == '"' && items[0].isCaveat)
 		return [];
 
 	TranslatedEvent[] events;
 
-	if (contentJson[0] == '"')
+	// Collect user content blocks (text + image); emit tool_results separately.
+	ContentBlock[] userBlocks;
+	foreach (ref item; items)
 	{
-		// String content → user_message item.
-		string text;
-		try text = jsonParse!string(contentJson);
-		catch (Exception) {}
-		if (raw.isMeta && text.startsWith("<local-command-caveat>"))
-			return [];
+		if (item.type == "tool_result")
+		{
+			ItemResultEvent ev;
+			ev.item_id  = item.tool_use_id;
+			auto cj2 = item.content.json;
+			if (cj2 is null || cj2.length == 0)
+				ev.content = JSONFragment(`[{"type":"text","text":""}]`);
+			else if (cj2[0] == '"')
+				ev.content = JSONFragment(`[{"type":"text","text":` ~ cj2 ~ `}]`);
+			else
+				ev.content = item.content;
+			ev.is_error = item.is_error;
+			if (raw.toolUseResult.json !is null && raw.toolUseResult.json.length > 0)
+				ev.tool_result = raw.toolUseResult;
+			else if (raw.tool_use_result.json !is null && raw.tool_use_result.json.length > 0)
+				ev.tool_result = raw.tool_use_result;
+			events ~= TranslatedEvent(toJson(ev), rawLine);
+		}
+		else if (item.isUserBlock)
+		{
+			ContentBlock cb;
+			cb.type = item.type;
+			if (item.type == "text")
+				cb.text = item.text;
+			else
+			{
+				cb.data = item.source.data;
+				cb.media_type = item.source.media_type;
+			}
+			userBlocks ~= cb;
+		}
+	}
 
-		ContentBlock cb;
-		cb.type = "text";
-		cb.text = text;
-
+	if (userBlocks.length > 0)
+	{
 		ItemStartedEvent ev;
 		ev.item_id     = "cc-user-msg";
 		ev.item_type   = "user_message";
-		ev.content     = [cb];
+		ev.content     = userBlocks;
 		ev.is_replay   = raw.isReplay;
 		ev.is_synthetic = raw.isSynthetic;
 		ev.is_meta     = raw.isMeta;
@@ -5114,84 +5130,6 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine)
 		ev.parent_tool_use_id = raw.parent_tool_use_id;
 		ev.is_sidechain       = raw.isSidechain;
 		events ~= TranslatedEvent(toJson(ev), rawLine);
-	}
-	else if (contentJson[0] == '[')
-	{
-		@JSONPartial
-		static struct ImageSource
-		{
-			@JSONOptional string data;
-			@JSONOptional string media_type;
-		}
-		@JSONPartial
-		static struct ContentItem
-		{
-			string type;
-			@JSONOptional string tool_use_id;
-			@JSONOptional JSONFragment content;
-			@JSONOptional bool is_error;
-			@JSONOptional string text;
-			@JSONOptional ImageSource source;
-		}
-		ContentItem[] items;
-		try items = jsonParse!(ContentItem[])(contentJson);
-		catch (Exception e) { tracef("normalizeUserHistory: content parse error: %s", e.msg); return events; }
-
-		// Collect user content blocks (text + image); emit tool_results separately.
-		ContentBlock[] userBlocks;
-		foreach (ref item; items)
-		{
-			if (item.type == "tool_result")
-			{
-				ItemResultEvent ev;
-				ev.item_id  = item.tool_use_id;
-				auto cj2 = item.content.json;
-				if (cj2 is null || cj2.length == 0)
-					ev.content = JSONFragment(`[{"type":"text","text":""}]`);
-				else if (cj2[0] == '"')
-					ev.content = JSONFragment(`[{"type":"text","text":` ~ cj2 ~ `}]`);
-				else
-					ev.content = item.content;
-				ev.is_error = item.is_error;
-				if (raw.toolUseResult.json !is null && raw.toolUseResult.json.length > 0)
-					ev.tool_result = raw.toolUseResult;
-				else if (raw.tool_use_result.json !is null && raw.tool_use_result.json.length > 0)
-					ev.tool_result = raw.tool_use_result;
-				events ~= TranslatedEvent(toJson(ev), rawLine);
-			}
-			else if (item.type == "text")
-			{
-				ContentBlock cb;
-				cb.type = "text";
-				cb.text = item.text;
-				userBlocks ~= cb;
-			}
-			else if (item.type == "image")
-			{
-				ContentBlock cb;
-				cb.type       = "image";
-				cb.data       = item.source.data;
-				cb.media_type = item.source.media_type;
-				userBlocks ~= cb;
-			}
-		}
-
-		if (userBlocks.length > 0)
-		{
-			ItemStartedEvent ev;
-			ev.item_id     = "cc-user-msg";
-			ev.item_type   = "user_message";
-			ev.content     = userBlocks;
-			ev.is_replay   = raw.isReplay;
-			ev.is_synthetic = raw.isSynthetic;
-			ev.is_meta     = raw.isMeta;
-			ev.is_steering        = raw.isSteering;
-			ev.pending            = raw.pending;
-			ev.uuid               = raw.uuid;
-			ev.parent_tool_use_id = raw.parent_tool_use_id;
-			ev.is_sidechain       = raw.isSidechain;
-			events ~= TranslatedEvent(toJson(ev), rawLine);
-		}
 	}
 
 	return events;
@@ -7290,6 +7228,54 @@ unittest
 	assert(events.length == 0);
 	session.translateLiveLine(live);
 	assert(events.length == 1 && events[0].translated == replayed[0].translated);
+}
+
+@("Claude history preserves typed content blocks and hides scalar meta caveats")
+unittest
+{
+	import cydo.protocol : AgentUnrecognizedEvent, ContentBlock, ItemStartedEvent;
+
+	enum caveat = "<local-command-caveat>local output</local-command-caveat>";
+	auto caveatBlock = `{"type":"text","text":` ~ toJson(caveat) ~ "}";
+	enum image = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}`;
+	enum row = `{"type":"user","uuid":"prompt","isMeta":true,"message":{"role":"user","content":`;
+
+	struct Case
+	{
+		string content;
+		ContentBlock[] blocks;
+	}
+
+	foreach (testCase; [
+		Case(toJson(caveat)),
+		Case(`[` ~ caveatBlock ~ "]", [ContentBlock(type: "text", text: caveat)]),
+		Case(`[` ~ caveatBlock ~ "," ~ image ~ `,{"type":"text","text":"queued"}]`, [
+			ContentBlock(type: "text", text: caveat),
+			ContentBlock(type: "image", data: "AA==", media_type: "image/png"),
+			ContentBlock(type: "text", text: "queued"),
+		]),
+		Case(`"escaped\ntext"`, [ContentBlock(type: "text", text: "escaped\ntext")]),
+		Case(`[{"type":"image","source":{"media_type":true,"data":"AA=="}}]`),
+		Case(`{"type":"text","text":"wrong content shape"}`),
+	])
+	{
+		auto events = translateClaudeHistoryEvent(row ~ testCase.content ~ "}}");
+		assert(events.length == (testCase.blocks.length ? 1 : 0), testCase.content);
+		foreach (event; events)
+		{
+			auto user = jsonParse!ItemStartedEvent(event.translated);
+			assert(user.item_type == "user_message" && user.is_meta && user.uuid == "prompt");
+			assert(user.content == testCase.blocks, testCase.content);
+		}
+	}
+
+	foreach (content; [`"\uDC00"`, `[{"type":"text","text":"\uDC00"}]`])
+	{
+		auto events = translateClaudeHistoryEvent(row ~ content ~ "}}");
+		assert(events.length == 1, content);
+		auto diagnostic = jsonParse!AgentUnrecognizedEvent(events[0].translated);
+		assert(diagnostic.type == "agent/unrecognized", content);
+	}
 }
 
 unittest

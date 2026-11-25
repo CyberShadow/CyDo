@@ -5,7 +5,6 @@ import {
   sendMessage,
   killSession,
   responseTimeout,
-  assistantText,
   currentTaskTid,
   historyPathForTask,
   readHistoryFile,
@@ -16,15 +15,39 @@ test(
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
     const steer = "UNSEND_ME_steering_text";
+    const kept = 'Please reply with "KEPT_AS_STEERING"';
+    const edited = "EDITED_STEERING";
 
     await enterSession(page);
     // Keep the turn busy so the next message queues behind it.
     await sendMessage(page, "run command sleep 15");
-    await expect(page.locator(".tool-call", { hasText: "sleep 15" })).toBeVisible(
-      { timeout: responseTimeout(agentType) },
-    );
+    await expect(
+      page.locator(".tool-call", { hasText: "sleep 15" }),
+    ).toBeVisible({ timeout: responseTimeout(agentType) });
 
     await sendMessage(page, steer);
+    await sendMessage(page, kept);
+    const historyPath = historyPathForTask(currentTaskTid(page));
+    type QueueRecord = {
+      type: string;
+      operation?: string;
+      content?: string;
+      commandUuid?: string;
+      message?: { content: string };
+      attachment?: { type: string; source_uuid?: string; prompt?: string };
+    };
+    const records = (): QueueRecord[] =>
+      readHistoryFile(historyPath)
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    await expect
+      .poll(() =>
+        records().some(
+          (row) => row.operation === "enqueue" && row.content === kept,
+        ),
+      )
+      .toBe(true);
     const queued = page
       .locator(".message-wrapper:visible", {
         has: page.locator(".message.user-message", { hasText: steer }),
@@ -40,35 +63,66 @@ test(
       steer,
     );
 
-    // The turn finishes without the model ever seeing the withdrawn message.
-    await expect(assistantText(page, "Done.")).toBeVisible({
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
       timeout: responseTimeout(agentType),
     });
-    const historyPath = historyPathForTask(currentTaskTid(page));
-    await expect
-      .poll(() => readHistoryFile(historyPath).includes(`"content":"${steer}"`))
-      .toBe(true);
+    const steeringMessage = page.locator(
+      ".message.user-message.steering-message",
+      {
+        hasText: kept,
+      },
+    );
+    await expect(steeringMessage).toHaveCount(1);
     expect(
-      readHistoryFile(historyPath)
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line))
-        .some(
-          (record) =>
-            (record.type === "attachment" &&
-              record.attachment?.prompt === steer) ||
-            (record.type === "user" && record.message?.content === steer),
-        ),
+      records().some(
+        (row) => row.operation === "enqueue" && row.content === steer,
+      ),
+    ).toBe(true);
+    expect(
+      records().some(
+        (row) =>
+          row.attachment?.prompt === steer || row.message?.content === steer,
+      ),
     ).toBe(false);
 
     // Reloaded from the session file, the withdrawn message stays gone.
     await killSession(page, agentType);
     await page.reload();
-    await expect(assistantText(page, "Done.")).toBeVisible({
+    await expect(steeringMessage).toHaveCount(1, {
       timeout: responseTimeout(agentType),
     });
     await expect(
       page.locator(".message.user-message", { hasText: steer }),
     ).toHaveCount(0);
+
+    const wrapper = page.locator(".message-wrapper", { has: steeringMessage });
+    await wrapper.hover();
+    await wrapper.locator('[title="Edit message"]').click();
+    await page.locator(".edit-textarea").fill(edited);
+    await page.locator(".edit-actions .btn-primary").click();
+
+    await expect(
+      page.locator(".message.user-message.steering-message", {
+        hasText: edited,
+      }),
+    ).toHaveCount(1);
+    await expect(steeringMessage).toHaveCount(0);
+    const persisted = records();
+    const remove = persisted.find(
+      (row) => row.operation === "remove" && row.content === edited,
+    );
+    expect(remove?.commandUuid).toBeTruthy();
+    expect(
+      persisted.some(
+        (row) => row.operation === "enqueue" && row.content === edited,
+      ),
+    ).toBe(true);
+    expect(
+      persisted.find(
+        (row) =>
+          row.attachment?.type === "queued_command" &&
+          row.attachment.source_uuid === remove?.commandUuid,
+      )?.attachment?.prompt,
+    ).toBe(edited);
   },
 );

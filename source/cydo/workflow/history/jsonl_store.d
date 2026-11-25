@@ -827,7 +827,7 @@ unittest
 	assert(truncateJsonl(path, "x", &agent.forkIdMatchesLine,
 		&agent.historyLinesDependentOn, true) == 5);
 	assert(readText(path) == retainedTurn);
-	assert(classifyClaudeQueueRecords(readText(path), null).length == 0);
+	assert(classifyClaudeQueueRecords(readText(path), null).outcomes.length == 0);
 
 	enum priorEnqueue = `{"type":"queue-operation","operation":"enqueue","content":"prior"}` ~ "\n";
 	enum pending = `{"type":"queue-operation","operation":"enqueue","content":"Y"}` ~ "\n";
@@ -842,7 +842,7 @@ unittest
 		&agent.historyLinesDependentOn, true) == 5);
 	auto kept = readText(path);
 	assert(kept == priorQueue ~ retainedTurn ~ pending ~ neutral);
-	auto outcomes = classifyClaudeQueueRecords(kept, null);
+	auto outcomes = classifyClaudeQueueRecords(kept, null).outcomes;
 	assert(outcomes.length == 2);
 	assert(outcomes[1].kind == ClaudeQueueOutcomeKind.turnStart);
 	assert(outcomes[7].kind == ClaudeQueueOutcomeKind.queued);

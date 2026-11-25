@@ -4,12 +4,15 @@
 /// `queue-operation` `enqueue` row carrying only the message text. What
 /// became of the message is recorded later, in one of these shapes:
 ///
-/// - consumed as a turn opener: a `dequeue` row followed by the echoed
-///   `user` row (possibly after a synthetic assistant row), whose text
-///   matches the enqueue unless the message was since edited;
+/// - consumed as a turn opener: one dequeue per send, followed by the
+///   echoed `user` row, possibly after a synthetic assistant row. A merged
+///   echo lists the other members in `mergedSendUuids`; the queue is
+/// priority-ordered; a single
+///   echo's text identifies it. A peer or matching meta delivery can echo too;
 /// - absorbed mid-turn as steering (≥2.1.250): a `remove` row with reason
 ///   `absorbed_mid_turn` and the message text, next to a `queued_command`
 ///   attachment;
+/// - popped back to the prompt editor: a text-bearing popAll or popOne;
 /// - withdrawn before consumption (`cancel_async_message`, ≥2.1.250): an
 ///   anonymous `dequeue` row with no echo. It names neither the message nor
 ///   its text, and need not target the front of the queue.
@@ -18,13 +21,75 @@
 /// queue unconsumed, and classified mid-turn consumption only by assistant
 /// output following a `dequeue` with no echo.
 ///
-/// Outcomes therefore cannot be decided one row at a time: deciding whether a
-/// `dequeue` opened a turn needs lookahead, and a withdrawal can only be
-/// attributed once every other message has been accounted for. This module
-/// classifies the whole file up front.
+/// Outcomes are decided in two steps.
+///
+/// First, the rows yield *claims*, each needing one enqueue recorded before
+/// it:
+/// - each consumed send, which is one of the dequeues an echo consumes;
+/// - each steering remove, which must match the enqueue's text;
+/// - each `popAll`/`popOne` row, which names the entry it returned to the
+///   prompt editor by its text;
+/// - each withdrawal, which is any other dequeue of a run;
+/// - each legacy record.
+///
+/// A run of dequeues stays open across enqueues and synthetic assistant rows.
+/// An echo consumes the last k unconsumed dequeues of its run, where k = 1 +
+/// `mergedSendUuids.length`. Missing dequeue evidence for a merge is
+/// a history error because replay cannot safely recover its member linkage.
+///
+/// The first user row after a dequeue is its echo by position, even if it was
+/// edited. That row can be a canonical prompt, or an `isMeta` delivery (a
+/// peer hand-back, or a row with an enqueued message's text). After a real
+/// assistant row, or after an earlier echo of the same run, a user row is an
+/// echo only when corroborated: it must carry a merge link, be a meta
+/// delivery, or repeat an enqueued message's text.
+///
+/// Several things show that a pending send was not consumed:
+/// - Output of the prior turn can be written between a dequeue and its echo.
+/// - Older CLIs consumed dequeued messages mid-turn.
+/// - Older CLIs also delivered a batch as consecutive rows.
+///
+/// So an uncorroborated row closes the run without being its echo. A real
+/// assistant row also closes a run once that run has consumed a send. A
+/// remove, a pop, or EOF closes it too.
+///
+/// Second, claims are matched to distinct enqueues. Every claim must match,
+/// and unmatched enqueues are still queued. Each claim takes its preferred
+/// enqueue that leaves a complete matching for all remaining claims:
+/// - consumed sends, steering removes, pops and legacy records first, in file
+///   order, each preferring the oldest eligible enqueue. A single-send echo
+///   first prefers an enqueue with its exact text, because the CLI's queue is
+///   priority-ordered and can hold entries left by an earlier process;
+/// - then withdrawals, in file order, each preferring the latest eligible
+///   enqueue, because the host usually withdraws what it sent last.
+///
+/// Which of two dropped messages is called withdrawn and which consumed can
+/// be arbitrary. Both disappear, and identities come from the echo and remove
+/// rows.
+///
+/// The queue belongs to the CLI process, and `--resume` starts with an empty
+/// queue. An enqueue left unresolved by a dead process stays queued, unless
+/// an edited or wrapped echo gives text preference nothing to match. In that
+/// case FIFO can assign it to a later turn start.
+///
+/// A dequeue, an anonymous remove or a pop on an empty physical queue is
+/// ignored. An identified remove still requires an eligible enqueue, and
+/// incomplete attributions fail at history load.
+///
+/// Legacy reason-less removes and modern delivered_to_agent removes remain
+/// anonymous. Legacy joined echoes without merge identities can label an
+/// earlier member steering. Edited late echoes can fail corroboration,
+/// and corroboration can match a historically queued text. Modern wrapped
+/// wakeups without a matching text or peer origin are not detected.
+/// Enqueues have no native identity. Editing steering text to match an
+/// older eligible enqueue can reassign its remove to that older row.
+/// An orphan can still shift FIFO attribution for a later merge after resume.
 module cydo.agent.drivers.claude_queue;
 
+import cydo.agent.drivers.claude_history_user : claudeQueueBoolean, claudeQueueObject, claudeQueueProbe, claudeQueueString, requireClaudeQueueUuid;
 import cydo.foundation.text.jsonl : jsonlRows;
+
+public import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
 
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
 
@@ -38,7 +103,8 @@ enum ClaudeQueueOutcomeKind
 	steering,
 	/// Taken off the queue unconsumed by a pre-2.1.250 CLI.
 	removed,
-	/// Withdrawn by the host before consumption; `line` is its `dequeue` row.
+	/// Withdrawn by the host before consumption or popped back to the editor;
+	/// `line` is its `dequeue`, `popAll` or `popOne` row.
 	cancelled,
 }
 
@@ -47,90 +113,113 @@ struct ClaudeQueueOutcome
 	ClaudeQueueOutcomeKind kind;
 	/// 1-based line at which the outcome is recorded; 0 for `queued`.
 	int line;
+	string nativeUuid;
 	/// 1-based dequeue line for a turn opener; 0 for other outcomes.
 	int dequeueLine;
+}
+
+struct ClaudeQueueClassification
+{
+	ClaudeQueueOutcome[int] outcomes;
+	string[][int] mergedSendUuids; // by echo line
+	bool[int] duplicateRows; // physical rows already seen with the same UUID and bytes
 }
 
 /// Classify every `enqueue` row of a Claude session file, keyed by its
 /// 1-based line number. Rows on `inactiveLines` (rewound branches) are
 /// ignored.
-ClaudeQueueOutcome[int] classifyClaudeQueueRecords(string content,
+ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 	const bool[int] inactiveLines)
 {
-	Row[] rows;
+	string[] rows;
 	foreach (line; content.jsonlRows)
-		rows ~= cast(int) rows.length + 1 in inactiveLines ? Row.init : Row.parse(line);
+		rows ~= cast(int) rows.length + 1 in inactiveLines ? null : line;
 
-	ClaudeQueueOutcome[int] outcomes;
-	Entry[] queued; // unresolved enqueues, in enqueue order
-	int[] withdrawals; // dequeue lines that opened no turn (≥2.1.250)
-	bool legacy = true;
-
-	void resolve(size_t queueIndex, ClaudeQueueOutcomeKind kind, int line, int dequeueLine = 0)
+	ClaudeQueueClassification result;
+	Entry[] enqueues;
+	auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows);
+	bool[] taken = new bool[enqueues.length];
+	bool[] resolved = new bool[claims.length];
+	if (!feasible(enqueues, taken, claims, resolved))
 	{
-		outcomes[queued[queueIndex].line] = ClaudeQueueOutcome(kind, line, dequeueLine);
-		queued = queued[0 .. queueIndex] ~ queued[queueIndex + 1 .. $];
-	}
-
-	// Index of the oldest unresolved message with this text, else the front.
-	size_t byText(string text)
-	{
-		foreach (i, entry; queued)
-			if (entry.text == text)
-				return i;
-		return 0;
-	}
-
-	foreach (i, row; rows)
-	{
-		auto lineNum = cast(int) i + 1;
-		if (row.version_.length > 0)
-			legacy = versionBefore(row.version_, 2, 1, 250);
-		if (row.kind != RowKind.queueOperation)
-			continue;
-		switch (row.operation)
+		// Prefix feasibility is monotone. Locate the first impossible claim
+		// so the diagnostic identifies the affected physical record.
+		size_t first = 1, last = claims.length;
+		while (first < last)
 		{
-			case "enqueue":
-				outcomes[lineNum] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued, 0);
-				queued ~= Entry(lineNum, row.text);
-				break;
-			case "dequeue":
-				if (queued.length == 0)
-					break;
-				auto echo = findEcho(rows, i + 1);
-				if (echo >= 0)
-					resolve(byText(rows[echo].text), ClaudeQueueOutcomeKind.turnStart,
-						cast(int) echo + 1, lineNum);
-				else if (legacy)
-					resolve(0, ClaudeQueueOutcomeKind.steering, lineNum);
-				else
-					withdrawals ~= lineNum;
-				break;
-			case "remove":
-				if (queued.length == 0)
-					break;
-				if (row.reason == "absorbed_mid_turn")
-					resolve(byText(row.text), ClaudeQueueOutcomeKind.steering, lineNum);
-				else
-					resolve(0, ClaudeQueueOutcomeKind.removed, lineNum);
-				break;
-			default:
-				break;
+			auto middle = first + (last - first) / 2;
+			if (feasible(enqueues, taken, claims[0 .. middle], resolved[0 .. middle]))
+				first = middle + 1;
+			else
+				last = middle;
 		}
+		auto claim = claims[first - 1];
+		throw new ClaudeQueueHistoryError("no complete Claude queue attribution",
+			claim.outcomeLine, claim.isTextConstrained ? "content" : "operation");
 	}
 
-	// A withdrawal record names no message. Every consumed message has been
-	// matched by now, so each withdrawal belongs to one of the messages still
-	// unresolved that were enqueued before it; the host withdraws the message
-	// it sent most recently, so prefer the latest.
-	foreach (withdrawal; withdrawals)
-		foreach_reverse (j, entry; queued)
-			if (entry.line < withdrawal)
+	foreach (enqueue; enqueues)
+		result.outcomes[enqueue.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
+
+	void assign(size_t index, Claim claim)
+	{
+		assert(!taken[index]);
+		taken[index] = true;
+		result.outcomes[enqueues[index].line] = ClaudeQueueOutcome(
+			claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
+			(claim.kind == ClaimKind.consumption ? claim.deadline : 0));
+	}
+
+	foreach (i, claim; claims)
+	{
+		// Anonymous withdrawals have lower priority than all other claims.
+		if (claim.kind == ClaimKind.withdrawal)
+			continue;
+		resolved[i] = true;
+		bool tryAssign(bool requirePreferredText)
+		{
+			foreach (index, enqueue; enqueues)
 			{
-				resolve(j, ClaudeQueueOutcomeKind.cancelled, withdrawal);
+				// Enqueues are ordered, and eligibility ends at the claim.
+				if (enqueue.line >= claim.deadline)
+					break;
+				if (taken[index] || !claim.accepts(enqueue)
+					|| (claim.preferText && requirePreferredText != (enqueue.text == claim.text)))
+					continue;
+				taken[index] = true;
+				auto remainsFeasible = feasible(enqueues, taken, claims, resolved);
+				taken[index] = false;
+				if (remainsFeasible)
+				{
+					assign(index, claim);
+					return true;
+				}
+			}
+			return false;
+		}
+		// Match priority-ordered singleton echoes by text before falling
+		// back to the oldest feasible send, including after a text edit.
+		bool assigned = (claim.preferText && tryAssign(true)) || tryAssign(false);
+		assert(assigned, "feasible Claude queue claim must have an eligible enqueue");
+	}
+
+	foreach (i, claim; claims)
+	{
+		// Remaining withdrawals have nested deadlines. Processing the
+		// earliest one first preserves feasibility for every later one.
+		if (resolved[i])
+			continue;
+		bool assigned;
+		foreach_reverse (index, enqueue; enqueues)
+			if (!taken[index] && enqueue.line < claim.deadline)
+			{
+				assign(index, claim);
+				assigned = true;
 				break;
 			}
-	return outcomes;
+		assert(assigned, "Claude withdrawal must have an eligible enqueue");
+	}
+	return result;
 }
 
 /// Queue bookkeeping for messages whose recorded outcomes will be removed.
@@ -139,7 +228,7 @@ ClaudeQueueOutcome[int] classifyClaudeQueueRecords(string content,
 bool[int] claudeQueueRecordsDependentOn(string content, scope bool delegate(int line) dropped)
 {
 	bool[int] dependent;
-	foreach (enqueueLine, outcome; classifyClaudeQueueRecords(content, null))
+	foreach (enqueueLine, outcome; classifyClaudeQueueRecords(content, null).outcomes)
 	{
 		if (outcome.kind == ClaudeQueueOutcomeKind.queued || !dropped(outcome.line))
 			continue;
@@ -155,8 +244,283 @@ bool[int] claudeQueueRecordsDependentOn(string content, scope bool delegate(int 
 private:
 
 struct Entry { int line; string text; }
+struct Dequeue
+{
+	int line;
+	bool legacy;
+	int echoLine;
+	string uuid;
+	string text;
+	bool preferText;
+}
 
-enum RowKind { other, queueOperation, user }
+struct Run
+{
+	Dequeue[] dequeues;
+	size_t consumed;
+	bool late;
+}
+
+enum ClaimKind { consumption, steering, transfer, withdrawal, legacySteering, legacyRemoved }
+
+struct Claim
+{
+	ClaimKind kind;
+	int deadline;
+	int outcomeLine;
+	string text;
+	string nativeUuid;
+	bool preferText;
+
+	bool isTextConstrained() const
+	{
+		return kind == ClaimKind.steering || kind == ClaimKind.transfer;
+	}
+
+	bool accepts(Entry enqueue) const
+	{
+		return !isTextConstrained || enqueue.text == text;
+	}
+
+	ClaudeQueueOutcomeKind outcomeKind() const
+	{
+		final switch (kind)
+		{
+		case ClaimKind.consumption: return ClaudeQueueOutcomeKind.turnStart;
+		case ClaimKind.steering, ClaimKind.legacySteering: return ClaudeQueueOutcomeKind.steering;
+		case ClaimKind.withdrawal, ClaimKind.transfer: return ClaudeQueueOutcomeKind.cancelled;
+		case ClaimKind.legacyRemoved: return ClaudeQueueOutcomeKind.removed;
+		}
+	}
+}
+
+Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][int] merged,
+	out bool[int] duplicateRows)
+{
+	Claim[] claims;
+	import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations;
+
+	ClaudeIdentityReservations identities;
+	bool[string] seenUuidRows;
+	Run run;
+	int[string] firstEnqueue;
+	bool legacy = true;
+
+	void closeRun()
+	{
+		foreach (dequeue; run.dequeues)
+		{
+			// A dequeued message without an echo was withdrawn or steered
+			// anonymously by a legacy CLI.
+			if (dequeue.echoLine == 0)
+				claims ~= Claim(dequeue.legacy ? ClaimKind.legacySteering : ClaimKind.withdrawal,
+					dequeue.line, dequeue.line);
+			else
+				claims ~= Claim(ClaimKind.consumption, dequeue.line, dequeue.echoLine,
+					dequeue.text, dequeue.uuid, dequeue.preferText);
+		}
+		run = Run.init;
+	}
+
+	foreach (index, line; rows)
+	{
+		auto lineNum = cast(int) index + 1;
+		if (line in seenUuidRows)
+		{
+			duplicateRows[lineNum] = true;
+			continue;
+		}
+		auto row = Row.parse(line, lineNum, run.dequeues.length > 0);
+		if (row.uuid.length || (row.operation == "remove" && row.reason == "absorbed_mid_turn"
+			&& row.commandUuid.length))
+			seenUuidRows[line] = true;
+		// Some bookkeeping rows omit the CLI version.
+		if (row.version_.length > 0)
+			legacy = versionBefore(row.version_, 2, 1, 250, lineNum);
+		if (row.kind == RowKind.assistant)
+		{
+			// Prior-turn output can sit between a dequeue and its echo.
+			// Once an echo has arrived, assistant output ends that run.
+			if (run.consumed > 0)
+				closeRun();
+			else
+				run.late = true;
+		}
+		if (row.kind != RowKind.queueOperation)
+		{
+			if (row.kind != RowKind.user)
+				continue;
+			if (!row.hasMergeMembers)
+			{
+				identities.check(row.uuid, null, lineNum);
+				identities.record(row.uuid, null);
+			}
+			if (run.dequeues.length == 0)
+			{
+				if (row.hasMergeMembers)
+					throw new ClaudeQueueHistoryError("one dequeue is required per consumed send",
+						lineNum, "mergedSendUuids");
+				continue;
+			}
+			auto user = decodeClaudeQueueUser(line, lineNum);
+			if ((!user.canonicalUser && !user.metaPrompt) || user.turnCompanion)
+				continue;
+			const bool interruption = user.text == "[Request interrupted by user]"
+				|| user.text == "[Request interrupted by user for tool use]";
+			auto first = user.text in firstEnqueue;
+			const bool sameText = user.hasText && first !is null && *first < run.dequeues[$ - 1].line;
+			const bool delivery = user.metaPrompt && !interruption
+				&& (sameText || (user.peerOrigin && (user.hasText || user.hasImage)));
+			if (user.metaPrompt && !delivery)
+				continue;
+			auto members = user.canonicalUser ? user.members : null;
+			const bool merge = members.length > 0;
+			if (!merge && interruption)
+				continue;
+			// A late typed prompt can begin a new turn without consuming
+			// any of the older dequeued messages.
+			if (run.late && !merge && !delivery && !sameText)
+			{
+				closeRun();
+				continue;
+			}
+			const count = 1 + members.length;
+			if (run.dequeues.length - run.consumed < count)
+				throw new ClaudeQueueHistoryError("one dequeue is required per consumed send", lineNum, "mergedSendUuids");
+
+			if (!merge)
+				validateClaudeQueuePrompt(user.promptContent, lineNum, true);
+			if (user.metaPrompt && user.hasUuid)
+				requireClaudeQueueUuid(user.uuid, lineNum, "uuid");
+			if (merge)
+			{
+				identities.check(user.uuid, members, lineNum);
+				identities.record(user.uuid, members);
+			}
+
+			size_t remaining = count;
+			foreach_reverse (ref dequeue; run.dequeues)
+			{
+				// Consecutive echoes each consume from the remaining tail.
+				if (dequeue.echoLine != 0)
+					continue;
+				dequeue.echoLine = lineNum;
+				dequeue.uuid = user.uuid;
+				dequeue.preferText = !merge && (!delivery || sameText) && user.hasText;
+				dequeue.text = dequeue.preferText ? user.text : null;
+				if (--remaining == 0)
+					break;
+			}
+			run.consumed += count;
+			if (merge)
+				merged[lineNum] = members;
+			// Older clients emitted one row per send. A subsequent echo
+			// for the same run needs corroboration.
+			if (run.consumed == run.dequeues.length)
+				closeRun();
+			else
+				run.late = true;
+			continue;
+		}
+
+		switch (row.operation)
+		{
+		case "enqueue":
+			// Enqueues can arrive while Claude prepares the echo.
+			auto content = row.queueContent;
+			enqueues ~= Entry(lineNum, content);
+			if (content !in firstEnqueue)
+				firstEnqueue[content] = lineNum;
+			break;
+		case "dequeue":
+			// Count open dequeues against the physical queue too.
+			if (enqueues.length > claims.length + run.dequeues.length)
+			{
+				run.dequeues ~= Dequeue(lineNum, legacy);
+				run.late = false;
+			}
+			break;
+		case "remove":
+			closeRun();
+			// An identified remove is always a claim. An anonymous
+			// remove on an empty queue has no enqueue to confirm.
+			if (row.reason == "absorbed_mid_turn")
+			{
+				identities.check(row.commandUuid, null, lineNum, "commandUuid");
+				identities.record(row.commandUuid, null);
+				claims ~= Claim(ClaimKind.steering, lineNum, lineNum,
+					row.queueContent, row.commandUuid);
+			}
+			else if (enqueues.length > claims.length)
+				claims ~= Claim(ClaimKind.legacyRemoved, lineNum, lineNum);
+			break;
+		case "popAll", "popOne":
+			closeRun();
+			// A pop returns the named entry to the editor. Some old CLIs
+			// duplicated the bookkeeping row after the queue was empty.
+			if (enqueues.length > claims.length)
+				claims ~= Claim(ClaimKind.transfer, lineNum, lineNum, row.queueContent);
+			break;
+		default:
+			break;
+		}
+	}
+	closeRun();
+	return claims;
+}
+
+bool feasible(const Entry[] enqueues, const bool[] taken,
+	const Claim[] claims, const bool[] resolved)
+{
+	import std.algorithm : isSorted;
+	assert(isSorted!((a, b) => a.deadline < b.deadline)(claims),
+		"Claude queue claims must be in deadline order");
+
+	// Reserve the latest eligible row for every text-constrained claim.
+	// In any complete matching, moving a text-constrained claim to a later
+	// same-text row frees its earlier row for that row's former owner.
+	size_t[][string] byText;
+	auto used = taken.dup;
+	size_t next;
+	foreach (i, claim; claims)
+	{
+		if (resolved[i] || !claim.isTextConstrained)
+			continue;
+		while (next < enqueues.length && enqueues[next].line < claim.deadline)
+		{
+			if (!used[next])
+				byText[enqueues[next].text] ~= next;
+			++next;
+		}
+		auto matching = claim.text in byText;
+		if (matching is null || matching.length == 0)
+			return false;
+		used[(*matching)[$ - 1]] = true;
+		*matching = (*matching)[0 .. $ - 1];
+	}
+
+	// Anonymous claims can use any free prefix row, so counting the
+	// supply at each strict deadline is sufficient (Hall's condition).
+	size_t available;
+	next = 0;
+	foreach (i, claim; claims)
+	{
+		if (resolved[i] || claim.isTextConstrained)
+			continue;
+		while (next < enqueues.length && enqueues[next].line < claim.deadline)
+		{
+			if (!used[next])
+				++available;
+			++next;
+		}
+		if (available == 0)
+			return false;
+		--available;
+	}
+	return true;
+}
+
+enum RowKind { other, queueOperation, user, assistant }
 
 struct Row
 {
@@ -164,128 +528,289 @@ struct Row
 	string version_;
 	string operation;
 	string reason;
-	/// Queue rows: the recorded text. Canonical user rows: the message text.
+	string uuid;
+	string commandUuid;
+	string queueContent;
+	string[] members;
 	string text;
-	/// A user row carrying a user-authored message (not a tool result or
-	/// meta row).
 	bool canonicalUser;
+	bool metaPrompt;
+	bool turnCompanion;
+	bool peerOrigin;
+	bool hasText;
+	bool hasImage;
+	bool hasUuid;
+	bool hasMergeMembers;
+	string promptContent;
 
-	static Row parse(string line)
+	static Row parse(string line, int lineNum = 0, bool runOpen = false)
 	{
-		@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
-		@JSONPartial static struct Probe
+		import cydo.domain.tasks.model : isQueueOperationType;
+
+		@JSONPartial static struct Header
 		{
-			@JSONOptional string type;
-			@JSONOptional @JSONName("version") string version_;
-			@JSONOptional string operation;
-			@JSONOptional string reason;
-			@JSONOptional string content;
-			@JSONOptional Message message;
+			@JSONOptional JSONFragment type, uuid, mergedSendUuids, parent_tool_use_id, isSidechain;
+			@JSONOptional @JSONName("version") JSONFragment version_;
+		}
+		Row row;
+		if (!line.length)
+			return row;
+
+		Header header;
+		try jsonParse(line, header);
+		catch (Exception error)
+		{
+			// The by-reference probe retains a type read before a later
+			// lexical error. Outside queue attribution ordinary malformed
+			// rows still belong to the generic replay decoder.
+			if (runOpen || header.type.json == `"queue-operation"` || header.type.json == `"queue/operation"`)
+				throw new ClaudeQueueHistoryError(error.msg, lineNum, "record");
+			return row;
+		}
+		if (!runOpen && header.type.json.length && header.type.json[0] != '"')
+			return row;
+		auto type = claudeQueueString(header.type, lineNum, "type");
+		row.version_ = claudeQueueString(header.version_, lineNum, "version");
+		if (isQueueOperationType(type))
+		{
+			@JSONPartial static struct Queue
+			{
+				@JSONOptional JSONFragment operation, reason, commandUuid, content, subtype;
+			}
+			auto op = claudeQueueProbe!Queue(line, lineNum, "record");
+			row.kind = RowKind.queueOperation;
+			row.operation = claudeQueueString(op.operation, lineNum, "operation");
+			row.reason = claudeQueueString(op.reason, lineNum, "reason");
+			row.queueContent = claudeQueueString(op.content, lineNum, "content");
+			row.commandUuid = claudeQueueString(op.commandUuid, lineNum, "commandUuid",
+				row.reason != "absorbed_mid_turn");
+			if (row.reason == "absorbed_mid_turn" && op.commandUuid.json.length)
+				requireClaudeQueueUuid(row.commandUuid, lineNum, "commandUuid");
+			claudeQueueString(op.subtype, lineNum, "subtype");
+		}
+		else if (runOpen && type == "assistant")
+		{
+			@JSONPartial static struct Assistant
+			{
+				@JSONOptional JSONFragment message, parent_tool_use_id, isSidechain, subtype;
+			}
+			@JSONPartial static struct Message { @JSONOptional JSONFragment model; }
+			auto assistant = claudeQueueProbe!Assistant(line, lineNum, "record");
+			claudeQueueString(assistant.subtype, lineNum, "subtype");
+			auto parent = claudeQueueString(assistant.parent_tool_use_id, lineNum, "parent_tool_use_id");
+			auto sidechain = claudeQueueBoolean(assistant.isSidechain, lineNum, "isSidechain");
+			string model;
+			if (assistant.message.json.length && assistant.message.json != "null")
+			{
+				auto message = claudeQueueObject!Message(assistant.message, lineNum, "message");
+				model = claudeQueueString(message.model, lineNum, "message.model");
+			}
+			if (model != "<synthetic>" && !parent.length && !sidechain)
+				row.kind = RowKind.assistant;
+		}
+		else if (type == "user")
+		{
+			import std.string : strip;
+			import cydo.agent.drivers.claude_history_user : isClaudeRootUser;
+
+			row.kind = RowKind.user;
+			if (isClaudeRootUser(header.parent_tool_use_id, header.isSidechain)
+				&& header.uuid.json.length && header.uuid.json[0] == '"')
+				row.uuid = claudeQueueString(header.uuid, lineNum, "uuid");
+			auto members = header.mergedSendUuids.json;
+			row.hasMergeMembers = members.length && members[0] == '[' && members[1 .. $ - 1].strip.length
+				&& !claudeQueueString(header.parent_tool_use_id, lineNum, "parent_tool_use_id").length
+				&& !claudeQueueBoolean(header.isSidechain, lineNum, "isSidechain");
+		}
+		return row;
+	}
+
+	static Row readUser(string line, int lineNum)
+	{
+		import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser, claudeMergeMembers;
+		import std.format : format;
+
+		@JSONPartial static struct User
+		{
+			@JSONOptional JSONFragment uuid, message, parent_tool_use_id, isSidechain, isMeta,
+				isReplay, isSynthetic, isSteering, pending, origin, turnCompanion,
+				mergedSendUuids, timestamp, apiBlockIndex, subtype;
+			@JSONOptional @JSONName("version") JSONFragment version_;
+		}
+		@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
+		@JSONPartial static struct Origin { @JSONOptional JSONFragment kind; }
+		@JSONPartial static struct Block
+		{
+			@JSONOptional JSONFragment type, text, tool_use_id, is_error, source;
+		}
+		@JSONPartial static struct ImageSource { @JSONOptional JSONFragment data, media_type; }
+		auto data = claudeQueueProbe!User(line, lineNum, "record");
+		claudeQueueString(data.subtype, lineNum, "subtype");
+		Row row;
+		ClaudeHistoryUser user;
+		row.uuid = claudeQueueString(data.uuid, lineNum, "uuid", false);
+		row.hasUuid = data.uuid.json.length > 0;
+		user.parent_tool_use_id = claudeQueueString(data.parent_tool_use_id, lineNum, "parent_tool_use_id");
+		user.isSidechain = claudeQueueBoolean(data.isSidechain, lineNum, "isSidechain");
+		user.isMeta = claudeQueueBoolean(data.isMeta, lineNum, "isMeta");
+		claudeQueueBoolean(data.isReplay, lineNum, "isReplay");
+		claudeQueueBoolean(data.isSynthetic, lineNum, "isSynthetic");
+		claudeQueueBoolean(data.isSteering, lineNum, "isSteering");
+		claudeQueueBoolean(data.pending, lineNum, "pending");
+		auto timestamp = claudeQueueString(data.timestamp, lineNum, "timestamp");
+		row.turnCompanion = claudeQueueBoolean(data.turnCompanion, lineNum, "turnCompanion", true);
+		const bool hasMembership = data.mergedSendUuids.json.length > 0;
+		row.members = claudeMergeMembers(data.mergedSendUuids, lineNum, row.uuid);
+		if (hasMembership)
+		{
+			import cydo.protocol : parseIso8601Timestamp;
+
+			auto versionText = claudeQueueString(data.version_, lineNum, "version");
+			if (versionText.length)
+				versionBefore(versionText, 2, 1, 250, lineNum);
+			if (timestamp !is null)
+			{
+				try parseIso8601Timestamp(timestamp);
+				catch (Exception error)
+					throw new ClaudeQueueHistoryError(error.msg, lineNum, "timestamp");
+			}
+		}
+		if (data.origin.json.length && data.origin.json != "null")
+		{
+			auto origin = claudeQueueObject!Origin(data.origin, lineNum, "origin");
+			row.peerOrigin = claudeQueueString(origin.kind, lineNum, "origin.kind") == "peer";
 		}
 
-		Row row;
-		if (line.length == 0)
-			return row;
-		Probe probe;
-		try
-			probe = jsonParse!Probe(line);
-		catch (Exception)
-			return row;
-		row.version_ = probe.version_;
-		import cydo.domain.tasks.model : isQueueOperationType;
-		if (isQueueOperationType(probe.type))
+		auto content = data.message.json.length && data.message.json != "null"
+			? claudeQueueObject!Message(data.message, lineNum, "message").content.json : null;
+		row.promptContent = content;
+		ClaudeHistoryUser.Item[] items;
+		if (content.length && content[0] == '[')
 		{
-			row.kind = RowKind.queueOperation;
-			row.operation = probe.operation;
-			row.reason = probe.reason;
-			row.text = probe.content;
-		}
-		else if (probe.type == "user")
-		{
-			row.kind = RowKind.user;
-			import cydo.agent.drivers.claude : ClaudeCodeAgent;
-			if (ClaudeCodeAgent.isCanonicalHistoryPrompt(line))
+			foreach (index, value; claudeQueueProbe!(JSONFragment[])(content, lineNum, "message.content"))
 			{
-				row.canonicalUser = true;
-				canonicalText(probe.message.content, row.text);
+				auto path = format!"message.content[%d]"(index);
+				auto block = claudeQueueObject!Block(value, lineNum, path);
+				auto type = claudeQueueString(block.type, lineNum, path ~ ".type", false);
+				auto text = type == "text" || hasMembership
+					? claudeQueueString(block.text, lineNum, path ~ ".text", type != "text") : null;
+				if (hasMembership)
+				{
+					claudeQueueString(block.tool_use_id, lineNum, path ~ ".tool_use_id");
+					claudeQueueBoolean(block.is_error, lineNum, path ~ ".is_error");
+					if (block.source.json.length && block.source.json != "null")
+					{
+						auto source = claudeQueueObject!ImageSource(block.source, lineNum, path ~ ".source");
+						claudeQueueString(source.data, lineNum, path ~ ".source.data");
+						claudeQueueString(source.media_type, lineNum, path ~ ".source.media_type");
+					}
+				}
+				items ~= ClaudeHistoryUser.Item(type: type, text: text);
 			}
+		}
+		else if (content.length && content != "null")
+			items ~= ClaudeHistoryUser.Item(type: "text", text: claudeQueueString(JSONFragment(content),
+				lineNum, "message.content", false));
+
+		ClaudeHistoryUser.QueueEcho echo;
+		bool eligible = user.canEchoQueue(items, echo);
+		if (hasMembership)
+		{
+			validateClaudeQueuePrompt(content, lineNum);
+			if (!eligible || user.isMeta || row.turnCompanion)
+				throw new ClaudeQueueHistoryError("Claude merge must name a canonical user prompt", lineNum, "mergedSendUuids");
+		}
+		if (!eligible)
+			return row;
+		row.canonicalUser = !user.isMeta;
+		row.metaPrompt = user.isMeta;
+		row.text = echo.text;
+		row.hasText = echo.hasText;
+		row.hasImage = echo.hasImage;
+		auto index = data.apiBlockIndex.json;
+		if (index.length && index != "null")
+		{
+			import std.algorithm : all;
+			import std.ascii : isDigit;
+			auto digits = index[0] == '-' ? index[1 .. $] : index;
+			if (!digits.length || !digits.all!isDigit)
+				throw new ClaudeQueueHistoryError("Invalid Claude queue echo candidate: expected a block index",
+					lineNum, "apiBlockIndex");
+			auto blockIndex = claudeQueueProbe!int(index, lineNum, "apiBlockIndex");
+			if (row.canonicalUser && blockIndex >= 0 && content.length && content[0] == '"')
+				throw new ClaudeQueueHistoryError("Claude queue echo cannot carry an assistant block index with string content",
+					lineNum, "apiBlockIndex");
 		}
 		return row;
 	}
 }
 
-/// Whether user message content is user-authored (text or images, not tool
-/// results); if so, also yields its text.
-bool canonicalText(JSONFragment content, out string text)
+/// Validate the complete payload once a row is selected as a queue prompt.
+private void validateClaudeQueuePrompt(string content, int line, bool allowEmptyText = false)
 {
-	import std.array : join;
+	import std.format : format;
 
-	auto json = content.json;
-	if (json.length == 0)
-		return false;
-	if (json[0] == '"')
+	void requireText(JSONFragment value, string field, bool allowEmpty = false)
 	{
-		text = jsonParse!string(json);
-		return true;
+		auto text = claudeQueueString(value, line, field, false);
+		if (!value.json.length || (!allowEmpty && !text.length))
+			throw new ClaudeQueueHistoryError("Claude queue prompt field must be non-empty", line, field);
 	}
-	if (json[0] != '[')
-		return false;
-	@JSONPartial static struct Block { string type; @JSONOptional string text; }
-	Block[] blocks;
-	try
-		blocks = jsonParse!(Block[])(json);
-	catch (Exception)
-		return false;
-	string[] texts;
-	bool canonical;
-	foreach (block; blocks)
+	if (content.length && content[0] == '"')
 	{
-		if (block.type == "text")
-			texts ~= block.text;
-		canonical |= block.type == "text" || block.type == "image";
+		requireText(JSONFragment(content), "message.content", allowEmptyText);
+		return;
 	}
-	text = texts.join("\n");
-	return canonical;
+	if (!content.length || content[0] != '[')
+		throw new ClaudeQueueHistoryError("Claude queue prompt requires content", line, "message.content");
+	@JSONPartial static struct Block { @JSONOptional JSONFragment type, text, source; }
+	@JSONPartial static struct Source { @JSONOptional JSONFragment data, media_type; }
+	auto blocks = claudeQueueProbe!(JSONFragment[])(content, line, "message.content");
+	if (!blocks.length)
+		throw new ClaudeQueueHistoryError("Claude queue prompt requires a block", line, "message.content");
+	foreach (index, value; blocks)
+	{
+		auto path = format!"message.content[%d]"(index);
+		auto block = claudeQueueObject!Block(value, line, path);
+		switch (claudeQueueString(block.type, line, path ~ ".type", false))
+		{
+			case "text":
+				requireText(block.text, path ~ ".text", allowEmptyText);
+				break;
+			case "image":
+				auto source = claudeQueueObject!Source(block.source, line, path ~ ".source");
+				requireText(source.data, path ~ ".source.data");
+				requireText(source.media_type, path ~ ".source.media_type");
+				break;
+			default:
+				throw new ClaudeQueueHistoryError("Unsupported Claude queue prompt block", line, path ~ ".type");
+		}
+	}
 }
 
-/// Find the echo of a dequeued message: the first canonical user row up to
-/// the next queue record, other than an interruption marker. Returns its row
-/// index, or -1 when the dequeue opened no turn.
-///
-/// The echo is identified by position, not text: editing a message rewrites
-/// its echo row but not its enqueue record. Text only picks which queued
-/// message the echo consumed.
-ptrdiff_t findEcho(const Row[] rows, size_t from)
-{
-	foreach (i; from .. rows.length)
-	{
-		if (rows[i].kind == RowKind.queueOperation)
-			return -1;
-		if (!rows[i].canonicalUser
-			|| rows[i].text == "[Request interrupted by user]"
-			|| rows[i].text == "[Request interrupted by user for tool use]")
-			continue;
-		return cast(ptrdiff_t) i;
-	}
-	return -1;
-}
+/// The strict user decoder used by replay and live merge admission.
+package(cydo) alias decodeClaudeQueueUser = Row.readUser;
 
-bool versionBefore(string ver, int major, int minor, int patch)
+bool versionBefore(string ver, int major, int minor, int patch, int lineNum = 0)
 {
+	import std.algorithm : all, find;
 	import std.array : split;
+	import std.ascii : isDigit;
 	import std.conv : to;
 
-	auto parts = ver.split(".");
-	if (parts.length < 3)
-		return false;
+	auto suffix = ver.find!(c => c == '-' || c == '+');
+	auto parts = ver[0 .. ver.length - suffix.length].split(".");
+	if (parts.length != 3 || !parts.all!(part => part.length && part.all!isDigit))
+		throw new ClaudeQueueHistoryError("Invalid Claude queue version", lineNum, "version");
 	int[3] have;
 	try
 		foreach (i; 0 .. 3)
 			have[i] = parts[i].to!int;
-	catch (Exception)
-		return false;
+	catch (Exception error)
+		throw new ClaudeQueueHistoryError(error.msg, lineNum, "version");
 	int[3] want = [major, minor, patch];
-	return have < want;
+	// The legacy parser only recognized an unsuffixed numeric version.
+	return !suffix.length && have < want;
 }
 
 unittest
@@ -311,24 +836,24 @@ unittest
 		/* 6 */ `{"type":"queue-operation","operation":"enqueue","content":"steer three"}`,
 		/* 7 */ `{"type":"queue-operation","operation":"dequeue"}`,
 		/* 8 */ `{"type":"user","version":"2.1.319","uuid":"r1","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"ok"}]}}`,
-		/* 9 */ `{"type":"queue-operation","operation":"remove","content":"steer two","reason":"absorbed_mid_turn","commandUuid":"c2"}`,
-		/* 10 */ `{"type":"attachment","attachment":{"type":"queued_command","prompt":"steer two","source_uuid":"c2"}}`,
+		/* 9 */ `{"type":"queue-operation","operation":"remove","content":"steer two","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-0000000000c2"}`,
+		/* 10 */ `{"type":"attachment","attachment":{"type":"queued_command","prompt":"steer two","source_uuid":"00000000-0000-4000-8000-0000000000c2"}}`,
 		// A turn opened by a CyDo system message, echoed after a synthetic reply.
 		/* 11 */ `{"type":"queue-operation","operation":"enqueue","content":"[SYSTEM: Mode switch]"}`,
 		/* 12 */ `{"type":"queue-operation","operation":"dequeue"}`,
-		/* 13 */ `{"type":"assistant","version":"2.1.319","message":{"content":[{"type":"text","text":"No response requested."}]}}`,
+		/* 13 */ `{"type":"assistant","version":"2.1.319","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}`,
 		/* 14 */ `{"type":"user","version":"2.1.319","uuid":"u3","message":{"role":"user","content":[{"type":"text","text":"[SYSTEM: Mode switch]"}]}}`,
 		// Still queued when the session ended.
 		/* 15 */ `{"type":"queue-operation","operation":"enqueue","content":"late"}`,
 	].join("\n") ~ "\n";
 
-	auto outcomes = classifyClaudeQueueRecords(content, null);
+	auto outcomes = classifyClaudeQueueRecords(content, null).outcomes;
 	with (ClaudeQueueOutcomeKind)
 	{
-		assert(outcomes[1] == ClaudeQueueOutcome(turnStart, 3, 2));
-		assert(outcomes[5] == ClaudeQueueOutcome(steering, 9));
+		assert(outcomes[1] == ClaudeQueueOutcome(turnStart, 3, "u1", 2));
+		assert(outcomes[5] == ClaudeQueueOutcome(steering, 9, "00000000-0000-4000-8000-0000000000c2"));
 		assert(outcomes[6] == ClaudeQueueOutcome(cancelled, 7));
-		assert(outcomes[11] == ClaudeQueueOutcome(turnStart, 14, 12));
+		assert(outcomes[11] == ClaudeQueueOutcome(turnStart, 14, "u3", 12));
 		assert(outcomes[15] == ClaudeQueueOutcome(queued, 0));
 	}
 	assert(outcomes.length == 5);
@@ -343,15 +868,15 @@ unittest
 	auto content = [
 		/* 1 */ `{"type":"queue-operation","operation":"enqueue","content":"original"}`,
 		/* 2 */ `{"type":"queue-operation","operation":"dequeue"}`,
-		/* 3 */ `{"type":"user","version":"2.1.319","uuid":"u1","message":{"role":"user","content":""}}`,
+		/* 3 */ `{"type":"user","version":"2.1.319","uuid":"u1","message":{"role":"user","content":"edited"}}`,
 	].join("\n") ~ "\n";
 
-	auto outcomes = classifyClaudeQueueRecords(content, null);
-	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 3, 2));
+	auto outcomes = classifyClaudeQueueRecords(content, null).outcomes;
+	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 3, "u1", 2));
 }
 
-// A withdrawal is attributed only after consumed messages are matched, even
-// when the withdrawn message is not at the front of the queue.
+// A withdrawal is attributed before FIFO consumption, even when the
+// withdrawn message is not at the front of the queue.
 unittest
 {
 	import std.array : join;
@@ -365,10 +890,10 @@ unittest
 		/* 6 */ `{"type":"user","version":"2.1.319","uuid":"u2","message":{"role":"user","content":"keep"}}`,
 	].join("\n") ~ "\n";
 
-	auto outcomes = classifyClaudeQueueRecords(content, null);
+	auto outcomes = classifyClaudeQueueRecords(content, null).outcomes;
 	with (ClaudeQueueOutcomeKind)
 	{
-		assert(outcomes[2] == ClaudeQueueOutcome(turnStart, 6, 5));
+		assert(outcomes[2] == ClaudeQueueOutcome(turnStart, 6, "u2", 5));
 		assert(outcomes[3] == ClaudeQueueOutcome(cancelled, 4));
 	}
 	assert(claudeQueueRecordsDependentOn(content, line => line == 4) == [3: true, 4: true]);
@@ -389,13 +914,29 @@ unittest
 		/* 6 */ `{"type":"queue-operation","operation":"remove"}`,
 	].join("\n") ~ "\n";
 
-	auto outcomes = classifyClaudeQueueRecords(content, null);
+	auto outcomes = classifyClaudeQueueRecords(content, null).outcomes;
 	with (ClaudeQueueOutcomeKind)
 	{
 		assert(outcomes[2] == ClaudeQueueOutcome(steering, 3));
 		assert(outcomes[5] == ClaudeQueueOutcome(removed, 6));
 	}
 	assert(claudeQueueRecordsDependentOn(content, line => line == 3) == [2: true, 3: true]);
+}
+
+@("Claude legacy steering settles before a discovery anchor")
+unittest
+{
+	import std.array : join;
+
+	auto content = [
+		/* 1 */ `{"type":"queue-operation","operation":"enqueue","content":"steer"}`,
+		/* 2 */ `{"type":"queue-operation","operation":"dequeue"}`,
+		/* 3 */ `{"type":"assistant","message":{"role":"assistant","model":"claude-3-5-sonnet-20241022","content":[{"type":"text","text":"Reply"}]}}`,
+		/* 4 */ `{"type":"user","message":{"role":"user","content":"discovery anchor"}}`,
+	].join("\n") ~ "\n";
+
+	auto outcomes = classifyClaudeQueueRecords(content, null).outcomes;
+	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 2));
 }
 
 @("Claude parent-linked queue confirmation waits for the canonical root echo")
@@ -410,9 +951,10 @@ unittest
 		`{"type":"user","isMeta":true,"turnCompanion":true,"message":{"content":"[Image: original 2x2]"}}`,
 		`{"type": "user", "message":{"content":"root"}}`,
 	].join("\n");
-	auto outcomes = classifyClaudeQueueRecords(content, null);
-	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 5, 2));
+	auto outcomes = classifyClaudeQueueRecords(content, null).outcomes;
+	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 5, null, 2));
 }
+
 
 @("Claude queue dependencies follow the recorded outcome")
 unittest
@@ -433,4 +975,691 @@ unittest
 
 	content = [enqueue, enqueue, dequeue, echo, assistant, dequeue, echo].join("\n");
 	assert(claudeQueueRecordsDependentOn(content, line => line == 7) == [2: true, 6: true]);
+}
+
+// Captured Claude 2.1.330 JSONL. Each excerpt keeps the selected rows verbatim.
+// 330-interrupt-2-False-human, lines 23–25, 27 and 30–32.
+version (unittest) package(cydo) enum claudeTwoSendMergeFixture = q"JSONL
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:22:46.935Z","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b","content":"reply with text 1"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:22:46.935Z","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b","content":"reply with text 2"}
+{"parentUuid":"2ef00701-dfb7-449f-8465-4e9784b22ff2","isSidechain":false,"promptId":"d15e1c85-bd65-480d-a298-0bbce51a5ccf","type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed. Correction to the text above: this call was stopped while running, not refused before it ran. It may have run in part or in full, and its changes may have been written. No permission prompt was involved. Work it started elsewhere (a remote command, a background process) may still be running, so check before starting the same work again. The instruction to stop and wait still stands.","is_error":true,"tool_use_id":"toolu_mock_00002"}]},"uuid":"b03347be-3760-4ff9-8608-278fec06e195","timestamp":"2026-11-25T14:22:46.944Z","toolUseResult":"User rejected tool use","toolDenialKind":"user-rejected","sourceToolAssistantUUID":"2ef00701-dfb7-449f-8465-4e9784b22ff2","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-interrupt-2-False-human/cwd","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b","version":"2.1.330","gitBranch":"HEAD"}
+{"parentUuid":"e1c14e6f-0fd9-4699-8195-7accbcca2fc4","isSidechain":false,"promptId":"d15e1c85-bd65-480d-a298-0bbce51a5ccf","type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]},"uuid":"d99ca631-6705-46d6-b795-88e672727c70","timestamp":"2026-11-25T14:22:46.947Z","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-interrupt-2-False-human/cwd","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b","version":"2.1.330","gitBranch":"HEAD"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:22:46.953Z","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:22:46.953Z","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b"}
+{"parentUuid":"d99ca631-6705-46d6-b795-88e672727c70","isSidechain":false,"promptId":"30fa92f3-3a40-4b95-8b26-cbd3c3b2b914","type":"user","message":{"role":"user","content":"reply with text 1\nreply with text 2"},"uuid":"00000000-0000-4000-8000-000000000002","timestamp":"2026-11-25T14:22:46.960Z","permissionMode":"bypassPermissions","origin":{"kind":"human"},"promptSource":"sdk","turnOrigin":"human","turnPosition":{"promptIndex":2,"turnIndex":2},"mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"turnAttributionKey":"00000000-0000-4000-8000-000000000002","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-interrupt-2-False-human/cwd","sessionId":"0ff13be1-89bf-4350-91df-7b3539acf68b","version":"2.1.330","gitBranch":"HEAD"}
+JSONL";
+
+@("Claude queue resolves both interrupted sends at the merged echo")
+unittest
+{
+	auto result = classifyClaudeQueueRecords(claudeTwoSendMergeFixture, null);
+	enum first = "00000000-0000-4000-8000-000000000001";
+	enum last = "00000000-0000-4000-8000-000000000002";
+	with (ClaudeQueueOutcomeKind)
+		assert(result.outcomes == [
+			1: ClaudeQueueOutcome(turnStart, 7, last, 5),
+			2: ClaudeQueueOutcome(turnStart, 7, last, 6),
+		]);
+	assert(result.mergedSendUuids == [7: [first]]);
+}
+
+@("Claude queue resolves a three-send merge in one turn")
+unittest
+{
+	// 330-interrupt-3-False, lines 23–26, 28 and 31–34.
+	auto content = q"JSONL
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:20:07.907Z","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8","content":"reply with text 1"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:20:07.909Z","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8","content":"reply with text 2"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:20:07.952Z","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8","content":"reply with text 3"}
+{"parentUuid":"ff2f5a6e-d39b-4be4-890e-51deae4f8124","isSidechain":false,"promptId":"0fcc1d05-9167-4ef5-9944-db14eecf3790","type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed. Correction to the text above: this call was stopped while running, not refused before it ran. It may have run in part or in full, and its changes may have been written. No permission prompt was involved. Work it started elsewhere (a remote command, a background process) may still be running, so check before starting the same work again. The instruction to stop and wait still stands.","is_error":true,"tool_use_id":"toolu_mock_00003"}]},"uuid":"c8134664-f41a-415c-b073-55454503fc55","timestamp":"2026-11-25T14:20:07.970Z","toolUseResult":"User rejected tool use","toolDenialKind":"user-rejected","sourceToolAssistantUUID":"ff2f5a6e-d39b-4be4-890e-51deae4f8124","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-interrupt-3-False/cwd","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8","version":"2.1.330","gitBranch":"HEAD"}
+{"parentUuid":"43e906bf-77f5-4310-b68c-fd036694966f","isSidechain":false,"promptId":"0fcc1d05-9167-4ef5-9944-db14eecf3790","type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]},"uuid":"efc7eee6-f98f-4d86-b8d8-08fa9902ba18","timestamp":"2026-11-25T14:20:07.975Z","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-interrupt-3-False/cwd","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8","version":"2.1.330","gitBranch":"HEAD"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:20:07.990Z","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:20:07.990Z","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:20:07.990Z","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8"}
+{"parentUuid":"efc7eee6-f98f-4d86-b8d8-08fa9902ba18","isSidechain":false,"promptId":"841b5506-cde7-4321-b74a-e0a5ece8ebf6","type":"user","message":{"role":"user","content":"reply with text 1\nreply with text 2\nreply with text 3"},"uuid":"00000000-0000-4000-8000-000000000003","timestamp":"2026-11-25T14:20:08.001Z","permissionMode":"bypassPermissions","promptSource":"sdk","turnOrigin":"sdk","turnPosition":{"promptIndex":0,"turnIndex":2},"mergedSendUuids":["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"],"turnAttributionKey":"00000000-0000-4000-8000-000000000003","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-interrupt-3-False/cwd","sessionId":"d42f1189-343c-4fe8-bdb0-67f0761539e8","version":"2.1.330","gitBranch":"HEAD"}
+JSONL";
+	auto result = classifyClaudeQueueRecords(content, null);
+	enum first = "00000000-0000-4000-8000-000000000001";
+	enum second = "00000000-0000-4000-8000-000000000002";
+	enum last = "00000000-0000-4000-8000-000000000003";
+	with (ClaudeQueueOutcomeKind)
+		assert(result.outcomes == [
+			1: ClaudeQueueOutcome(turnStart, 9, last, 6),
+			2: ClaudeQueueOutcome(turnStart, 9, last, 7),
+			3: ClaudeQueueOutcome(turnStart, 9, last, 8),
+		]);
+	assert(result.mergedSendUuids == [9: [first, second]]);
+}
+
+@("Claude queue keeps a burst's first turn separate from the later merge")
+unittest
+{
+	// 330-burst-3-False, lines 1–5 and 25–27.
+	auto content = q"JSONL
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:19:39.275Z","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","content":"reply with text 1"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:19:39.276Z","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:19:39.282Z","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","content":"reply with text 2"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:19:39.285Z","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","content":"reply with text 3"}
+{"parentUuid":null,"isSidechain":false,"promptId":"5715c8e6-89b0-4f7f-b1fb-a0538039204c","type":"user","message":{"role":"user","content":"reply with text 1"},"uuid":"00000000-0000-4000-8000-000000000001","timestamp":"2026-11-25T14:19:39.312Z","permissionMode":"bypassPermissions","promptSource":"sdk","turnOrigin":"sdk","turnPosition":{"promptIndex":0,"turnIndex":1},"turnAttributionKey":"00000000-0000-4000-8000-000000000001","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-burst-3-False/cwd","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","version":"2.1.330","gitBranch":"HEAD"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:19:39.385Z","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-25T14:19:39.385Z","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631"}
+{"parentUuid":"5b72e327-b88e-4c17-8c98-c6f08c0b99be","isSidechain":false,"promptId":"ae151971-753a-43b4-844e-db081b43c46a","type":"user","message":{"role":"user","content":"reply with text 2\nreply with text 3"},"uuid":"00000000-0000-4000-8000-000000000003","timestamp":"2026-11-25T14:19:39.392Z","permissionMode":"bypassPermissions","promptSource":"sdk","turnOrigin":"sdk","turnPosition":{"promptIndex":0,"turnIndex":2},"mergedSendUuids":["00000000-0000-4000-8000-000000000002"],"turnAttributionKey":"00000000-0000-4000-8000-000000000003","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-burst-3-False/cwd","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","version":"2.1.330","gitBranch":"HEAD"}
+JSONL";
+	auto result = classifyClaudeQueueRecords(content, null);
+	enum first = "00000000-0000-4000-8000-000000000001";
+	enum second = "00000000-0000-4000-8000-000000000002";
+	enum last = "00000000-0000-4000-8000-000000000003";
+	with (ClaudeQueueOutcomeKind)
+	{
+		assert(result.outcomes == [
+			1: ClaudeQueueOutcome(turnStart, 5, first, 2),
+			3: ClaudeQueueOutcome(turnStart, 8, last, 6),
+			4: ClaudeQueueOutcome(turnStart, 8, last, 7),
+		]);
+	}
+	assert(result.mergedSendUuids == [8: [second]]);
+}
+
+@("Claude queue preserves the send UUID of each absorbed steering message")
+unittest
+{
+	// 330-steer-2-False-human, lines 23–25 and 28–29.
+	auto content = q"JSONL
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:22:47.768Z","sessionId":"2015d538-a275-491f-90f4-988b6423bf3e","content":"reply with text 1"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T14:22:47.769Z","sessionId":"2015d538-a275-491f-90f4-988b6423bf3e","content":"reply with text 2"}
+{"parentUuid":"333b7d26-cdb4-4354-94d1-b9e30d42cd18","isSidechain":false,"promptId":"11cc328c-3663-4f10-92c0-8b9bef3c3369","type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_mock_00004","type":"tool_result","content":"(Bash completed with no output)","is_error":false}]},"uuid":"7b860c0a-eb31-4252-a0b3-e76876bda275","timestamp":"2026-11-25T14:22:49.230Z","toolUseResult":{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false},"sandboxed":false,"sourceToolAssistantUUID":"333b7d26-cdb4-4354-94d1-b9e30d42cd18","permissionDecision":{"decision":"accept","source":"config","reasonType":"mode"},"userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-steer-2-False-human/cwd","sessionId":"2015d538-a275-491f-90f4-988b6423bf3e","version":"2.1.330","gitBranch":"HEAD"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-11-25T14:22:49.245Z","sessionId":"2015d538-a275-491f-90f4-988b6423bf3e","content":"reply with text 1","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-000000000001","deliveryId":"042615af-f47a-4ee2-82fc-c9950b5e0fd7"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-11-25T14:22:49.245Z","sessionId":"2015d538-a275-491f-90f4-988b6423bf3e","content":"reply with text 2","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-000000000002","deliveryId":"d734beef-ebf8-4cb7-ab2a-a6ac731f2c17"}
+JSONL";
+	auto result = classifyClaudeQueueRecords(content, null);
+	enum first = "00000000-0000-4000-8000-000000000001";
+	enum second = "00000000-0000-4000-8000-000000000002";
+	with (ClaudeQueueOutcomeKind)
+	{
+		assert(result.outcomes == [
+			1: ClaudeQueueOutcome(steering, 4, first),
+			2: ClaudeQueueOutcome(steering, 5, second),
+		]);
+	}
+	assert(result.mergedSendUuids.length == 0);
+}
+
+@("Claude queue settles a withdrawal before consuming a later merge")
+unittest
+{
+	import std.array : join;
+
+	auto content = [
+		`{"type":"user","version":"2.1.330","uuid":"initial","message":{"role":"user","content":"initial"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"A"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"B"}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"C"}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"user","version":"2.1.330","uuid":"00000000-0000-4000-8000-000000000002","mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"message":{"role":"user","content":"B\nC"}}`,
+	].join("\n");
+
+	auto result = classifyClaudeQueueRecords(content, null);
+	with (ClaudeQueueOutcomeKind)
+	{
+		// The anonymous withdrawal is attributed to the latest eligible
+		// enqueue, so the provisional B row is dropped as cancelled.
+		assert(result.outcomes == [
+			2: ClaudeQueueOutcome(turnStart, 8, "00000000-0000-4000-8000-000000000002", 6),
+			3: ClaudeQueueOutcome(cancelled, 4),
+			5: ClaudeQueueOutcome(turnStart, 8, "00000000-0000-4000-8000-000000000002", 7),
+		]);
+	}
+	assert(result.mergedSendUuids == [8: ["00000000-0000-4000-8000-000000000001"]]);
+}
+
+@("edited merge membership identifies a consumption echo despite interruption text")
+unittest
+{
+	import std.array : replace;
+	import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
+
+	foreach (marker; ["[Request interrupted by user]", "[Request interrupted by user for tool use]"])
+	{
+		auto lines = claudeTwoSendMergeFixture.jsonlRows;
+		string original;
+		foreach (line; lines)
+			original = line;
+		auto content = claudeTwoSendMergeFixture.replace(original, replaceUserMessageContent(original, marker));
+		auto result = classifyClaudeQueueRecords(content, null);
+		assert(result.mergedSendUuids.length == 1);
+		assert(result.outcomes[1].kind == ClaudeQueueOutcomeKind.turnStart);
+		assert(result.outcomes[2].kind == ClaudeQueueOutcomeKind.turnStart);
+	}
+}
+
+@("Claude identified steering takes priority over anonymous dequeue attribution")
+unittest
+{
+	import std.array : join;
+	import ae.utils.json : toJson;
+
+	string enqueue(string text)
+	{
+		return `{"type":"queue-operation","operation":"enqueue","content":` ~ toJson(text) ~ "}";
+	}
+
+	string echo(string text, string uuid)
+	{
+		return `{"type":"user","uuid":` ~ toJson(uuid)
+			~ `,"message":{"role":"user","content":` ~ toJson(text) ~ "}}";
+	}
+
+	string absorb(string text, string uuid)
+	{
+		return `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":`
+			~ toJson(text) ~ `,"commandUuid":` ~ toJson(uuid) ~ "}";
+	}
+
+	enum intro = `{"type":"user","version":"2.1.330","message":{"role":"user","content":"intro"}}`;
+	enum dequeue = `{"type":"queue-operation","operation":"dequeue"}`;
+	enum assistant = `{"type":"assistant","message":{"model":"claude","content":[]}}`;
+
+	auto rows = [intro, enqueue("A"), enqueue("B"), dequeue];
+	foreach (separator; [cast(string[]) null, [assistant]])
+	{
+		auto history = rows ~ separator ~ [absorb("B", "00000000-0000-4000-8000-000000000012")];
+		auto outcomes = classifyClaudeQueueRecords(history.join("\n"), null).outcomes;
+		assert(outcomes[2] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 4));
+		auto steering = outcomes[3];
+		assert(steering == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering,
+			cast(int) history.length, "00000000-0000-4000-8000-000000000012"));
+		assert(Row.parse(history[2]).queueContent == "B");
+	}
+
+	with (ClaudeQueueOutcomeKind)
+	{
+		// The echo text picks B and the withdrawal takes A.
+		auto acrossEcho = [intro, enqueue("A"), enqueue("B"), enqueue("C"),
+			dequeue, assistant, dequeue, echo("B", "00000000-0000-4000-8000-000000000012"), absorb("C", "00000000-0000-4000-8000-000000000013")];
+		assert(classifyClaudeQueueRecords(acrossEcho.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(cancelled, 5),
+			3: ClaudeQueueOutcome(turnStart, 8, "00000000-0000-4000-8000-000000000012", 7),
+			4: ClaudeQueueOutcome(steering, 9, "00000000-0000-4000-8000-000000000013"),
+		]);
+
+		// A later enqueue is ineligible for an earlier withdrawal.
+		auto laterEnqueue = [intro, enqueue("A"), dequeue, assistant, enqueue("B"),
+			dequeue, echo("B", "00000000-0000-4000-8000-000000000012")];
+		assert(classifyClaudeQueueRecords(laterEnqueue.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(cancelled, 3),
+			5: ClaudeQueueOutcome(turnStart, 7, "00000000-0000-4000-8000-000000000012", 6),
+		]);
+
+		// The earlier echo needs the only enqueue then eligible, even with
+		// another same-text enqueue and an identified remove later.
+		auto duplicate = [intro, enqueue("X"), dequeue, echo("X", "00000000-0000-4000-8000-000000000014"),
+			enqueue("X"), absorb("X", "00000000-0000-4000-8000-000000000015")];
+		assert(classifyClaudeQueueRecords(duplicate.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(turnStart, 4, "00000000-0000-4000-8000-000000000014", 3),
+			5: ClaudeQueueOutcome(steering, 6, "00000000-0000-4000-8000-000000000015"),
+		]);
+
+		auto bothQueued = [intro, enqueue("X"), enqueue("X"), dequeue,
+			echo("X", "00000000-0000-4000-8000-000000000014"), absorb("X", "00000000-0000-4000-8000-000000000015")];
+		assert(classifyClaudeQueueRecords(bothQueued.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(turnStart, 5, "00000000-0000-4000-8000-000000000014", 4),
+			3: ClaudeQueueOutcome(steering, 6, "00000000-0000-4000-8000-000000000015"),
+		]);
+
+		// With no earlier deadline, the oldest same-text send still wins.
+		auto noDeadline = [intro, enqueue("X"), enqueue("Y"), enqueue("X"),
+			absorb("X", "00000000-0000-4000-8000-000000000014")];
+		assert(classifyClaudeQueueRecords(noDeadline.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(steering, 5, "00000000-0000-4000-8000-000000000014"),
+			3: ClaudeQueueOutcome(queued, 0),
+			4: ClaudeQueueOutcome(queued, 0),
+		]);
+
+		// The echo text picks B and the withdrawal takes A.
+		auto laterDuplicate = [intro, enqueue("A"), enqueue("B"), enqueue("X"),
+			dequeue, assistant, dequeue, echo("B", "00000000-0000-4000-8000-000000000012"), enqueue("X"), absorb("X", "00000000-0000-4000-8000-000000000014")];
+		assert(classifyClaudeQueueRecords(laterDuplicate.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(cancelled, 5),
+			3: ClaudeQueueOutcome(turnStart, 8, "00000000-0000-4000-8000-000000000012", 7),
+			4: ClaudeQueueOutcome(steering, 10, "00000000-0000-4000-8000-000000000014"),
+			9: ClaudeQueueOutcome(queued, 0),
+		]);
+
+		// Choosing the older A would leave B as the only candidate
+		// for the withdrawal and starve the later identified B remove.
+		auto laterSteering = [intro, enqueue("A"), enqueue("B"), dequeue,
+			enqueue("A"), absorb("A", "00000000-0000-4000-8000-000000000011"), absorb("B", "00000000-0000-4000-8000-000000000012")];
+		assert(classifyClaudeQueueRecords(laterSteering.join("\n"), null).outcomes == [
+			2: ClaudeQueueOutcome(cancelled, 4),
+			3: ClaudeQueueOutcome(steering, 7, "00000000-0000-4000-8000-000000000012"),
+			5: ClaudeQueueOutcome(steering, 6, "00000000-0000-4000-8000-000000000011"),
+		]);
+	}
+}
+
+@("Claude queue rejects claims with no complete chronological attribution")
+unittest
+{
+	import std.array : join;
+	import std.exception : assertThrown;
+
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":"A"}`;
+	enum dequeue = `{"type":"queue-operation","operation":"dequeue"}`;
+	enum absorbA = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"A","commandUuid":"00000000-0000-4000-8000-00000000000a"}`;
+	enum absorbB = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"B","commandUuid":"00000000-0000-4000-8000-00000000000b"}`;
+	enum merge = `{"type":"user","uuid":"00000000-0000-4000-8000-000000000002","mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"message":{"content":"A\nB"}}`;
+	enum unidentifiedMerge = `{"type":"user","mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"message":{"content":"A\nB"}}`;
+
+	enum assistant = `{"type":"assistant","message":{"model":"claude","content":[]}}`;
+	enum pop = `{"type":"queue-operation","operation":"popAll","content":"B"}`;
+	foreach (rows; [[enqueue, pop], [enqueue, dequeue, dequeue, assistant, merge], [enqueue, absorbB], [enqueue, dequeue, dequeue, merge],
+		[enqueue, dequeue, absorbA], [enqueue, enqueue, dequeue, dequeue, unidentifiedMerge]])
+		assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+}
+
+@("Claude queue matching agrees with exhaustive search on bounded histories")
+unittest
+{
+	import std.algorithm : filter, map;
+	import std.array : array, join;
+
+	enum intro = `{"type":"user","version":"2.1.330","message":{"content":"initial"}}`;
+	static immutable alphabet = [
+		`{"type":"queue-operation","operation":"enqueue","content":"A"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"B"}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"user","uuid":"echo","message":{"content":"B"}}`,
+		`{"type":"user","uuid":"00000000-0000-4000-8000-000000000002","mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"message":{"content":"A\nB"}}`,
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"A","commandUuid":"00000000-0000-4000-8000-00000000000a"}`,
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"B","commandUuid":"00000000-0000-4000-8000-00000000000b"}`,
+		`{"type":"assistant","message":{"model":"claude","content":[]}}`,
+		`{"type":"assistant","message":{"model":"<synthetic>","content":[]}}`,
+		`{"type":"queue-operation","operation":"popAll","content":"A"}`,
+		`{"type":"user","uuid":"00000000-0000-4000-8000-00000000000d","isMeta":true,"origin":{"kind":"peer"},"message":{"content":"wrapped"}}`,
+		`{"type":"user","uuid":"00000000-0000-4000-8000-00000000000d","isMeta":true,"message":{"content":"A"}}`,
+	];
+
+	bool reference(string[] history, out ClaudeQueueOutcome[int] outcomes)
+	{
+		Entry[] enqueues;
+		string[][int] merged;
+		Claim[] claims;
+		bool[int] duplicates;
+		try
+			claims = extractClaims(history, enqueues, merged, duplicates);
+		catch (ClaudeQueueHistoryError)
+			return false;
+		auto ordered = claims.filter!(claim => claim.kind != ClaimKind.withdrawal).array
+			~ claims.filter!(claim => claim.kind == ClaimKind.withdrawal).array;
+		bool[] used = new bool[enqueues.length];
+		ClaudeQueueOutcome[int] matches;
+		foreach (entry; enqueues)
+			matches[entry.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
+
+		bool search(size_t next)
+		{
+			if (next == ordered.length)
+				return true;
+			auto claim = ordered[next];
+			size_t[] order;
+			foreach (offset; 0 .. enqueues.length)
+			{
+				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
+				if (claim.preferText && enqueues[i].text == claim.text)
+					order ~= i;
+			}
+			foreach (offset; 0 .. enqueues.length)
+			{
+				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
+				if (!claim.preferText || enqueues[i].text != claim.text)
+					order ~= i;
+			}
+			foreach (i; order)
+			{
+				auto entry = enqueues[i];
+				if (used[i] || entry.line >= claim.deadline
+					|| ((claim.kind == ClaimKind.steering || claim.kind == ClaimKind.transfer)
+						&& claim.text != entry.text))
+					continue;
+				used[i] = true;
+				if (search(next + 1))
+				{
+					matches[entry.line] = ClaudeQueueOutcome(
+						claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
+						claim.kind == ClaimKind.consumption ? claim.deadline : 0);
+					return true;
+				}
+				used[i] = false;
+			}
+			return false;
+		}
+
+		auto complete = search(0);
+		outcomes = matches;
+		return complete;
+	}
+
+	string[] history = [intro];
+	void enumerate(size_t remaining, size_t alphabetSize)
+	{
+		ClaudeQueueOutcome[int] expected, actual;
+		auto complete = reference(history, expected);
+		auto classified = true;
+		auto content = history.join("\n");
+		try
+			actual = classifyClaudeQueueRecords(content, null).outcomes;
+		catch (ClaudeQueueHistoryError)
+			classified = false;
+		assert(classified == complete, content);
+		if (complete)
+			assert(actual == expected, content);
+		if (remaining == 0)
+			return;
+		foreach (row; alphabet[0 .. alphabetSize])
+		{
+			history ~= row;
+			enumerate(remaining - 1, alphabetSize);
+			history.length--;
+		}
+	}
+
+	enumerate(5, alphabet.length - 3);
+	enumerate(4, alphabet.length);
+}
+
+
+@("Claude queue attributes every previously failing generated modern history")
+unittest
+{
+	import std.array : join;
+	import std.string : split;
+	import ae.utils.json : toJson;
+
+	enum intro = `{"type":"user","version":"2.1.330","message":{"content":"initial"}}`;
+	enum histories = q"HISTORIES
+		abd0aAB abd1aAB abd2aAB abd3aAB abd4aAB abd5aAB abda0AB abda1AB
+		abda2AB abda3AB abda4AB abda5AB abdaAB abdas0AB abdas1AB abdas2AB
+		abdas3AB abdas4AB abdas5AB abdbBA abdr6aAB abdr6bBA abdr7aAB abdr7bBA
+		abdra6AB abdra7AB abdraAB abdrb6BA abdrb7BA abdrbBA abds0aAB abds1aAB
+		abds2aAB abds3aAB abds4aAB abds5aAB abdsa0AB abdsa1AB abdsa2AB abdsa3AB
+		abdsa4AB abdsa5AB abdsaAB abdsbBA bad0bBA bad1bBA bad2bBA bad3bBA
+		bad4bBA bad5bBA badaAB badb0BA badb1BA badb2BA badb3BA badb4BA
+		badb5BA badbBA badbs0BA badbs1BA badbs2BA badbs3BA badbs4BA badbs5BA
+		badr6aAB badr6bBA badr7aAB badr7bBA badra6AB badra7AB badraAB badrb6BA
+		badrb7BA badrbBA bads0bBA bads1bBA bads2bBA bads3bBA bads4bBA bads5bBA
+		badsaAB badsb0BA badsb1BA badsb2BA badsb3BA badsb4BA badsb5BA badsbBA
+HISTORIES";
+	foreach (history; histories.split)
+	{
+		string[] rows = [intro];
+		foreach (symbol; history)
+			switch (symbol)
+			{
+			case 'a', 'b':
+				rows ~= `{"type":"queue-operation","operation":"enqueue","content":`
+					~ toJson(symbol == 'a' ? "A" : "B") ~ "}";
+				break;
+			case 'A', 'B':
+				rows ~= `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-00000000000c","content":`
+					~ toJson(symbol == 'A' ? "A" : "B") ~ "}";
+				break;
+			case 'd':
+				rows ~= `{"type":"queue-operation","operation":"dequeue"}`;
+				break;
+			case 'r', 's':
+				rows ~= `{"type":"assistant","message":{"model":`
+					~ toJson(symbol == 'r' ? "claude" : "<synthetic>") ~ `,"content":[]}}`;
+				break;
+			default:
+				auto index = symbol - '0';
+				assert(index >= 0 && index < 8);
+				rows ~= (index % 2 == 0 ? `{"type":"user"` : `{"type":"user","uuid":"echo"`)
+					~ `,"message":{"content":` ~ toJson(["A", "B", "C", "intro"][index / 2]) ~ "}}";
+				break;
+			}
+		classifyClaudeQueueRecords(rows.join("\n"), null);
+	}
+}
+
+@("Claude queue recognizes corroborated deliveries and editor transfers")
+unittest
+{
+	import std.array : join;
+	import std.string : split;
+	import ae.utils.json : toJson;
+
+	void check(string version_, string records, ClaudeQueueOutcome[int] expected)
+	{
+		string[] rows = [`{"type":"system","version":` ~ toJson(version_) ~ "}"];
+		foreach (record; records.split)
+		{
+			const text = record.length > 1 ? record[1 .. $] : "";
+			const quoted = toJson(text);
+			switch (record[0])
+			{
+			case 'E':
+			case 'P':
+			case 'O':
+				const operation = record[0] == 'E' ? "enqueue" : record[0] == 'P' ? "popAll" : "popOne";
+				rows ~= `{"type":"queue-operation","operation":` ~ toJson(operation)
+					~ `,"content":` ~ quoted ~ "}";
+				break;
+			case 'D':
+				rows ~= `{"type":"queue-operation","operation":"dequeue"}`;
+				break;
+			case 'A':
+				rows ~= `{"type":"assistant","message":{"model":"claude","stop_reason":"end_turn","content":[]}}`;
+				break;
+			case 'U':
+				rows ~= `{"type":"system","subtype":"turn_duration"}`;
+				break;
+			case 'S':
+				rows ~= `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":`
+					~ quoted ~ `,"commandUuid":"00000000-0000-4000-8000-00000000000f"}`;
+				break;
+			case 'Q':
+			case 'T':
+			case 'M':
+			case 'H':
+				const attributes = record[0] == 'H' ? `"isMeta":true,"origin":{"kind":"peer"},`
+					: record[0] == 'M' ? `"isMeta":true,` : record[0] == 'T'
+					? `"promptSource":"typed",` : `"promptSource":"queued",`;
+				auto identity = record[0] == 'H' || record[0] == 'M'
+					? `"00000000-0000-4000-8000-000000000010"` : quoted;
+				rows ~= `{"type":"user",` ~ attributes ~ `"uuid":` ~ identity
+					~ `,"message":{"role":"user","content":` ~ quoted ~ "}}";
+				break;
+			default:
+				assert(0);
+			}
+		}
+		assert(classifyClaudeQueueRecords(rows.join("\n"), null).outcomes == expected, records);
+	}
+
+	with (ClaudeQueueOutcomeKind)
+	{
+		// R1: 79a5cab7:2779–2785.
+		check("2.1.330", "EA D A A U QA", [2: ClaudeQueueOutcome(turnStart, 7, "A", 3)]);
+		// R2: c3aac678:974–979.
+		check("2.1.330", "EA D A QA", [2: ClaudeQueueOutcome(turnStart, 5, "A", 3)]);
+		// R3: 79a5cab7:16716–16723.
+		check("2.1.330", "EA PA EB D A QB",
+			[2: ClaudeQueueOutcome(cancelled, 3), 4: ClaudeQueueOutcome(turnStart, 7, "B", 5)]);
+		// R4: 79a5cab7:11833–11851.
+		check("2.1.330", "EA PA EB SB",
+			[2: ClaudeQueueOutcome(cancelled, 3), 4: ClaudeQueueOutcome(steering, 5, "00000000-0000-4000-8000-00000000000f")]);
+		// R5: bdc805e8:238–248.
+		check("2.1.330", "EA EB PA PB TA",
+			[2: ClaudeQueueOutcome(cancelled, 4), 3: ClaudeQueueOutcome(cancelled, 5)]);
+		// R6: 79a5cab7:5227–5229,11941–11946.
+		check("2.1.330", "EA PA EB D QB",
+			[2: ClaudeQueueOutcome(cancelled, 3), 4: ClaudeQueueOutcome(turnStart, 6, "B", 5)]);
+		// R7: d02150fc:681–687. Also exercise popOne on an empty queue.
+		check("2.1.3", "EA PA PA OA", [2: ClaudeQueueOutcome(cancelled, 3)]);
+		// R8: bdc805e8:13943–13961.
+		check("2.1.330", "EA EB D Hwrapper D Mreminder QB",
+			[2: ClaudeQueueOutcome(turnStart, 5, "00000000-0000-4000-8000-000000000010", 4), 3: ClaudeQueueOutcome(turnStart, 8, "B", 6)]);
+		// R9: bdc805e8:15210–15212.
+		check("2.1.330", "EA D Hwrapper", [2: ClaudeQueueOutcome(turnStart, 4, "00000000-0000-4000-8000-000000000010", 3)]);
+		// R10: e166f8fb:340–357.
+		check("2.1.158", "EA EB D D A QA QB EC D A MC",
+			[2: ClaudeQueueOutcome(turnStart, 7, "A", 5), 3: ClaudeQueueOutcome(turnStart, 8, "B", 4),
+				9: ClaudeQueueOutcome(turnStart, 12, "00000000-0000-4000-8000-000000000010", 10)]);
+		// R11: e166f8fb:420–429.
+		check("2.1.158", "EA D MA TB", [2: ClaudeQueueOutcome(turnStart, 4, "00000000-0000-4000-8000-000000000010", 3)]);
+		// R12: 20c3314a:679–693.
+		check("2.1.158", "EA EB D D A U QA QB",
+			[2: ClaudeQueueOutcome(turnStart, 8, "A", 5), 3: ClaudeQueueOutcome(turnStart, 9, "B", 4)]);
+		// R13: 5142cb05:119–127.
+		check("2.1.90", "EA EB D D A U TC",
+			[2: ClaudeQueueOutcome(steering, 4), 3: ClaudeQueueOutcome(steering, 5)]);
+		// R14: b0482eb1:45–50.
+		check("2.1.330", "EA D EB QA",
+			[2: ClaudeQueueOutcome(turnStart, 5, "A", 3), 4: ClaudeQueueOutcome(queued)]);
+		// R15: 5615995b:64–112.
+		check("2.1.158", "EA EB EC ED EE D D D A QA QB QC EF D QF EG D QG",
+			[2: ClaudeQueueOutcome(turnStart, 11, "A", 9), 3: ClaudeQueueOutcome(turnStart, 12, "B", 8),
+				4: ClaudeQueueOutcome(turnStart, 13, "C", 7), 5: ClaudeQueueOutcome(queued),
+				6: ClaudeQueueOutcome(queued), 14: ClaudeQueueOutcome(turnStart, 16, "F", 15),
+				17: ClaudeQueueOutcome(turnStart, 19, "G", 18)]);
+		// R16: e5b9042f:357–365.
+		check("2.1.330", "EA EB D A QB EC D QC",
+			[2: ClaudeQueueOutcome(queued), 3: ClaudeQueueOutcome(turnStart, 6, "B", 4),
+				7: ClaudeQueueOutcome(turnStart, 9, "C", 8)]);
+	}
+}
+
+version (unittest)
+{
+	package(cydo) struct ClaudeQueueContextCase
+	{
+		string label, text, context;
+		bool meta = true;
+	}
+
+	package(cydo) enum claudeQueueContextCases = [
+		ClaudeQueueContextCase("matching caveat", `"<local-command-caveat>Context only</local-command-caveat>"`,
+			`"message":{"role":"user","content":"<local-command-caveat>Context only</local-command-caveat>"}`),
+		ClaudeQueueContextCase("peer-tagged caveat", `"queued"`,
+			`"origin":{"kind":"peer"},"message":{"role":"user","content":"<local-command-caveat>Context only</local-command-caveat>"}`),
+		ClaudeQueueContextCase("image companion", `""`,
+			`"turnCompanion":true,"origin":{"kind":"peer"},"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}`),
+		ClaudeQueueContextCase("image-only meta row with no queued text", `""`,
+			`"message":{"role":"user","content":[{"type":"image","source":{"media_type":"image/png","data":"AA=="}}]}`),
+		ClaudeQueueContextCase("meta row with all-empty text blocks", `"\n"`,
+			`"message":{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":""}]}`),
+		ClaudeQueueContextCase("legacy local output", `"queued"`,
+			`"message":{"role":"user","content":"<local-command-stderr>Output</local-command-stderr>"}`, false),
+		ClaudeQueueContextCase("matching reminder", `"<system-reminder>Context only</system-reminder>"`,
+			`"message":{"role":"user","content":[{"type":"text","text":"<system-reminder>Context only</system-reminder>"}]}`),
+		ClaudeQueueContextCase("matching command", `"<command-name>/status</command-name>"`,
+			`"message":{"role":"user","content":"<command-name>/status</command-name>"}`),
+	];
+
+	package(cydo) string[] claudeQueueContextHistory(string text, string context, bool meta)
+	{
+		return [
+			`{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":` ~ text ~ "}",
+			`{"type":"queue-operation","operation":"dequeue"}`,
+			`{"type":"user","uuid":"context",` ~ (meta ? `"isMeta":true,` : "") ~ context ~ "}",
+			`{"type":"user","uuid":"canonical","message":{"role":"user","content":` ~ (text == `""` ? `"delivered"` : text) ~ "}}",
+		];
+	}
+
+	package(cydo) enum claudeWrappedPeerHistory = [
+		`{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":"queued"}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"user","uuid":"00000000-0000-4000-8000-00000000000e","isMeta":true,"origin":{"kind":"peer"},"message":{"role":"user","content":"<peer-message>queued</peer-message>"}}`,
+	];
+}
+
+@("Claude queued sends survive intervening context rows")
+unittest
+{
+	import std.array : join;
+
+	foreach (testCase; claudeQueueContextCases)
+	{
+		auto rows = claudeQueueContextHistory(testCase.text, testCase.context, testCase.meta);
+		auto outcomes = classifyClaudeQueueRecords(rows.join("\n"), null).outcomes;
+		assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 4, "canonical", 2),
+			testCase.label);
+	}
+}
+
+@("Claude queue attributes an empty root user prompt to its native UUID")
+unittest
+{
+	import std.array : join;
+
+	// An edit can leave the original enqueue followed by an empty echo.
+	enum uuid = "00000000-0000-4000-8000-000000000001";
+	foreach (content; [`""`, `[{"type":"text","text":""}]`])
+	{
+		auto outcomes = classifyClaudeQueueRecords([
+			`{"type":"queue-operation","operation":"enqueue","content":"original prompt"}`,
+			`{"type":"queue-operation","operation":"dequeue"}`,
+			`{"parentUuid":null,"isSidechain":false,"type":"user","uuid":"` ~ uuid ~
+				`","message":{"role":"user","content":` ~ content ~ "}}",
+		].join("\n"), null).outcomes;
+		assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 3, uuid, 2), content);
+	}
+}
+
+@("Claude queue requires text or an image for a peer delivery")
+unittest
+{
+	import std.array : join;
+
+	enum deliveries = [
+		`""`,
+		`[{"type":"text","text":""},{"type":"text","text":""}]`,
+		`[{"type":"image","source":{"media_type":"image/png","data":"AA=="}}]`,
+	];
+	foreach (index, content; deliveries)
+	{
+		auto outcomes = classifyClaudeQueueRecords([
+			claudeWrappedPeerHistory[0], claudeWrappedPeerHistory[1],
+			`{"type":"user","isMeta":true,"origin":{"kind":"peer"},"message":{"content":` ~ content ~ "}}",
+		].join("\n"), null).outcomes;
+		assert(outcomes[1].kind == (index == 2 ? ClaudeQueueOutcomeKind.turnStart : ClaudeQueueOutcomeKind.cancelled));
+	}
+}
+
+@("Claude queue rejects a text block with missing text")
+unittest
+{
+	import std.array : join;
+	import std.exception : assertThrown;
+
+	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+		`{"type":"queue-operation","operation":"enqueue","content":""}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"user","uuid":"00000000-0000-4000-8000-000000000001","message":{"role":"user","content":[{"type":"text"}]}}`,
+	].join("\n"), null));
+}
+
+@("Claude queue does not corroborate a late regular row with all-empty text blocks")
+unittest
+{
+	import std.array : join;
+
+	auto outcomes = classifyClaudeQueueRecords([
+		`{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":"\n"}`,
+		`{"type":"queue-operation","operation":"dequeue"}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"previous reply"}]}}`,
+		`{"type":"user","uuid":"late","message":{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":""}]}}`,
+	].join("\n"), null).outcomes;
+	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 2));
+}
+
+@("Claude queue attributes a wrapped peer delivery to its dequeue")
+unittest
+{
+	import std.array : join;
+
+	auto outcomes = classifyClaudeQueueRecords(claudeWrappedPeerHistory.join("\n"), null).outcomes;
+	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 3, "00000000-0000-4000-8000-00000000000e", 2));
 }

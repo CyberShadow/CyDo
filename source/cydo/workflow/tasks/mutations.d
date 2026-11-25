@@ -27,7 +27,7 @@ import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, Er
 	UndoResultMessage, Watermark, WsMessage, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText;
-import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
+import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
 import cydo.workflow.history.operations : NativeSessionState, HistoryOperation,
 	HistoryBoundaryEvent, HistoryOperationMechanism, allowsFileRevert, allowsOperation, operationMechanism,
 	selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
@@ -455,9 +455,33 @@ public:
 			return;
 		}
 
-		auto edited = editJsonlMessage(jsonlPath, targetUuid,
-			&ta.historyRecordIdMatchesLine,
-			(string line) => replaceUserMessageContent(line, newContent));
+		bool edited;
+		if (ta.driver == AgentDriver.claude && targetUuid.startsWith("enqueue-"))
+		{
+			import std.file : exists, readText, write;
+			if (jsonlPath.length > 0 && exists(jsonlPath))
+			{
+				auto content = readText(jsonlPath);
+				import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
+				string rewritten;
+				try rewritten = replaceClaudeQueueMessageContent(content, targetUuid, newContent,
+					ta.inactiveHistoryLines(content));
+				catch (ClaudeQueueHistoryError error)
+				{
+					ws.send(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
+					return;
+				}
+				if (rewritten.length > 0)
+				{
+					write(jsonlPath, rewritten);
+					edited = true;
+				}
+			}
+		}
+		else
+			edited = editJsonlMessage(jsonlPath, targetUuid,
+				&ta.historyRecordIdMatchesLine,
+				(string line) => replaceUserMessageContent(line, newContent));
 		if (!edited && fallbackUuid.length > 0)
 		{
 			edited = editJsonlMessage(jsonlPath, fallbackUuid,

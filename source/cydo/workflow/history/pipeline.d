@@ -18,7 +18,7 @@ import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundaryKind;
-import cydo.agent.drivers.claude_queue : ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
+import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeQueueHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
@@ -294,7 +294,7 @@ class HistoryEventPipeline
 		// steering, legacy removal and withdrawal confirm in place. Entries
 		// still queued at EOF stay pending — a killed session's unconsumed
 		// steer remains visible.
-		ClaudeQueueOutcome[int] queueOutcomes;
+		ClaudeQueueClassification queueClassification;
 		// Outcome line → the enqueue identities whose outcome it records.
 		string[][int] queueOutcomeTargets;
 		auto stripTransientStatus = (TranslatedEvent[] events) {
@@ -306,7 +306,7 @@ class HistoryEventPipeline
 		import std.datetime.stopwatch : StopWatch;
 		StopWatch sw;
 		sw.start();
-		td.history.load((ulong maxBytes) {
+		auto loadContent = (ulong maxBytes) {
 			if (orphan || ta is null)
 				return LoadedHistory.init;
 
@@ -314,28 +314,33 @@ class HistoryEventPipeline
 			if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
 				content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
 			auto inactiveLines = ta.inactiveHistoryLines(content);
-			queueOutcomes = null;
+			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
 			if (ta.driver == AgentDriver.claude && content.length > 0)
 			{
-				queueOutcomes = classifyClaudeQueueRecords(content, inactiveLines);
-				foreach (enqueueLine, outcome; queueOutcomes)
+				queueClassification = classifyClaudeQueueRecords(content, inactiveLines);
+				foreach (enqueueLine, outcome; queueClassification.outcomes)
 					if (outcome.kind != ClaudeQueueOutcomeKind.queued)
 						queueOutcomeTargets[outcome.line] ~= format!"enqueue-%d"(enqueueLine);
 			}
 
 			auto replay = ta.createHistoryReplay();
 			return loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
-				if (lineNum in inactiveLines)
+				if (lineNum in inactiveLines || lineNum in queueClassification.duplicateRows)
 					return [];
-				auto confirmations = queueConfirmations(queueOutcomes,
+				auto confirmations = queueConfirmations(queueClassification.outcomes,
 					queueOutcomeTargets, lineNum);
 				if (isQueueOperation(line))
 				{
-					auto closed = replay.translateHistoryLine(line, lineNum);
-					auto op = jsonParse!QueueOperationProbe(line);
-					if (op.operation == "enqueue")
+					TranslatedEvent[] closed;
+					try closed = replay.translateHistoryLine(line, lineNum);
+					catch (Exception error)
+						throw new ClaudeQueueHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
+							lineNum, "timestamp");
+					@JSONPartial static struct OperationProbe { string operation; }
+					if (jsonParse!OperationProbe(line).operation == "enqueue")
 					{
+						auto op = jsonParse!QueueOperationProbe(line);
 						hasQueueOps = true;
 						auto enqueueUuid = format!"enqueue-%d"(lineNum);
 						auto synEv = buildSyntheticUserEvent(op.content, false, true);
@@ -353,11 +358,14 @@ class HistoryEventPipeline
 					// (anchors, checkpoints and truncation semantics attach to
 					// it), preceded by the confirmation that tells the UI to
 					// drop the provisional enqueue-emitted bubble.
-					auto events = replay.translateHistoryLine(line, lineNum);
-					assert(confirmations.length == 1,
-						"one echo row confirms exactly one queued message");
-					auto consumed = jsonParse!UserMessageConsumedEvent(
-						confirmations[0].translated);
+					TranslatedEvent[] events;
+					try
+						events = replay.translateHistoryLine(line, lineNum);
+					catch (Exception error)
+						throw new ClaudeQueueHistoryError("Failed to translate Claude queue echo: " ~ error.msg, lineNum, "timestamp");
+					auto merged = lineNum in queueClassification.mergedSendUuids;
+					assert(confirmations.length == 1 + (merged is null ? 0 : (*merged).length),
+						"one confirmation is required per consumed send");
 					@JSONPartial static struct EchoProbe
 					{
 						string type;
@@ -369,21 +377,48 @@ class HistoryEventPipeline
 						auto echo = jsonParse!EchoProbe(event.translated);
 						if (echo.type != "item/started" || echo.item_type != "user_message")
 							continue;
-						consumed.native_uuid = echo.uuid.length > 0 ? echo.uuid : consumed.uuid;
-						auto confirmation = TranslatedEvent(toJson(consumed), null, AbsTime.init, lineNum);
-						return stripTransientStatus(events[0 .. i] ~ confirmation ~ events[i .. $]);
+						foreach (ref confirmation; confirmations)
+						{
+							auto consumed = jsonParse!UserMessageConsumedEvent(confirmation.translated);
+							assert(consumed.consumed_as == "turn_start",
+								"queue echo can only confirm turn starts");
+							import cydo.agent.drivers.claude_history_user : isCanonicalClaudeQueueUuid;
+							if (isCanonicalClaudeQueueUuid(echo.uuid))
+							{
+								consumed.native_uuid = echo.uuid;
+								confirmation.translated = toJson(consumed);
+							}
+						}
+						return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
 					}
-					assert(false, "Claude queue echo must translate to a user message");
+					throw new ClaudeQueueHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
 				}
 				if (ta.isHistoryPrompt(line))
 					userMsgFromJsonl++;
 				return stripTransientStatus(replay.translateHistoryLine(line, lineNum));
 			}, replay.finishHistoryReplay);
+		};
+		string queueLoadError;
+		td.history.load((ulong maxBytes) {
+			try
+				return loadContent(maxBytes);
+			catch (ClaudeQueueHistoryError error)
+			{
+				queueLoadError = error.msg;
+				return LoadedHistory.init;
+			}
 		});
 		sw.stop();
 		if (td.history.isLoaded)
 			infof("Loaded history for task %d (%d events, %d ms)",
 				tid, td.history.length, sw.peek.total!"msecs");
+
+		if (queueLoadError.length > 0)
+		{
+			appendTaskDiagnostic(tid, "Failed to load session history", queueLoadError);
+			rebuildVisibleTurnAnchors(tid);
+			return;
+		}
 
 		if (orphan)
 			appendTaskDiagnostic(tid, "Failed to load session history",
@@ -433,9 +468,9 @@ class HistoryEventPipeline
 			// A turn opener's boundary belongs to its canonical echo; a
 			// withdrawn message has left the conversation.
 			if (boundaries[0].kind == PersistedHistoryBoundaryKind.provisional_user
-				&& boundaries[0].sourceLine in queueOutcomes
-				&& (queueOutcomes[boundaries[0].sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
-					|| queueOutcomes[boundaries[0].sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
+				&& boundaries[0].sourceLine in queueClassification.outcomes
+				&& (queueClassification.outcomes[boundaries[0].sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
+					|| queueClassification.outcomes[boundaries[0].sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
 			{
 				tracef("queue replay: suppressing boundary %s", boundaries[0].anchor);
 				continue;
@@ -1444,7 +1479,8 @@ unittest
 	// Both the ordinary prompt and the canonical queue echo close reply 1
 	// at the same point, including when the snapshot ends with that prompt.
 	enum firstPrompt = `{"type":"user","uuid":"prompt-1","message":{"content":"first prompt"}}`;
-	enum secondPrompt = `{"type":"user","uuid":"prompt-2","message":{"content":"second prompt"}}`;
+	enum secondPromptUuid = "10000000-0000-4000-8000-000000000020";
+	enum secondPrompt = `{"type":"user","uuid":"` ~ secondPromptUuid ~ `","message":{"content":"second prompt"}}`;
 	enum secondReply = `{"type":"assistant","uuid":"record-3","message":{"id":"msg-2","content":[{"type":"text","text":"second reply"}]}}`;
 	foreach (queued; [false, true])
 	{
@@ -1498,8 +1534,8 @@ unittest
 			if (queued)
 				expected ~= "item/started:enqueue-5:5";
 			if (queued)
-				expected ~= "user_message/consumed:enqueue-5:prompt-2";
-			expected ~= queued ? "item/started:prompt-2:7" : "item/started:prompt-2:5";
+				expected ~= "user_message/consumed:enqueue-5:" ~ secondPromptUuid;
+			expected ~= "item/started:" ~ secondPromptUuid ~ (queued ? ":7" : ":5");
 			if (!bounded)
 				expected ~= queued
 					? ["item/started::8", "item/completed::8", "turn/stop:msg-2:8"]
@@ -1570,7 +1606,7 @@ unittest
 			auto event = extractEventFromEnvelope(cast(string) entry.toGC());
 			confirmed |= event.canFind(`"type":"user_message/consumed"`)
 				&& event.canFind(`"uuid":"enqueue-1"`)
-				&& event.canFind(`"native_uuid":"prompt-2"`)
+				&& event.canFind(`"native_uuid":"` ~ secondPromptUuid ~ `"`)
 				&& event.canFind(`"turn_start"`);
 		}
 		if (!confirmed)
@@ -1841,7 +1877,7 @@ unittest
 		// consumed as a turn opener: enqueue(1), dequeue(2), echo(3)
 		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-08-02T06:00:00Z","sessionId":"S","content":"turn opener"}`,
 		`{"type":"queue-operation","operation":"dequeue","timestamp":"2026-08-02T06:00:01Z","sessionId":"S"}`,
-		`{"type":"user","uuid":"echo-1","message":{"role":"user","content":"turn opener"}}`,
+		`{"type":"user","uuid":"not-a-uuid","message":{"role":"user","content":"turn opener"}}`,
 		// consumed mid-turn with no echo before assistant output: enqueue(4),
 		// dequeue(5), assistant(6) — classified as steering
 		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-08-02T06:00:02Z","sessionId":"S","content":"steer text"}`,
@@ -1859,7 +1895,7 @@ unittest
 		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-08-02T06:00:07Z","sessionId":"S","content":"absorbed steer"}`,
 		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-08-02T06:00:08Z","sessionId":"S","content":"withdrawn steer"}`,
 		`{"type":"queue-operation","operation":"dequeue","timestamp":"2026-08-02T06:00:09Z","sessionId":"S"}`,
-		`{"type":"queue-operation","operation":"remove","timestamp":"2026-08-02T06:00:10Z","sessionId":"S","content":"absorbed steer","reason":"absorbed_mid_turn","commandUuid":"c-absorbed"}`,
+		`{"type":"queue-operation","operation":"remove","timestamp":"2026-08-02T06:00:10Z","sessionId":"S","content":"absorbed steer","reason":"absorbed_mid_turn","commandUuid":"10000000-0000-4000-8000-000000000010"}`,
 	].join("\n") ~ "\n";
 	write(jsonlPath, jsonl);
 
@@ -1888,55 +1924,64 @@ unittest
 	foreach (i, ref ev; td.history)
 		events ~= cast(string) ev.toGC();
 
-	// Echo-less queue messages retain their provisional enqueue boundaries.
-	foreach (needle; ["steer text", "withdrawn text", "still queued", "absorbed steer"])
-	{
-		bool found;
-		foreach (s; events)
-			if (s.canFind(`"user_message"`) && s.canFind(needle)
-				&& s.canFind(`"pending":true`) && s.canFind(`"uuid":"enqueue-`)
-				&& s.canFind(`"history_boundary":{"anchor":"enqueue-`)
-				&& s.canFind(`"kind":"provisional_user"`))
-				found = true;
-		assert(found, "missing provisional queue user boundary: " ~ needle);
-	}
+	import std.algorithm : any;
 
-	// The canonical echo message is re-emitted after its confirmation, under
-	// its native identity, and the confirmation carries that identity so the
-	// UI can drop the provisional bubble and anchors resolve either name.
-	bool sawCanonicalEcho, sawCanonicalBoundary, sawNative;
+	@JSONPartial static struct EventType { string type; }
+	ItemStartedEvent[] users;
+	UserMessageConsumedEvent[] confirmations;
 	foreach (s; events)
 	{
-		if (s.canFind(`"user_message"`) && s.canFind(`"uuid":"echo-1"`))
-			sawCanonicalEcho = true;
-		if (s.canFind(`"uuid":"echo-1"`)
-			&& s.canFind(`"history_boundary":{"anchor":"echo-1","kind":"user"`))
-			sawCanonicalBoundary = true;
-		if (s.canFind(`"user_message/consumed"`) && s.canFind(`"native_uuid":"echo-1"`))
-			sawNative = true;
+		auto envelope = jsonParse!TaskEventEnvelope(s);
+		switch (jsonParse!EventType(envelope.event.json).type)
+		{
+		case "item/started":
+			auto item = jsonParse!ItemStartedEvent(envelope.event.json);
+			if (item.item_type == "user_message")
+				users ~= item;
+			break;
+		case "user_message/consumed":
+			confirmations ~= jsonParse!UserMessageConsumedEvent(envelope.event.json);
+			break;
+		default:
+			break;
+		}
 	}
-	assert(sawCanonicalEcho, "canonical echo message missing");
-	assert(sawCanonicalBoundary, "canonical echo must replace the provisional boundary");
-	assert(sawNative, "confirmation must carry the echo native uuid");
+
+	// Echo-less queue messages retain their provisional enqueue boundaries.
+	foreach (needle; ["steer text", "withdrawn text", "still queued", "absorbed steer"])
+		assert(users.any!(item => extractContentText(item.content) == needle && item.pending
+			&& item.uuid.startsWith("enqueue-") && item.history_boundary.anchor == item.uuid
+			&& item.history_boundary.kind == HistoryBoundaryKind.provisional_user),
+			"missing provisional queue user boundary: " ~ needle);
+
+	// An ordinary singleton echo retains its recorded identity for display.
+	assert(users.any!(item => item.uuid == "not-a-uuid" && !item.pending
+		&& extractContentText(item.content) == "turn opener"
+		&& item.history_boundary.anchor == item.uuid
+		&& item.history_boundary.kind == HistoryBoundaryKind.user),
+		"singleton echo must retain its recorded UUID and user boundary");
 
 	// Confirmations: turn_start for the opener, steering for the steer,
 	// removed for the withdrawn message, and none for the still-queued one.
 	bool sawTurnStart, sawSteering, sawRemoved, sawAbsorbed, sawCancelled;
-	foreach (s; events)
+	foreach (confirmation; confirmations)
 	{
-		if (!s.canFind(`"user_message/consumed"`))
-			continue;
-		if (s.canFind(`"enqueue-1"`) && s.canFind(`"turn_start"`))
+		if (confirmation.uuid == "enqueue-1" && confirmation.consumed_as == "turn_start")
+		{
+			assert(confirmation.native_uuid is null, "invalid echo UUID must be omitted from the confirmation");
 			sawTurnStart = true;
-		if (s.canFind(`"enqueue-4"`) && s.canFind(`"steering"`))
+		}
+		if (confirmation.uuid == "enqueue-4" && confirmation.consumed_as == "steering")
 			sawSteering = true;
-		if (s.canFind(`"enqueue-7"`) && s.canFind(`"removed"`))
+		if (confirmation.uuid == "enqueue-7" && confirmation.consumed_as == "removed")
 			sawRemoved = true;
-		if (s.canFind(`"enqueue-11"`) && s.canFind(`"steering"`))
+		if (confirmation.uuid == "enqueue-11" && confirmation.consumed_as == "steering")
+		{
 			sawAbsorbed = true;
-		if (s.canFind(`"enqueue-12"`) && s.canFind(`"cancelled"`))
+		}
+		if (confirmation.uuid == "enqueue-12" && confirmation.consumed_as == "cancelled")
 			sawCancelled = true;
-		assert(!s.canFind(`"enqueue-9"`), "still-queued enqueue must have no confirmation");
+		assert(confirmation.uuid != "enqueue-9", "still-queued enqueue must have no confirmation");
 	}
 	assert(sawTurnStart, "turn_start confirmation missing");
 	assert(sawSteering, "steering confirmation missing");
@@ -1945,9 +1990,9 @@ unittest
 	assert(sawCancelled, "withdrawn message must confirm as cancelled");
 
 	// A withdrawn message has left the conversation: no undo boundary.
-	foreach (s; events)
-		if (s.canFind(`"user_message"`) && s.canFind("withdrawn steer"))
-			assert(!s.canFind(`"history_boundary"`),
+	foreach (item; users)
+		if (extractContentText(item.content) == "withdrawn steer")
+			assert(item.history_boundary.anchor.length == 0,
 				"withdrawn message must not keep a provisional boundary");
 }
 
@@ -2639,5 +2684,563 @@ unittest
 			auto queued = jsonParse!UnconfirmedUserEventEnvelope(cast(string) f.task.history[i + 1].toGC());
 			assert(queued.correlation_id == nonce);
 		}
+	}
+}
+
+@("Claude history confirms both queued sends before emitting their canonical user item")
+unittest
+{
+	import std.algorithm : sort;
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.array : array;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_queue : claudeTwoSendMergeFixture;
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum sessionId = "0ff13be1-89bf-4350-91df-7b3539acf68b";
+	enum canonicalUuid = "00000000-0000-4000-8000-000000000002";
+	auto dir = buildPath(tempDir(), "cydo-history-merge-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto jsonlPath = buildPath(dir, sessionId ~ ".jsonl");
+	auto mergeRow = claudeTwoSendMergeFixture.jsonlRows.array[$ - 1];
+	write(jsonlPath, claudeTwoSendMergeFixture ~ mergeRow ~ "\n");
+	auto task = TaskData(tid, "local", dir);
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	task.history.reset(Watermark.atBytes(getSize(jsonlPath)));
+
+	auto agent = new ClaudeCodeAgent();
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+	HistoryEventPipelineHost host;
+	host.getTask = (int t) => t == tid ? &task : null;
+	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+		HistoryAccess(agent, profile, sessionId, jsonlPath));
+	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+	host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
+	host.broadcastHistoryOperations = (int) {};
+	host.makeTaskDiagnosticEventJson = (string subject, string body) {
+		assert(0, subject ~ ": " ~ body);
+	};
+
+	auto pipeline = new HistoryEventPipeline(host);
+	pipeline.ensureHistoryLoaded(tid);
+	assert(task.history.isLoaded);
+
+	@JSONPartial static struct EventProbe
+	{
+		string type;
+		@JSONOptional string item_type;
+	}
+	string[] sequence;
+	ItemStartedEvent[] users;
+	UserMessageConsumedEvent[] confirmations;
+	foreach (i, ref event; task.history)
+	{
+		auto json = extractEventFromEnvelope(cast(string) event.toGC());
+		auto probe = jsonParse!EventProbe(json);
+		if (probe.type == "item/started" && probe.item_type == "user_message")
+		{
+			auto user = jsonParse!ItemStartedEvent(json);
+			if (extractContentText(user.content) == "[Request interrupted by user for tool use]")
+				continue;
+			users ~= user;
+			sequence ~= "user";
+		}
+		else if (probe.type == "user_message/consumed")
+		{
+			confirmations ~= jsonParse!UserMessageConsumedEvent(json);
+			sequence ~= "consumed";
+		}
+	}
+
+	assert(sequence == ["user", "user", "consumed", "consumed", "user"]);
+	assert(users[0].uuid == "enqueue-1" && users[0].pending);
+	assert(users[1].uuid == "enqueue-2" && users[1].pending);
+	assert(users[2].uuid == canonicalUuid && !users[2].pending);
+	assert(extractContentText(users[0].content) == "reply with text 1");
+	assert(extractContentText(users[1].content) == "reply with text 2");
+	assert(extractContentText(users[2].content) == "reply with text 1\nreply with text 2");
+
+	foreach (confirmation; confirmations)
+	{
+		assert(confirmation.consumed_as == "turn_start");
+		assert(confirmation.native_uuid == canonicalUuid);
+	}
+	string[] targets = [confirmations[0].uuid, confirmations[1].uuid];
+	assert(sort(targets).release == ["enqueue-1", "enqueue-2"]);
+}
+
+@("an inconsistent Claude steering edit reports a history diagnostic on its task")
+unittest
+{
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum sessionId = "steering-edit";
+	auto dir = buildPath(tempDir(), "cydo-history-steering-edit-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, sessionId ~ ".jsonl");
+	write(path, q"JSONL
+{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":"edited steering from UI"}
+{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"reply with text 1","commandUuid":"00000000-0000-4000-8000-000000000001"}
+JSONL");
+	auto task = TaskData(tid, "local", dir);
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	task.history.reset(Watermark.atBytes(getSize(path)));
+
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+	HistoryEventPipelineHost host;
+	host.getTask = (int t) => t == tid ? &task : null;
+	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+		HistoryAccess(agent, profile, sessionId, path));
+	@JSONPartial static struct Diagnostic { string type, subject, body; }
+	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
+		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
+
+	auto pipeline = new HistoryEventPipeline(host);
+	bool loaded;
+	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
+	assert(loaded && task.history.isLoaded && task.history.length == 1);
+	auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
+	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body.startsWith("no complete Claude queue attribution"));
+}
+
+// A meta delivery settles the enqueue and retains its own presentation.
+unittest
+{
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum sessionId = "meta-delivery";
+	auto dir = buildPath(tempDir(), "cydo-history-meta-delivery-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, sessionId ~ ".jsonl");
+	write(path, q"JSONL
+{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":"W"}
+{"type":"queue-operation","operation":"dequeue"}
+{"type":"user","uuid":"10000000-0000-4000-8000-000000000011","isMeta":true,"message":{"role":"user","content":"W"}}
+JSONL");
+	auto task = TaskData(tid, "local", dir);
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	task.history.reset(Watermark.atBytes(getSize(path)));
+
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+	HistoryEventPipelineHost host;
+	host.getTask = (int t) => t == tid ? &task : null;
+	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+		HistoryAccess(agent, profile, sessionId, path));
+	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+	host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
+	host.broadcastHistoryOperations = (int) {};
+	host.makeTaskDiagnosticEventJson = (string subject, string body) {
+		assert(0, subject ~ ": " ~ body);
+	};
+
+	auto pipeline = new HistoryEventPipeline(host);
+	pipeline.ensureHistoryLoaded(tid);
+	assert(task.history.isLoaded);
+
+	@JSONPartial static struct EventProbe
+	{
+		string type;
+		@JSONOptional string item_type;
+	}
+	string[] sequence;
+	size_t confirmationIndex;
+	foreach (i, ref event; task.history)
+	{
+		auto json = extractEventFromEnvelope(cast(string) event.toGC());
+		auto probe = jsonParse!EventProbe(json);
+		if (probe.type == "item/started" && probe.item_type == "user_message")
+		{
+			auto user = jsonParse!ItemStartedEvent(json);
+			assert(extractContentText(user.content) == "W");
+			assert(user.history_boundary.kind != HistoryBoundaryKind.provisional_user);
+			if (user.pending)
+			{
+				assert(user.uuid == "enqueue-1" && !user.is_meta);
+				assert(user.history_boundary.anchor.length == 0);
+				sequence ~= "provisional";
+			}
+			else
+			{
+				assert(user.uuid == "10000000-0000-4000-8000-000000000011" && user.is_meta);
+				assert(task.history.sourceLineAt(i) == 3);
+				assert(i == confirmationIndex + 1, "the confirmation must immediately precede the meta row");
+				sequence ~= "meta delivery";
+			}
+		}
+		else if (probe.type == "user_message/consumed")
+		{
+			auto confirmation = jsonParse!UserMessageConsumedEvent(json);
+			assert(confirmation.uuid == "enqueue-1" && confirmation.native_uuid == "10000000-0000-4000-8000-000000000011");
+			assert(confirmation.consumed_as == "turn_start");
+			confirmationIndex = i;
+			sequence ~= "turn start";
+		}
+	}
+	assert(sequence == ["provisional", "turn start", "meta delivery"]);
+}
+
+@("Claude history confirms the native UUID of the queued delivery")
+unittest
+{
+	import std.algorithm : endsWith, startsWith;
+	import std.array : join;
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_queue :
+		claudeQueueContextCases, claudeQueueContextHistory, claudeWrappedPeerHistory;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum sessionId = "queued-delivery";
+	auto dir = buildPath(tempDir(), "cydo-history-queued-delivery-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, sessionId ~ ".jsonl");
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+
+	void check(string label, const(string)[] rows, string nativeUuid, string expectedDiagnostic = null,
+		string consumedAs = "turn_start", int observedLine = 0, string[] expectedTypes = null,
+		string expectedUserText = null)
+	{
+		write(path, rows.join("\n") ~ "\n");
+		auto task = TaskData(tid, "local", dir);
+		task.agentName = "claude";
+		task.agentSessionId = sessionId;
+		task.history.reset(Watermark.atBytes(getSize(path)));
+
+		@JSONPartial static struct Diagnostic { string type, subject, body; }
+		HistoryEventPipelineHost host;
+		host.getTask = (int t) => t == tid ? &task : null;
+		host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+			HistoryAccess(agent, profile, sessionId, path));
+		host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
+		host.broadcastHistoryOperations = (int) {};
+		host.makeTaskDiagnosticEventJson = (string subject, string body) =>
+			toJson(Diagnostic("cydo/task_diagnostic", subject, body));
+
+		auto pipeline = new HistoryEventPipeline(host);
+		pipeline.ensureHistoryLoaded(tid);
+		assert(task.history.isLoaded, label);
+
+		@JSONPartial static struct EventProbe { string type; }
+		UserMessageConsumedEvent[] confirmations;
+		size_t diagnostics;
+		string[] observedTypes;
+		string observedUserText;
+		foreach (i, ref event; task.history)
+		{
+			auto envelope = jsonParse!TaskEventEnvelope(cast(string) event.toGC());
+			auto json = envelope.event.json;
+			auto probe = jsonParse!EventProbe(json);
+			if (observedLine && task.history.sourceLineAt(i) == observedLine)
+			{
+				observedTypes ~= probe.type;
+				if (expectedUserText && probe.type == "item/started")
+					observedUserText = extractContentText(jsonParse!ItemStartedEvent(json).content);
+			}
+			if (probe.type == "user_message/consumed")
+				confirmations ~= jsonParse!UserMessageConsumedEvent(json);
+			else if (probe.type == "cydo/task_diagnostic")
+			{
+				auto diagnostic = jsonParse!Diagnostic(json);
+				assert(envelope.tid == tid && diagnostic.subject == "Failed to load session history", label);
+				assert(expectedDiagnostic.length && (diagnostic.body.startsWith(expectedDiagnostic)
+					|| diagnostic.body.endsWith(expectedDiagnostic)),
+					label ~ ": " ~ diagnostic.body);
+				diagnostics++;
+			}
+		}
+
+		assert(diagnostics == (expectedDiagnostic.length ? 1 : 0), label);
+		assert(confirmations.length == (consumedAs.length ? 1 : 0), label);
+		if (consumedAs.length)
+		{
+			assert(confirmations[0].uuid == "enqueue-1" && confirmations[0].native_uuid == nativeUuid, label);
+			assert(confirmations[0].consumed_as == consumedAs, label);
+		}
+		assert(observedTypes == expectedTypes, label ~ ": observed " ~ observedTypes.join(", "));
+		assert(observedUserText == expectedUserText, label);
+	}
+
+	// Trimmed from the Claude 2.1.330 330-steer-2-False-human capture, line 28.
+	enum capturedEnqueue = `{"type":"queue-operation","operation":"enqueue","content":"reply with text 1"}`;
+	enum capturedCommandUuid = "00000000-0000-4000-8000-000000000001";
+	enum capturedRemove = `{"type":"queue-operation","operation":"remove","timestamp":"2026-11-25T14:22:49.245Z",`
+		~ `"content":"reply with text 1","reason":"absorbed_mid_turn","commandUuid":"` ~ capturedCommandUuid
+		~ `","deliveryId":"042615af-f47a-4ee2-82fc-c9950b5e0fd7"}`;
+	check("byte-identical absorbed remove repeat confirms steering once",
+		[capturedEnqueue, capturedRemove, capturedRemove], null, null, "steering");
+	check("byte-distinct absorbed remove reuses command UUID",
+		[capturedEnqueue, capturedRemove, "{ " ~ capturedRemove[1 .. $]], null, "[line 3, field content]", null);
+
+	foreach (testCase; claudeQueueContextCases)
+		check(testCase.label, claudeQueueContextHistory(testCase.text, testCase.context, testCase.meta), null);
+	@JSONPartial static struct PeerRow { string uuid; }
+	check("wrapped peer delivery", claudeWrappedPeerHistory,
+		jsonParse!PeerRow(claudeWrappedPeerHistory[$ - 1]).uuid);
+	foreach (fields, diagnostic; [
+		`"timestamp":42`: "Claude queue timestamp must be a string [line 3, field timestamp]",
+		`"timestamp":"invalid"`: "Failed to translate Claude queue echo:",
+		`"apiBlockIndex":0`: "Claude queue echo cannot carry an assistant block index",
+		`"isReplay":null`: "Invalid Claude queue echo candidate: expected a boolean [line 3, field isReplay]",
+		`"subtype":{}`: "Claude queue subtype must be a string [line 3, field subtype]",
+	])
+		check("invalid echo field " ~ fields, [
+			claudeWrappedPeerHistory[0],
+			claudeWrappedPeerHistory[1],
+			`{"type":"user","uuid":"invalid",` ~ fields
+				~ `,"message":{"role":"user","content":"queued"}}`,
+		], null, diagnostic, null);
+
+	enum enqueue = claudeWrappedPeerHistory[0];
+	enum dequeue = claudeWrappedPeerHistory[1];
+	enum echo = `{"type":"user","uuid":"echo","message":{"role":"user","content":"queued"}}`;
+	enum unrecognized = ["agent/unrecognized"];
+	check("pop with no matching entry", [enqueue,
+		`{"type":"queue-operation","operation":"popAll","content":"different"}`],
+		null, "no complete Claude queue attribution", null);
+	enum malformedVersion = `{"type":"queue-operation","operation":"enqueue","content":"queued","version":[]}`;
+	check("malformed version fails at its own row", [malformedVersion, dequeue, echo],
+		null, "Claude queue version must be a string [line 1, field version]", null);
+	check("echo validates version", [enqueue, dequeue,
+		`{"type":"user","uuid":"echo","version":42,"message":{"content":"queued"}}`],
+		null, "Claude queue version must be a string [line 3, field version]", null);
+	foreach (op; ["enqueue", "dequeue", "remove", "popAll", "popOne"])
+		foreach (field; ["commandUuid", "reason", "content"])
+			check(op ~ " validates " ~ field, [enqueue,
+				`{"type":"queue-operation","operation":` ~ toJson(op) ~ "," ~ toJson(field) ~ ":{}}"],
+				null, "Claude queue " ~ field ~ " must be a string [line 2, field " ~ field ~ "]", null);
+	foreach (fields, field; [
+		`"turnCompanion":[]`: "turnCompanion",
+		`"turnCompanion":true,"origin":[]`: "origin",
+		`"uuid":{}`: "uuid",
+		`"mergedSendUuids":[null]`: "mergedSendUuids",
+		`"mergedSendUuids":["not-a-uuid"]`: "mergedSendUuids",
+	])
+		check("inspected echo validates " ~ field, [enqueue, dequeue,
+			`{"type":"user","isMeta":true,` ~ fields ~ `,"message":{"content":"different"}}`, echo],
+			null, "[line 3, field " ~ field ~ (field == "mergedSendUuids" ? "[0]]" : "]"), null);
+	check("numeric enqueue timestamp", [
+		`{"type":"queue-operation","operation":"enqueue","content":"queued","timestamp":42}`,
+		dequeue, echo], null, null, "turn_start", 1, ["agent/unrecognized", "item/started"], "queued");
+	check("object pop timestamp", [enqueue,
+		`{"type":"queue-operation","operation":"popAll","content":"queued","timestamp":{}}`],
+		null, null, "cancelled", 2, unrecognized);
+	check("numeric caveat timestamp during dequeue", [enqueue, dequeue,
+		`{"type":"user","isMeta":true,"timestamp":42,"message":{"content":"<local-command-caveat>local output</local-command-caveat>"}}`,
+		echo], null, "Claude queue timestamp must be a string [line 3, field timestamp]", null);
+	enum hugeUnknown = `{"type":"user","unknown":100000000000000000000000000000000000000000,"uuid":"echo","message":{"content":"queued"}}`;
+	check("an uninspected integer never reaches a numeric decoder", [enqueue, dequeue, hugeUnknown], null);
+	enum loneSurrogate = `{"type":"user","uuid":"echo","message":{"content":"\ud800"}}`;
+	check("a malformed inspected row reports a lexical error", [enqueue, dequeue, loneSurrogate],
+		null, "[line 3, field record]", null);
+	check("ordinary lexical errors keep generic rendering", [loneSurrogate], null, null, null, 1, unrecognized);
+	check("a malformed assistant cannot keep the queue positional", [enqueue, dequeue,
+		`{"type":"assistant","message":{"model":false,"id":"assistant","content":[]}}`,
+		`{"type":"user","uuid":"echo","message":{"content":"different"}}`],
+		null, "[line 3, field message.model]", null);
+	check("version conversion cannot fall back to modern queue semantics", [
+		`{"type":"queue-operation","operation":"enqueue","version":"2.1.99999999999999999999999","content":"queued"}`, dequeue],
+		null, "[line 1, field version]", null);
+	check("numeric text is not exact-match evidence", [enqueue,
+		`{"type":"queue-operation","operation":"enqueue","content":"88"}`, dequeue,
+		`{"type":"user","uuid":"echo","message":{"content":[{"type":"text","text":88}]}}`],
+		null, "[line 4, field message.content[0].text]", null);
+	check("explicit null echo UUID is malformed", [enqueue, dequeue,
+		`{"type":"user","uuid":null,"message":{"content":"queued"}}`],
+		null, "[line 3, field uuid]", null);
+	check("explicit null steering UUID is malformed", [enqueue,
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"queued","commandUuid":null}`],
+		null, "[line 2, field commandUuid]", null);
+	check("invalid absorbed command UUID", [enqueue,
+		`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"queued","commandUuid":"invalid"}`],
+		null, "[line 2, field commandUuid]", null);
+	check("invalid attributed meta delivery UUID", [enqueue, dequeue,
+		`{"type":"user","uuid":"invalid","isMeta":true,"message":{"role":"user","content":"queued"}}`],
+		null, "[line 3, field uuid]", null);
+	check("queue operation subtype cannot use numeric coercion", [
+		`{"type":"queue-operation","operation":"enqueue","content":"queued","subtype":77}`],
+		null, "[line 1, field subtype]", null);
+	enum mergeCanonical = "10000000-0000-4000-8000-000000000001";
+	enum mergeMember = "10000000-0000-4000-8000-000000000002";
+	check("invalid canonical merge UUID", [enqueue, enqueue, dequeue, dequeue,
+		`{"type":"user","uuid":"invalid","mergedSendUuids":["` ~ mergeMember
+			~ `"],"message":{"content":"queued\nqueued"}}`],
+		null, "[line 5, field uuid]", null);
+	check("numeric text in a merge with valid UUIDs", [enqueue, enqueue, dequeue, dequeue,
+		`{"type":"user","uuid":"` ~ mergeCanonical ~ `","mergedSendUuids":["` ~ mergeMember
+			~ `"],"message":{"content":[{"type":"text","text":88}]}}`],
+		null, "[line 5, field message.content[0].text]", null);
+	foreach (membership; [[mergeMember, mergeCanonical], [mergeMember, mergeMember]])
+		check("invalid merge identity set", [enqueue, enqueue, enqueue, dequeue, dequeue, dequeue,
+			`{"type":"user","uuid":"` ~ mergeCanonical ~ `","mergedSendUuids":`
+				~ toJson(membership) ~ `,"message":{"content":"queued"}}`],
+			null, "[line 7, field mergedSendUuids[1]]", null);
+
+	string mergeRow(string canonical, string member, string content = `"queued\nqueued"`)
+	{
+		return `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["` ~ member
+			~ `"],"message":{"role":"user","content":` ~ content ~ "}}";
+	}
+
+	foreach (block, field; [
+		`{"type":"text"}`: "text",
+		`{"type":"text","text":""}`: "text",
+		`{"text":"sibling"}`: "type",
+		`{"type":"unsupported"}`: "type",
+		`{"type":"image"}`: "source",
+		`{"type":"image","source":[]}`: "source",
+		`{"type":"image","source":{"media_type":"image/png"}}`: "source.data",
+		`{"type":"image","source":{"data":"","media_type":"image/png"}}`: "source.data",
+		`{"type":"image","source":{"data":42,"media_type":"image/png"}}`: "source.data",
+		`{"type":"image","source":{"data":"AA=="}}`: "source.media_type",
+		`{"type":"image","source":{"data":"AA==","media_type":""}}`: "source.media_type",
+		`{"type":"image","source":{"data":"AA==","media_type":true}}`: "source.media_type",
+	])
+		check("invalid merge sibling " ~ block, [enqueue, enqueue, dequeue, dequeue,
+			mergeRow(mergeCanonical, mergeMember, `[{"type":"text","text":"queued\nqueued"},` ~ block ~ "]")],
+			null, "[line 5, field message.content[1]." ~ field ~ "]", null);
+
+	enum nextCanonical = "10000000-0000-4000-8000-000000000003";
+	enum nextMember = "10000000-0000-4000-8000-000000000004";
+	enum priorCanonical = `{"type":"user","uuid":"` ~ mergeCanonical
+		~ `","message":{"role":"user","content":"queued"}}`;
+	check("merge reuses a prior canonical UUID", [enqueue, dequeue, priorCanonical,
+		enqueue, enqueue, dequeue, dequeue, mergeRow(mergeCanonical, nextMember)],
+		null, "[line 8, field uuid]", null);
+	check("merge reuses a prior merge member UUID",
+		[enqueue, enqueue, dequeue, dequeue, mergeRow(mergeCanonical, mergeMember),
+			enqueue, enqueue, dequeue, dequeue, mergeRow(nextCanonical, mergeMember)],
+		null, "[line 10, field mergedSendUuids[0]]", null);
+	check("root merge with no dequeue", [mergeRow(mergeCanonical, mergeMember)],
+		null, "[line 1, field mergedSendUuids]", null);
+
+	foreach (identity; [mergeCanonical, mergeMember])
+	{
+		import std.conv : to;
+
+		auto prompt = `{"type":"user","uuid":"` ~ identity ~ `","message":{"role":"user","content":`;
+		auto absorbed = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"queued","commandUuid":"`
+			~ identity ~ `"}`;
+		auto merge = [enqueue, enqueue, dequeue, dequeue, mergeRow(mergeCanonical, mergeMember)];
+		auto mergeField = identity == mergeCanonical ? "uuid" : "mergedSendUuids[0]";
+		foreach (label, rows; [
+			"ordinary root prompt": [prompt ~ `"typed outside the queue"}}`],
+			"late ordinary root prompt": [enqueue, dequeue,
+				`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"prior turn"}]}}`,
+				prompt ~ `"typed outside the queue"}}`],
+			"singleton echo": [enqueue, dequeue, prompt ~ `"queued"}}`],
+			"attributed meta delivery": [enqueue, dequeue,
+				`{"type":"user","uuid":"` ~ identity
+					~ `","isMeta":true,"message":{"role":"user","content":"queued"}}`],
+			"unattributed meta delivery": [
+				`{"type":"user","uuid":"` ~ identity
+					~ `","isMeta":true,"message":{"role":"user","content":"unattributed"}}`],
+			"absorbed remove": [enqueue, absorbed],
+		])
+		{
+			auto laterLine = (rows.length + merge.length).to!string;
+			auto rowField = rows[$ - 1] == absorbed ? "commandUuid" : "uuid";
+			check(label ~ " before merge (" ~ mergeField ~ ")", rows ~ merge,
+				null, "[line " ~ laterLine ~ ", field " ~ mergeField ~ "]", null);
+			check(label ~ " after merge (" ~ mergeField ~ ")", merge ~ rows,
+				null, "[line " ~ laterLine ~ ", field " ~ rowField ~ "]", null);
+		}
+
+		// The remove owns its UUID even on an empty queue. Add one extra
+		// enqueue before the merge so both dequeues remain eligible.
+		check("absorbed remove on an empty queue before merge (" ~ mergeField ~ ")",
+			[absorbed, enqueue] ~ merge, null, "[line 7, field " ~ mergeField ~ "]", null);
+		check("absorbed remove on an empty queue after merge (" ~ mergeField ~ ")",
+			merge ~ [absorbed], null, "[line 6, field commandUuid]", null);
+	}
+
+	check("healthy task loads after malformed transcripts", [enqueue, dequeue, echo], null);
+	check("negative block index permits a scalar echo", [enqueue, dequeue,
+		`{"type":"user","uuid":"echo","apiBlockIndex":-2,"message":{"content":"queued"}}`],
+		null, null, "turn_start", 3, ["item/started"], "queued");
+
+	enum caveatText = "<local-command-caveat>local output</local-command-caveat>";
+	auto caveatBlock = `{"type":"text","text":` ~ toJson(caveatText) ~ "}";
+	check("a caveat block cannot corroborate a peer delivery", [enqueue, dequeue,
+		`{"type":"user","uuid":"caveat","isMeta":true,"origin":{"kind":"peer"},"message":{"content":[`
+			~ caveatBlock ~ "]}}",
+		echo], null, null, "turn_start", 3, ["item/started"], caveatText);
+	check("other text in a caveat array can corroborate delivery", [enqueue, dequeue,
+		`{"type":"user","uuid":"10000000-0000-4000-8000-000000000012","isMeta":true,"message":{"content":[`
+			~ caveatBlock ~ `,{"type":"text","text":"queued"}]}}`], "10000000-0000-4000-8000-000000000012");
+
+	check("numeric standalone user timestamp", [
+		`{"type":"user","uuid":"ordinary","timestamp":42,"message":{"content":"ordinary"}}`],
+		null, null, null, 1, unrecognized);
+	check("user model is irrelevant to attribution", [enqueue, dequeue,
+		`{"type":"user","uuid":"echo","message":{"model":true,"content":"queued"}}`], null);
+	string nestedAssistant(string timestamp, string model)
+	{
+		return `{"type":"assistant","uuid":"child","parent_tool_use_id":"tool","timestamp":` ~ timestamp
+			~ `,"message":{"id":"child","model":` ~ model
+			~ `,"content":[{"type":"text","text":"child output"}]}}`;
+	}
+	enum validTimestamp = `"2026-06-11T06:00:00Z"`;
+	check("nested assistant with valid model renders", [nestedAssistant(validTimestamp, `"model"`)],
+		null, null, null, 1, ["item/started", "item/completed", "turn/stop"]);
+	check("assistant with malformed model is skipped", [nestedAssistant(validTimestamp, "true")],
+		null, null, null, 1);
+	check("numeric nested assistant timestamp", [nestedAssistant("42", `"model"`)],
+		null, null, null, 1, unrecognized);
+	foreach (timestamp; ["42", "{}"])
+		check("invalid root assistant timestamp " ~ timestamp, [
+			`{"type":"assistant","uuid":"root","timestamp":` ~ timestamp
+				~ `,"message":{"id":"root","model":"model","content":[{"type":"text","text":"root output"}]}}`,
+		], null, null, null, 1, unrecognized);
+
+	enum malformedContent = `{"type":"user","uuid":"echo","message":{"content":[{"type":true,"text":"queued"}]}}`;
+	check("standalone user with malformed content is skipped", [malformedContent],
+		null, null, null, 1);
+	check("malformed content during attribution", [enqueue, dequeue, malformedContent, echo],
+		null, "[line 3, field message.content[0].type]", null);
+
+	enum metaOrigin = `{"type":"user","uuid":"echo","isMeta":true,"origin":[],"message":{"content":`;
+	check("matching meta text still validates origin",
+		[enqueue, dequeue, metaOrigin ~ `"queued"}}`],
+		null, "[line 3, field origin]", null);
+	check("differing meta text requires a readable origin",
+		[enqueue, dequeue, metaOrigin ~ `"different"}}`], null, "[line 3, field origin]", null);
+
+	foreach (fields; [`"turnCompanion":[]`, `"mergedSendUuids":{}`])
+	{
+		auto user = `{"type":"user","uuid":"echo",` ~ fields ~ `,"message":{"content":"queued"}}`;
+		check("standalone user with " ~ fields, [user], null, null, null, 1, ["item/started"], "queued");
+		check("attribution with " ~ fields, [enqueue, dequeue, user], null, fields.startsWith(`"mergedSendUuids"`)
+			? "[line 3, field mergedSendUuids]" : "[line 3, field turnCompanion]", null);
 	}
 }
