@@ -13,12 +13,13 @@ import ae.sys.data : Data;
 import ae.sys.inotify : INotify;
 import ae.sys.timing : setTimeout, TimerTask;
 
+import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations;
 import cydo.agent.contract : Agent, PersistedHistoryBoundary,
 	PersistedHistoryBoundaryKind;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 import cydo.runtime.config : AgentDriver;
 import cydo.foundation.platform.inotify : RefCountedINotify;
-import cydo.domain.tasks.model : TaskData, Watermark,
+import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark,
 	extractEventFromEnvelope;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows;
 import cydo.workflow.history.native_history : LiveHistoryContext,
@@ -55,7 +56,7 @@ struct JsonlTracker
 		LiveBoundaryCandidate[][PersistedHistoryBoundaryKind] liveByKind;
 		PersistedBoundaryCandidate[][PersistedHistoryBoundaryKind] persistedByKind;
 		bool[string] queueCanonicalIdentities;
-		bool[string] absorbedLocalIdentities;
+		bool[string] nonCanonicalLocalIdentities;
 		string lastAgentTurnAnchor;
 		bool[string] seenAgentTurnAnchors;
 		ubyte[] partialLine;
@@ -69,10 +70,13 @@ struct JsonlTracker
 	void delegate(int tid) onLineageInvalidated;
 	/// Consume persisted main-transcript rows from the Claude feed.
 	void delegate(int tid, string row) onClaudeTranscriptRow;
+	bool delegate(int tid, string row, int physicalLine, bool identityOnly) admitClaudeQueueRow;
 
 	private struct ClaudeTranscriptFeed
 	{
 		private bool[string] fedUuids;
+		private bool[string] seenUuidRows;
+		ClaudeIdentityReservations identities;
 		// From here, mirror rows were appended after the attach read.
 		private bool pastAttachRead;
 
@@ -187,24 +191,37 @@ struct JsonlTracker
 				return;
 		}
 		if (kind == PersistedHistoryBoundaryKind.user
-			&& identity in boundaryState[tid].absorbedLocalIdentities)
+			&& identity in boundaryState[tid].nonCanonicalLocalIdentities)
 			return;
 		boundaryState[tid].liveByKind[kind] ~= LiveBoundaryCandidate(seq, kind,
 			identity, historyGeneration(tid), registeredLocal, p.api_block_count);
 		drainLiveBoundaries(tid, kind);
 	}
 
-	void noteAbsorbedLocalUser(int tid, string uuid, ulong generation)
+	/// A merge member cannot already have a canonical or noncanonical boundary.
+	bool canObserveClaudeQueueIdentity(int tid, string uuid, SubmissionTailState terminal) const
 	{
-		assert(uuid.length > 0, "absorbed Claude user requires a native identity");
+		auto state = tid in boundaryState;
+		if (state is null)
+			return true;
+		return (terminal == SubmissionTailState.absorbed || uuid !in state.nonCanonicalLocalIdentities)
+			&& (terminal == SubmissionTailState.canonical || uuid !in state.queueCanonicalIdentities);
+	}
+
+	/// Reserve a noncanonical send and retire its local echo if it is registered.
+	void noteNonCanonicalLocalUser(int tid, string uuid, ulong generation, bool retireLocalEcho = true)
+	{
+		assert(uuid.length > 0, "non-canonical Claude user requires a native identity");
 		assert(historyGeneration(tid) == generation,
-			"absorbed Claude user belongs to a stale history lineage");
+			"non-canonical Claude user belongs to a stale history lineage");
 		if (tid !in boundaryState)
 			boundaryState[tid] = BoundaryReconcileState.init;
 		auto state = &boundaryState[tid];
 		assert(uuid !in state.queueCanonicalIdentities,
-			"Claude user cannot be both canonical and absorbed");
-		state.absorbedLocalIdentities[uuid] = true;
+			"Claude user cannot be both canonical and non-canonical");
+		state.nonCanonicalLocalIdentities[uuid] = true;
+		if (!retireLocalEcho)
+			return;
 		if (auto lives = PersistedHistoryBoundaryKind.user in state.liveByKind)
 		{
 			LiveBoundaryCandidate[] remaining;
@@ -225,8 +242,8 @@ struct JsonlTracker
 		if (tid !in boundaryState)
 			boundaryState[tid] = BoundaryReconcileState.init;
 		auto state = &boundaryState[tid];
-		assert(canonicalIdentity !in state.absorbedLocalIdentities,
-			"Claude user cannot be both canonical and absorbed");
+		assert(canonicalIdentity !in state.nonCanonicalLocalIdentities,
+			"Claude user cannot be both canonical and non-canonical");
 		state.queueCanonicalIdentities[canonicalIdentity] = true;
 		if (auto persisted = PersistedHistoryBoundaryKind.user in state.persistedByKind)
 			foreach (ref candidate; *persisted)
@@ -476,7 +493,9 @@ struct JsonlTracker
 			feed = tid in claudeFeeds;
 		}
 
-		ingestClaudeFileRows(tid, readCompleteJsonl(access.path), 1, &feed.admitExit);
+		auto content = readCompleteJsonl(access.path);
+		auto inactive = admitClaudeQueueRow is null ? null : access.agent.inactiveHistoryLines(content);
+		ingestClaudeFileRows(tid, content, 1, &feed.admitExit, inactive);
 	}
 
 	private static string readCompleteJsonl(string path)
@@ -490,13 +509,15 @@ struct JsonlTracker
 	}
 
 	private void ingestClaudeFileRows(int tid, string content, int firstLine,
-		scope bool delegate(string uuid) admit)
+		scope bool delegate(string uuid) admit, const bool[int] inactive)
 	{
 		string[] rows;
 		int[] physicalLines;
 		foreach (row; content.jsonlRows)
 		{
-			if (admit(transcriptRowUuid(row)))
+			auto uuid = transcriptRowUuid(row);
+			bool deliver = admit(uuid);
+			if ((firstLine in inactive || admitClaudeIdentityRow(tid, uuid, row, firstLine, deliver)) && deliver)
 			{
 				rows ~= row;
 				physicalLines ~= firstLine;
@@ -505,6 +526,26 @@ struct JsonlTracker
 		}
 		if (rows.length > 0)
 			ingestPersistedRows(tid, rows, 0, physicalLines);
+	}
+
+	/// Check ownership before changing any local submission or boundary.
+	ref ClaudeIdentityReservations claudeSendIdentities(int tid)
+	{
+		return claudeFeeds[tid].identities;
+	}
+
+	private bool admitClaudeIdentityRow(int tid, string uuid, string row, int line, bool deliver)
+	{
+		if (!row.length || admitClaudeQueueRow is null)
+			return true;
+		auto feed = tid in claudeFeeds;
+		if (uuid.length)
+		{
+			if (row in feed.seenUuidRows)
+				return true;
+			feed.seenUuidRows[row] = true;
+		}
+		return admitClaudeQueueRow(tid, row, line, !deliver);
 	}
 
 	private static string transcriptRowUuid(string row)
@@ -529,17 +570,21 @@ struct JsonlTracker
 		auto pos = target.context.resuming && !watermark.isDeferred
 			? content.length : min(watermark.maxBytes, content.length);
 		auto prefix = completeJsonlPrefix(content[0 .. cast(size_t) pos]);
-		ClaudeTranscriptFeed feed;
+		auto inactive = admitClaudeQueueRow is null ? null : target.context.agent.inactiveHistoryLines(content);
+		claudeFeeds[tid] = ClaudeTranscriptFeed.init;
+		auto feed = tid in claudeFeeds;
 		feed.pastAttachRead = content.length == 0;
 		int firstLine = 1;
 		foreach (row; prefix.jsonlRows)
 		{
-			feed.noteBaseline(transcriptRowUuid(row));
+			auto uuid = transcriptRowUuid(row);
+			feed.noteBaseline(uuid);
+			if (firstLine !in inactive)
+				admitClaudeIdentityRow(tid, uuid, row, firstLine, false);
 			++firstLine;
 		}
-		claudeFeeds[tid] = feed;
 		ingestClaudeFileRows(tid, content[prefix.length .. $], firstLine,
-			&claudeFeeds[tid].admitCatchUp);
+			&claudeFeeds[tid].admitCatchUp, inactive);
 	}
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
@@ -552,8 +597,12 @@ struct JsonlTracker
 
 		string[] newRows;
 		foreach (row; rows)
-			if (feed.admitMirror(transcriptRowUuid(row)))
+		{
+			auto uuid = transcriptRowUuid(row);
+			bool deliver = feed.admitMirror(uuid);
+			if (admitClaudeIdentityRow(tid, uuid, row, 0, deliver) && deliver)
 				newRows ~= row;
+		}
 		if (newRows.length > 0)
 			ingestPersistedRows(tid, newRows, 0);
 	}
@@ -1708,7 +1757,7 @@ unittest
 		`{"type":"item/started","item_type":"user_message","is_steering":true}`);
 	assert(resolved[$ - 1] == "ordinary-steering:11");
 
-	tracker.noteAbsorbedLocalUser(1, "different-native", 0);
+	tracker.noteNonCanonicalLocalUser(1, "different-native", 0);
 	assertThrown!AssertError(tracker.noteQueueCanonicalIdentity(1,
 		"different-native", 0));
 
@@ -1718,9 +1767,9 @@ unittest
 	tracker.noteLiveBoundaryCandidate(6, 12,
 		`{"type":"item/started","item_type":"user_message","uuid":"absorbed-live"}`,
 		null, 0, true);
-	tracker.noteAbsorbedLocalUser(6, "absorbed-live", 0);
+	tracker.noteNonCanonicalLocalUser(6, "absorbed-live", 0);
 	assert(tracker.boundaryState[6].liveByKind[PersistedHistoryBoundaryKind.user].length == 0);
-	tracker.noteAbsorbedLocalUser(6, "absorbed-live", 0);
+	tracker.noteNonCanonicalLocalUser(6, "absorbed-live", 0);
 	tracker.noteLiveBoundaryCandidate(6, 13,
 		`{"type":"item/started","item_type":"user_message","uuid":"absorbed-live"}`,
 		null, 0, true);
@@ -2714,4 +2763,41 @@ unittest
 		tracker.ingestMirrorRows(1, frame);
 		assert(received == frame);
 	}
+}
+
+@("a Claude merge member cannot claim the next persisted user boundary in either order")
+unittest
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	auto tasks = [1: TaskData(1, "", ""), 2: TaskData(2, "", "")];
+	JsonlTracker tracker;
+	tracker.getTask = (int tid) => &tasks[tid];
+	tracker.historyGeneration = (int) => 0;
+	size_t[] resolved;
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+		assert(boundary.anchor == "later-user");
+		resolved ~= seq;
+	};
+
+	enum member = `{"type":"item/started","item_type":"user_message","uuid":"merged-member"}`;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	tracker.noteLiveBoundaryCandidate(1, 1, member, null, 0, true);
+	tracker.noteNonCanonicalLocalUser(1, "merged-member", 0);
+
+	setTestLiveContext(tracker, 2, new ClaudeCodeAgent());
+	tracker.noteNonCanonicalLocalUser(2, "merged-member", 0);
+	tracker.noteLiveBoundaryCandidate(2, 1, member);
+
+	foreach (tid; [1, 2])
+	{
+		assert(tracker.boundaryState[tid].liveByKind.get(
+			PersistedHistoryBoundaryKind.user, null).length == 0);
+		tracker.boundaryState[tid].persistedByKind[PersistedHistoryBoundaryKind.user] ~=
+			JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary("later-user",
+				PersistedHistoryBoundaryKind.user, null), false, 0);
+		tracker.noteLiveBoundaryCandidate(tid, 2,
+			`{"type":"item/started","item_type":"user_message","uuid":"later-user"}`);
+	}
+	assert(resolved == [2, 2]);
 }

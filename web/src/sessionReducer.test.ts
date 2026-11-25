@@ -2548,3 +2548,254 @@ describe("item/abandoned reducer", () => {
     );
   });
 });
+
+describe("live Claude merged sends", () => {
+  // Translated stdout user frames and the merge notification from the session
+  // row in 330-interrupt-2-False-human.
+  const member = "00000000-0000-4000-8000-000000000001";
+  const canonical = "00000000-0000-4000-8000-000000000002";
+  const echo = (uuid: string, text: string) => ({
+    type: "item/started" as const,
+    item_type: "user_message",
+    item_id: "cc-user-msg",
+    is_replay: true,
+    uuid,
+    browser_nonce: uuid,
+    content: [{ type: "text" as const, text }],
+  });
+  const memberEcho = echo(member, "reply with text 1");
+  const replayEcho = echo(canonical, "reply with text 1\nreply with text 2");
+  const canonicalEcho = { ...replayEcho, is_steering: true };
+  const merge = {
+    type: "user_message/merged" as const,
+    uuid: canonical,
+    merged_uuids: [member],
+  };
+
+  it.each([
+    ["after both echoes", [memberEcho, canonicalEcho, merge]],
+    ["between the echoes", [memberEcho, merge, canonicalEcho]],
+    ["before both echoes", [merge, memberEcho, canonicalEcho]],
+  ] as const)(
+    "shows one canonical bubble when the tail arrives %s",
+    (_, events) => {
+      let state: TaskState = {
+        ...makeState(),
+        driver: "claude",
+        messages: [
+          { uuid: member, text: "reply with text 1" },
+          { uuid: canonical, text: "reply with text 2" },
+        ].map(({ uuid, text }) => ({
+          type: "user",
+          id: uuid,
+          nonce: uuid,
+          content: [{ type: "text", text }],
+          ackState: 4,
+          pending: true,
+          isProvisional: true,
+        })),
+      };
+
+      for (const event of events) {
+        state = reduceMessage(state, event);
+      }
+
+      const replay = reduceMessage(
+        reduceMessage(makeState(), replayEcho),
+        merge,
+      );
+      const expected = [
+        expect.objectContaining({
+          type: "user",
+          uuid: canonical,
+          content: canonicalEcho.content,
+          mergedUuids: [member],
+          isSteering: undefined,
+        }),
+      ];
+      expect(state.messages).toEqual(expected);
+      expect(replay.messages).toEqual(expected);
+    },
+  );
+});
+
+describe("Claude merge ordering with other pending sends", () => {
+  const a = "00000000-0000-4000-8000-000000000001";
+  const b = "00000000-0000-4000-8000-000000000002";
+  const c = "00000000-0000-4000-8000-000000000003";
+  const cancelled = "00000000-0000-4000-8000-000000000004";
+  const steering = "00000000-0000-4000-8000-000000000005";
+  const text = (value: string) => [{ type: "text" as const, text: value }];
+  const echo = (
+    uuid: string,
+    value: string,
+    correlated = true,
+    isSteering = false,
+  ) =>
+    asEvent({
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "cc-user-msg",
+      is_replay: true,
+      is_steering: isSteering,
+      uuid,
+      browser_nonce: correlated ? uuid : undefined,
+      content: text(value),
+    });
+  const pending = (uuid: string, harness = false) => ({
+    id: uuid,
+    type: "user" as const,
+    content: text(uuid),
+    nonce: harness ? undefined : uuid,
+    nativeSubmissionUuid: harness ? uuid : undefined,
+    pending: true,
+    isProvisional: true,
+    ackState: 3 as const,
+  });
+  const merge = asEvent({
+    type: "user_message/merged",
+    uuid: c,
+    merged_uuids: [a, b],
+  });
+  const permutations = <T>(items: T[]): T[][] =>
+    items.length === 0
+      ? [[]]
+      : items.flatMap((item, index) =>
+          permutations(items.filter((_, other) => index !== other)).map(
+            (rest) => [item, ...rest],
+          ),
+        );
+
+  it("retains one canonical browser bubble across all 24 orders with cancellation and steering", () => {
+    for (const events of permutations([
+      echo(a, "a", true, true),
+      echo(b, "b", true, true),
+      echo(c, "a\nb\nc", true, true),
+      merge,
+    ])) {
+      let state: TaskState = {
+        ...makeState(),
+        driver: "claude",
+        messages: [a, b, c, cancelled, steering].map((uuid) => pending(uuid)),
+      };
+      state = reduceMessage(
+        state,
+        asEvent({
+          type: "user_message/consumed",
+          consumed_as: "cancelled",
+          uuid: cancelled,
+          correlation_id: cancelled,
+        }),
+      );
+      state = reduceMessage(state, echo(steering, "steering", true, true));
+      for (const event of events) state = reduceMessage(state, event);
+      expect(state.messages.map((m) => m.uuid).sort()).toEqual([c, steering]);
+      const replay = reduceMessage(
+        reduceMessage(makeState(), echo(c, "a\nb\nc")),
+        merge,
+      );
+      expect(replay.messages[0]?.isSteering).toBeUndefined();
+      expect(state.messages.find((m) => m.uuid === steering)?.isSteering).toBe(
+        true,
+      );
+      expect(state.messages.find((m) => m.uuid === c)).toMatchObject({
+        content: text("a\nb\nc"),
+        mergedUuids: [a, b],
+        isSteering: replay.messages[0]?.isSteering,
+      });
+    }
+  });
+
+  it("matches a harness echo by native identity when an unrelated harness bubble precedes it", () => {
+    const init: TaskState = {
+      ...makeState(),
+      driver: "claude",
+      messages: [
+        pending(steering, true),
+        pending(a, true),
+        pending(b, true),
+        pending(c, true),
+      ],
+    };
+    const state = [
+      merge,
+      echo(a, "a", false),
+      echo(b, "b", false),
+      echo(c, "a\nb\nc", false),
+    ].reduce<TaskState>(
+      (current, event) => reduceMessage(current, event),
+      init,
+    );
+    expect(state.messages).toEqual([
+      expect.objectContaining({
+        nativeSubmissionUuid: steering,
+        pending: true,
+      }),
+      expect.objectContaining({
+        uuid: c,
+        content: text("a\nb\nc"),
+        mergedUuids: [a, b],
+      }),
+    ]);
+  });
+
+  it("does not consume an earlier undelivered browser draft with the same text as a harness merge", () => {
+    const mergedText = "a\nb\nc";
+    const browserDraft = {
+      ...pending(steering),
+      content: text(mergedText),
+      ackState: 4 as const,
+    };
+    const init: TaskState = {
+      ...makeState(),
+      driver: "claude",
+      messages: [
+        browserDraft,
+        pending(a, true),
+        pending(b, true),
+        pending(c, true),
+      ],
+    };
+    const state = [
+      merge,
+      echo(a, "a", false),
+      echo(b, "b", false),
+      echo(c, mergedText, false),
+    ].reduce<TaskState>(
+      (current, event) => reduceMessage(current, event),
+      init,
+    );
+    expect(state.messages).toEqual([
+      browserDraft,
+      expect.objectContaining({
+        uuid: c,
+        content: text(mergedText),
+        mergedUuids: [a, b],
+      }),
+    ]);
+  });
+
+  it("retains one canonical harness bubble when its echo precedes the tail and member echoes", () => {
+    const init: TaskState = {
+      ...makeState(),
+      driver: "claude",
+      messages: [a, b, c].map((uuid) => pending(uuid, true)),
+    };
+    const state = [
+      echo(c, "a\nb\nc", false),
+      merge,
+      echo(a, "a", false),
+      echo(b, "b", false),
+    ].reduce<TaskState>(
+      (current, event) => reduceMessage(current, event),
+      init,
+    );
+    expect(state.messages).toEqual([
+      expect.objectContaining({
+        uuid: c,
+        content: text("a\nb\nc"),
+        mergedUuids: [a, b],
+      }),
+    ]);
+  });
+});

@@ -1044,6 +1044,15 @@ function reduceItemStartedUserMessage(
   seq?: number,
   ts?: number,
 ): SessionState {
+  // The tail may report a merge before stdout echoes a member.
+  const echoUuid = event.uuid;
+  if (
+    echoUuid &&
+    s.messages.some((message) => message.mergedUuids?.includes(echoUuid))
+  ) {
+    return s;
+  }
+
   const content = event.content ?? [];
   const blocks: AssistantContentBlock[] =
     content.length > 0
@@ -1062,7 +1071,6 @@ function reduceItemStartedUserMessage(
       !event.correlation_id ||
       m.nonce === undefined) &&
     canonicalUserTextFromDisplayMessage(m) === eventUserText;
-  const echoUuid = event.uuid;
   const claude = s.driver === "claude";
   const matchesIdentity = (message: DisplayMessage) =>
     (eventNonce !== undefined && message.nonce === eventNonce) ||
@@ -1162,6 +1170,7 @@ function reduceItemStartedUserMessage(
   // The echo inherits the render identity of the single row it reconciles.
   state = b.object(state);
   const id = reconciled?.id ?? `user-echo-${++state.msgIdCounter}`;
+  const mergedUuids = reconciled?.mergedUuids;
   if (event.pending) {
     const echoMsg = b.adopt<DisplayMessage>({
       id,
@@ -1173,7 +1182,8 @@ function reduceItemStartedUserMessage(
       isSynthetic: event.is_synthetic || undefined,
       isMeta: event.is_meta || undefined,
       metaKinds: event.meta_kinds,
-      isSteering: event.is_steering || undefined,
+      isSteering: mergedUuids ? undefined : event.is_steering || undefined,
+      mergedUuids,
       isCompactSummary: event.isCompactSummary || undefined,
       parentToolUseId: event.parent_tool_use_id,
       extraFields: getExtras(event),
@@ -1200,8 +1210,9 @@ function reduceItemStartedUserMessage(
     isSynthetic: event.is_synthetic || undefined,
     isMeta: event.is_meta || undefined,
     metaKinds: event.meta_kinds,
-    isSteering:
-      event.is_steering || displacedPlaceholder?.isSteering || undefined,
+    isSteering: mergedUuids
+      ? undefined
+      : event.is_steering || displacedPlaceholder?.isSteering || undefined,
     isCompactSummary: event.isCompactSummary || undefined,
     parentToolUseId: event.parent_tool_use_id,
     extraFields: getExtras(event),
@@ -1211,6 +1222,7 @@ function reduceItemStartedUserMessage(
     nonce: event.is_replay ? undefined : pendingMsg?.nonce,
     cydoMeta:
       displacedPlaceholder?.cydoMeta ?? pendingMsg?.cydoMeta ?? eventCydoMeta,
+    mergedUuids,
     nativeSubmissionUuid: reconciled?.nativeSubmissionUuid,
     removed: displacedPlaceholder?.removed,
     ts,
@@ -1243,6 +1255,8 @@ function reduceUserMessageMerged(
   const canonical = s.messages.find(
     (message) =>
       message.type === "user" &&
+      !message.parentToolUseId &&
+      !message.isSidechain &&
       submissionIdentities(message).includes(event.uuid),
   );
   if (!canonical) {
@@ -1252,10 +1266,15 @@ function reduceUserMessageMerged(
   const members = new Set(event.merged_uuids);
   const messages = s.messages.flatMap((message) => {
     if (message === canonical) {
-      return [{ ...message, mergedUuids: event.merged_uuids }];
+      // The session file identifies the whole batch as a turn opener.
+      return [
+        { ...message, mergedUuids: event.merged_uuids, isSteering: undefined },
+      ];
     }
     if (
       message.type === "user" &&
+      !message.parentToolUseId &&
+      !message.isSidechain &&
       submissionIdentities(message).some((uuid) => members.has(uuid))
     ) {
       return [];

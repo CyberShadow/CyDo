@@ -87,7 +87,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
-	TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
+	TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SubmissionHistoryCancelled;
@@ -947,7 +947,7 @@ class App
 			emitTaskReload(tid, "history_lineage");
 			jsonlTracker.startJsonlWatch(tid);
 		};
-		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
+		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
 		// Discover projects in all workspaces
 		discoveryService.discoverAllWorkspaces(config);
 
@@ -3392,42 +3392,146 @@ class App
 	/// depend on their delivery.
 	/// This runs synchronously within td.history.generation. The generation
 	/// ends at invalidateLineage and td.clearSubmissionCorrelationState().
-	private void onClaudeTranscriptRow(int tid, string row)
+	private bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly)
 	{
 		auto td = tid in tasks;
 		if (td is null)
-			return;
-
-		@JSONPartial static struct AttachmentProbe
-		{
-			string type;
-			@JSONOptional static struct Attachment { string type; @JSONOptional string source_uuid; }
-			@JSONOptional Attachment attachment;
-		}
-		AttachmentProbe attachment;
-		try
-			attachment = jsonParse!AttachmentProbe(row);
-		catch (Exception)
-			attachment = AttachmentProbe.init;
-		if (attachment.type == "attachment"
-			&& attachment.attachment.type == "queued_command"
-			&& attachment.attachment.source_uuid.length > 0)
-		{
-			auto absorbed = td.observeNativeTail(attachment.attachment.source_uuid,
-				SubmissionTailState.absorbed, td.history.generation);
-			if (absorbed.found)
-				jsonlTracker.noteAbsorbedLocalUser(tid,
-					attachment.attachment.source_uuid, td.history.generation);
-			return;
-		}
+			return true;
 
 		import cydo.agent.drivers.claude : ClaudeCodeAgent;
-		auto uuid = ClaudeCodeAgent.canonicalHistoryPromptUuid(row);
-		// The echo carries the UUID CyDo submitted the message under.
-		if (uuid.length == 0 || !td.nativeSubmission(uuid).found)
-			return;
-		td.observeNativeTail(uuid, SubmissionTailState.canonical, td.history.generation);
-		jsonlTracker.noteQueueCanonicalIdentity(tid, uuid, td.history.generation);
+		import cydo.agent.drivers.claude_history_user :
+			ClaudeQueueHistoryError, claudeQueueObject, claudeQueueString, requireClaudeQueueUuid, isClaudeRootUser;
+		import cydo.agent.drivers.claude_queue : decodeClaudeQueueUser;
+
+		@JSONPartial static struct Header { @JSONOptional JSONFragment type, uuid, attachment, mergedSendUuids,
+				parent_tool_use_id, isSidechain, operation, reason, commandUuid; }
+		@JSONPartial static struct Attachment { @JSONOptional JSONFragment type, source_uuid; }
+		Header header;
+		string canonical, rowUuid;
+		bool isAttachment;
+		string[] members;
+		auto generation = td.history.generation;
+		auto identities = &jsonlTracker.claudeSendIdentities(tid);
+		void diagnostic(string body)
+		{
+			appendClaudeMirrorEvent(tid, makeTaskDiagnosticEventJson("Invalid Claude transcript merge", body));
+		}
+		try
+		{
+			try jsonParse(row, header);
+			catch (Exception error)
+			{
+				const rawUuid = header.uuid.json;
+				const registered = rawUuid.length >= 2 && rawUuid[0] == '"'
+					&& td.nativeSubmission(rawUuid[1 .. $ - 1]).found;
+				if (!registered && header.type.json != `"attachment"`)
+					return true; // Structural errors outside the mirror queue path belong to generic replay.
+				isAttachment = header.type.json == `"attachment"`;
+				if (registered)
+					rowUuid = rawUuid[1 .. $ - 1];
+				throw new ClaudeQueueHistoryError(error.msg, physicalLine, "record");
+			}
+
+			auto rowType = header.type.json.length && header.type.json[0] == '"'
+				? claudeQueueString(header.type, physicalLine, "type") : null;
+			isAttachment = rowType == "attachment";
+			if (header.uuid.json.length && header.uuid.json[0] == '"')
+				rowUuid = claudeQueueString(header.uuid, physicalLine, "uuid");
+			if ((rowType == "queue-operation" || rowType == "queue/operation")
+				&& claudeQueueString(header.operation, physicalLine, "operation") == "remove"
+				&& claudeQueueString(header.reason, physicalLine, "reason") == "absorbed_mid_turn")
+			{
+				auto uuid = claudeQueueString(header.commandUuid, physicalLine, "commandUuid", false);
+				if (uuid.length)
+					requireClaudeQueueUuid(uuid, physicalLine, "commandUuid");
+				identities.check(uuid, null, physicalLine, "commandUuid");
+				identities.record(uuid, null);
+				return true;
+			}
+			if (isAttachment && header.attachment.json.length
+				&& header.attachment.json != "null")
+			{
+				auto attachment = claudeQueueObject!Attachment(header.attachment, physicalLine, "attachment");
+				auto type = claudeQueueString(attachment.type, physicalLine, "attachment.type");
+				if (type == "queued_command")
+				{
+					auto uuid = claudeQueueString(attachment.source_uuid, physicalLine, "attachment.source_uuid", false);
+					if (attachment.source_uuid.json.length)
+						requireClaudeQueueUuid(uuid, physicalLine, "attachment.source_uuid");
+					if (identityOnly || !uuid.length || !td.nativeSubmission(uuid).found)
+						return true;
+					if (!td.canObserveNativeTail(uuid, SubmissionTailState.absorbed, generation)
+						|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, uuid, SubmissionTailState.absorbed))
+						throw new ClaudeQueueHistoryError("Conflicting absorbed Claude submission " ~ uuid,
+							physicalLine, "attachment.source_uuid");
+					td.observeNativeTail(uuid, SubmissionTailState.absorbed, generation);
+					jsonlTracker.noteNonCanonicalLocalUser(tid, uuid, generation);
+				}
+				return true;
+			}
+			if (rowType != "user" || !rowUuid.length
+				|| !isClaudeRootUser(header.parent_tool_use_id, header.isSidechain))
+				return true;
+			const bool registered = !identityOnly && td.nativeSubmission(rowUuid).found;
+			// Historical non-merge metadata remains on the ordinary rendering path.
+			auto rawMembers = header.mergedSendUuids.json;
+			import std.string : strip;
+			if (rawMembers.length && (registered || (rawMembers[0] == '[' && rawMembers[1 .. $ - 1].strip.length)))
+			{
+				auto merge = decodeClaudeQueueUser(row, physicalLine);
+				canonical = merge.uuid;
+				members = merge.members;
+			}
+			identities.check(rowUuid, members, physicalLine);
+			if (!registered || (!members.length && !ClaudeCodeAgent.canonicalHistoryPromptUuid(row).length))
+			{
+				identities.record(rowUuid, members);
+				return true;
+			}
+			canonical = rowUuid;
+			if (!td.canObserveNativeTail(canonical, SubmissionTailState.canonical, generation)
+				|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, canonical, SubmissionTailState.canonical))
+				throw new ClaudeQueueHistoryError("Conflicting canonical Claude submission " ~ canonical,
+					physicalLine, "uuid");
+			foreach (member; members)
+			{
+				auto previous = td.nativeSubmission(member);
+				if ((previous.found && previous.tailState != SubmissionTailState.pending)
+					|| !td.canObserveNativeTail(member, SubmissionTailState.merged, generation)
+					|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, member, SubmissionTailState.merged))
+					throw new ClaudeQueueHistoryError("Conflicting Claude merge member " ~ member,
+						physicalLine, "mergedSendUuids");
+			}
+		}
+		catch (ClaudeQueueHistoryError error)
+		{
+			auto location = rowUuid.length ? "Live mirror row " ~ rowUuid
+				: isAttachment ? "UUID-less attachment row" : "Live mirror row";
+			diagnostic(location ~ ": " ~ error.msg);
+			return false;
+		}
+		identities.record(canonical, members);
+		foreach (member; members)
+		{
+			auto merged = td.observeNativeTail(member, SubmissionTailState.merged, generation);
+			// Reserve membership even when there is no local echo to retire.
+			jsonlTracker.noteNonCanonicalLocalUser(tid, member, generation, merged.found);
+		}
+		td.observeNativeTail(canonical, SubmissionTailState.canonical, generation);
+		jsonlTracker.noteQueueCanonicalIdentity(tid, canonical, generation);
+
+		if (members.length > 0)
+			appendClaudeMirrorEvent(tid, toJson(UserMessageMergedEvent(uuid: canonical, merged_uuids: members)));
+		return true;
+	}
+
+	private void appendClaudeMirrorEvent(int tid, string translated)
+	{
+		import std.datetime : Clock;
+
+		tasks[tid].history.appendLive(Data(toJson(TaskEventEnvelope(tid,
+			Clock.currStdTime, JSONFragment(translated))).representation), null);
+		broadcastAppendedTaskEvent(tid, translated);
 	}
 
 	private void broadcastAppendedTaskEvent(int tid, string translated)
@@ -5164,7 +5268,7 @@ version (unittest) private final class GatedSubmissionFixture
 			"attachment-session");
 		auto target = LiveHistoryWatchTarget(context, path is null
 			? buildPath(context.profile.root, "attachment-session.jsonl") : path);
-		app.jsonlTracker.onClaudeTranscriptRow = &app.onClaudeTranscriptRow;
+		app.jsonlTracker.admitClaudeQueueRow = &app.admitClaudeQueueRow;
 		app.jsonlTracker.resolveLiveHistoryWatch = (int lookupTid) {
 			assert(lookupTid == tid);
 			return LiveHistoryWatchResolution.target(target);
@@ -7659,29 +7763,32 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	fixture.attachClaudeMirror(fixture.tid);
-	td.reserveNativeSubmission("local-one", true, td.history.generation);
-	td.reserveNativeSubmission("local-two", true, td.history.generation);
+	enum localOne = "20000000-0000-4000-8000-000000000001";
+	enum localTwo = "20000000-0000-4000-8000-000000000002";
+	enum unknown = "20000000-0000-4000-8000-000000000003";
+	td.reserveNativeSubmission(localOne, true, td.history.generation);
+	td.reserveNativeSubmission(localTwo, true, td.history.generation);
 
 	// Attachments carry the only native identity for absorption. Their order is
 	// independent from queue presentation, so each retires only its exact UUID.
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-two","attachment":{"type":"queued_command","source_uuid":"local-two"}}`]);
+		`{"type":"attachment","uuid":"attach-two","attachment":{"type":"queued_command","source_uuid":"` ~ localTwo ~ `"}}`]);
 	assert(td.nativeSubmissionCount == 2
-		&& td.nativeSubmission("local-two").tailState == SubmissionTailState.absorbed
-		&& td.nativeSubmission("local-one").tailState == SubmissionTailState.pending);
+		&& td.nativeSubmission(localTwo).tailState == SubmissionTailState.absorbed
+		&& td.nativeSubmission(localOne).tailState == SubmissionTailState.pending);
 	fixture.app.planHistoryBroadcast(fixture.tid,
-		fixture.session.nativeUserEcho("two", null, "local-two"));
-	assert(td.nativeSubmissionCount == 1 && td.nativeSubmission("local-one").tailState
+		fixture.session.nativeUserEcho("two", null, localTwo));
+	assert(td.nativeSubmissionCount == 1 && td.nativeSubmission(localOne).tailState
 		== SubmissionTailState.pending);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-one","attachment":{"type":"queued_command","source_uuid":"local-one"}}`]);
+		`{"type":"attachment","uuid":"attach-one","attachment":{"type":"queued_command","source_uuid":"` ~ localOne ~ `"}}`]);
 	assert(td.nativeSubmissionCount == 1
-		&& td.nativeSubmission("local-one").tailState == SubmissionTailState.absorbed);
+		&& td.nativeSubmission(localOne).tailState == SubmissionTailState.absorbed);
 	fixture.app.planHistoryBroadcast(fixture.tid,
-		fixture.session.nativeUserEcho("one", null, "local-one"));
+		fixture.session.nativeUserEcho("one", null, localOne));
 	assert(td.nativeSubmissionCount == 0);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-unknown","attachment":{"type":"queued_command","source_uuid":"unknown"}}`]);
+		`{"type":"attachment","uuid":"attach-unknown","attachment":{"type":"queued_command","source_uuid":"` ~ unknown ~ `"}}`]);
 	assert(td.nativeSubmissionCount == 0);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
 		`{"type":"attachment","uuid":"attach-no-source","attachment":{"type":"queued_command"}}`]);
@@ -7709,8 +7816,10 @@ unittest
 	{
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
-		td.reserveNativeSubmission("native-one", true, td.history.generation);
-		td.reserveNativeSubmission("native-two", true, td.history.generation);
+		enum nativeOne = "20000000-0000-4000-8000-000000000004";
+		enum nativeTwo = "20000000-0000-4000-8000-000000000005";
+		td.reserveNativeSubmission(nativeOne, true, td.history.generation);
+		td.reserveNativeSubmission(nativeTwo, true, td.history.generation);
 		auto path = buildPath(tempDir(), "cydo-app-attachment-frame-equivalence.jsonl");
 		if (split)
 			write(path, "");
@@ -7728,8 +7837,8 @@ unittest
 			`{"type":"assistant","uuid":"asst-1","apiBlockIndex":0,"message":{"id":"asst-1","content":[{"type":"text","text":"after steer"}],"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}`,
 			`{"type":"queue-operation","operation":"enqueue","content":"one"}`,
 			`{"type":"queue-operation","operation":"enqueue","content":"two"}`,
-			`{"type":"attachment","uuid":"attachment-two","attachment":{"type":"queued_command","source_uuid":"native-two"}}`,
-			`{"type":"attachment","uuid":"attachment-one","attachment":{"type":"queued_command","source_uuid":"native-one"}}`,
+			`{"type":"attachment","uuid":"attachment-two","attachment":{"type":"queued_command","source_uuid":"` ~ nativeTwo ~ `"}}`,
+			`{"type":"attachment","uuid":"attachment-one","attachment":{"type":"queued_command","source_uuid":"` ~ nativeOne ~ `"}}`,
 			`{"type":"queue-operation","operation":"remove"}`,
 			`{"type":"queue-operation","operation":"remove"}`,
 		];
@@ -7745,8 +7854,8 @@ unittest
 		{
 			write(path, rows[0 .. 10].join("\n") ~ "\n");
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[2 .. 10]);
-			assert(td.nativeSubmission("native-one").tailState == SubmissionTailState.pending
-				&& td.nativeSubmission("native-two").tailState == SubmissionTailState.pending);
+			assert(td.nativeSubmission(nativeOne).tailState == SubmissionTailState.pending
+				&& td.nativeSubmission(nativeTwo).tailState == SubmissionTailState.pending);
 			foreach (message; fixture.submissionMessages[publicationStart .. $])
 				assert(!message.canFind(`"type":"task_history_boundary_replaced"`));
 			fixture.app.jsonlTracker.startJsonlWatch(tid);
@@ -7754,8 +7863,8 @@ unittest
 		}
 		else
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
-		assert(td.nativeSubmission("native-one").tailState == SubmissionTailState.absorbed
-			&& td.nativeSubmission("native-two").tailState == SubmissionTailState.absorbed);
+		assert(td.nativeSubmission(nativeOne).tailState == SubmissionTailState.absorbed
+			&& td.nativeSubmission(nativeTwo).tailState == SubmissionTailState.absorbed);
 		import cydo.protocol : HistoryBoundaryKind, TaskHistoryBoundaryReplacedEnvelope;
 
 		size_t canonicalBoundaries;
@@ -7772,9 +7881,9 @@ unittest
 			auto item = jsonParse!ItemStartedEvent(envelope.event.json);
 			if (item.history_boundary.anchor.length == 0)
 				continue;
-			assert(item.uuid != "native-one" && item.uuid != "native-two");
-			assert(item.history_boundary.anchor != "native-one"
-				&& item.history_boundary.anchor != "native-two");
+			assert(item.uuid != nativeOne && item.uuid != nativeTwo);
+			assert(item.history_boundary.anchor != nativeOne
+				&& item.history_boundary.anchor != nativeTwo);
 			if (item.item_type == "user_message" && item.uuid == "native-user"
 				&& item.history_boundary.kind == HistoryBoundaryKind.user
 				&& item.history_boundary.anchor == "native-user")
@@ -10056,4 +10165,407 @@ unittest
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.type == "error" && error.tid == fixture.tid);
 	assert(error.message == "Suggestion feedback requires dev_mode");
+}
+
+@("Claude merged mirror retires both sends and publishes their canonical link")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+
+	fixture.attachClaudeMirror(tid);
+	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+	// Stdout and the persisted user row from 330-interrupt-2-False-human.
+	enum member = "00000000-0000-4000-8000-000000000001";
+	enum canonical = "00000000-0000-4000-8000-000000000002";
+	enum mergedText = "reply with text 1\nreply with text 2";
+	td.reserveNativeSubmission(member, true, td.history.generation);
+	td.reserveNativeSubmission(canonical, true, td.history.generation);
+	app.historyPipeline.broadcastTask(tid,
+		fixture.session.nativeUserEcho("reply with text 1", null, member));
+	app.historyPipeline.broadcastTask(tid,
+		fixture.session.nativeUserEcho(mergedText, null, canonical));
+	assert(td.nativeSubmissionCount == 2);
+
+	auto firstBroadcast = fixture.socket.sent.length;
+	auto firstAppend = td.history.length;
+	auto merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["`
+		~ member ~ `"],"message":{"role":"user","content":` ~ toJson(mergedText) ~ "}}";
+	app.jsonlTracker.ingestMirrorRows(tid, [merge, merge]);
+	assert(td.nativeSubmissionCount == 0);
+	assert(td.history.length == firstAppend + 1);
+	assert(fixture.socket.sent.length == firstBroadcast + 1);
+	foreach (payload; [fixture.socket.sent[firstBroadcast],
+		cast(string) td.history.opIndex(firstAppend).unsafeContents])
+	{
+		auto envelope = jsonParse!TaskEventEnvelope(payload);
+		auto merged = jsonParse!UserMessageMergedEvent(envelope.event.json);
+		assert(envelope.tid == tid && merged.type == "user_message/merged");
+		assert(merged.uuid == canonical && merged.merged_uuids == [member]);
+	}
+
+	// Once retired, a late member echo must not claim a later ordinary row.
+	string[] resolved;
+	app.jsonlTracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		resolved ~= boundary.anchor;
+	};
+	app.historyPipeline.broadcastTask(tid,
+		fixture.session.nativeUserEcho("reply with text 1", null, member));
+	app.jsonlTracker.ingestMirrorRows(tid, [
+		`{"type":"user","uuid":"later-user","message":{"role":"user","content":"next"}}`]);
+	assert(resolved.length == 0);
+	app.historyPipeline.broadcastTask(tid,
+		fixture.session.nativeUserEcho("next", null, "later-user"));
+	assert(resolved == ["later-user"]);
+}
+
+@("Claude mirror rejects reuse of an unregistered merge member")
+unittest
+{
+	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+
+	fixture.attachClaudeMirror(tid);
+	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+	enum member = "00000000-0000-4000-8000-000000000001";
+	enum first = "00000000-0000-4000-8000-000000000002";
+	enum second = "00000000-0000-4000-8000-000000000003";
+	enum mergedText = "first\nsecond";
+	foreach (uuid; [first, second])
+	{
+		td.reserveNativeSubmission(uuid, true, td.history.generation);
+		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho(mergedText, null, uuid));
+	}
+	assert(td.nativeSubmissionCount == 2 && !td.nativeSubmission(member).found);
+
+	auto firstBroadcast = fixture.socket.sent.length;
+	auto firstAppend = td.history.length;
+	string mergeRow(string uuid)
+	{
+		return `{"type":"user","uuid":"` ~ uuid ~ `","mergedSendUuids":["` ~ member
+			~ `"],"message":{"role":"user","content":` ~ toJson(mergedText) ~ "}}";
+	}
+	app.jsonlTracker.ingestMirrorRows(tid, [mergeRow(first), mergeRow(second)]);
+
+	assert(td.nativeSubmissionCount == 1 && !td.nativeSubmission(first).found);
+	auto pending = td.nativeSubmission(second);
+	assert(pending.found && pending.stdoutSeen && pending.tailState == SubmissionTailState.pending);
+	assert(td.history.length == firstAppend + 2);
+	assert(fixture.socket.sent.length == firstBroadcast + 2);
+	foreach (payloads; [fixture.socket.sent[firstBroadcast .. $], [
+		cast(string) td.history.opIndex(firstAppend).unsafeContents,
+		cast(string) td.history.opIndex(firstAppend + 1).unsafeContents]])
+	{
+		auto published = jsonParse!TaskEventEnvelope(payloads[0]);
+		auto merged = jsonParse!UserMessageMergedEvent(published.event.json);
+		assert(published.tid == tid && merged.type == "user_message/merged");
+		assert(merged.uuid == first && merged.merged_uuids == [member]);
+
+		auto rejected = jsonParse!TaskEventEnvelope(payloads[1]);
+		auto diagnostic = jsonParse!DiagnosticProbe(rejected.event.json);
+		assert(rejected.tid == tid && diagnostic.type == "cydo/task_diagnostic");
+		assert(diagnostic.severity == "error" && diagnostic.subject == "Invalid Claude transcript merge");
+		assert(diagnostic.body.canFind("Live mirror row " ~ second ~ ": "), diagnostic.body);
+		assert(diagnostic.body.canFind(member) && diagnostic.body.canFind("[field mergedSendUuids[0]]"),
+			diagnostic.body);
+	}
+}
+
+@("Claude mirror reserves structural send identities before reconciling local submissions")
+unittest
+{
+	import std.uuid : randomUUID;
+	import cydo.workflow.history.jsonl_store : loadTaskHistory;
+
+	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
+	static struct Scenario
+	{
+		string name, row, field;
+		bool mergeFirst, baseline;
+		string canonical;
+	}
+
+	enum member = "00000000-0000-4000-8000-000000000001";
+	enum canonical = "00000000-0000-4000-8000-000000000002";
+	enum localMember = "00000000-0000-4000-8000-000000000003";
+	enum prompt = `{"type":"user","uuid":"` ~ member
+		~ `","message":{"role":"user","content":"prior"}}`;
+	enum meta = `{"type":"user","uuid":"` ~ member
+		~ `","isMeta":true,"message":{"role":"user","content":"unattributed"}}`;
+	enum absorbed = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","commandUuid":"`
+		~ member ~ `","content":"prior"}`;
+	enum memberField = "mergedSendUuids[1]";
+	foreach (scenario; [
+		Scenario("ordinary prompt before merge", prompt, "mergedSendUuids[0]", false, false, canonical),
+		Scenario("ordinary prompt after merge", prompt, "uuid", true, false, canonical),
+		Scenario("ordinary prompt shares the merge canonical UUID", prompt, "uuid", false, false, member),
+		Scenario("ordinary prompt in attach baseline", prompt, memberField, false, true, canonical),
+		Scenario("unattributed meta before merge", meta, memberField, false, false, canonical),
+		Scenario("unattributed meta after merge", meta, "uuid", true, false, canonical),
+		Scenario("absorbed remove before merge", absorbed, memberField, false, false, canonical),
+		Scenario("absorbed remove after merge", absorbed, "commandUuid", true, false, canonical),
+	])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto td = &app.tasks[tid];
+		td.agentName = "claude";
+
+		string path;
+		if (scenario.baseline)
+		{
+			auto baseline = scenario.row ~ "\n";
+			path = buildPath(tempDir(), "cydo-claude-identity-" ~ randomUUID().toString() ~ ".jsonl");
+			write(path, baseline);
+			td.history.reset(Watermark.atBytes(baseline.length));
+			td.history.load(maxBytes => loadTaskHistory(tid, path, null, maxBytes));
+		}
+		scope(exit) if (path !is null) remove(path);
+		fixture.attachClaudeMirror(tid, path);
+		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+		assert(!td.nativeSubmission(member).found, scenario.name);
+		if (!scenario.mergeFirst && !scenario.baseline)
+			app.jsonlTracker.ingestMirrorRows(tid, [scenario.row]);
+
+		foreach (uuid; [localMember, scenario.canonical])
+		{
+			td.reserveNativeSubmission(uuid, true, td.history.generation);
+			app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first\nsecond", null, uuid));
+		}
+		auto members = scenario.canonical == member ? [localMember] : [localMember, member];
+		if (scenario.field == "mergedSendUuids[0]")
+			members = [member, localMember];
+		auto merge = `{"type":"user","uuid":"` ~ scenario.canonical ~ `","mergedSendUuids":`
+			~ toJson(members) ~ `,"message":{"role":"user","content":"first\nsecond"}}`;
+		if (scenario.mergeFirst)
+		{
+			auto start = fixture.socket.sent.length;
+			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
+			assert(td.nativeSubmissionCount == 0, scenario.name);
+			assert(fixture.socket.sent.length == start + 1, scenario.name);
+			auto envelope = jsonParse!TaskEventEnvelope(fixture.socket.sent[start]);
+			auto merged = jsonParse!UserMessageMergedEvent(envelope.event.json);
+			assert(merged.type == "user_message/merged" && merged.uuid == scenario.canonical
+				&& merged.merged_uuids == members, scenario.name);
+		}
+
+		auto firstBroadcast = fixture.socket.sent.length;
+		auto firstAppend = td.history.length;
+		app.jsonlTracker.ingestMirrorRows(tid, [scenario.mergeFirst ? scenario.row : merge]);
+		assert(td.nativeSubmissionCount == (scenario.mergeFirst ? 0 : 2), scenario.name);
+		if (!scenario.mergeFirst)
+			foreach (uuid; [localMember, scenario.canonical])
+			{
+				auto pending = td.nativeSubmission(uuid);
+				assert(pending.found && pending.stdoutSeen && pending.tailState == SubmissionTailState.pending,
+					scenario.name);
+			}
+
+		assert(fixture.socket.sent.length == firstBroadcast + 1, scenario.name);
+		assert(td.history.length == firstAppend + 1, scenario.name);
+		foreach (payload; [fixture.socket.sent[firstBroadcast],
+			cast(string) td.history.opIndex(firstAppend).unsafeContents])
+		{
+			auto envelope = jsonParse!TaskEventEnvelope(payload);
+			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
+			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
+			assert(diagnostic.severity == "error" && diagnostic.subject == "Invalid Claude transcript merge",
+				scenario.name);
+			assert(diagnostic.body.canFind(member) && diagnostic.body.canFind("[field " ~ scenario.field ~ "]"),
+				scenario.name ~ ": " ~ diagnostic.body);
+		}
+	}
+}
+
+@("Claude mirror diagnoses invalid merge rows without retiring submissions")
+unittest
+{
+	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
+	static struct Scenario
+	{
+		string name;
+		string members;
+		SubmissionTailState priorTail;
+		bool retired;
+		string content = `"first\nsecond"`;
+		string field = "mergedSendUuids";
+	}
+
+	enum member = "00000000-0000-4000-8000-00000000000a";
+	enum canonical = "00000000-0000-4000-8000-000000000002";
+	enum prior = "00000000-0000-4000-8000-000000000003";
+	enum firstMember = `["` ~ member ~ `",`;
+	enum priorMember = firstMember ~ `"` ~ prior ~ `"]`;
+	enum priorFirst = `["` ~ prior ~ `","` ~ member ~ `"]`;
+	foreach (scenario; [
+		Scenario("null member", firstMember ~ "null]",
+			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
+		Scenario("noncanonical UUID", firstMember ~ `"00000000-0000-4000-8000-00000000000A"]`,
+			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
+		Scenario("duplicate member", firstMember ~ `"` ~ member ~ `"]`,
+			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
+		Scenario("canonical UUID used as a member", firstMember ~ `"` ~ canonical ~ `"]`,
+			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
+		Scenario("outstanding absorbed member", priorMember, SubmissionTailState.absorbed),
+		Scenario("outstanding canonical member", priorFirst, SubmissionTailState.canonical, false,
+			`"first\nsecond"`, "mergedSendUuids[0]"),
+		Scenario("retired absorbed member", priorMember, SubmissionTailState.absorbed, true),
+		Scenario("retired canonical member", priorFirst, SubmissionTailState.canonical, true,
+			`"first\nsecond"`, "mergedSendUuids[0]"),
+		Scenario("numeric merge text", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"text","text":88}]`, "message.content[0].text"),
+		Scenario("empty merge text", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"text","text":""}]`, "message.content[0].text"),
+		Scenario("unsupported merge sibling", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"text","text":"first\nsecond"},{"type":"unsupported"}]`, "message.content[1].type"),
+		Scenario("empty merge image data", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"text","text":"first\nsecond"},{"type":"image","source":{"data":"","media_type":"image/png"}}]`,
+			"message.content[1].source.data"),
+		Scenario("omitted merge text", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"text"}]`, "message.content[0].text"),
+		Scenario("untyped merge sibling", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"text","text":"first"},{"text":"second"}]`, "message.content[1].type"),
+		Scenario("omitted image source", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"image"}]`, "message.content[0].source"),
+		Scenario("wrong image source type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"image","source":[]}]`, "message.content[0].source"),
+		Scenario("omitted image data", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"image","source":{"media_type":"image/png"}}]`, "message.content[0].source.data"),
+		Scenario("wrong image data type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"image","source":{"data":88,"media_type":"image/png"}}]`, "message.content[0].source.data"),
+		Scenario("omitted image media type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"image","source":{"data":"AA=="}}]`, "message.content[0].source.media_type"),
+		Scenario("wrong image media type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
+			`[{"type":"image","source":{"data":"AA==","media_type":88}}]`, "message.content[0].source.media_type"),
+	])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto td = &app.tasks[tid];
+		td.agentName = "claude";
+
+		fixture.attachClaudeMirror(tid);
+		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+		if (scenario.priorTail != SubmissionTailState.pending)
+		{
+			td.reserveNativeSubmission(prior, true, td.history.generation);
+			auto priorRow = scenario.priorTail == SubmissionTailState.absorbed
+				? `{"type":"attachment","uuid":"prior-attachment","attachment":{"type":"queued_command","source_uuid":"`
+					~ prior ~ `"}}`
+				: `{"type":"user","uuid":"` ~ prior ~ `","message":{"role":"user","content":"prior"}}`;
+			app.jsonlTracker.ingestMirrorRows(tid, [priorRow]);
+			auto observed = td.nativeSubmission(prior);
+			assert(observed.found && observed.tailState == scenario.priorTail && !observed.stdoutSeen,
+				scenario.name);
+			if (scenario.retired)
+			{
+				app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("prior", null, prior));
+				assert(!td.nativeSubmission(prior).found, scenario.name);
+			}
+		}
+
+		td.reserveNativeSubmission(member, true, td.history.generation);
+		td.reserveNativeSubmission(canonical, true, td.history.generation);
+		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first", null, member));
+		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first\nsecond", null, canonical));
+
+		auto firstBroadcast = fixture.socket.sent.length;
+		auto firstAppend = td.history.length;
+		auto submissionCount = td.nativeSubmissionCount;
+		auto priorSubmission = td.nativeSubmission(prior);
+		app.jsonlTracker.ingestMirrorRows(tid, [
+			`{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":` ~ scenario.members
+			~ `,"message":{"role":"user","content":` ~ scenario.content ~ "}}"]);
+
+		assert(td.nativeSubmissionCount == submissionCount, scenario.name);
+		assert(td.nativeSubmission(prior) == priorSubmission, scenario.name);
+		foreach (uuid; [member, canonical])
+		{
+			auto submission = td.nativeSubmission(uuid);
+			assert(submission.found && submission.stdoutSeen
+				&& submission.tailState == SubmissionTailState.pending, scenario.name);
+		}
+
+		assert(td.history.length == firstAppend + 1, scenario.name);
+		assert(fixture.socket.sent.length == firstBroadcast + 1, scenario.name);
+		foreach (payload; [fixture.socket.sent[firstBroadcast],
+			cast(string) td.history.opIndex(firstAppend).unsafeContents])
+		{
+			auto envelope = jsonParse!TaskEventEnvelope(payload);
+			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
+			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
+			assert(diagnostic.severity == "error", scenario.name);
+			assert(diagnostic.subject == "Invalid Claude transcript merge", scenario.name);
+			assert(diagnostic.body.canFind("[field " ~ scenario.field ~ "]"), diagnostic.body);
+			assert(diagnostic.body.canFind("Live mirror row " ~ canonical ~ ": "), diagnostic.body);
+			assert(!diagnostic.body.canFind("line 0"), diagnostic.body);
+			if (scenario.priorTail != SubmissionTailState.pending)
+				assert(diagnostic.body.canFind(prior), scenario.name);
+		}
+	}
+}
+
+@("Claude mirror catch-up diagnoses malformed rows at their physical file lines")
+unittest
+{
+	import std.file : mkdir;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-claude-mirror-diagnostics-" ~ randomUUID().toString());
+	mkdir(root);
+	scope(exit) rmdirRecurse(root);
+	auto path = buildPath(root, "transcript.jsonl");
+
+	enum member = "00000000-0000-4000-8000-000000000001";
+	enum canonical = "00000000-0000-4000-8000-000000000002";
+	enum merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["` ~ member
+		~ `"],"message":{"role":"user","content":[{"type":"text","text":88}]}}`;
+	enum attachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":88}}`;
+	enum invalidUuidAttachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"invalid"}}`;
+	write(path, "\n" ~ merge ~ "\n\n" ~ attachment ~ "\n" ~ invalidUuidAttachment ~ "\n");
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+	td.reserveNativeSubmission(member, true, td.history.generation);
+	td.reserveNativeSubmission(canonical, true, td.history.generation);
+	auto firstBroadcast = fixture.socket.sent.length;
+
+	fixture.attachClaudeMirror(tid, path);
+	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+	@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
+	auto payloads = fixture.socket.sent[firstBroadcast .. $];
+	assert(payloads.length == 3);
+	foreach (i, suffix; ["[line 2, field message.content[0].text]",
+		"[line 4, field attachment.source_uuid]", "[line 5, field attachment.source_uuid]"])
+	{
+		auto envelope = jsonParse!TaskEventEnvelope(payloads[i]);
+		auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
+		assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
+		assert(diagnostic.subject == "Invalid Claude transcript merge");
+		assert(diagnostic.body.canFind(suffix), diagnostic.body);
+		if (i > 0)
+			assert(diagnostic.body.canFind("UUID-less attachment row: "), diagnostic.body);
+	}
 }

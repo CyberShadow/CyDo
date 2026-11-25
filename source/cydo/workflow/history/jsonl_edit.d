@@ -191,3 +191,17 @@ unittest
 	assert(steering.kind == ClaudeQueueOutcomeKind.steering && steering.line == 4
 		&& steering.nativeUuid == "00000000-0000-4000-8000-000000000001");
 }
+
+@("editing a Claude merged prompt preserves its send identities")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto updated = parseJSON(replaceUserMessageContent(
+		`{"type":"user","uuid":"00000000-0000-4000-8000-000000000002","mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"message":{"role":"user","content":"reply with text 1\nreply with text 2"}}`,
+		"edited merged prompt"));
+	assert(updated["uuid"].str == "00000000-0000-4000-8000-000000000002");
+	assert(updated["mergedSendUuids"].array.length == 1);
+	assert(updated["mergedSendUuids"].array[0].str == "00000000-0000-4000-8000-000000000001");
+	assert(updated["message"]["content"].str == "edited merged prompt");
+}

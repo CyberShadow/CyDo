@@ -546,7 +546,7 @@ struct PendingContinuation
 	string repairedInterruptionUuid;
 }
 
-enum SubmissionTailState { pending, canonical, absorbed }
+enum SubmissionTailState { pending, canonical, absorbed, merged }
 
 struct NativeSubmissionObservation
 {
@@ -739,6 +739,14 @@ struct TaskData
 		if ((*submission).tailState != SubmissionTailState.pending)
 			nativeSubmissions.remove(uuid);
 		return result;
+	}
+
+	/// Validate a file-supplied terminal state before committing a batch.
+	bool canObserveNativeTail(string uuid, SubmissionTailState terminal, ulong generation) const
+	{
+		auto submission = uuid in nativeSubmissions;
+		return submission is null || ((*submission).generation == generation
+			&& ((*submission).tailState == SubmissionTailState.pending || (*submission).tailState == terminal));
 	}
 
 	NativeSubmissionObservation observeNativeTail(string uuid,

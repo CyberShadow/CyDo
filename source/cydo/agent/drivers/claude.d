@@ -2479,15 +2479,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// progress (mid-turn absorption) rather than opening a turn with it.
 	/// Claude Code no longer flags steering on the replay itself: an absorbed
 	/// message is replayed before its own `started` report, while another
-	/// message's turn is still running.
+	/// message's turn is still running. A batch starts each member before
+	/// replaying it, so another started member alone does not imply steering.
 	private bool isAbsorbedReplay(bool isReplay, string uuid)
 	{
-		if (!isReplay)
+		if (!isReplay || uuid in startedCommands_)
 			return false;
-		foreach (started, _; startedCommands_)
-			if (started != uuid)
-				return true;
-		return false;
+		return startedCommands_.length > 0;
 	}
 
 	private void sendControlResponse(ClaudeControlResponse response)
@@ -4170,7 +4168,14 @@ unittest
 	lifecycle("u3", "cancelled");
 	lifecycle("u4", "started");
 	replay("u4");
-	assert(steering == [false, true, false, false]);
+	lifecycle("u4", "completed");
+	// An interrupted turn may give way to a batch with several started
+	// commands. Each replay belongs to that batch's turn start.
+	foreach (uuid; ["u5", "u6", "u7"])
+		lifecycle(uuid, "started");
+	foreach (uuid; ["u5", "u6", "u7"])
+		replay(uuid);
+	assert(steering == [false, true, false, false, false, false, false]);
 }
 
 @("Claude stdout echo with queue-operation text resolves to its own mirrored user row")

@@ -3306,3 +3306,103 @@ unittest
 			? "[line 3, field mergedSendUuids]" : "[line 3, field turnCompanion]", null);
 	}
 }
+
+@("Claude replay ignores malformed merge metadata on ordinary conversation rows")
+unittest
+{
+	import std.array : join;
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.protocol : TurnStopEvent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum sessionId = "ordinary-replay";
+	auto dir = buildPath(tempDir(), "cydo-history-ordinary-replay-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, sessionId ~ ".jsonl");
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+
+	enum rows = [
+		`{"type":"assistant","uuid":"first","message":{"id":"reply","content":[{"type":"text","text":"first fragment"}]}}`,
+		`{"type":"assistant","uuid":"second","message":{"id":"reply","content":[{"type":"text","text":"second fragment"}]}}`,
+		`{"type":"user","uuid":"prompt","message":{"role":"user","content":"next prompt"}}`,
+	];
+
+	@JSONPartial static struct EventProbe { string type; }
+	string[] replay(string[] input)
+	{
+		write(path, input.join("\n") ~ "\n");
+		auto task = TaskData(tid, "local", dir);
+		task.agentName = "claude";
+		task.agentSessionId = sessionId;
+		task.history.reset(Watermark.atBytes(getSize(path)));
+
+		HistoryEventPipelineHost host;
+		host.getTask = (int t) => t == tid ? &task : null;
+		host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+			HistoryAccess(agent, profile, sessionId, path));
+		host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
+		host.broadcastHistoryOperations = (int) {};
+		host.makeTaskDiagnosticEventJson = (string subject, string body) {
+			assert(0, subject ~ ": " ~ body);
+		};
+
+		auto pipeline = new HistoryEventPipeline(host);
+		pipeline.ensureHistoryLoaded(tid);
+		assert(task.history.isLoaded);
+
+		string[] events;
+		foreach (ref entry; task.history)
+		{
+			auto json = extractEventFromEnvelope(cast(string) entry.toGC());
+			if (jsonParse!EventProbe(json).type == "turn/stop")
+			{
+				// Assistant stops retain unknown native fields as diagnostic extras.
+				auto stop = jsonParse!TurnStopEvent(json);
+				stop.extras = JSONFragment.init;
+				json = toJson(stop);
+			}
+			events ~= json;
+		}
+		return events;
+	}
+
+	auto ordinary = replay(rows);
+	string[] types;
+	foreach (json; ordinary)
+		types ~= jsonParse!EventProbe(json).type;
+	assert(types == ["item/started", "item/completed", "item/started", "item/completed",
+		"turn/stop", "item/started"]);
+	assert(jsonParse!TurnStopEvent(ordinary[$ - 2]).uuid == "reply");
+	auto user = jsonParse!ItemStartedEvent(ordinary[$ - 1]);
+	assert(user.item_type == "user_message" && user.uuid == "prompt");
+	assert(extractContentText(user.content) == "next prompt");
+	assert(user.history_boundary.kind == HistoryBoundaryKind.user
+		&& user.history_boundary.anchor == "prompt");
+
+	auto assistantWithMembers = rows.dup;
+	assistantWithMembers[1] = `{"mergedSendUuids":["member"],` ~ rows[1][1 .. $];
+	assert(replay(assistantWithMembers) == ordinary);
+
+	string[] mismatches;
+	foreach (fields; [
+		`"mergedSendUuids":[]`, `"mergedSendUuids":{}`,
+		`"origin":{"kind":"peer"}`, `"origin":[]`,
+		`"turnCompanion":true`, `"turnCompanion":[]`,
+	])
+		foreach (index, role; ["assistant", "user"])
+		{
+			auto variant = rows.dup;
+			auto row = index + 1;
+			variant[row] = "{" ~ fields ~ "," ~ variant[row][1 .. $];
+			if (replay(variant) != ordinary)
+				mismatches ~= role ~ " with " ~ fields;
+		}
+	assert(mismatches.length == 0, "replay diverged for " ~ mismatches.join(", "));
+}
