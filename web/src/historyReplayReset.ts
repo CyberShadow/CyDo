@@ -1,5 +1,8 @@
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
-import { canonicalUserTextFromDisplayMessage } from "./userText";
+import {
+  canonicalUserTextFromDisplayMessage,
+  submissionIdentities,
+} from "./userText";
 
 function isRecoverableUserInput(message: DisplayMessage): boolean {
   return (
@@ -16,7 +19,7 @@ export function excludeReloadDraftUuid(
 ): PreReloadDraft[] | undefined {
   if (!drafts || !excludedNativeUuid) return drafts;
   const remaining = drafts.filter(
-    (draft) => draft.nativeUuid !== excludedNativeUuid,
+    (draft) => !draft.identities.includes(excludedNativeUuid),
   );
   return remaining.length > 0 ? remaining : undefined;
 }
@@ -27,9 +30,24 @@ export function snapshotUserDrafts(
 ): PreReloadDraft[] | undefined {
   const drafts = task.messages
     .filter(isRecoverableUserInput)
-    .map((message) => {
-      const text = canonicalUserTextFromDisplayMessage(message);
-      return message.uuid ? { text, nativeUuid: message.uuid } : { text };
+    .flatMap((message) => {
+      const identities = submissionIdentities(message);
+      // A confirmed UUID-less Claude transcript item comes from a legacy
+      // row that replay will read again. Local sends must still have identity.
+      if (
+        task.driver === "claude" &&
+        identities.length === 0 &&
+        message.rawSource !== undefined &&
+        message.ackState === undefined &&
+        !message.pending &&
+        !message.isProvisional &&
+        !message.echoPending
+      ) {
+        return [];
+      }
+      return [
+        { text: canonicalUserTextFromDisplayMessage(message), identities },
+      ];
     })
     .filter((draft) => draft.text.length > 0);
   return excludeReloadDraftUuid(
@@ -43,6 +61,27 @@ export function reconcileInputDraft(task: TaskState): string | undefined {
     return undefined;
   }
 
+  if (task.driver === "claude") {
+    const replayedIdentities = new Set(
+      task.messages
+        .filter(isRecoverableUserInput)
+        .flatMap(submissionIdentities),
+    );
+    const remaining = task.preReloadDrafts.filter((draft) => {
+      if (draft.identities.length === 0) {
+        throw new Error(
+          "Claude reload draft is missing its submission identity",
+        );
+      }
+      return !draft.identities.some((uuid) => replayedIdentities.has(uuid));
+    });
+    return remaining.length > 0
+      ? remaining.map((draft) => draft.text).join("\n\n")
+      : undefined;
+  }
+
+  // Copilot first exposes identity at echo, and Codex replay omits the client
+  // send ID. Keep recovering those drafts by their text multiplicity.
   const finalCounts = new Map<string, number>();
   for (const message of task.messages) {
     if (!isRecoverableUserInput(message)) continue;

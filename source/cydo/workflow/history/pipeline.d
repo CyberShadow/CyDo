@@ -375,7 +375,7 @@ class HistoryEventPipeline
 						@JSONOptional string item_type;
 						@JSONOptional string uuid;
 					}
-					foreach (i, event; events)
+					foreach (i, ref event; events)
 					{
 						auto echo = jsonParse!EchoProbe(event.translated);
 						if (echo.type != "item/started" || echo.item_type != "user_message")
@@ -391,6 +391,15 @@ class HistoryEventPipeline
 								consumed.native_uuid = echo.uuid;
 								confirmation.translated = toJson(consumed);
 							}
+						}
+						// Legacy echoes need the enqueue identity for reload matching,
+						// without advertising an editable UUID for the persisted row.
+						if (echo.uuid.length == 0)
+						{
+							assert(confirmations.length == 1);
+							auto consumed = jsonParse!UserMessageConsumedEvent(confirmations[0].translated);
+							event.translated = event.translated[0 .. $ - 1]
+								~ `,"native_submission_uuid":` ~ toJson(consumed.uuid) ~ "}";
 						}
 						// Only merged prompts need an explicit link to the other sends.
 						if (merged !is null)
@@ -2004,6 +2013,37 @@ unittest
 	assert(sawRemoved, "removed confirmation missing");
 	assert(sawAbsorbed, "absorbed steering must confirm as steering, not removed");
 	assert(sawCancelled, "withdrawn message must confirm as cancelled");
+
+	write(jsonlPath, `{"type":"queue-operation","operation":"enqueue","content":"legacy prompt"}` ~ "\n"
+		~ `{"type":"queue-operation","operation":"dequeue"}` ~ "\n"
+		~ `{"type":"user","message":{"role":"user","content":"legacy prompt"}}` ~ "\n");
+	foreach (_; 0 .. 2)
+	{
+		td.history.reset(Watermark.atBytes(getSize(jsonlPath)));
+		pipeline.ensureHistoryLoaded(tid);
+		bool sawLegacy, sawLegacyConfirmation;
+		foreach (i, ref frame; td.history)
+		{
+			auto event = extractEventFromEnvelope(cast(string) frame.toGC());
+			auto type = jsonParse!EventType(event).type;
+			if (type == "user_message/consumed")
+			{
+				auto confirmation = jsonParse!UserMessageConsumedEvent(event);
+				assert(confirmation.uuid == "enqueue-1" && confirmation.consumed_as == "turn_start");
+				assert(confirmation.native_uuid is null);
+				sawLegacyConfirmation = true;
+			}
+			if (type != "item/started")
+				continue;
+			auto item = jsonParse!ItemStartedEvent(event);
+			if (item.item_type == "user_message" && !item.pending)
+			{
+				assert(item.uuid.length == 0 && item.native_submission_uuid == "enqueue-1");
+				sawLegacy = true;
+			}
+		}
+		assert(sawLegacy && sawLegacyConfirmation);
+	}
 
 	// A withdrawn message has left the conversation: no undo boundary.
 	foreach (item; users)

@@ -1073,6 +1073,8 @@ function reduceItemStartedUserMessage(
     canonicalUserTextFromDisplayMessage(m) === eventUserText;
   const claude = s.driver === "claude";
   const matchesIdentity = (message: DisplayMessage) =>
+    (event.native_submission_uuid !== undefined &&
+      message.uuid === event.native_submission_uuid) ||
     (eventNonce !== undefined && message.nonce === eventNonce) ||
     (echoUuid !== undefined &&
       (message.expectedNativeUuid === echoUuid ||
@@ -1104,7 +1106,9 @@ function reduceItemStartedUserMessage(
     const isPending = message.ackState !== undefined && message.ackState > 1;
     if (
       exactIdx < 0 &&
-      (isPending || message.isProvisional) &&
+      (isPending ||
+        message.isProvisional ||
+        event.native_submission_uuid !== undefined) &&
       matchesIdentity(message)
     )
       exactIdx = i;
@@ -1223,7 +1227,8 @@ function reduceItemStartedUserMessage(
     cydoMeta:
       displacedPlaceholder?.cydoMeta ?? pendingMsg?.cydoMeta ?? eventCydoMeta,
     mergedUuids,
-    nativeSubmissionUuid: reconciled?.nativeSubmissionUuid,
+    nativeSubmissionUuid:
+      event.native_submission_uuid ?? reconciled?.nativeSubmissionUuid,
     removed: displacedPlaceholder?.removed,
     ts,
   });

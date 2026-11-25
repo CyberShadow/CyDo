@@ -142,8 +142,7 @@ export interface DisplayMessage {
 /** User text retained across a history reload until replay reconciliation. */
 export interface PreReloadDraft {
   text: string;
-  /** Native agent UUID, when the displayed user message has one. */
-  nativeUuid?: string;
+  identities: string[];
 }
 
 export type ToolResultContent =

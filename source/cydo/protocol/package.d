@@ -358,6 +358,8 @@ struct ItemStartedEvent
 	@JSONOptional bool is_steering;
 	@JSONOptional bool pending;
 	@JSONOptional string uuid;
+	/// Replay identity for legacy Claude prompts without an editable row UUID.
+	@JSONOptional string native_submission_uuid;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional bool isCompactSummary;
 	@JSONOptional string parent_tool_use_id;

@@ -244,6 +244,7 @@ export interface ItemStartedEvent {
   is_steering?: boolean;
   pending?: boolean;
   uuid?: string;
+  native_submission_uuid?: string;
   history_boundary?: HistoryBoundary;
   isCompactSummary?: boolean;
   parent_tool_use_id?: string;
