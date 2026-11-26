@@ -6,6 +6,7 @@ import {
   responseTimeout,
   assistantText,
   lastAssistantText,
+  killSession,
 } from "./fixtures";
 
 // ──── ack-2 state-transition specs ────────────────────────────────────────
@@ -58,6 +59,7 @@ test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@code
   await expect
     .poll(() => agentAcks.length, { timeout: responseTimeout(agentType) })
     .toBeGreaterThan(acksBeforeStall);
+  await killSession(page, agentType);
 });
 
 // Copilot only: asserts agentAck on the Copilot session.send response
@@ -162,4 +164,5 @@ test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async 
   }).toPass();
   await page.waitForTimeout(3_000);
   await expect(bubble).not.toHaveClass(/ack-2/);
+  await killSession(page, agentType);
 });

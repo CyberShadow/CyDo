@@ -1,24 +1,53 @@
 module cydo.runtime.shutdown;
 
+import core.atomic : atomicOp;
+import core.sys.posix.signal : SIG_DFL, SIGINT, SIGTERM, sig_atomic_t, sigaction,
+	sigaction_t, sigaddset, sigemptyset;
+
 import ae.net.asockets : DisconnectType;
 import ae.sys.data : Data;
 
 // Write end of the shutdown self-pipe; written to by the C signal handler.
 // Initialised in setupShutdownPipe() before socketManager.loop() runs.
 private shared int shutdownPipeFd = -1;
+private shared sig_atomic_t signalDeliveries;
 
 /// Async-signal-safe SIGTERM/SIGINT handler: writes one byte to the self-pipe
 /// so the event loop thread picks it up without any GC interaction.
 extern(C) private nothrow @nogc
 void shutdownSignalHandler(int sig) @system
 {
+	handleShutdownSignal!(null)(sig);
+}
+
+private nothrow @nogc void handleShutdownSignal(alias beforeSecondReset)(int sig)
+{
+	import core.stdc.signal : raise;
 	import core.sys.posix.unistd : write;
-	int fd = shutdownPipeFd;
-	if (fd >= 0)
+
+	const delivery = atomicOp!"+="(signalDeliveries, 1);
+	if (delivery >= 2)
 	{
-		ubyte[1] b = [1];
-		write(fd, b.ptr, 1);
+		static if (!is(typeof(beforeSecondReset) == typeof(null)))
+			if (delivery == 2)
+				beforeSecondReset();
+
+		sigaction_t defaults;
+		defaults.sa_handler = SIG_DFL;
+		sigemptyset(&defaults.sa_mask);
+		sigaction(SIGTERM, &defaults, null);
+		sigaction(SIGINT, &defaults, null);
+		if (delivery > 2)
+		{
+			// Another thread can enter before delivery two resets the handlers.
+			// POSIX raise targets this thread, where the handler mask holds the
+			// signal pending until return with the default disposition.
+			raise(sig);
+			return;
+		}
 	}
+	ubyte[1] b = [1];
+	write(shutdownPipeFd, b.ptr, 1);
 }
 
 /// Self-pipe shutdown: installs signal handlers that write to a pipe; a
@@ -27,10 +56,33 @@ void shutdownSignalHandler(int sig) @system
 // pipe2 is Linux-only; declare it directly rather than relying on druntime bindings.
 private extern(C) int pipe2(int* pipefd, int flags) nothrow @nogc @system;
 
-void setupShutdownPipe(void delegate() onShutdown)
+private void delegate(Data) shutdownPipeReader(void delegate() onShutdown,
+	void delegate() onForceKill)
+{
+	uint deliveries;
+	return (Data data) {
+		foreach (i; 0 .. data.length)
+		{
+			switch (deliveries)
+			{
+				case 0:
+					++deliveries;
+					onShutdown();
+					break;
+				case 1:
+					++deliveries;
+					onForceKill();
+					break;
+				default:
+					return;
+			}
+		}
+	};
+}
+
+void setupShutdownPipe(void delegate() onShutdown, void delegate() onForceKill)
 {
 	import core.sys.posix.fcntl : O_CLOEXEC, O_NONBLOCK;
-	import core.sys.posix.signal : SIGTERM, SIGINT, sigaction, sigaction_t, sigemptyset, SA_RESETHAND;
 	import ae.net.asockets : FileConnection;
 
 	// pipe2 with O_CLOEXEC|O_NONBLOCK: FDs are not inherited by child processes
@@ -38,33 +90,157 @@ void setupShutdownPipe(void delegate() onShutdown)
 	int[2] fds;
 	pipe2(fds.ptr, O_CLOEXEC | O_NONBLOCK);
 
-	// Store write fd globally for the C-level signal handler.
-	shutdownPipeFd = fds[1];
-
 	// Daemon read connection — does not keep the event loop alive by itself.
 	auto readConn = new FileConnection(fds[0]);
 	readConn.daemonRead = true;
-	bool shutdownTriggered;
-	readConn.handleReadData = (Data) {
-		import std.logger : infof;
-		if (!shutdownTriggered)
-		{
-			shutdownTriggered = true;
-			infof("shutdown pipe fired, calling app.shutdown()");
-			onShutdown();
-			infof("app.shutdown() returned");
-		}
-	};
+	readConn.handleReadData = shutdownPipeReader(onShutdown, onForceKill);
 	readConn.handleDisconnect = (string reason, DisconnectType) {
 		import std.logger : infof;
 		infof("shutdown pipe read end disconnected: %s", reason);
 	};
 
-	// Install raw signal handler — no D runtime involved, no GC.
+	installShutdownSignalHandlers(fds[1]);
+}
+
+private void installShutdownSignalHandlers(int writeFd,
+	typeof(&shutdownSignalHandler) handler = &shutdownSignalHandler)
+{
+	shutdownPipeFd = writeFd;
+	signalDeliveries = 0;
 	sigaction_t sa;
-	sa.sa_handler = &shutdownSignalHandler;
+	sa.sa_handler = handler;
 	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_RESETHAND; // reset to SIG_DFL after first delivery
+	sigaddset(&sa.sa_mask, SIGTERM);
+	sigaddset(&sa.sa_mask, SIGINT);
 	sigaction(SIGTERM, &sa, null);
 	sigaction(SIGINT,  &sa, null);
+}
+
+@("Shutdown pipe dispatches graceful shutdown and force kill once")
+unittest
+{
+	import std.string : representation;
+
+	string[] events;
+	auto read = shutdownPipeReader(
+		{ events ~= "shutdown"; },
+		{ events ~= "force kill"; },
+	);
+	read(Data("".representation));
+	assert(events.length == 0);
+	read(Data("\x01".representation));
+	assert(events == ["shutdown"]);
+	read(Data("\x01\x01".representation));
+	assert(events == ["shutdown", "force kill"]);
+}
+
+@("A third shutdown signal takes its default disposition before the pipe is read")
+unittest
+{
+	import core.stdc.signal : raise;
+	import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG, waitpid;
+	import core.sys.posix.unistd : _exit, close, fork, read;
+
+	foreach (third; [SIGTERM, SIGINT])
+	{
+		int[2] fds;
+		auto opened = pipe2(fds.ptr, 0);
+		assert(opened == 0);
+		auto child = fork();
+		assert(child >= 0);
+		if (child == 0)
+		{
+			installShutdownSignalHandlers(fds[1]);
+			raise(SIGTERM);
+			raise(SIGINT);
+			raise(third);
+			_exit(1);
+		}
+
+		close(fds[1]);
+		int status;
+		auto reaped = waitpid(child, &status, 0);
+		assert(reaped == child);
+		assert(WIFSIGNALED(status) && WTERMSIG(status) == third);
+		ubyte[3] bytes;
+		auto delivered = read(fds[0], bytes.ptr, bytes.length);
+		close(fds[0]);
+		assert(delivered == 2 && bytes[0 .. 2] == [1, 1]);
+	}
+}
+
+version (unittest)
+{
+	private shared int secondDeliveryReadyFd;
+
+	private nothrow @nogc void pauseSecondDelivery()
+	{
+		import core.sys.posix.unistd : pause, write;
+
+		ubyte ready = 1;
+		write(secondDeliveryReadyFd, &ready, 1);
+		for (;;)
+			pause();
+	}
+
+	extern(C) private nothrow @nogc void gatedShutdownSignalHandler(int sig)
+	{
+		handleShutdownSignal!pauseSecondDelivery(sig);
+	}
+
+	extern(C) private void* deliverSecondSignal(void*)
+	{
+		import core.stdc.signal : raise;
+
+		raise(SIGINT);
+		return null;
+	}
+}
+
+@("A third shutdown signal reaches the default disposition during a concurrent second handler")
+unittest
+{
+	import core.stdc.signal : raise;
+	import core.sys.posix.pthread : pthread_create, pthread_t;
+	import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG, waitpid;
+	import core.sys.posix.unistd : _exit, alarm, close, fork, read;
+
+	foreach (third; [SIGTERM, SIGINT])
+	{
+		int[2] fds, ready;
+		auto opened = pipe2(fds.ptr, 0);
+		assert(opened == 0);
+		auto readyOpened = pipe2(ready.ptr, 0);
+		assert(readyOpened == 0);
+		auto child = fork();
+		assert(child >= 0);
+		if (child == 0)
+		{
+			alarm(5);
+			secondDeliveryReadyFd = ready[1];
+			installShutdownSignalHandlers(fds[1], &gatedShutdownSignalHandler);
+			raise(SIGTERM);
+
+			pthread_t worker;
+			if (pthread_create(&worker, null, &deliverSecondSignal, null) != 0)
+				_exit(2);
+			ubyte entered;
+			if (read(ready[0], &entered, 1) != 1 || entered != 1)
+				_exit(3);
+			raise(third);
+			_exit(1);
+		}
+
+		close(ready[0]);
+		close(ready[1]);
+		close(fds[1]);
+		int status;
+		auto reaped = waitpid(child, &status, 0);
+		assert(reaped == child);
+		assert(WIFSIGNALED(status) && WTERMSIG(status) == third);
+		ubyte[2] bytes;
+		auto delivered = read(fds[0], bytes.ptr, bytes.length);
+		close(fds[0]);
+		assert(delivered == 1 && bytes[0] == 1);
+	}
 }

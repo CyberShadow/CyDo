@@ -254,6 +254,7 @@ test(
     await enterSession(page);
     await sendMessage(page, `Reply exactly with ${earlierReply}`);
     await expect(assistantText(page, earlierReply)).toBeVisible();
+    const sourceTid = currentTaskTid(page);
 
     const earlierAssistant = message(page, ".assistant-message", earlierReply);
     const forkButton = earlierAssistant.locator(".fork-btn");
@@ -283,7 +284,10 @@ test(
           hasText: "stall session",
         }),
       ).toHaveCount(0);
+      await page.locator(`.sidebar-item[data-tid="${sourceTid}"]`).click();
+      await expect(page).toHaveURL(new RegExp(`/task/${sourceTid}$`));
     }
+    await killSession(page, agentType);
   },
 );
 

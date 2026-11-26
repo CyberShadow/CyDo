@@ -15,6 +15,7 @@ import {
   extractResultText,
 } from "../../web/src/toolResultFields";
 import { harnessTest } from "../lib/harness";
+import { stopTask } from "../lib/session-lifecycle";
 import {
   currentMessageList,
   lastTaskTool,
@@ -744,6 +745,7 @@ harnessTest(
     await expect(
       view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
     ).toBeVisible();
+    await stopTask(client, 2);
   },
 );
 

@@ -2,10 +2,11 @@ module cydo.agent.process;
 
 import core.sys.posix.signal : SIGKILL;
 import core.sys.posix.unistd : close, dup;
-import core.time : Duration, seconds;
+import core.time : Duration, MonoTime, seconds;
 
 import std.exception : enforce;
-import std.logger : tracef, warningf;
+import std.logger : infof, tracef, warningf;
+import std.path : baseName;
 import std.process : Pid, Pipe, Redirect, Config, spawnProcess, pipe, killProcess = kill;
 import std.stdio : File;
 import std.typecons : Nullable;
@@ -42,6 +43,72 @@ version (linux)
 	private extern (C) int pipe2(ref int[2], int) nothrow @nogc;
 	private extern (C) long syscall(long, ...) nothrow @nogc;
 }
+
+struct LiveAgentProcess
+{
+	ulong id;
+	string label;
+	int pid;
+	MonoTime spawnedAt;
+	MonoTime inputClosedAt;
+}
+
+private final class AgentProcessRegistry
+{
+	ulong nextId;
+	AgentProcess[ulong] processes;
+	Promise!void drained;
+
+	void completeIfEmpty()
+	{
+		if (drained !is null && processes.length == 0)
+			drained.fulfill();
+	}
+}
+
+private AgentProcessRegistry agentProcesses;
+
+static this()
+{
+	agentProcesses = new AgentProcessRegistry;
+}
+
+LiveAgentProcess[] liveAgentProcesses()
+{
+	LiveAgentProcess[] live;
+	foreach (process; agentProcesses.processes)
+		live ~= process.registration;
+	return live;
+}
+
+void killAllAgentProcesses()
+{
+	foreach (process; agentProcesses.processes)
+		process.kill();
+}
+
+Promise!void closeAgentProcesses()
+{
+	enforce(agentProcesses.drained is null, "agent process registry already closed");
+	agentProcesses.drained = new Promise!void;
+	agentProcesses.completeIfEmpty();
+	return agentProcesses.drained;
+}
+
+version (unittest) package(cydo)
+void withAgentProcessRegistryForTest(scope void delegate() test)
+{
+	auto previous = agentProcesses;
+	agentProcesses = new AgentProcessRegistry;
+	scope (exit)
+	{
+		assert(agentProcesses.processes.length == 0);
+		agentProcesses = previous;
+	}
+	test();
+}
+
+enum ProcessPurpose { agent, statelessImageFilter }
 
 /// Selects the framing mode for stdout of an AgentProcess.
 enum FramingMode { ndjson, contentLength, raw }
@@ -269,6 +336,8 @@ enum ProcessEnding { transportLost, reaped }
 class AgentProcess
 {
 	private Pid pid;
+	private LiveAgentProcess registration;
+	private AgentProcessRegistry registry;
 	private ConnectionAdapter stdoutLines;
 	private ConnectionAdapter stderrLines;
 	private AgentDuplex duplex;
@@ -307,14 +376,16 @@ class AgentProcess
 	/// Closing input preserves stdout and stderr. rawStderr bypasses line buffering.
 	this(string[] args, string[string] env = null, string workDir = null, bool noStdin = false,
 		FramingMode mode = FramingMode.ndjson, string logName = null,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false)
+		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false,
+		ProcessPurpose purpose = ProcessPurpose.agent)
 	{
-		initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr);
+		initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr, purpose);
 	}
 
 	this(SandboxInitLaunch launch, string[string] env = null, string workDir = null,
 		bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false)
+		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init, bool rawStderr = false,
+		ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		version (linux)
 		{
@@ -337,20 +408,25 @@ class AgentProcess
 					&& fcntl(writer, F_SETFD, 0) == 0;
 			};
 			auto args = launch.wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
-			initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr, fds[0], launch.command[0]);
+			initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr, purpose, fds[0], launch.command[0]);
 		}
 		else
 		{
 			// A native Windows port could report CreateProcess's ERROR_FILE_NOT_FOUND.
 			initialize(launch.wrapper ~ launch.command, Config.none, env, workDir, noStdin,
-				mode, logName, resourceLimits, rawStderr);
+				mode, logName, resourceLimits, rawStderr, purpose);
 		}
 	}
 
 	private void initialize(string[] args, Config config, string[string] env, string workDir,
 		bool noStdin, FramingMode mode, string logName, ProcessResourceLimits resourceLimits, bool rawStderr,
-		int execStatusFd = -1, string executable = null)
+		ProcessPurpose purpose, int execStatusFd = -1, string executable = null)
 	{
+		if (purpose == ProcessPurpose.agent)
+		{
+			registry = agentProcesses;
+			enforce(registry.drained is null, "agent spawn during shutdown");
+		}
 		Pipe stdinPipe;
 		if (!noStdin)
 			stdinPipe = pipe();
@@ -392,6 +468,15 @@ class AgentProcess
 			config,
 			workDir,
 		);
+
+		if (registry !is null)
+		{
+			registration = LiveAgentProcess(++registry.nextId,
+				logName.length ? logName : baseName(args[0]), pid.processID, MonoTime.currTime);
+			if (noStdin)
+				registration.inputClosedAt = registration.spawnedAt;
+			registry.processes[registration.id] = this;
+		}
 
 		// Close the child-side ends in the parent
 		if (!noStdin)
@@ -549,6 +634,15 @@ class AgentProcess
 				pipeDrainTimer.cancel();
 				pipeDrainTimer = null;
 			}
+			if (registry !is null)
+			{
+				const removed = registry.processes.remove(registration.id);
+				assert(removed);
+				tracef("agent process exited: %s (pid %s, status %s, age %s)",
+					registration.label, registration.pid, exitStatus,
+					MonoTime.currTime - registration.spawnedAt);
+				registry.completeIfEmpty();
+			}
 			if (onExit)
 				onExit(exitStatus);
 		}
@@ -625,8 +719,11 @@ class AgentProcess
 	/// Close stdin while preserving stdout and stderr.
 	void closeInput()
 	{
-		if (duplex !is null)
+		if (duplex !is null && !duplex.inputClosed)
+		{
+			registration.inputClosedAt = MonoTime.currTime;
 			duplex.closeInput();
+		}
 	}
 
 	/// For agents, user-requested only: App Kill handlers and the second shutdown signal.
@@ -634,14 +731,10 @@ class AgentProcess
 	{
 		if (!canKill)
 			return false;
-		sendSignal(SIGKILL);
+		infof("signal SIGKILL to %s pid %s",
+			registry is null ? "image filter" : registration.label, pid.processID);
+		killProcess(pid, SIGKILL);
 		return true;
-	}
-
-	private void sendSignal(int sig)
-	{
-		if (!reaped)
-			killProcess(pid, sig);
 	}
 
 	package(cydo.agent) void retire()
@@ -802,14 +895,37 @@ unittest
 {
 	import core.time : MonoTime;
 	import std.conv : to;
+	import std.algorithm : startsWith;
+	import std.format : format;
+	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
+
+	final class SignalLogger : Logger
+	{
+		string[] signals;
+
+		this() { super(LogLevel.info); }
+
+		override protected void writeLogMsg(ref LogEntry entry) @safe
+		{
+			if (entry.msg.startsWith("signal "))
+				signals ~= entry.msg;
+		}
+	}
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+
 
 	auto child = new AgentProcess(["sh", "-c",
 		"trap '' TERM; echo ready; while :; do sleep 1 </dev/null >/dev/null 2>&1; done"]);
+	auto expectedLog = format("signal SIGKILL to sh pid %s", child.processId.processID);
 	MonoTime killedAt;
 	Duration elapsed;
 	int[] statuses;
 	// Rescue the suite if kill() is ineffective.
-	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 3.seconds);
+	auto watchdog = setTimeout({ child.kill(); }, 3.seconds);
 	child.onStdoutLine = (string line) {
 		assert(line == "ready");
 		killedAt = MonoTime.currTime;
@@ -823,6 +939,7 @@ unittest
 	};
 	socketManager.loop();
 
+	assert(signalLog.signals == [expectedLog]);
 	assert(statuses == [-SIGKILL]);
 	assert(elapsed < 1.seconds, elapsed.to!string);
 }
@@ -1045,7 +1162,7 @@ unittest
 	scope (exit) if (descendant > 0) killPid(descendant, SIGKILL);
 	auto watchdog = setTimeout({
 		watchdogFired = true;
-		child.sendSignal(SIGKILL);
+		child.kill();
 		child.disconnectReadPipes("test watchdog");
 	}, 7.seconds);
 	child.onStdoutLine = (string line) {
@@ -1276,4 +1393,52 @@ SCRIPT", "flush-loss", breakInput, releaseStdout, releaseExit]);
 	};
 	socketManager.loop();
 	assert(exits == [23]);
+}
+
+@("The agent registry drains only after the last child exits")
+unittest
+{
+	import std.exception : collectException;
+
+	withAgentProcessRegistryForTest({
+		auto first = new AgentProcess(["cat"], logName: "first agent");
+		auto last = new AgentProcess(["cat"]);
+		assert(liveAgentProcesses().length == 2);
+		auto entry = liveAgentProcesses()[0];
+		foreach (candidate; liveAgentProcesses())
+			if (candidate.pid == first.processId.processID)
+				entry = candidate;
+		assert(entry.pid == first.processId.processID && entry.label == "first agent");
+		assert(entry.inputClosedAt == typeof(entry.inputClosedAt).init);
+
+		bool drained;
+		bool firstExited;
+		bool lastExited;
+		auto watchdog = setTimeout({ killAllAgentProcesses(); }, 5.seconds);
+		first.onExit = (int status) {
+			assert(status == 0);
+			auto remaining = liveAgentProcesses();
+			assert(remaining.length == 1 && remaining[0].pid == last.processId.processID);
+			assert(!drained);
+			firstExited = true;
+			last.closeInput();
+		};
+		last.onExit = (int status) {
+			assert(status == 0 && firstExited && liveAgentProcesses().length == 0);
+			lastExited = true;
+			watchdog.cancel();
+		};
+
+		closeAgentProcesses().then({ drained = true; });
+		assert(!drained);
+		auto error = collectException(new AgentProcess(["true"]));
+		assert(error !is null && error.msg == "agent spawn during shutdown");
+		first.closeInput();
+		foreach (candidate; liveAgentProcesses())
+			if (candidate.pid == entry.pid)
+				entry = candidate;
+		assert(entry.inputClosedAt != typeof(entry.inputClosedAt).init);
+		socketManager.loop();
+		assert(drained && firstExited && lastExited);
+	});
 }

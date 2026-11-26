@@ -37,6 +37,7 @@ class DerivedTextJobs
 {
 private:
 	DerivedTextJobsHost host_;
+	bool closed_;
 
 public:
 	this(DerivedTextJobsHost host)
@@ -44,8 +45,9 @@ public:
 		host_ = host;
 	}
 
-	void cancelAll()
+	void close()
 	{
+		closed_ = true;
 		foreach (tid; host_.snapshotTaskIds())
 		{
 			host_.getTask(tid).titleGenHandle = null;
@@ -97,6 +99,8 @@ public:
 
 	void generateTitle(int tid, string userMessage)
 	{
+		if (closed_)
+			return;
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
@@ -136,7 +140,7 @@ public:
 
 	void generateSuggestions(int tid)
 	{
-		if (!host_.suggestionsEnabled())
+		if (closed_ || !host_.suggestionsEnabled())
 			return;
 		auto td = host_.getTask(tid);
 		if (td is null)
@@ -633,4 +637,70 @@ unittest
 	drainNextTicks();
 	assert(agent.requests.length == 2);
 	assert(broadcasts == [GeneratedSuggestions(["fresh"])] && task.lastSuggestions.items == ["fresh"]);
+}
+
+@("Closing derived text jobs discards pending work and rejects new requests")
+unittest
+{
+	import ae.sys.data : Data;
+	import ae.utils.promise : Promise;
+	import std.string : representation;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.runtime.launch.types : ProcessLaunch;
+
+	static class ShutdownTestAgent : ClaudeCodeAgent
+	{
+		Promise!string[string] jobs;
+
+		override Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch)
+		{
+			assert(prompt !in jobs);
+			auto result = new Promise!string;
+			jobs[prompt] = result;
+			return result;
+		}
+	}
+
+	TaskData[int] tasks = [1: TaskData(1, "local", "/tmp"), 2: TaskData(2, "local", "/tmp")];
+	foreach (ref task; tasks)
+	{
+		task.history.reset(Watermark.none());
+		task.history.appendLive(Data((`{"timestamp":0,"event":{"type":"item/started",`
+			~ `"item_type":"user_message","text":"hello"}}`).representation), null);
+	}
+	auto agent = new ShutdownTestAgent;
+	void delegate()[] historyReady;
+	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		getTask: (int tid) => tid in tasks,
+		agentForTask: (int tid) => agent,
+		suggestionsEnabled: () => true,
+		snapshotTaskIds: () => tasks.keys,
+		hasSubscribers: (int tid) => true,
+		whenHistoryLoaded: (int tid, void delegate() ready) { historyReady ~= ready; },
+		readPromptFile: (int tid, string path, string[string] vars) => path,
+		persistTitle: (int, string) { assert(false, "late title persisted"); },
+		broadcastTitleUpdate: (int, string) { assert(false, "late title broadcast"); },
+		broadcastSuggestionsUpdate: (int, GeneratedSuggestions) { assert(false, "late suggestions broadcast"); },
+		devMode: () => false,
+	));
+
+	jobs.generateTitle(1, "First title");
+	jobs.generateSuggestions(1);
+	jobs.generateSuggestions(2);
+	assert(historyReady.length == 2);
+	historyReady[0]();
+	assert(agent.jobs.length == 2);
+
+	jobs.close();
+	historyReady[1]();
+	jobs.generateTitle(2, "New title");
+	jobs.generateSuggestions(2);
+	assert(historyReady.length == 2 && agent.jobs.length == 2);
+
+	agent.jobs["prompts/generate-title.md"].fulfill("Late title");
+	agent.jobs["prompts/generate-suggestions.md"].fulfill(`["late suggestion"]`);
+	drainNextTicks();
+	assert(tasks[1].title.length == 0 && tasks[1].lastSuggestions.items.length == 0);
 }

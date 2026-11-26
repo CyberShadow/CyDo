@@ -659,11 +659,17 @@ class TaskSessionRunner
 		return task.ending || task.processQueue.deadPending;
 	}
 
-	Promise!void wakeSession(int tid, TaskWakeWrite write)
+	Promise!void wakeSession(int tid, TaskWakeWrite write,
+		void delegate(Exception) onRejected = null)
 	{
 		auto task = host_.getTask(tid);
 		if (task is null)
-			return reject!(void, Exception)(new TaskWakeFailed(new Exception("Task not found")));
+		{
+			auto error = new TaskWakeFailed(new Exception("Task not found"));
+			if (onRejected !is null)
+				onRejected(error);
+			return reject!(void, Exception)(error);
+		}
 		auto queue = task.processQueue;
 
 		Promise!void grant()
@@ -676,7 +682,7 @@ class TaskSessionRunner
 			return write(session);
 		}
 
-		return queue.requestAlive(&grant);
+		return queue.requestAlive(&grant, onRejected);
 	}
 
 	private void codexOwnerKilled(int tid, AgentSession session)
@@ -8183,4 +8189,14 @@ unittest
 	}).ignoreResult();
 	drainNextTicks();
 	assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
+}
+
+version (unittest) package(cydo) void withShutdownTestSession(
+	void delegate(TaskSessionRunner) test)
+{
+	assertRunnerMcpConfigCleanup("cydo-app-shutdown", "claude", "CYDO_CLAUDE_BIN",
+		new ClaudeCodeAgent, false, (runner, tasks, lifecycle) {
+			test(runner);
+			assert(*lifecycle == ["open", "close"]);
+		}, shuttingDown: true);
 }

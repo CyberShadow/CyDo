@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { appendFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeTestConfig } from "./config";
 import { setTimeout as delay } from "node:timers/promises";
@@ -23,6 +23,8 @@ export interface TestBackend {
 export async function killBackend(
   proc: ChildProcess,
   budget?: AbortSignal,
+  shutdownHangTimeout = 540_000,
+  escalationWait = 5_000,
 ): Promise<false | { cleanupError?: unknown }> {
   const pgid = proc.pid!;
   const signalGroup = (signal: NodeJS.Signals) => {
@@ -55,16 +57,24 @@ export async function killBackend(
   };
 
   try {
-    signalGroup("SIGTERM");
-    const expired = await waitForExit(budget);
+    const gracefulDeadline = AbortSignal.timeout(shutdownHangTimeout);
+    if (proc.exitCode === null && proc.signalCode === null)
+      proc.kill("SIGTERM");
+    const expired = await waitForExit(
+      budget ? AbortSignal.any([gracefulDeadline, budget]) : gracefulDeadline,
+    );
     if (!expired) {
       signalGroup("SIGKILL");
       return false;
     }
 
     try {
+      if (proc.exitCode === null && proc.signalCode === null)
+        proc.kill("SIGTERM");
+      const forcedTimeout = await waitForExit(AbortSignal.timeout(escalationWait));
+      if (forcedTimeout) proc.kill("SIGKILL");
       signalGroup("SIGKILL");
-      if (await waitForExit(AbortSignal.timeout(10_000)))
+      if (forcedTimeout && await waitForExit(AbortSignal.timeout(escalationWait)))
         throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
       return {};
     } catch (cleanupError) {
@@ -77,7 +87,7 @@ export async function killBackend(
 
 function teardownTimeout(pgid: number) {
   return new Error(
-    `Backend teardown exceeded the 600000 ms timeout; killed process group ${pgid}`,
+    `Backend teardown exceeded the shutdown timeout; cleaned process group ${pgid}`,
   );
 }
 
@@ -89,9 +99,10 @@ export type BackendAuth =
 export async function withBackend<T>(
   backendEnv: Record<string, string>,
   run: (backend: TestBackend) => Promise<T>,
-  { auth = { mode: "disabled" }, cydoConfig, budget, readinessRequest }: {
+  { auth = { mode: "disabled" }, cydoConfig, budget, readinessRequest, logPath }: {
     auth?: BackendAuth;
     cydoConfig?: string;
+    logPath?: string;
     budget?: AbortSignal;
     readinessRequest?: { path: "/ws"; connection: "close" };
   } = {},
@@ -148,8 +159,13 @@ export async function withBackend<T>(
       detached: true,
       cwd: workDir,
       env,
-      stdio: ["ignore", "inherit", "inherit"],
+      stdio: ["ignore", "inherit", logPath ? "pipe" : "inherit"],
     });
+    if (logPath)
+      proc.stderr!.on("data", (chunk: Buffer) => {
+        appendFileSync(logPath, chunk);
+        process.stderr.write(chunk);
+      });
     const exited = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
@@ -195,16 +211,16 @@ export async function withBackend<T>(
         proc.pid === undefined ? false : await killBackend(proc, limit);
       if (expired) {
         current = undefined;
-        const timeout: Error = final
-          ? teardownTimeout(proc.pid!)
-          : limit!.reason;
+        const timeout: Error = !final && limit?.aborted
+          ? limit.reason
+          : teardownTimeout(proc.pid!);
         if (expired.cleanupError !== undefined)
           timeout.cause = expired.cleanupError;
         throw timeout;
       }
       const { code, signal } = await exited;
       current = undefined;
-      if (code !== 0 && signal !== "SIGTERM")
+      if (code !== 0 || signal !== null)
         throw new Error(`Backend exited abnormally: ${code}/${signal}`);
     })();
     await process.shutdown;

@@ -615,6 +615,7 @@ final class TaskProcessQueue
 		ulong incarnation;
 	}
 	private bool taskDeleted_;
+	private bool closed_;
 
 	void markTaskDeleted() { taskDeleted_ = true; }
 	@property bool taskDeleted() const { return taskDeleted_; }
@@ -624,6 +625,15 @@ final class TaskProcessQueue
 		Promise!void delegate() granted;
 		Promise!void result;
 		size_t ticket;
+		bool refusedOnShutdown;
+		void delegate(Exception) onRejected;
+
+		void reject(Exception error)
+		{
+			result.reject(error);
+			if (onRejected !is null)
+				onRejected(error);
+		}
 	}
 	private Wake[] wakes_;
 
@@ -644,14 +654,34 @@ final class TaskProcessQueue
 
 	/// Hold the lock while binding the session and issuing the write, then
 	/// release it before waiting for the returned promise to settle.
-	Promise!void requestAlive(Promise!void delegate() granted)
+	Promise!void requestAlive(Promise!void delegate() granted,
+		void delegate(Exception) onRejected = null)
 	{
 		auto wake = new Wake;
-		wake.granted = granted;
 		wake.result = new Promise!void;
-		wakes_ ~= wake;
-		enqueueWake(wake);
+		wake.onRejected = onRejected;
+		if (closed_)
+			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
+		else
+		{
+			wake.granted = granted;
+			wakes_ ~= wake;
+			enqueueWake(wake);
+		}
 		return wake.result;
+	}
+
+	void refuseWakesOnShutdown()
+	{
+		assert(!closed_);
+		closed_ = true;
+		auto pending = wakes_;
+		wakes_ = null;
+		foreach (wake; pending)
+		{
+			wake.refusedOnShutdown = true;
+			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
+		}
 	}
 
 	private void enqueueWake(Wake wake)
@@ -659,17 +689,17 @@ final class TaskProcessQueue
 		auto ticket = ++wake.ticket;
 		void removeHead()
 		{
-			assert(wakes_[0] is wake);
+			assert(!wake.refusedOnShutdown && wakes_[0] is wake);
 			wakes_ = wakes_[1 .. $];
 		}
 		queue_.addGoal(ProcessState.Alive).then((Queue.Lock lock) {
 			scope(exit) queue_.release(lock);
-			if (wake.ticket != ticket)
+			if (wake.ticket != ticket || wake.refusedOnShutdown)
 				return;
 			if (supersedingDead_ > 0)
 			{
 				removeHead();
-				wake.result.reject(new SessionSubmissionCancelled("superseded by a later end of the session"));
+				wake.reject(new SessionSubmissionCancelled("superseded by a later end of the session"));
 				return;
 			}
 			removeHead();
@@ -677,17 +707,17 @@ final class TaskProcessQueue
 			{
 				auto write = wake.granted();
 				write.then({ wake.result.fulfill(); },
-					(Exception error) { wake.result.reject(error); }).ignoreResult();
+					(Exception error) { wake.reject(error); }).ignoreResult();
 			}
 			catch (Exception error)
 			{
-				wake.result.reject(error);
+				wake.reject(error);
 			}
 		}, (Exception error) {
-			if (wake.ticket == ticket)
+			if (wake.ticket == ticket && !wake.refusedOnShutdown)
 			{
 				removeHead();
-				wake.result.reject(error);
+				wake.reject(error);
 			}
 		}).ignoreResult();
 	}

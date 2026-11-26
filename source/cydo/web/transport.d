@@ -251,6 +251,11 @@ class TransportAdapter
 		return mcpServer_;
 	}
 
+	version (unittest) void setMcpServerForTest(HttpServer server)
+	{
+		mcpServer_ = server;
+	}
+
 	@property string mcpSocketPath() const
 	{
 		return mcpSocketPath_;

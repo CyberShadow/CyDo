@@ -5,6 +5,7 @@ import {
   sendMessage,
   responseTimeout,
   assistantText,
+  killSession,
 } from "./fixtures";
 
 test("user bubble appears immediately after Send (ack-4 optimistic render)", async ({
@@ -29,6 +30,7 @@ test("user bubble appears immediately after Send (ack-4 optimistic render)", asy
   await expect(
     page.locator(".user-message", { hasText: "stall session" }),
   ).toBeVisible();
+  await killSession(page, agentType);
 });
 
 test("outbox replays unsent message after offline reload", async ({
@@ -135,6 +137,7 @@ test("late-joining tab sees pending bubble from history", async ({
   ).toBeVisible();
 
   await ctx2.close();
+  await killSession(page, agentType);
 });
 
 test("outbox ack-4 placeholder visible offline; persists across reload", async ({
@@ -263,6 +266,7 @@ test("identical-text messages use separate nonces (no placeholder collision)", a
   await expect(
     page.locator(".user-message", { hasText: sharedText }),
   ).toHaveCount(2, { timeout: responseTimeout(agentType) });
+  await killSession(page, agentType);
 });
 
 test("backend deduplicates message sent twice with same nonce", async ({

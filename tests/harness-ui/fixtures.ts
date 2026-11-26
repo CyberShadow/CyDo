@@ -101,8 +101,9 @@ export function activeStatusBand(page: Page) {
 
 /** Kill the active session and wait for it to become inactive. */
 export async function killSession(page: Page, agentType: AgentType) {
-  await page.locator(".btn-banner-stop").click();
-  await expect(page.locator(".btn-banner-archive")).toBeVisible();
+  const pane = taskPane(page, currentTaskTid(page));
+  await pane.locator(".btn-banner-stop").click();
+  await expect(pane.locator(".btn-banner-archive")).toBeVisible();
 }
 
 /** Gracefully end the active session (closes stdin) and wait for it to archive. */
@@ -222,6 +223,7 @@ export async function undoThroughBridge(
 type TestFixtures = {
   backend: TestBackend;
   backendEnv: Record<string, string>;
+  backendLog: string | undefined;
   cydoConfig: string | undefined;
   auth: BackendAuth;
 };
@@ -237,11 +239,12 @@ type TestFixtures = {
  */
 export const test = base.extend<TestFixtures>({
   backendEnv: [{}, { option: true }],
+  backendLog: [undefined, { option: true }],
   cydoConfig: [undefined, { option: true }],
   auth: [{ mode: "disabled" }, { option: true }],
 
-  backend: async ({ backendEnv, auth, cydoConfig, validateAgentTags }, use) => {
-    await withBackend(backendEnv, use, { auth, cydoConfig });
+  backend: async ({ backendEnv, backendLog, auth, cydoConfig, validateAgentTags }, use) => {
+    await withBackend(backendEnv, use, { auth, cydoConfig, logPath: backendLog });
   },
 
   baseURL: async ({ backend }, use) => {

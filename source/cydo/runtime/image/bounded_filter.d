@@ -52,7 +52,7 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	import std.algorithm : max, min;
 	import std.array : appender;
 	import std.logger : warningf;
-	import cydo.agent.process : AgentProcess, FramingMode;
+	import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose;
 
 	auto result = new Promise!FilterOutput;
 	if (limits.deadline <= MonoTime.currTime)
@@ -64,7 +64,8 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	AgentProcess process;
 	try
 		process = new AgentProcess(command, mode: FramingMode.raw,
-			resourceLimits: limits.resources, rawStderr: true);
+			resourceLimits: limits.resources, rawStderr: true,
+			purpose: ProcessPurpose.statelessImageFilter);
 	catch (Exception e)
 	{
 		warningf("Could not start filter: %s", e.msg);

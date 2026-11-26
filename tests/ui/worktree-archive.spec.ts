@@ -5,11 +5,11 @@ import {
   enterSession,
   sendMessage,
   responseTimeout,
+  taskPane,
 } from "./fixtures";
 
 test("cannot archive parent with alive descendant", async ({
   page,
-  agentType,
 }) => {
 
   const taskCreatedEvents: Array<{ tid: number; relation_type: string }> = [];
@@ -92,6 +92,13 @@ test("cannot archive parent with alive descendant", async ({
   if (lastConvEvent) {
     expect(lastConvEvent.archived).toBe(false);
   }
+  await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
+  await expect(page).toHaveURL(new RegExp(`/task/${spikeTid}$`));
+  const spikePane = taskPane(page, spikeTid);
+  await spikePane.locator(".btn-banner-stop").click();
+  await expect(page).toHaveURL(new RegExp(`/task/${convTid}$`));
+  await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
+  await expect(spikePane.locator(".btn-banner-archive")).toBeVisible();
 });
 
 test("archiving parent task archives spike's worktree", async ({

@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { assistantText, enterSession, expect, responseTimeout, sendMessage, test } from "./fixtures";
+import { assistantText, enterSession, expect, killSession, responseTimeout, sendMessage, test } from "./fixtures";
 
 const phone = { width: 390, height: 844 };
 const keyboardTop = 400;
@@ -98,5 +98,7 @@ test(
 
     await field.fill("A short draft");
     await expect.poll(height).toBe(composerHeight);
+    await page.setViewportSize({ width: 1200, height: phone.height });
+    await killSession(page, agentType);
   },
 );

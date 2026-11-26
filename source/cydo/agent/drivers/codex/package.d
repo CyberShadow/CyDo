@@ -7682,3 +7682,52 @@ unittest
 		assert(jsonParse!ApprovalDecision(toJson(response.result)).decision == decision);
 	}
 }
+
+@("A retired Codex owner outside the pool still delays shutdown until its child exits")
+unittest
+{
+	import ae.sys.timing : setTimeout;
+	import core.time : seconds;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.agent.process : closeAgentProcesses, withAgentProcessRegistryForTest;
+
+	auto root = buildPath(tempDir(), "cydo-shutdown-codex-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto release = buildPath(root, "release");
+	withAgentProcessRegistryForTest({
+		auto agent = new CodexAgent;
+		ProcessLaunch launch;
+		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, root);
+		launch.executablePath = "/unused/codex";
+		launch.wrapperPrefix = ["env", "-u", "CODEX_API_KEY", "sh", "-c", q"SCRIPT
+IFS= read -r initialize || exit 1
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+while IFS= read -r request; do :; done
+while ! test -f "$1"; do sleep 0.02; done
+SCRIPT", "shutdown-codex", release];
+		auto owner = agent.getOrCreateServer("test", launch);
+		auto watchdog = setTimeout({
+			owner.kill();
+			assert(false, "Codex child did not exit in time");
+		}, 5.seconds);
+		bool drained;
+		owner.onReady({
+			owner.shutdown();
+			assert("test" !in agent.serverPool && owner.state == AppServerProcess.State.retiring);
+			agent.shutdownAllServers();
+			closeAgentProcesses().then({
+				watchdog.cancel();
+				drained = true;
+			});
+			onNextTick(socketManager, {
+				assert(!drained);
+				write(release, "");
+			});
+		}, (Exception error) { assert(false, error.msg); });
+		socketManager.loop();
+		assert(drained && owner.state == AppServerProcess.State.dead);
+	});
+}

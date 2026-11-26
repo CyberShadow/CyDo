@@ -417,7 +417,7 @@ static:
 		// writes one byte to a pipe (write(2) is async-signal-safe), and a daemon
 		// FileConnection on the read end calls app.shutdown() from inside the
 		// event loop thread — no GC lock involved.
-		setupShutdownPipe({ app.shutdown(); });
+		setupShutdownPipe(&app.shutdown, &app.forceKillAgents);
 
 		socketManager.loop();
 	}

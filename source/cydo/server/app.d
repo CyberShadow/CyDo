@@ -1,7 +1,7 @@
 module cydo.server.app;
 
 import core.lifetime : move;
-import core.time : seconds;
+import core.time : MonoTime, seconds;
 
 import std.algorithm : sort, uniq;
 import std.array : appender, join;
@@ -21,6 +21,7 @@ import ae.net.ssl.openssl;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
+import ae.sys.timing : setInterval, TimerTask;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
@@ -29,6 +30,7 @@ import ae.utils.statequeue : StateQueue;
 
 mixin SSLUseLib;
 
+import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations,
@@ -93,7 +95,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText, translatedEventAs;
-import cydo.agent.process : ExecFailure;
+import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
@@ -305,12 +307,14 @@ class App
 
 	private void abandonToolCalls(int tid)
 	{
-		liveToolCalls.abandonToolCalls(tid);
+		if (!shuttingDown)
+			liveToolCalls.abandonToolCalls(tid);
 	}
 
 	private void closeToolCalls(int tid)
 	{
-		liveToolCalls.closeTask(tid);
+		if (!shuttingDown)
+			liveToolCalls.closeTask(tid);
 	}
 
 	private void openToolCalls(int tid)
@@ -367,6 +371,7 @@ class App
 	// Set during SIGTERM shutdown — suppress onExit status updates so tasks
 	// stay "alive" in the DB and can be resumed after restart.
 	private bool shuttingDown;
+	private TimerTask shutdownLogTimer;
 	this()
 	{
 		clientHub = new ClientHub();
@@ -1175,11 +1180,11 @@ class App
 	{
 		infof("shutdown() called, cleaning up resources");
 		shuttingDown = true;
-		liveToolCalls.closeAll();
+		derivedTextJobs.close();
+		foreach (ref task; tasks)
+			if (auto queue = task.processQueue)
+				queue.refuseWakesOnShutdown();
 		taskSessionRunner.shutdownSessions();
-		derivedTextJobs.cancelAll();
-		workflowTools.killActiveTerminals();
-		jsonlTracker.stopAllWatches();
 		{
 			import cydo.agent.drivers.codex : CodexAgent;
 			foreach (a; agentsByName)
@@ -1225,6 +1230,44 @@ class App
 						c.timer.cancelIdleTimeout();
 			}
 		}
+		jsonlTracker.stopAllWatches();
+		if (configWatcher !is null)
+			configWatcher.stop();
+
+		closeAgentProcesses().then(&finishShutdown).ignoreResult();
+		shutdownLogTimer = setInterval(&logWaitingForAgents, 10.seconds);
+		shutdownLogTimer.daemon = true;
+	}
+
+	private void logWaitingForAgents()
+	{
+		auto live = liveAgentProcesses();
+		infof("waiting for %s agent processes: %s; send SIGTERM/SIGINT again to kill them",
+			live.length, describeAgentProcesses(live));
+	}
+
+	void forceKillAgents()
+	{
+		auto live = liveAgentProcesses();
+		infof("forcing shutdown with SIGKILL for %s agent processes: %s",
+			live.length, describeAgentProcesses(live));
+		killAllAgentProcesses();
+	}
+
+	private static string describeAgentProcesses(LiveAgentProcess[] live)
+	{
+		import std.algorithm : map;
+		import std.array : join;
+		auto now = MonoTime.currTime;
+		return live.map!(entry => format("%s (pid %s, age %s)",
+			entry.label, entry.pid, now - entry.spawnedAt)).join(", ");
+	}
+
+	private void finishShutdown()
+	{
+		shutdownLogTimer.cancel();
+		liveToolCalls.closeAll();
+		workflowTools.killActiveTerminals();
 		auto mcpServer = transport is null ? null : transport.mcpServer;
 		if (mcpServer)
 		{
@@ -1241,8 +1284,6 @@ class App
 						c.conn.disconnect("shutting down");
 			}
 		}
-		if (configWatcher !is null)
-			configWatcher.stop();
 		infof("shutdown() complete");
 	}
 
@@ -2184,11 +2225,10 @@ class App
 
 		// If content is provided, send it as the first message atomically
 		if (blocks.length > 0)
-			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id, ws).then((SubmissionOutcome outcome) {
-				if (auto failure = outcome.rejection)
-					sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
-						submissionRejectionKind(failure), browserSubmissionRejectionReason(failure));
-			}).except(&failFast).ignoreResult();
+			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id, (Exception failure) {
+				sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
+					submissionRejectionKind(failure), browserSubmissionRejectionReason(failure));
+			}, ws).ignoreResult();
 	}
 
 	/// Create a top-level task at an entry point. It has no session until it
@@ -2281,31 +2321,43 @@ class App
 	}
 
 	/// Start a new top-level task's session with its first message: `blocks`,
-	/// wrapped in the prompt of the task's entry point.
+	/// wrapped in the prompt of the task's entry point. Record any failure
+	/// on the task before propagating it to the caller.
 	private Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
-		string browserNonce = null, WebSocketAdapter submitter = null)
+		string browserNonce = null, void delegate(Exception) onRejected = null,
+		WebSocketAdapter submitter = null)
 	{
-		return prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce, submitter).then((SubmissionOutcome outcome) {
-			auto e = outcome.rejection;
-			if (e is null || outcome.cancelled || (source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
-				return outcome;
+		bool reported;
+		void rejectInitialSubmission(Exception e)
+		{
+			reported = true;
 			auto failed = tid in tasks;
 			assert(failed !is null,
 				"Initial message submission task disappeared");
 			// TaskSessionRunner already owns a failed launch and its diagnostic.
-			if (failed.status == TaskStatus.failed)
-				return outcome;
-			assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
-				"Initial message submission failed outside a pending or active task");
-			failed.error = e.msg;
-			failed.resultText = e.msg;
-			transitionTask(tid, failed.status, TaskStatus.failed,
-				TaskNotificationChange.preserve);
-			auto translated = historyPipeline.appendTaskDiagnostic(tid,
-				"Failed to submit initial message", e.msg);
-			broadcastAppendedTaskEvent(tid, translated);
-			workflowTools.recordChildTerminal(tid);
-			broadcastTaskUpdate(tid);
+			if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
+				&& !(source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
+			{
+				assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
+					"Initial message submission failed outside a pending or active task");
+				failed.error = e.msg;
+				failed.resultText = e.msg;
+				transitionTask(tid, failed.status, TaskStatus.failed,
+					TaskNotificationChange.preserve);
+				auto translated = historyPipeline.appendTaskDiagnostic(tid,
+					"Failed to submit initial message", e.msg);
+				broadcastAppendedTaskEvent(tid, translated);
+				workflowTools.recordChildTerminal(tid);
+				broadcastTaskUpdate(tid);
+			}
+			if (onRejected !is null)
+				onRejected(e);
+		}
+
+		return prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce,
+			&rejectInitialSubmission, submitter).then((SubmissionOutcome outcome) {
+			if (outcome.rejection !is null && !reported)
+				rejectInitialSubmission(outcome.rejection);
 			return outcome;
 		}).except((Exception e) {
 			failFast(e);
@@ -2382,7 +2434,8 @@ class App
 	}
 
 	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
-		MessageSource source, string browserNonce, WebSocketAdapter submitter)
+		MessageSource source, string browserNonce, void delegate(Exception) onRejected,
+		WebSocketAdapter submitter)
 	{
 		auto td = &tasks[tid];
 		auto textContent = extractContentText(blocks);
@@ -2414,7 +2467,11 @@ class App
 		catch (WorktreePreparationFailure e)
 			return resolve(SubmissionOutcome(e));
 		return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write),
+			taskSessionRunner.wakeSession(wakeTid, write,
+				onRejected: (Exception e) {
+					if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
+						onRejected(e);
+				}),
 			tid, (AgentSession target) {
 			return sendTaskMessage(tid, target, messageToSend, blocks, msgMeta,
 				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
@@ -2777,9 +2834,10 @@ class App
 		scope (failure) releaseUiNonceLease(td, msgNonce, submissionLineage);
 		auto prepared = prepareBrowserSubmission(td, tid, blocks, draftAtSubmission);
 		auto processQueue = td.processQueue;
-		bool startedDispatch;
+		bool startedDispatch, reported;
 		void rejectSubmission(Exception e)
 		{
+			reported = true;
 			if (processQueue.taskDeleted)
 				return;
 			auto rejected = tid in tasks;
@@ -2798,7 +2856,10 @@ class App
 			return;
 		}
 		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write),
+			taskSessionRunner.wakeSession(wakeTid, write, onRejected: (Exception e) {
+				if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
+					rejectSubmission(e);
+			}),
 			tid, (AgentSession target) {
 			auto queued = tid in tasks;
 			assert(queued !is null, "User message submission task disappeared before dispatch");
@@ -2827,7 +2888,10 @@ class App
 				prepared.meta.length > 0, prepared.commit, MessageSource.user, true, ws);
 		}).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null)
-				rejectSubmission(outcome.rejection);
+			{
+				if (!reported)
+					rejectSubmission(outcome.rejection);
+			}
 			else if (startedDispatch && msgNonce.length > 0)
 				releaseUiNonceLease(&tasks[tid], msgNonce, submissionLineage);
 		}).except(&failFast).ignoreResult();
@@ -5727,25 +5791,233 @@ package(cydo) void applyConfiguredLogLevel(string level)
 	}
 }
 
+version (unittest) import ae.net.http.server : HttpServer;
+
+version (unittest) private final class ShutdownTestMcpServer : HttpServer
+{
+	int closes;
+
+	override void close()
+	{
+		closes++;
+	}
+}
+
+version (unittest) private void withShutdownTestApp(void delegate(App) test)
+{
+	import std.uuid : randomUUID;
+	import cydo.agent.process : withAgentProcessRegistryForTest;
+	import cydo.auth.credential : PasswordCredential;
+	import cydo.runtime.launch.sandbox_materialization : makePrivateDirectory;
+	import cydo.web.auth_http : AuthGate;
+	import cydo.web.transport : McpCallbacks, WebSocketCallbacks;
+
+	auto root = buildPath(tempDir(), "cydo-shutdown-" ~ randomUUID().toString()[0 .. 8]);
+	makePrivateDirectory(root);
+	scope (exit) rmdirRecurse(root);
+
+	withAgentProcessRegistryForTest({
+		auto app = new App;
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+		app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+			snapshotTaskIds: () => app.tasks.keys,
+		));
+		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+		auto auth = new AuthGate(false, null, Nullable!PasswordCredential.init);
+		app.transport = new TransportAdapter("", WebSocketCallbacks.init, null, null, McpCallbacks.init, auth);
+		app.transport.setMcpServerForTest(new ShutdownTestMcpServer);
+		app.controlServer = new ControlServer(auth, null, 0, false, buildPath(root, "control"));
+		test(app);
+	});
+}
+
+@("Shutdown keeps MCP and tool calls open until a runner session exits")
 unittest
 {
-	auto app = new App;
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
-	app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
-		snapshotTaskIds: () => app.tasks.keys,
-	));
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
-	auto pending = new ToolCallCancellation;
-	app.liveToolCalls.openTask(1);
-	app.liveToolCalls.register(1, "pending", pending);
-	assert(!pending.cancelled);
-	app.shutdown();
-	assert(pending.cancelled);
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.workflow.sessions.task_runner : withShutdownTestSession;
 
-	auto late = new ToolCallCancellation;
-	app.liveToolCalls.openTask(2);
-	app.liveToolCalls.register(2, "late", late);
-	assert(late.cancelled);
+	withShutdownTestApp((App app) {
+		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
+		auto pending = new ToolCallCancellation;
+		app.liveToolCalls.openTask(1);
+		app.liveToolCalls.register(1, "pending", pending);
+		assert(!pending.cancelled);
+
+		withShutdownTestSession((TaskSessionRunner runner) {
+			app.taskSessionRunner = runner;
+			app.shutdown();
+			drainNextTicks();
+			assert(!pending.cancelled && mcp.closes == 0);
+			socketManager.loop();
+			assert(runner.sessionForTask(1) is null);
+			assert(pending.cancelled && mcp.closes == 1);
+		});
+
+		auto late = new ToolCallCancellation;
+		app.liveToolCalls.openTask(2);
+		app.liveToolCalls.register(2, "late", late);
+		assert(late.cancelled);
+	});
+}
+
+@("Shutdown rejects queued browser submissions before disconnecting their sender")
+unittest
+{
+	import cydo.agent.process : withAgentProcessRegistryForTest;
+
+	foreach (scenario; ["send", "send behind Dead", "atomic create"])
+	{
+		withAgentProcessRegistryForTest({
+			auto fixture = new GatedSubmissionFixture(":memory:");
+			auto app = fixture.app;
+			auto task = fixture.tid in app.tasks;
+			app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+				getTask: (int tid) => tid in app.tasks,
+				snapshotTaskIds: () => app.tasks.keys,
+			));
+			app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+			auto exited = new Promise!ProcessState;
+			if (scenario == "send behind Dead")
+			{
+				task.processQueue = new TaskProcessQueue(
+					(ProcessState goal) => goal == ProcessState.Dead ? exited : resolve(goal),
+					ProcessState.Alive);
+				task.processQueue.requestDead().ignoreResult();
+			}
+
+			enum nonce = "00000000-0000-4000-8000-000000000114";
+			if (scenario == "atomic create")
+			{
+				app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
+				app.config.agents["claude"] = app.config.agents["test"];
+				app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+					workspaces: () => [WorkspaceConfig(name: "local", root: tempDir())],
+					taskDirTemplate: () => defaultTaskDirTemplate,
+				));
+				app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+					systemKeyword: () => app.config.system_keyword,
+				));
+				app.taskLifecycle = TaskLifecycle(
+					getTask: (int tid) => tid in app.tasks,
+					persistStatus: &app.persistence.setLifecycleStatus,
+					publishSnapshot: &app.broadcastTaskUpdate,
+				);
+				app.handleCreateTaskMsg(fixture.socket, WsMessage(type: "create_task",
+					workspace: "local", project_path: tempDir(), agent_name: "claude", entry_point: "blank",
+					content: JSONFragment(toJson([ContentBlock("text", "Queued first message")])),
+					correlation_id: nonce));
+				auto created = jsonParse!TaskCreatedMessage(fixture.socket.sent[0]);
+				assert(created.type == "task_created", fixture.socket.sent[0]);
+				task = created.tid in app.tasks;
+			}
+			else
+				app.handleWsMessage(fixture.socket, toJson(
+					testBrowserSubmission(fixture.tid, "Queued message", nonce)));
+			assert(task.processQueue.alivePending && fixture.session.sendCalls == 0);
+			app.shutdown();
+
+			assert(fixture.socket.state == ConnectionState.disconnected);
+			assert(submissionRejectionCount(fixture.socket.sent) == 1);
+			auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
+			assert(receipt.type == "cydo/submission_rejected"
+				&& receipt.correlation_id == nonce && receipt.tid == task.tid
+				&& receipt.reason == "Shutting down");
+			assert(nonce !in task.inFlightUiNonceLineage);
+			if (scenario == "send behind Dead")
+				exited.fulfill(ProcessState.Dead);
+			socketManager.loop();
+			assert(submissionRejectionCount(fixture.socket.sent) == 1);
+			assert(fixture.session.sendCalls == 0);
+		});
+	}
+}
+
+@("A Copilot SDK with a lost transport keeps MCP open until it exits")
+unittest
+{
+	import ae.sys.timing : TimerTask, setInterval, setTimeout;
+	import core.time : msecs, seconds;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.agent.sdk : SdkProcess;
+
+	auto root = buildPath(tempDir(), "cydo-shutdown-sdk-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto disconnect = buildPath(root, "disconnect");
+	auto release = buildPath(root, "release");
+	withShutdownTestApp((App app) {
+		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
+		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
+read -r header
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":2}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+while ! test -f "$1"; do sleep 0.02; done
+exec 1>&-
+while ! test -f "$2"; do sleep 0.02; done
+SCRIPT", "shutdown-sdk", disconnect, release]), null, root, "shutdown-sdk");
+		sdk.onReady({ write(disconnect, ""); }, (Exception e) { assert(false, e.msg); });
+		auto watchdog = setTimeout({
+			sdk.kill();
+			assert(false, "SDK child did not exit in time");
+		}, 5.seconds);
+		watchdog.daemon = true;
+		scope (exit) if (watchdog.isWaiting) watchdog.cancel();
+		bool startedShutdown;
+		TimerTask poll;
+		poll = setInterval({
+			assert(sdk.state != SdkProcess.State.dead, "SDK exited before shutdown");
+			if (sdk.state != SdkProcess.State.retiring)
+				return;
+			poll.cancel();
+			startedShutdown = true;
+			app.shutdown();
+			assert(mcp.closes == 0);
+			onNextTick(socketManager, {
+				assert(mcp.closes == 0);
+				write(release, "");
+			});
+		}, 10.msecs);
+		socketManager.loop();
+		assert(startedShutdown && sdk.state == SdkProcess.State.dead && mcp.closes == 1);
+	});
+}
+
+@("Forced shutdown kills a live child before closing MCP")
+unittest
+{
+	import ae.sys.timing : setTimeout;
+	import core.sys.posix.signal : SIGKILL;
+	import cydo.agent.process : AgentProcess;
+
+	withShutdownTestApp((App app) {
+		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
+		auto child = new AgentProcess(["sh", "-c",
+			`trap "" TERM; echo ready; exec sleep 600 </dev/null`]);
+		auto watchdog = setTimeout({
+			child.kill();
+			assert(false, "forced shutdown did not kill the child");
+		}, 5.seconds);
+		int[] statuses;
+		child.onStdoutLine = (string line) {
+			assert(line == "ready");
+			app.shutdown();
+			assert(!child.exited && mcp.closes == 0 && app.shutdownLogTimer.isWaiting);
+			app.logWaitingForAgents();
+			app.forceKillAgents();
+			assert(mcp.closes == 0);
+		};
+		child.onExit = (int status) {
+			assert(app.shuttingDown && mcp.closes == 0);
+			if (watchdog.isWaiting) watchdog.cancel();
+			statuses ~= status;
+		};
+		socketManager.loop();
+		assert(statuses == [-SIGKILL] && mcp.closes == 1);
+		assert(app.shutdownLogTimer is null || !app.shutdownLogTimer.isWaiting);
+	});
 }
 
 version (unittest)
