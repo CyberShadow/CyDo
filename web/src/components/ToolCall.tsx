@@ -1,4 +1,9 @@
-import { useTaskLinks } from "./TaskLink";
+import {
+  TaskIdentity,
+  TaskLink,
+  TaskLinkCaption,
+  useTaskLinks,
+} from "./TaskLink";
 import { parseCreatedTaskResult } from "../cydoToolResults";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
@@ -815,10 +820,14 @@ function formatTaskGetResult(
   );
 }
 
-function formatTaskSpecsInput(
-  tasks: Array<Record<string, unknown>>,
-  spawnedTids?: ReadonlyMap<number, number>,
-): h.JSX.Element {
+function TaskSpecsInput({
+  tasks,
+  spawnedTids,
+}: {
+  tasks: Array<Record<string, unknown>>;
+  spawnedTids?: ReadonlyMap<number, number>;
+}) {
+  const { taskTypes } = useTaskLinks();
   return (
     <div class="tool-input-formatted">
       {tasks.map((task, i) => {
@@ -830,13 +839,24 @@ function formatTaskSpecsInput(
         const childTid = spawnedTids?.get(i);
         return (
           <div key={i} class="cydo-task-spec">
-            <div class="cydo-task-spec-header">
-              <div class="cydo-task-spec-title">
-                {taskType && <span class="tool-subtitle-tag">{taskType}</span>}
-                {description && <span class="field-value"> {description}</span>}
+            {childTid != null ? (
+              <TaskLink
+                layout="row"
+                tid={childTid}
+                title={description ?? undefined}
+                taskType={taskType ?? undefined}
+                testId="cydo-task-spec-open"
+              />
+            ) : (
+              <div class="task-link task-link-row task-link-pending">
+                <TaskIdentity
+                  taskType={taskType ?? undefined}
+                  taskTypes={taskTypes}
+                  title={description ?? ""}
+                  chevron={false}
+                />
               </div>
-              {childTid != null && <OpenTaskLink tid={childTid} />}
-            </div>
+            )}
             {prompt && <Markdown text={prompt} />}
           </div>
         );
@@ -2177,9 +2197,11 @@ function formatInput(
     toolIs(name, driver, toolServer, "cydo:Task") &&
     Array.isArray(input.tasks)
   ) {
-    return formatTaskSpecsInput(
-      input.tasks as Array<Record<string, unknown>>,
-      spawnedTids,
+    return (
+      <TaskSpecsInput
+        tasks={input.tasks as Array<Record<string, unknown>>}
+        spawnedTids={spawnedTids}
+      />
     );
   }
   if (toolIs(name, driver, toolServer, "cydo:Handoff")) {
@@ -2631,23 +2653,21 @@ const askToolNames = new Set([
   "cydo:AskUserQuestion",
 ]);
 
-function OpenTaskLink({
-  tid,
-  testId = "cydo-task-spec-open",
-}: {
-  tid: number;
-  testId?: string;
-}) {
-  const { getTaskHref } = useTaskLinks();
-  return (
-    <a
-      class="cydo-task-spec-open"
-      data-testid={testId}
-      href={getTaskHref(String(tid))}
-    >
-      Open task →
-    </a>
-  );
+export function resultTaskCaption(
+  tool: string,
+  status: unknown,
+): string | undefined {
+  switch (status) {
+    case "answered":
+      return "Answered by";
+    case "question":
+      return "Question from";
+    case "success":
+    case "error":
+      return tool === "cydo:Task" ? undefined : "Task result from";
+    default:
+      return undefined;
+  }
 }
 
 export function callTargetTid(
@@ -2727,7 +2747,7 @@ export const ToolCall = memo(
         {typeof entryPoint === "string" && entryPoint && (
           <span class="tool-subtitle-tag">{entryPoint}</span>
         )}{" "}
-        {createTaskTitle}{" "}
+        {!createdTask && createTaskTitle}{" "}
         <span class="tool-subtitle-tag">
           {createdTask?.status ?? (input.start === true ? "started" : "draft")}
         </span>
@@ -3066,10 +3086,15 @@ export const ToolCall = memo(
           <span class="tool-name">{name}</span>
           {subtitle}
           {targetTid !== undefined && (
-            <OpenTaskLink tid={targetTid} testId="cydo-call-target-open" />
+            <TaskLink
+              layout="chip"
+              tid={targetTid}
+              testId="cydo-call-target-open"
+            />
           )}
           {createdTask && (
-            <OpenTaskLink
+            <TaskLink
+              layout="chip"
               tid={createdTask.tid}
               testId="cydo-create-task-open"
             />
@@ -3190,25 +3215,42 @@ export const ToolCall = memo(
                           tid: _tid,
                           ...rest
                         } = fields;
+                        const caption = resultTaskCaption(qKey, fields.status);
+                        const row =
+                          tidVal != null && Number.isFinite(tidVal) ? (
+                            <TaskLink
+                              layout="row"
+                              tid={tidVal}
+                              testId="cydo-task-spec-open"
+                            />
+                          ) : null;
                         return (
                           <div key={i} class="cydo-task-spec">
-                            <div class="cydo-task-spec-header">
-                              <div class="cydo-task-spec-title">
-                                {taskType && (
-                                  <span class="tool-subtitle-tag">
-                                    {taskType}
-                                  </span>
-                                )}
-                                {desc && (
-                                  <span class="field-value"> {desc}</span>
-                                )}
+                            {row ? (
+                              caption ? (
+                                <TaskLinkCaption caption={caption}>
+                                  {row}
+                                </TaskLinkCaption>
+                              ) : (
+                                row
+                              )
+                            ) : (
+                              <div class="cydo-task-spec-header">
+                                <div class="cydo-task-spec-title">
+                                  {taskType && (
+                                    <span class="tool-subtitle-tag">
+                                      {taskType}
+                                    </span>
+                                  )}
+                                  {desc && (
+                                    <span class="field-value"> {desc}</span>
+                                  )}
+                                </div>
                               </div>
-                              {tidVal != null && Number.isFinite(tidVal) && (
-                                <OpenTaskLink tid={tidVal} />
-                              )}
-                            </div>
-                            {Object.keys(rest).length > 0 &&
-                              Object.entries(rest).map(([k, v]) => (
+                            )}
+                            {Object.entries(rest)
+                              .filter(([key]) => !row || key !== "title")
+                              .map(([k, v]) => (
                                 <div key={k} class="tool-input-field">
                                   <span class="field-label">{k}:</span>
                                   <span class="field-value"> {String(v)}</span>

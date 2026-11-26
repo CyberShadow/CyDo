@@ -21,7 +21,7 @@ import type { ParseResult } from "../lib/shellParser";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { loadParsedShellDocument } from "../lib/shellParser";
-import type { ItemEnrichment, ToolResult } from "../types";
+import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { waitFor } from "../test-support/waitFor";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
@@ -534,16 +534,17 @@ function renderCydoTaskInput(
 }
 
 function renderCydoTaskResult(
+  name: string,
   taskItems: Array<Record<string, unknown>>,
 ): string {
   return renderToString(
     withTaskLinks(
       h(ToolCall, {
-        name: "Task",
+        name,
         toolServer: "cydo",
         driver: "claude",
         toolUseId: "tool-t1",
-        input: { tasks: taskItems },
+        input: {},
         result: {
           toolUseId: "tool-t1",
           content: [],
@@ -577,49 +578,149 @@ function renderCydoAskUserQuestionResult(
   );
 }
 
-describe("cydo:Task ToolCall Open task link", () => {
-  it("renders Open task link when the spec has a child enrichment", () => {
-    const html = renderCydoTaskInput(
-      [{ task_type: "research", description: "ping", prompt: "ping" }],
-      { spawnedTids: new Map([[0, 42]]) },
-    );
-    expect(html).toContain('data-testid="cydo-task-spec-open"');
-    expect(html).toContain('href="/task/42"');
-    expect(html).toContain("Open task");
+describe("CyDo task spec headers", () => {
+  beforeEach(() => {
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
   });
 
-  it("does not render link when the spec has no child enrichment", () => {
-    const html = renderCydoTaskInput([
-      { task_type: "research", description: "ping", prompt: "ping" },
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("uses the linked row as the spec header", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoTaskInput(
+      [
+        {
+          task_type: "research",
+          description: "Investigate the widget",
+          prompt: "Review the issue",
+        },
+      ],
+      { spawnedTids: new Map([[0, 42]]) },
+    );
+
+    const card = container.querySelector(".cydo-task-spec")!;
+    const header = card.firstElementChild!;
+    expect(
+      header.matches('a.task-link-row[data-testid="cydo-task-spec-open"]'),
+    ).toBe(true);
+    expect(card.querySelectorAll("a")).toHaveLength(1);
+    expect(header.getAttribute("href")).toBe("/task/42");
+    expect(header.querySelector(".task-link-title")?.textContent).toBe(
+      "Investigate the widget",
+    );
+    expect(header.textContent.match(/Investigate the widget/g)).toHaveLength(1);
+    expect(
+      header.querySelector(".task-link-icon .task-type-icon-research"),
+    ).not.toBeNull();
+  });
+
+  it("shows a pending spec's description without navigation or status", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoTaskInput([
+      {
+        task_type: "research",
+        description: "Investigate the widget",
+        prompt: "Review the issue",
+      },
     ]);
-    expect(html).not.toContain('data-testid="cydo-task-spec-open"');
+
+    const card = container.querySelector(".cydo-task-spec")!;
+    const row = card.querySelector(".task-link-pending")!;
+    expect(card.querySelector("a")).toBeNull();
+    expect(row.querySelector(".task-link-title")?.textContent).toBe(
+      "Investigate the widget",
+    );
+    expect(
+      row.querySelector(".task-link-status, .task-link-chevron"),
+    ).toBeNull();
   });
 
   it("only renders link for spec with matching childTid (multi-spec)", () => {
-    const html = renderCydoTaskInput(
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoTaskInput(
       [
         { task_type: "research", description: "ping0", prompt: "p0" },
         { task_type: "implement", description: "ping1", prompt: "p1" },
       ],
       { spawnedTids: new Map([[1, 99]]) },
     );
-    // Only spec index 1 has a link — href for task 99 appears once
-    expect(html).toContain('href="/task/99"');
-    const hrefCount = (html.match(/href="\/task\//g) ?? []).length;
-    expect(hrefCount).toBe(1);
-  });
 
-  it("result-side renders Open task link from tid in result payload", () => {
-    const html = renderCydoTaskResult([
+    const cards = container.querySelectorAll(".cydo-task-spec");
+    expect(cards).toHaveLength(2);
+    expect(cards[0]!.querySelector("a")).toBeNull();
+    expect(cards[1]!.querySelector("a")?.getAttribute("href")).toBe("/task/99");
+    expect(container.querySelectorAll('a[href^="/task/"]')).toHaveLength(1);
+  });
+});
+
+describe("CyDo task result headers", () => {
+  it.each([
+    ["Ask", "answered", "Answered by"],
+    ["Ask", "question", "Question from"],
+    ["Ask", "success", "Task result from"],
+    ["Request", "success", "Task result from"],
+    ["Task", "success", null],
+    ["Answer", "delivered", null],
+  ])(
+    "renders the %s %s result row with caption %s",
+    (name, status, caption) => {
+      const container = document.createElement("div");
+      container.innerHTML = renderCydoTaskResult(name, [
+        { tid: 99, status, title: "Title from payload", qid: 5 },
+      ]);
+
+      const card = container.querySelector(
+        ".tool-result-section .cydo-task-spec",
+      )!;
+      expect(
+        card
+          .querySelector('a.task-link-row[data-testid="cydo-task-spec-open"]')
+          ?.getAttribute("href"),
+      ).toBe("/task/99");
+      expect(
+        card.querySelector(".task-link-caption")?.textContent ?? null,
+      ).toBe(caption);
+      const fields = Array.from(
+        card.querySelectorAll(".tool-input-field .field-label"),
+        (field) => field.textContent,
+      );
+      expect(fields).toContain("qid:");
+      expect(fields).not.toContain("title:");
+    },
+  );
+
+  it("keeps the original result header for items without a task id", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoTaskResult("Task", [
       {
         task_type: "research",
-        description: "ping",
-        tid: 99,
-        status: "complete",
+        description: "Investigate the widget",
+        status: "success",
+        title: "Result without a task id",
       },
     ]);
-    expect(html).toContain('data-testid="cydo-task-spec-open"');
-    expect(html).toContain('href="/task/99"');
+
+    const card = container.querySelector(
+      ".tool-result-section .cydo-task-spec",
+    )!;
+    const header = card.querySelector(".cydo-task-spec-header");
+    expect(header?.querySelector(".tool-subtitle-tag")?.textContent).toBe(
+      "research",
+    );
+    expect(header?.querySelector(".field-value")?.textContent.trim()).toBe(
+      "Investigate the widget",
+    );
+    expect(card.querySelector("a")).toBeNull();
+    const titleField = Array.from(
+      card.querySelectorAll(".tool-input-field"),
+    ).find(
+      (field) => field.querySelector(".field-label")?.textContent === "title:",
+    );
+    expect(titleField?.querySelector(".field-value")?.textContent.trim()).toBe(
+      "Result without a task id",
+    );
   });
 });
 
@@ -1580,6 +1681,10 @@ describe("MCP tool headers", () => {
 describe("CreateTask", () => {
   const roots = ownedRoots();
 
+  const tasks = new Map([
+    ["7", makeTaskState(7, false, false, "Widget repair")],
+  ]);
+
   function createTask(result?: ToolResult) {
     return withTaskLinks(
       h(ToolCall, {
@@ -1589,13 +1694,14 @@ describe("CreateTask", () => {
         input: { title: "Fix the widget", prompt: "Inspect the widget" },
         result,
       }),
+      { tasks },
     );
   }
 
   function render(result?: ToolResult) {
     const container = document.createElement("div");
     container.innerHTML = renderToString(createTask(result));
-    return container.querySelector('a[data-testid="cydo-create-task-open"]');
+    return container;
   }
 
   const createdTask: ToolResult = {
@@ -1610,13 +1716,23 @@ describe("CreateTask", () => {
     },
   };
 
-  it("links to the created task", () => {
-    const link = render(createdTask);
-    expect(link?.textContent).toBe("Open task →");
+  const chipSelector =
+    '.tool-header a.task-link-chip[data-testid="cydo-create-task-open"]';
+
+  it("shows the created task identity in the chip and omits the requested title from the subtitle", () => {
+    const container = render(createdTask);
+    const link = container.querySelector(chipSelector);
+    expect(link?.querySelector(".task-link-title")?.textContent).toBe(
+      "Widget repair",
+    );
+    expect(link?.querySelector(".task-link-status")?.textContent).toBe("Draft");
+    expect(
+      container.querySelector(".tool-header .tool-subtitle")?.textContent,
+    ).not.toContain("Fix the widget");
     expect(link?.getAttribute("href")).toBe("/task/7");
   });
 
-  it("lets the header's Open task click bubble without opening tool input", async () => {
+  it("lets the header chip click bubble without opening tool input", async () => {
     const root = roots.create();
     roots.render(createTask(createdTask), root);
     const link = root.querySelector<HTMLAnchorElement>(
@@ -1640,8 +1756,14 @@ describe("CreateTask", () => {
   });
 
   it("omits the link while pending and on error", () => {
-    expect(render()).toBeNull();
-    expect(render({ ...createdTask, isError: true })).toBeNull();
+    expect(
+      render().querySelector('[data-testid="cydo-create-task-open"]'),
+    ).toBeNull();
+    expect(
+      render({ ...createdTask, isError: true }).querySelector(
+        '[data-testid="cydo-create-task-open"]',
+      ),
+    ).toBeNull();
   });
 });
 
@@ -1687,25 +1809,79 @@ describe("CyDo call target link", () => {
     ["Answer", { qid: 3, message }, { targetTid: 7 }],
     ["Request", { to: "integrator", message }, { targetTid: 7 }],
   ] as const)(
-    "shows the pending %s target with input collapsed",
-    async (name, input, enrichment) => {
+    "shows one live target chip for a pending %s call",
+    (name, input, enrichment) => {
       const root = roots.create();
+      const task = {
+        ...makeTaskState(7, true, false, "Investigate the widget"),
+        isProcessing: true,
+      };
       roots.render(
-        withTaskLinks(h(ToolCall, { ...props, name, input, enrichment })),
+        withTaskLinks(h(ToolCall, { ...props, name, input, enrichment }), {
+          tasks: new Map([["7", task]]),
+        }),
         root,
       );
-      expect(root.querySelector(".tool-input-formatted")).not.toBeNull();
-      await act(() => {
-        root.querySelector<HTMLElement>(".tool-header")!.click();
-      });
 
-      expect(root.querySelector(".tool-input-formatted")).toBeNull();
-      expect(root.querySelector(".tool-result-section")).toBeNull();
-      expect(root.querySelector(targetLink)?.getAttribute("href")).toBe(
-        "/task/7",
+      expect(root.querySelectorAll(targetLink)).toHaveLength(1);
+      const chip = root.querySelector(targetLink)!;
+      expect(chip.matches("a.task-link-chip")).toBe(true);
+      expect(chip.getAttribute("href")).toBe("/task/7");
+      expect(chip.querySelector(".task-link-title")?.textContent).toBe(
+        "Investigate the widget",
       );
+      expect(chip.querySelector(".task-link-status")?.textContent).toBe(
+        "Running",
+      );
+      expect(root.querySelector(".tool-header")?.textContent).not.toMatch(
+        /Asked|Delivered|Answered by|Question from|Open\x20task/,
+      );
+      expect(root.querySelector(".tool-result-section")).toBeNull();
     },
   );
+
+  it("shows a fallback title without status for an unknown Ask target", () => {
+    const root = roots.create();
+    roots.render(
+      withTaskLinks(
+        h(ToolCall, { ...props, name: "Ask", input: { tid: 7, message } }),
+      ),
+      root,
+    );
+
+    const chip = root.querySelector(targetLink)!;
+    expect(chip.querySelector(".task-link-title")?.textContent).toBe("Task #7");
+    expect(chip.querySelector(".task-link-status")).toBeNull();
+  });
+
+  it("keeps the Ask input collapsed when the target chip is clicked", async () => {
+    const root = roots.create();
+    roots.render(
+      withTaskLinks(
+        h(ToolCall, { ...props, name: "Ask", input: { tid: 7, message } }),
+      ),
+      root,
+    );
+    expect(root.querySelector(".tool-input-formatted")).not.toBeNull();
+
+    await act(() => {
+      root.querySelector<HTMLElement>(".tool-header")!.click();
+    });
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+
+    const chip = root.querySelector<HTMLAnchorElement>(targetLink)!;
+    root.addEventListener(
+      "click",
+      (event) => {
+        event.preventDefault();
+      },
+      { once: true },
+    );
+    await act(() => {
+      chip.click();
+    });
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
 
   it("requires TaskLinkContext for an explicit-tid Ask", () => {
     expect(() =>

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, type ComponentProps } from "preact";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { ownedRoots } from "../test-support/preactAct";
@@ -34,7 +34,7 @@ function renderAssistantMessage(message: DisplayMessage, block: Block): string {
   );
 }
 
-it("shows the child task link when its id arrives before the tool result", async () => {
+it("links an enriched task spec and updates its live status before the tool result", async () => {
   const itemId = "task-call";
   const message: DisplayMessage = {
     id: "task-message",
@@ -71,7 +71,18 @@ it("shows the child task link when its id arrives before the tool result", async
     onViewFile: () => {},
     semanticSelectors: false,
   };
-  const linkSelector = '[data-testid="cydo-task-spec-open"]';
+  const linkSelector = 'a.task-link-row[data-testid="cydo-task-spec-open"]';
+  const enrichedProps = {
+    ...props,
+    itemEnrichments: new Map([
+      [`task-message:${itemId}`, { spawnedTids: new Map([[0, 7]]) }],
+    ]),
+  };
+  const task = {
+    ...makeTaskState(7, true, false, "Live title"),
+    isProcessing: true,
+  };
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
 
   try {
     await act(() => {
@@ -80,26 +91,39 @@ it("shows the child task link when its id arrives before the tool result", async
     expect(container.textContent).toContain("Investigate");
     expect(container.querySelector(linkSelector)).toBeNull();
 
-    await act(() => {
-      render(
-        <AssistantMessageWithTaskLinks
-          {...props}
-          itemEnrichments={
-            new Map([
-              [`task-message:${itemId}`, { spawnedTids: new Map([[0, 7]]) }],
-            ])
-          }
-        />,
-        container,
-      );
-    });
-    expect(container.querySelector(linkSelector)?.getAttribute("href")).toBe(
-      "/task/7",
+    const renderWithTask = (liveTask: typeof task) =>
+      act(() => {
+        render(
+          withTaskLinks(<AssistantMessage {...enrichedProps} />, {
+            tasks: new Map([["7", liveTask]]),
+          }),
+          container,
+        );
+      });
+
+    await renderWithTask(task);
+    const header = container.querySelector(linkSelector)!;
+    expect(header.getAttribute("href")).toBe("/task/7");
+    expect(header.querySelector(".task-link-title")?.textContent).toBe(
+      "Investigate",
     );
+    expect(header.querySelector(".task-link-status")?.textContent).toBe(
+      "Running",
+    );
+
+    await renderWithTask({
+      ...task,
+      alive: false,
+      isProcessing: false,
+      status: "completed",
+    });
+    expect(container.querySelector(linkSelector)).toBe(header);
+    expect(header.querySelector(".task-link-status")?.textContent).toBe("Done");
   } finally {
     await act(() => {
       render(null, container);
     });
+    vi.unstubAllGlobals();
   }
 });
 
@@ -191,7 +215,9 @@ it("updates the target href when routing changes with identical message props", 
   const linkSelector = '[data-testid="cydo-call-target-open"]';
 
   roots.render(
-    withTaskLinks(<AssistantMessage {...props} />, (id) => `/a/task/${id}`),
+    withTaskLinks(<AssistantMessage {...props} />, {
+      getTaskHref: (id) => `/a/task/${id}`,
+    }),
     root,
   );
   expect(root.querySelector(linkSelector)?.getAttribute("href")).toBe(
@@ -199,7 +225,9 @@ it("updates the target href when routing changes with identical message props", 
   );
 
   roots.render(
-    withTaskLinks(<AssistantMessage {...props} />, (id) => `/b/task/${id}`),
+    withTaskLinks(<AssistantMessage {...props} />, {
+      getTaskHref: (id) => `/b/task/${id}`,
+    }),
     root,
   );
   expect(root.querySelector(linkSelector)?.getAttribute("href")).toBe(

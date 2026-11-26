@@ -18,9 +18,10 @@ test("CreateTask leaves a draft linked to its creator", async ({
   const draftLabel = page.locator(".sidebar-label", { hasText: /^Fix the widget$/ });
   const draft = topLevelTasks.filter({ has: draftLabel });
   const openTask = page.getByTestId("cydo-create-task-open");
-  await expect(openTask).toHaveText("Open task →", {
+  await expect(openTask.locator(".task-link-title")).toHaveText("Fix the widget", {
     timeout: responseTimeout(agentType),
   });
+  await expect(openTask.locator(".task-link-status")).toHaveText("Draft");
   await expect(draft.locator(".task-type-icon")).toHaveClass(/\bdraft\b/);
   await expect(topLevelTasks).toHaveCount(2);
   await expect(openTask).toHaveAttribute("href", (await draft.getAttribute("href"))!);

@@ -1,15 +1,17 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
-test("parent tool-call card shows Open task link to spawned subtask", async ({
+test("parent tool-call card shows a task link to spawned subtask", async ({
   page,
 }) => {
   await enterSession(page);
   await sendMessage(page, 'call task research reply with "ping"');
 
-  // Wait for the Open task link to appear in the parent's tool-call card.
+  // Wait for the spawned task's input spec header to become a link.
   const link = page
     .locator('[style*="display: contents"] .message-list')
-    .locator('[data-testid="cydo-task-spec-open"]')
+    .locator(
+      '.tool-call > .tool-input-formatted > .cydo-task-spec > a[data-testid="cydo-task-spec-open"]',
+    )
     .first();
   await expect(link).toBeVisible();
 
@@ -17,7 +19,8 @@ test("parent tool-call card shows Open task link to spawned subtask", async ({
   const href = await link.getAttribute("href");
   expect(href).toMatch(/\/task\/\d+$/);
 
-  // Click navigates to the child task's view.
+  const destination = new URL(href!, page.url()).href;
+  expect(destination).not.toBe(page.url());
   await link.click();
-  await expect(page).toHaveURL(/\/task\/\d+$/);
+  await expect(page).toHaveURL(destination);
 });

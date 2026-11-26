@@ -1,23 +1,22 @@
 import type { ComponentChild } from "preact";
-import {
-  TaskLinkContext,
-  type TaskLinkDirectory,
-} from "../components/TaskLink";
-
-const taskLinks: TaskLinkDirectory = {
-  tasks: new Map(),
-  getTask: () => undefined,
-  getTaskHref: (id) => `/task/${id}`,
-  taskTypes: [],
-};
+import { TaskLinkContext } from "../components/TaskLink";
+import type { TaskState } from "../types";
 
 export function withTaskLinks(
   children: ComponentChild,
-  getTaskHref?: TaskLinkDirectory["getTaskHref"],
+  {
+    getTaskHref = (id: string) => `/task/${id}`,
+    tasks = new Map<string, TaskState>(),
+  } = {},
 ) {
   return (
     <TaskLinkContext.Provider
-      value={getTaskHref ? { ...taskLinks, getTaskHref } : taskLinks}
+      value={{
+        tasks,
+        getTask: (tid) => tasks.get(String(tid)),
+        getTaskHref,
+        taskTypes: [],
+      }}
     >
       {children}
     </TaskLinkContext.Provider>
