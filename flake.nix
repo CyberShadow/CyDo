@@ -267,6 +267,7 @@ EOF
               mkdir -p $out/dist $out/dist-export
               cp -r dist/. $out/dist/
               cp -r dist-export/. $out/dist-export/
+              node scripts/third-party-notices.mjs "$out/notices.txt"
               runHook postInstall
             '';
             postInstall = ''
@@ -351,6 +352,12 @@ EOF
 
           backendStaticMusl = import ./packaging/static-musl.nix {
             inherit pkgs backendCommon;
+          };
+
+          npmTarballs = import ./packaging/npm {
+            inherit pkgs nodejs backendStaticMusl frontend;
+            inherit releaseVersion;
+            defs = ./defs;
           };
 
           backendDebug = pkgs.buildDubPackage (backendCommon // {
@@ -694,7 +701,7 @@ EOF
           inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli cydo cydoDebug cydoTest fake-bwrap screenshots;
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
-          inherit backendStaticMusl;
+          inherit backendStaticMusl npmTarballs;
         });
 
       checks = forAllSystems (system:
