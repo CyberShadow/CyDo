@@ -470,6 +470,9 @@ describe("task event batches", () => {
       type: "task_history_start",
       tid,
       total,
+      window_start: 0,
+      history_length: total,
+      user_before_window: false,
     });
   }
 
@@ -970,6 +973,9 @@ describe("task event batches", () => {
         type: "task_history_start",
         tid,
         total: 3,
+        window_start: 0,
+        history_length: 3,
+        user_before_window: false,
       });
     });
     await flush(() => {

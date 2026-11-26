@@ -235,6 +235,8 @@ export interface RequestHistory {
   type: "request_history";
   tid: number;
   workspace?: string;
+  max_events?: number;
+  start_before?: number;
 }
 
 export interface SetDraftRequest {
@@ -679,4 +681,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "3f44bd80a8277d4f";
+export const PROTOCOL_FINGERPRINT = "b07b9aa9098f39d0";

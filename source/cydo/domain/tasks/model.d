@@ -239,6 +239,12 @@ Watermark watermarkFromPath(string path)
 ///   - The watermark makes the durable-vs-live boundary unambiguous: no event
 ///     is ever discarded; no content-aware dedup is needed; the two streams meet
 ///     at a known byte offset.
+struct HistoryReplayDelivery
+{
+	ulong generation;
+	size_t length;
+}
+
 struct HistoryStore
 {
 	private ulong generation_;
@@ -334,6 +340,12 @@ public:
     {
         assert(state_ == State.loaded, "HistoryStore.length requires loaded state");
         return history_.length;
+    }
+
+    Data replayFrameAt(size_t i)
+    {
+        assert(state_ == State.loaded, "HistoryStore.replayFrameAt requires loaded state");
+        return history_[i];
     }
 
     ref const(Data) opIndex(size_t i) const
@@ -2140,6 +2152,9 @@ struct TaskHistoryStartMessage
 	string type = "task_history_start";
 	int tid;
 	int total;
+	int window_start;
+	int history_length;
+	bool user_before_window;
 }
 
 struct TaskHistoryEndMessage
@@ -2235,6 +2250,8 @@ struct WsMessage
 	bool revert_conversation;
 	bool revert_files;
 	@JSONOptional Nullable!uint expected_num_turns;
+	@JSONOptional int max_events;
+	@JSONOptional int start_before;
 	string correlation_id;
 	string tool_use_id;
 	string trace_id;

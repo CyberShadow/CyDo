@@ -835,9 +835,13 @@ class App
 				clientHub.sendToSubscribed(tid, data);
 			},
 			sendBrowserSubmissionReceipt: &sendBrowserSubmissionReceipt,
+			isSubscribed: &clientHub.isSubscribed,
+			sendBufferedHistory: &clientHub.sendToSubscribedExcept,
 			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations) {
 				clientHub.subscribe(ws, tid, operations);
 			},
+			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
+			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
 			historyOperations: &historyOperationsForTask,
 			broadcastHistoryOperations: &scheduleHistoryOperations,
 			noteLiveBoundaryCandidate: (int tid, size_t seq, string event, string raw, int sourceLine,
@@ -2690,8 +2694,16 @@ class App
 	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
 	{
 		import ae.net.asockets : ConnectionState;
+		if (json.max_events < 0 || json.start_before < 0)
+		{
+			historyPipeline.rejectHistoryRequest(ws, json.tid,
+				json.max_events < 0 ? "History max_events must be non-negative"
+					: "History start_before must be non-negative");
+			return;
+		}
 
-		historyPipeline.handleRequestHistory(ws, json.tid, (ref TaskData td) {
+		historyPipeline.handleRequestHistory(ws, json.tid, cast(size_t) json.max_events, cast(size_t) json.start_before,
+			(ref TaskData td) {
 			try
 				return Nullable!HistoryAccess(resolveImportPreview(td, json.workspace));
 			catch (Exception e)
@@ -3571,7 +3583,7 @@ class App
 			if (auto queue = task.processQueue)
 				queue.markTaskDeleted();
 		if (tid in tasks)
-			clientHub.unsubscribeAll(tid);
+			clientHub.forgetTask(tid);
 		tasks.remove(tid);
 		workflowTools.removeDeletedBatchChild(tid);
 	}
@@ -4146,7 +4158,7 @@ class App
 				if (auto deleted = tid in deletedDrafts)
 					logDraftWrite(tid, deleted.status, "importable-refresh-delete", deleted.draft, "");
 				taskSessionRunner.discardPendingExit(tid);
-				clientHub.unsubscribeAll(tid);
+				clientHub.forgetTask(tid);
 				tasks.remove(tid);
 			}
 			foreach (tid, ref td; stagedTasks)
@@ -6756,6 +6768,120 @@ version (unittest) private final class SubmissionCaptureWebSocket : WebSocketAda
 	}
 }
 
+// A windowed history request must survive the generic WebSocket message parse.
+unittest
+{
+	import cydo.domain.tasks.model : TaskHistoryStartMessage, TaskHistoryEndMessage;
+	import cydo.workflow.history.native_history : DriverHistoryTestAgent;
+
+	enum tid = 74;
+	auto scratch = TestDir("a");
+	auto app = new App(buildPath(scratch.path, "config"));
+	app.tasks[tid] = TaskData(tid, "local", scratch.path);
+	auto task = tid in app.tasks;
+	task.history.reset(Watermark.none());
+	enum user = `{"type":"item/started","item_type":"user_message"}`;
+	enum stop = `{"type":"turn/stop"}`;
+	string[] frames;
+	foreach (seq, event; [user, stop, user, stop, user, stop])
+	{
+		auto stored = toJson(TaskEventEnvelope(tid, cast(long) seq, JSONFragment(event)));
+		task.history.appendLive(Data(stored.representation), null);
+		frames ~= toJson(TaskEventSeqEnvelope(tid, cast(int) seq, cast(long) seq, JSONFragment(event)));
+	}
+	auto agent = new DriverHistoryTestAgent;
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
+	Promise!DriverHistory read;
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int taskId) => taskId in app.tasks,
+		injectAgentNameIntoSessionInit: (string event, string agentName) => event,
+		resolveTaskHistory: (int taskId) => task.history.isDriverServed
+			? TaskHistoryResolution.access(access) : TaskHistoryResolution.noSession(),
+		loadDriverHistory: (int taskId, HistoryAccess resolved) => read,
+		broadcastHistoryOperations: (int taskId) {},
+		historyOperations: (int taskId, Agent historyAgent) => HistoryOperations.init,
+		normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
+		sendReplaySupplementalState: (WebSocketAdapter ws, int taskId) {},
+		subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations operations) {},
+		onHistorySubscribed: (int taskId) {},
+		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
+		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
+	));
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	app.clientHub.subscribe(socket, tid);
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+
+	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
+
+	assert(socket.sent.length == 6);
+	auto header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
+	assert(header.type == "task_history_start" && header.tid == tid);
+	assert(header.window_start == 2 && header.history_length == 6 && header.total == 4);
+	assert(socket.sent[1 .. $ - 1] == frames[2 .. $]);
+	assert(socket.sent[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
+
+	socket.sent.length = 0;
+	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`);
+	assert(socket.sent.length == 1);
+	auto error = jsonParse!ErrorMessage(socket.sent[0]);
+	assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
+	assert(error.message == "History start_before exceeds history length");
+	assert(app.clientHub.isSubscribed(socket, tid));
+
+	auto fresh = new SubmissionCaptureWebSocket;
+	app.clientHub.add(fresh);
+	scope(exit) fresh.disconnect("test complete", DisconnectType.requested);
+	enum outside = `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`;
+	app.handleWsMessage(fresh, outside);
+	assert(fresh.sent.length == 1);
+	auto freshError = jsonParse!ErrorMessage(fresh.sent[0]);
+	assert(freshError.tid == tid && freshError.operation == "request_history");
+	assert(freshError.message == "History start_before exceeds history length");
+
+	fresh.sent.length = 0;
+	socket.sent.length = 0;
+	task.history.reset(Watermark.driverServed());
+	read = new Promise!DriverHistory;
+	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2}`);
+	app.handleWsMessage(fresh, outside);
+	assert(fresh.sent.length == 0 && socket.sent.length == 0);
+	read.fulfill(DriverHistory([TranslatedEvent(user, "fresh")], 0));
+	drainNextTicks();
+	assert(socket.sent.length == 4 && fresh.sent.length == 1);
+	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 1]).type == "task_history_end");
+	assert(jsonParse!ErrorMessage(fresh.sent[0]) == freshError);
+
+	// Field validation errors must wait behind an outstanding driver read.
+	app.clientHub.unsubscribeAll(tid);
+	foreach (invalid; [
+		`{"type":"request_history","tid":74,"max_events":-1}`,
+		`{"type":"request_history","tid":74,"start_before":-1}`,
+		`{"type":"request_history","tid":74,"max_events":"bad"}`,
+		`{"type":"request_history","tid":74,"start_before":"bad"}`,
+		`{"type":"request_history","tid":74,"max_events":1.5}`,
+		`{"type":"request_history","tid":74,"start_before":1.5}`,
+	])
+	{
+		socket.sent.length = 0;
+		task.history.reset(Watermark.driverServed());
+		read = new Promise!DriverHistory;
+		app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2}`);
+		app.handleWsMessage(socket, invalid);
+		assert(socket.sent.length == 0, "The error must wait for the earlier history request: " ~ invalid);
+
+		read.fulfill(DriverHistory([], 0));
+		drainNextTicks();
+		assert(socket.sent.length == 4, "Expected one history bundle followed by one error: " ~ invalid);
+		header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
+		assert(header.type == "task_history_start" && header.tid == tid && header.total == 0);
+		assert(socket.sent[2] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
+		error = jsonParse!ErrorMessage(socket.sent[3]);
+		assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
+	}
+}
+
 unittest
 {
 	auto childCounts = countTaskListChildren([
@@ -7801,7 +7927,7 @@ unittest
 	auto event = jsonParse!ItemStartedEvent(envelope.unconfirmedUserEvent.json);
 	assert(envelope.tid == fixture.tid && event.content == expected);
 	assert(envelope.agent_acked);
-	assert(cast(string) fixture.app.tasks[fixture.tid].history[0].toGC() == fixture.submissionMessages[0]);
+	assert(parseJSON(fixture.submissionMessages[0])["seq"].integer == 0);
 }
 
 @("A Claude local enqueue reaches its origin once regardless of subscription")
@@ -7870,7 +7996,7 @@ unittest
 	assert(receipts.length == 1);
 	auto receipt = jsonParse!UnconfirmedUserEventEnvelope(receipts[0]);
 	assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
-	assert(task.history.length == 1 && cast(string) task.history[0].toGC() == receipts[0]);
+	assert(task.history.length == 1 && parseJSON(receipts[0])["seq"].integer == 0);
 }
 
 unittest
@@ -16371,6 +16497,12 @@ version (unittest) private final class CodexOfferFixture
 			resolveTaskHistory: &app.resolveTaskHistory,
 			normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
 			historyOperations: (int taskId, Agent agent) => HistoryOperations.init,
+			sendToSubscribed: &app.clientHub.sendToSubscribed,
+			reportUnavailableHistory: &app.reportUnavailableHistory,
+			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
+			sendBrowserSubmissionReceipt: &app.sendBrowserSubmissionReceipt,
+			isSubscribed: &app.clientHub.isSubscribed,
+			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
 			sendReplaySupplementalState: (WebSocketAdapter ws, int taskId) {},
 			subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations) {},
 			onHistorySubscribed: (int taskId) {},
@@ -16759,6 +16891,144 @@ unittest
 	assert(app.tasks.length == rows.length && app.tasks[tid].title == originalTitle);
 	assert(app.importableScanRecords_.length == 1 && app.importableScanRecords_[tid] == original);
 	fixture.assertTaskFrames([]);
+}
+
+@("Queued history validation errors flush buffered frames only to recipients")
+unittest
+{
+	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage;
+	import std.json : parseJSON;
+
+
+	foreach (invalid; [`"max_events":"bad"`, `"max_events":-1`, `"start_before":-1`])
+	{
+		auto scratch = TestDir("a");
+		auto root = scratch.path;
+		auto fixture = new CodexOfferFixture(root);
+		auto reader = fixture.base.socket;
+		auto origin = new SubmissionCaptureWebSocket();
+		auto rejected = new SubmissionCaptureWebSocket();
+		auto subscriber = new SubmissionCaptureWebSocket();
+		auto liveSubscriber = new SubmissionCaptureWebSocket();
+		scope(exit) rejected.disconnect("test complete", DisconnectType.requested);
+		scope(exit) subscriber.disconnect("test complete", DisconnectType.requested);
+		scope(exit) liveSubscriber.disconnect("test complete", DisconnectType.requested);
+		scope(exit) reader.disconnect("test complete", DisconnectType.requested);
+		scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		foreach (socket; [origin, rejected, subscriber, liveSubscriber])
+			app.clientHub.add(socket);
+		app.clientHub.subscribe(subscriber, fixture.tid);
+		app.clientHub.subscribe(liveSubscriber, fixture.tid);
+		fixture.blockedRead = new Promise!DriverHistory;
+		auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"`(fixture.tid);
+		app.handleWsMessage(reader, request ~ "}");
+		app.tasks[fixture.tid].status = TaskStatus.active;
+		auto invalidRequest = request ~ "," ~ invalid ~ "}";
+		app.handleWsMessage(origin, invalidRequest);
+		app.handleWsMessage(rejected, invalidRequest);
+		app.handleWsMessage(subscriber, invalidRequest);
+		app.handleWsMessage(origin, request ~ "}");
+		enum nonce = "00000000-0000-4000-8000-000000000001";
+		app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
+			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true, origin);
+		app.historyPipeline.appendAndBroadcastTaskEvent(fixture.tid,
+			TranslatedEvent(CodexOfferFixture.retainedEvent, null));
+		assert(fixture.driverReads == 1 && origin.sent.length == 0);
+		assert(rejected.sent.length == 0 && subscriber.sent.length == 0
+			&& liveSubscriber.sent.length == 0);
+
+		fixture.blockedRead.fulfill(DriverHistory.init);
+		drainNextTicks();
+		assert(rejected.sent.length == 1);
+		assert(jsonParse!ErrorMessage(rejected.sent[0]).operation == "request_history");
+		assert(subscriber.sent.length == 3);
+		assert(jsonParse!ErrorMessage(subscriber.sent[0]).operation == "request_history");
+		assert(liveSubscriber.sent == subscriber.sent[1 .. $]);
+		assert(origin.sent.length >= 6);
+		assert(jsonParse!ErrorMessage(origin.sent[0]).operation == "request_history");
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(origin.sent[1]);
+		assert(receipt.agent_acked && receipt.browser_nonce == nonce);
+		assert(parseJSON(origin.sent[1])["seq"].integer == 0);
+		assert(subscriber.sent[1] == origin.sent[1]);
+		assert(parseJSON(subscriber.sent[2])["seq"].integer == 1);
+		assert(parseJSON(subscriber.sent[2])["event"]["item_id"].str == "retained");
+		assert(jsonParse!TaskHistoryStartMessage(origin.sent[2]).type == "task_history_start");
+		assert(origin.sent[3] == origin.sent[1]);
+		assert(jsonParse!TaskHistoryEndMessage(origin.sent[$ - 1]).type == "task_history_end");
+	}
+}
+
+@("A failed driver read preserves buffered frame order and recipients")
+unittest
+{
+	import std.json : parseJSON;
+	import std.array : join;
+
+	string[] failures;
+	foreach (rejectRequest; [true, false])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new CodexOfferFixture(scratch.path);
+		auto app = fixture.app;
+		auto reader = fixture.base.socket;
+		auto subscriber = new SubmissionCaptureWebSocket();
+		auto observer = new SubmissionCaptureWebSocket();
+		auto outsider = new SubmissionCaptureWebSocket();
+		auto origin = new SubmissionCaptureWebSocket();
+		scope(exit)
+			foreach (socket; [reader, subscriber, observer, outsider, origin])
+				socket.disconnect("test complete", DisconnectType.requested);
+		foreach (socket; [subscriber, observer, outsider, origin])
+			app.clientHub.add(socket);
+		auto tid = fixture.tid;
+		app.clientHub.subscribe(subscriber, tid);
+		app.clientHub.subscribe(observer, tid);
+
+		fixture.blockedRead = new Promise!DriverHistory;
+		auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"}`(tid);
+		auto invalid = format!`{"type":"request_history","tid":%d,"max_events":-1}`(tid);
+		app.handleWsMessage(reader, request);
+		app.tasks[tid].status = TaskStatus.active;
+		app.handleWsMessage(subscriber, rejectRequest ? invalid : request);
+		app.handleWsMessage(outsider, invalid);
+		enum nonce = "00000000-0000-4000-8000-000000000001";
+		app.historyPipeline.appendUnconfirmedUserMessage(tid,
+			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true, origin);
+		app.historyPipeline.appendAndBroadcastTaskEvent(tid,
+			TranslatedEvent(CodexOfferFixture.retainedEvent, null));
+		assert(fixture.driverReads == 1 && app.tasks[tid].history.isLoading);
+		foreach (socket; [reader, subscriber, observer, outsider, origin])
+			assert(socket.sent.length == 0);
+
+		fixture.blockedRead.reject(new Exception("test driver read failure"));
+		drainNextTicks();
+
+		string[] summarize(string[] sent)
+		{
+			import std.conv : to;
+			string[] result;
+			foreach (payload; sent)
+			{
+				auto frame = parseJSON(payload);
+				if (auto seq = "seq" in frame)
+					result ~= seq.integer.to!string;
+				else if (auto type = "type" in frame)
+					result ~= type.str;
+			}
+			return result;
+		}
+		auto received = summarize(subscriber.sent);
+		auto expected = rejectRequest ? ["error", "0", "1", "2"] :
+			["task_history_start", "0", "1", "2", "history_operations", "task_history_end"];
+		assert(summarize(outsider.sent) == ["error"]);
+		assert(summarize(origin.sent) == ["0"]);
+		assert(summarize(observer.sent) == ["0", "1", "2"]);
+		if (received != expected)
+			failures ~= format!"reject=%s: expected %s, received %s; subscriber frames: %s"
+				(rejectRequest, expected, received, subscriber.sent);
+	}
+	assert(failures.length == 0, failures.join("\n"));
 }
 
 @("Deleting an importable offer settles its blocked history requests")
@@ -17497,6 +17767,65 @@ version (unittest) private void verifyClaudeMergePublication(bool stdoutFirst, b
 	app.historyPipeline.broadcastTask(tid,
 		fixture.session.nativeUserEcho("next", null, "later-user"));
 	assert(resolved == ["later-user"]);
+}
+
+@("Claude merge links keep their canonical ordering across replay cuts")
+unittest
+{
+	import cydo.protocol : TurnStopEvent;
+	import cydo.workflow.history.window : selectReplayWindow;
+
+	foreach (mirrorFirst; [false, true])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto td = &app.tasks[tid];
+		auto mirrorScratch = fixture.attachClaudeMirror(tid);
+		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+		enum first = "00000000-0000-4000-8000-000000000001";
+		enum second = "00000000-0000-4000-8000-000000000002";
+		enum canonical = "00000000-0000-4000-8000-000000000003";
+		foreach (uuid; [first, second, canonical])
+		{
+			td.reserveNativeSubmission(uuid, true, td.history.generation);
+			app.historyPipeline.appendUnconfirmedUserMessage(tid,
+				[ContentBlock("text", uuid)], null, null, null, uuid);
+		}
+		foreach (uuid; [first, second])
+			app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho(uuid, null, uuid));
+		enum merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["`
+			~ first ~ `","` ~ second ~ `"],"message":{"role":"user","content":"merged"}}`;
+		if (mirrorFirst)
+			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
+		const canonicalSeq = td.history.length;
+		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("merged", null, canonical));
+		const assistantSeq = td.history.length;
+		app.historyPipeline.appendAndBroadcastTaskEvent(tid,
+			TranslatedEvent(toJson(ItemStartedEvent(item_id: "answer", item_type: "text", text: "answer")), null));
+		app.historyPipeline.appendAndBroadcastTaskEvent(tid,
+			TranslatedEvent(toJson(TurnStopEvent(uuid: "assistant", api_block_count: 1)), null));
+		if (!mirrorFirst)
+			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
+
+		const mergeSeq = mirrorFirst ? canonicalSeq + 1 : td.history.length - 1;
+		auto stored = parseRawTaskEnvelope(cast(string) td.history[mergeSeq].toGC());
+		auto link = jsonParse!UserMessageMergedEvent(stored.event);
+		assert(link.uuid == canonical && link.merged_uuids == [first, second]);
+		assert(canonicalSeq < mergeSeq);
+		if (mirrorFirst)
+		{
+			foreach (budget; 1 .. td.history.length)
+			{
+				const start = selectReplayWindow(td.history, budget, 0).start;
+				assert(start <= canonicalSeq || start > mergeSeq);
+			}
+		}
+		else
+			assert(selectReplayWindow(td.history, td.history.length - assistantSeq, 0).start == assistantSeq);
+	}
 }
 
 @("Claude mirror rejects reuse of an unregistered merge member")

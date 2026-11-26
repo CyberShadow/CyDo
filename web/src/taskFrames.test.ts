@@ -253,6 +253,9 @@ it("starts replay with an empty transcript and counts events carrying history bo
     type: "task_history_start",
     tid,
     total: 2,
+    window_start: 0,
+    history_length: 2,
+    user_before_window: false,
   });
   expect(replay).toMatchObject({
     historyLoaded: false,
@@ -336,7 +339,14 @@ it("preserves the native work signal when history finishes during a prompt", () 
 it("does not end the live turn when replaying a historical result", () => {
   const task = applyTaskControl(
     { ...makeTaskState(tid), isProcessing: true },
-    { type: "task_history_start", tid, total: 1 },
+    {
+      type: "task_history_start",
+      tid,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    },
   );
   expect(
     reduceTaskEvent(task, {

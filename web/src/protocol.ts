@@ -322,6 +322,9 @@ export interface TaskHistoryStartMessage {
   type: "task_history_start";
   tid: number;
   total: number;
+  window_start: number;
+  history_length: number;
+  user_before_window: boolean;
 }
 export interface TaskHistoryEndMessage {
   type: "task_history_end";

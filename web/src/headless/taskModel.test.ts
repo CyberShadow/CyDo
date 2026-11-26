@@ -80,7 +80,14 @@ describe("TaskModel", () => {
       text: "Removed output",
     });
 
-    model.applyControl({ type: "task_history_start", tid: 2, total: 1 });
+    model.applyControl({
+      type: "task_history_start",
+      tid: 2,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    });
     expect(model.tasks.get(2)).toMatchObject({
       historyLoaded: false,
       historyTotal: 1,
@@ -132,7 +139,14 @@ describe("TaskModel", () => {
       reason: "Unsupported event: vendor/live-only",
     });
 
-    model.applyControl({ type: "task_history_start", tid: 1, total: 1 });
+    model.applyControl({
+      type: "task_history_start",
+      tid: 1,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    });
     model.applyEvent(1, userMessage("Stored prompt"), 1);
     model.applyControl({ type: "task_history_end", tid: 1 });
 
@@ -148,7 +162,14 @@ describe("TaskModel", () => {
       extras: { vendorReplay: "same metadata" },
     };
     model.applyEvent(1, message, 1);
-    model.applyControl({ type: "task_history_start", tid: 1, total: 1 });
+    model.applyControl({
+      type: "task_history_start",
+      tid: 1,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    });
     model.applyEvent(1, message, 1);
     model.applyControl({ type: "task_history_end", tid: 1 });
 
@@ -163,7 +184,14 @@ describe("TaskModel", () => {
       ...userMessage("Stored prompt"),
       history_boundary: { anchor: "line:12", kind: "user" },
     };
-    model.applyControl({ type: "task_history_start", tid: 1, total: 1 });
+    model.applyControl({
+      type: "task_history_start",
+      tid: 1,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    });
     model.applyEvent(1, message, 4);
     model.applyControl({ type: "task_history_end", tid: 1 });
 
@@ -307,7 +335,14 @@ it.each([true, false])(
     expect(model.tasks.get(1)?.messages).toEqual([]);
 
     model.requestHistory(1);
-    model.applyControl({ type: "task_history_start", tid: 1, total: 0 });
+    model.applyControl({
+      type: "task_history_start",
+      tid: 1,
+      total: 0,
+      window_start: 0,
+      history_length: 0,
+      user_before_window: false,
+    });
     expect(model.tasks.get(1)).toMatchObject({
       pendingHistoryReplies: 1,
       historyTotal: 0,

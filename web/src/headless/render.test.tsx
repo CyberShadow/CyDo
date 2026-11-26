@@ -151,6 +151,9 @@ function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
     type: "task_history_start",
     tid: 1,
     total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
   });
   return applyTaskControl(replaying, {
     type: "task_history_end",

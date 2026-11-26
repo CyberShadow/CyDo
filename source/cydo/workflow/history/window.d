@@ -1,0 +1,310 @@
+module cydo.workflow.history.window;
+
+import ae.utils.array : as;
+import ae.utils.json : jsonParse;
+
+import cydo.domain.tasks.model : HistoryStore, extractEventFromEnvelope;
+import cydo.workflow.history.operations : HistoryBoundaryEvent;
+
+package(cydo):
+
+struct ReplayWindow
+{
+	size_t start;
+	size_t[] context;
+	bool userBeforeWindow;
+}
+
+private HistoryBoundaryEvent probe(ref HistoryStore history, size_t seq)
+{
+	HistoryBoundaryEvent result;
+	history[seq].enter((scope const(ubyte)[] bytes) {
+		auto event = extractEventFromEnvelope(bytes.as!(char[]));
+		if (event.length)
+			result = jsonParse!HistoryBoundaryEvent(event);
+	});
+	return result;
+}
+
+// Only root starts and closes affect eligibility. The reducer keeps each
+// nested scope independent and never uses root results to close it. Claude
+// emits abandonment immediately before its stop, with no intervening start.
+private bool closesRootRow(HistoryBoundaryEvent event)
+{
+	return event.type == "turn/stop" || event.type == "turn/result";
+}
+
+ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size_t startBefore)
+{
+	const len = history.length;
+	assert(startBefore <= len, "history window constraint exceeds history length");
+	if (maxEvents == 0 || maxEvents >= len)
+		return ReplayWindow.init;
+
+	const cut = len - maxEvents;
+	const limit = startBefore == 0 ? len : startBefore;
+	const pivot = cut < limit ? cut : limit;
+
+	bool assistantOpen;
+	foreach_reverse (seq; 0 .. pivot)
+	{
+		auto event = probe(history, seq);
+		if (event.parent_tool_use_id.length)
+			continue;
+		if (closesRootRow(event))
+			break;
+		if (event.type == "item/started" && event.item_type != "user_message")
+		{
+			assistantOpen = true;
+			break;
+		}
+	}
+
+	ReplayWindow window;
+	foreach (seq; pivot .. limit)
+	{
+		auto event = probe(history, seq);
+		if (event.parent_tool_use_id.length)
+			continue;
+		if (event.type == "item/started" && !assistantOpen)
+		{
+			window.start = seq;
+			break;
+		}
+		if (closesRootRow(event))
+			assistantOpen = false;
+	}
+
+	if (window.start == 0)
+	{
+		// Walking backward, each assistant start disqualifies all later
+		// starts in that turn. An earlier close confirms the candidate.
+		foreach_reverse (seq; 0 .. pivot)
+		{
+			auto event = probe(history, seq);
+			if (event.parent_tool_use_id.length)
+				continue;
+			if (closesRootRow(event) && window.start != 0)
+				break;
+			if (event.type == "item/started"
+				&& (event.item_type != "user_message" || window.start == 0))
+				window.start = seq;
+		}
+	}
+
+	size_t metadata = window.start;
+	foreach_reverse (seq; 0 .. window.start)
+	{
+		auto event = probe(history, seq);
+		if (window.context.length == 0)
+		{
+			if (event.type == "session/init")
+			{
+				window.context = [seq];
+				if (metadata < window.start)
+					window.context ~= metadata;
+			}
+			else if (event.type == "session/metadata" && metadata == window.start)
+				metadata = seq;
+		}
+		window.userBeforeWindow = window.userBeforeWindow || event.isConversationUser;
+		if (window.context.length && window.userBeforeWindow)
+			break;
+	}
+	return window;
+}
+
+version (unittest)
+{
+	import std.string : representation;
+	import ae.sys.data : Data;
+	import cydo.domain.tasks.model : Watermark;
+
+	private enum user = `{"type":"item/started","item_type":"user_message"}`;
+	private enum assistant = `{"type":"item/started","item_type":"text"}`;
+	private enum result = `{"type":"turn/result"}`;
+	private enum stop = `{"type":"turn/stop"}`;
+	private enum nestedStart = `{"type":"item/started","item_type":"text","parent_tool_use_id":"tool"}`;
+	private enum nestedStop = `{"type":"turn/stop","parent_tool_use_id":"tool"}`;
+	private enum initEvent = `{"type":"session/init"}`;
+	private enum metadata = `{"type":"session/metadata"}`;
+	private enum rawFrame = `{"type":"notice"}`;
+
+	private HistoryStore windowTestHistory(string[] events...)
+	{
+		HistoryStore history;
+		history.reset(Watermark.none());
+		foreach (event; events)
+		{
+			auto envelope = event == rawFrame ? event : `{"tid":1,"ts":42,"event":` ~ event ~ "}";
+			history.appendLive(Data(envelope.representation), null);
+		}
+		return history;
+	}
+}
+
+unittest
+{
+	auto empty = windowTestHistory();
+	assert(selectReplayWindow(empty, 1, 0) == ReplayWindow.init);
+	auto history = windowTestHistory(initEvent, user, assistant);
+	assert(selectReplayWindow(history, 0, 0) == ReplayWindow.init);
+	assert(selectReplayWindow(history, 3, 2) == ReplayWindow.init);
+	assert(selectReplayWindow(history, 4, 0) == ReplayWindow.init);
+}
+
+unittest
+{
+	auto history = windowTestHistory(user, assistant, assistant, stop, user, assistant);
+	assert(selectReplayWindow(history, 4, 0).start == 4);
+	assert(selectReplayWindow(history, 2, 0).start == 4);
+}
+
+unittest
+{
+	auto history = windowTestHistory(user, assistant, user, stop, assistant);
+	assert(selectReplayWindow(history, 3, 0).start == 4);
+}
+
+unittest
+{
+	// The nested stop cannot end the open top-level message. Once that
+	// message stops, the next nested start still cannot anchor a replay.
+	auto history = windowTestHistory(user, assistant, nestedStop, assistant, stop,
+		nestedStart, user, assistant, nestedStart);
+	assert(selectReplayWindow(history, 7, 0).start == 6);
+	// Counting the trailing nested entry puts the cut at the assistant start.
+	assert(selectReplayWindow(history, 2, 0).start == 7);
+}
+
+unittest
+{
+	auto history = windowTestHistory(user, stop, assistant, assistant, user, rawFrame);
+	assert(selectReplayWindow(history, 2, 0).start == 2);
+	auto noStart = windowTestHistory(initEvent, nestedStart, rawFrame);
+	assert(selectReplayWindow(noStart, 2, 0) == ReplayWindow.init);
+}
+
+unittest
+{
+	auto history = windowTestHistory(user, assistant, assistant, stop, user, assistant, stop);
+	assert(selectReplayWindow(history, 6, 4).start == 1);
+	assert(selectReplayWindow(history, 3, 4).start == 1);
+	assert(selectReplayWindow(history, 2, 4).start == 1);
+	assert(selectReplayWindow(history, 2, 1).start == 0);
+}
+
+unittest
+{
+	auto history = windowTestHistory(initEvent, metadata, initEvent, metadata, metadata,
+		user, metadata);
+	assert(selectReplayWindow(history, 2, 0).context == [2, 4]);
+	auto olderMetadata = windowTestHistory(initEvent, metadata, initEvent, user);
+	assert(selectReplayWindow(olderMetadata, 1, 0).context == [2]);
+	auto noInit = windowTestHistory(metadata, user);
+	assert(selectReplayWindow(noInit, 1, 0).context.length == 0);
+	assert(selectReplayWindow(history, 0, 0).context.length == 0);
+}
+
+unittest
+{
+	auto nonConversationUsers = [
+		`"is_meta":true`,
+		`"is_synthetic":true`,
+		`"is_sidechain":true`,
+		`"pending":true`,
+		`"parent_tool_use_id":"tool"`,
+	];
+	foreach (flag; nonConversationUsers)
+	{
+		auto flagged = user[0 .. $ - 1] ~ "," ~ flag ~ "}";
+		auto history = windowTestHistory(flagged, user);
+		assert(selectReplayWindow(history, 1, 0) == ReplayWindow(1, null, false), flag);
+	}
+	auto earlierUser = windowTestHistory(user, initEvent, metadata, user);
+	assert(selectReplayWindow(earlierUser, 1, 0) == ReplayWindow(3, [1, 2], true));
+}
+
+@("history windows can start after a turn result")
+unittest
+{
+	auto userOnly = windowTestHistory(user, result, user, assistant, result);
+	assert(selectReplayWindow(userOnly, 3, 0).start == 2);
+
+	auto openReply = windowTestHistory(user, assistant, result, user, assistant, result);
+	assert(selectReplayWindow(openReply, 3, 0).start == 3);
+	assert(selectReplayWindow(openReply, 4, 0).start == 3);
+	assert(selectReplayWindow(openReply, 1, 4).start == 3);
+}
+
+@("abandonment followed by a stop and root system events preserve replay cuts")
+unittest
+{
+	enum abandoned = `{"type":"item/abandoned","item_id":"old"}`;
+	enum notice = `{"type":"agent/notice","subject":"notice"}`;
+	enum diagnostic = `{"type":"cydo/task_diagnostic","subject":"diagnostic"}`;
+	enum stderr = `{"type":"process/stderr","text":"stderr"}`;
+	auto history = windowTestHistory(
+		user, assistant, abandoned, stop, notice, stderr, user, assistant,
+		diagnostic, stop);
+	assert(selectReplayWindow(history, 8, 0).start == 6);
+	assert(selectReplayWindow(history, 5, 0).start == 6);
+	assert(selectReplayWindow(history, 1, 7).start == 6);
+}
+
+@("a late Copilot nested completion preserves the open root replay row")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent;
+
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto history = windowTestHistory();
+	int lineNum;
+	void appendLine(string line)
+	{
+		foreach (event; replay.translateHistoryLine(line, ++lineNum))
+		{
+			auto envelope = `{"tid":1,"ts":42,"event":` ~ event.translated ~ "}";
+			history.appendLive(Data(envelope.representation), event.raw);
+		}
+	}
+
+	appendLine(`{"type":"tool.execution_start","id":"parent-start","data":{"toolCallId":"parent"}}`);
+	appendLine(`{"type":"tool.execution_start","id":"child-start","data":{"toolCallId":"child","parentToolCallId":"parent"}}`);
+	appendLine(`{"type":"assistant.turn_end","id":"turn-end","data":{}}`);
+	const rootStart = history.length;
+	appendLine(`{"type":"tool.execution_start","id":"root-start","data":{"toolCallId":"root"}}`);
+	appendLine(`{"type":"tool.execution_complete","id":"child-done","data":{"toolCallId":"child"}}`);
+	appendLine(`{"type":"user.message","id":"next-user","data":{"content":"Next prompt"}}`);
+
+	// A one-event budget puts the cut at the user message. A spurious root
+	// stop would make that message eligible, dropping the still-open tool.
+	assert(selectReplayWindow(history, 1, 0).start == rootStart);
+}
+
+@("a late Copilot root completion preserves the next open root replay row")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent;
+
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto history = windowTestHistory();
+	int lineNum;
+	void appendLine(string line)
+	{
+		foreach (event; replay.translateHistoryLine(line, ++lineNum))
+		{
+			auto envelope = `{"tid":1,"ts":42,"event":` ~ event.translated ~ "}";
+			history.appendLive(Data(envelope.representation), event.raw);
+		}
+	}
+
+	appendLine(`{"type":"tool.execution_start","id":"old-start","data":{"toolCallId":"old"}}`);
+	appendLine(`{"type":"assistant.turn_end","id":"turn-end","data":{}}`);
+	const rootStart = history.length;
+	appendLine(`{"type":"tool.execution_start","id":"next-start","data":{"toolCallId":"next"}}`);
+	appendLine(`{"type":"tool.execution_complete","id":"old-done","data":{"toolCallId":"old"}}`);
+	appendLine(`{"type":"tool.execution_start","id":"last-start","data":{"toolCallId":"last"}}`);
+
+	assert(selectReplayWindow(history, 1, 0).start == rootStart);
+}

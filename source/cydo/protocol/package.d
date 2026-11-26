@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 17;
+enum protocolRevision = 18;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -1188,6 +1188,8 @@ struct RequestHistory
 	string type = "request_history";
 	int tid = -1;
 	@JSONOptional string workspace;
+	@JSONOptional int max_events;
+	@JSONOptional int start_before;
 }
 
 struct SetDraftRequest
@@ -1284,7 +1286,7 @@ struct TaskHistoryBoundaryReplacedEnvelope
 /// Envelope for an unconfirmed user event broadcast.
 /// Browser `message` sends carry their required correlation UUID here.
 /// Harness sends have no browser correlation ID.
-struct UnconfirmedUserEventEnvelope
+@JSONPartial struct UnconfirmedUserEventEnvelope
 {
 	int tid;
 	@JSONName("unconfirmedUserEvent") JSONFragment unconfirmedUserEvent;

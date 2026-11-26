@@ -8,7 +8,7 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.json : toJson;
 
-import cydo.domain.tasks.model : HistoryOperationsMessage;
+import cydo.domain.tasks.model : HistoryOperationsMessage, HistoryReplayDelivery;
 import cydo.workflow.history.operations : HistoryOperations;
 
 class ClientHub
@@ -16,14 +16,21 @@ class ClientHub
 	private WebSocketAdapter[] clients;
 	/// Each subscription records the last history operations sent to that client.
 	/// INVARIANT: task history is authoritative; live delivery is only an
-	/// optimization for clients that have caught up. request_history synchronously
-	/// enqueues the replay through task_history_end, then marks the client
-	/// subscribed. Later live sends enqueue behind that replay on the same socket,
+	/// optimization for clients that have caught up. History requests for a task
+	/// are served in arrival order. Each replay enqueues through task_history_end
+	/// before marking the client subscribed. Later live sends enqueue behind that replay on the same socket,
 	/// so clients process the task_history_end boundary before later live
-	/// events regardless of link or browser speed. Every task_reload is a hard
-	/// history-lineage boundary: clients are unsubscribed and must re-subscribe via
-	/// request_history.
-	private Nullable!HistoryOperations[int][WebSocketAdapter] clientSubscriptions;
+	/// events regardless of link or browser speed. A subscribed client may
+	/// request a new bundle at any time, and each bundle replaces its task
+	/// state. Every task_reload is a hard history-lineage boundary: clients are
+	/// unsubscribed and must re-subscribe via request_history.
+	private struct Subscription
+	{
+		Nullable!HistoryOperations operations;
+		Nullable!HistoryReplayDelivery delivery;
+		bool active;
+	}
+	private Subscription[int][WebSocketAdapter] clientSubscriptions;
 
 	void add(WebSocketAdapter ws)
 	{
@@ -44,7 +51,31 @@ class ClientHub
 	void subscribe(WebSocketAdapter ws, int tid,
 		Nullable!HistoryOperations operations = Nullable!HistoryOperations.init)
 	{
-		clientSubscriptions.require(ws)[tid] = operations;
+		auto entry = &clientSubscriptions.require(ws).require(tid);
+		entry.operations = operations;
+		entry.active = true;
+	}
+
+	void recordHistoryDelivery(WebSocketAdapter ws, int tid, ulong generation, size_t length)
+	{
+		clientSubscriptions.require(ws).require(tid).delivery =
+			Nullable!HistoryReplayDelivery(HistoryReplayDelivery(generation, length));
+	}
+
+	Nullable!HistoryReplayDelivery lastHistoryDelivery(WebSocketAdapter ws, int tid)
+	{
+		if (auto subs = ws in clientSubscriptions)
+			if (auto entry = tid in *subs)
+				return entry.delivery;
+		return Nullable!HistoryReplayDelivery.init;
+	}
+
+	bool isSubscribed(WebSocketAdapter ws, int tid)
+	{
+		if (auto subs = ws in clientSubscriptions)
+			if (auto entry = tid in *subs)
+				return entry.active;
+		return false;
 	}
 
 	void sendHistoryOperations(int tid, HistoryOperations operations)
@@ -52,31 +83,37 @@ class ClientHub
 		Data payload;
 		foreach (ws; clients)
 			if (auto subs = ws in clientSubscriptions)
-				if (auto last = tid in *subs)
+				if (auto entry = tid in *subs)
 				{
-					if (!last.isNull && last.get == operations)
+					if (!entry.active || (!entry.operations.isNull && entry.operations.get == operations))
 						continue;
 					if (payload.length == 0)
 						payload = Data(toJson(HistoryOperationsMessage(
 							"history_operations", tid, operations)).representation);
-					*last = operations;
+					entry.operations = operations;
 					ws.send(payload);
 				}
 	}
 
 	void unsubscribeAll(int tid)
 	{
-		foreach (ws; clients)
-			if (auto subs = ws in clientSubscriptions)
-				(*subs).remove(tid);
+		foreach (ref subs; clientSubscriptions)
+			if (auto entry = tid in subs)
+				entry.active = false;
+	}
+
+	void forgetTask(int tid)
+	{
+		foreach (ref subs; clientSubscriptions)
+			subs.remove(tid);
 	}
 
 	void sendToSubscribed(int tid, Data payload)
 	{
 		foreach (ws; clients)
 			if (auto subs = ws in clientSubscriptions)
-				if (tid in *subs)
-					ws.send(payload);
+				if (auto entry = tid in *subs)
+					if (entry.active) ws.send(payload);
 	}
 
 	void sendToSubscribedExcept(int tid, WebSocketAdapter excludedWs, Data payload)
@@ -84,8 +121,17 @@ class ClientHub
 		foreach (ws; clients)
 			if (ws !is excludedWs)
 				if (auto subs = ws in clientSubscriptions)
-					if (tid in *subs)
-						ws.send(payload);
+					if (auto entry = tid in *subs)
+						if (entry.active) ws.send(payload);
+	}
+
+	void sendToSubscribedExcept(int tid, Data payload, scope WebSocketAdapter[] excluded)
+	{
+		import std.algorithm : canFind;
+
+		foreach (ws; clients)
+			if (!excluded.canFind(ws) && isSubscribed(ws, tid))
+				ws.send(payload);
 	}
 
 	/// Send to one specific client, if it is still connected.
@@ -121,8 +167,8 @@ class ClientHub
 	{
 		foreach (ws; clients)
 			if (auto subs = ws in clientSubscriptions)
-				if (tid in *subs)
-					return true;
+				if (auto entry = tid in *subs)
+					if (entry.active) return true;
 		return false;
 	}
 }

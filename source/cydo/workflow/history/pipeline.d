@@ -4,7 +4,7 @@ version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import std.algorithm : canFind, countUntil, startsWith;
+import std.algorithm : canFind, startsWith;
 import std.file : append, exists, mkdirRecurse, read;
 import std.format : format;
 import std.logger : infof, tracef, warningf;
@@ -32,7 +32,7 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, QueueOperationProbe, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, QueueOperationProbe, HistoryReplayDelivery, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
 	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, parseQueueOperation, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
@@ -41,6 +41,7 @@ import cydo.workflow.history.native_history : HistoryAccess,
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
 import cydo.workflow.history.operations : HistoryBoundaryEvent, HistoryOperations;
+import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
 
 package(cydo):
 
@@ -72,7 +73,11 @@ struct HistoryEventPipelineHost
 	bool delegate(int tid) latchClaudeHistoryRejection;
 	void delegate(int tid, Data data) sendToSubscribed;
 	void delegate(WebSocketAdapter origin, int tid, Data data, bool publishLive) sendBrowserSubmissionReceipt;
+	bool delegate(WebSocketAdapter ws, int tid) isSubscribed;
+	void delegate(int tid, Data data, scope WebSocketAdapter[] excluded) sendBufferedHistory;
 	void delegate(WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations) subscribe;
+	Nullable!HistoryReplayDelivery delegate(WebSocketAdapter ws, int tid) lastHistoryDelivery;
+	void delegate(WebSocketAdapter ws, int tid, ulong generation, size_t length) recordHistoryDelivery;
 	HistoryOperations delegate(int tid, Agent agent) historyOperations;
 	void delegate(int tid) broadcastHistoryOperations;
 	void delegate(int tid, size_t seq, string event, string raw, int sourceLine,
@@ -126,13 +131,33 @@ class HistoryEventPipeline
 		HistoryAccess access;
 	}
 
+	private struct BufferedFrame
+	{
+		size_t seq;
+		Data data;
+	}
+
+	private static final class HistoryReply
+	{
+		WebSocketAdapter requester;
+		BufferedFrame[] buffered;
+
+		this(WebSocketAdapter requester) { this.requester = requester; }
+
+		void publishOmitted(ReplayWindow window = ReplayWindow.init, size_t length = 0)
+		{
+			foreach (ref frame; buffered)
+				if (frame.seq >= length || (frame.seq < window.start && !window.context.canFind(frame.seq)))
+					requester.send(frame.data);
+		}
+	}
+
 	private struct PendingHistory
 	{
 		HistoryLoaded continuation;
 		ResolveHistoryPreview resolvePreview;
 		bool requiresLoad = true;
-		WebSocketAdapter requester;
-		Data[] postponed;
+		HistoryReply reply;
 		void delegate(string message) fail;
 	}
 
@@ -140,6 +165,7 @@ class HistoryEventPipeline
 	{
 		PendingHistory[] pending;
 		WebSocketAdapter[string] bufferedOrigins;
+		bool completingDriverLoad;
 		bool draining;
 	}
 
@@ -241,7 +267,7 @@ class HistoryEventPipeline
 	}
 
 	private void enqueueHistory(int tid, HistoryLoaded dg, ResolveHistoryPreview resolvePreview = null,
-		WebSocketAdapter requester = null, void delegate(string) fail = null)
+		HistoryReply reply = null, void delegate(string) fail = null)
 	{
 		auto td = host_.getTask(tid);
 		auto existing = tid in historyQueues_;
@@ -259,7 +285,7 @@ class HistoryEventPipeline
 					onNextTick(socketManager, () { drainHistoryQueue(tid, queue); });
 			};
 		}
-		queue.pending ~= PendingHistory(dg, resolvePreview, true, requester, null, fail);
+		queue.pending ~= PendingHistory(dg, resolvePreview, true, reply, fail);
 		drainHistoryQueue(tid, queue);
 	}
 
@@ -273,7 +299,7 @@ class HistoryEventPipeline
 
 	private void drainHistoryQueue(int tid, HistoryQueue queue, Exception loadFailure = null)
 	{
-		if (queue.draining || queue.pending.length == 0)
+		if (queue.draining || queue.completingDriverLoad || queue.pending.length == 0)
 			return;
 		queue.draining = true;
 		scope (exit)
@@ -304,7 +330,7 @@ class HistoryEventPipeline
 				{
 					auto receipts = td.history.takeBufferedReceipts();
 					if (receipts.length > 0)
-						publishBufferedReceipts(tid, td, queue, receipts);
+						publishBufferedHistory(tid, td, queue, receipts);
 				}
 				Nullable!HistoryAccess preview;
 				if (next.requiresLoad && td !is null)
@@ -318,8 +344,8 @@ class HistoryEventPipeline
 						preview = next.resolvePreview(*td);
 						if (preview.isNull)
 						{
-							foreach (receipt; queue.pending[0].postponed)
-								host_.sendBrowserSubmissionReceipt(next.requester, tid, receipt, false);
+							if (next.reply.requester.state == ConnectionState.connected)
+								next.reply.publishOmitted();
 							queue.pending = queue.pending[1 .. $];
 							continue;
 						}
@@ -340,19 +366,11 @@ class HistoryEventPipeline
 				}
 
 				next.continuation();
-				if (!next.requiresLoad && next.requester.state == ConnectionState.connected)
-					foreach (receipt; queue.pending[0].postponed)
-						host_.sendBrowserSubmissionReceipt(next.requester, tid, receipt, false);
 			}
 			catch (Exception failure)
 			{
 				if (next.fail !is null)
-				{
 					next.fail(failure.msg);
-					if (next.requester.state == ConnectionState.connected)
-						foreach (receipt; queue.pending[0].postponed)
-							host_.sendBrowserSubmissionReceipt(next.requester, tid, receipt, false);
-				}
 				else if (continuationFailure is null)
 					continuationFailure = failure;
 			}
@@ -422,6 +440,7 @@ class HistoryEventPipeline
 				value = DriverHistory.init;
 				failure = error;
 			}
+			const bufferedStart = loaded.history.length;
 			import std.algorithm.mutation : move;
 			td.history.completeDriverLoad(load.generation, move(loaded), value.mode,
 				prefixHasInit
@@ -429,7 +448,8 @@ class HistoryEventPipeline
 					: null);
 			try
 			{
-				publishBufferedReceipts(tid, td, queue, td.history.takeBufferedReceipts());
+				queue.completingDriverLoad = true;
+				scope(exit) queue.completingDriverLoad = false;
 				if (failure !is null)
 				{
 					auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -445,30 +465,57 @@ class HistoryEventPipeline
 			{
 				publicationFailure = error;
 			}
+			assert(td.history.generation == load.generation,
+				"Driver load completion callbacks must not reset history");
+			try
+			{
+				import std.range : iota;
+				td.history.takeBufferedReceipts();
+				publishBufferedHistory(tid, td, queue, iota(bufferedStart, td.history.length));
+			}
+			catch (Exception error)
+			{
+				if (publicationFailure is null)
+					publicationFailure = error;
+			}
 		}
 		drainHistoryQueue(tid, queue, publicationFailure);
 	}
 
-	private void publishBufferedReceipts(int tid, TaskData* task, HistoryQueue queue, size_t[] sequences)
+	private void publishBufferedHistory(Sequences)(int tid, TaskData* task, HistoryQueue queue, Sequences sequences)
 	{
-		if (queue.bufferedOrigins.length == 0)
-			return;
-		// The driver prefix determines the sequence of each buffered receipt.
+		HistoryReply[WebSocketAdapter] replies;
+		foreach (ref pending; queue.pending)
+			if (pending.reply !is null && pending.reply.requester !in replies)
+				replies[pending.reply.requester] = pending.reply;
+		auto excluded = replies.keys;
+		bool[WebSocketAdapter] subscribed;
+		if (host_.isSubscribed !is null)
+			foreach (socket; excluded)
+				if (host_.isSubscribed(socket, tid))
+					subscribed[socket] = true;
 		foreach (seq; sequences)
 		{
-			auto stored = task.history[seq];
-			if (!readHistoryEnvelope(stored).isUnconfirmed)
-				continue;
-			auto raw = cast(string) stored.toGC();
-			auto receipt = jsonParse!UnconfirmedUserEventEnvelope(raw);
-			auto origin = receipt.browser_nonce in queue.bufferedOrigins;
-			if (origin is null)
-				continue;
-			auto index = queue.pending.countUntil!(entry => entry.requester is *origin);
-			if (index < 0)
-				host_.sendBrowserSubmissionReceipt(*origin, tid, Data(raw), false);
-			else
-				queue.pending[index].postponed ~= Data(raw);
+			auto stored = task.history.replayFrameAt(seq);
+			auto view = readHistoryEnvelope(stored);
+			auto frame = indexedHistoryFrame(tid, seq, stored, false);
+			WebSocketAdapter origin;
+			if (view.isUnconfirmed)
+			{
+				auto receipt = jsonParse!UnconfirmedUserEventEnvelope(cast(string) stored.toGC());
+				origin = queue.bufferedOrigins.get(receipt.browser_nonce, null);
+			}
+			foreach (socket, reply; replies)
+				if (socket is origin || socket in subscribed)
+					reply.buffered ~= BufferedFrame(seq, frame);
+			if (origin !is null && origin !in replies)
+			{
+				host_.sendBrowserSubmissionReceipt(origin, tid, frame, false);
+				if (host_.sendBufferedHistory !is null)
+					host_.sendBufferedHistory(tid, frame, excluded ~ origin);
+			}
+			else if (host_.sendBufferedHistory !is null)
+				host_.sendBufferedHistory(tid, frame, excluded);
 		}
 		queue.bufferedOrigins = null;
 	}
@@ -875,16 +922,32 @@ class HistoryEventPipeline
 	}
 
 	void handleRequestHistory(WebSocketAdapter ws, int tid,
+		size_t maxEvents = 0, size_t startBefore = 0,
 		ResolveHistoryPreview resolvePreview = null)
 	{
+		auto td = tid >= 0 ? host_.getTask(tid) : null;
+		if (td is null)
+		{
+			rejectHistoryRequest(ws, tid, "Task history is unavailable");
+			return;
+		}
+		const generation = td.history.generation;
+		const delivery = host_.lastHistoryDelivery is null
+			? Nullable!HistoryReplayDelivery.init : host_.lastHistoryDelivery(ws, tid);
+		const olderDelivery = !delivery.isNull && delivery.get.generation != generation;
+		const constraint = olderDelivery && startBefore <= delivery.get.length ? 0 : startBefore;
+		auto reply = new HistoryReply(ws);
+		const expireOnReset = !delivery.isNull && !olderDelivery
+			&& td.history.isLoaded && startBefore <= td.history.length;
 		bool terminal;
 		enqueueHistory(tid, () {
 			if (ws.state == ConnectionState.connected)
-				sendHistory(ws, tid, terminal);
-		}, resolvePreview, ws, (string message) {
+				sendHistory(reply, tid, maxEvents, constraint, generation, expireOnReset, terminal);
+		}, resolvePreview, reply, (string message) {
 			if (!terminal && ws.state == ConnectionState.connected)
 			{
 				sendHistoryRequestError(ws, tid, message);
+				reply.publishOmitted();
 			}
 			else if (terminal)
 				warningf("Post-replay history publication failed for task %d: %s", tid, message);
@@ -893,15 +956,19 @@ class HistoryEventPipeline
 
 	void rejectHistoryRequest(WebSocketAdapter ws, int tid, string message)
 	{
+		auto reply = new HistoryReply(ws);
 		void sendError()
 		{
 			if (ws.state == ConnectionState.connected)
+			{
 				sendHistoryRequestError(ws, tid, message);
+				reply.publishOmitted();
+			}
 		}
 
 		if (auto queue = tid in historyQueues_)
 		{
-			(*queue).pending ~= PendingHistory(&sendError, null, false, ws);
+			(*queue).pending ~= PendingHistory(&sendError, null, false, reply);
 			drainHistoryQueue(tid, *queue);
 		}
 		else
@@ -913,30 +980,70 @@ class HistoryEventPipeline
 		ws.send(Data(toJson(ErrorMessage("error", message, tid, "request_history")).representation));
 	}
 
-	private void sendHistory(WebSocketAdapter ws, int tid, ref bool terminal)
+	private Data indexedHistoryFrame(int tid, size_t seq, Data stored, bool replay)
 	{
+		import std.conv : to;
+
+		auto view = readHistoryEnvelope(stored);
+		if (view.isUnconfirmed)
+		{
+			auto raw = cast(string) stored.toGC();
+			return Data((raw[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string ~ "}").representation);
+		}
+		auto event = replay ? host_.normalizeKnownSystemMessageMeta(view.event, tid) : view.event;
+		return Data(toJson(TaskEventSeqEnvelope(tid, cast(int) seq, view.ts,
+			JSONFragment(event))).representation);
+	}
+
+	private void sendHistory(HistoryReply reply, int tid, size_t maxEvents,
+		size_t startBefore, ulong generation, bool expireOnReset, ref bool terminal)
+	{
+		auto ws = reply.requester;
 		auto td = host_.getTask(tid);
 		if (td is null)
 		{
 			terminal = true;
 			sendHistoryRequestError(ws, tid, "Task history is unavailable");
+			reply.publishOmitted();
 			return;
 		}
 
+		// A queued expansion belongs to the lineage at enqueue time.
+		const constraint = expireOnReset && generation != td.history.generation ? 0 : startBefore;
+		const len = td.history.length;
+		if (constraint > len)
+		{
+			terminal = true;
+			sendHistoryRequestError(ws, tid, "History start_before exceeds history length");
+			reply.publishOmitted();
+			return;
+		}
+
+		import std.datetime.stopwatch : StopWatch;
+		StopWatch selection;
+		selection.start();
+		auto window = selectReplayWindow(td.history, maxEvents, constraint);
+		selection.stop();
+
+		const frames = window.context.length + len - window.start;
 		Data[] replay;
 
-		foreach (i, ref msg; td.history)
+		size_t bytesSent;
+		void sendFrame(size_t i)
 		{
-			auto view = readHistoryEnvelope(msg);
-			if (view.isUnconfirmed)
-			{
-				replay ~= Data((cast(string) msg.toGC()).representation);
-				continue;
-			}
-			auto normalized = host_.normalizeKnownSystemMessageMeta(view.event, tid);
-			replay ~= Data(toJson(TaskEventSeqEnvelope(tid, cast(int) i, view.ts,
-				JSONFragment(normalized))).representation);
+			auto outgoing = indexedHistoryFrame(tid, i, td.history.replayFrameAt(i), true);
+			replay ~= outgoing;
+			bytesSent += outgoing.length;
 		}
+		foreach (i; window.context)
+			sendFrame(i);
+		foreach (i; window.start .. len)
+			sendFrame(i);
+
+		infof("Replayed history for task %d (start %d/%d, %d context, %d frames, %d bytes, %d ms selection)",
+			tid, window.start, len, window.context.length, frames, bytesSent,
+			selection.peek.total!"msecs");
+
 		Nullable!HistoryOperations operations;
 		auto resolution = host_.resolveTaskHistory(tid);
 		if (resolution.kind == TaskHistoryResolutionKind.access)
@@ -948,12 +1055,16 @@ class HistoryEventPipeline
 
 		// Prepare the full reply before opening the replay on the wire.
 		ws.send(Data(toJson(TaskHistoryStartMessage("task_history_start", tid,
-			cast(int) td.history.length)).representation));
+			cast(int) frames, cast(int) window.start, cast(int) len,
+			window.userBeforeWindow)).representation));
 		foreach (frame; replay)
 			ws.send(frame);
 		ws.send(Data(toJson(TaskHistoryEndMessage("task_history_end", tid)).representation));
 		terminal = true;
+		reply.publishOmitted(window, len);
 		host_.sendReplaySupplementalState(ws, tid);
+		if (host_.recordHistoryDelivery !is null)
+			host_.recordHistoryDelivery(ws, tid, td.history.generation, len);
 		host_.subscribe(ws, tid, operations);
 		host_.onHistorySubscribed(tid);
 	}
@@ -991,15 +1102,20 @@ class HistoryEventPipeline
 		if (nativeUuid.length > 0)
 			td.publishNativeSubmissionReceipt(nativeUuid, td.history.generation);
 		auto seq = td.history.appendLive(data, null, agentAcked || origin !is null);
-		if (seq != cast(size_t) -1)
+		auto queue = tid in historyQueues_;
+		if (seq == cast(size_t) -1 || (queue !is null && (*queue).completingDriverLoad))
 		{
 			if (origin !is null)
-				host_.sendBrowserSubmissionReceipt(origin, tid, data, true);
-			else
-				host_.sendToSubscribed(tid, data);
+				(*queue).bufferedOrigins[browserNonce] = origin;
 		}
-		else if (origin !is null)
-			historyQueues_[tid].bufferedOrigins[browserNonce] = origin;
+		else
+		{
+			auto frame = indexedHistoryFrame(tid, seq, data, false);
+			if (origin !is null)
+				host_.sendBrowserSubmissionReceipt(origin, tid, frame, true);
+			else
+				host_.sendToSubscribed(tid, frame);
+		}
 		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
 	}
 
@@ -1085,9 +1201,11 @@ class HistoryEventPipeline
 				td.history.contextOrder.notePublished(event.uuid);
 			if (!merged)
 				registerVisibleTurnAnchor(td, seq, event, ev.raw);
-			host_.sendToSubscribed(tid, Data(
-				toJson(TaskEventSeqEnvelope(tid, cast(int) seq, ev.ts.stdTime,
-					JSONFragment(ev.translated))).representation));
+			auto queue = tid in historyQueues_;
+			if (queue is null || !(*queue).completingDriverLoad)
+				host_.sendToSubscribed(tid, Data(
+					toJson(TaskEventSeqEnvelope(tid, cast(int) seq, ev.ts.stdTime,
+						JSONFragment(ev.translated))).representation));
 			if (!merged && host_.noteLiveBoundaryCandidate !is null)
 				host_.noteLiveBoundaryCandidate(tid, seq, ev.translated, ev.raw, ev.sourceLine,
 					localUserProvenance);
@@ -1990,6 +2108,118 @@ version (unittest) package(cydo) class StubWebSocketAdapter : WebSocketAdapter
 
 unittest
 {
+	import std.file : remove, tempDir, write;
+	import std.path : buildPath;
+	import ae.net.asockets : DisconnectType;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.web.client_hub : ClientHub;
+
+	enum tid = 74;
+	enum rawFrame = `{"tid":74, "unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"}}`;
+	enum supplemental = `{"type":"session/status","tid":74}`;
+	enum live = `{"type":"live-test","tid":74}`;
+	auto td = TaskData(tid, "local", tempDir());
+	td.history.reset(Watermark.none());
+	auto events = [
+		`{"type":"session/init"}`,
+		`{"type":"session/metadata"}`,
+		`{"type":"process/stderr","text":"before the first message"}`,
+		`{"type":"item/started","item_type":"user_message","text":"earlier"}`,
+		`{"type":"item/started","item_type":"text"}`,
+		`{"type":"turn/stop"}`,
+		`{"type":"item/started","item_type":"user_message","text":"latest"}`,
+		`{"type":"item/started","item_type":"text"}`,
+	];
+	string[] frames;
+	foreach (seq, event; events)
+	{
+		long ts = 100 + seq;
+		auto stored = toJson(TaskEventEnvelope(tid, ts, JSONFragment(event)));
+		td.history.appendLive(Data(stored.representation), null);
+		frames ~= toJson(TaskEventSeqEnvelope(tid, cast(int) seq, ts, JSONFragment(event)));
+	}
+	td.history.appendLive(Data(rawFrame.representation), null);
+	frames ~= `{"tid":74, "unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"},"seq":8}`;
+
+	auto path = buildPath(tempDir(), "cydo-window-" ~ randomUUID().toString() ~ ".jsonl");
+	write(path, "");
+	scope(exit) remove(path);
+	auto agent = new ClaudeCodeAgent();
+	auto resolution = TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, tempDir()), "session", path));
+	auto operations = HistoryOperations.init;
+	auto operationsFrame = toJson(HistoryOperationsMessage("history_operations", tid, operations));
+	auto endFrame = toJson(TaskHistoryEndMessage("task_history_end", tid));
+
+	auto ws = new StubWebSocketAdapter();
+	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto hub = new ClientHub();
+	hub.add(ws);
+
+	size_t subscribeCalls;
+	HistoryEventPipelineHost host;
+	host.getTask = (int t) => t == tid ? &td : null;
+	host.resolveTaskHistory = (int t) => resolution;
+	host.normalizeKnownSystemMessageMeta = (string event, int t) => event;
+	host.historyOperations = (int t, Agent a) => operations;
+	host.sendReplaySupplementalState = (WebSocketAdapter socket, int t) {
+		assert(ws.sent[$ - 1] == endFrame);
+		socket.send(Data(supplemental.representation));
+	};
+	host.subscribe = (WebSocketAdapter socket, int t, Nullable!HistoryOperations sentOperations) {
+		assert(ws.sent[$ - 2 .. $] == [endFrame, supplemental]);
+		assert(sentOperations.get == operations);
+		++subscribeCalls;
+		hub.subscribe(socket, t, sentOperations);
+	};
+	host.lastHistoryDelivery = &hub.lastHistoryDelivery;
+	host.recordHistoryDelivery = &hub.recordHistoryDelivery;
+	host.onHistorySubscribed = (int t) {
+		hub.sendToSubscribed(t, Data(live.representation));
+	};
+
+	auto pipeline = new HistoryEventPipeline(host);
+	void assertBundle(int start, bool earlierUser, string[] expectedFrames)
+	{
+		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+		assert(header.type == "task_history_start" && header.tid == tid);
+		assert(header.total == expectedFrames.length);
+		assert(header.window_start == start && header.history_length == frames.length);
+		assert(header.user_before_window == earlierUser);
+		assert(ws.sent[1 .. $] == expectedFrames ~ [operationsFrame, endFrame, supplemental, live]);
+		ws.sent = null;
+	}
+
+	pipeline.handleRequestHistory(ws, tid, 3);
+	assertBundle(6, true, frames[0 .. 2] ~ frames[6 .. $]);
+	assert(subscribeCalls == 1 && hub.hasSubscribers(tid));
+
+	pipeline.handleRequestHistory(ws, tid, 6, 6);
+	assertBundle(3, false, frames[0 .. 2] ~ frames[3 .. $]);
+	assert(subscribeCalls == 2 && hub.hasSubscribers(tid));
+
+	// An omitted budget replays the whole history with its stored indices.
+	pipeline.handleRequestHistory(ws, tid);
+	assertBundle(0, false, frames);
+
+	// Load more was sent for the old nine-entry lineage. The replay now
+	// runs against the shorter store installed by task_reload.
+	td.history.reset(Watermark.none());
+	hub.unsubscribeAll(tid);
+	frames = frames[0 .. 4];
+	foreach (seq, event; events[0 .. 4])
+	{
+		auto stored = toJson(TaskEventEnvelope(tid, 100 + seq, JSONFragment(event)));
+		td.history.appendLive(Data(stored.representation), null);
+	}
+	pipeline.handleRequestHistory(ws, tid, 1, 6);
+	assertBundle(3, false, frames[0 .. 2] ~ frames[3 .. $]);
+	assert(subscribeCalls == 4);
+}
+
+unittest
+{
 	import ae.net.asockets : DisconnectType;
 	import ae.utils.json : JSONFragment, jsonParse, toJson;
 	import cydo.domain.tasks.model : Watermark;
@@ -2603,6 +2833,7 @@ unittest
 {
 	import ae.net.asockets : DisconnectType;
 	import std.algorithm : countUntil;
+	import std.json : parseJSON;
 
 	foreach (queuedOrigin; [false, true])
 	foreach (replacement; [Watermark.driverServed(), Watermark.none(), Watermark.unreadable()])
@@ -2657,6 +2888,7 @@ unittest
 			if (frame.canFind("unconfirmedUserEvent"))
 			{
 				auto receipt = jsonParse!UnconfirmedUserEventEnvelope(frame);
+				assert(parseJSON(frame)["seq"].integer == 0);
 				assert(receipt.agent_acked && receipt.browser_nonce == nonce);
 				++received;
 			}
@@ -2690,50 +2922,64 @@ unittest
 	assert(jsonParse!UnconfirmedUserEventEnvelope(origin.sent[0]).agent_acked);
 }
 
-@("An agent-acknowledged submission waits for its origin's pending history replay")
+@("A buffered acknowledgement is replayed or sent once after a window error")
 unittest
 {
 	import std.json : parseJSON;
 	import ae.net.asockets : DisconnectType;
 
-	auto fixture = new DriverHistoryPipelineFixture;
-	auto pipeline = fixture.pipeline;
-	enum tid = DriverHistoryPipelineFixture.tid;
-	auto origin = new StubWebSocketAdapter;
-	scope(exit) origin.disconnect("test complete", DisconnectType.requested);
-	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
-	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
-	pipeline.host_.onHistorySubscribed = (int) {};
-	pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
-		ws.send(data);
-	};
-
-	pipeline.handleRequestHistory(origin, tid);
-	assert(fixture.reads.length == 1 && fixture.task.history.isLoading);
-	enum nonce = "00000000-0000-4000-8000-000000000001";
-	pipeline.appendUnconfirmedUserMessage(tid, [ContentBlock("text", "prompt")],
-		null, null, nonce, null, nonce, true, origin);
-	drainNextTicks();
-	assert(origin.sent.length == 0, "Receipt arrived before history replay");
-
-	fixture.reads[0].fulfill(DriverHistory.init);
-	drainNextTicks();
-	assert(origin.sent.length >= 3, "Replay must include both boundaries and the receipt");
-	assert(jsonParse!TaskHistoryStartMessage(origin.sent[0]).type == "task_history_start");
-	assert(jsonParse!TaskHistoryEndMessage(origin.sent[$ - 1]).type == "task_history_end");
-	size_t receipts;
-	foreach (frame; origin.sent[1 .. $ - 1])
+	foreach (invalidBound; [false, true])
+	foreach (readFails; [false, true])
 	{
-		if ("unconfirmedUserEvent" !in parseJSON(frame))
-			continue;
-		++receipts;
-		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(frame);
-		assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
-		assert(fixture.task.history.length == 1
-			&& cast(string) fixture.task.history[0].toGC() == frame);
+		auto fixture = new DriverHistoryPipelineFixture;
+		auto pipeline = fixture.pipeline;
+		enum tid = DriverHistoryPipelineFixture.tid;
+		auto origin = new StubWebSocketAdapter;
+		scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+		pipeline.host_.onHistorySubscribed = (int) {};
+		pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
+			ws.send(data);
+		};
+
+		pipeline.handleRequestHistory(origin, tid, 1, invalidBound ? 100 : 0);
+		assert(fixture.reads.length == 1 && fixture.task.history.isLoading);
+		enum nonce = "00000000-0000-4000-8000-000000000001";
+		pipeline.appendUnconfirmedUserMessage(tid, [ContentBlock("text", "prompt")],
+			null, null, nonce, null, nonce, true, origin);
+		drainNextTicks();
+		assert(origin.sent.length == 0, "Receipt arrived before history replay");
+
+		if (readFails)
+			fixture.reads[0].reject(new Exception("driver read failed"));
+		else
+			fixture.reads[0].fulfill(DriverHistory.init);
+		drainNextTicks();
+		if (invalidBound)
+		{
+			assert(origin.sent.length == 2);
+			assert(jsonParse!ErrorMessage(origin.sent[0]).operation == "request_history");
+		}
+		else
+		{
+			assert(origin.sent.length >= 3);
+			assert(jsonParse!TaskHistoryStartMessage(origin.sent[0]).type == "task_history_start");
+			assert(jsonParse!TaskHistoryEndMessage(origin.sent[$ - 1]).type == "task_history_end");
+		}
+		size_t receipts;
+		foreach (frame; origin.sent[1 .. $])
+		{
+			if ("unconfirmedUserEvent" !in parseJSON(frame))
+				continue;
+			++receipts;
+			auto receipt = jsonParse!UnconfirmedUserEventEnvelope(frame);
+			assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
+			assert(fixture.task.history.length == 1 && parseJSON(frame)["seq"].integer == 0);
+		}
+		assert(receipts == 1);
 	}
-	assert(receipts == 1);
 }
 
 // Resume provides an init even when the driver read cannot supply one.
@@ -2843,19 +3089,11 @@ unittest
 		if (status == "completed")
 			resumed = resumed[1 .. $];
 		auto expectedReplay = resumeBeforeLoad ? prefix ~ resumed : prefix;
-		string[] expectedBroadcasts;
 		if (status == "inProgress")
-		{
 			expectedReplay ~= "cydo/task_diagnostic";
-			expectedBroadcasts ~= "cydo/task_diagnostic";
-			// Start precedes the replay events, so the final event's frame
-			// index equals the number of replay events.
-			assert(fixture.sent[0] == replayFrames[expectedReplay.length]);
-		}
 		auto expectedLive = resumeBeforeLoad ? [] : resumed;
-		expectedBroadcasts ~= expectedLive;
 		assert(replay == expectedReplay, format("%s", replay));
-		assert(broadcastTypes == expectedBroadcasts, format("%s", broadcastTypes));
+		assert(broadcastTypes == expectedLive, format("%s", broadcastTypes));
 		assert(types(ws.sent[replayFrames.length .. $]) == expectedLive);
 		assert(fixture.task.history.rawAt(status == "inProgress" && !resumeBeforeLoad ? 1 : 0) ==
 			(status == "completed" ? toJson(thread) : "resume raw"));
@@ -3008,12 +3246,74 @@ unittest
 	drainNextTicks();
 	assert(ws.sent.length == 4);
 	assert(jsonParse!TaskHistoryStartMessage(ws.sent[0]).total == 1);
-	assert(ws.sent[$ - 1].canFind(`"type":"task_history_end"`));
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 
 	fixture.reads[0].fulfill(DriverHistory(
 		[TranslatedEvent(`{"type":"turn/stop"}`, "stale")], 1));
 	drainNextTicks();
 	assert(ws.sent.length == 4 && fixture.task.history.rawAt(0) == "fresh");
+}
+
+@("expansions queued before reset or received before re-subscription drop the old cut")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.protocol : TaskReloadMessage, TaskReloadReason;
+	import cydo.web.client_hub : ClientHub;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto ws = new StubWebSocketAdapter;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	auto hub = new ClientHub;
+	hub.add(ws);
+	int subscriptions;
+	fixture.pipeline.host_.subscribe = (WebSocketAdapter socket, int tid, Nullable!HistoryOperations operations) {
+		hub.subscribe(socket, tid, operations);
+		subscriptions++;
+	};
+	fixture.pipeline.host_.lastHistoryDelivery = &hub.lastHistoryDelivery;
+	fixture.pipeline.host_.recordHistoryDelivery = &hub.recordHistoryDelivery;
+	fixture.pipeline.host_.onHistorySubscribed = (int) {
+		if (subscriptions != 1)
+			return;
+		assert(hub.isSubscribed(ws, fixture.tid));
+		fixture.pipeline.handleRequestHistory(ws, fixture.tid);
+		fixture.pipeline.handleRequestHistory(ws, fixture.tid, 40, 80);
+		fixture.task.history.reset(Watermark.driverServed());
+		hub.unsubscribeAll(fixture.tid);
+		hub.broadcast(toJson(TaskReloadMessage(tid: fixture.tid, reason: TaskReloadReason.exit)));
+	};
+	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
+
+	auto oldEvents = new TranslatedEvent[140];
+	oldEvents[] = TranslatedEvent(`{"type":"item/started","item_type":"user_message"}`, "old");
+	fixture.reads[0].fulfill(DriverHistory(oldEvents, 1));
+	drainNextTicks();
+	assert(fixture.reads.length == 2 && subscriptions == 1 && !hub.isSubscribed(ws, fixture.tid));
+	// This request was still on the wire when the store was reset.
+	fixture.pipeline.handleRequestHistory(ws, fixture.tid, 40, 80);
+	auto newEvents = new TranslatedEvent[140];
+	newEvents[] = TranslatedEvent(`{"type":"item/started","item_type":"user_message"}`, "new");
+	fixture.reads[1].fulfill(DriverHistory(newEvents, 1));
+	drainNextTicks();
+	assert(subscriptions == 4 && hub.isSubscribed(ws, fixture.tid));
+	fixture.pipeline.handleRequestHistory(ws, fixture.tid, 40, 80);
+
+	@JSONPartial static struct FrameType { @JSONOptional string type; }
+	int[] starts;
+	int[] totals;
+	foreach (payload; ws.sent)
+		if (jsonParse!FrameType(payload).type == "task_history_start")
+		{
+			auto header = jsonParse!TaskHistoryStartMessage(payload);
+			starts ~= header.window_start;
+			totals ~= header.total;
+		}
+	assert(starts == [0, 0, 100, 100, 79], format("Replay windows arrived in order %s", starts));
+	assert(totals == [140, 140, 40, 40, 61]);
 }
 
 // A continuation that resets the store leaves the next one waiting for the
@@ -3487,10 +3787,11 @@ version (unittest) private DriverHistoryPipelineFixture loadedReplayFixture()
 	return fixture;
 }
 
-@("History replay sends an unconfirmed user envelope verbatim")
+@("History replay adds the stored sequence to an unconfirmed user envelope")
 unittest
 {
 	import ae.net.asockets : DisconnectType;
+	import std.json : parseJSON;
 
 	auto fixture = loadedReplayFixture();
 	auto ws = new StubWebSocketAdapter;
@@ -3500,10 +3801,13 @@ unittest
 	auto envelope = fixture.task.history.lastEventContents().idup;
 
 	bool terminal;
-	fixture.pipeline.sendHistory(ws, fixture.tid, terminal);
+	fixture.pipeline.sendHistory(new HistoryEventPipeline.HistoryReply(ws), fixture.tid, 0, 0, fixture.task.history.generation, false, terminal);
 
 	assert(ws.sent.length == 3);
-	assert(ws.sent[1] == envelope);
+	auto indexed = parseJSON(ws.sent[1]);
+	assert(indexed["seq"].integer == 0);
+	indexed.object.remove("seq");
+	assert(indexed == parseJSON(envelope));
 }
 
 @("History replay rejects an envelope without either event key")
@@ -3519,7 +3823,7 @@ unittest
 	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
 
 	bool terminal;
-	assertThrown!AssertError(fixture.pipeline.sendHistory(ws, fixture.tid, terminal));
+	assertThrown!AssertError(fixture.pipeline.sendHistory(new HistoryEventPipeline.HistoryReply(ws), fixture.tid, 0, 0, fixture.task.history.generation, false, terminal));
 }
 
 @("Merging a streaming delta rejects an envelope without either event key")
@@ -4138,7 +4442,7 @@ JSONL");
 @("Claude history confirms the native UUID of the queued delivery")
 unittest
 {
-	import std.algorithm : any, canFind, startsWith;
+	import std.algorithm : canFind, startsWith;
 	import std.array : join;
 	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;

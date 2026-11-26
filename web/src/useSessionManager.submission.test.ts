@@ -6356,6 +6356,9 @@ describe("submission acknowledgement routing", () => {
         type: "task_history_start",
         tid: 71,
         total: count,
+        window_start: 0,
+        history_length: count,
+        user_before_window: false,
       });
       await flushAnimationFrames();
       const start = manager!.getByTid(71)!;
@@ -8002,6 +8005,9 @@ describe("submission acknowledgement routing", () => {
         type: "task_history_start",
         tid: 71,
         total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
       });
       const event = {
         type: "item/started",
