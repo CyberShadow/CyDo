@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
-import { TaskTypeIcon, hasTaskTypeIcon } from "./TaskTypeIcon";
+import { TaskIcon } from "./TaskTypeIcon";
 import { computeStatusClass } from "./Sidebar";
 import { isInteractiveTarget, isPlainLeftClick, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
@@ -208,17 +208,11 @@ function ActiveSessions({
                 <span class="active-sessions-icon">
                   {t.tid !== null && attention.has(t.tid) ? (
                     <span class="task-type-icon task-type-icon-check alive" />
-                  ) : hasTaskTypeIcon(t.taskType, taskTypes) ? (
-                    <TaskTypeIcon
+                  ) : (
+                    <TaskIcon
                       taskType={t.taskType}
                       taskTypes={taskTypes}
                       class={statusClass || undefined}
-                    />
-                  ) : (
-                    <span
-                      class={`task-type-icon task-type-icon-dot${
-                        statusClass ? ` ${statusClass}` : ""
-                      }`}
                     />
                   )}
                 </span>
@@ -422,20 +416,11 @@ export function WelcomePage({
 
   function renderTaskDot(t: TaskState) {
     const statusClass = computeStatusClass(t);
-    if (hasTaskTypeIcon(t.taskType, taskTypes)) {
-      return (
-        <TaskTypeIcon
-          taskType={t.taskType}
-          taskTypes={taskTypes}
-          class={statusClass || undefined}
-        />
-      );
-    }
     return (
-      <span
-        class={`task-type-icon task-type-icon-dot${
-          statusClass ? ` ${statusClass}` : ""
-        }`}
+      <TaskIcon
+        taskType={t.taskType}
+        taskTypes={taskTypes}
+        class={statusClass || undefined}
       />
     );
   }

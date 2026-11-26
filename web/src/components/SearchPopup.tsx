@@ -7,7 +7,7 @@ import {
 } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { TypeInfo } from "../useSessionManager";
-import { TaskTypeIcon, hasTaskTypeIcon } from "./TaskTypeIcon";
+import { TaskIcon } from "./TaskTypeIcon";
 
 const MAX_RESULTS = 99;
 const INCLUDE_SUBTASKS_KEY = "searchIncludeSubtasks";
@@ -163,7 +163,6 @@ export function SearchPopup({
             else if (t.resumable) statusClass = "resumable";
             else if (t.status === "completed") statusClass = "completed";
             else if (t.status === "failed") statusClass = "failed";
-            const hasIcon = hasTaskTypeIcon(t.taskType, taskTypes);
             return (
               <a
                 key={t.uuid}
@@ -179,19 +178,11 @@ export function SearchPopup({
                   setSelectedIdx(i);
                 }}
               >
-                {hasIcon ? (
-                  <TaskTypeIcon
-                    taskType={t.taskType}
-                    taskTypes={taskTypes}
-                    class={statusClass || undefined}
-                  />
-                ) : (
-                  <span
-                    class={`task-type-icon task-type-icon-dot${
-                      statusClass ? ` ${statusClass}` : ""
-                    }`}
-                  />
-                )}
+                <TaskIcon
+                  taskType={t.taskType}
+                  taskTypes={taskTypes}
+                  class={statusClass || undefined}
+                />
                 <span class="search-result-title">
                   {t.title || `Task ${t.tid}`}
                 </span>
