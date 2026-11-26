@@ -160,3 +160,26 @@ export function simplifyProjectionPoints(
   }
   return points.filter((_point, index) => keep.has(index));
 }
+
+export function createProjectionAccumulator() {
+  let text = "";
+  const points: SourceProjectionPoint[] = [{ child: 0, parent: 0 }];
+  return {
+    get length() {
+      return text.length;
+    },
+    append(decoded: string, rawEnd: number) {
+      if (decoded === "") return;
+      text += decoded;
+      points.push({ child: text.length, parent: rawEnd });
+    },
+    finish(rawLength: number): { text: string; projection: SourceProjection } {
+      if (text === "") throw new Error("Cannot finish an empty projection");
+      points[points.length - 1]!.parent = rawLength;
+      return {
+        text,
+        projection: { points: [...simplifyProjectionPoints(points)] },
+      };
+    },
+  };
+}

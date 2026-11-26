@@ -1,9 +1,6 @@
 import type { Node } from "web-tree-sitter";
 import type { FlowValue } from "./contentFlow";
-import {
-  simplifyProjectionPoints,
-  type SourceProjectionPoint,
-} from "./sourceTree";
+import { createProjectionAccumulator } from "./sourceTree";
 
 const simpleEscapes = new Map([
   ["n", "\n"],
@@ -81,8 +78,7 @@ export function decodeJavaScriptLiteral(
     return null;
 
   const raw = spelling.slice(1, -1);
-  const points: SourceProjectionPoint[] = [{ child: 0, parent: 0 }];
-  let text = "";
+  const result = createProjectionAccumulator();
   for (let offset = 0; offset < raw.length; ) {
     const unit = raw.charAt(offset);
     let decoded = unit;
@@ -99,14 +95,9 @@ export function decodeJavaScriptLiteral(
         decoded = "\n";
       }
     }
-    if (decoded !== "") {
-      text += decoded;
-      points.push({ child: text.length, parent: offset });
-    }
+    result.append(decoded, offset);
   }
-  points[points.length - 1]!.parent = end - start;
-  return {
-    text,
-    projection: { points: [...simplifyProjectionPoints(points)] },
-  };
+  return result.length === 0
+    ? { text: "", projection: { points: [{ child: 0, parent: end - start }] } }
+    : result.finish(end - start);
 }
