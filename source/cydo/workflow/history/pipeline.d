@@ -7,7 +7,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 import std.algorithm : canFind, startsWith;
 import std.file : append, exists, mkdirRecurse, read;
 import std.format : format;
-import std.logger : infof, tracef;
+import std.logger : infof, tracef, warningf;
 import std.path : dirName;
 import std.string : representation;
 import std.typecons : Nullable;
@@ -31,7 +31,7 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	HistoryBoundaryKind, extractContentText, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
 import cydo.domain.storage.persistence : LoadedHistory;
-import cydo.domain.tasks.model : PendingSubmission, QueueOperationProbe, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, QueueOperationProbe, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
 	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, parseQueueOperation, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
@@ -118,24 +118,29 @@ private TranslatedEvent[] queueConfirmations(const ClaudeQueueOutcome[int] outco
 class HistoryEventPipeline
 {
 	private HistoryEventPipelineHost host_;
-	/// A driver read and the continuations waiting for it. They belong to the
-	/// store generation the read was started for.
-	private static final class DriverLoad
+	private struct DriverLoad
 	{
 		ulong generation;
 		HistoryAccess access;
-		HistoryLoaded[] waiters;
-
-		this(ulong generation, HistoryAccess access, HistoryLoaded[] waiters)
-		{
-			this.generation = generation;
-			this.access = access;
-			this.waiters = waiters;
-		}
 	}
 
-	/// The most recently started driver read of each task.
-	private DriverLoad[int] driverLoads_;
+	private struct PendingHistory
+	{
+		HistoryLoaded continuation;
+		ResolveHistoryPreview resolvePreview;
+		bool requiresLoad = true;
+		WebSocketAdapter requester;
+		void delegate(string message) fail;
+	}
+
+	private static final class HistoryQueue
+	{
+		PendingHistory[] pending;
+		bool draining;
+	}
+
+	/// Continuations belong to the task, independently of any read generation.
+	private HistoryQueue[int] historyQueues_;
 
 	this(HistoryEventPipelineHost host)
 	{
@@ -146,7 +151,7 @@ class HistoryEventPipeline
 	/// already loaded and no resolution was performed.
 	Nullable!TaskHistoryResolution ensureHistoryLoaded(int tid)
 	{
-		return whenHistoryLoadedImpl(tid, () {}, true, true);
+		return ensureFileHistoryLoaded(tid, true);
 	}
 
 	/// Looks for a nonce in the active transcript lineage. Sends before
@@ -208,126 +213,219 @@ class HistoryEventPipeline
 	/// sequence, so this variant loads history the same way but never reports.
 	Nullable!TaskHistoryResolution ensureHistoryLoadedForExit(int tid)
 	{
-		return whenHistoryLoadedImpl(tid, () {}, true, false);
+		return ensureFileHistoryLoaded(tid, false);
+	}
+
+	private Nullable!TaskHistoryResolution ensureFileHistoryLoaded(int tid, bool reportUnavailable)
+	{
+		auto td = host_.getTask(tid);
+		assert(td is null || !td.history.isDriverServed,
+			"Synchronous load requires file-backed history");
+		if (td is null || td.history.isLoaded)
+			return Nullable!TaskHistoryResolution.init;
+		auto resolution = host_.resolveTaskHistory(tid);
+		assert(resolution.kind != TaskHistoryResolutionKind.access
+			|| !resolution.requireAccess().isDriverServed,
+			"Synchronous load requires file-backed history");
+		loadFileHistory(tid, td, resolution, reportUnavailable);
+		return Nullable!TaskHistoryResolution(resolution);
 	}
 
 	void whenHistoryLoaded(int tid, HistoryLoaded dg)
 	{
-		whenHistoryLoadedImpl(tid, dg, false, true);
+		enqueueHistory(tid, dg);
 	}
 
-	private Nullable!TaskHistoryResolution whenHistoryLoadedImpl(int tid,
-		HistoryLoaded dg, bool fileOnly, bool reportUnavailable,
-		ResolveHistoryPreview resolvePreview = null)
+	private void enqueueHistory(int tid, HistoryLoaded dg, ResolveHistoryPreview resolvePreview = null,
+		WebSocketAdapter requester = null, void delegate(string) fail = null)
 	{
 		auto td = host_.getTask(tid);
-		assert(!fileOnly || td is null || !td.history.isDriverServed,
-			"Synchronous load requires file-backed history");
-		Nullable!HistoryAccess preview;
-		if (td !is null && td.status == TaskStatus.importable && td.history.isDriverServed)
-		{
-			assert(resolvePreview !is null, "Importable driver history requires a validated preview request");
-			preview = resolvePreview(*td);
-			if (preview.isNull)
-				return Nullable!TaskHistoryResolution.init;
-		}
-		if (td is null || td.history.isLoaded)
+		auto existing = tid in historyQueues_;
+		if (existing is null && fail is null && (td is null || (td.history.isLoaded && resolvePreview is null)))
 		{
 			dg();
-			return Nullable!TaskHistoryResolution.init;
+			return;
 		}
-		// A waiter may resume after a reset, so it carries the request's
-		// resolver and obtains fresh access when it runs.
-		HistoryLoaded retry = () { whenHistoryLoadedImpl(tid, dg, fileOnly, reportUnavailable, resolvePreview); };
-		if (td.history.isLoading)
+		auto queue = existing is null ? new HistoryQueue : *existing;
+		if (existing is null)
 		{
-			auto load = driverLoads_[tid];
-			assert(load.generation == td.history.generation,
-				"A loading store belongs to the read of its own generation");
-			load.waiters ~= retry;
-			return Nullable!TaskHistoryResolution.init;
+			historyQueues_[tid] = queue;
+			if (td !is null) td.history.onReset = () {
+				if (!queue.draining && queue.pending.length > 0)
+					onNextTick(socketManager, () { drainHistoryQueue(tid, queue); });
+			};
+		}
+		queue.pending ~= PendingHistory(dg, resolvePreview, true, requester, fail);
+		drainHistoryQueue(tid, queue);
+	}
+
+	/// Run queued replies after publication has removed the task.
+	void taskDeleted(int tid)
+	{
+		assert(host_.getTask(tid) is null);
+		if (auto entry = tid in historyQueues_)
+			drainHistoryQueue(tid, *entry);
+	}
+
+	private void drainHistoryQueue(int tid, HistoryQueue queue, Exception loadFailure = null)
+	{
+		if (queue.draining || queue.pending.length == 0)
+			return;
+		queue.draining = true;
+		scope (exit)
+		{
+			queue.draining = false;
+			if (queue.pending.length == 0)
+			{
+				if (auto td = host_.getTask(tid))
+					td.history.onReset = null;
+				historyQueues_.remove(tid);
+			}
 		}
 
-		auto resolution = preview.isNull ? host_.resolveTaskHistory(tid)
-			: TaskHistoryResolution.access(preview.get);
-		if (resolution.kind != TaskHistoryResolutionKind.access
-			|| !resolution.requireAccess().isDriverServed)
+		Exception continuationFailure;
+		while (queue.pending.length > 0)
 		{
-			loadFileHistory(tid, td, resolution, reportUnavailable);
-			dg();
-			return Nullable!TaskHistoryResolution(resolution);
+			auto next = queue.pending[0];
+			try
+			{
+				if (loadFailure !is null)
+				{
+					auto failure = loadFailure;
+					loadFailure = null;
+					throw failure;
+				}
+				auto td = host_.getTask(tid);
+				Nullable!HistoryAccess preview;
+				if (next.requiresLoad && td !is null)
+				{
+					if (td.history.isLoading)
+						break;
+					if (td.status == TaskStatus.importable && td.history.isDriverServed)
+					{
+						assert(next.resolvePreview !is null,
+							"Importable driver history requires a validated preview request");
+						preview = next.resolvePreview(*td);
+						if (preview.isNull)
+						{
+							queue.pending = queue.pending[1 .. $];
+							continue;
+						}
+					}
+				}
+				if (next.requiresLoad && td !is null && !td.history.isLoaded)
+				{
+					auto resolution = preview.isNull ? host_.resolveTaskHistory(tid)
+						: TaskHistoryResolution.access(preview.get);
+					if (resolution.kind == TaskHistoryResolutionKind.access
+						&& resolution.requireAccess().isDriverServed)
+					{
+						startDriverLoad(tid, td, queue, resolution.requireAccess());
+						break;
+					}
+					loadFileHistory(tid, td, resolution, true);
+					continue;
+				}
+
+				next.continuation();
+			}
+			catch (Exception failure)
+			{
+				if (next.fail !is null)
+					next.fail(failure.msg);
+				else if (continuationFailure is null)
+					continuationFailure = failure;
+			}
+			queue.pending = queue.pending[1 .. $];
 		}
-		assert(!fileOnly, "Synchronous load requires file-backed history");
-		auto access = resolution.requireAccess();
-		auto load = new DriverLoad(td.history.beginDriverLoad(), access,
-			[retry]);
-		// A read of an earlier generation keeps its own waiters until it settles.
-		driverLoads_[tid] = load;
+		if (continuationFailure !is null)
+			throw continuationFailure;
+	}
+
+	private void startDriverLoad(int tid, TaskData* td, HistoryQueue queue, HistoryAccess access)
+	{
+		auto load = DriverLoad(td.history.beginDriverLoad(), access);
 
 		// Settle on a tick of its own: the promise would turn an exception
 		// escaping a continuation into a rejection nobody observes.
-		host_.loadDriverHistory(tid, access).then(
+		Promise!DriverHistory read;
+		try
+			read = host_.loadDriverHistory(tid, access);
+		catch (Exception failure)
+		{
+			onNextTick(socketManager, () {
+				finishDriverLoad(tid, queue, load, DriverHistory.init, failure);
+			});
+			return;
+		}
+		read.then(
 			(DriverHistory value) {
-				onNextTick(socketManager, () { finishDriverLoad(tid, load, value, null); });
+				onNextTick(socketManager, () { finishDriverLoad(tid, queue, load, value, null); });
 			},
 			(Exception failure) {
 				onNextTick(socketManager, () {
-					finishDriverLoad(tid, load, DriverHistory.init, failure);
+					finishDriverLoad(tid, queue, load, DriverHistory.init, failure);
 				});
 			}).ignoreResult();
-		return Nullable!TaskHistoryResolution.init;
 	}
 
-	private void finishDriverLoad(int tid, DriverLoad load, DriverHistory value,
-		Exception failure)
+	private void finishDriverLoad(int tid, HistoryQueue queue, DriverLoad load,
+		DriverHistory value, Exception failure)
 	{
-		if (auto latest = tid in driverLoads_)
-			if (*latest is load)
-				driverLoads_.remove(tid);
+		if (queue.pending.length == 0)
+			return;
+		Exception publicationFailure;
 		auto td = host_.getTask(tid);
-		if (td !is null && td.history.generation == load.generation)
+		if (td !is null)
 		{
+			if (td.history.generation != load.generation)
+				return;
 			LoadedHistory loaded;
 			bool prefixHasInit;
-			foreach (event; filterTransientStatusEvents(value.events))
+			try
 			{
-				prefixHasInit = prefixHasInit || isSessionInit(event.translated);
-				auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
-					td.agentName);
-				loaded.history ~= Data(toJson(TaskEventEnvelope(tid,
-					event.ts.stdTime, JSONFragment(translated))).representation);
-				loaded.rawSource ~= event.raw;
-				loaded.sourceLine ~= event.sourceLine;
+				foreach (event; filterTransientStatusEvents(value.events))
+				{
+					prefixHasInit = prefixHasInit || isSessionInit(event.translated);
+					auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
+						td.agentName);
+					loaded.history ~= Data(toJson(TaskEventEnvelope(tid,
+						event.ts.stdTime, JSONFragment(translated))).representation);
+					loaded.rawSource ~= event.raw;
+					loaded.sourceLine ~= event.sourceLine;
+				}
+			}
+			catch (Exception error)
+			{
+				loaded = LoadedHistory.init;
+				prefixHasInit = false;
+				value = DriverHistory.init;
+				failure = error;
 			}
 			import std.algorithm.mutation : move;
 			td.history.completeDriverLoad(load.generation, move(loaded), value.mode,
 				prefixHasInit
 					? delegate bool(const(char)[] envelope) { return envelopeHasSessionInit(envelope); }
 					: null);
-			if (failure !is null)
+			try
 			{
-				auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
-					UnavailableHistoryKind.driverRead, td.agentName,
-					load.access.sessionId, failure.msg, load.access.agent.nativeHistoryRule,
-					load.access.profile));
-				host_.reportUnavailableHistory(tid, unavailable);
+				if (failure !is null)
+				{
+					auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
+						UnavailableHistoryKind.driverRead, td.agentName,
+						load.access.sessionId, failure.msg, load.access.agent.nativeHistoryRule,
+						load.access.profile));
+					host_.reportUnavailableHistory(tid, unavailable);
+				}
+				rebuildVisibleTurnAnchors(tid);
+				host_.broadcastHistoryOperations(tid);
 			}
-			rebuildVisibleTurnAnchors(tid);
-			host_.broadcastHistoryOperations(tid);
+			catch (Exception error)
+			{
+				publicationFailure = error;
+			}
 		}
-		deliver(tid, load.waiters);
-	}
-
-	/// Each continuation asks again, so one that follows a reset waits for
-	/// the next load instead of running against an unloaded store. An
-	/// exception leaves through the event loop once the rest have been served.
-	private void deliver(int tid, HistoryLoaded[] waiters)
-	{
-		if (waiters.length == 0)
-			return;
-		scope (exit)
-			deliver(tid, waiters[1 .. $]);
-		waiters[0]();
+		drainHistoryQueue(tid, queue, publicationFailure);
 	}
 
 	private void loadFileHistory(int tid, TaskData* td,
@@ -736,45 +834,82 @@ class HistoryEventPipeline
 	void handleRequestHistory(WebSocketAdapter ws, int tid,
 		ResolveHistoryPreview resolvePreview = null)
 	{
-		if (tid < 0)
-			return;
-		whenHistoryLoadedImpl(tid, () {
+		bool terminal;
+		enqueueHistory(tid, () {
 			if (ws.state == ConnectionState.connected)
-				sendHistory(ws, tid);
-		}, false, true, resolvePreview);
+				sendHistory(ws, tid, terminal);
+		}, resolvePreview, ws, (string message) {
+			if (!terminal && ws.state == ConnectionState.connected)
+			{
+				sendHistoryRequestError(ws, tid, message);
+			}
+			else if (terminal)
+				warningf("Post-replay history publication failed for task %d: %s", tid, message);
+		});
 	}
 
-	private void sendHistory(WebSocketAdapter ws, int tid)
+	void rejectHistoryRequest(WebSocketAdapter ws, int tid, string message)
+	{
+		void sendError()
+		{
+			if (ws.state == ConnectionState.connected)
+				sendHistoryRequestError(ws, tid, message);
+		}
+
+		if (auto queue = tid in historyQueues_)
+		{
+			(*queue).pending ~= PendingHistory(&sendError, null, false);
+			drainHistoryQueue(tid, *queue);
+		}
+		else
+			sendError();
+	}
+
+	private static void sendHistoryRequestError(WebSocketAdapter ws, int tid, string message)
+	{
+		ws.send(Data(toJson(ErrorMessage("error", message, tid, "request_history")).representation));
+	}
+
+	private void sendHistory(WebSocketAdapter ws, int tid, ref bool terminal)
 	{
 		auto td = host_.getTask(tid);
 		if (td is null)
+		{
+			terminal = true;
+			sendHistoryRequestError(ws, tid, "Task history is unavailable");
 			return;
+		}
 
-		ws.send(Data(toJson(TaskHistoryStartMessage("task_history_start", tid,
-			cast(int) td.history.length)).representation));
+		Data[] replay;
 
 		foreach (i, ref msg; td.history)
 		{
 			auto view = readHistoryEnvelope(msg);
 			if (view.isUnconfirmed)
 			{
-				ws.send(msg);
+				replay ~= Data((cast(string) msg.toGC()).representation);
 				continue;
 			}
 			auto normalized = host_.normalizeKnownSystemMessageMeta(view.event, tid);
-			ws.send(Data(toJson(TaskEventSeqEnvelope(tid, cast(int) i, view.ts,
-				JSONFragment(normalized))).representation));
+			replay ~= Data(toJson(TaskEventSeqEnvelope(tid, cast(int) i, view.ts,
+				JSONFragment(normalized))).representation);
 		}
 		Nullable!HistoryOperations operations;
 		auto resolution = host_.resolveTaskHistory(tid);
 		if (resolution.kind == TaskHistoryResolutionKind.access)
 		{
 			operations = host_.historyOperations(tid, resolution.requireAccess().agent);
-			ws.send(Data(toJson(HistoryOperationsMessage(
-				"history_operations", tid, operations.get)).representation));
+			replay ~= Data(toJson(HistoryOperationsMessage(
+				"history_operations", tid, operations.get)).representation);
 		}
 
+		// Prepare the full reply before opening the replay on the wire.
+		ws.send(Data(toJson(TaskHistoryStartMessage("task_history_start", tid,
+			cast(int) td.history.length)).representation));
+		foreach (frame; replay)
+			ws.send(frame);
 		ws.send(Data(toJson(TaskHistoryEndMessage("task_history_end", tid)).representation));
+		terminal = true;
 		host_.sendReplaySupplementalState(ws, tid);
 		host_.subscribe(ws, tid, operations);
 		host_.onHistorySubscribed(tid);
@@ -2220,6 +2355,80 @@ unittest
 	assert(replayMismatches.length == 0, replayMismatches.join("\n"));
 }
 
+@("A file read failure replies once and advances the history queue")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	enum tid = 1;
+	auto scratch = TestDir("hp");
+	auto root = scratch.path;
+	auto unreadable = buildPath(root, "directory.jsonl");
+	auto readable = buildPath(root, "history.jsonl");
+	mkdirRecurse(unreadable);
+	write(readable, "\n");
+
+	auto task = TaskData(tid, "local", root);
+	task.history.reset(Watermark.atBytes(1));
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, root);
+	auto ws = new StubWebSocketAdapter;
+	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	HistoryEventPipeline pipeline;
+	bool first = true;
+	HistoryEventPipelineHost host;
+	host.getTask = (int id) => &task;
+	host.resolveTaskHistory = (int id) {
+		if (first)
+		{
+			first = false;
+			pipeline.handleRequestHistory(ws, tid);
+			assert(ws.sent.length == 0);
+			return TaskHistoryResolution.access(HistoryAccess(agent, profile, "session", unreadable));
+		}
+		return TaskHistoryResolution.access(HistoryAccess(agent, profile, "session", readable));
+	};
+	host.injectAgentNameIntoSessionInit = (string event, string) => event;
+	host.normalizeKnownSystemMessageMeta = (string event, int) => event;
+	host.historyOperations = (int, Agent) => HistoryOperations.init;
+	host.broadcastHistoryOperations = (int) {};
+	host.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	host.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	host.onHistorySubscribed = (int) {};
+	pipeline = new HistoryEventPipeline(host);
+
+	pipeline.handleRequestHistory(ws, tid);
+
+	assert(ws.sent.length == 4);
+	auto error = jsonParse!ErrorMessage(ws.sent[0]);
+	assert(error.tid == tid && error.operation == "request_history");
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[3]).type == "task_history_end");
+
+	ws.sent = null;
+	task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 1,
+		JSONFragment(`{"type":"process/stderr","text":"replay row"}`))).representation), null);
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int id) {
+		pipeline.host_.normalizeKnownSystemMessageMeta = (string next, int nextId) => next;
+		pipeline.handleRequestHistory(ws, tid);
+		assert(ws.sent.length == 0);
+		throw new Exception("replay normalization failed");
+	};
+
+	pipeline.handleRequestHistory(ws, tid);
+
+	assert(ws.sent.length == 5);
+	error = jsonParse!ErrorMessage(ws.sent[0]);
+	assert(error.tid == tid && error.operation == "request_history");
+	assert(error.message == "replay normalization failed");
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[4]).type == "task_history_end");
+}
+
 version (unittest) private final class DriverHistoryPipelineFixture
 {
 	enum tid = 1;
@@ -2492,11 +2701,40 @@ unittest
 	fixture.reads[1].fulfill(DriverHistory(
 		[TranslatedEvent(`{"type":"turn/stop"}`, "fresh")], 2));
 	drainNextTicks();
-	// The first continuation joined the second read when the stale one settled.
-	assert(called == [2, 1]);
+	assert(called == [1, 2]);
 	assert(fixture.task.history.length == 1);
 	assert(fixture.task.history.rawAt(0) == "fresh");
 	assert(fixture.task.history.historyMode == 2);
+}
+
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto ws = new StubWebSocketAdapter;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	fixture.pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	fixture.pipeline.host_.onHistorySubscribed = (int) {};
+	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
+
+	fixture.task.history.reset(Watermark.driverServed());
+	drainNextTicks();
+	assert(fixture.reads.length == 2 && ws.sent.length == 0);
+	fixture.reads[1].fulfill(DriverHistory(
+		[TranslatedEvent(`{"type":"turn/stop"}`, "fresh")], 1));
+	drainNextTicks();
+	assert(ws.sent.length == 4);
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[0]).total == 1);
+	assert(ws.sent[$ - 1].canFind(`"type":"task_history_end"`));
+
+	fixture.reads[0].fulfill(DriverHistory(
+		[TranslatedEvent(`{"type":"turn/stop"}`, "stale")], 1));
+	drainNextTicks();
+	assert(ws.sent.length == 4 && fixture.task.history.rawAt(0) == "fresh");
 }
 
 // A continuation that resets the store leaves the next one waiting for the
@@ -2524,8 +2762,7 @@ unittest
 	assert(called == [1, 2] && fixture.reads.length == 2);
 }
 
-// A store reset to the file-backed shape during a driver read loads inline,
-// for both forms; the stale read's continuation is served when it settles.
+// A file-backed reset serves queued work inline in request order.
 unittest
 {
 	auto fixture = new DriverHistoryPipelineFixture;
@@ -2537,7 +2774,7 @@ unittest
 		assert(fixture.task.history.isLoaded);
 		called ~= 2;
 	});
-	assert(called == [2]);
+	assert(called == [1, 2]);
 
 	fixture.task.history.reset(Watermark.atBytes(0));
 	fixture.pipeline.ensureHistoryLoaded(fixture.tid);
@@ -2546,8 +2783,36 @@ unittest
 	fixture.reads[0].fulfill(DriverHistory(
 		[TranslatedEvent(`{"type":"turn/stop"}`, "stale")], 1));
 	drainNextTicks();
-	assert(called == [2, 1]);
+	assert(called == [1, 2]);
 	assert(fixture.reads.length == 1 && fixture.task.history.length == 0);
+}
+
+// A reset-scheduled replacement file read throws directly from the next tick.
+unittest
+{
+	import std.exception : assertThrown;
+	import std.file : FileException, mkdir, remove, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	bool called;
+	fixture.pipeline.whenHistoryLoaded(fixture.tid, () { called = true; });
+	auto agent = new ClaudeCodeAgent();
+	auto directory = buildPath(tempDir(), "cydo-replacement-read-" ~ randomUUID().toString());
+	mkdir(directory);
+	scope (exit) rmdirRecurse(directory);
+	auto path = buildPath(directory, "history.jsonl");
+	write(path, "{}\n");
+	fixture.resolution = TaskHistoryResolution.access(HistoryAccess(agent,
+		NativeHistoryProfile(agent.driver, directory), fixture.sessionId, path));
+	remove(path);
+	mkdir(path);
+	fixture.task.history.reset(Watermark.atBytes(1));
+
+	assertThrown!FileException(drainNextTicks());
+	assert(!called && !fixture.task.history.isLoaded);
 }
 
 // An exception escaping a continuation leaves through the event loop, after
@@ -2955,7 +3220,8 @@ unittest
 		[ContentBlock("text", "provisional")], null, null, "nonce");
 	auto envelope = fixture.task.history.lastEventContents().idup;
 
-	fixture.pipeline.sendHistory(ws, fixture.tid);
+	bool terminal;
+	fixture.pipeline.sendHistory(ws, fixture.tid, terminal);
 
 	assert(ws.sent.length == 3);
 	assert(ws.sent[1] == envelope);
@@ -2973,7 +3239,8 @@ unittest
 	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
 	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
 
-	assertThrown!AssertError(fixture.pipeline.sendHistory(ws, fixture.tid));
+	bool terminal;
+	assertThrown!AssertError(fixture.pipeline.sendHistory(ws, fixture.tid, terminal));
 }
 
 @("Merging a streaming delta rejects an envelope without either event key")

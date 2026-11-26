@@ -1688,8 +1688,13 @@ class App
 	private void handleWsMessage(WebSocketAdapter ws, string text)
 	{
 		WsMessage json;
+		RequestHistory historyRequest;
 		try
+		{
 			json = jsonParse!WsMessage(text);
+			if (json.type == "request_history")
+				historyRequest = jsonParse!RequestHistory(text);
+		}
 		catch (Exception e)
 		{
 			import std.json : JSONType, JSONValue, parseJSON;
@@ -1703,15 +1708,21 @@ class App
 				throw e;
 			auto fields = wire.object;
 			auto type = "type" in fields;
+			auto tid = "tid" in fields;
+			const hasTid = tid !is null && tid.type == JSONType.integer
+				&& tid.integer >= int.min && tid.integer <= int.max;
+			if (type !is null && type.type == JSONType.string && type.str == "request_history" && hasTid)
+			{
+				historyPipeline.rejectHistoryRequest(ws, cast(int) tid.integer, "Invalid history request");
+				return;
+			}
 			auto dryRun = "dry_run" in fields;
 			auto id = "correlation_id" in fields;
 			if (type is null || type.type != JSONType.string || type.str != "undo_task"
 				|| dryRun is null || dryRun.type != JSONType.true_
 				|| id is null || id.type != JSONType.string || id.str.length == 0)
 				throw e;
-			auto tid = "tid" in fields;
-			if (tid !is null && tid.type == JSONType.integer
-				&& tid.integer >= int.min && tid.integer <= int.max)
+			if (hasTid)
 				json.tid = cast(int) tid.integer;
 			json.dry_run = true;
 			json.correlation_id = id.str;
@@ -1745,7 +1756,7 @@ class App
 		switch (json.type)
 		{
 			case "create_task":       handleCreateTaskMsg(ws, json); break;
-			case "request_history":   handleRequestHistory(ws, jsonParse!RequestHistory(text)); break;
+			case "request_history":   handleRequestHistory(ws, historyRequest); break;
 			case "message":           handleUserMessage(ws, json); break;
 			case "resume":            handleResumeMsg(json); break;
 			case "interrupt":         handleInterruptMsg(json); break;
@@ -2689,7 +2700,7 @@ class App
 			catch (Exception e)
 			{
 				if (ws.state == ConnectionState.connected)
-					ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
+					ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid, "request_history")).representation));
 				return Nullable!HistoryAccess.init;
 			}
 		});
@@ -3549,11 +3560,9 @@ class App
 		// Only allow deletion of empty pending tasks (no agent has run)
 		if (td.agentSessionId.length > 0 || taskAlive(tid) || td.status != "pending")
 			return;
-		// Clean up subscriptions
-		clientHub.unsubscribeAll(tid);
 		deleteWorkflowTask(tid);
 		// Broadcast deletion to all clients
-		clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
+		publishTaskDeletion(tid);
 	}
 
 	private void deleteWorkflowTask(int tid)
@@ -3567,8 +3576,16 @@ class App
 		if (auto task = tid in tasks)
 			if (auto queue = task.processQueue)
 				queue.markTaskDeleted();
+		if (tid in tasks)
+			clientHub.unsubscribeAll(tid);
 		tasks.remove(tid);
 		workflowTools.removeDeletedBatchChild(tid);
+	}
+
+	private void publishTaskDeletion(int tid)
+	{
+		clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
+		historyPipeline.taskDeleted(tid);
 	}
 
 	private void handleForkTaskMsg(WebSocketAdapter ws, WsMessage json)
@@ -4136,6 +4153,7 @@ class App
 				if (auto deleted = tid in deletedDrafts)
 					logDraftWrite(tid, deleted.status, "importable-refresh-delete", deleted.draft, "");
 				taskSessionRunner.discardPendingExit(tid);
+				clientHub.unsubscribeAll(tid);
 				tasks.remove(tid);
 			}
 			foreach (tid, ref td; stagedTasks)
@@ -4164,7 +4182,7 @@ class App
 					emitTaskReload(entry.tid, TaskReloadReason.history_lineage);
 			}
 			foreach (tid; removed)
-				clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
+				publishTaskDeletion(tid);
 			foreach (tid; created)
 			{
 				auto td = tid in tasks;
@@ -7952,6 +7970,9 @@ unittest
 	app.tasks[asker] = TaskData(asker, "local", "/tmp/cydo-app-delete-ask");
 	app.tasks[asker].status = TaskStatus.waiting;
 	app.tasks[target] = TaskData(target, "local", "/tmp/cydo-app-delete-ask");
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int tid) => tid in app.tasks,
+	));
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		validateContinuationLaunch: &app.validateContinuationLaunch,
@@ -8012,6 +8033,9 @@ version (unittest) private final class PendingBatchDeletionFixture
 			addChild(survivor, 1);
 			app.tasks[survivor].status = TaskStatus.active;
 		}
+		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			getTask: (int tid) => tid in app.tasks,
+		));
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: &app.validateContinuationLaunch,
@@ -16100,6 +16124,7 @@ version (unittest) private final class CodexOfferFixture
 	int tid;
 	size_t driverReads;
 	Promise!DriverHistory firstRead;
+	Promise!DriverHistory blockedRead;
 
 	this(string root, string dbPath = ":memory:", bool restart = false)
 	{
@@ -16155,6 +16180,8 @@ version (unittest) private final class CodexOfferFixture
 				driverReads++;
 				if (driverReads == 1 && firstRead !is null)
 					return firstRead;
+				if (blockedRead !is null)
+					return blockedRead;
 				return resolve(DriverHistory([TranslatedEvent(retainedEvent, null)], 0));
 			},
 		));
@@ -16530,6 +16557,56 @@ unittest
 	assert(app.tasks.length == rows.length && app.tasks[tid].title == originalTitle);
 	assert(app.importableScanRecords_.length == 1 && app.importableScanRecords_[tid] == original);
 	fixture.assertTaskFrames([]);
+}
+
+@("Deleting an importable offer settles its blocked history requests")
+unittest
+{
+	import cydo.domain.tasks.model : TaskHistoryEndMessage;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = new CodexOfferFixture(root);
+	auto socket = fixture.base.socket;
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	fixture.blockedRead = new Promise!DriverHistory;
+	socket.sent.length = 0;
+	auto request = format!`{"type":"request_history","tid":%d,"workspace":"local"}`(fixture.tid);
+	app.handleWsMessage(socket, request);
+	app.handleWsMessage(socket, request);
+	assert(fixture.driverReads == 1 && socket.sent.length == 0);
+
+	ImportableReconciliationCommit publish;
+	app.withDiscoveryMutationTransaction(() {
+		publish = app.reconcileImportableTasks(2, []);
+	});
+	publish();
+	assert(fixture.tid !in app.tasks);
+	assert(socket.sent.length == 3, "Deletion must settle the active and queued requests");
+	auto deleted = jsonParse!TaskDeletedMessage(socket.sent[0]);
+	assert(deleted.type == "task_deleted" && deleted.tid == fixture.tid);
+	foreach (frame; socket.sent[1 .. 3])
+	{
+		auto reply = jsonParse!ErrorMessage(frame);
+		assert(reply.type == "error" && reply.tid == fixture.tid && reply.operation == "request_history");
+	}
+
+	// The client sent this request before it received task_deleted.
+	app.handleWsMessage(socket, request);
+	assert(socket.sent.length == 4 && fixture.driverReads == 1);
+	auto crossing = jsonParse!ErrorMessage(socket.sent[3]);
+	assert(crossing.type == "error" && crossing.tid == fixture.tid && crossing.operation == "request_history");
+
+	fixture.blockedRead.fulfill(DriverHistory([TranslatedEvent(CodexOfferFixture.retainedEvent, null)], 0));
+	drainNextTicks();
+	assert(socket.sent.length == 4, "The late driver read must not send a duplicate reply");
+
+	auto nextTid = fixture.base.tid;
+	app.tasks[nextTid].history.reset(Watermark.none());
+	app.handleWsMessage(socket, format!`{"type":"request_history","tid":%d}`(nextTid));
+	auto survivor = jsonParse!TaskHistoryEndMessage(socket.sent[$ - 1]);
+	assert(survivor.type == "task_history_end" && survivor.tid == nextTid);
 }
 
 @("Rolling back importable reconciliation emits no draft audit logs")

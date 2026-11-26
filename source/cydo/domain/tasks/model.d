@@ -427,6 +427,9 @@ public:
         history_[i] = event;
     }
 
+    // The pipeline attaches this only while history continuations are queued.
+    package(cydo) void delegate() onReset;
+
     // -------- state transitions --------
 
     /// Initialize or re-initialize the store from an on-disk JSONL state. Clears
@@ -455,6 +458,8 @@ public:
         historyMode_ = 0;
         watermark_ = wm;
         state_ = wm.isDeferred ? State.deferred : State.loaded;
+        if (onReset)
+            onReset();
     }
 
     /// The only exit from deferred state. The delegate receives the watermark
