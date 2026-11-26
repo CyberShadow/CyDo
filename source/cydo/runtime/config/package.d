@@ -207,11 +207,17 @@ struct CustomStylesheet
 	}
 }
 
+struct HistoryUiConfig
+{
+	@Optional int initial_events = 1000;
+}
+
 struct UiConfig
 {
 	@Optional UsageUiConfig usage;
 	@Optional SidebarUiConfig sidebar;
 	@Optional CustomStylesheet custom_css;
+	@Optional HistoryUiConfig history;
 }
 
 struct AuthConfig
@@ -277,6 +283,8 @@ struct CydoConfig
 			if (auth.lifetimeSeconds() <= touchIntervalSeconds)
 				throw new Exception("auth.session_lifetime must exceed one hour because sessions are touched at most hourly");
 		}
+		if (ui.history.initial_events <= 0)
+			throw new Exception("ui.history.initial_events must be positive");
 		validateSandbox(sandbox, "sandbox");
 		foreach (ref ws; workspaces)
 			validateSandbox(ws.sandbox, format("workspaces['%s'].sandbox", ws.name));
@@ -1250,4 +1258,17 @@ unittest // Session lifetime must use whole seconds, exceed the touch interval, 
 		assert(error, testCase[0]);
 		assert(error.toString().canFind("auth.session_lifetime " ~ testCase[1]), error.toString());
 	}
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(
+		"workspaces: {}\nui: { history: { initial_events: 50 } }\n", "config.yaml");
+	assert(config.ui.history.initial_events == 50);
+
+	assertThrown!Exception(parseYamlConfigString!CydoConfig(
+		"workspaces: {}\nui: { history: { initial_events: 0 } }\n", "config.yaml"));
 }

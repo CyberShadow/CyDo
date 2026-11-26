@@ -8,7 +8,7 @@ import {
   applyTaskControl,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
-  requestHistoryReply,
+  enqueueHistoryRequest,
   taskStateFromCreated,
   taskStateFromEntry,
 } from "./taskFrames";
@@ -249,7 +249,7 @@ it.each<{
 
 it("starts replay with an empty transcript and counts events carrying history boundaries", () => {
   const task = reduceTaskEvent(makeTaskState(tid), userEvent, 1);
-  const replay = applyTaskControl(task, {
+  const replay = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
     tid,
     total: 2,
@@ -273,7 +273,7 @@ it("starts replay with an empty transcript and counts events carrying history bo
   expect(received.replacementEvents.get(1)).toEqual(event);
 });
 
-it("resets the transcript on reload and restores omitted prompts after the final history reply", () => {
+it("resets the transcript on reload and restores omitted prompts when the last FIFO bundle settles", () => {
   const previous = reduceTaskEvent(
     {
       ...makeTaskState(tid),
@@ -297,48 +297,67 @@ it("resets the transcript on reload and restores omitted prompts after the final
     preReloadDrafts: [{ text: "Check replay" }],
   });
 
-  const pending = requestHistoryReply(requestHistoryReply(reload));
-  const end = { type: "task_history_end", tid } as const;
-  const first = applyTaskControl(
-    {
-      ...pending,
-      historyTotal: 0,
-      historyReceived: 0,
-      sessionStatus: "compacting",
-      turnWorking: true,
-    },
-    end,
+  const pending = enqueueHistoryRequest(
+    enqueueHistoryRequest(reload, "replace"),
+    "replace",
   );
+  const start = {
+    type: "task_history_start",
+    tid,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+  } as const;
+  const end = { type: "task_history_end", tid } as const;
+  const first = applyTaskControl(applyTaskControl(pending, start), end);
   expect(first).toMatchObject({
-    pendingHistoryReplies: 1,
-    historyLoaded: false,
-    historyTotal: undefined,
-    historyReceived: undefined,
-    sessionStatus: "compacting",
-    turnWorking: true,
-    inputDraft: undefined,
+    historyRequests: ["replace"],
+    preReloadDrafts: reload.preReloadDrafts,
   });
-  expect(applyTaskControl(first, end)).toMatchObject({
-    pendingHistoryReplies: 0,
+  expect(first.inputDraft).toBeUndefined();
+  const settled = applyTaskControl(applyTaskControl(first, start), end);
+  expect(settled).toMatchObject({
+    historyRequests: [],
     historyLoaded: true,
-    everLoaded: true,
-    sessionStatus: null,
-    turnWorking: true,
     preReloadDrafts: undefined,
     inputDraft: "Check replay",
   });
 });
 
+function finishEmptyHistory(task: TaskState): TaskState {
+  const started = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
+    type: "task_history_start",
+    tid,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+  });
+  return applyTaskControl(
+    {
+      ...started,
+      sessionStatus: task.sessionStatus,
+      turnWorking: task.turnWorking,
+    },
+    { type: "task_history_end", tid },
+  );
+}
+
 it("preserves the native work signal when history finishes during a prompt", () => {
   const task = { ...makeTaskState(tid), turnWorking: true };
-  expect(
-    applyTaskControl(task, { type: "task_history_end", tid }),
-  ).toMatchObject({ isProcessing: false, turnWorking: true });
+  expect(finishEmptyHistory(task)).toMatchObject({
+    isProcessing: false,
+    turnWorking: true,
+  });
 });
 
 it("does not end the live turn when replaying a historical result", () => {
   const task = applyTaskControl(
-    { ...makeTaskState(tid), isProcessing: true },
+    enqueueHistoryRequest(
+      { ...makeTaskState(tid), isProcessing: true },
+      "replace",
+    ),
     {
       type: "task_history_start",
       tid,
@@ -367,9 +386,10 @@ it("keeps the processing status when history finishes during a turn", () => {
     sessionStatus: "compacting",
     turnWorking: true,
   };
-  expect(
-    applyTaskControl(task, { type: "task_history_end", tid }),
-  ).toMatchObject({ sessionStatus: "compacting", turnWorking: true });
+  expect(finishEmptyHistory(task)).toMatchObject({
+    sessionStatus: "compacting",
+    turnWorking: true,
+  });
 });
 
 it("displays only the echo after an identity-less receipt", () => {

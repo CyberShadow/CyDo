@@ -90,6 +90,7 @@ export function snapshotUserDrafts(
     anchor &&
     anchorIndex < 0 &&
     task.historyLoaded &&
+    task.historyReloadCycle !== "awaiting" &&
     task.historyWindowStart === 0
   )
     throw new Error(`Missing undo anchor ${anchor} in full history`);
@@ -203,7 +204,6 @@ function resetTaskTimeline(
     historyLoaded: false,
     historyTotal: undefined,
     historyReceived: undefined,
-    inputDraft: undefined,
     historyOperations: null,
     error: undefined,
     undoPending: undefined,
@@ -244,9 +244,7 @@ export function resetTaskForHistoryReplay(
     ...reset,
     historyTotal: total,
     historyReceived: 0,
-    pendingHistoryReplies: task.pendingHistoryReplies,
     preReloadDrafts: task.preReloadDrafts,
-    inputDraft: task.inputDraft,
     error: task.error,
     undoPending: task.undoPending,
     undoResult: task.undoResult,
@@ -261,7 +259,6 @@ export function resetTaskForHistoryReplay(
 export function resetTaskForReload(
   task: TaskState,
   preReloadDrafts: PreReloadDraft[] | undefined,
-  anchoredUndo = false,
 ): TaskState {
   // An undo arriving before an exit replay can lose the suffix cleared here.
   // Recovery in that order is deferred to the server-side submission ledger.
@@ -275,35 +272,17 @@ export function resetTaskForReload(
       needsAttention: false,
       hasPendingQuestion: false,
     }),
-    inputDraft:
-      anchoredUndo || task.preReloadDrafts?.length
-        ? task.inputDraft
-        : undefined,
     preReloadDrafts,
-    historyExpanding: false,
+    historyReloadCycle: "awaiting",
   };
 }
 
-/**
- * A task_reload has already reset the old lineage before it asks for history.
- * Keep live events received between that reset and task_history_start: the
- * replay response is a snapshot and cannot contain those newer events.
- */
 export function beginTaskHistoryReplay(
   task: TaskState,
   message: TaskHistoryStartMessage,
 ): TaskState {
-  const replay =
-    task.pendingHistoryReplies === 0
-      ? resetTaskForHistoryReplay(task, message.total)
-      : {
-          ...task,
-          historyLoaded: false,
-          historyTotal: message.total,
-          historyReceived: 0,
-        };
   return {
-    ...replay,
+    ...resetTaskForHistoryReplay(task, message.total),
     historyWindowStart: message.window_start,
     historyLength: message.history_length,
     historyUserBeforeWindow: message.user_before_window,

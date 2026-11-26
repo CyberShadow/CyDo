@@ -1,3 +1,4 @@
+import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   AgnosticEvent,
   AssistantContentBlock,
@@ -24,6 +25,7 @@ import { WriteBatch } from "./writeBatch";
 import {
   makeTaskState,
   type CydoMeta,
+  type HistoryRequestKind,
   type TaskState,
   type UndoPending,
 } from "./types";
@@ -215,8 +217,48 @@ export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
   );
 }
 
-export function requestHistoryReply(task: TaskState): TaskState {
-  return { ...task, pendingHistoryReplies: task.pendingHistoryReplies + 1 };
+export function enqueueHistoryRequest(
+  task: TaskState,
+  kind: HistoryRequestKind,
+): TaskState {
+  return { ...task, historyRequests: [...task.historyRequests, kind] };
+}
+
+export function historyBusy(task: TaskState): boolean {
+  return task.historyRequests.length > 0;
+}
+
+export function stagesHistoryReplay(task: TaskState): boolean {
+  return task.historyRequests[0] === "expand" && isReplaying(task);
+}
+
+function finishReloadDrafts(task: TaskState): TaskState {
+  if (historyBusy(task) || task.historyReloadCycle !== "replayed") return task;
+  return {
+    ...task,
+    inputDraft: reconcileInputDraft(task) ?? task.inputDraft,
+    historyReloadCycle: undefined,
+    preReloadDrafts: undefined,
+  };
+}
+
+export function settleHistoryRequestError(task: TaskState): TaskState {
+  const [kind, ...historyRequests] = task.historyRequests;
+  assertHistoryReplyPhase("error", {
+    outstanding: task.historyRequests.length,
+    started: task.historyReplyStarted,
+  });
+  return finishReloadDrafts({
+    ...task,
+    historyRequests,
+    ...(kind === "replace"
+      ? {
+          historyLoaded: true,
+          historyTotal: undefined,
+          historyReceived: undefined,
+        }
+      : {}),
+  });
 }
 
 export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
@@ -268,37 +310,37 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "permission_draft_updated":
       return applyPromptDraftUpdate(task, msg);
     case "task_history_start":
-      return beginTaskHistoryReplay(task, msg);
-    case "task_history_end": {
-      const pendingHistoryReplies = Math.max(0, task.pendingHistoryReplies - 1);
-      if (pendingHistoryReplies > 0)
-        return {
-          ...task,
-          historyTotal: undefined,
-          historyReceived: undefined,
-          pendingHistoryReplies,
-        };
+      assertHistoryReplyPhase("start", {
+        outstanding: task.historyRequests.length,
+        started: task.historyReplyStarted,
+      });
       return {
+        ...beginTaskHistoryReplay(task, msg),
+        historyReplyStarted: true,
+      };
+    case "task_history_end":
+      assertHistoryReplyPhase("end", {
+        outstanding: task.historyRequests.length,
+        started: task.historyReplyStarted,
+      });
+      return finishReloadDrafts({
         ...task,
         historyLoaded: true,
         everLoaded: true,
         historyTotal: undefined,
         historyReceived: undefined,
-        preReloadDrafts: undefined,
-        pendingHistoryReplies: 0,
-        inputDraft:
-          reconcileInputDraft(task) ??
-          (task.preReloadDrafts?.length ? task.inputDraft : undefined),
+        historyRequests: task.historyRequests.slice(1),
+        historyReplyStarted: false,
+        historyReloadCycle: task.historyReloadCycle ? "replayed" : undefined,
         sessionStatus: task.isProcessing ? task.sessionStatus : null,
         compactOutputChars: task.isProcessing ? task.compactOutputChars : null,
-      };
-    }
+      });
     case "task_reload": {
       const drafts = mergeReloadDrafts(
         task.preReloadDrafts,
         snapshotUserDrafts(task, msg),
       );
-      return resetTaskForReload(task, drafts, msg.undo_anchor !== undefined);
+      return resetTaskForReload(task, drafts);
     }
     default:
       return assertNever(msg);

@@ -18,7 +18,7 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byNam
 import cydo.protocol : TaskSettingsDefaults;
 import cydo.runtime.config : UiConfig;
 import cydo.protocol.typescript : protocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerStatusMessage, ServerUi, ServerUsageUi;
+import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	bool canKill, string driver, string usageProfile, string killScope = null)
@@ -223,7 +223,8 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 		readBuildId(webDistDir),
 		protocolFingerprint,
 		ServerUi(ServerUsageUi(ui.usage.coloring, ui.usage.remaining),
-			ServerSidebarUi(ui.sidebar.order, ui.sidebar.sort)),
+			ServerSidebarUi(ui.sidebar.order, ui.sidebar.sort),
+			ServerHistoryUi(ui.history.initial_events)),
 		heicConversion,
 		ui.custom_css.contents,
 	));
@@ -231,10 +232,32 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 
 unittest
 {
-	import std.algorithm : canFind;
 	import ae.utils.json : JSONPartial, jsonParse;
+	import std.algorithm : canFind;
 
-	@JSONPartial static struct StatusFingerprint { string protocol_fingerprint; }
+	struct UsageProbe
+	{
+		string coloring;
+		bool remaining;
+	}
+	struct SidebarProbe
+	{
+		string order;
+		string sort;
+	}
+	struct UiProbe
+	{
+		UsageProbe usage;
+		SidebarProbe sidebar;
+		ServerHistoryUi history;
+	}
+	@JSONPartial struct StatusProbe
+	{
+		string protocol_fingerprint;
+		UiProbe ui;
+		HeicConversionStatus heic_conversion;
+		string custom_css;
+	}
 
 	import std.file : write;
 	import cydo.foundation.testing : TestDir;
@@ -242,21 +265,24 @@ unittest
 	auto scratch = TestDir("ws");
 	auto dist = scratch.path ~ "/";
 	auto status = buildServerStatus(false, false, dist, UiConfig.init,
-		HeicConversionStatus(false, "not configured"));
-	assert(status.jsonParse!StatusFingerprint.protocol_fingerprint == protocolFingerprint);
-	assert(status.canFind(`"ui":{"usage":{"coloring":"pace","remaining":false},"sidebar":{"order":"oldest_first","sort":"creation"}}`), status);
-	assert(status.canFind(`"heic_conversion":{"available":false,"reason":"not configured"}`), status);
-	assert(!status.canFind(`"custom_css"`), status);
+		HeicConversionStatus(false, "not configured")).jsonParse!StatusProbe;
+	assert(status.protocol_fingerprint == protocolFingerprint);
+	assert(status.ui.usage == UsageProbe("pace", false));
+	assert(status.ui.history.initial_events == 1000);
+	assert(status.ui.sidebar == SidebarProbe("oldest_first", "creation"));
+	assert(status.heic_conversion == HeicConversionStatus(false, "not configured"));
+	assert(status.custom_css is null);
 
 	write(dist ~ "index.html", `<script src="/assets/index-fixture.js"></script>`);
 	UiConfig ui;
 	ui.custom_css.path = "/private/custom.css";
 	ui.custom_css.contents = "body { color: red; }";
-	status = buildServerStatus(false, false, dist, ui,
+	auto wireStatus = buildServerStatus(false, false, dist, ui,
 		HeicConversionStatus(true));
-	assert(status.canFind(`"heic_conversion":{"available":true}`), status);
-	assert(status.canFind(`"custom_css":"body { color: red; }"`), status);
-	assert(!status.canFind(ui.custom_css.path), status);
+	status = wireStatus.jsonParse!StatusProbe;
+	assert(!wireStatus.canFind(ui.custom_css.path), wireStatus);
+	assert(status.heic_conversion == HeicConversionStatus(true));
+	assert(status.custom_css == ui.custom_css.contents);
 	assert(readBuildId(dist) == "fixture");
 }
 

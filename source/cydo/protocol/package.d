@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 18;
+enum protocolRevision = 19;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -265,10 +265,16 @@ struct ServerSidebarUi
 	SidebarSort sort;
 }
 
+struct ServerHistoryUi
+{
+	int initial_events;
+}
+
 struct ServerUi
 {
 	ServerUsageUi usage;
 	ServerSidebarUi sidebar;
+	ServerHistoryUi history;
 }
 
 struct HeicConversionStatus

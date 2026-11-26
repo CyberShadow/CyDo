@@ -6,8 +6,11 @@ import {
 } from "./sessionReducer";
 import { makeTaskState, TaskState } from "./types";
 import { deriveBandStatus } from "./components/StatusBand";
-import { applyTaskControl, reduceTaskEvent } from "./taskFrames";
-import { beginTaskHistoryReplay } from "./historyReplayReset";
+import {
+  applyTaskControl,
+  enqueueHistoryRequest,
+  reduceTaskEvent,
+} from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
 import type {
@@ -769,9 +772,9 @@ describe("history boundary replacement", () => {
 
   it("replaces an assistant turn without changing display state", () => {
     const raw = { type: "turn/stop", uuid: "turn" };
-    const state = {
+    const state: TaskState = {
       ...makeState(),
-      pendingHistoryReplies: 2,
+      historyRequests: ["replace", "replace"],
       messages: [
         {
           id: "a",
@@ -793,7 +796,7 @@ describe("history boundary replacement", () => {
     expect(next.messages).toHaveLength(1);
     expect(next.messages[0]?.content).toEqual(state.messages[0]?.content);
     expect(next.messages[0]?.blockIds).toEqual(["b"]);
-    expect(next.pendingHistoryReplies).toBe(2);
+    expect(next.historyRequests).toEqual(["replace", "replace"]);
   });
 });
 
@@ -3034,8 +3037,8 @@ describe("live Claude merged sends", () => {
 
   it("removes visible members when a live merge names a pre-window canonical row", () => {
     const start = 10;
-    const window = beginTaskHistoryReplay(
-      { ...makeState(), driver: "claude" },
+    const window = applyTaskControl(
+      enqueueHistoryRequest({ ...makeState(), driver: "claude" }, "replace"),
       {
         type: "task_history_start",
         tid: 1,

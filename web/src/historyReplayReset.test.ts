@@ -86,7 +86,7 @@ function makeRichState(): TaskState {
     ],
     historyTotal: 9,
     historyReceived: 5,
-    pendingHistoryReplies: 2,
+    historyRequests: ["replace", "replace"],
     preReloadDrafts: [{ text: "draft A", identities: [] }],
     inputDraft: "draft B",
     error: "stderr line",
@@ -232,7 +232,7 @@ describe("history replay reset", () => {
     expect(reloading.messages).toEqual([before.messages[1]]);
     const request = {
       ...reloading,
-      pendingHistoryReplies: 1,
+      historyRequests: ["replace" as const],
     };
     const start = {
       type: "task_history_start" as const,
@@ -478,7 +478,7 @@ describe("history replay reset", () => {
       const replay = applyTaskControl(
         {
           ...reloading,
-          pendingHistoryReplies: 1,
+          historyRequests: ["replace" as const],
         },
         start,
       );
@@ -576,32 +576,33 @@ describe("history replay reset", () => {
     expect(reconcileInputDraft(replayed)).toBe(text);
   });
 
-  it("keeps live events that arrive after reload before its replay starts", () => {
-    const reloaded = {
-      ...makeTaskState(1, true, true),
-      pendingHistoryReplies: 1,
-      messages: [
-        {
-          id: "live-third",
-          type: "assistant" as const,
-          content: [{ type: "text" as const, text: "third-reply" }],
-        },
-      ],
-    };
-
-    const started = beginTaskHistoryReplay(reloaded, {
+  it("rebuilds every bundle while retaining the client-owned draft", () => {
+    const task = resetTaskForReload(makeRichState(), [
+      { text: "unpersisted", identities: ["unpersisted"] },
+    ]);
+    const header = {
       type: "task_history_start",
       tid: 1,
-      total: 4,
+      total: 1,
       window_start: 0,
-      history_length: 4,
+      history_length: 1,
       user_before_window: false,
+    } as const;
+    const first = beginTaskHistoryReplay(task, header);
+    const next = beginTaskHistoryReplay(
+      { ...first, messages: makeRichState().messages },
+      header,
+    );
+    expect(next.messages).toEqual(
+      makeRichState().messages.filter((message) => message.ackState === 4),
+    );
+    expect(next).toMatchObject({
+      historyReloadCycle: "awaiting",
+      historyLoaded: false,
+      historyReceived: 0,
+      inputDraft: "draft B",
+      preReloadDrafts: [{ text: "unpersisted", identities: ["unpersisted"] }],
     });
-
-    expect(started.messages).toEqual(reloaded.messages);
-    expect(started.historyLoaded).toBe(false);
-    expect(started.historyTotal).toBe(4);
-    expect(started.historyReceived).toBe(0);
   });
 
   it("preserves task metadata but clears replay-derived timeline state", () => {
@@ -700,7 +701,7 @@ describe("history replay reset", () => {
       lastActive: before.lastActive,
       everLoaded: before.everLoaded,
       preReloadDrafts,
-      pendingHistoryReplies: before.pendingHistoryReplies,
+      historyRequests: before.historyRequests,
       undoResult: before.undoResult,
       alive: false,
       isProcessing: false,
@@ -1142,7 +1143,6 @@ it.each([
     const reloading = resetTaskForReload(
       live,
       snapshotUserDrafts(live, { reason: "undo", undo_anchor: "undo-here" }),
-      true,
     );
     const replayed = reduceMessage(
       reduceMessage(

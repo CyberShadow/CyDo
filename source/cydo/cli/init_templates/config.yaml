@@ -927,6 +927,14 @@ workspaces: {}
 # auth:
 #   session_lifetime: {days: 7}
 
+## ui.history
+## Purpose: Limits the initial replay to the newest events. The actual
+##   replay starts at a message boundary, and users can load earlier history.
+## initial_events: Positive integer, 1000 by default.
+# ui:
+#   history:
+#     initial_events: 1000
+
 ## disk_cleanup_threshold_bytes
 ## Purpose: Sets the threshold for a task's disk cleanup request.
 ## Type: Positive integer number of bytes.
@@ -960,6 +968,8 @@ workspaces: {}
 #   sidebar:
 #     order: oldest_first
 #     sort: creation
+#   history:
+#     initial_events: 1000
 # auth:
 #   session_lifetime: {days: 7}
 # disk_cleanup_threshold_bytes: 10485760

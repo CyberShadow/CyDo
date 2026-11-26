@@ -30,7 +30,7 @@ beforeAll(() => {
 });
 
 const tid = 42;
-const path = "/source/project";
+let path: string;
 const frames = new Map<number, FrameRequestCallback>();
 const addToast = vi.fn();
 let frameId = 0;
@@ -92,7 +92,7 @@ const MockConnection = vi.hoisted(
       readonly sendPermissionPromptResponse =
         vi.fn<Connection["sendPermissionPromptResponse"]>();
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>();
-      readonly requestHistory = vi.fn<Connection["requestHistory"]>();
+      readonly requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
 
       connect() {
         this.onStatusChange("connected");
@@ -147,8 +147,27 @@ async function flush(deliverMessages: () => void) {
   deepFreeze(manager.tasks);
 }
 
+function publishServerStatus(initialEvents: number) {
+  return flush(() => {
+    connection.onControlMessage({
+      type: "server_status",
+      protocol_fingerprint: PROTOCOL_FINGERPRINT,
+      dev_mode: false,
+      build_id: "",
+      ui: {
+        history: { initial_events: initialEvents },
+        usage: { coloring: "pace", remaining: false },
+        sidebar: { order: "oldest_first", sort: "creation" },
+      },
+      heic_conversion: { available: true },
+      auth_enabled: false,
+    });
+  });
+}
+
 describe("task event batches", () => {
   beforeEach(async () => {
+    path = "/source/project";
     vi.stubGlobal("location", { pathname: path });
     vi.stubGlobal("CSS", { supports: () => false });
     vi.stubGlobal("document", browserDocument);
@@ -176,6 +195,7 @@ describe("task event batches", () => {
       render(h(Probe, {}), root);
     });
     await flush(() => {
+      connection.onControlMessage({ type: "workspaces_list", workspaces: [] });
       connection.onControlMessage({
         type: "tasks_list",
         complete: true,
@@ -240,6 +260,7 @@ describe("task event batches", () => {
           dev_mode: false,
           build_id: "",
           ui: {
+            history: { initial_events: 1000 },
             usage: { coloring: "pace", remaining: false },
             sidebar: { order: "oldest_first", sort },
           },
@@ -301,6 +322,37 @@ describe("task event batches", () => {
       answer,
     );
     expect(currentTask()).toBe(current);
+  });
+
+  it("waits for server status before requesting history with the configured budget", async () => {
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    expect(connection.requestHistory).not.toHaveBeenCalled();
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "server_status",
+        protocol_fingerprint: PROTOCOL_FINGERPRINT,
+        dev_mode: false,
+        build_id: "",
+        ui: {
+          history: { initial_events: 50 },
+          usage: { coloring: "pace", remaining: false },
+          sidebar: { order: "oldest_first", sort: "creation" },
+        },
+        heic_conversion: { available: true },
+        auth_enabled: false,
+      });
+    });
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      50,
+      0,
+    );
   });
 
   it("publishes one tasks map for 200 events and matches sequential reduction", async () => {
@@ -466,6 +518,22 @@ describe("task event batches", () => {
     if (replayEvents.length === 100) break;
   }
 
+  async function requestInitialHistory(initialEvents?: number) {
+    const previousPath = path;
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    if (initialEvents !== undefined) await publishServerStatus(initialEvents);
+    path = previousPath;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    expect(currentTask().historyRequests).toEqual(["replace"]);
+  }
+
   function startHistory(total = replayEvents.length) {
     connection.onControlMessage({
       type: "task_history_start",
@@ -482,6 +550,7 @@ describe("task event batches", () => {
   }
 
   it("discards a pre-window replacement before the next replay can reuse its sequence", async () => {
+    await requestInitialHistory(3);
     const olderUser = {
       type: "item/started",
       item_type: "user_message",
@@ -523,6 +592,11 @@ describe("task event batches", () => {
     });
     expect(currentTask()).toBe(before);
 
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await flush(() => {
+      connection.onControlMessage({ type: "task_reload", tid, reason: "exit" });
+    });
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
@@ -553,13 +627,15 @@ describe("task event batches", () => {
       historyTotal: undefined,
       historyReceived: undefined,
       preReloadDrafts: undefined,
-      pendingHistoryReplies: 0,
+      historyRequests: [],
+      historyReplyStarted: false,
       inputDraft: undefined,
       sessionStatus: task.isProcessing ? task.sessionStatus : null,
     };
   }
 
   it("preserves a live agent acknowledgement through a history replay", async () => {
+    await requestInitialHistory(3);
     const nonce = "queued";
     const event = {
       type: "item/started",
@@ -581,6 +657,7 @@ describe("task event batches", () => {
   });
 
   it("publishes only history progress across five frames, then the full replay", async () => {
+    await requestInitialHistory(3);
     await flush(startHistory);
     const start = currentTask();
     expect(start).toMatchObject({
@@ -635,6 +712,7 @@ describe("task event batches", () => {
   });
 
   it("publishes a mid-replay title update immediately and resumes replay", async () => {
+    await requestInitialHistory(3);
     await flush(startHistory);
     const start = currentTask();
     const first = replayEvents.slice(0, 50);
@@ -668,6 +746,7 @@ describe("task event batches", () => {
   });
 
   it("publishes history progress and the same final replay while hidden", async () => {
+    await requestInitialHistory(3);
     async function flushHidden(deliverMessage: () => void) {
       await act(deliverMessage);
       expect(frames.size).toBe(0);
@@ -906,6 +985,7 @@ describe("task event batches", () => {
   });
 
   it("shows the submitted permission as soon as its block replays", async () => {
+    await requestInitialHistory(3);
     const submitted = await submitPermission();
     await flush(startHistory);
     await flush(() => {
@@ -921,6 +1001,7 @@ describe("task event batches", () => {
   });
 
   it("clears the submitted permission as soon as acceptance replays", async () => {
+    await requestInitialHistory(3);
     await flush(startHistory);
     const start = currentTask();
     const earlyEvents = replayEvents.slice(0, 5);
@@ -958,6 +1039,7 @@ describe("task event batches", () => {
   });
 
   it("keeps the same write batch open until the replay is published", async () => {
+    await requestInitialHistory(3);
     const submitted = await submitPermission();
     await flush(startHistory);
     const object = vi.spyOn(WriteBatch.prototype, "object");
@@ -990,6 +1072,7 @@ describe("task event batches", () => {
   });
 
   it("closes the replay batch and clears the task store on unmount before the connection closes", async () => {
+    await requestInitialHistory(3);
     await flush(startHistory);
     await flush(() => {
       deliver(replayEvents[0]!);
@@ -1020,6 +1103,7 @@ describe("task event batches", () => {
   });
 
   it("restores a locally withdrawn prompt when the confirmation is replayed", async () => {
+    await publishServerStatus(3);
     const text = "Restore my queued prompt";
     await act(() => {
       manager.send(currentTask().uuid, text);
@@ -1030,9 +1114,12 @@ describe("task event batches", () => {
     });
     expect(connection.unsendMessage).toHaveBeenCalledWith(tid, nonce);
 
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
     await flush(() => {
       connection.onControlMessage({ type: "task_reload", tid, reason: "edit" });
     });
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 3, 0);
     await flush(() => {
       connection.onControlMessage({
         type: "task_history_start",
@@ -1080,11 +1167,12 @@ describe("task event batches", () => {
       historyLoaded: true,
       historyReceived: undefined,
       historyOperations,
-      inputDraft: undefined,
+      inputDraft: text,
     });
   });
 
   it("keeps a root pending message when a nested replay echo matches its text", async () => {
+    await requestInitialHistory(3);
     const user = {
       type: "item/started",
       item_type: "user_message",
@@ -1117,6 +1205,7 @@ describe("task event batches", () => {
 
   describe("wire stderr adjacency", () => {
     it("groups live stderr the same as persisted replay across a live session status", async () => {
+      await requestInitialHistory(3);
       const first = { type: "process/stderr", text: "first" } as const;
       const second = { type: "process/stderr", text: "second" } as const;
       await flush(() => {
@@ -1138,6 +1227,15 @@ describe("task event batches", () => {
       const live = stderrContent();
       expect(currentTask().sessionStatus).not.toBeNull();
 
+      path = `/source/project/task/${tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_reload",
+          tid,
+          reason: "exit",
+        });
+      });
       await flush(() => {
         startHistory(2);
         connection.onTaskMessage(tid, first, 0);
@@ -1153,6 +1251,7 @@ describe("task event batches", () => {
     it.each([false, true])(
       "separates stderr around an unconfirmed user frame (live=%s)",
       async (live) => {
+        await requestInitialHistory(3);
         await flush(() => {
           startHistory(live ? 1 : 3);
           connection.onTaskMessage(

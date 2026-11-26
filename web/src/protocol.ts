@@ -420,7 +420,7 @@ export interface ErrorMessage {
   type: "error";
   message: string;
   tid?: number;
-  operation?: "undo_preview";
+  operation?: "undo_preview" | "request_history";
   correlation_id?: string;
 }
 export type UndoCountUnit = "codex_turns" | "history_entries";
@@ -500,9 +500,14 @@ export interface DraftUpdatedMessage {
 export type UsageUiConfig = ServerUsageUi;
 export type SidebarUiConfig = Partial<ServerSidebarUi>;
 
+export interface HistoryUiConfig {
+  initial_events: number;
+}
+
 export interface UiConfig {
   sidebar?: SidebarUiConfig;
   usage?: UsageUiConfig;
+  history?: HistoryUiConfig;
 }
 
 export interface TaskDeletedMessage {

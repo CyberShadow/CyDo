@@ -1,7 +1,9 @@
+import { assertHistoryReplyPhase } from "../historyReplyPhase";
+
 interface HistoryRequest {
   outstanding: number;
   started: boolean;
-  capture?: () => void;
+  capture?: (error?: string) => void;
 }
 
 export class HistoryRequests {
@@ -25,7 +27,7 @@ export class HistoryRequests {
     this.sendRequest(tid, true);
   }
 
-  tryExplicitReload(tid: number, capture: () => void): boolean {
+  tryExplicitReload(tid: number, capture: (error?: string) => void): boolean {
     if (this.requests.get(tid)?.outstanding) return false;
     this.sendRequest(tid, false).capture = capture;
     return true;
@@ -33,19 +35,25 @@ export class HistoryRequests {
 
   start(tid: number) {
     const request = this.requests.get(tid);
-    if (!request || request.outstanding === 0 || request.started)
-      throw new Error(`Unexpected history start for tid ${tid}`);
+    assertHistoryReplyPhase("start", request, tid);
     request.started = true;
   }
 
   complete(tid: number, finishReplay: () => void) {
     const request = this.requests.get(tid);
-    if (!request?.started)
-      throw new Error(`Unexpected history end for tid ${tid}`);
+    assertHistoryReplyPhase("end", request, tid);
     finishReplay();
     --request.outstanding;
     request.started = false;
     request.capture?.();
+    request.capture = undefined;
+  }
+
+  reject(tid: number, message: string) {
+    const request = this.requests.get(tid);
+    assertHistoryReplyPhase("error", request, tid);
+    --request.outstanding;
+    request.capture?.(message);
     request.capture = undefined;
   }
 

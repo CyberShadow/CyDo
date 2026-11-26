@@ -80,6 +80,7 @@ describe("TaskModel", () => {
       text: "Removed output",
     });
 
+    model.requestHistory(2);
     model.applyControl({
       type: "task_history_start",
       tid: 2,
@@ -139,6 +140,7 @@ describe("TaskModel", () => {
       reason: "Unsupported event: vendor/live-only",
     });
 
+    model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
       tid: 1,
@@ -162,6 +164,7 @@ describe("TaskModel", () => {
       extras: { vendorReplay: "same metadata" },
     };
     model.applyEvent(1, message, 1);
+    model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
       tid: 1,
@@ -184,6 +187,8 @@ describe("TaskModel", () => {
       ...userMessage("Stored prompt"),
       history_boundary: { anchor: "line:12", kind: "user" },
     };
+    model.applyControl({ type: "task_created", tid: 1 });
+    model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
       tid: 1,
@@ -321,7 +326,7 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
 });
 
 it.each([true, false])(
-  "restores only unconfirmed input on reload (pending: %s)",
+  "restores only unconfirmed input across repeated reloads (pending: %s)",
   (pending) => {
     const model = new TaskModel();
     model.applyControl({ type: "task_created", tid: 1 });
@@ -335,6 +340,7 @@ it.each([true, false])(
     expect(model.tasks.get(1)?.messages).toEqual([]);
 
     model.requestHistory(1);
+    model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     model.applyControl({
       type: "task_history_start",
       tid: 1,
@@ -344,12 +350,13 @@ it.each([true, false])(
       user_before_window: false,
     });
     expect(model.tasks.get(1)).toMatchObject({
-      pendingHistoryReplies: 1,
+      historyRequests: ["replace"],
       historyTotal: 0,
     });
+    expect(model.tasks.get(1)?.inputDraft).toBeUndefined();
     model.applyControl({ type: "task_history_end", tid: 1 });
     expect(model.tasks.get(1)).toMatchObject({
-      pendingHistoryReplies: 0,
+      historyRequests: [],
       historyLoaded: true,
       inputDraft: pending ? "Omitted prompt" : undefined,
     });
@@ -390,6 +397,7 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
+      history: { initial_events: 1000 },
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },
     },
@@ -403,6 +411,7 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
+      history: { initial_events: 1000 },
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },
     },

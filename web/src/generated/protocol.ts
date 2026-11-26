@@ -118,9 +118,14 @@ export interface ServerSidebarUi {
   sort: SidebarSort;
 }
 
+export interface ServerHistoryUi {
+  initial_events: number;
+}
+
 export interface ServerUi {
   usage: ServerUsageUi;
   sidebar: ServerSidebarUi;
+  history: ServerHistoryUi;
 }
 
 export interface HeicConversionStatus {
@@ -681,4 +686,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "b07b9aa9098f39d0";
+export const PROTOCOL_FINGERPRINT = "a8fefd86d810b093";

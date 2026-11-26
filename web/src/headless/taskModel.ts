@@ -7,7 +7,8 @@ import {
   assertNever,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
-  requestHistoryReply,
+  enqueueHistoryRequest,
+  settleHistoryRequestError,
   taskStateFromCreated,
   taskStateFromEntry,
 } from "../taskFrames";
@@ -81,7 +82,7 @@ export class TaskModel {
     const task = this.tasks.get(tid);
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);
-    this.tasks.set(tid, requestHistoryReply(task));
+    this.tasks.set(tid, enqueueHistoryRequest(task, "replace"));
   }
 
   private snapshot(entry: TaskListEntry) {
@@ -159,6 +160,10 @@ export class TaskModel {
       case "task_write_result":
         break;
       case "error":
+        if (msg.operation === "request_history" && msg.tid !== undefined) {
+          this.update(msg.tid, settleHistoryRequestError);
+          break;
+        }
         throw new Error(JSON.stringify(msg));
       default:
         assertNever(msg);

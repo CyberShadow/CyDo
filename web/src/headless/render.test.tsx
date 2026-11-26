@@ -3,7 +3,7 @@ import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import {
   applyTaskControl,
   reduceTaskEvent,
-  requestHistoryReply,
+  enqueueHistoryRequest,
 } from "../taskFrames";
 import { makeTaskState, type Block, type TaskState } from "../types";
 import type { HarnessClient } from "./client";
@@ -140,12 +140,13 @@ function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
       content: [{ type: "text", text: "Recovered input" }],
     },
   );
-  const reloading = requestHistoryReply(
+  const reloading = enqueueHistoryRequest(
     applyTaskControl(withPrompt, {
       type: "task_reload",
       tid: 1,
       reason: "exit",
     }),
+    "replace",
   );
   const replaying = applyTaskControl(reloading, {
     type: "task_history_start",
@@ -160,7 +161,6 @@ function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
     tid: 1,
   });
 }
-
 it("does not recover a confirmed prompt when an exited task has empty history", () => {
   const { task } = fixture();
   expect(taskAfterExitReload(task, false).inputDraft).toBeUndefined();

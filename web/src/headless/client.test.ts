@@ -13,6 +13,7 @@ const matchingServerStatus: ServerStatusMessage = {
   dev_mode: false,
   auth_enabled: false,
   ui: {
+    history: { initial_events: 1000 },
     usage: { coloring: "pace", remaining: false },
     sidebar: { order: "oldest_first", sort: "creation" },
   },
@@ -422,16 +423,16 @@ it("balances pending replies after a server-initiated task reload", () => {
   socket.receive({ type: "task_created", tid: 1 });
   socket.receive({ type: "task_history_start", tid: 1, total: 0 });
   socket.receive({ type: "task_history_end", tid: 1 });
-  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(0);
+  expect(client.tasks.get(1)?.historyRequests).toEqual([]);
 
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
-  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(1);
+  expect(client.tasks.get(1)?.historyRequests).toEqual(["replace"]);
   expect(client.tasks.get(1)?.historyLoaded).toBe(false);
   socket.receive({ type: "task_history_start", tid: 1, total: 0 });
-  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(1);
+  expect(client.tasks.get(1)?.historyRequests).toEqual(["replace"]);
   socket.receive({ type: "task_history_end", tid: 1 });
   expect(client.tasks.get(1)).toMatchObject({
-    pendingHistoryReplies: 0,
+    historyRequests: [],
     historyLoaded: true,
   });
 });
@@ -489,10 +490,10 @@ it("applies overlapping background history bundles without duplicating the final
   expect(client.tasks.get(1)?.messages).toMatchObject([
     { type: "user", content: [{ text: "retained" }] },
   ]);
-  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(0);
+  expect(client.tasks.get(1)?.historyRequests).toEqual([]);
 });
 
-it("drains pending history and rejects an explicit reload when the task is deleted", async () => {
+it("discards a deleted task’s pending reload while another task finishes replaying", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
@@ -504,6 +505,7 @@ it("drains pending history and rejects an explicit reload when the task is delet
     { type: "request_history", tid: 1 },
     { type: "request_history", tid: 1 },
   ]);
+  socket.receive({ type: "task_created", tid: 2 });
   const drained = vi.fn();
   void client.waitForHistory().then(drained);
   await vi.advanceTimersByTimeAsync(25);
@@ -511,10 +513,18 @@ it("drains pending history and rejects an explicit reload when the task is delet
 
   socket.receive({ type: "task_deleted", tid: 1 });
   await Promise.all([
-    expect.soft(reload).rejects.toThrow(/task .*deleted/i),
+    expect(reload).rejects.toThrow(/task .*deleted/i),
     vi.advanceTimersByTimeAsync(100),
   ]);
+  expect(client.tasks.has(1)).toBe(false);
+  expect(drained).not.toHaveBeenCalled();
+
+  historyReply(socket, 2, "surviving history");
+  await vi.advanceTimersByTimeAsync(25);
   expect(drained).toHaveBeenCalledOnce();
+  expect(client.tasks.get(2)?.messages).toMatchObject([
+    { type: "user", content: [{ text: "surviving history" }] },
+  ]);
 });
 
 it("does not request history when an observed root task reloads", () => {

@@ -17292,6 +17292,16 @@ unittest
 	auto access = app.resolveImportPreview(*task, "local");
 	assert(access.previewWorkspace.get == "local" && access.profile.root == fixture.profileRoot);
 	assertThrown!Exception(app.resolveImportPreview(*task, "other"));
+
+	auto socket = fixture.base.socket;
+	auto before = socket.sent.length;
+	app.handleRequestHistory(socket, RequestHistory(tid: fixture.tid, workspace: "local"));
+	app.handleRequestHistory(socket, RequestHistory(tid: fixture.tid, workspace: "other"));
+	assert(socket.sent.length == before, "The rejection must wait for the older preview bundle");
+	drainNextTicks();
+	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 2]).type == "task_history_end");
+	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(error.tid == fixture.tid && error.operation == "request_history");
 }
 
 unittest

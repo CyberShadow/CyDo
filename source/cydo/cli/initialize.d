@@ -9,7 +9,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointD
 	UserEntryPointDef, WorktreeMode,
 	byName, loadTaskTypes;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, loadConfig,
-	GitIdentityConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
+	GitIdentityConfig, HistoryUiConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
 	ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, UiConfig, UsageUiConfig, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 import cydo.runtime.config.yaml : loadYamlString, parseYamlConfigString;
@@ -354,6 +354,7 @@ version (linux) unittest
 	assertKeys!UiConfig(at(root, ["ui"]));
 	assertKeys!UsageUiConfig(at(root, ["ui", "usage"]));
 	assertKeys!SidebarUiConfig(at(root, ["ui", "sidebar"]));
+	assertKeys!HistoryUiConfig(at(root, ["ui", "history"]));
 	assertKeys!WorkspaceConfig(at(root, ["workspaces", "example-project"]), ["name"]);
 	assertKeys!SandboxConfig(at(root, ["sandbox"]));
 	assertKeys!GitIdentityConfig(at(root, ["sandbox", "git"]));

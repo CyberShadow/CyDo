@@ -63,9 +63,9 @@ export class HarnessClient {
   }
 
   private createHistoryRequests() {
-    return new HistoryRequests((tid, serverReload) => {
+    return new HistoryRequests((tid) => {
       this.send({ type: "request_history", tid });
-      if (serverReload) this.model.requestHistory(tid);
+      this.model.requestHistory(tid);
     });
   }
 
@@ -145,6 +145,15 @@ export class HarnessClient {
   }
 
   private control(msg: ControlMessage) {
+    if (
+      msg.type === "error" &&
+      msg.operation === "request_history" &&
+      msg.tid !== undefined
+    ) {
+      this.model.applyControl(msg);
+      this.historyRequests.reject(msg.tid, msg.message);
+      return;
+    }
     if (msg.type === "task_history_end") {
       this.historyRequests.complete(msg.tid, () => {
         this.model.applyControl(msg);
@@ -381,15 +390,19 @@ export class HarnessClient {
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);
     let snapshot: TaskState | undefined;
+    let failure: string | undefined;
     let sent = false;
     return this.waitFor(
       `history reload for tid ${tid}`,
       () => {
+        if (failure !== undefined) throw new Error(failure);
         if (this.tasks.get(tid)?.uuid !== task.uuid)
           throw new Error(`Cannot reload history: task ${tid} was deleted`);
         if (!sent) {
-          sent = this.historyRequests.tryExplicitReload(tid, () => {
-            snapshot = structuredClone(this.tasks.get(tid)!);
+          sent = this.historyRequests.tryExplicitReload(tid, (message) => {
+            if (message === undefined)
+              snapshot = structuredClone(this.tasks.get(tid)!);
+            else failure = message;
           });
         }
         return snapshot;

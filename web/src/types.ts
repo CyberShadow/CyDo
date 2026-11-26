@@ -351,6 +351,8 @@ export interface ItemEnrichment {
   spawnedTids?: ReadonlyMap<number, number>;
 }
 
+export type HistoryRequestKind = "replace" | "expand";
+
 export interface TaskState {
   usageProfile?: string;
   uuid: string;
@@ -391,7 +393,9 @@ export interface TaskState {
   historyLength: number;
   historyUserBeforeWindow: boolean;
   historyWindowRequest?: number;
-  historyExpanding: boolean;
+  historyRequests: readonly HistoryRequestKind[];
+  historyReplyStarted: boolean;
+  historyReloadCycle?: "awaiting" | "replayed";
   /** User message candidates captured at the start of an in-flight reconciliation
    *  cycle. Set on the first task_reload that opens a cycle; cleared at the
    *  closing task_history_end. Untouched by intermediate reloads. */
@@ -399,7 +403,6 @@ export interface TaskState {
   /** Number of outstanding task_history_end replies expected for this task.
    *  Incremented on every requestHistory send, decremented on every
    *  task_history_end receive. Reconciliation runs when this transitions 1→0. */
-  pendingHistoryReplies: number;
   /** Recovered draft text to inject into the input box once after a reload. */
   inputDraft?: string;
   workspace?: string;
@@ -509,11 +512,11 @@ export function makeTaskState(
     alive,
     resumable,
     msgIdCounter: 0,
-    pendingHistoryReplies: 0,
     historyWindowStart: 0,
     historyLength: 0,
     historyUserBeforeWindow: false,
-    historyExpanding: false,
+    historyRequests: [],
+    historyReplyStarted: false,
     title,
     historyLoaded,
     workspace,

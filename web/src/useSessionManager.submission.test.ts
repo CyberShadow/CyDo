@@ -230,6 +230,7 @@ vi.mock("./connection", () => {
 
     readonly connect = vi.fn(() => {
       if (testState.autoConnect) this.onStatusChange?.("connected");
+      this.onControlMessage?.(serverStatus());
     });
     readonly disconnect = vi.fn(() => {
       this.onStatusChange?.("disconnected");
@@ -316,6 +317,37 @@ function ManagerProbe() {
       globalAttention: null,
     }),
   });
+}
+
+function serverStatus(): ControlMessage {
+  return {
+    type: "server_status",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
+    dev_mode: false,
+    build_id: "",
+    ui: {
+      history: { initial_events: 500 },
+      usage: { coloring: "pace", remaining: false },
+      sidebar: { order: "oldest_first", sort: "creation" },
+    },
+    heic_conversion: { available: false },
+    auth_enabled: false,
+  };
+}
+
+function replyWithEmptyHistory(
+  connection: NonNullable<typeof testState.connection>,
+  tid: number,
+): void {
+  connection.onControlMessage?.({
+    type: "task_history_start",
+    tid,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+  });
+  connection.onControlMessage?.({ type: "task_history_end", tid });
 }
 
 async function renderManager(): Promise<TaskManager> {
@@ -976,7 +1008,55 @@ describe("submission acknowledgement routing", () => {
     expect(partial.tasksLoaded).toBe(true);
     expect(partial.getByTid(1)).toBeDefined();
     expect(partial.getByTid(2)).toMatchObject({ childCount: 0, parentTid: 1 });
-    expect(connection.requestHistory).toHaveBeenCalledWith(2, "");
+    expect(connection.requestHistory).toHaveBeenCalledWith(2, "", 500, 0);
+  });
+
+  it("discards a deleted task's pending history while another task finishes replaying", async () => {
+    testState.route.tid = "1";
+    await bootstrapProject();
+    const connection = testState.connection!;
+    connection.requestHistory.mockReturnValue(true);
+    await act(() => {
+      connection.onControlMessage?.(
+        tasksList([activeSnapshot(1), activeSnapshot(2)]),
+      );
+    });
+    expect(connection.requestHistory).toHaveBeenCalledWith(1, "", 500, 0);
+    expect((await renderManager()).getByTid(1)?.historyLoaded).toBe(false);
+
+    testState.route.tid = "2";
+    await renderManager();
+    expect(connection.requestHistory).toHaveBeenCalledWith(2, "", 500, 0);
+
+    await act(() => {
+      connection.onControlMessage?.({ type: "task_deleted", tid: 1 });
+      connection.onControlMessage?.({
+        type: "task_history_start",
+        tid: 2,
+        total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
+      });
+      connection.onTaskMessage?.(
+        2,
+        {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "survivor",
+          content: [{ type: "text", text: "surviving history" }],
+        },
+        0,
+      );
+      connection.onControlMessage?.({ type: "task_history_end", tid: 2 });
+    });
+
+    const settled = await renderManager();
+    expect(settled.getByTid(1)).toBeUndefined();
+    expect(settled.getByTid(2)).toMatchObject({
+      historyLoaded: true,
+      messages: [{ type: "user", content: [{ text: "surviving history" }] }],
+    });
   });
 
   it("accepts one-packet empty completion and clears a partial snapshot on reconnect", async () => {
@@ -1238,7 +1318,12 @@ describe("submission acknowledgement routing", () => {
       true,
     );
     expect(testState.connection!.requestHistory).toHaveBeenCalledTimes(1);
-    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(61, "");
+    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(
+      61,
+      "",
+      500,
+      0,
+    );
 
     testState.route.tid = "61";
     expect((await renderManager()).draftView).toMatchObject({
@@ -1479,7 +1564,12 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(testState.connection!.requestHistory).toHaveBeenCalledTimes(1);
-    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(62, "");
+    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(
+      62,
+      "",
+      500,
+      0,
+    );
   });
 
   it("does not route a held submission acknowledgement across a pre-effect route switch", async () => {
@@ -2297,7 +2387,12 @@ describe("submission acknowledgement routing", () => {
       ["/source/project/task/71"],
       ["/source/project/task/72"],
     ]);
-    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(72, "");
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      72,
+      "",
+      500,
+      0,
+    );
   });
 
   it("routes an attached promotion while the workspace omits its project", async () => {
@@ -3656,7 +3751,12 @@ describe("submission acknowledgement routing", () => {
     });
 
     expect(testState.connection!.requestHistory).toHaveBeenCalledTimes(1);
-    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(71, "");
+    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(
+      71,
+      "",
+      500,
+      0,
+    );
     expect(testState.connection!.sendMessage).toHaveBeenCalledWith(
       71,
       [{ type: "text", text: "draft to delete" }],
@@ -3807,6 +3907,7 @@ describe("submission acknowledgement routing", () => {
         dev_mode: false,
         build_id: "",
         ui: {
+          history: { initial_events: 500 },
           usage: { coloring: "pace", remaining: false },
           sidebar: { order: "oldest_first", sort: "creation" },
         },
@@ -4489,7 +4590,12 @@ describe("submission acknowledgement routing", () => {
     });
 
     expect(testState.connection!.requestHistory).toHaveBeenCalledTimes(1);
-    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(71, "");
+    expect(testState.connection!.requestHistory).toHaveBeenCalledWith(
+      71,
+      "",
+      500,
+      0,
+    );
     expect(testState.connection!.sendMessage).toHaveBeenCalledWith(
       71,
       [{ type: "text", text: "draft to delete" }],
@@ -4725,7 +4831,7 @@ describe("submission acknowledgement routing", () => {
         connection.onControlMessage?.(reloadFirst ? reload : receipt);
         connection.onControlMessage?.(reloadFirst ? receipt : reload);
         connection.onControlMessage?.(receipt);
-        connection.onControlMessage?.({ type: "task_history_end", tid });
+        if (reloadFirst) replyWithEmptyHistory(connection, tid);
       });
       expect(manager!.serverError).toBeNull();
       expect(testState.addToast).toHaveBeenCalledExactlyOnceWith(
@@ -4792,10 +4898,13 @@ describe("submission acknowledgement routing", () => {
         current.uuid,
         current.serverDraft ?? "",
       );
-      expect(connection.requestHistory).toHaveBeenCalledWith(tid, "");
+      expect(connection.requestHistory).toHaveBeenCalledWith(tid, "", 500, 0);
       expect(
         connection.requestHistory.mock.invocationCallOrder[0]!,
       ).toBeLessThan(connection.sendMessage.mock.invocationCallOrder[0]!);
+      await act(() => {
+        replyWithEmptyHistory(connection, tid);
+      });
       if (newerDraft)
         manager!.ordinaryDraftStore.write(current.uuid, newerDraft);
       const receipt = {
@@ -4813,7 +4922,7 @@ describe("submission acknowledgement routing", () => {
         });
         connection.onControlMessage?.(receipt);
         connection.onControlMessage?.(receipt);
-        connection.onControlMessage?.({ type: "task_history_end", tid });
+        replyWithEmptyHistory(connection, tid);
       });
       const task = manager!.getByTid(tid)!;
       expect(task.inputDraft).toBeUndefined();
@@ -4873,7 +4982,7 @@ describe("submission acknowledgement routing", () => {
         }),
       );
       expect(connection.requestHistory.mock.calls).toEqual(
-        pending ? [[tid, ""]] : [],
+        pending ? [[tid, "", 500, 0]] : [],
       );
       if (pending) {
         const nonce = testState.outboxEntries[0]!.nonce;
@@ -4932,6 +5041,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onStatusChange?.("disconnected");
       connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
       connection.onControlMessage?.(receipt);
@@ -4961,12 +5071,13 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
     });
-    expect(connection.requestHistory).toHaveBeenCalledWith(tid, "");
+    expect(connection.requestHistory).toHaveBeenCalledWith(tid, "", 500, 0);
     expect(testState.outboxEntries).toEqual([entry]);
     expect(connection.sendMessage).not.toHaveBeenCalled();
 
     await act(() => connection.onStatusChange?.("disconnected"));
     await act(() => connection.onStatusChange?.("connected"));
+    connection.onControlMessage?.(serverStatus());
     await act(() => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
@@ -5057,6 +5168,9 @@ describe("submission acknowledgement routing", () => {
           [{ type: "text", text }],
           nonce,
         );
+        await act(() => {
+          replyWithEmptyHistory(sender, tid);
+        });
         expect(manager!.getByTid(tid)!.messages).toEqual([]);
         expect(observer.sendMessage).not.toHaveBeenCalled();
 
@@ -5080,7 +5194,7 @@ describe("submission acknowledgement routing", () => {
           if (!observerFirst) observer.onControlMessage?.(reload);
           sender.onControlMessage?.(receipt);
           sender.onControlMessage?.(receipt);
-          sender.onControlMessage?.({ type: "task_history_end", tid });
+          replyWithEmptyHistory(sender, tid);
         });
         if (duplicateInObserver) {
           await act(() => observer.onControlMessage?.(receipt));
@@ -5166,6 +5280,9 @@ describe("submission acknowledgement routing", () => {
             entry.content,
             entry.nonce,
           );
+          await act(() => {
+            replyWithEmptyHistory(peer, tid);
+          });
           // handleUserMessage silently discards the replay while the original nonce is leased.
         }
 
@@ -5173,7 +5290,7 @@ describe("submission acknowledgement routing", () => {
         // but session_ended only targets the original, now disconnected, socket.
         await act(() => {
           peer.onControlMessage?.({ type: "task_reload", tid, reason: "exit" });
-          peer.onControlMessage?.({ type: "task_history_end", tid });
+          if (earlyReplay) replyWithEmptyHistory(peer, tid);
         });
         await act(() => {
           render(h(Peer, {}), thirdRoot);
@@ -5231,7 +5348,6 @@ describe("submission acknowledgement routing", () => {
     });
     const entry = testState.outboxEntries[0]!;
     const { nonce } = entry;
-    const historyEnd = { type: "task_history_end", tid } as const;
     const reason = "Submission did not reach the agent";
     testState.hidden = false;
     await act(() => {
@@ -5241,11 +5357,14 @@ describe("submission acknowledgement routing", () => {
         reason: "exit",
       });
       expect(testState.outboxEntries).toEqual([entry]);
+    });
+    await flushAnimationFrames();
+    await act(() => {
       if (outcome === "acceptance") {
         accept(nonce, text);
       } else {
         if (outcome === "delivery failure")
-          connection.onControlMessage?.(historyEnd);
+          replyWithEmptyHistory(connection, tid);
         connection.onControlMessage?.({
           type: "cydo/submission_rejected",
           tid,
@@ -5258,7 +5377,7 @@ describe("submission acknowledgement routing", () => {
         });
       }
       if (outcome !== "delivery failure")
-        connection.onControlMessage?.(historyEnd);
+        replyWithEmptyHistory(connection, tid);
       testState.hidden = true;
       for (const [id, frame] of testState.animationFrames) {
         testState.animationFrames.delete(id);
@@ -5332,7 +5451,7 @@ describe("submission acknowledgement routing", () => {
         kind: "session_ended",
         reason: "Session ended",
       });
-      connection.onControlMessage?.({ type: "task_history_end", tid });
+      replyWithEmptyHistory(connection, tid);
       connection.onStatusChange?.("disconnected");
     });
     const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
@@ -5350,6 +5469,7 @@ describe("submission acknowledgement routing", () => {
     connection.saveDraft.mockClear();
     await act(() => {
       connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
       snapshot();
     });
     expect(manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid)).toBe(
@@ -5416,7 +5536,7 @@ describe("submission acknowledgement routing", () => {
         kind: "session_ended",
         reason: "Session ended",
       });
-      connection.onControlMessage?.({ type: "task_history_end", tid });
+      replyWithEmptyHistory(connection, tid);
       connection.onStatusChange?.("disconnected");
     });
     const [retained, recovery] = testState.outboxEntries;
@@ -5437,6 +5557,7 @@ describe("submission acknowledgement routing", () => {
     connection.saveDraft.mockClear();
     await act(() => {
       connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
       snapshot();
     });
     expect(connection.sendMessage).not.toHaveBeenCalled();
@@ -6289,6 +6410,7 @@ describe("submission acknowledgement routing", () => {
     ]);
 
     connection.onStatusChange?.("connected");
+    connection.onControlMessage?.(serverStatus());
     connection.onControlMessage?.(workspaceCatalog());
     connection.onControlMessage?.({
       type: "tasks_list",
@@ -6323,7 +6445,7 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.requestHistory).toHaveBeenCalledWith(904, "");
+    expect(connection.requestHistory).toHaveBeenCalledWith(904, "", 500, 0);
     await act(() => {
       connection.onUnconfirmedUserMessage?.(
         904,
@@ -6350,7 +6472,21 @@ describe("submission acknowledgement routing", () => {
         value instanceof Map ? [...value] : value,
       );
 
+    testState.route.tid = "71";
+    connection.requestHistory.mockReturnValue(true);
+    connection.onControlMessage?.(serverStatus());
+    await flushAnimationFrames();
+
     for (const count of [100, 1_000]) {
+      if (count !== 100) {
+        connection.onControlMessage?.({
+          type: "task_reload",
+          tid: 71,
+          reason: "exit",
+        });
+        await flushAnimationFrames();
+      }
+      expect(manager!.getByTid(71)?.historyRequests).toEqual(["replace"]);
       const events = generatedEvents(count, projection.agentName);
       connection.onControlMessage?.({
         type: "task_history_start",
@@ -6414,7 +6550,9 @@ describe("submission acknowledgement routing", () => {
         historyTotal: undefined,
         historyReceived: undefined,
         preReloadDrafts: undefined,
-        pendingHistoryReplies: 0,
+        historyRequests: [],
+        historyReplyStarted: false,
+        historyReloadCycle: undefined,
         inputDraft: undefined,
         sessionStatus: reduced.isProcessing ? reduced.sessionStatus : null,
       };
@@ -6683,6 +6821,7 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "tasks_list",
@@ -8419,6 +8558,14 @@ describe("submission acknowledgement routing", () => {
       const projection = await recoverEditableDraft();
       const connection = testState.connection!;
       await act(() => {
+        connection.onControlMessage?.({
+          type: "task_history_start",
+          tid: 71,
+          total: 0,
+          window_start: 0,
+          history_length: 0,
+          user_before_window: false,
+        });
         connection.onControlMessage?.({ type: "task_history_end", tid: 71 });
       });
       const start = manager!.getByTid(71)!;

@@ -392,8 +392,19 @@ export class Connection {
     );
   }
 
-  requestHistory(tid: number, workspace: string): boolean {
-    const request: RequestHistory = { type: "request_history", tid, workspace };
+  requestHistory(
+    tid: number,
+    workspace: string,
+    maxEvents: number,
+    startBefore: number,
+  ): boolean {
+    const request: RequestHistory = {
+      type: "request_history",
+      tid,
+      workspace,
+      ...(maxEvents !== 0 && { max_events: maxEvents }),
+      ...(startBefore !== 0 && { start_before: startBefore }),
+    };
     return this.send(JSON.stringify(request));
   }
 

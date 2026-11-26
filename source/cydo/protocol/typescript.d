@@ -272,7 +272,7 @@ string generateAll() pure
 	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
 		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason))
 		out_ ~= generateEnum!E() ~ "\n";
-	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerUi,
+	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerHistoryUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing,
 		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileDiff,
 		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage))

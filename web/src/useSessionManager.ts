@@ -50,6 +50,7 @@ import type {
   Notice,
   TaskListEntry,
   UiConfig,
+  HistoryUiConfig,
   HeicConversionStatus,
 } from "./protocol";
 import {
@@ -61,7 +62,7 @@ import {
   createOrdinaryDraftStore,
   type OrdinaryDraftStore,
 } from "./ordinaryDraftStore";
-import type { TaskState, UndoPending } from "./types";
+import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
 import { replaceHistoryBoundaryIn } from "./sessionReducer";
 import {
@@ -70,7 +71,8 @@ import {
   isReplaying,
   reduceTaskEventIn,
   reduceUnconfirmedUserMessage,
-  requestHistoryReply,
+  enqueueHistoryRequest,
+  settleHistoryRequestError,
   taskStateFromCreated,
   taskStateFromEntry,
   type HistoryBoundaryEvent,
@@ -813,6 +815,7 @@ export function useTaskManager(
   const [devMode, setDevMode] = useState(false);
   const [ui, setUi] = useState<UiConfig>({});
   const [customCss, setCustomCss] = useState<string>();
+  const historyConfigRef = useRef<HistoryUiConfig>();
   const [heicConversion, setHeicConversion] = useState<HeicConversionStatus>({
     available: false,
     reason: "waiting for server status",
@@ -1206,14 +1209,48 @@ export function useTaskManager(
     [commitTask],
   );
 
-  const requestTaskHistory = useCallback((tid: number) => {
-    const task = findByTid(tid);
-    if (!task) throw new Error(`History request requires task ${tid}`);
-    if (requestedHistoryRef.current.get(task.uuid) === "") return true;
-    if (!connRef.current?.requestHistory(tid, "")) return false;
-    requestedHistoryRef.current.set(task.uuid, "");
-    return true;
-  }, []);
+  const requestHistory = useCallback(
+    (
+      task: TaskState,
+      kind: HistoryRequestKind,
+      workspace: string,
+      maxEvents?: number,
+      startBefore = 0,
+    ): TaskState | undefined => {
+      const config = historyConfigRef.current;
+      if (!config) throw new Error("History request requires server status");
+      const budget =
+        maxEvents ?? task.historyWindowRequest ?? config.initial_events;
+      if (
+        !connRef.current?.requestHistory(
+          task.tid!,
+          workspace,
+          budget,
+          startBefore,
+        )
+      )
+        return;
+      requestedHistoryRef.current.set(task.uuid, workspace);
+      return enqueueHistoryRequest(
+        { ...task, historyWindowRequest: budget },
+        kind,
+      );
+    },
+    [],
+  );
+
+  const requestTaskHistory = useCallback(
+    (tid: number) => {
+      const task = findByTid(tid);
+      if (!task) throw new Error(`History request requires task ${tid}`);
+      if (requestedHistoryRef.current.get(task.uuid) === "") return true;
+      const requested = requestHistory(task, "replace", "");
+      if (!requested) return false;
+      commitTask(task.uuid, requested, "if-present");
+      return true;
+    },
+    [commitTask, requestHistory],
+  );
 
   const sendMessageAttempt = useCallback(
     (
@@ -2379,10 +2416,7 @@ export function useTaskManager(
               t.status === "importable"
                 ? (readBrowserRoute().workspace ?? "")
                 : "";
-            if (connRef.current?.requestHistory(tid, workspace)) {
-              requestedHistoryRef.current.set(t.uuid, workspace);
-              final = requestHistoryReply(reset);
-            }
+            final = requestHistory(reset, "replace", workspace) ?? reset;
           }
 
           commitTask(t.uuid, final, "if-present");
@@ -2504,6 +2538,7 @@ export function useTaskManager(
         case "server_status": {
           setAuthEnabled(msg.auth_enabled);
           setDevMode(msg.dev_mode);
+          historyConfigRef.current = msg.ui.history;
           setUi(msg.ui);
           setCustomCss(msg.custom_css);
           heicConversionRef.current = msg.heic_conversion;
@@ -2569,6 +2604,14 @@ export function useTaskManager(
             )
               break;
             commitTask(task.uuid, { ...task, undoPending: null }, "if-present");
+          } else if (operation === "request_history" && tid !== undefined) {
+            const task = findByTid(tid);
+            if (task)
+              commitTask(
+                task.uuid,
+                settleHistoryRequestError(task),
+                "if-present",
+              );
           }
           showServerError(message, tid);
           break;
@@ -2589,6 +2632,7 @@ export function useTaskManager(
       updateTaskSettings,
       invalidatePanelCatalog,
       applyTaskSnapshotEntry,
+      requestHistory,
       requestTaskHistory,
       recoverSubmission,
       ordinaryDraftStore,
@@ -2874,6 +2918,7 @@ export function useTaskManager(
         taskSettingsRef.current = new Map();
         setTaskSettings(taskSettingsRef.current);
         setWorkspacesReceived(false);
+        historyConfigRef.current = undefined;
         clearTasks();
         tidToUuid.clear();
         ordinaryDraftStore.clear();
@@ -3039,9 +3084,10 @@ export function useTaskManager(
     navigate,
   ]);
 
-  // Request history when the active task changes and hasn't been loaded yet
+  // Request the initial window after the current connection's config arrives.
   useEffect(() => {
-    if (!connected || activeTaskId === null) return;
+    if (!connected || activeTaskId === null || !historyConfigRef.current)
+      return;
     const tid = parseTaskId(activeTaskId);
     if (tid === null) return;
     if (tombstoneTidToEditorRef.current.has(tid)) return;
@@ -3051,10 +3097,17 @@ export function useTaskManager(
     const workspace = t.status === "importable" ? (activeWorkspace ?? "") : "";
     if (requestedHistoryRef.current.get(t.uuid) === workspace) return;
     if (t.historyLoaded && t.status !== "importable") return;
-    if (connRef.current?.requestHistory(tid, workspace)) {
-      requestedHistoryRef.current.set(t.uuid, workspace);
-    }
-  }, [connected, activeTaskId, activeWorkspace, tasks]);
+    const requested = requestHistory(t, "replace", workspace);
+    if (requested) commitTask(t.uuid, requested, "if-present");
+  }, [
+    connected,
+    activeTaskId,
+    activeWorkspace,
+    tasks,
+    ui.history,
+    commitTask,
+    requestHistory,
+  ]);
 
   // Replay outbox entries after tasks_list arrives and WS is connected.
   // The backend deduplicates by nonce, so replaying is safe.
