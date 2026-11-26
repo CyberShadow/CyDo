@@ -179,3 +179,35 @@ export function buildFlowSourceTree(document: FlowDocument): SourceNode {
     segments: buildSegments(document.text, selectCandidates(document.sources)),
   };
 }
+
+export function sliceFlowValue(
+  value: FlowValue,
+  childStart: number,
+): FlowValue {
+  const points = value.projection.points;
+  const next = points.findIndex((point) => point.child >= childStart);
+  if (next < 0 || childStart < 0)
+    throw new Error("Flow value slice is out of bounds");
+  const first = points[next]!;
+  let parentStart = first.parent;
+  if (first.child !== childStart) {
+    const previous = points[next - 1]!;
+    if (first.child - previous.child !== first.parent - previous.parent)
+      throw new Error("Flow value slice crosses a projected unit");
+    parentStart -= first.child - childStart;
+  }
+  return {
+    text: value.text.slice(childStart),
+    projection: {
+      points: [
+        { child: 0, parent: 0 },
+        ...points
+          .slice(next + (first.child === childStart ? 1 : 0))
+          .map((point) => ({
+            child: point.child - childStart,
+            parent: point.parent - parentStart,
+          })),
+      ],
+    },
+  };
+}
