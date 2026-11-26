@@ -1,7 +1,7 @@
 import { AsyncLruCache } from "./asyncLruCache";
 import { analyzeCodeModeCell } from "./codeModeFlow";
 import { resolveFlowLanguage, type FlowDocument } from "./contentFlow";
-import { withJavaScriptTree } from "./javascriptParser";
+import { withTreeSitterTree } from "./treeSitterTree";
 import {
   getCachedParsedShellDocument,
   loadParsedShellDocument,
@@ -25,7 +25,7 @@ function parsedShellFlow(parsed: ParseResult): FlowDocument | null {
 const codeModeCache = new AsyncLruCache<FlowDocument>(8);
 
 async function loadCodeModeCell(text: string): Promise<FlowDocument> {
-  const document = await withJavaScriptTree(text, (root) =>
+  const document = await withTreeSitterTree("javascript", text, (root) =>
     analyzeCodeModeCell(root, text),
   );
   const sources = await Promise.all(

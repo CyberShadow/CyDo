@@ -55,6 +55,11 @@ const wasmArtifacts = [
     relativePath: "tree-sitter-bash.wasm",
   },
   {
+    exportName: "treeSitterPython",
+    packageName: "tree-sitter-python",
+    relativePath: "tree-sitter-python.wasm",
+  },
+  {
     exportName: "treeSitterJavaScript",
     packageName: "tree-sitter-javascript",
     relativePath: "tree-sitter-javascript.wasm",
@@ -953,6 +958,9 @@ class SnapshotBuilder {
       treeSitterJavaScript: wasm.treeSitterJavaScript
         ? wasmHosts.map((host) => candidateFor(wasm.treeSitterJavaScript, host))
         : fail("missing tree-sitter JavaScript grammar"),
+      treeSitterPython: wasm.treeSitterPython
+        ? wasmHosts.map((host) => candidateFor(wasm.treeSitterPython, host))
+        : fail("missing tree-sitter Python grammar"),
       shikiRoots: rawHosts.map((host) => candidateFor(shikiRoot, host)),
       mermaidRoots: rawHosts.map((host) => candidateFor(mermaidRoot, host)),
       shikiLanguages: sortedObject(

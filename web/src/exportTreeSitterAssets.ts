@@ -1,6 +1,7 @@
 import {
   treeSitterBash,
   treeSitterJavaScript,
+  treeSitterPython,
   treeSitterRuntime,
 } from "virtual:cydo-export-cdn";
 import { fetchBytesWithFallback } from "./export/cdnLoader";
@@ -11,10 +12,14 @@ export const exportTreeSitterAssets: TreeSitterAssets = {
   loadRuntime: () =>
     fetchBytesWithFallback(treeSitterRuntime, "web-tree-sitter.wasm"),
   loadLanguage: (grammar) =>
-    grammar === "bash"
-      ? fetchBytesWithFallback(treeSitterBash, "tree-sitter-bash.wasm")
-      : fetchBytesWithFallback(
-          treeSitterJavaScript,
-          "tree-sitter-javascript.wasm",
-        ),
+    fetchBytesWithFallback(
+      grammarCandidates[grammar],
+      `tree-sitter-${grammar}.wasm`,
+    ),
+};
+
+const grammarCandidates = {
+  bash: treeSitterBash,
+  javascript: treeSitterJavaScript,
+  python: treeSitterPython,
 };

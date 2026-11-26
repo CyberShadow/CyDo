@@ -14,17 +14,27 @@ it("shares one runtime initialization across concurrent grammar loads", async ()
   const loadLanguage = vi.fn(installedTreeSitterBytes.loadLanguage);
   configureTreeSitterAssets({ kind: "bytes", loadRuntime, loadLanguage });
 
-  const [bash, javascript, bashAgain, javascriptAgain] = await Promise.all([
-    loadTreeSitterLanguage("bash"),
-    loadTreeSitterLanguage("javascript"),
-    loadTreeSitterLanguage("bash"),
-    loadTreeSitterLanguage("javascript"),
-  ]);
+  const [bash, javascript, python, bashAgain, javascriptAgain, pythonAgain] =
+    await Promise.all([
+      loadTreeSitterLanguage("bash"),
+      loadTreeSitterLanguage("javascript"),
+      loadTreeSitterLanguage("python"),
+      loadTreeSitterLanguage("bash"),
+      loadTreeSitterLanguage("javascript"),
+      loadTreeSitterLanguage("python"),
+    ]);
 
   expect(bash).not.toBe(javascript);
+  expect(python).not.toBe(bash);
+  expect(python).not.toBe(javascript);
+  expect(pythonAgain).toBe(python);
   expect(bashAgain).toBe(bash);
   expect(javascriptAgain).toBe(javascript);
-  expect(loadLanguage.mock.calls).toEqual([["bash"], ["javascript"]]);
+  expect(loadLanguage.mock.calls).toEqual([
+    ["bash"],
+    ["javascript"],
+    ["python"],
+  ]);
   expect(loadRuntime).toHaveBeenCalledTimes(1);
   expect(init).toHaveBeenCalledTimes(1);
 });

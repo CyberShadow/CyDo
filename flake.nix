@@ -245,7 +245,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
             buildPhase = ''
               runHook preBuild
@@ -273,7 +273,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
             dontNpmBuild = true;
 
             installPhase = ''
@@ -1193,7 +1193,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
             buildPhase = ''
               runHook preBuild
@@ -1210,7 +1210,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
             buildPhase = ''
               runHook preBuild
@@ -1227,7 +1227,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
             buildPhase = ''
               runHook preBuild
@@ -1244,7 +1244,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
             buildPhase = ''
               runHook preBuild
@@ -1283,7 +1283,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-08SYlOKYz2eE9U2RfPfAIDHcz8BcCdNW2uVJQ4A/1ik=";
+            npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
             buildPhase = ''
               runHook preBuild

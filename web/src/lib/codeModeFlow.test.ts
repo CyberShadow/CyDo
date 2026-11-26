@@ -2,7 +2,7 @@ import { beforeAll, expect, it, vi } from "vitest";
 import { Node } from "web-tree-sitter";
 import * as literalDecoder from "./javascriptLiteral";
 import { analyzeCodeModeCell } from "./codeModeFlow";
-import { withJavaScriptTree } from "./javascriptParser";
+import { withTreeSitterTree } from "./treeSitterTree";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { buildFlowSourceTree } from "./contentFlow";
 import { analyzeEmbedded } from "./embeddedFlow";
@@ -620,7 +620,7 @@ it("handles every prefix and single-character mutation of a code-mode cell", asy
     }
   }
   for (const source of checks) {
-    await withJavaScriptTree(source, (root) =>
+    await withTreeSitterTree("javascript", source, (root) =>
       analyzeCodeModeCell(root, source),
     );
   }

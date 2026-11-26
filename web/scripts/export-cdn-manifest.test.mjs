@@ -48,6 +48,11 @@ const wasmArtifacts = [
     packageName: "tree-sitter-javascript",
     relativePath: "tree-sitter-javascript.wasm",
   },
+  {
+    exportName: "treeSitterPython",
+    packageName: "tree-sitter-python",
+    relativePath: "tree-sitter-python.wasm",
+  },
 ];
 const temporaryRoots = [];
 
@@ -128,6 +133,7 @@ function createSyntheticInputs({
     "web-tree-sitter": "1.0.0",
     "tree-sitter-bash": "1.0.0",
     "tree-sitter-javascript": "1.0.0",
+    "tree-sitter-python": "1.0.0",
     shiki: "1.0.0",
     mermaid: "1.0.0",
   };
@@ -158,6 +164,9 @@ function createSyntheticInputs({
   });
   addPackage("tree-sitter-javascript", {
     files: { "tree-sitter-javascript.wasm": Buffer.from([0, 0x61, 0x73, 0x6d]) },
+  });
+  addPackage("tree-sitter-python", {
+    files: { "tree-sitter-python.wasm": Buffer.from([0, 0x61, 0x73, 0x6d]) },
   });
   addPackage("shiki", {
     manifest: { exports: { ".": "./dist/bundle-web.mjs" } },
@@ -246,6 +255,7 @@ describe("export CDN manifest", () => {
       "treeSitterRuntime",
       "treeSitterBash",
       "treeSitterJavaScript",
+      "treeSitterPython",
       "shikiRoots",
       "mermaidRoots",
       "shikiLanguages",

@@ -1,6 +1,6 @@
 import { Language, Parser } from "web-tree-sitter";
 
-type TreeSitterGrammar = "bash" | "javascript";
+type TreeSitterGrammar = "bash" | "javascript" | "python";
 
 export type TreeSitterAssets =
   | Readonly<{

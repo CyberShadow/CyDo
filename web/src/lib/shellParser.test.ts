@@ -562,6 +562,7 @@ function configureUrlService({
     languages: {
       bash: "/assets/tree-sitter-bash.wasm",
       javascript: "/assets/tree-sitter-javascript.wasm",
+      python: "/assets/tree-sitter-python.wasm",
     },
   };
   assetRuntime.configureTreeSitterAssets(assets);
@@ -992,7 +993,11 @@ describe.sequential("shell parser service", () => {
     const firstAssets: TreeSitterAssets = {
       kind: "urls",
       runtime: "runtime-one.wasm",
-      languages: { bash: "bash-one.wasm", javascript: "javascript-one.wasm" },
+      languages: {
+        bash: "bash-one.wasm",
+        javascript: "javascript-one.wasm",
+        python: "python-one.wasm",
+      },
     };
     first.assetRuntime.configureTreeSitterAssets(firstAssets);
     expect(() => {
@@ -1002,7 +1007,11 @@ describe.sequential("shell parser service", () => {
       first.assetRuntime.configureTreeSitterAssets({
         kind: "urls",
         runtime: "runtime-two.wasm",
-        languages: { bash: "bash-two.wasm", javascript: "javascript-two.wasm" },
+        languages: {
+          bash: "bash-two.wasm",
+          javascript: "javascript-two.wasm",
+          python: "python-two.wasm",
+        },
       });
     }).toThrow("Tree-sitter assets are already configured");
 
@@ -1053,6 +1062,7 @@ describe.sequential("shell parser service", () => {
       languages: {
         bash: "bash-language-url.wasm",
         javascript: "javascript-language-url.wasm",
+        python: "python-language-url.wasm",
       },
     });
 
@@ -1163,6 +1173,7 @@ describe.sequential("shell parser service", () => {
           languages: {
             bash: "bash-language-url.wasm",
             javascript: "javascript-language-url.wasm",
+            python: "python-language-url.wasm",
           },
         });
         init.mockImplementation(
@@ -1231,6 +1242,7 @@ describe.sequential("shell parser service", () => {
         languages: {
           bash: "bash-language-url.wasm",
           javascript: "javascript-language-url.wasm",
+          python: "python-language-url.wasm",
         },
       });
       expect(() => {
@@ -1278,6 +1290,7 @@ describe.sequential("shell parser service", () => {
       languages: {
         bash: "bash-language-url.wasm",
         javascript: "javascript-language-url.wasm",
+        python: "python-language-url.wasm",
       },
     });
 
@@ -1333,6 +1346,7 @@ describe.sequential("shell parser service", () => {
       languages: {
         bash: "bash-language-url.wasm",
         javascript: "javascript-language-url.wasm",
+        python: "python-language-url.wasm",
       },
     });
     const pending = Array.from({ length: 9 }, (_, i) =>

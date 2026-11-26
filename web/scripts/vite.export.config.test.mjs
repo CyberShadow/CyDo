@@ -109,7 +109,7 @@ describe("export CDN Vite configuration", () => {
     expect(source).not.toContain("export default");
     expect(source).not.toContain(webRoot);
     expect(source).not.toContain("node_modules/");
-    expect(source.trim().split("\n")).toHaveLength(6);
+    expect(source.trim().split("\n")).toHaveLength(7);
     const declarations = Array.from(
       source.matchAll(/^export const (\w+) = (.+);$/gm),
       ([, name, value]) => ({ name, value: JSON.parse(value) }),
@@ -119,6 +119,7 @@ describe("export CDN Vite configuration", () => {
       "treeSitterRuntime",
       "treeSitterBash",
       "treeSitterJavaScript",
+      "treeSitterPython",
       "shikiRoots",
       "mermaidRoots",
       "shikiLanguages",
@@ -127,6 +128,7 @@ describe("export CDN Vite configuration", () => {
       snapshot.runtimeManifest.treeSitterRuntime,
       snapshot.runtimeManifest.treeSitterBash,
       snapshot.runtimeManifest.treeSitterJavaScript,
+      snapshot.runtimeManifest.treeSitterPython,
       snapshot.runtimeManifest.shikiRoots,
       snapshot.runtimeManifest.mermaidRoots,
       snapshot.runtimeManifest.shikiLanguages,
@@ -237,6 +239,7 @@ describe("export CDN Vite configuration", () => {
       ...snapshot.runtimeManifest.treeSitterRuntime,
       ...snapshot.runtimeManifest.treeSitterBash,
       ...snapshot.runtimeManifest.treeSitterJavaScript,
+      ...snapshot.runtimeManifest.treeSitterPython,
     ].map(({ url }) => url);
     expect(
       wasmUrls.filter((url) => Object.hasOwn(snapshot.importMap.integrity, url)),

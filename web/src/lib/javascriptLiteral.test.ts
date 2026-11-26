@@ -2,7 +2,7 @@ import { beforeAll, expect, it } from "vitest";
 import type { Node } from "web-tree-sitter";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { decodeJavaScriptLiteral } from "./javascriptLiteral";
-import { withJavaScriptTree } from "./javascriptParser";
+import { withTreeSitterTree } from "./treeSitterTree";
 import { prepareEmbedProjection } from "./sourceTree";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 
@@ -49,18 +49,22 @@ function withLiteral<T>(
   content: string,
   check: (node: Node) => T,
 ): Promise<T> {
-  return withJavaScriptTree(literalSource(form, content), (root) => {
-    expect(root.hasError).toBe(false);
-    const expression = root.firstNamedChild!.firstNamedChild!;
-    const literal =
-      form.mode === "raw"
-        ? expression.childForFieldName("arguments")!
-        : expression;
-    expect(literal.type).toBe(
-      form.suffix === "`" ? "template_string" : "string",
-    );
-    return check(literal);
-  });
+  return withTreeSitterTree(
+    "javascript",
+    literalSource(form, content),
+    (root) => {
+      expect(root.hasError).toBe(false);
+      const expression = root.firstNamedChild!.firstNamedChild!;
+      const literal =
+        form.mode === "raw"
+          ? expression.childForFieldName("arguments")!
+          : expression;
+      expect(literal.type).toBe(
+        form.suffix === "`" ? "template_string" : "string",
+      );
+      return check(literal);
+    },
+  );
 }
 
 const cookedEscapes = [
@@ -169,7 +173,8 @@ it.each(
     } else {
       expect(() => evaluate(source)).toThrow(SyntaxError);
     }
-    await withJavaScriptTree(
+    await withTreeSitterTree(
+      "javascript",
       `tools.exec_command({ cmd: ${source} })`,
       (root) => {
         const site = root.firstNamedChild!.firstNamedChild!;
