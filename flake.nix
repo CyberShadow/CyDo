@@ -11,6 +11,13 @@
 
   outputs = { self, nixpkgs, screenshot-fixtures }:
     let
+      # Clean, full-history Git flakes count all ancestors. Dirty Git
+      # trees, Git fetches with shallow=1, and path or GitHub tarball
+      # flakes omit revCount and produce an unversioned build.
+      # Nix errors when forcing revCount for an implicit clean shallow checkout.
+      releaseVersion = if self ? revCount then "0.0.${toString self.revCount}" else null;
+      version = "0.0.0";
+
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
       pkgsFor = system: import nixpkgs {
         inherit system;
@@ -66,6 +73,7 @@
           ./source
           ./tests/data/colors.heic
           ./dub.sdl
+          ./scripts/generate-version.sh
           ./dub.selections.json
         ];
       };
@@ -242,7 +250,7 @@ EOF
 
           frontend = pkgs.buildNpmPackage {
             pname = "cydo-frontend";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             inherit nodejs;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
@@ -270,7 +278,7 @@ EOF
 
           exportCdnFixtures = pkgs.buildNpmPackage {
             pname = "cydo-export-cdn-fixtures";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             inherit nodejs;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
@@ -290,8 +298,9 @@ EOF
 
           backendCommon = {
             pname = "cydo";
-            version = "0.1.0";
+            inherit version;
             src = backendSrc;
+            CYDO_SKIP_VERSION_GENERATION = "1";
 
             dubLock = ./dub-lock.json;
             dontStrip = true;
@@ -314,8 +323,9 @@ EOF
 
           protocol-codegen = pkgs.buildDubPackage {
             pname = "cydo-protocol-codegen";
-            version = "0.1.0";
+            inherit version;
             src = backendSrc;
+            CYDO_SKIP_VERSION_GENERATION = "1";
             dubLock = ./dub-lock.json;
             dontStrip = true;
             nativeBuildInputs = [ pkgs.pkg-config ];
@@ -343,9 +353,9 @@ EOF
             dubBuildType = "debug";
           });
 
-          mkCydo = backendPkg: { defs ? ./defs }: pkgs.stdenv.mkDerivation {
+          mkCydo = backendPkg: { releaseVersion ? null, defs ? ./defs }: pkgs.stdenv.mkDerivation {
             pname = "cydo";
-            version = "0.1.0";
+            version = if releaseVersion == null then "unknown" else releaseVersion;
 
             dontUnpack = true;
 
@@ -358,6 +368,9 @@ EOF
               ln -s ${frontend}/dist $out/share/cydo/web/dist
               ln -s ${frontend}/dist-export $out/share/cydo/web/dist-export
               ln -s ${defs} $out/share/cydo/defs
+              ${lib.optionalString (releaseVersion != null) ''
+                printf '%s' ${releaseVersion} > $out/share/cydo/cydo-version.txt
+              ''}
 
               makeWrapper $out/share/cydo/cydo $out/bin/cydo \
                 --suffix PATH : ${lib.makeBinPath [ pkgs.bubblewrap pkgs.libheif.bin pkgs.libjpeg_turbo.bin ]}
@@ -377,8 +390,9 @@ EOF
             cp ${./tests/defs/task-types.yaml} $out/task-types.yaml
           '';
 
-          cydo = mkCydo backend {};
-          cydoDebug = mkCydo backendDebug {};
+          cydo = mkCydo backend { inherit releaseVersion; };
+          cydoUnversioned = mkCydo backend { };
+          cydoDebug = mkCydo backendDebug { };
           cydoTest = mkCydo backendDebug { defs = testDefs; };
 
           fake-bwrap = pkgs.writeShellScript "bwrap" ''
@@ -433,11 +447,11 @@ EOF
 
           screenshots = pkgs.stdenv.mkDerivation {
             pname = "cydo-screenshots";
-            version = "0.1.0";
+            inherit version;
 
             src = screenshotSrc;
             fixtures = screenshot-fixtures;
-            inherit cydo;
+            cydo = cydoUnversioned;
 
             nativeBuildInputs = with pkgs; [
               playwright-test
@@ -598,8 +612,8 @@ EOF
 
               # ── Phase 1: Start CyDo to create DB schema ───────────────
               cd /tmp/ws/open-source/cydo
-              printf screenshot | ${cydo}/bin/cydo passwd
-              CYDO_LISTEN_PORT=3950 ${cydo}/bin/cydo &
+              printf screenshot | "$cydo/bin/cydo" passwd
+              CYDO_LISTEN_PORT=3950 "$cydo/bin/cydo" &
               CYDO_PID=$!
               for i in $(seq 1 30); do
                 if curl -sf http://127.0.0.1:3950/auth/login >/dev/null 2>&1; then break; fi
@@ -613,7 +627,7 @@ EOF
               ${pkgs.sqlite}/bin/sqlite3 /tmp/playwright-home/.local/share/cydo/cydo.db < $fixtures/init.sql
 
               # ── Phase 3: Restart CyDo with seeded data ────────────────
-              CYDO_LISTEN_PORT=3950 ${cydo}/bin/cydo &
+              CYDO_LISTEN_PORT=3950 "$cydo/bin/cydo" &
               CYDO_PID=$!
               for i in $(seq 1 30); do
                 if curl -sf http://127.0.0.1:3950/auth/login >/dev/null 2>&1; then break; fi
@@ -761,7 +775,7 @@ EOF
             extraNativeBuildInputs ? [],
           }: pkgs.stdenv.mkDerivation {
             pname = "cydo-integration-${name}";
-            version = "0.1.0";
+            inherit version;
             src = ./tests;
 
             nativeBuildInputs = with pkgs; [
@@ -997,7 +1011,7 @@ EOF
           # IFD: enumerate all tests as a JSON manifest
           testManifest = pkgs.stdenv.mkDerivation {
             pname = "cydo-test-manifest";
-            version = "0.1.0";
+            inherit version;
             src = testListingSrc;
             nativeBuildInputs = [ pkgs.playwright-test pkgs.nodejs_22 ];
             buildPhase = ''
@@ -1094,8 +1108,12 @@ EOF
           };
           unittests = pkgs.buildDubPackage {
             pname = "cydo-unittests";
-            version = "0.1.0";
+            inherit version;
             src = backendSrc;
+            CYDO_SKIP_VERSION_GENERATION = "1";
+            preBuild = ''
+              ln -s ${./defs} defs
+            '';
 
             dubLock = ./dub-lock.json;
 
@@ -1177,7 +1195,7 @@ EOF
           '';
           tool-descriptions = pkgs.stdenv.mkDerivation {
             pname = "cydo-tool-descriptions";
-            version = "0.1.0";
+            inherit version;
             dontUnpack = true;
 
             buildPhase = ''
@@ -1192,7 +1210,7 @@ EOF
           };
           typecheck = pkgs.buildNpmPackage {
             pname = "cydo-typecheck";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
@@ -1209,7 +1227,7 @@ EOF
           };
           lint = pkgs.buildNpmPackage {
             pname = "cydo-lint";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
@@ -1226,7 +1244,7 @@ EOF
           };
           format = pkgs.buildNpmPackage {
             pname = "cydo-format-check";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
@@ -1243,7 +1261,7 @@ EOF
           };
           lint-css = pkgs.buildNpmPackage {
             pname = "cydo-lint-css";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
@@ -1260,7 +1278,7 @@ EOF
           };
           protocol-types-fresh = pkgs.stdenv.mkDerivation {
             pname = "cydo-protocol-types-fresh";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
 
             nativeBuildInputs = [ self.packages.${system}.protocol-codegen ];
@@ -1282,7 +1300,7 @@ EOF
           };
           frontend-unit-tests = pkgs.buildNpmPackage {
             pname = "cydo-frontend-unit-tests";
-            version = "0.1.0";
+            inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";

@@ -29,11 +29,13 @@ import ae.utils.serialization.store : SerializedObject;
 
 private alias SO = SerializedObject!(immutable char);
 
+import cydo.foundation.version_info : cydoVersion;
 import cydo.mcp.tools : CydoTools;
 
 /// Entry point for MCP server mode.
 void runMcpServer()
 {
+	auto versionText = cydoVersion();
 	auto tid = environment.get("CYDO_TID", "0");
 	auto socketPath = environment.get("CYDO_SOCKET", "");
 
@@ -42,7 +44,7 @@ void runMcpServer()
 	auto conn = stdioLDJsonRpcConnection();
 	auto codec = new JsonRpcCodec(new McpStdioConnection(conn));
 
-	auto impl = new McpServerImpl(socketPath, tid, (JsonRpcRequest request) {
+	auto impl = new McpServerImpl(socketPath, tid, versionText, (JsonRpcRequest request) {
 		codec.sendNotification(request);
 	});
 	codec.handleRequest = &impl.handleRequest;
@@ -129,19 +131,21 @@ class McpServerImpl : McpProtocol
 {
 	private string socketPath;
 	private string tid;
+	private string versionText;
 	private InFlightCall[string] inFlight;
 	private void delegate(JsonRpcRequest request) sendNotification;
 
-	this(string socketPath, string tid, void delegate(JsonRpcRequest request) sendNotification)
+	this(string socketPath, string tid, string versionText, void delegate(JsonRpcRequest request) sendNotification)
 	{
 		this.socketPath = socketPath;
 		this.tid = tid;
+		this.versionText = versionText;
 		this.sendNotification = sendNotification;
 	}
 
 	Promise!InitializeResult initialize()
 	{
-		return resolve(InitializeResult(MCP_PROTOCOL_VERSION, ServerInfo("cydo", "0.1.0")));
+		return resolve(InitializeResult(MCP_PROTOCOL_VERSION, ServerInfo("cydo", versionText)));
 	}
 
 	Promise!void notificationsInitialized()
@@ -458,9 +462,21 @@ unittest
 
 unittest
 {
+	auto proxy = new McpServerImpl("/unused", "17", "0.0.42", (JsonRpcRequest) {
+		assert(false, "unexpected notification during initialize");
+	});
+	InitializeResult result;
+	proxy.initialize().then((InitializeResult value) { result = value; }).ignoreResult();
+	socketManager.loop();
+
+	assert(result.serverInfo.version_ == "0.0.42");
+}
+
+unittest
+{
 	import std.algorithm.searching : canFind;
 
-	auto proxy = new McpServerImpl("/unused", "17", (JsonRpcRequest) {
+	auto proxy = new McpServerImpl("/unused", "17", "0.0.42", (JsonRpcRequest) {
 		assert(false, "unexpected progress notification");
 	});
 	auto request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"Ask","arguments":{},"_meta":{"itemId":"fc_unrelated"}}}`
@@ -483,7 +499,7 @@ unittest
 	import std.array : array, replicate;
 	import ae.sys.timing : mainTimer;
 
-	auto proxy = new McpServerImpl("/" ~ "x".replicate(256), "17", (JsonRpcRequest) {
+	auto proxy = new McpServerImpl("/" ~ "x".replicate(256), "17", "0.0.42", (JsonRpcRequest) {
 		assert(false, "unexpected progress notification");
 	});
 	auto request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"Ask","arguments":{},"_meta":{"callId":"call_sync_failure","progressToken":42}}}`
@@ -521,7 +537,7 @@ unittest
 	auto backend = new HttpServer;
 	backend.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
 		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
-	auto proxy = new McpServerImpl(socketPath, "17", (JsonRpcRequest) {
+	auto proxy = new McpServerImpl(socketPath, "17", "0.0.42", (JsonRpcRequest) {
 		assert(false, "unexpected progress notification");
 	});
 

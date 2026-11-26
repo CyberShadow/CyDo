@@ -26,6 +26,66 @@ private typeof(execute(["true"])) runCydo(string[] arguments)
 	return execute(command);
 }
 
+unittest // MCP reports an unknown version when only the working directory supplies one.
+{
+	import core.sys.posix.signal : SIGKILL;
+	import core.sys.posix.stdlib : mkdtemp;
+	import core.thread : Thread;
+	import core.time : MonoTime, msecs, seconds;
+	import std.exception : errnoEnforce;
+	import std.file : copy, mkdir, write;
+	import std.json : parseJSON;
+	import std.path : absolutePath;
+	import std.process : Redirect, kill, pipeProcess, tryWait, wait;
+	import std.typecons : Yes;
+
+	auto templateName = (buildPath(absolutePath(tempDir()), "cydo-main-version-XXXXXX") ~ '\0').dup;
+	errnoEnforce(mkdtemp(templateName.ptr) !is null, "Create MCP version fixture");
+	auto root = templateName[0 .. $ - 1].idup;
+	scope (exit) rmdirRecurse(root);
+
+	auto executableDir = buildPath(root, "bin");
+	auto cwd = buildPath(root, "cwd");
+	mkdir(executableDir);
+	mkdir(cwd);
+	auto executable = buildPath(executableDir, "cydo");
+	copy(cydoCli(), executable, Yes.preserveAttributes);
+	write(buildPath(cwd, "cydo-version.txt"), "0.0.987");
+
+	enum initialize = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":`
+		~ `{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cydo-cli-test","version":"1"}}}`;
+	auto pipes = pipeProcess([executable, "mcp-server"], Redirect.all, null, Config.newEnv, cwd);
+	auto child = pipes.pid;
+	bool reaped;
+	scope (exit)
+		if (!reaped)
+		{
+			kill(child, SIGKILL);
+			wait(child);
+		}
+
+	pipes.stdin.writeln(initialize);
+	pipes.stdin.close();
+
+	// One response fits in the pipe. Wait for exit before reading so a missing
+	// response or a child stuck writing cannot leave the test blocked.
+	auto deadline = MonoTime.currTime + 5.seconds;
+	auto result = tryWait(child);
+	while (!result.terminated && MonoTime.currTime < deadline)
+	{
+		Thread.sleep(10.msecs);
+		result = tryWait(child);
+	}
+	reaped = result.terminated;
+	assert(reaped, "MCP server did not exit after stdin closed");
+	assert(result.status == 0, "MCP server failed: " ~ pipes.stderr.readln());
+	auto output = pipes.stdout.readln();
+	auto response = parseJSON(output);
+	assert(response["id"].integer == 1, output);
+	assert(response["result"]["serverInfo"]["version"].str == "unknown",
+		"Expected unknown MCP version: " ~ output);
+}
+
 private string[string] startupEnvironment()
 {
 	auto env = environment.toAA();

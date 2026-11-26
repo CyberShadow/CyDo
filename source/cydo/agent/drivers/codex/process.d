@@ -11,6 +11,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection;
 
+import cydo.foundation.version_info : cydoVersion;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ReadinessQueue, RpcRetirement, scheduleOwnerExit;
@@ -452,7 +453,7 @@ private InitializeParams makeInitializeParams()
 		"thread/reverted",
 	]);
 	return InitializeParams(
-		InitializeParams.ClientInfo("cydo", "0.1.0"),
+		InitializeParams.ClientInfo("cydo", cydoVersion()),
 		JSONFragment(toJson(capabilities))
 	);
 }
