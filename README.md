@@ -260,4 +260,4 @@ CyDo is under active development. The current implementation covers phases 1-9 o
 
 ## License
 
-TBD.
+CyDo is licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE).
