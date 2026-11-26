@@ -17,7 +17,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
-	RpcRetirement, SandboxInitLaunch, scheduleOwnerExit;
+	SandboxInitLaunch, scheduleOwnerExit;
 
 // ---------------------------------------------------------------------------
 // Param/result structs for SDK server-initiated methods.
@@ -144,6 +144,7 @@ package(cydo.agent) interface SdkSessionHandler
 	void handleStderr(string line);
 	void handleServerExit(int status, Exception startupError);
 	void beginEnding(EndingCause cause, string reason);
+	void notifyReaped();
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +219,7 @@ private class SdkServerRouter : ISdkServer
 // One instance per CopilotAgent (shared across sessions).
 // ---------------------------------------------------------------------------
 
-/// Startup opens readiness. Retirement stops new RPCs and fixes the exit
+/// Startup opens readiness. Retirement stops new RPCs before reporting the exit
 /// cause. Only confirmed exit, deferred behind codec continuations, closes
 /// readiness and notifies the registered sessions.
 class SdkProcess
@@ -241,7 +242,8 @@ class SdkProcess
 
 	version (unittest) private bool exitOnRetireForTest;
 
-	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName)
+	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName,
+		void delegate() cleanup = null)
 	{
 		process = new AgentProcess(launch, env, workDir, false, FramingMode.contentLength, logName: logName);
 
@@ -264,7 +266,15 @@ class SdkProcess
 			}
 		};
 
-		process.onExit = &confirmedExit;
+		process.onExit = (int status) {
+			if (cleanup !is null)
+				cleanup();
+			confirmedExit(status);
+		};
+		process.onReaped = {
+			foreach (session; sessions.values)
+				session.notifyReaped();
+		};
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
 			{
@@ -322,6 +332,29 @@ class SdkProcess
 
 	void shutdown() { retire(Retirement.shutdown); }
 
+	@property bool canKill() const
+	{
+		if (state_ == State.dead)
+			return false;
+		version (unittest)
+			if (process is null)
+				return !exitQueued_;
+		return process !is null && process.canKill;
+	}
+
+	bool kill()
+	{
+		if (!canKill)
+			return false;
+		if (process !is null)
+		{
+			auto effective = process.kill();
+			assert(effective);
+		}
+		beginRetiring(Retirement.shutdown, EndingCause.requested, "killing Copilot SDK");
+		return true;
+	}
+
 	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
 	{
 		if (dead)
@@ -347,7 +380,7 @@ class SdkProcess
 		auto routeCause = cause == Retirement.startupFailure ? EndingCause.startupFailed : EndingCause.lost;
 		auto started = beginRetiring(cause, routeCause, reason);
 		if (process !is null)
-			process.retire(RpcRetirement.copilot);
+			process.retire();
 		else if (started)
 		{
 			version (unittest)
@@ -374,7 +407,7 @@ class SdkProcess
 		state_ = State.dead;
 		readiness_.close(startupError_ is null ? new Exception("Copilot SDK exited") : startupError_);
 		foreach (session; sessions.values)
-			session.handleServerExit(retirement_ == Retirement.shutdown ? 1 : status, startupError_);
+			session.handleServerExit(status, startupError_);
 	}
 
 	/// Respond to the event-based permission request while the SDK is writable.
@@ -515,6 +548,7 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 			startupErrors ~= startupError.msg;
 	}
 	void beginEnding(EndingCause cause, string reason) {}
+	void notifyReaped() {}
 }
 
 unittest
@@ -549,6 +583,6 @@ SH" : "exec 1>&-\n";
 			assert(errors[0] == "Copilot SDK protocol version is unsupported");
 		else
 			assert(errors[0].startsWith("JSON-RPC connection closed: "));
-		assert(!exists(marker), "the SDK child survived retirement");
+		assert(exists(marker), "the SDK child did not survive retirement");
 	}
 }

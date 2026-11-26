@@ -3,7 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
-  killSession,
+  endSession,
   responseTimeout,
 } from "./fixtures";
 
@@ -34,8 +34,8 @@ test("cumulative diff shows net change after codex create and update", { tag: "@
     page.locator('[data-testid="assistant-text"]', { hasText: "Done." }),
   ).toHaveCount(2, { timeout });
 
-  // Kill the session and reload: the history is then the one Codex serves.
-  await killSession(page, agentType);
+  // End the session and reload to read the saved Codex history.
+  await endSession(page);
   await page.reload();
 
   // Open file viewer from the last file change (the update).

@@ -2,7 +2,6 @@ module cydo.workflow.sessions.task_runner;
 
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
-import core.time : Duration, seconds;
 
 import std.conv : to;
 import std.algorithm : canFind;
@@ -680,14 +679,21 @@ class TaskSessionRunner
 		return queue.requestAlive(&grant);
 	}
 
+	private void codexOwnerKilled(int tid, AgentSession session)
+	{
+		auto current = host_.getTask(tid);
+		if (sessionForTask(tid) is session)
+			current.sessionKilled = true;
+	}
+
 	Promise!void requestDead(int tid, void delegate() granted = null,
-		EndMode mode = EndMode.finishTurn, bool intentional = true, bool shutdown = false)
+		EndMode mode = EndMode.finishTurn, bool intentional = true, bool userEnd = false)
 	{
 		auto task = requireTask(tid, "Task must exist when requesting exit");
 		if (sessionForTask(tid) !is null)
 			task.exitRequested |= intentional;
 		return task.processQueue.requestDead(granted, true,
-			TaskProcessQueue.DeadIntent(mode, shutdown), task.sessionIncarnation);
+			TaskProcessQueue.DeadIntent(mode, userEnd), task.sessionIncarnation);
 	}
 
 	Promise!void waitForTaskExit(int tid, void delegate() granted)
@@ -814,14 +820,10 @@ class TaskSessionRunner
 		}
 	}
 
-	bool taskCanStop(int tid, bool ending)
+	bool taskCanKill(int tid)
 	{
-		if (tid in pendingDiskExits_)
-			return true;
 		auto session = sessionForTask(tid);
-		return session !is null
-			&& session.alive
-			&& (!ending || session.canStopAfterCloseStdin);
+		return tid in pendingDiskExits_ || (session !is null && session.canKill);
 	}
 
 	TaskHistoryResolution resolveTaskHistory(int tid)
@@ -975,12 +977,7 @@ public:
 			operation.closeStdin();
 
 		foreach (tid; sessions_.keys)
-		{
-			auto session = sessions_[tid];
-			requestDead(tid, null, EndMode.cancelTurn, shutdown: true).ignoreResult();
-			if (requireTask(tid, "Mapped task must exist").killPromise !is null)
-				session.killAfterTimeout(0.seconds);
-		}
+			requestDead(tid, null, EndMode.cancelTurn).ignoreResult();
 	}
 
 	void interruptTask(int tid)
@@ -992,10 +989,10 @@ public:
 	void endTask(int tid)
 	{
 		if (sessionForTask(tid) !is null)
-			requestDead(tid).ignoreResult();
+			requestDead(tid, userEnd: true).ignoreResult();
 	}
 
-	void stopTask(int tid)
+	void killTask(int tid)
 	{
 		if (tid in pendingDiskExits_)
 		{
@@ -1006,8 +1003,14 @@ public:
 			(*operation).closeStdin();
 		if (auto session = sessionForTask(tid))
 		{
-			requireTask(tid, "Mapped task must exist").exitRequested = true;
-			session.stop();
+			if (!session.canKill)
+				return;
+			auto task = requireTask(tid, "Mapped task must exist");
+			task.wasKilledByUser = true;
+			task.sessionKilled = true;
+			requestDead(tid).ignoreResult();
+			auto effective = session.kill();
+			assert(effective);
 			endSessionToolCalls(tid, session);
 		}
 	}
@@ -1320,6 +1323,7 @@ public:
 		td = requireTask(tid, "Task disappeared before session creation");
 		discardPendingExit(tid);
 		td.wasKilledByUser = false;
+		td.sessionKilled = false;
 		td.exitRequested = false;
 		td.hadTurnResult = false;
 		td.lastTurnFailed = false;
@@ -1542,10 +1546,7 @@ public:
 					beginYieldWindow(current);
 				// Terminal cleanup can claim a mailbox delivery during settlement.
 				if (current.mailboxDelivery is null)
-				{
 					requestDead(tid).ignoreResult();
-					session.killAfterTimeout(5.seconds);
-				}
 			}
 			else if (host_.shuttingDown()) return;
 			else if (completesOnIdle)
@@ -1553,7 +1554,6 @@ public:
 				// A settled child keeps its completed status after a follow-up.
 				completeIdleSubtask(current);
 				requestDead(tid).ignoreResult();
-				session.killAfterTimeout(5.seconds);
 			}
 			else
 			{
@@ -1564,6 +1564,11 @@ public:
 			host_.publishTaskSnapshot(tid);
 		};
 
+		session.onReaped = {
+			auto task = host_.getTask(tid);
+			if (task !is null && task.ending && sessionForTask(tid) is session)
+				host_.publishTaskSnapshot(tid);
+		};
 		session.onEnding = (EndingCause cause, string reason) {
 			auto stored = tid in sessions_;
 			if (stored is null || *stored !is session)
@@ -1604,6 +1609,22 @@ public:
 
 		string lastStderr;
 
+		bool showProcessText(string line)
+		{
+			auto stored = tid in sessions_;
+			if (stored is null || *stored !is session || host_.shuttingDown())
+				return false;
+			ProcessStderrEvent ev;
+			ev.text = line;
+			host_.broadcastTask(tid, TranslatedEvent(toJson(ev), null));
+			return true;
+		}
+
+		session.onStderr = (string line) {
+			if (showProcessText(line))
+				lastStderr = line;
+		};
+
 		void publishSessionHistoryOperations()
 		{
 			auto stored = tid in sessions_;
@@ -1614,6 +1635,8 @@ public:
 		if (auto codex = cast(CodexSession) session)
 		{
 			codex.onRevertAvailabilityChanged = &publishSessionHistoryOperations;
+			codex.onSharedKill = () => codexOwnerKilled(tid, session);
+			codex.onStartupWait = (string line) { showProcessText(line); };
 			if (resumeSessionId.length > 0)
 				publishSessionHistoryOperations();
 		}
@@ -1639,18 +1662,6 @@ public:
 				host_.ingestTranscriptRows(tid, rows);
 			};
 		}
-
-		session.onStderr = (string line) {
-			auto stored = tid in sessions_;
-			if (stored is null || *stored !is session)
-				return;
-			if (host_.shuttingDown())
-				return;
-			ProcessStderrEvent ev;
-			ev.text = line;
-			host_.broadcastTask(tid, TranslatedEvent(toJson(ev), null));
-			lastStderr = line;
-		};
 
 		session.onExit = (int exitCode) {
 			auto stored = tid in sessions_;
@@ -1688,12 +1699,13 @@ public:
 				return;
 			}
 
+			bool killed = current.sessionKilled;
+			bool explicitExit = killed || current.exitRequested || current.undoStopInProgress;
 			auto execFailure = session.execFailure;
 			auto startupFailure = session.startupFailure;
-			bool explicitExit = current.exitRequested || current.wasKilledByUser
-				|| current.undoStopInProgress;
-			bool failedStartup = (!execFailure.isNull || startupFailure.length > 0) && !explicitExit;
 			endSessionToolCalls(tid, session);
+
+			bool failedStartup = (!execFailure.isNull || startupFailure.length > 0) && !explicitExit;
 
 			tracef("onExit: tid=%d exitCode=%d status=%s",
 				tid, exitCode, currentStatusForLog(tid));
@@ -1703,9 +1715,10 @@ public:
 
 			auto onYieldDef = currentOnYieldDef(current);
 			bool hasOnYield = onYieldDef !is null;
-			auto cleanExit = !failedStartup && current.status != TaskStatus.failed
-				&& (exitCode == 0 || current.pendingContinuation !is null || hasOnYield)
-				&& !current.wasKilledByUser && !current.undoStopInProgress;
+			bool userEnd = current.processQueue.deadIntentFor(current.sessionIncarnation).userEnd;
+			auto cleanExit = !killed && !failedStartup && current.status != TaskStatus.failed
+				&& (exitCode == 0 || (!userEnd && (current.pendingContinuation !is null || hasOnYield)))
+				&& !current.undoStopInProgress;
 			if (cleanExit && (current.pendingContinuation !is null || hasOnYield))
 				ev.is_continuation = true;
 			if (!ev.is_continuation && host_.hasPendingChildQuestion(tid))
@@ -1773,8 +1786,7 @@ public:
 
 			current.clearSubmissionCorrelationState();
 
-			bool intentionalExit = !failedStartup
-				&& explicitExit;
+			bool intentionalExit = !failedStartup && explicitExit;
 			settleProcessExit(tid, current);
 
 			if (failedStartup)
@@ -2029,8 +2041,6 @@ public:
 		auto intent = td.processQueue.deadIntentFor(td.sessionIncarnation);
 		if (!td.wasKilledByUser && !session.inputClosed)
 			endSession(tid, session, intent.mode);
-		if (intent.shutdown && sessionForTask(tid) is session)
-			session.killAfterTimeout(0.seconds);
 		return exited;
 	}
 
@@ -3297,11 +3307,7 @@ version (unittest) private void assertRunnerMcpConfigCleanup(
 			assert(tasks[1].launch.sandbox.tempFiles.canFind(configPath));
 
 			if (stop)
-			{
-				tasks[1].wasKilledByUser = true;
-				runner.requestDead(1).ignoreResult();
-				runner.stopTask(1);
-			}
+				runner.killTask(1);
 			else
 				runner.endTask(1);
 			auto beforeExit = lifecycle;
@@ -3494,13 +3500,15 @@ unittest
 				{
 					assert(task.processQueue.deadPending && session.alive && session.inputClosed);
 					++endingSnapshots;
+					if (!session.canKill)
+						return;
 					decision.fulfill("{}");
 					write(executable ~ ".release", "");
 				}
 			};
 			socketManager.loop();
 			assert(writes == [1, 2]);
-			assert(endingSnapshots == 1 && !task.ending && !task.processQueue.deadPending);
+			assert(endingSnapshots == 2 && !task.ending && !task.processQueue.deadPending);
 			assert(withdrawn == ["toolu_pending"]);
 			assert(stages == [cast(string) ItemPermissionStage.asked,
 				cast(string) ItemPermissionStage.withdrawn]);
@@ -3552,13 +3560,16 @@ unittest
 				assert(cause == EndingCause.exited && reason == "Claude exited"
 					&& original.alive && original.inputClosed);
 				callbacks ~= "ending";
+				assert(!runner.taskCanKill(1));
+				runner.killTask(1);
+				assert(!task.wasKilledByUser && !task.sessionKilled);
 				originalEnding(cause, reason);
 				queueWake(true);
 				queue.release(held);
 				assert(task.processQueue.deadPending);
 			};
 			original.onExit = (int status) {
-				assert(callbacks == ["ending"]);
+				assert(callbacks == ["ending"] && status == 0);
 				callbacks ~= "exit";
 				originalExit(status);
 			};
@@ -3908,7 +3919,7 @@ version (unittest) private void assertPermissionPromptTeardown(PermissionTeardow
 			final switch (path)
 			{
 				case PermissionTeardown.stop:
-					runner.stopTask(1);
+					runner.killTask(1);
 					break;
 				case PermissionTeardown.closeStdin:
 					agent.session.exitOnClose = false;
@@ -4651,7 +4662,6 @@ version (unittest) class YieldGateTestSession : AgentSession
 	void delegate(TranslatedEvent) outputCallback;
 	void delegate(int) exitCallback;
 	int stdinCloses;
-	int killTimers;
 	int submissions;
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
@@ -4666,7 +4676,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool supportsImages() const { return false; }
 	void interrupt() {}
 
-	void stop() {}
+	bool kill() { return true; }
 	EndMode[] endModes;
 	void end(EndMode mode)
 	{
@@ -4675,6 +4685,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 		beginEnding(EndingCause.requested);
 	}
 	private SessionEnding ending_;
+	@property void onReaped(void delegate() callback) {}
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	void beginEnding(EndingCause cause)
 	{
@@ -4682,8 +4693,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 			ending_.notify("test ending");
 	}
 	@property bool stdinClosed() const { return stdinCloses != 0; }
-	@property bool canStopAfterCloseStdin() const { return false; }
-	void killAfterTimeout(Duration timeout) { ++killTimers; }
+	@property bool canKill() const { return true; }
+	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
 	@property string startupFailure() { return null; }
@@ -4810,7 +4821,6 @@ unittest
 			agent.session.result(true, "failed");
 
 			assert(agent.session.stdinCloses == 0);
-			assert(agent.session.killTimers == 0);
 			assert(task.status == statusBeforeResult && completions == 0);
 			assert(task.processQueue.deadPending);
 			assert(mailboxPumps == 0 && agent.session.submissions == 0);
@@ -4835,7 +4845,8 @@ version (unittest) private void assertYieldGateRunnerCase(
 	bool laterHigh = false, bool laterMissing = false,
 	bool diskRetryFails = false, bool heldEventAtIdle = false,
 	bool unansweredFollowUp = false, bool branchOff = false,
-	bool isolateFilesystem = false, bool repeatReminderTurn = false)
+	bool isolateFilesystem = false, bool repeatReminderTurn = false, bool userEnd = false,
+	TaskStatus statusAtEnd = TaskStatus.active)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -4908,6 +4919,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					.loadTasks()[0].naggedYieldGates.bits == 3);
 			}
 			auto agent = new YieldGateTestAgent;
+			bool keptQuestions;
 			int checks, scans, retries, diskRetries, deliveries, failedDeliveries,
 				continuations,
 				onYieldContinuations;
@@ -4987,7 +4999,9 @@ version (unittest) private void assertYieldGateRunnerCase(
 					failedDeliveries++;
 					return true;
 				},
-				failSessionQuestionsOnExit: (int tid, bool plannedContinuation) {},
+				failSessionQuestionsOnExit: (int tid, bool plannedContinuation) {
+					keptQuestions = plannedContinuation;
+				},
 				failPendingPermissionPromptOnExit: (int tid) {},
 				abandonToolCalls: (int tid) {},
 				closeToolCalls: (int tid) {},
@@ -5319,7 +5333,12 @@ version (unittest) private void assertYieldGateRunnerCase(
 			if (consumerWaiting)
 				agent.session.result(failedTurn);
 			assert(deliveries == 0);
-			if (!consumerWaiting)
+			if (userEnd)
+			{
+				tasks[1].status = statusAtEnd;
+				runner.endTask(1);
+			}
+			else if (!consumerWaiting)
 				runner.requestDead(1).ignoreResult();
 			if (retryFails)
 			{
@@ -5365,7 +5384,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				}
 				else if (staleMode == "archive")
 				{
-					assert(runner.taskCanStop(1, false));
+					assert(runner.taskCanKill(1));
 					runner.settlePendingExit(1);
 					tasks[1].archived = true;
 				}
@@ -5376,9 +5395,9 @@ version (unittest) private void assertYieldGateRunnerCase(
 				}
 				else if (staleMode == "stop" || staleMode == "stop-reject")
 				{
-					assert(runner.taskCanStop(1, false));
-					runner.stopTask(1);
-					assert(!runner.taskCanStop(1, false));
+					assert(runner.taskCanKill(1));
+					runner.killTask(1);
+					assert(!runner.taskCanKill(1));
 				}
 				else if (staleMode == "generation" || staleMode == "generation-reject")
 				{
@@ -5420,13 +5439,13 @@ version (unittest) private void assertYieldGateRunnerCase(
 					if (staleMode == "generation" || staleMode == "generation-reject"
 						|| staleMode == "consumer")
 					{
-						assert(!runner.taskCanStop(1, false));
-						runner.stopTask(1);
+						assert(!runner.taskCanKill(1));
+						runner.killTask(1);
 						assert(deliveries == 0 && retries == 0 && failedDeliveries == 0);
 						assert(tasks[1].status == beforeStatus);
 					}
 					if (staleMode == "goal-alive")
-						assert(runner.taskCanStop(1, false));
+						assert(runner.taskCanKill(1));
 					if (staleMode == "relaunch")
 					{
 						agent.session.result();
@@ -5479,14 +5498,19 @@ version (unittest) private void assertYieldGateRunnerCase(
 				.loadTasks()[0].naggedYieldGates.bits;
 			assert(storedBits == (bothNagged ? 3 : outputsFire ? 1 : diskFires ? 2 : 0),
 				caseName ~ " stored bits " ~ to!string(storedBits));
-			assert(continuations == (continuation ? 1 : 0));
-			assert(onYieldContinuations == (onYield ? 1 : 0));
-			if (exitCode != 0 || failedTurn)
-				assert(tasks[1].status == TaskStatus.failed && deliveries == 0);
-			else if (!consumerWaiting)
+			bool dispatch = !userEnd || exitCode == 0;
+			assert(continuations == (continuation && dispatch ? 1 : 0));
+			assert(onYieldContinuations == (onYield && dispatch ? 1 : 0));
+			if (userEnd)
+				assert(keptQuestions == (dispatch && (continuation || onYield)));
+			if (userEnd && statusAtEnd == TaskStatus.completed)
 				assert(tasks[1].status == TaskStatus.completed && deliveries == 0);
+			else if (exitCode != 0 || failedTurn)
+				assert(tasks[1].status == TaskStatus.failed && deliveries == 0);
 			else if (continuation || onYield)
 				assert(tasks[1].status == TaskStatus.active && deliveries == 0);
+			else if (!consumerWaiting)
+				assert(tasks[1].status == TaskStatus.completed && deliveries == 0);
 			else if (diskFires)
 				assert(tasks[1].status == TaskStatus.active && deliveries == 0);
 			else if (bothNagged)
@@ -5623,6 +5647,25 @@ unittest
 	assertYieldGateRunnerCase("no-consumer", false, false, false, 0, false, false, false);
 	assertYieldGateRunnerCase("continuation", false, true, false, 0, true, false, false);
 	assertYieldGateRunnerCase("on-yield", false, true, false, 0, false, true, false);
+}
+
+@("End dispatches a successor only on a zero exit")
+unittest
+{
+	import std.conv : to;
+
+	foreach (exitCode; [0, 1])
+	{
+		auto name = "end-" ~ to!string(exitCode);
+		assertYieldGateRunnerCase(name, true, false, false, exitCode,
+			false, false, false, userEnd: true);
+		assertYieldGateRunnerCase(name ~ "-continuation", true, false, false, exitCode,
+			true, false, false, userEnd: true);
+		assertYieldGateRunnerCase(name ~ "-on-yield", true, false, false, exitCode,
+			false, true, false, userEnd: true);
+	}
+	assertYieldGateRunnerCase("end-completed", true, false, false, 1,
+		false, false, false, userEnd: true, statusAtEnd: TaskStatus.completed);
 }
 
 @("disk cleanup prompt uses the task-visible temporary directory")
@@ -6684,7 +6727,6 @@ unittest
 
 version (unittest) private final class DeferredExitTestSession : AgentSession
 {
-	import core.time : Duration;
 	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
 	import cydo.protocol : ContentBlock;
 
@@ -6700,9 +6742,10 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 	@property bool supportsImages() const { return false; }
 	void interrupt() { assert(false, "unexpected interrupt"); }
 
-	void stop() { assert(false, "unexpected stop"); }
+	bool kill() { assert(false, "unexpected stop"); }
 	void end(EndMode mode) { beginEnding(EndingCause.requested); }
 	private SessionEnding ending_;
+	@property void onReaped(void delegate() callback) {}
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	void beginEnding(EndingCause cause)
 	{
@@ -6716,8 +6759,8 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 		beginEnding(EndingCause.exited);
 		exitCallback(status);
 	}
-	@property bool canStopAfterCloseStdin() const { return false; }
-	void killAfterTimeout(Duration timeout) {}
+	@property bool canKill() const { return false; }
+	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
 	Nullable!ExecFailure execFailureAtExit;
@@ -6927,7 +6970,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		auto session = agent.sessions[0];
 		session.failureAtExit = startupFailure;
 		session.execFailureAtExit = execFailureAtExit;
-		task.wasKilledByUser = stoppedByUser;
+		task.sessionKilled = stoppedByUser;
 		task.history.reset(Watermark.atBytes(42));
 		auto generation = task.history.generation;
 		if (!exitBeforeGrant)
@@ -7426,11 +7469,11 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			runner.waitForTaskExit(tid, null)
 				.then(() { stopped = true; }, (Exception e) { assert(false, e.msg); })
 				.ignoreResult();
-			runner.stopTask(tid);
+			runner.killTask(tid);
 			drainNextTicks();
 			assert(task.killPromise !is null && !stopped);
 		}
-		agent.confirmedExit(killing ? 0 : 143);
+		agent.confirmedExit(killing ? -9 : 143);
 		drainNextTicksAndDueTimers();
 		assert(stopped == killing);
 		assert(agent.launchCount == 1 && runner.sessionForTask(tid) is null);
@@ -7438,7 +7481,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 		assert(task.killPromise is null);
 		assert(task.status == TaskStatus.failed);
 		assert(terminalCalls == 1);
-		assert(exitCodes == [143]);
+		assert(exitCodes == [killing ? -9 : 143]);
 
 		if (scenario == CodexExitScenario.startup)
 		{

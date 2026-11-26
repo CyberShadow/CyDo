@@ -48,7 +48,7 @@ version (Posix)
 Promise!FilterOutput runBoundedFilter(string[] command,
 	immutable(ubyte)[] input, FilterLimits limits, bool allowEmptyOutput = false)
 {
-	import core.sys.posix.signal : SIGKILL;
+	import ae.sys.timing : setTimeout;
 	import std.algorithm : max, min;
 	import std.array : appender;
 	import std.logger : warningf;
@@ -75,24 +75,31 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	auto output = appender!(immutable(ubyte)[]);
 	auto diagnostics = appender!string();
 	FilterFailureKind failure;
-	void stop(FilterFailureKind kind, bool killImmediately)
+	void stop(FilterFailureKind kind)
 	{
-		if (failure == FilterFailureKind.failed)
-			failure = kind;
-		if (killImmediately)
-			process.sendSignal(SIGKILL);
-		process.forceClosePipes();
+		failure = kind;
+		// An automatic deadline kill is OK for a process without persisted state.
+		// HEIC conversion has no persisted state.
+		process.kill();
+		process.disconnectReadPipes("bounded filter limit exceeded");
 	}
+	auto deadline = setTimeout({ stop(FilterFailureKind.timedOut); }, max(0.seconds, limits.deadline - MonoTime.currTime));
+	deadline.daemon = true;
+
 	process.onStdoutLine = (string chunk) {
 		if (chunk.length > limits.outputBytes - output.data.length)
-			return stop(FilterFailureKind.tooLarge, true);
+		{
+			deadline.cancel();
+			return stop(FilterFailureKind.tooLarge);
+		}
 		output.put(cast(immutable(ubyte)[]) chunk);
 	};
 	process.onStderrLine = (string chunk) {
 		diagnostics.put(chunk[0 .. min(chunk.length, 4096 - diagnostics.data.length)]);
 	};
 	process.onExit = (int status) {
-		process.forceClosePipes();
+		if (deadline.isWaiting)
+			deadline.cancel();
 		if (failure == FilterFailureKind.failed && status == 0
 			&& (output.data.length || allowEmptyOutput))
 			result.fulfill(FilterOutput(output.data, diagnostics.data));
@@ -103,7 +110,6 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 			result.reject(new FilterFailure(failure, filterExitDiagnostic(status, diagnostics.data)));
 		}
 	};
-	process.killAfterTimeout(max(0.seconds, limits.deadline - MonoTime.currTime), { stop(FilterFailureKind.timedOut, false); });
 	process.sendMessage(cast(string) input);
 	process.closeInput();
 	return result;

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   activeStatusBand,
   test,
@@ -8,31 +9,33 @@ import {
   assistantText,
 } from "./fixtures";
 
-function captureEndingCanStop(page: {
-  on: (
-    event: "websocket",
-    listener: (ws: {
-      on: (
-        event: "framereceived",
-        listener: (frame: { payload: { toString: () => string } }) => void,
-      ) => void;
-    }) => void,
-  ) => void;
-}): () => boolean | null {
-  let endingCanStop: boolean | null = null;
-  page.on("websocket", (ws) => {
-    ws.on("framereceived", (event) => {
-      try {
-        const data = JSON.parse(event.payload.toString());
-        if (data.type !== "task_updated" || !data.task) return;
-        if (data.task.stdinClosed !== true) return;
-        endingCanStop = data.task.canStop === true;
-      } catch {
-        /* ignore non-JSON frames */
-      }
-    });
-  });
-  return () => endingCanStop;
+function stopCopilotChildren(pid: number, stopped: number[]) {
+  const children = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(Number);
+  for (const child of children) {
+    try {
+      const args = readFileSync(`/proc/${child}/cmdline`, "utf8").split("\0");
+      if (!args.includes("--headless") || !args.includes("--stdio")) continue;
+      process.kill(child, "SIGSTOP");
+      stopped.push(child);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH") throw error;
+    }
+  }
+}
+
+function resumeCopilotChildren(stopped: number[]) {
+  for (const child of stopped) {
+    try {
+      process.kill(child, "SIGCONT");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  }
 }
 
 // Codex excluded: Codex closeStdin completed synchronously, so the
@@ -157,47 +160,31 @@ test("background command output re-enters processing state", { tag: "@no-copilot
   }).toPass();
 });
 
-// Copilot only: asserts the Copilot SDK explicit ending capability and Stop
-// visibility (7431e372).
-test("repro: ending capability matches Stop visibility", { tag: "@copilot-only" }, async ({
+// Copilot keeps its SDK route alive while the current turn finishes.
+test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, async ({
   page,
   agentType,
+  backend,
 }) => {
-
-  const readEndingCanStop = captureEndingCanStop(page);
   await enterSession(page);
   await sendMessage(page, "run command sleep 5");
-
   await expect(page.locator(".tool-call")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
 
-  await page.locator(".btn-banner-end").click();
-  await expect(page.locator(".btn-banner-end")).not.toBeVisible();
-
-  const ending = activeStatusBand(page).and(
-    page.locator('[data-status="ending"]'),
-  );
-  const stop = page.locator(".btn-banner-stop");
-  const archive = page.locator(".btn-banner-archive");
-
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    const endingVisible = await ending.isVisible();
-    if (!endingVisible) {
-      if (await archive.isVisible()) return;
-      await page.waitForTimeout(25);
-      continue;
-    }
-
-    const canStop = readEndingCanStop();
-    if (canStop === null) {
-      await page.waitForTimeout(25);
-      continue;
-    }
-    expect(await stop.isVisible()).toBe(canStop);
-    return;
+  const stopped: number[] = [];
+  try {
+    // Hold the real SDK process so it cannot consume EOF before the UI assertion.
+    stopCopilotChildren(backend.pid, stopped);
+    expect(stopped.length).toBeGreaterThan(0);
+    await page.locator(".btn-banner-end").click();
+    await expect(activeStatusBand(page)).toHaveAttribute("data-status", "ending");
+    await expect(page.locator(".btn-banner-end")).not.toBeVisible();
+    const kill = page.locator(".btn-banner-stop");
+    await expect(kill).toBeVisible();
+    await expect(kill).toBeEnabled();
+  } finally {
+    resumeCopilotChildren(stopped);
   }
-
-  await expect(archive).toBeVisible();
+  await expect(page.locator(".btn-banner-archive")).toBeVisible();
 });

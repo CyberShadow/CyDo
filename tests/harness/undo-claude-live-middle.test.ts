@@ -3,7 +3,7 @@ import { expect, type ProbeView } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
-import { stopTask } from "../lib/session-lifecycle";
+import { endTask } from "../lib/session-lifecycle";
 import {
   assistantUndoAnchor,
   confirmConversationUndo,
@@ -45,10 +45,10 @@ harnessTest(
     // master undo-claude-live-middle.spec.ts:206
     await expect(assistantText(view, turn)).toBeVisible();
     const frames = client.rawFrames as readonly any[];
-    // Codex can replay the same message in a new history generation after Stop.
+    // Codex can replay the same message in a new history generation after End.
     const liveCodexFrames = agentType === "codex" ? frames.slice() : null;
     // master undo-claude-live-middle.spec.ts:213
-    await stopTask(client, tid);
+    await endTask(client, tid);
 
     const deadline = Date.now() + socketAssertionTimeout;
     // master undo-claude-live-middle.spec.ts:214

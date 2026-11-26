@@ -1,7 +1,5 @@
 module cydo.agent.drivers.copilot;
 
-import core.time : Duration;
-
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
@@ -29,7 +27,7 @@ import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
-	PersistedHistoryBoundary, PersistedHistoryBoundaryKind, OneShotHandle,
+	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
@@ -797,9 +795,12 @@ class CopilotAgent : Agent
 		return RewindResult(false, "File revert is not supported for Copilot sessions");
 	}
 
-	OneShotHandle completeOneShot(string prompt, string modelClass,
+	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch)
 	{
+		import std.file : copy, exists, mkdirRecurse, rmdirRecurse;
+		import std.uuid : randomUUID;
+
 		auto p = new Promise!string;
 		auto session = new OneShotCopilotSession(p);
 
@@ -807,7 +808,6 @@ class CopilotAgent : Agent
 		auto cwd = launch.workDir.length > 0 ? launch.workDir
 			: (sharedWorkDir_.length > 0 ? sharedWorkDir_ : ".");
 
-		import std.uuid : randomUUID;
 		auto sessionId = randomUUID().toString();
 
 		// Spawn and wire up our own one-shot SdkProcess.
@@ -817,13 +817,37 @@ class CopilotAgent : Agent
 				? launch.executablePath
 				: executableName(launch.sandbox.env);
 			string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
+			assert(launch.nativeHistoryProfile.driver == driver
+				&& launch.nativeHistoryProfile.root.length > 0);
+			auto profile = launch.nativeHistoryProfile.root;
+			auto configDir = buildPath(profile, "oneshot", sessionId);
+			void removeConfigDir()
+			{
+				if (!exists(configDir))
+					return;
+				try
+					rmdirRecurse(configDir);
+				catch (Exception e)
+					warningf("Failed to remove Copilot one-shot directory %s: %s", configDir, e.msg);
+			}
+
 			SdkProcess srv;
 			try
-				srv = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs), null, null, "copilot");
+			{
+				mkdirRecurse(configDir);
+				auto config = buildPath(profile, "config.json");
+				if (exists(config))
+					copy(config, buildPath(configDir, "config.json"));
+				srv = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs),
+					null, null, "copilot", &removeConfigDir);
+			}
 			catch (Exception e)
+			{
+				removeConfigDir();
 				return session.handleStartupFailure(e);
+			}
 
-			startOneShotSession(srv, session, sessionId, model, cwd, prompt);
+			startOneShotSession(srv, session, sessionId, model, cwd, prompt, configDir);
 		}
 
 		// If the shared server exists and is still initializing, wait for it to
@@ -841,7 +865,7 @@ class CopilotAgent : Agent
 			startOwnProcess();
 		}
 
-		return OneShotHandle(p, null);
+		return p;
 	}
 }
 
@@ -1083,8 +1107,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private string startupFailure_;
 	private bool turnInProgress;
 	private bool replayMode; // true during session.resume replay
-	private bool closing_; // true after end() — handleExit reports 0
-	private bool forcedStop_;       // true after stop() — handleExit always reports 1
+	private bool closing_;
 	// Tool dispatch is unordered by contract, like the MCP side channel.
 	private ToolDispatchFn toolDispatch_;
 	private void delegate(string, McpResult) onToolResultDelivered_;
@@ -1427,20 +1450,11 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		}).ignoreResult();
 	}
 
-	void stop()
+	bool kill()
 	{
-		if (!alive)
-			return;
-		if (server.dead && !closing_)
-		{
-			server.shutdown();
-			return;
-		}
-		rejectQueuedMessages(new Exception(
-			"Copilot session closed before accepting message submission"));
-		interrupt();
-		forcedStop_ = true;
-		server.shutdown();
+		if (!server.kill())
+			return false;
+		return true;
 	}
 
 	void end(EndMode mode)
@@ -1463,12 +1477,11 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		if (ending_.begin(cause))
 			ending_.notify(reason);
 	}
-	void killAfterTimeout(Duration timeout) {} // no-op: server.shutdown handles graceful exit
-
-	@property bool canStopAfterCloseStdin() const
-	{
-		return ending_.begun && ending_.cause == EndingCause.lost;
-	}
+	@property bool canKill() const { return alive_ && server.canKill; }
+	private void delegate() reapedHandler_;
+	@property void onReaped(void delegate() callback) { reapedHandler_ = callback; }
+	void notifyReaped() { if (reapedHandler_) reapedHandler_(); }
+	@property string killScope() const { return "SIGKILL the Copilot process"; }
 
 	// Not tracked.
 	@property const(BackgroundWork)[] backgroundWork()
@@ -1780,7 +1793,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			execFailure_ = server.execFailure;
 		if (startupError !is null)
 			recordStartupFailure(startupError);
-		handleExit(startupError is null ? status : 1);
+		handleExit(status);
 	}
 
 	void handleExit(int status)
@@ -1796,8 +1809,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			return;
 		auto cb = exitHandler_;
 		exitHandler_ = null;
-		int code = forcedStop_ ? 1 : (closing_ ? 0 : status);
-		output_.afterHeld(() { cb(code); });
+		output_.afterHeld(() { cb(status); });
 	}
 
 	// ----- Event handlers -----
@@ -2157,7 +2169,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 }
 
 private void startOneShotSession(SdkProcess server, OneShotCopilotSession session,
-	string sessionId, string model, string cwd, string prompt)
+	string sessionId, string model, string cwd, string prompt, string configDir = null)
 {
 	session.release_ = (bool success) {
 		server.unregisterSession(sessionId);
@@ -2181,7 +2193,7 @@ private void startOneShotSession(SdkProcess server, OneShotCopilotSession sessio
 	server.onReady(() {
 		server.requireAuthentication().then(() {
 			return server.sendRequest("session.create",
-				buildSessionCreateParams(sessionId, model, cwd, SessionConfig.init));
+				buildSessionCreateParams(sessionId, model, cwd, SessionConfig.init, configDir));
 		}).then((JsonRpcResponse response) {
 			if (response.isError)
 				return failRequest(new Exception(response.error.get.message));
@@ -2207,6 +2219,7 @@ private void startOneShotSession(SdkProcess server, OneShotCopilotSession sessio
 private final class OneShotCopilotSession : SdkSessionHandler
 {
 	void beginEnding(EndingCause cause, string reason) {}
+	void notifyReaped() {}
 	private string text_;
 	private bool settled_;
 	private bool sendStarted_;
@@ -2862,62 +2875,70 @@ unittest
 	assert(exitStatuses == [17]);
 	assert(abandonments == 0);
 
-	void exerciseCloseOwner(string label,
-		void delegate(CopilotSession) closeOwner, int expectedExitStatus)
+	foreach (killOwner; [false, true])
 	{
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
-		auto sessionId = "close-" ~ label;
+		enum sessionId = "close-owner";
 		auto session = new CopilotSession(server, 4, sessionId,
 			"test-model", "/test/workdir");
 		server.registerSession(sessionId, session);
 		session.onSessionStarted("test-model", "/test/workdir");
 
-		int[] exitStatuses;
-		session.onExit = (int status) { exitStatuses ~= status; };
+		int[] ownerExits;
+		session.onExit = (int status) { ownerExits ~= status; };
 		auto inFlight = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", label ~ " in flight")],
-				label ~ "-flight"));
+			session.sendMessage([ContentBlock("text", "in flight")], "in-flight"));
 		auto captured = connection.takeRequest("session.send");
 		auto queued = new TestCopilotSubmissionOutcome(
-			session.sendMessage([ContentBlock("text", label ~ " queued")],
-				label ~ "-queued"));
+			session.sendMessage([ContentBlock("text", "queued")], "queued"));
 
-		closeOwner(session);
-		if (label == "stdin")
-			assert(session.alive && exitStatuses.length == 0);
+		foreach (attempt; 0 .. 2)
+			if (killOwner)
+				session.kill();
+			else
+				session.end(EndMode.finishTurn);
+		assert(session.alive && session.canKill && ownerExits.length == 0);
 		auto afterClose = new TestCopilotSubmissionOutcome(
 			session.sendMessage([ContentBlock("text", "too late")]));
-		closeOwner(session);
-		auto abortRequest = connection.takeRequest("session.abort");
-		auto abortParams = jsonParse!SessionIdParams(toJson(abortRequest.params));
-		assert(abortParams.sessionId == sessionId);
+		if (!killOwner)
+		{
+			auto abortRequest = connection.takeRequest("session.abort");
+			auto abortParams = jsonParse!SessionIdParams(toJson(abortRequest.params));
+			assert(abortParams.sessionId == sessionId);
+		}
 		assert(connection.sentMessages.length == 0);
 		drainNextTicksAndDueTimers();
 		assertPending(inFlight);
-		assertRejectedOnce(queued);
+		if (killOwner)
+			assertPending(queued);
+		else
+			assertRejectedOnce(queued);
 		assertRejectedOnce(afterClose);
-		assert(exitStatuses.length == 0 && server.dead);
+		assert(ownerExits.length == 0 && server.dead);
 
-		connection.respond(captured,
-			acceptedResponse(`{"messageId":"late-close"}`));
-		server.confirmedExit(0);
+		if (!killOwner)
+			connection.respond(captured, acceptedResponse(`{"messageId":"late-close"}`));
+		server.confirmedExit(killOwner ? -9 : 0);
 		drainNextTicksAndDueTimers();
-		assertAcceptedOnce(inFlight);
+		if (killOwner)
+		{
+			assertRejectedOnce(inFlight);
+			connection.respond(captured, acceptedResponse(`{"messageId":"after-exit"}`));
+			drainNextTicksAndDueTimers();
+			assertRejectedOnce(inFlight);
+		}
+		else
+			assertAcceptedOnce(inFlight);
 		assertRejectedOnce(queued);
-		assert(exitStatuses == [expectedExitStatus] && !session.alive);
+		assert(ownerExits == [killOwner ? -9 : 0] && !session.alive && !session.canKill);
 		assert(connection.sentMessages.length == 0);
 	}
-
-	exerciseCloseOwner("stdin",
-		(CopilotSession session) { session.end(EndMode.finishTurn); }, 0);
-	exerciseCloseOwner("stop",
-		(CopilotSession session) { session.stop(); }, 1);
 
 	foreach (killAfterClose; [false, true])
 	{
 		auto connection = new TestCopilotConnection;
-		auto server = makeTestSdkProcess(connection);
+		auto server = makeTestSdkProcess(connection, false, false);
 		auto session = new CopilotSession(server, 7, "close-then-stop",
 			"test-model", "/test/workdir");
 		server.registerSession("close-then-stop", session);
@@ -2929,13 +2950,29 @@ unittest
 		assert(session.alive && session.inputClosed && statuses.length == 0);
 		if (killAfterClose)
 		{
-			session.stop();
-			assert(session.forcedStop_);
+			auto effective = session.kill();
+			assert(effective);
 		}
-		server.confirmedExit(143);
+		server.confirmedExit(42);
 		drainNextTicksAndDueTimers();
-		assert(statuses == [killAfterClose ? 1 : 0],
-			"Copilot lost the forced-stop outcome after graceful close: " ~ to!string(statuses));
+		assert(statuses == [42],
+			"Copilot changed the observed exit status after End: " ~ to!string(statuses));
+	}
+
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto session = new CopilotSession(server, 7, "kill-after-reap", "test-model", "/test/workdir");
+		server.registerSession("kill-after-reap", session);
+		session.onSessionStarted("test-model", "/test/workdir");
+		int[] statuses;
+		session.onExit = (int status) { statuses ~= status; };
+		server.confirmedExit(42);
+		assert(!session.canKill);
+		auto effective = session.kill();
+		assert(!effective);
+		drainNextTicksAndDueTimers();
+		assert(statuses == [42]);
 	}
 
 	// Ping rejection exercises SdkProcess.failStartup and the registered
@@ -4131,6 +4168,7 @@ private struct SystemMessageParam
 private struct SessionCreateParams
 {
 	string sessionId;
+	@JSONOptional string configDir;
 	@JSONOptional string model;
 	string clientName;
 	string workingDirectory;
@@ -4297,9 +4335,11 @@ unittest
 }
 
 /// Build JSON params string for session.create.
-string buildSessionCreateParams(string sessionId, string model, string workDir, SessionConfig config)
+string buildSessionCreateParams(string sessionId, string model, string workDir,
+	SessionConfig config, string configDir = null)
 {
 	SessionCreateParams p;
+	p.configDir         = configDir;
 	p.sessionId         = sessionId;
 	p.model             = model;
 	p.clientName        = "cydo";
@@ -4520,7 +4560,7 @@ unittest
 		launch.executablePath = "/dev/null";
 		auto oneShot = agent.completeOneShot("probe", "default", launch);
 		string[] failures;
-		oneShot.promise.then((string) { assert(false, "disconnected SDK became ready"); },
+		oneShot.then((string) { assert(false, "disconnected SDK became ready"); },
 			(Exception e) { failures ~= e.msg; }).ignoreResult();
 
 		if (ending == "answered ping")
@@ -4550,7 +4590,7 @@ unittest
 		drainNextTicksAndDueTimers();
 		assert(sdk.state == SdkProcess.State.dead && connection.sentMessages.length == 0);
 		assert(failures == [diagnostic], toJson(failures));
-		assert(exits == [1] && session.startupFailure == diagnostic);
+		assert(exits == [42] && session.startupFailure == diagnostic);
 	}
 }
 
@@ -4635,7 +4675,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
 	foreach (actionIndex, retireAction; [
-		(CopilotSession session) { session.stop(); },
+		(CopilotSession session) { session.kill(); },
 		(CopilotSession session) { session.end(EndMode.finishTurn); },
 		(CopilotSession session) { session.invalidatePendingSubmittedMessages(); },
 	])
@@ -4685,12 +4725,18 @@ unittest
 	auto agent = new CopilotAgent;
 	auto sdk = agent.sharedSdkServer_ = makeTestSdkProcess(connection, true);
 	auto ping = connection.takeRequest("ping");
+	import std.file : mkdir, rmdirRecurse, tempDir;
+	import std.uuid : randomUUID;
+	auto root = buildPath(tempDir(), "cydo-copilot-one-shot-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
 	ProcessLaunch launch;
+	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.copilot, root);
 	launch.executablePath = "/dev/null";
 	auto oneShot = agent.completeOneShot("probe", "default", launch);
 	int rejected, ready, failed;
 	string[] waiterErrors;
-	oneShot.promise.then((string) { assert(false); },
+	oneShot.then((string) { assert(false); },
 		(Exception) { ++rejected; }).ignoreResult();
 	sdk.onReady({ throw new Exception("readiness action failed"); },
 		(Exception e) { waiterErrors ~= e.msg; });
@@ -5183,7 +5229,7 @@ SCRIPT", "writer-loss", termMarker, doneMarker, release]), null, null, null);
 	session.onEnding = (EndingCause cause, string reason) {
 		endings ~= reason;
 		assert(cause == EndingCause.lost);
-		lostInputBeforeExit = server.dead && session.alive && session.canStopAfterCloseStdin
+		lostInputBeforeExit = server.dead && session.alive && session.canKill
 			&& session.inputClosed && exits.length == 0;
 		server.sendRequest("ping", "{}").then((JsonRpcResponse) {
 			assert(false, "closed SDK stdin accepted a request");

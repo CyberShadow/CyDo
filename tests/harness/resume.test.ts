@@ -628,15 +628,9 @@ harnessTest(
   },
 );
 
-// Copilot's completeOneShot can leave its title-prompt session on disk
-// across a restart. Discovery lists it as a second top-level task.
 harnessTest(
   "sub-task result delivered to parent after backend restart",
-  {
-    except: ["copilot"],
-    because:
-      "Copilot title-prompt sessions can appear as additional top-level tasks after restart",
-  },
+  {},
   async ({ client, agentType, backend }) => {
     const parent = await client.createTask(
       agentType,
@@ -737,16 +731,35 @@ harnessTest(
   },
 );
 
-// Copilot's completeOneShot destroys its SDK session only on completion.
-// Restarting before then leaves the persisted title-prompt session visible
-// to native-session discovery as an importable top-level task.
+harnessTest(
+  "restart does not import an in-flight Copilot title session",
+  {
+    only: ["copilot"],
+    because: "Copilot one-shots use a separate native state directory",
+  },
+  async ({ client, agentType, backend }) => {
+    const titleFixture = "http://127.0.0.1:9001/held-restart-title";
+    const tid = await client.createTask(
+      agentType,
+      'reply with "title-restart-isolation-fixture"',
+    );
+    await client.waitFor("held Copilot title one-shot", async () =>
+      (await fetch(titleFixture)).status === 204 ? true : undefined,
+    );
+    client.disconnect();
+    const stopped = backend.stop();
+    await fetch(titleFixture, { method: "POST" });
+    await stopped;
+
+    await backend.start();
+    const restored = await reconnectAndRestore(client, tid);
+    assert.deepEqual([...restored.keys()], [tid]);
+  },
+);
+
 harnessTest(
   "waiting parent retains pre-restart completed child in batch results",
-  {
-    except: ["copilot"],
-    because:
-      "Copilot title-prompt sessions can appear as importable top-level tasks after restart",
-  },
+  {},
   async ({ client, agentType, backend }) => {
     const parent = await client.createTask(
       agentType,

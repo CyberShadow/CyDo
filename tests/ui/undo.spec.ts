@@ -5,7 +5,7 @@ import {
   openUndoMenu,
   chooseUndo,
   sendMessage,
-  killSession,
+  endSession,
   assistantText,
 } from "./fixtures";
 
@@ -13,7 +13,7 @@ import {
 // native rollback (15d7792c).
 test(
   "offline assistant undo retains its prompt",
-  async ({ page, agentType }) => {
+  async ({ page }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
     const selected = "ASSISTANT_UNDO_SELECTED";
     const later = "ASSISTANT_UNDO_LATER";
@@ -37,7 +37,7 @@ test(
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
 
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
     await expect(assistantText(page, selected)).toBeVisible();
     assistant = page

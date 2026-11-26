@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readlinkSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
@@ -52,11 +52,20 @@ function getFdDetails(pid: number): string[] {
   });
 }
 
+function backendChildren(pid: number): string[] {
+  return readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
 async function runSessionCycle(
   client: HarnessClient,
   agentType: string,
+  backendPid: number,
   reply: string,
 ) {
+  const previousChildren = new Set(backendChildren(backendPid));
   const tid = await client.createTask(
     agentType,
     `Please reply with "${reply}"`,
@@ -71,6 +80,10 @@ async function runSessionCycle(
   // master fd-leak.spec.ts:81
   // master fd-leak.spec.ts:124
   await stopTask(client, tid);
+  await client.waitForHistory();
+  await client.waitFor("backend child processes from the session cycle to exit", () =>
+    backendChildren(backendPid).every((pid) => previousChildren.has(pid)),
+  );
 }
 
 harnessTest(
@@ -82,7 +95,7 @@ harnessTest(
     const fdBefore = getFdCount(backend.pid);
     const fdDetailsBefore = getFdDetails(backend.pid);
 
-    await runSessionCycle(client, agentType, "fd-leak-test");
+    await runSessionCycle(client, agentType, backend.pid, "fd-leak-test");
     await waitForFdStabilization(backend.pid);
 
     const fdAfter = getFdCount(backend.pid);
@@ -115,7 +128,7 @@ harnessTest(
     const fdCounts: number[] = [fdBaseline];
 
     for (let i = 0; i < cycles; i++) {
-      await runSessionCycle(client, agentType, `cycle-${i}`);
+      await runSessionCycle(client, agentType, backend.pid, `cycle-${i}`);
       await waitForFdStabilization(backend.pid);
 
       const fdNow = getFdCount(backend.pid);

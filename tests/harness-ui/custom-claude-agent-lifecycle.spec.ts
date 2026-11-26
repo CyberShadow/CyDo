@@ -159,7 +159,7 @@ workspaces:
         agent: "claude",
       });
 
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
 
     const sidebarItem = page.locator(`.sidebar-item[data-tid="${draftTid}"]`);
@@ -206,7 +206,7 @@ test(
     // here by reloading the page — re-reads Claude's own JSONL from disk,
     // which has no session/init record, so Block.driver can only come from
     // the task snapshot's resolved driver, not a live session/init.
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
 
     const sidebarItem = page.locator(".sidebar-item[data-tid]").first();

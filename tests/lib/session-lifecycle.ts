@@ -11,6 +11,13 @@ export async function stopTask(client: HarnessClient, tid: number) {
   await expect(view.locator(".btn-banner-archive")).toBeVisible();
 }
 
+export async function endTask(client: HarnessClient, tid: number) {
+  const view = taskView(client, tid);
+  await expect(view.locator(".btn-banner-end")).toBeEnabled();
+  client.closeStdin(tid);
+  await expect(view.locator(".btn-banner-archive")).toBeVisible();
+}
+
 export async function fillComposer(
   client: HarnessClient,
   tid: number,

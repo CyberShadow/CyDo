@@ -3,7 +3,7 @@ import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
-import { stopTask } from "../lib/session-lifecycle";
+import { endTask } from "../lib/session-lifecycle";
 import {
   assistantUndoAnchor,
   confirmConversationUndo,
@@ -54,7 +54,7 @@ harnessTest(
     );
 
     // master undo.spec.ts:186
-    await stopTask(client, tid);
+    await endTask(client, tid);
     client.disconnect();
     await client.reconnect();
     await client.reloadHistory(tid);

@@ -4,7 +4,7 @@ import {
   enterSession,
   sendMessage,
   assistantText,
-  killSession,
+  endSession,
   responseTimeout,
 } from "./fixtures";
 
@@ -35,7 +35,7 @@ test(
     // data (thinking frames carry extra fields) before the fixture's sweep.
     await expect(page.locator(".unknown-extra-fields")).toHaveCount(0);
 
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
     await expect(assistantText(page, "narration-fixture-done")).toHaveCount(1, {
       timeout,

@@ -1668,7 +1668,7 @@ class App
 			case "unsend_message":    handleUnsendMessage(ws, json); break;
 			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
 			case "close_stdin":       handleCloseStdinMsg(json); break;
-			case "stop":              handleStopMsg(json); break;
+			case "stop":              handleKillMsg(json); break;
 			case "dismiss_attention": handleDismissAttention(json); break;
 			case "fork_task":         handleForkTaskMsg(ws, json); break;
 			case "undo_task":         handleUndoTaskMsg(ws, json); break;
@@ -2413,7 +2413,9 @@ class App
 			materializePendingTask(tid);
 		catch (WorktreePreparationFailure e)
 			return resolve(SubmissionOutcome(e));
-		return submitThroughWake(&taskSessionRunner.wakeSession, tid, (AgentSession target) {
+		return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+			taskSessionRunner.wakeSession(wakeTid, write),
+			tid, (AgentSession target) {
 			return sendTaskMessage(tid, target, messageToSend, blocks, msgMeta,
 				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
 		});
@@ -2795,7 +2797,9 @@ class App
 			rejectSubmission(prepared.preparation.rejection);
 			return;
 		}
-		submitThroughWake(&taskSessionRunner.wakeSession, tid, (AgentSession target) {
+		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+			taskSessionRunner.wakeSession(wakeTid, write),
+			tid, (AgentSession target) {
 			auto queued = tid in tasks;
 			assert(queued !is null, "User message submission task disappeared before dispatch");
 			if (msgNonce.length > 0)
@@ -3051,18 +3055,12 @@ class App
 		taskSessionRunner.endTask(tid);
 	}
 
-	private void handleStopMsg(WsMessage json)
+	private void handleKillMsg(WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		auto td = &tasks[tid];
-		if (sessionForTask(tid) !is null)
-		{
-			td.wasKilledByUser = true;
-			taskSessionRunner.requestDead(tid).ignoreResult();
-		}
-		taskSessionRunner.stopTask(tid);
+		taskSessionRunner.killTask(tid);
 	}
 
 	private void handleDismissAttention(WsMessage json)
@@ -3166,15 +3164,13 @@ class App
 		fixture.app.persistence.setTitle(fixture.tid, td.title);
 		auto pending = new Promise!string;
 		td.titleGenHandle = pending;
-		bool cancelled;
-		td.titleGenKill = () { cancelled = true; };
 		auto request = WsMessage(type: "set_task_title", tid: fixture.tid,
 			title: " Provisional title ", correlation_id: "same-title");
 		fixture.socket.sent = null;
 		fixture.app.handleSetTaskTitleMsg(fixture.socket, request);
 		assert(fixture.socket.sent.length == 1);
 		assertTaskWriteResult(fixture.socket.sent[0], request);
-		assert(td.titleGenHandle is pending && !td.titleGenDone && !cancelled);
+		assert(td.titleGenHandle is pending && !td.titleGenDone);
 	}
 
 	private void handleSuggestionFeedbackMsg(WebSocketAdapter ws, WsMessage json)
@@ -4366,7 +4362,7 @@ class App
 
 	private void cancelExitBackgroundWork(int tid)
 	{
-		derivedTextJobs.cancelSessionBackgroundWork(tid);
+		derivedTextJobs.discardInFlightSuggestions(tid);
 	}
 
 	private static Watermark historyWatermark(HistoryAccess access)
@@ -4487,7 +4483,9 @@ class App
 		auto vars = finding.vars;
 		if (finding.gate == YieldGate.outputs)
 			vars["missing_outputs"] = finding.detail;
-		submitThroughWake(&taskSessionRunner.wakeSession, tid, (AgentSession target) {
+		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+			taskSessionRunner.wakeSession(wakeTid, write),
+			tid, (AgentSession target) {
 			string body;
 			try
 				body = readPromptFile(templatePath, tasks[tid].projectPath, vars);
@@ -5215,9 +5213,9 @@ class App
 		return taskSessionRunner.taskAlive(tid);
 	}
 
-	private bool taskCanStop(int tid)
+	private bool taskCanKill(int tid)
 	{
-		return taskSessionRunner.taskCanStop(tid, tasks[tid].ending);
+		return taskSessionRunner.taskCanKill(tid);
 	}
 
 	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
@@ -5247,7 +5245,7 @@ class App
 			auto td = taskScope.tid in tasks;
 			assert(td !is null, "Captured task disappeared while building task list");
 			auto alive = taskAlive(taskScope.tid);
-			auto canStop = taskCanStop(taskScope.tid);
+			auto canStop = taskCanKill(taskScope.tid);
 			auto driver = driverForTask(taskScope.tid);
 			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canStop, driver,
 				taskSessionRunner.usageProfileForTask(taskScope.tid));
@@ -5264,7 +5262,7 @@ class App
 		auto td = tid in tasks;
 		assert(td !is null, "Task update requested for missing task");
 		clientHub.broadcast(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(*td, childCounts[tid], taskAlive(tid), taskCanStop(tid),
+			buildTaskEntry(*td, childCounts[tid], taskAlive(tid), taskCanKill(tid),
 				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid)))));
 	}
 
@@ -5755,8 +5753,7 @@ version (unittest)
 	import std.json : parseJSON;
 	import configy.attributes : SetInfo;
 	import core.exception : AssertError;
-	import core.time : Duration;
-	import std.algorithm : canFind, count;
+	import std.algorithm : canFind, count, countUntil;
 	import std.conv : to;
 	import std.exception : assertThrown;
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
@@ -5896,10 +5893,12 @@ version (unittest) private final class GatedSubmissionSession : AgentSession, Ab
 	void interrupt() {}
 
 	int stops, closes;
+	bool reapedForTest;
 	bool exitsOnClose;
-	void stop()
+	bool kill()
 	{
 		++stops;
+		return true;
 	}
 	void end(EndMode mode)
 	{
@@ -5909,8 +5908,8 @@ version (unittest) private final class GatedSubmissionSession : AgentSession, Ab
 		if (exitsOnClose)
 			deliverServerExit(0);
 	}
-	void killAfterTimeout(Duration timeout) {}
-	@property bool canStopAfterCloseStdin() const { return true; }
+	@property bool canKill() const { return !reapedForTest; }
+	@property string killScope() const { return "test process"; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 	@property void onNativeSessionStarted(void delegate(string) dg)
 	{
@@ -5919,10 +5918,15 @@ version (unittest) private final class GatedSubmissionSession : AgentSession, Ab
 			dg(nativeSessionId_);
 	}
 	@property void onOutput(void delegate(TranslatedEvent) dg) { outputHandler_ = dg; }
-	@property string startupFailure() { return null; }
-	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
-	@property void onStderr(void delegate(string line) dg) {}
+	string startupFailure_;
+	@property string startupFailure() { return startupFailure_; }
+	Nullable!ExecFailure execFailureForTest;
+	@property Nullable!ExecFailure execFailure() { return execFailureForTest; }
+	void delegate(string) stderrHandler;
+	@property void onStderr(void delegate(string line) dg) { stderrHandler = dg; }
 	private SessionEnding ending_;
+	void delegate() reapedHandler;
+	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	private void beginEnding(EndingCause cause)
 	{
@@ -5995,6 +5999,8 @@ version (unittest) private final class GatedSubmissionCodexAgent : CodexAgent
 	GatedSubmissionSession session;
 	int failedLaunchAttempts;
 	bool failLaunch;
+	bool useNoticeRoute;
+	void delegate(int) noticeRouteExit;
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
@@ -6004,8 +6010,14 @@ version (unittest) private final class GatedSubmissionCodexAgent : CodexAgent
 			++failedLaunchAttempts;
 			throw new Exception("replacement launch failed");
 		}
-		session = new GatedSubmissionSession;
-		return session;
+		if (useNoticeRoute)
+		{
+			import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+			return makeUnattachedCodexSessionForTest(tid, config, noticeRouteExit);
+		}
+		auto created = new GatedSubmissionSession;
+		session = created;
+		return created;
 	}
 
 	override Promise!DriverHistory loadHistory(string sessionId,
@@ -6167,7 +6179,7 @@ unittest
 	app.onWebSocketAccepted(ws);
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
 		assert(runner.sessionForTaskLookups[tid] == 2,
-			"Each snapshot task samples taskAlive and taskCanStop once");
+			"Each snapshot task samples taskAlive and taskCanKill once");
 	app.broadcastTaskUpdate(1);
 
 	assert(ws.sent.length == 10);
@@ -7985,7 +7997,7 @@ unittest
 	assert(("00000000-0000-4000-8000-000000000003" in td.recentNonces) !is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 1);
-	assert(td.lastSuggestions.items.length == 0 && td.suggestGenHandle is null
+	assert(td.lastSuggestions.items.length == 0 && td.suggestGenHandle is suggestionHandle
 		&& td.suggestGeneration == 42);
 	assert(readPersistedTask().draft.length == 0);
 	assert(fixture.publicationOrder == ["title_update", "draft_updated",
@@ -10205,6 +10217,20 @@ unittest
 
 // Regression: a rejected initial Codex turn/start can settle before a later
 // process-exit callback observes the same task.
+@("Kill after process reap leaves exit classification and the Kill control unchanged")
+unittest
+{
+	testSubmissionThroughExit("kill during reap drain");
+	testSubmissionThroughExit("kill during failed startup drain");
+}
+
+@("HEIC normalization survives an exit on the same history lineage")
+unittest
+{
+	foreach (scenario; ["photo during end", "photo during kill", "photo wakes while ending"])
+		testSubmissionThroughExit(scenario);
+}
+
 unittest
 {
 	foreach (scenario; ["queued sends during startup failure", "initial rejection", "initial wake superseded", "atomic create then end", "first message then end", "send then delete", "stale tab", "same nonce after exit", "carried submission ends",
@@ -10235,9 +10261,18 @@ unittest
 	testSubmissionThroughExit("question and batch during consumer auto-end");
 }
 
-@("Killing a shared Codex owner leaves pending sibling continuations stopped")
+@("Ordinary Codex exits keep their launch classification independently of status")
 unittest
 {
+	foreach (scenario; ["ordinary status 1", "ordinary status 143", "bare status 143",
+		"ordinary 143 during startup"])
+		testSubmissionThroughExit(scenario);
+}
+
+@("A Codex startup wait notice cannot classify an ordinary exit as a missing executable")
+unittest
+{
+	testSubmissionThroughExit("startup notice only");
 }
 
 version (unittest) private void testSubmissionThroughExit(string scenario)
@@ -10263,6 +10298,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		string reason;
 	}
 
+	bool noticeOnly = scenario == "startup notice only";
 	bool checkWireOrder = scenario.canFind("-wire");
 	bool failedConsumer = scenario == "question during failed consumer auto-end";
 	bool batchDuringConsumerExit = scenario == "question and batch during consumer auto-end";
@@ -10308,7 +10344,9 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto fixture = new GatedSubmissionFixture(dbPath);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	bool fixtureSocketClosed;
+	scope(exit) if (!fixtureSocketClosed)
+		fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
@@ -10391,6 +10429,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	));
 
 	auto codexAgent = new GatedSubmissionCodexAgent;
+	codexAgent.useNoticeRoute = noticeOnly;
 	auto copilotAgent = copilotAsk ? new GatedSubmissionCopilotAgent : null;
 	auto agent = copilotAsk ? cast(Agent) copilotAgent : codexAgent;
 	auto agentName = copilotAsk ? "copilot" : "codex";
@@ -10400,6 +10439,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	}
 	fixture.app.agentsByName[agentName] = agent;
 	fixture.app.config.agents[agentName] = fixture.app.config.agents["test"];
+	string[] launchDiagnostics;
+	string launchDiagnosticBody;
 	auto runner = new PreparedSubmissionExitRunner(root, TaskSessionRunnerHost(
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
@@ -10410,7 +10451,10 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		setAgentSessionId: (int tid, string sessionId) {},
 		startJsonlWatch: (int tid) {},
 		broadcastHistoryOperations: (int tid) {},
-		broadcastTask: (int tid, TranslatedEvent event) {},
+		broadcastTask: (int tid, TranslatedEvent event) {
+			if (noticeOnly)
+				fixture.app.clientHub.sendTo(fixture.socket, Data(event.translated.representation));
+		},
 		publishTaskSnapshot: (int tid) {
 			fixture.app.broadcastTaskUpdate(tid);
 		},
@@ -10484,8 +10528,13 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution resolution) {
 			assert(copilotAsk, "Driver-served exit must skip file reconciliation");
 		},
-		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
+		appendTaskDiagnostic: (int tid, string subject, string body) {
+			launchDiagnostics ~= subject;
+			launchDiagnosticBody = body;
+			return "";
+		},
 		broadcastAppendedTaskEvent: (int tid, string event) {},
+		unsubscribeTaskHistorySubscribers: (int tid) {},
 		stopJsonlWatch: (int tid) {},
 		shuttingDown: () => shuttingDown,
 		taskTypeCatalog: fixture.app.taskTypeCatalog,
@@ -10501,7 +10550,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	message.entry_point = "direct";
 	if (scenario == "atomic create then end")
 		message.correlation_id = "00000000-0000-4000-8000-000000000100";
-	if (scenario != "first message then end" && scenario != "send then delete")
+	if (!noticeOnly && scenario != "first message then end" && scenario != "send then delete")
 		message.content = JSONFragment(toJson(
 			[ContentBlock("text", "first Codex message")]));
 	fixture.app.handleCreateTaskMsg(fixture.socket, message);
@@ -10511,6 +10560,36 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		if (row.tid > createdTid)
 			createdTid = row.tid;
 	auto task = &fixture.app.tasks[createdTid];
+	auto originalLineage = task.history.lineage;
+	if (noticeOnly)
+	{
+		import cydo.protocol : ProcessStderrEvent;
+		enum notice = "Waiting for the previous Codex app-server for /tmp/not found (pid 123) to exit";
+		runner.resumeTask(createdTid).ignoreResult();
+		drainNextTicks();
+		auto route = cast(CodexSession) runner.sessionForTask(createdTid);
+		assert(route !is null && !task.hadTurnResult);
+		route.emitStartupWaitForTest(notice);
+		import cydo.agent.drivers.codex : readyCodexSessionForTest;
+		readyCodexSessionForTest(route);
+		codexAgent.noticeRouteExit(1);
+		drainNextTicksAndDueTimers();
+		assert(launchDiagnostics.length == 0 && task.history.lineage == originalLineage,
+			"Informational startup wait notice was treated as evidence of a missing executable");
+		assert(task.error == "Process exited unexpectedly");
+		@JSONPartial struct EventType { string type; }
+		int displayed;
+		foreach (frame; fixture.socket.sent)
+		{
+			if (jsonParse!EventType(frame).type == "process/stderr")
+			{
+				assert(jsonParse!ProcessStderrEvent(frame).text == notice);
+				++displayed;
+			}
+		}
+		assert(displayed == 1);
+		return;
+	}
 	if (scenario == "send then delete")
 	{
 		fixture.app.handleUserMessage(fixture.socket,
@@ -10562,6 +10641,69 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	drainNextTicks();
 	assert(latestSession !is null && latestSession.gates.length == 1
 		&& task.status == TaskStatus.active);
+
+	if (scenario == "kill during reap drain" || scenario == "kill during failed startup drain")
+	{
+		auto exiting = latestSession;
+		exiting.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		exiting.beginEnding(EndingCause.lost);
+		auto afterEnding = fixture.socket.sent.length;
+		assert(runner.taskCanKill(createdTid));
+		exiting.reapedForTest = true;
+		exiting.reapedHandler();
+		assert(!runner.taskCanKill(createdTid)
+			&& fixture.socket.sent.length == afterEnding + 1);
+		if (scenario == "kill during failed startup drain")
+		{
+			import core.stdc.errno : ENOENT;
+			exiting.execFailureForTest = Nullable!ExecFailure(ExecFailure("/missing/codex", ENOENT));
+		}
+		runner.killTask(createdTid);
+		assert(!exiting.canKill && exiting.stops == 0 && !task.wasKilledByUser && !task.sessionKilled);
+		exiting.deliverServerExit(7);
+		drainNextTicks();
+		assert(task.status == TaskStatus.failed);
+		if (scenario == "kill during failed startup drain")
+			assert(launchDiagnostics == ["Failed to resume session"]
+				&& launchDiagnosticBody.canFind("CYDO_CODEX_BIN"));
+		else
+			assert(launchDiagnostics.length == 0 && task.error == "Process exited unexpectedly");
+		return;
+	}
+
+	if (scenario.startsWith("ordinary status") || scenario == "bare status 143")
+	{
+		auto exiting = latestSession;
+		exiting.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(!task.sessionKilled && !task.hadTurnResult);
+		auto stderr = scenario == "bare status 143" ? null : "codex wrapper: executable not found";
+		if (stderr.length)
+			exiting.stderrHandler(stderr);
+		exiting.deliverServerExit(scenario == "ordinary status 1" ? 1 : 143);
+		drainNextTicks();
+		assert(launchDiagnostics.length == 0 && task.history.lineage == originalLineage);
+		assert(task.error == (stderr.length ? stderr : "Process exited unexpectedly"));
+		return;
+	}
+	if (scenario == "ordinary 143 during startup")
+	{
+		auto exiting = latestSession;
+		exiting.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		exiting.startupFailure_ = "thread/resume failed: Codex app-server exited";
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(createdTid, "queued during startup", "00000000-0000-4000-8000-000000000112"));
+		assert(task.processQueue.alivePending);
+		exiting.deliverServerExit(143);
+		drainNextTicks();
+		assert(task.history.lineage != originalLineage && launchDiagnostics == ["Agent startup failed"],
+			"An ordinary Codex status 143 hid a thread startup failure");
+		assert(latestSession is exiting && exiting.sendCalls == 1);
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		return;
+	}
 
 	if (scenario != "initial rejection")
 	{
@@ -10617,7 +10759,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			if (scenario == "end-reload-wire")
 				fixture.app.handleCloseStdinMsg(request);
 			else
-				fixture.app.handleStopMsg(request);
+				fixture.app.handleKillMsg(request);
 			drainNextTicks();
 			assert(old.closes == (scenario == "end-reload-wire" ? 1 : 0));
 			assert(old.stops == (scenario == "end-reload-wire" ? 0 : 1));
@@ -10845,6 +10987,43 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			return;
 		}
 
+		if (scenario.startsWith("photo "))
+		{
+			enum nonce = "00000000-0000-4000-8000-000000000106";
+			if (scenario == "photo during kill")
+				fixture.app.handleKillMsg(request);
+			else
+				fixture.app.handleCloseStdinMsg(request);
+			drainNextTicks();
+			auto gateIndex = fixture.converter.gates.length;
+			fixture.app.handleUserMessage(tab, testBrowserHeicSubmission(createdTid, "photo", nonce));
+			drainNextTicks();
+			assert(fixture.converter.gates.length == gateIndex + 1 && old.sendCalls == 1);
+			assert(!task.processQueue.alivePending);
+			auto gate = fixture.converter.gates[gateIndex];
+			if (scenario == "photo wakes while ending")
+			{
+				gate.fulfill(testJpegBytes);
+				drainNextTicks();
+				assert(task.processQueue.alivePending && old.sendCalls == 1);
+				old.deliverServerExit(0);
+			}
+			else
+			{
+				old.deliverServerExit(scenario == "photo during kill" ? 143 : 0);
+				drainNextTicks();
+				assert(latestSession is old && !task.processQueue.alivePending);
+				gate.fulfill(testJpegBytes);
+			}
+			drainNextTicks();
+			assert(latestSession !is old && latestSession.correlations == [nonce]);
+			latestSession.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			assert(nonce in task.recentNonces && nonce !in task.inFlightUiNonceLineage);
+			assert(submissionRejectionCount(tab.sent) == 0);
+			return;
+		}
+
 		bool mailboxRetry = scenario.startsWith("mailbox rejected");
 		if (scenario == "terminal mailbox wake" || mailboxRetry)
 		{
@@ -10889,7 +11068,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		else if (scenario == "kill before send")
 		{
 			old.exitsOnClose = true;
-			fixture.app.handleStopMsg(request);
+			fixture.app.handleKillMsg(request);
 		}
 		else if (scenario != "crash supersedes send" && scenario != "shutdown wake")
 			fixture.app.handleCloseStdinMsg(request);
@@ -10909,7 +11088,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		if (scenario == "restart nudge")
 			runner.resumeActiveTask(createdTid, true);
 		if (scenario == "kill after send")
-			fixture.app.handleStopMsg(request);
+			fixture.app.handleKillMsg(request);
 		bool reset = scenario.canFind("reset") || scenario == "undo before exit";
 		if (scenario.canFind("reset"))
 			task.history.reset(Watermark.none());
@@ -12031,7 +12210,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:");
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto session = new WithdrawalSession;
-	scope(exit) session.stop();
+	scope(exit) session.beginEnding(EndingCause.requested, null);
 	auto app = fixture.app;
 	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
 	auto td = &app.tasks[fixture.tid];
@@ -15544,7 +15723,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		{
 			WsMessage stop;
 			stop.tid = child;
-			app.handleStopMsg(stop);
+			app.handleKillMsg(stop);
 			assert(task.wasKilledByUser);
 		}
 		agent.session.exit(0);
@@ -16380,7 +16559,7 @@ unittest
 			fixture.app.handleResumeMsg(WsMessage(tid: fixture.tid));
 		else
 			fixture.app.handleUserMessage(fixture.socket,
-				testBrowserSubmission(fixture.tid, "superseded message", "superseded"));
+				testBrowserSubmission(fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113"));
 		auto status = task.status;
 		task.processQueue.requestDead().ignoreResult();
 		drainNextTicks();

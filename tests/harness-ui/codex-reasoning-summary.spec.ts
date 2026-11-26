@@ -4,7 +4,7 @@ import {
   enterSession,
   sendMessage,
   assistantText,
-  killSession,
+  endSession,
   responseTimeout,
 } from "./fixtures";
 
@@ -37,7 +37,7 @@ test(
     });
 
     await test.step("reloaded turn", async () => {
-      await killSession(page, agentType);
+      await endSession(page);
       await page.reload();
       await expect(done).toHaveCount(1, { timeout });
       await expect(reasoning).toHaveCount(1);

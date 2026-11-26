@@ -11,7 +11,7 @@ import std.regex : ctRegex, matchFirst;
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
-import cydo.domain.tasks.model : GeneratedSuggestions, TaskData;
+import cydo.domain.tasks.model : GeneratedSuggestions, TaskData, TaskStatus;
 import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings;
 
 struct DerivedTextJobsHost
@@ -47,44 +47,18 @@ public:
 	void cancelAll()
 	{
 		foreach (tid; host_.snapshotTaskIds())
-			cancelTaskBackgroundWork(tid);
-	}
-
-	void cancelTaskBackgroundWork(int tid)
-	{
-		auto td = host_.getTask(tid);
-		if (td is null)
-			return;
-		if (td.titleGenKill !is null)
 		{
-			td.titleGenKill();
-			td.titleGenKill = null;
+			host_.getTask(tid).titleGenHandle = null;
+			discardInFlightSuggestions(tid);
 		}
-		cancelSessionBackgroundWork(tid);
 	}
 
 	void cancelTitleGeneration(int tid)
 	{
 		auto td = host_.getTask(tid);
 		assert(td !is null);
-		auto kill = td.titleGenKill;
 		td.titleGenHandle = null;
-		td.titleGenKill = null;
 		td.titleGenDone = true;
-		if (kill !is null)
-			kill();
-	}
-
-	void cancelSessionBackgroundWork(int tid)
-	{
-		auto td = host_.getTask(tid);
-		if (td is null)
-			return;
-		if (td.suggestGenKill !is null)
-		{
-			td.suggestGenKill();
-			td.suggestGenKill = null;
-		}
 	}
 
 	void clearSuggestions(int tid)
@@ -100,7 +74,7 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
-		td.suggestGenHandle = null;
+		td.suggestPending = false;
 		td.suggestGeneration++;
 	}
 
@@ -110,18 +84,14 @@ public:
 		if (td is null)
 			return;
 		td.lastSuggestions = GeneratedSuggestions.init;
-		td.suggestGeneration++;
-		if (td.suggestGenKill !is null)
-			td.suggestGenKill();
-		td.suggestGenHandle = null;
-		td.suggestGenKill = null;
+		discardInFlightSuggestions(tid);
 	}
 
 	void onHistorySubscribed(int tid)
 	{
 		auto td = host_.getTask(tid);
 		assert(td !is null, format!"History subscribe callback for missing task %d"(tid));
-		if (td.suggestGenHandle is null && td.lastSuggestions.items.length == 0 && td.status == "alive")
+		if (td.lastSuggestions.items.length == 0 && td.status == "alive")
 			generateSuggestions(tid);
 	}
 
@@ -141,15 +111,12 @@ public:
 			return;
 
 		auto titleHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch);
-		td.titleGenHandle = titleHandle.promise;
-		td.titleGenKill = titleHandle.cancel;
-		auto promise = titleHandle.promise;
-		promise.then((string title) {
+		td.titleGenHandle = titleHandle;
+		titleHandle.then((string title) {
 			auto task = host_.getTask(tid);
-			if (task is null || task.titleGenHandle !is promise)
+			if (task is null || task.titleGenHandle !is titleHandle)
 				return;
 			task.titleGenHandle = null;
-			task.titleGenKill = null;
 			task.titleGenDone = true;
 			if (title.length > 0 && title.length < 200)
 			{
@@ -159,10 +126,9 @@ public:
 			}
 		}).except((Exception e) {
 			auto task = host_.getTask(tid);
-			if (task is null || task.titleGenHandle !is promise)
+			if (task is null || task.titleGenHandle !is titleHandle)
 				return;
 			task.titleGenHandle = null;
-			task.titleGenKill = null;
 			host_.emitTitleGenerationFailure(tid,
 				"failed to generate title: " ~ e.msg);
 		}).ignoreResult();
@@ -180,8 +146,6 @@ public:
 			return;
 		if (td.wasKilledByUser)
 			return;
-		if (td.suggestGenHandle !is null)
-			return;
 		if (!host_.hasSubscribers(tid))
 		{
 			tracef("generateSuggestions[%d]: no subscribers, skipping", tid);
@@ -191,6 +155,11 @@ public:
 		// The request is the job from here on: whatever discards in-flight
 		// suggestions while history is being read discards it too.
 		td.suggestGeneration++;
+		if (td.suggestGenHandle !is null)
+		{
+			td.suggestPending = true;
+			return;
+		}
 		auto requested = td.suggestGeneration;
 		host_.whenHistoryLoaded(tid, () => generateSuggestionsFromHistory(tid, requested));
 	}
@@ -281,16 +250,23 @@ public:
 		}
 
 		auto suggestHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch);
-		td.suggestGenHandle = suggestHandle.promise;
-		td.suggestGenKill = suggestHandle.cancel;
-		td.suggestGenHandle.then((string result) {
+		td.suggestGenHandle = suggestHandle;
+		void settle(TaskData* task)
+		{
+			task.suggestGenHandle = null;
+			if (task.suggestPending)
+			{
+				task.suggestPending = false;
+				generateSuggestions(tid);
+			}
+		}
+		suggestHandle.then((string result) {
 			auto task = host_.getTask(tid);
-			if (task is null)
+			if (task is null || task.suggestGenHandle !is suggestHandle)
 				return;
+			scope (exit) settle(task);
 			if (task.suggestGeneration != capturedGen)
 				return;
-			task.suggestGenHandle = null;
-			task.suggestGenKill = null;
 
 			if (debugDir.length)
 			{
@@ -311,13 +287,14 @@ public:
 
 			task.lastSuggestions = GeneratedSuggestions(suggestionList, traceId);
 			host_.broadcastSuggestionsUpdate(tid, task.lastSuggestions);
-		}).except((Exception e) {
-			warningf("generateSuggestions[%d]: one-shot failed: %s", tid, e.msg);
+		}, (Exception e) {
 			auto task = host_.getTask(tid);
-			if (task is null)
+			if (task is null || task.suggestGenHandle !is suggestHandle)
 				return;
-			task.suggestGenHandle = null;
-			task.suggestGenKill = null;
+			scope (exit) settle(task);
+			if (task.suggestGeneration != capturedGen)
+				return;
+			warningf("generateSuggestions[%d]: one-shot failed: %s", tid, e.msg);
 			if (debugDir.length)
 			{
 				write(debugDir ~ "/input.txt", prompt);
@@ -373,21 +350,19 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import ae.utils.promise : Promise;
-	import cydo.agent.contract : OneShotHandle;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : ProcessLaunch;
 
 	static class DelayedTitleAgent : ClaudeCodeAgent
 	{
 		Promise!string[] completions;
-		size_t cancellations;
 
-		override OneShotHandle completeOneShot(string prompt, string modelClass,
+		override Promise!string completeOneShot(string prompt, string modelClass,
 			ProcessLaunch launch)
 		{
 			auto completion = new Promise!string;
 			completions ~= completion;
-			return OneShotHandle(completion, () { cancellations++; });
+			return completion;
 		}
 	}
 
@@ -407,7 +382,6 @@ unittest
 	assert(agent.completions.length == 1);
 	jobs.cancelTitleGeneration(1);
 	task.title = "User title";
-	assert(agent.cancellations == 1);
 	agent.completions[0].fulfill("Stale generated title");
 	socketManager.loop();
 
@@ -421,6 +395,8 @@ unittest
 	task.titleGenDone = false;
 	jobs.generateTitle(1, "Draft prompt");
 	assert(agent.completions.length == 2);
+	jobs.discardInFlightSuggestions(1);
+	jobs.invalidateSuggestions(1);
 	agent.completions[1].fulfill("Generated draft title");
 	socketManager.loop();
 
@@ -439,7 +415,6 @@ unittest
 	import std.regex : matchFirst, regex;
 	import std.string : representation;
 	import std.uuid : randomUUID;
-	import cydo.agent.contract : OneShotHandle;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.runtime.launch.types : ProcessLaunch;
@@ -448,11 +423,11 @@ unittest
 	{
 		Promise!string completion;
 
-		override OneShotHandle completeOneShot(string prompt, string modelClass,
+		override Promise!string completeOneShot(string prompt, string modelClass,
 			ProcessLaunch launch)
 		{
 			completion = new Promise!string;
-			return OneShotHandle(completion, () {});
+			return completion;
 		}
 	}
 
@@ -599,4 +574,63 @@ unittest
 	auto original = readText(marker);
 	assert(jobs.recordSuggestionFeedback(7, validId, "replacement") !is null);
 	assert(readText(marker) == original);
+}
+
+@("Suggestion requests coalesce across history reload and publish only the latest result")
+unittest
+{
+	import ae.sys.data : Data;
+	import ae.utils.promise : Promise;
+	import std.string : representation;
+	import cydo.runtime.launch.types : ProcessLaunch;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.foundation.testing : drainNextTicks;
+
+	static class ControlledSuggestionAgent : ClaudeCodeAgent
+	{
+		Promise!string[] requests;
+
+		override Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch)
+		{
+			auto result = new Promise!string;
+			requests ~= result;
+			return result;
+		}
+	}
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.history.reset(Watermark.none());
+	task.history.appendLive(Data((`{"tid":1,"timestamp":0,"event":{"type":"item/started",`
+		~ `"item_type":"user_message","text":"hello"}}`).representation), null);
+	auto agent = new ControlledSuggestionAgent;
+	GeneratedSuggestions[] broadcasts;
+	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		getTask: (int tid) => &task,
+		suggestionsEnabled: () => true,
+		agentForTask: (int tid) => agent,
+		hasSubscribers: (int tid) => true,
+		whenHistoryLoaded: (int tid, void delegate() ready) { ready(); },
+		readPromptFile: (int tid, string relativePath, string[string] vars) => vars["conversation"],
+		broadcastSuggestionsUpdate: (int tid, GeneratedSuggestions suggestions) { broadcasts ~= suggestions; },
+		devMode: () => false,
+	));
+
+	jobs.generateSuggestions(1);
+	assert(agent.requests.length == 1);
+	task.status = TaskStatus.alive;
+	jobs.invalidateSuggestions(1);
+	jobs.onHistorySubscribed(1);
+	jobs.onHistorySubscribed(1);
+	assert(agent.requests.length == 1);
+
+	agent.requests[0].fulfill(`["stale"]`);
+	drainNextTicks();
+	assert(agent.requests.length == 2);
+	assert(broadcasts.length == 0 && task.lastSuggestions.items.length == 0);
+
+	agent.requests[1].fulfill(`["fresh"]`);
+	drainNextTicks();
+	assert(agent.requests.length == 2);
+	assert(broadcasts == [GeneratedSuggestions(["fresh"])] && task.lastSuggestions.items == ["fresh"]);
 }

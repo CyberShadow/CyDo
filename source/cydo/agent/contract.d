@@ -24,7 +24,7 @@ struct SessionConfig
 	string[] includeTools;     /// MCP tool names visible to this session (only these appear in tools/list)
 	bool allowNativeSubagents; /// When true, don't disable Claude's built-in Task tool
 	bool allowScheduledWakeups; /// When true, the agent may schedule prompts that start a later turn
-	string workspace;          /// Workspace name (Codex uses this as AppServerProcess pool key)
+	string workspace;          /// Workspace name (Codex also uses the task identity to select its owner)
 	string workDir;            /// Working directory for the session
 	string tasksDir;           /// The directory of all tasks' directories: the task's own (notes, output) and the ones it reads (children's plans and outputs); exists at launch; empty = none
 	string agentName;          /// User-chosen agent name (config key) — populates SessionInitEvent.agent_name
@@ -137,7 +137,7 @@ interface Agent
 
 	/// The registered driver this Agent implements (claude/codex/copilot).
 	/// Used for code paths that switch on driver-specific behavior
-	/// (history rollback, codex SIGTERM, claude-anchor logic).
+	/// (history rollback, Codex app-server teardown, Claude anchors).
 	@property AgentDriver driver();
 
 	/// Native-history profile selection declared by this concrete driver.
@@ -287,7 +287,7 @@ interface Agent
 	SessionMeta readSessionMeta(const ref DiscoveredSession session);
 
 	/// Run a one-shot LLM completion using the supplied process launch context.
-	OneShotHandle completeOneShot(string prompt, string modelClass,
+	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch);
 }
 
@@ -316,14 +316,6 @@ interface DriverServedHistoryAgent : Agent
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch);
-}
-
-/// Handle returned by completeOneShot, containing the result promise and a
-/// cancel delegate that sends SIGTERM to the subprocess (no-op after exit).
-struct OneShotHandle
-{
-	Promise!string promise;
-	void delegate() cancel;
 }
 
 @("Translated assistant text comes from the top-level text item")

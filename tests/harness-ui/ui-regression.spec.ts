@@ -3,6 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  endSession,
   killSession,
   responseTimeout,
   assistantText,
@@ -129,11 +130,11 @@ test("fork stays focused on forked session", async ({ page, agentType }) => {
   await expect(assistantText(page, "fork-tail")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
-  // Stop can trigger a Codex replay before the explicit reload below.
+  // End can trigger a Codex replay before the explicit reload below.
   const preStopFrameEnd = frames.length;
   if (agentType === "codex" || agentType === "copilot") {
-    // Codex/Copilot: kill and reload so JSONL is finalized and fork buttons appear
-    await killSession(page, agentType);
+    // Let the driver finish writing its history before reloading.
+    await endSession(page);
     postReloadFrameStart = frames.length;
     await page.reload();
     await expect(assistantText(page, "fork-source")).toBeVisible({
@@ -260,10 +261,7 @@ test("fork stays focused on forked session", async ({ page, agentType }) => {
   expect(await activeHistory(page)).toEqual(parentHistory);
 
   if (agentType === "claude") {
-    await page.locator("[style*='display: contents'] .btn-banner-stop").click();
-    await expect(
-      page.locator("[style*='display: contents'] .btn-banner-archive"),
-    ).toBeVisible();
+    await endSession(page);
     await page.reload();
     await expect(assistantText(page, "fork-tail")).toBeVisible({
       timeout: responseTimeout(agentType),

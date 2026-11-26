@@ -1,9 +1,10 @@
 module cydo.agent.drivers.codex;
 
-import core.time : Duration, seconds;
+import core.time : seconds;
 
 import std.conv : to;
 import std.exception : enforce;
+import std.format : format;
 import std.logger : errorf, tracef, warningf;
 import std.path : buildPath, dirName, isAbsolute;
 import std.typecons : Nullable;
@@ -28,7 +29,7 @@ version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
-	PersistedHistoryBoundary, OneShotHandle, RewindResult, SessionConfig,
+	PersistedHistoryBoundary, RewindResult, SessionConfig,
 	SessionMeta;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
@@ -548,6 +549,11 @@ class CodexAgent : DriverServedHistoryAgent
 				if (*current is server)
 					serverPool.remove(poolKey);
 			cancelQueuedAppServerStartup(startupRequest);
+			if (auto gate = codexHome in appServerStartupGates)
+				if (auto active = (*gate).active)
+					if (active.request.server is server)
+						foreach (waiter; (*gate).queue)
+							notifyStartupWait(codexHome, server, waiter.server);
 		};
 		startupRequest = queueAppServerStartup(codexHome, server);
 		// A synchronous failure has already settled and evicted the server.
@@ -566,15 +572,25 @@ class CodexAgent : DriverServedHistoryAgent
 			gate = codexHome in appServerStartupGates;
 		}
 		auto request = new AppServerStartupRequest(codexHome, server);
+		if (auto active = (*gate).active)
+			if (active.request.server.state == AppServerProcess.State.retiring)
+				notifyStartupWait(codexHome, active.request.server, server);
 		(*gate).queue ~= request;
 		startNextAppServerStartup(codexHome);
 		return request;
 	}
 
+	private void notifyStartupWait(string codexHome, AppServerProcess active, AppServerProcess waiter)
+	{
+		if (auto pid = active.pid)
+			waiter.notifyStartupWait(format!"Waiting for the previous Codex app-server for %s (pid %s) to exit"(
+				codexHome, pid));
+	}
+
 	private void startNextAppServerStartup(string codexHome)
 	{
 		auto gate = codexHome in appServerStartupGates;
-		if (gate is null || (*gate).busy)
+		if (gate is null || (*gate).active)
 			return;
 		while ((*gate).queue.length > 0)
 		{
@@ -582,9 +598,9 @@ class CodexAgent : DriverServedHistoryAgent
 			(*gate).queue = (*gate).queue[1 .. $];
 			if (request.cancelled)
 				continue;
-			(*gate).busy = true;
 			auto lease = new AppServerStartupLease(codexHome, request);
 			request.lease = lease;
+			(*gate).active = lease;
 			lease.timeout = setTimeout({
 				// The retiring owner releases its lease at confirmed-exit fanout.
 				if (!request.server.dead)
@@ -606,7 +622,7 @@ class CodexAgent : DriverServedHistoryAgent
 		auto gate = lease.codexHome in appServerStartupGates;
 		if (gate is null)
 			return;
-		(*gate).busy = false;
+		(*gate).active = null;
 		startNextAppServerStartup(lease.codexHome);
 	}
 
@@ -1043,7 +1059,7 @@ class CodexAgent : DriverServedHistoryAgent
 		assert(withoutEffort[$ - 1] == "hi");
 	}
 
-	OneShotHandle completeOneShot(string prompt, string modelClass,
+	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch)
 	{
 		import std.string : strip;
@@ -1081,7 +1097,7 @@ class CodexAgent : DriverServedHistoryAgent
 			removeOneShotHome(oneShotHome);
 			errorf("completeOneShot: failed to prepare or spawn codex: %s", e.msg);
 			promise.reject(new Exception("failed to prepare or spawn codex: " ~ e.msg));
-			return OneShotHandle(promise, null);
+			return promise;
 		}
 
 		// When stdout is a pipe (not a TTY), codex exec writes only the final
@@ -1116,9 +1132,7 @@ class CodexAgent : DriverServedHistoryAgent
 			}
 		};
 
-		void cancel() { proc.killAfterTimeout(0.seconds); }
-
-		return OneShotHandle(promise, &cancel);
+		return promise;
 	}
 
 	private void removeOneShotHome(string oneShotHome)
@@ -1789,12 +1803,11 @@ unittest
 
 	auto tempEntriesBeforeSuccess = tempEntries();
 	auto success = agent.completeOneShot("one-shot-success", "small", source);
-	assert(success.cancel !is null);
 	bool fulfilled;
 	bool successRejected;
 	bool baselineAtSuccess;
 	string response;
-	success.promise.then((string result) {
+	success.then((string result) {
 		fulfilled = true;
 		baselineAtSuccess = exists(sourceOwnedTemp);
 		response = result;
@@ -1810,11 +1823,10 @@ unittest
 
 	auto tempEntriesBeforeFailure = tempEntries();
 	auto failure = agent.completeOneShot("one-shot-failure", "small", source);
-	assert(failure.cancel !is null);
 	bool failureFulfilled;
 	bool rejected;
 	bool baselineAtFailure;
-	failure.promise.then((string) {
+	failure.then((string) {
 		failureFulfilled = true;
 	}).except((Exception) {
 		rejected = true;
@@ -1851,9 +1863,8 @@ unittest
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, profileRoot);
 	auto handle = (new CodexAgent()).completeOneShot("prompt", "small", launch);
-	assert(handle.cancel is null);
 	bool rejected;
-	handle.promise.except((Exception e) {
+	handle.except((Exception e) {
 		rejected = true;
 	}).ignoreResult();
 	socketManager.loop();
@@ -1948,9 +1959,8 @@ unittest
 			cleanup(source.sandbox);
 
 	auto handle = agent.completeOneShot("prompt", "small", source);
-	assert(handle.cancel is null);
 	bool rejected;
-	handle.promise.except((Exception e) {
+	handle.except((Exception e) {
 		rejected = true;
 	}).ignoreResult();
 	socketManager.loop();
@@ -1977,7 +1987,7 @@ unittest
 
 private class AppServerStartupGate
 {
-	bool busy;
+	AppServerStartupLease active;
 	AppServerStartupRequest[] queue;
 }
 
@@ -2160,6 +2170,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			},
 			&beginEnding,
 			() => ending_.begun,
+			&emitStartupWait,
+			() { if (onSharedKill) onSharedKill(); },
+			() { if (reapedHandler_) reapedHandler_(); },
 		);
 	}
 
@@ -2263,7 +2276,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	package void onThreadStartFailed(Exception error)
 	{
-		if (!alive_)
+		if (!alive_ || (server !is null && server.killed))
 			return;
 		threadStartError_ = error;
 		// Queued submissions cannot reach the wire after setup fails.
@@ -2718,13 +2731,16 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	/// Called when the app-server process dies.
 	package void onServerExit(int status)
 	{
+		auto ownerKilled = server !is null && server.killed;
+		if (ownerKilled)
+			threadStartError_ = null;
 		rejectRouteReadiness();
 		closeThreadWork("Codex app-server exited");
 		abandonPendingCorrection();
 		if (!alive_)
 			return;
 		execFailure_ = server.execFailure;
-		if (threadId.length == 0 && !closing_ && threadStartError_ is null)
+		if (!ownerKilled && threadId.length == 0 && !closing_ && threadStartError_ is null)
 			threadStartError_ = new Exception("Codex app-server exited (status "
 				~ status.to!string ~ ") before the thread started");
 		auto wasAvailable = canRevertThread;
@@ -2820,15 +2836,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			}).ignoreResult();
 	}
 
-	void stop()
-	{
-		if (!alive)
-			return;
-		// Codex sessions share a pooled app-server process. Kill is an
-		// emergency stop that terminates that process and lets onServerExit
-		// propagate the real exit to all attached sessions.
-		server.terminate();
-	}
+	bool kill() { return server.kill(); }
 
 	void end(EndMode mode)
 	{
@@ -2875,12 +2883,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			output_.afterHeld(() { cb(status); });
 	}
 
-	void killAfterTimeout(Duration timeout) {} // app-server lifetime is shared
-
-	@property bool canStopAfterCloseStdin() const
-	{
-		return true;
-	}
+	@property bool canKill() const { return alive_ && server.canKill; }
+	private void delegate() reapedHandler_;
+	@property void onReaped(void delegate() callback) { reapedHandler_ = callback; }
+	@property string killScope() const { return server.killScope(tid); }
 
 	// Not tracked: a command outliving its turn reports to the UI only.
 	@property const(BackgroundWork)[] backgroundWork()
@@ -2929,6 +2935,28 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	}
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
+	package(cydo) void delegate() onSharedKill;
+	private void delegate(string notice) startupWaitHandler_;
+	private string lastStartupWait_;
+
+	version (unittest) package(cydo) void emitStartupWaitForTest(string notice) { emitStartupWait(notice); }
+
+	private void emitStartupWait(string notice)
+	{
+		if (startupWaitHandler_ && notice.length && lastStartupWait_ != notice)
+		{
+			lastStartupWait_ = notice;
+			startupWaitHandler_(notice);
+		}
+	}
+
+	package(cydo) @property void onStartupWait(void delegate(string notice) handler)
+	{
+		startupWaitHandler_ = handler;
+		if (server !is null)
+			emitStartupWait(server.startupWaitNotice);
+	}
+
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
@@ -5866,7 +5894,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
 	foreach (actionIndex, retireAction; [
-		(CodexSession session) { session.stop(); },
+		(CodexSession session) { session.kill(); },
 		(CodexSession session) { session.end(EndMode.finishTurn); },
 		(CodexSession session) { session.invalidatePendingSubmittedMessages(); },
 	])
@@ -6393,13 +6421,14 @@ unittest
 	scope (exit) AppServerProcess.spawnForTest = null;
 
 	auto gate = new AppServerStartupGate;
-	gate.busy = true;
+	gate.active = new AppServerStartupLease(startup.profile.root,
+		new AppServerStartupRequest(startup.profile.root, new AppServerProcess(SandboxInitLaunch.init)));
 	startup.agent.appServerStartupGates[startup.profile.root] = gate;
 	auto reader = new TestCodexHistoryFailure(startup.read("queued", startup.failingExecutable));
 	drainNextTicks();
 	assert(startup.spawnAttempts == 0 && reader.errors.length == 0);
 
-	gate.busy = false;
+	gate.active = null;
 	auto escaped = collectException(startup.agent.startNextAppServerStartup(startup.profile.root));
 	drainNextTicksAndDueTimers();
 	assert(reader.errors == [startup.spawnError], "queued reader did not receive the spawn error");
@@ -6602,7 +6631,7 @@ unittest
 	assert(historyFailure == diagnostic, "history must receive the initialize error");
 	assert(routeFailure == diagnostic);
 	assert(queued.rejectedCount == 1 && queued.rejectionMessage == diagnostic);
-	assert(server.dead && exits == [1]);
+	assert(server.dead && exits == [0]);
 	assert(endings == [EndingCause.startupFailed]);
 	assert(__traits(getMember, server, "operationRouteReservations_").length == 0);
 	assert(connection.sentMessages.length == 0, "a rejected initialize must not start login or a thread");
@@ -6659,7 +6688,7 @@ unittest
 
 		if (end == End.serverExit)
 		{
-			server.terminate();
+			server.kill();
 			server.confirmedExit(0);
 		}
 		connection.respond(request, resp);
@@ -6809,7 +6838,7 @@ unittest
 	assert(closed == 1 && errors.length == 1 && connection.sentMessages.length == 0);
 }
 
-// Retirement fixes the route's status and stops new requests in the EOF tick.
+// Retirement stops new requests in the EOF tick and reports the observed status.
 unittest
 {
 	import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
@@ -6817,8 +6846,8 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import std.exception : assertThrown;
 
-	enum Cause { readyEOF, terminate, shutdown, initializeEOF }
-	foreach (cause; [Cause.readyEOF, Cause.terminate, Cause.shutdown, Cause.initializeEOF])
+	enum Cause { readyEOF, kill, shutdown, initializeEOF }
+	foreach (cause; [Cause.readyEOF, Cause.kill, Cause.shutdown, Cause.initializeEOF])
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection, cause == Cause.initializeEOF);
@@ -6835,9 +6864,9 @@ unittest
 		final switch (cause)
 		{
 		case Cause.readyEOF: expected = 7; break;
-		case Cause.terminate: server.terminate(); expected = 143; break;
-		case Cause.shutdown: server.shutdown(); expected = 1; break;
-		case Cause.initializeEOF: expected = 1; break;
+		case Cause.kill: server.kill(); expected = 0; break;
+		case Cause.shutdown: server.shutdown(); expected = 0; break;
+		case Cause.initializeEOF: expected = 7; break;
 		}
 		connection.disconnect("test EOF", DisconnectType.graceful);
 		string[] rejected;
@@ -6879,7 +6908,7 @@ unittest
 	assert(key !in startup.agent.serverPool);
 	auto replacement = startup.agent.getOrCreateServer(key, launch);
 	drainNextTicks();
-	assert(startup.spawnAttempts == 1 && startup.agent.appServerStartupGates[startup.profile.root].busy);
+	assert(startup.spawnAttempts == 1 && startup.agent.appServerStartupGates[startup.profile.root].active !is null);
 	assert(replacementConnection.sentMessages.length == 0);
 
 	first.confirmedExit(1);
@@ -6996,7 +7025,7 @@ unittest
 		drainNextTicksAndDueTimers();
 		assert(server.state == AppServerProcess.State.dead && connection.sentMessages.length == 0);
 		assert(errors == [diagnostic], toJson(errors));
-		assert(exits == [1]);
+		assert(exits == [42]);
 	}
 }
 
@@ -7005,7 +7034,8 @@ unittest
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	foreach (stopAfterClose; [false, true])
+	enum AfterClose { reply, kill, exitWithoutReply }
+	foreach (action; [AfterClose.reply, AfterClose.kill, AfterClose.exitWithoutReply])
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
@@ -7017,31 +7047,39 @@ unittest
 		auto request = connection.takeRequest("thread/start");
 		session.end(EndMode.finishTurn);
 		assert(session.closing_ && session.alive && exits.length == 0);
-		if (stopAfterClose)
-			session.stop();
+		if (action == AfterClose.kill)
+			session.kill();
+
+		if (action == AfterClose.exitWithoutReply)
+		{
+			server.confirmedExit(42);
+			drainNextTicksAndDueTimers();
+			assert(exits == [42]);
+			continue;
+		}
 
 		JsonRpcResponse response;
 		response.result = jsonParse!SO(`{"thread":{"id":"thread"}}`);
 		connection.respond(request, response);
 		drainNextTicksAndDueTimers();
-		if (stopAfterClose)
+		if (action == AfterClose.kill)
 		{
 			assert(exits.length == 0);
 			server.confirmedExit(0);
 			drainNextTicksAndDueTimers();
 		}
-		assert(exits == [stopAfterClose ? 143 : 0]);
+		assert(exits == [0]);
 	}
 }
 
-// An unanswered setup RPC rejects queued work before the owner reports child exit.
+// Transport loss rejects queued setup work. Explicit Kill settles it at exit.
 unittest
 {
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	foreach (resumeId; [null, "thread"])
-	foreach (terminate; [false, true])
+	foreach (killed; [false, true])
 	foreach (queueSubmission; [false, true])
 	{
 		auto connection = new TestCodexConnection;
@@ -7053,11 +7091,14 @@ unittest
 		SessionConfig config;
 		config.workspace = "pending-setup-eof";
 		agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
-		auto session = agent.createSession(1, resumeId, launch, config);
+		auto session = cast(CodexSession) agent.createSession(1, resumeId, launch, config);
+		int sharedKills;
+		session.onSharedKill = { ++sharedKills; };
 		int[] exits;
 		enum error = "JSON-RPC connection closed: while setup is pending";
 		session.onExit = (int status) {
-			assert(session.startupFailure == error, session.startupFailure);
+			assert(session.startupFailure == (killed ? null : error), session.startupFailure);
+			assert(sharedKills == (killed ? 1 : 0));
 			exits ~= status;
 		};
 		TestSubmissionOutcome submission;
@@ -7066,23 +7107,28 @@ unittest
 				session.sendMessage([ContentBlock("text", "queued")], "queued"));
 		connection.takeRequest(resumeId is null ? "thread/start" : "thread/resume");
 
-		if (terminate)
-			server.terminate();
+		if (killed)
+			server.kill();
 		connection.disconnect("while setup is pending", DisconnectType.graceful);
 		drainNextTicks();
 		assert(exits.length == 0);
-		assert(session.startupFailure == error, session.startupFailure);
+		assert(session.startupFailure == (killed ? null : error), session.startupFailure);
 		if (queueSubmission)
-			assert(submission.acceptedCount == 0 && submission.rejectedCount == 1
-				&& submission.rejectionMessage == error);
+		{
+			assert(submission.acceptedCount == 0 && submission.rejectedCount == (killed ? 0 : 1));
+			if (!killed)
+				assert(submission.rejectionMessage == error);
+		}
 
-		server.confirmedExit(73);
+		server.confirmedExit(143);
 		drainNextTicksAndDueTimers();
 		server.confirmedExit(74);
 		drainNextTicksAndDueTimers();
-		assert(exits == [terminate ? 143 : 73] && !session.alive);
+		assert(exits == [143] && !session.alive);
 		if (queueSubmission)
-			assert(submission.acceptedCount == 0 && submission.rejectedCount == 1);
+			assert(submission.acceptedCount == 0 && submission.rejectedCount == 1
+				&& submission.rejectionMessage == (killed
+					? "Codex app-server exited before accepting message submission" : error));
 		assert(connection.sentMessages.length == 0);
 	}
 }
@@ -7289,7 +7335,7 @@ unittest
 		auto submitted = new TestSubmissionOutcome(
 			session.sendMessage([ContentBlock("text", "prompt")], "prompt"));
 		auto request = connection.takeRequest("turn/start");
-		session.stop();
+		session.kill();
 		drainNextTicksAndDueTimers();
 		assert(submitted.acceptedCount == 0 && submitted.rejectedCount == 0);
 		session.handleItemStarted(jsonParse!ItemStartedParams(
@@ -7329,6 +7375,7 @@ unittest
 	string[][2] endings;
 	int[][2] exits;
 
+	size_t sharedKills;
 	void registerRoute(int tid, RouteOwnerKind kind, size_t index, string threadId)
 	{
 		auto session = agent.makeSession(server, tid, SessionConfig.init, kind);
@@ -7337,6 +7384,7 @@ unittest
 		session.onThreadStarted(started, null, "model", "/work", "");
 		session.onEnding = (EndingCause cause, string reason) { endings[index] ~= reason; };
 		session.onExit = (int status) { exits[index] ~= status; };
+		session.onSharedKill = { ++sharedKills; };
 	}
 	registerRoute(1, RouteOwnerKind.task, 0, "first");
 	registerRoute(server.reserveOperationRouteTid(), RouteOwnerKind.forkOperation, 1, "operation");
@@ -7349,9 +7397,167 @@ unittest
 	assert(exits[0].length == 0 && exits[1].length == 0);
 
 	server.confirmedExit(42);
+	auto effective = server.kill();
+	assert(!server.canKill && !effective && !server.killed && sharedKills == 0);
 	drainNextTicksAndDueTimers();
 	assert(exits[0] == [42] && exits[1] == [42]);
 	assert(endings[0] == [reason] && endings[1] == [reason]);
+}
+
+@("Codex Kill is available throughout owner startup and retirement and exits the task and operation routes")
+unittest
+{
+	import core.sys.posix.signal : SIGKILL;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (initializing; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto owner = makeTestAppServerProcess(connection, initializing);
+		assert(owner.state == (initializing ? AppServerProcess.State.initializing
+			: AppServerProcess.State.ready));
+		auto agent = new CodexAgent;
+		auto first = agent.makeSession(owner, 12, SessionConfig.init, RouteOwnerKind.task);
+		assert(first.canKill && first.killScope == "SIGKILL the Codex app-server for task #12");
+		auto operation = agent.makeSession(owner, owner.reserveOperationRouteTid(),
+			SessionConfig.init, RouteOwnerKind.forkOperation);
+
+		int[] firstExits, operationExits;
+		first.onExit = (int status) { firstExits ~= status; };
+		operation.onExit = (int status) { operationExits ~= status; };
+		first.kill();
+		assert(owner.state == AppServerProcess.State.retiring);
+		assert(first.canKill && operation.canKill);
+		assert(firstExits.length == 0 && operationExits.length == 0);
+		owner.confirmedExit(-SIGKILL);
+		drainNextTicksAndDueTimers();
+		assert(firstExits == [-SIGKILL] && operationExits == [-SIGKILL]);
+		assert(!first.canKill && !operation.canKill);
+	}
+}
+
+@("Codex Kill settles a queued owner and kills every route on a running owner")
+unittest
+{
+	import core.sys.posix.signal : SIGKILL;
+	import core.time : MonoTime, msecs;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto agent = new CodexAgent;
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/unused/codex-home");
+	launch.executablePath = "/unused/codex";
+	launch.wrapperPrefix = ["sh", "-c", "exec cat >/dev/null"];
+	auto owner = agent.getOrCreateServer("running", launch);
+	auto first = agent.makeSession(owner, 1, SessionConfig.init, RouteOwnerKind.task);
+	auto operation = agent.makeSession(owner, owner.reserveOperationRouteTid(),
+		SessionConfig.init, RouteOwnerKind.forkOperation);
+	auto queuedOwner = agent.getOrCreateServer("queued", launch);
+	auto queued = agent.makeSession(queuedOwner, 3, SessionConfig.init, RouteOwnerKind.task);
+	auto queuedOperation = agent.makeSession(queuedOwner, queuedOwner.reserveOperationRouteTid(),
+		SessionConfig.init, RouteOwnerKind.forkOperation);
+	agent.beginSession(owner, first, 1, null, launch, SessionConfig.init);
+	agent.beginSession(queuedOwner, queued, 3, null, launch, SessionConfig.init);
+	int[] firstExits, operationExits, queuedExits, queuedOperationExits;
+	size_t queuedOperationKills;
+	queuedOperation.onSharedKill = { ++queuedOperationKills; };
+	queuedOperation.onExit = (int status) { queuedOperationExits ~= status; };
+	first.onExit = (int status) { firstExits ~= status; };
+	operation.onExit = (int status) { operationExits ~= status; };
+	queued.onExit = (int status) { queuedExits ~= status; };
+	EndingCause[] operationEndings;
+	operation.onEnding = (EndingCause cause, string) { operationEndings ~= cause; };
+	operation.onSharedKill = { assert(operation.inputClosed); };
+
+	assert(queued.canKill && queuedOwner.pid == 0 && owner.pid > 0);
+	auto effective = queued.kill();
+	assert(effective);
+	drainNextTicksAndDueTimers();
+	assert(queuedExits == [143] && !queued.alive && queued.startupFailure.length == 0);
+	assert(queuedOperationExits == [143] && queuedOperationKills == 1);
+	assert(queuedOwner.state == AppServerProcess.State.dead && "queued" !in agent.serverPool);
+	assert(first.alive && operation.alive && firstExits.length == 0 && operationExits.length == 0);
+
+	auto killedAt = MonoTime.currTime;
+	auto watchdog = setTimeout(&owner.shutdown, 1.seconds);
+	first.onExit = (int status) {
+		if (watchdog.isWaiting)
+			watchdog.cancel();
+		firstExits ~= status;
+	};
+	first.kill();
+	assert(operationEndings == [EndingCause.lost]);
+	socketManager.loop();
+	assert(firstExits == [-SIGKILL] && operationExits == [-SIGKILL]);
+	assert(first.startupFailure.length == 0 && operation.startupFailure.length == 0);
+	assert(MonoTime.currTime - killedAt < 1000.msecs);
+	assert(queuedOwner.pid == 0 && agent.appServerStartupGates.length == 0);
+}
+
+@("Codex reports the retiring startup owner once and waits for confirmed exit")
+unittest
+{
+	import core.time : msecs;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.uuid : randomUUID;
+
+	foreach (queueFirst; [false, true])
+	{
+		auto home = buildPath(tempDir(), "cydo-codex-retiring-" ~ randomUUID().toString());
+		mkdir(home);
+		scope (exit) rmdirRecurse(home);
+		auto release = buildPath(home, "release");
+		ProcessLaunch launch;
+		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, home);
+		launch.executablePath = "/unused/codex";
+		launch.wrapperPrefix = ["sh", "-c", q"SCRIPT
+cat >/dev/null
+for tick in $(seq 100); do
+	if test -f "$1"; then exit 0; fi
+	sleep 0.05
+done
+exit 1
+SCRIPT", "codex-test", release];
+		auto agent = new CodexAgent;
+		auto first = agent.getOrCreateServer("first", launch);
+		auto firstSession = agent.makeSession(first, 1, SessionConfig.init, RouteOwnerKind.task);
+		bool firstExited;
+		firstSession.onExit = (int status) { firstExited = true; };
+		assert(first.pid > 0 && first.state == AppServerProcess.State.initializing);
+		auto notice = format!"Waiting for the previous Codex app-server for %s (pid %s) to exit"(home, first.pid);
+		if (!queueFirst)
+			first.shutdown();
+
+		launch.wrapperPrefix = ["sh", "-c", "echo started >&2; cat >/dev/null"];
+		auto second = agent.getOrCreateServer("second", launch);
+		auto secondSession = agent.makeSession(second, 2, SessionConfig.init, RouteOwnerKind.task);
+		string[] notices, stderrLines;
+		secondSession.onStartupWait = (string line) { notices ~= line; };
+		secondSession.onStderr = (string line) {
+			stderrLines ~= line;
+			if (line == "started")
+			{
+				assert(firstExited);
+				second.shutdown();
+			}
+		};
+		if (queueFirst)
+		{
+			assert(notices.length == 0);
+			first.shutdown();
+		}
+		assert(notices == [notice] && stderrLines.length == 0);
+		assert(second.pid == 0 && !firstExited);
+		setTimeout({
+			assert(second.pid == 0 && !firstExited);
+			write(release, "");
+		}, 100.msecs);
+		socketManager.loop();
+
+		assert(firstExited && second.state == AppServerProcess.State.dead);
+		assert(notices == [notice] && stderrLines == ["started"]);
+	}
 }
 
 @("Codex owner writer loss evicts the pool entry and reap preserves the exit status")
@@ -7403,7 +7609,7 @@ SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer"];
 			endings ~= cause;
 			assert(cause == (reapFirst ? EndingCause.exited : EndingCause.lost));
 			assert(owner.dead && session.alive && session.inputClosed && exits.length == 0);
-			assert(session.canStopAfterCloseStdin && "test" !in agent.serverPool);
+			assert(session.canKill == !reapFirst && "test" !in agent.serverPool);
 			if (!reapFirst)
 			{
 				auto replacementLaunch = launch;

@@ -5,6 +5,7 @@ import {
   openUndoMenu,
   chooseUndo,
   sendMessage,
+  endSession,
   killSession,
   responseTimeout,
   assistantText,
@@ -331,7 +332,7 @@ test(
     await expect(live.locator(".fork-btn, .undo-btn")).toHaveCount(0);
     await expect(page.locator(".command-error-dialog")).toHaveCount(0);
 
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
     const offline = queuedUser(page, marker);
     await expect(offline).toBeVisible({ timeout: responseTimeout(agentType) });

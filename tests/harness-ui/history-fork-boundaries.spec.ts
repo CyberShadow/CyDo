@@ -4,6 +4,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  endSession,
   killSession,
   responseTimeout,
   assistantText,
@@ -208,7 +209,7 @@ test(
       "OFFLINE_ASSISTANT_FORK",
       agentType,
     );
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
     await expect(assistantText(page, offline.tail)).toBeVisible({
       timeout: responseTimeout(agentType),

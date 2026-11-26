@@ -2486,7 +2486,7 @@ unittest
 	host.writableSession = &runner.writableSession;
 	host.requestTaskDead = (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode);
 	host.waitForTaskExit = &runner.waitForTaskExit;
-	host.wakeSession = &runner.wakeSession;
+	host.wakeSession = (int id, TaskWakeWrite write) => runner.wakeSession(id, write);
 	StubCodexSession reverting;
 	host.openCodexForkSourceOperation = (int id, const ref HistoryAccess source) {
 		assert(runner.sessionForTask(id) is null);
@@ -2676,7 +2676,6 @@ unittest
 
 unittest
 {
-	import core.time : Duration;
 	import std.algorithm : canFind;
 	import std.conv : to;
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
@@ -2716,7 +2715,7 @@ unittest
 		@property bool supportsImages() const { return false; }
 		void interrupt() {}
 
-		void stop() { ++stops; }
+		bool kill() { ++stops; return true; }
 		EndMode endMode;
 		void end(EndMode mode)
 		{
@@ -2726,9 +2725,10 @@ unittest
 				ending_.notify("test end");
 		}
 		SessionEnding ending_;
+		@property void onReaped(void delegate() callback) {}
 		@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
-		@property bool canStopAfterCloseStdin() const { return false; }
-		void killAfterTimeout(Duration) {}
+		@property bool canKill() const { return false; }
+	@property string killScope() const { return "test process"; }
 		@property void onNativeSessionStarted(void delegate(string)) {}
 		@property void onOutput(void delegate(TranslatedEvent)) {}
 		@property string startupFailure() { return null; }
@@ -2842,7 +2842,7 @@ unittest
 			taskAlive: &runner.taskAlive,
 
 			requestTaskDead: (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode),
-			wakeSession: &runner.wakeSession,
+			wakeSession: (int id, TaskWakeWrite write) => runner.wakeSession(id, write),
 			makeProcessQueueSF: &runner.makeProcessQueueSF,
 			makeArchiveQueueSF: (int) => delegate(ArchiveState goal) => resolve(goal),
 			persistence: () => &db,

@@ -13,7 +13,7 @@ import std.datetime.systime : SysTime;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
-import ae.utils.promise : Promise, PromiseQueue, resolve;
+import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue, StateQueue;
 
 import cydo.agent.contract : FileRevertPreview;
@@ -606,7 +606,7 @@ final class TaskProcessQueue
 	struct DeadIntent
 	{
 		EndMode mode;
-		bool shutdown;
+		bool userEnd;
 	}
 
 	private final class DeadRequest
@@ -724,7 +724,7 @@ final class TaskProcessQueue
 				continue;
 			if (request.intent.mode == EndMode.cancelTurn)
 				intent.mode = EndMode.cancelTurn;
-			intent.shutdown |= request.intent.shutdown;
+			intent.userEnd |= request.intent.userEnd;
 		}
 		return intent;
 	}
@@ -774,8 +774,8 @@ unittest
 	import ae.net.asockets : socketManager;
 
 	auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
-	queue.requestDead(null, true, TaskProcessQueue.DeadIntent(EndMode.cancelTurn, true), 1).ignoreResult();
-	queue.requestDead(null, true, TaskProcessQueue.DeadIntent.init, 1).ignoreResult();
+	queue.requestDead(null, true, TaskProcessQueue.DeadIntent(EndMode.cancelTurn), 1).ignoreResult();
+	queue.requestDead(null, true, TaskProcessQueue.DeadIntent(EndMode.finishTurn, true), 1).ignoreResult();
 	queue.requestDead(null, true, TaskProcessQueue.DeadIntent.init, 2).ignoreResult();
 	assert(queue.deadIntentFor(1) == TaskProcessQueue.DeadIntent(EndMode.cancelTurn, true));
 	assert(queue.deadIntentFor(2) == TaskProcessQueue.DeadIntent.init);
@@ -1191,6 +1191,8 @@ struct TaskData
 	bool isProcessing = false;
 	bool hadTurnResult = false;    // true after first turn/result in this session lifetime
 	bool lastTurnFailed = false;   // is_error of the most recent turn/result (terminal agent error)
+	/// An explicit Kill targets this session directly or through its shared owner.
+	bool sessionKilled;
 	bool wasKilledByUser = false;  // set when user explicitly kills via stop button
 	bool undoStopInProgress; // true while undo fallback owns post-stop reload/finalization
 	void delegate() applyCodexUndoStopStatus; // set on exit and consumed by revert settlement
@@ -1213,9 +1215,8 @@ struct TaskData
 	PendingContinuation* pendingContinuation; // null when not set, consumed by onExit
 	bool titleGenDone; // true after LLM title generation completed
 	Promise!string titleGenHandle;   // prevent GC while running
-	void delegate() titleGenKill;    // cancel one-shot subprocess; null if not running
 	Promise!string suggestGenHandle; // prevent GC while running
-	void delegate() suggestGenKill;  // cancel one-shot subprocess; null if not running
+	bool suggestPending;
 	uint suggestGeneration;  // incremented each time generateSuggestions is called
 	GeneratedSuggestions lastSuggestions; // most recent suggestions, sent on subscribe
 	VisibleTurnAnchor[] visibleTurnAnchors;

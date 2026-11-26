@@ -23,6 +23,9 @@ package struct CodexSessionRouteTarget
 	void delegate(TranslatedEvent) emitTranslatedEvent;
 	void delegate(EndingCause, string) beginEnding;
 	bool delegate() ending;
+	void delegate(string) startupWait;
+	void delegate() sharedKill;
+	void delegate() onReaped;
 
 	@property bool valid() const
 	{

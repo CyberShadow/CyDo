@@ -483,7 +483,7 @@ workspaces: {}
 ## For development:
 ##   systemd-run --user --pty --same-dir --wait --collect --unit=cydo-dev --setenv=EDITOR ./build/cydo
 ## Run loginctl enable-linger to keep your user service running after logout.
-## Codex tasks in the same workspace can share an app-server and its limits.
+## A Codex task and its operation routes share that task’s app-server limits.
 ## Server-run Bash commands get their own scope with the same per-scope limits.
 
 ## total_agent_memory

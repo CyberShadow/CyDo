@@ -5,7 +5,7 @@ import {
   expect,
   enterSession,
   sendMessage,
-  killSession,
+  endSession,
   lastAssistantText,
   responseTimeout,
   currentTaskTid,
@@ -196,7 +196,7 @@ async function expectReplayParity(
   expect(reloaded).toEqual(expected);
   if (options.checkSeqs) expect(seqs).toEqual(liveSeqs);
 
-  await killSession(page, agentType);
+  await endSession(page);
   await page.reload();
   await expect(ready).toBeVisible({ timeout });
   await options.checkView?.();

@@ -107,8 +107,9 @@ export async function killSession(page: Page, agentType: AgentType) {
 
 /** Gracefully end the active session (closes stdin) and wait for it to archive. */
 export async function endSession(page: Page) {
-  await page.locator(".btn-banner-end").click();
-  await expect(page.locator(".btn-banner-archive")).toBeVisible();
+  const pane = taskPane(page, currentTaskTid(page));
+  await pane.locator(".btn-banner-end").click();
+  await expect(pane.locator(".btn-banner-archive")).toBeVisible();
 }
 
 /** Assertion budget for agent responses. Deliberately the shared generous

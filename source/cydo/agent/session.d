@@ -1,6 +1,5 @@
 module cydo.agent.session;
 
-import core.time : Duration;
 import std.typecons : Nullable;
 
 import ae.utils.promise : Promise;
@@ -139,8 +138,11 @@ interface AgentSession
 	/// Send a protocol-level interrupt (cancel current turn gracefully).
 	void interrupt();
 
-	/// Stop the agent (SIGTERM).
-	void stop();
+	/// Force-kill the process backing this session and report whether it took effect.
+	bool kill();
+	@property bool canKill() const;
+	@property void onReaped(void delegate() callback);
+	@property string killScope() const;
 
 	/// Stop starting turns and writing to the agent. Wait for onExit.
 	void end(EndMode mode);
@@ -148,13 +150,6 @@ interface AgentSession
 	/// Called once before onExit. The first cause wins. After ending begins,
 	/// end only closes input, except when cancelling a failed startup.
 	@property void onEnding(void delegate(EndingCause cause, string reason) callback);
-
-	/// Whether force-stop remains actionable after end() has been requested.
-	/// Used by UI capability rendering during "Ending..." state.
-	@property bool canStopAfterCloseStdin() const;
-
-	/// Force-kill the agent if it has not exited within `timeout` (SIGTERM, then SIGKILL after 2s).
-	void killAfterTimeout(Duration timeout);
 
 	/// Callback: called once the native agent session ID is known.
 	@property void onNativeSessionStarted(void delegate(string sessionId) callback);

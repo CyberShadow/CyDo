@@ -3,7 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
-  killSession,
+  endSession,
   responseTimeout,
   assistantText,
 } from "./fixtures";
@@ -26,7 +26,7 @@ test(
 
     await expectBashDiffInViewer(page, timeout);
 
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
     await expectBashDiffInViewer(page, timeout);
   },

@@ -736,7 +736,7 @@ static:
 		try
 		{
 			auto handle = agent.completeOneShot(prompt, "small", launch);
-			handle.promise.then((string result) {
+			handle.then((string result) {
 				import std.stdio : writeln;
 				if (result.length == 0)
 					stderr.writeln("Warning: got empty response from agent");

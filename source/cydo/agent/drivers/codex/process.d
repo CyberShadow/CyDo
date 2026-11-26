@@ -16,17 +16,17 @@ import cydo.foundation.version_info : cydoVersion;
 import cydo.agent.session : EndingCause;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
-import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue, RpcRetirement,
+import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue,
 	SandboxInitLaunch, scheduleOwnerExit;
 import cydo.protocol : TranslatedEvent;
 
 // ---------------------------------------------------------------------------
 // AppServerProcess — manages a `codex app-server` process via JSON-RPC 2.0.
-// One instance per workspace, shared across multiple CodexSessions (threads).
+// Each app-server has one task owner and can host that task’s operation routes.
 // ---------------------------------------------------------------------------
 
 /// Startup opens readiness. Retirement stops new RPCs and evicts the owner.
-/// The first retirement cause fixes the exit status. Only confirmed exit,
+/// Only confirmed exit,
 /// deferred behind codec continuations, closes readiness and notifies routes.
 class AppServerProcess
 {
@@ -34,7 +34,7 @@ class AppServerProcess
 	private AgentProcess process;
 	private AgentRpcCodec codec;
 	private JsonRpcDispatcher!ICodexServer serverDispatcher;
-	private enum Retirement { transport, startupFailure, shutdown, terminate }
+	private enum Retirement { transport, startupFailure, shutdown, kill }
 	private Retirement retirement_;
 	private bool exitQueued_;
 	private void delegate() releaseStartupGate_;
@@ -63,8 +63,21 @@ class AppServerProcess
 
 	version (unittest) package static IConnection delegate(string[]) spawnForTest;
 
+	package string startupWaitNotice;
+
+	package void notifyStartupWait(string notice)
+	{
+		startupWaitNotice = notice;
+		foreach (route; sessionsByTid.values)
+			if (route.startupWait)
+				route.startupWait(notice);
+	}
+
+	package @property int pid() { return process is null ? 0 : process.processId.processID; }
+
 	void startProcess(void delegate() releaseStartupGate)
 	{
+		startupWaitNotice = null;
 		releaseStartupGate_ = releaseStartupGate;
 		try
 			spawnAndInitialize();
@@ -96,6 +109,11 @@ class AppServerProcess
 		};
 
 		process.onExit = &confirmedExit;
+		process.onReaped = {
+			foreach (route; allSessions())
+				if (route.onReaped)
+					route.onReaped();
+		};
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
 			{
@@ -274,6 +292,8 @@ class AppServerProcess
 		readiness_.wait(ready, failed);
 	}
 
+	package @property bool killed() const { return retirement_ == Retirement.kill; }
+
 	@property bool dead() const { return state_ >= State.retiring; }
 	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 
@@ -281,7 +301,51 @@ class AppServerProcess
 	package void delegate() onShutdown_;
 
 	void shutdown() { retire(Retirement.shutdown); }
-	void terminate() { retire(Retirement.terminate); }
+	@property bool canKill() const
+	{
+		if (state_ == State.dead)
+			return false;
+		if (process !is null)
+			return process.canKill;
+		version (unittest)
+			if (codec !is null)
+				return !exitQueued_;
+		return launch.command.length != 0 && state_ == State.starting && codec is null;
+	}
+
+	bool kill()
+	{
+		if (!canKill)
+			return false;
+		auto queued = launch.command.length != 0 && codec is null;
+		if (process !is null)
+		{
+			auto effective = process.kill();
+			assert(effective);
+		}
+		if (!killed && !beginRetiring(Retirement.kill, EndingCause.lost, "killing Codex app-server"))
+		{
+			retirement_ = Retirement.kill;
+			notifySharedKill();
+		}
+		if (queued)
+			confirmedExit(143);
+		return true;
+	}
+
+	string killScope(int tid) const
+	{
+		import std.conv : to;
+
+		return "SIGKILL the Codex app-server for task #" ~ tid.to!string;
+	}
+
+	private void notifySharedKill()
+	{
+		foreach (route; sessionsByTid.values)
+			if (route.sharedKill)
+				route.sharedKill();
+	}
 
 	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
 	{
@@ -289,6 +353,8 @@ class AppServerProcess
 			return false;
 		state_ = State.retiring;
 		retirement_ = cause;
+		if (cause == Retirement.kill)
+			notifySharedKill();
 		if (onShutdown_)
 			onShutdown_();
 		foreach (session; allSessions())
@@ -311,7 +377,7 @@ class AppServerProcess
 		auto routeCause = cause == Retirement.startupFailure ? EndingCause.startupFailed : EndingCause.lost;
 		auto started = beginRetiring(cause, routeCause, reason);
 		if (process !is null)
-			process.retire(RpcRetirement.codex);
+			process.retire();
 		else if (started)
 		{
 			if (codec is null)
@@ -429,23 +495,14 @@ class AppServerProcess
 
 	private void fanout(int status)
 	{
-		final switch (retirement_)
-		{
-		case Retirement.transport:
-			if (!readiness_.isOpen)
-				status = 1;
-			break;
-		case Retirement.startupFailure:
-		case Retirement.shutdown:
-			status = 1;
-			break;
-		case Retirement.terminate:
-			status = 143;
-			break;
-		}
 		state_ = State.dead;
 		releaseStartupGateOnce();
-		readiness_.close(readinessError_ is null ? new Exception("Codex app-server exited") : readinessError_);
+		void closeReadiness()
+		{
+			readiness_.close(readinessError_ is null ? new Exception("Codex app-server exited") : readinessError_);
+		}
+		if (!killed)
+			closeReadiness();
 		auto routes = sessionsByTid;
 		sessionsByTid = null;
 		sessions = null;
@@ -456,6 +513,8 @@ class AppServerProcess
 		foreach (session; routes)
 			if (session.onServerExit !is null)
 				session.onServerExit(status);
+		if (killed)
+			closeReadiness();
 	}
 
 	private CodexSessionRouteTarget sessionForThread(string threadId)
@@ -597,7 +656,7 @@ unittest
 
 	assert(order == ["evicted", "gate released", "readiness failed"]);
 	assert(errors.length == 1 && errors[0].startsWith("JSON-RPC connection closed: "));
-	assert(!exists(marker));
+	assert(exists(marker));
 }
 
 unittest
@@ -639,8 +698,8 @@ SH" ~ rpcChildSurvivalProbe, "test", marker]));
 	server.startProcess({});
 	socketManager.loop();
 
-	assert(ready == 1 && statuses == [42]);
-	assert(!exists(marker));
+	assert(ready == 1 && statuses == [0]);
+	assert(exists(marker));
 }
 
 unittest

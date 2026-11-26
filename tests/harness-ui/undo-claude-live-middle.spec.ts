@@ -5,7 +5,7 @@ import {
   openUndoMenu,
   chooseUndo,
   sendMessage,
-  killSession,
+  endSession,
   responseTimeout,
   type Page,
   assistantText,
@@ -182,7 +182,6 @@ test(
   },
 );
 
-
 // Claude only: checks the Claude native live-idle undo and prompt
 // restoration (e172227e).
 test(
@@ -276,7 +275,7 @@ test(
     await page.keyboard.press("Escape");
     await expect(page.locator(".undo-menu")).not.toBeVisible();
 
-    await killSession(page, agentType);
+    await endSession(page);
     await expect(
       page.locator(".message.user-message:not(.pending):not(.meta-message)", {
         hasText: "reload-three",

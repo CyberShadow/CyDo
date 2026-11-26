@@ -24,6 +24,7 @@ const PORT = parseInt(process.env.COPILOT_PROXY_PORT || "9001", 10);
 const tlsKey = readFileSync(join(__dirname, "certs/proxy.key"));
 const tlsCert = readFileSync(join(__dirname, "certs/proxy.crt"));
 
+let heldRestartTitle;
 let chatCallCounter = 0;
 function nextChatId() {
   return `chatcmpl-mock-${String(++chatCallCounter).padStart(5, "0")}`;
@@ -193,12 +194,21 @@ function handleChatCompletions(socket, body) {
       "[DONE]",
     ]);
   } else if (intent.type === "text") {
-    sendSse(socket, [
+    const reply = () => sendSse(socket, [
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: intent.text }, finish_reason: null }] },
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
       "[DONE]",
     ]);
+    if (userText?.includes("Generate a concise title") &&
+        userText.includes("title-restart-isolation-fixture")) {
+      heldRestartTitle = reply;
+      socket.once("close", () => {
+        if (heldRestartTitle === reply) heldRestartTitle = undefined;
+      });
+    } else {
+      reply();
+    }
   } else if (intent.type === "text_then_tool") {
     let toolName = intent.name;
     if (toolName.startsWith("mcp__cydo__")) {
@@ -448,6 +458,15 @@ server.on("connect", (req, clientSocket, head) => {
 });
 
 server.on("request", (req, res) => {
+  if (req.url === "/held-restart-title") {
+    const reply = heldRestartTitle;
+    res.writeHead(reply ? 204 : 409).end();
+    if (req.method === "POST" && reply) {
+      heldRestartTitle = undefined;
+      reply();
+    }
+    return;
+  }
   // Plain HTTP requests — not expected for Copilot, but handle gracefully
   res.writeHead(400, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: "Use CONNECT for HTTPS" }));

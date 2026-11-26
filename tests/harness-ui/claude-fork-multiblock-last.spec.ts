@@ -9,7 +9,7 @@ import {
   currentTaskTid,
   historyPathForTask,
   readHistoryFile,
-  killSession,
+  endSession,
 } from "./fixtures";
 
 function assistantMessages(tid: number) {
@@ -118,7 +118,7 @@ test(
       parentTid,
     );
 
-    await killSession(page, agentType);
+    await endSession(page);
     await page.reload();
     await expect(assistantText(page, "fork-final-last-block")).toBeVisible();
     const childTid = await forkFromLastBlock(page, parentTid);

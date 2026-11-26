@@ -304,6 +304,10 @@ export class HarnessClient {
     this.send({ type: "stop", tid });
   }
 
+  closeStdin(tid: number) {
+    this.send({ type: "close_stdin", tid });
+  }
+
   resumeTask(tid: number) {
     this.send({ type: "resume", tid });
   }

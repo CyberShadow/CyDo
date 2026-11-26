@@ -1,6 +1,6 @@
 module cydo.agent.drivers.claude;
 
-import core.time : Duration, seconds;
+import core.time : seconds;
 
 import std.algorithm : startsWith;
 import std.conv : to;
@@ -18,7 +18,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
-	PersistedHistoryBoundary, PersistedHistoryBoundaryKind, OneShotHandle,
+	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseClaudeUsageReport;
@@ -1172,7 +1172,7 @@ class ClaudeCodeAgent : Agent
 		assert(j >= 0 && withEffort[j + 1] == "xhigh");
 	}
 
-	OneShotHandle completeOneShot(string prompt, string modelClass,
+	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch)
 	{
 		import std.path : buildPath;
@@ -1203,7 +1203,7 @@ class ClaudeCodeAgent : Agent
 		{
 			errorf("completeOneShot: failed to spawn claude: %s", e.msg);
 			promise.reject(new Exception("failed to spawn claude: " ~ e.msg));
-			return OneShotHandle(promise, null);
+			return promise;
 		}
 
 		string responseText;
@@ -1236,9 +1236,7 @@ class ClaudeCodeAgent : Agent
 			}
 		};
 
-		void cancel() { proc.killAfterTimeout(0.seconds); }
-
-		return OneShotHandle(promise, &cancel);
+		return promise;
 	}
 }
 
@@ -1680,7 +1678,6 @@ struct ToolPermissionRequest
 /// Claude Code session using stream-json protocol.
 class ClaudeCodeSession : AgentSession, UsageSource
 {
-	private bool forcedStop_;
 	private AgentProcess process;
 	private string nativeSessionId_;
 	private string resumeSessionId_;
@@ -1917,7 +1914,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			foreach (_, promise; unanswered)
 				promise.reject(new Exception("Claude exited before answering"));
 			if (exitHandler)
-				exitHandler(forcedStop_ && status == 0 ? 1 : status);
+				exitHandler(status);
 		};
 
 		process.onLineHandlerError = (string source, Exception e) {
@@ -2053,10 +2050,12 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		process.sendMessage(toJson(req));
 	}
 
-	void stop()
+	bool kill()
 	{
-		forcedStop_ = true;
-		process.terminate();
+		if (!process.kill())
+			return false;
+		beginEnding(EndingCause.requested, "killing Claude session");
+		return true;
 	}
 
 	void end(EndMode mode)
@@ -2092,15 +2091,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			ending_.notify(reason);
 		}
 	}
-	void killAfterTimeout(Duration timeout)
-	{
-		process.killAfterTimeout(timeout);
-	}
 
-	@property bool canStopAfterCloseStdin() const
-	{
-		return true;
-	}
+	@property bool canKill() const { return process.canKill; }
+	@property void onReaped(void delegate() callback) { process.onReaped = callback; }
+	@property string killScope() const { return "SIGKILL the Claude process"; }
 
 	@property void onNativeSessionStarted(void delegate(string sessionId) callback)
 	{
@@ -3446,7 +3440,7 @@ unittest
 {
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	string[] order;
 	session.onNativeSessionStarted = (string sessionId) {
 		order ~= "native:" ~ sessionId;
@@ -3460,7 +3454,7 @@ unittest
 		"Claude must deliver its native ID before translated session initialization");
 
 	auto lateSession = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(lateSession);
+	scope(exit) killAndAwaitExit(lateSession);
 	lateSession.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"claude-late-id","claude_code_version":"fixture"}`);
 	string delivered;
@@ -3473,7 +3467,7 @@ unittest
 {
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
 
@@ -3493,7 +3487,7 @@ unittest
 {
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
 	size_t deliveries;
@@ -3514,7 +3508,7 @@ unittest
 {
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true", "resumed-id");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	const(string)[] received;
 	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
 
@@ -3545,7 +3539,7 @@ unittest
 	bool registered;
 	auto session = new ClaudeCodeSession("true", "resumed-id",
 		historyPathRegistrar: (string id, string cwd) { registered = true; });
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onTranscriptRows = (const(string)[] rows) {
 		assert(false, "Rejected resume mirror rows must not reach the handler");
 	};
@@ -3578,7 +3572,7 @@ unittest
 	enum frame = `{"type":"transcript_mirror","filePath":"/project/` ~ id ~ `.jsonl","entries":[`;
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	const(string)[] received;
 	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
 	string initializedId;
@@ -3616,7 +3610,7 @@ unittest
 	bool registered;
 	auto session = new ClaudeCodeSession("true",
 		historyPathRegistrar: (string id, string cwd) { registered = true; });
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	auto mirror(string path, string row)
 	{
 		return `{"type":"transcript_mirror","filePath":"/project/` ~ path ~
@@ -3644,7 +3638,7 @@ unittest
 
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
 	int deliveries;
@@ -3682,7 +3676,7 @@ unittest
 
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
 	auto failure = collectException(session.translateLiveLine(
@@ -3697,7 +3691,7 @@ unittest
 
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
 
@@ -3719,7 +3713,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	PermissionPrompt[] requests;
 	PermissionEscalation[] escalations;
 	string[] withdrawn;
@@ -3766,27 +3760,28 @@ unittest
 	import ae.net.asockets : socketManager;
 	import ae.sys.timing : setTimeout;
 	import core.sys.posix.signal : SIGKILL;
+
 	import core.time : seconds;
 
-	foreach (stopAfterClose; [false, true])
+	foreach (killAfterClose; [false, true])
 	{
 		auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
 			"trap 'exit 0' TERM; echo ready; cat >/dev/null; sleep 0.1; exit 0"]);
 		int[] statuses;
-		auto timeout = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
+		auto timeout = setTimeout({ session.kill(); }, 5.seconds);
 		session.process.onStdoutLine = (string line) {
 			assert(line == "ready");
 			session.end(EndMode.finishTurn);
 			assert(session.alive && session.inputClosed);
-			if (stopAfterClose)
-				session.stop();
+			if (killAfterClose)
+				session.kill();
 		};
 		session.onExit = (int status) {
 			timeout.cancel();
 			statuses ~= status;
 		};
 		socketManager.loop();
-		assert(statuses == [stopAfterClose ? 1 : 0]);
+		assert(statuses == [killAfterClose ? -SIGKILL : 0]);
 	}
 }
 
@@ -3797,7 +3792,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	string[] events;
 	session.onOutput = (TranslatedEvent ev) { events ~= ev.translated; };
 	Promise!string[] decisions;
@@ -3859,7 +3854,7 @@ unittest
 	static struct Output { Decision hookSpecificOutput; }
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	ToolPermissionRequest[] policyRequests;
 	session.onPreToolUse = (ToolPermissionRequest request) {
 		policyRequests ~= request;
@@ -3938,7 +3933,7 @@ unittest
 	}
 
 	auto supporting = start();
-	scope(exit) stopAndAwaitExit(supporting);
+	scope(exit) killAndAwaitExit(supporting);
 	size_t changes;
 	supporting.onRewindAvailabilityChanged = () { changes++; };
 	init(supporting, "probe-supported");
@@ -3951,13 +3946,13 @@ unittest
 	assert(supporting.pendingControlRequests_.length == 0);
 
 	auto cached = start();
-	scope(exit) stopAndAwaitExit(cached);
+	scope(exit) killAndAwaitExit(cached);
 	init(cached, "probe-supported");
 	assert(cached.pendingControlRequests_.length == 0);
 	assert(cached.rewindSupported_.get);
 
 	auto older = start();
-	scope(exit) stopAndAwaitExit(older);
+	scope(exit) killAndAwaitExit(older);
 	init(older, "probe-unsupported");
 	answerProbe(older, `"subtype":"error",`
 		~ `"error":"Unsupported control request subtype: rewind_conversation"`);
@@ -3968,11 +3963,19 @@ unittest
 /// Stop a test session's process and run the event loop until ae has
 /// reaped it, so no SIGCHLD registration outlives the unittest block.
 version (unittest)
-private void stopAndAwaitExit(ClaudeCodeSession session)
+private void killAndAwaitExit(ClaudeCodeSession session)
 {
 	import ae.net.asockets : socketManager;
 
-	session.stop();
+	session.kill();
+	socketManager.loop();
+}
+
+version (unittest)
+private void endAndAwaitExit(ClaudeCodeSession session)
+{
+	import ae.net.asockets : socketManager;
+
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
 }
@@ -4078,7 +4081,7 @@ private class ClaudeLiveReplyTest
 unittest
 {
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	test.cutTextStream("msg_mock_00001");
 	test.session.translateLiveLine(`{"type":"system","subtype":"api_retry","attempt":1,`
@@ -4098,7 +4101,7 @@ unittest
 unittest
 {
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	test.assistant("msg_mock_00011",
 		`{"type":"thinking","thinking":"Completed thinking before disconnect."}`);
@@ -4119,7 +4122,7 @@ unittest
 	import cydo.protocol : ItemStartedEvent, ItemCompletedEvent, ItemResultEvent, TurnStopEvent;
 
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	enum toolId = "toolu_mock_00003";
 	enum input = `{"command":"echo fallback-tool-ran"}`;
@@ -4158,7 +4161,7 @@ unittest
 	import cydo.protocol : ItemStartedEvent;
 
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	test.assistant("first", `{"type":"text","text":"first answer"}`);
 	test.expect("item/started", "item/completed", "turn/delta");
@@ -4181,7 +4184,7 @@ unittest
 	import std.exception : assertThrown;
 
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	test.startStream("streamed");
 	assertThrown!AssertError(test.assistant("different", `{"type":"text","text":"wrong reply"}`));
@@ -4192,7 +4195,7 @@ unittest
 unittest
 {
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	test.assistant("synthetic", `{"type":"text","text":"No response requested."}`, "<synthetic>");
 	auto answer = test.expect("item/started", "item/completed", "turn/delta");
@@ -4246,7 +4249,7 @@ unittest
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	auto initializeId = pendingUsageTestRequestId(session);
 	auto usage = session.requestUsage();
 	drainNextTicks();
@@ -4292,7 +4295,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
 	ClaudeUsageReport readReport(string body)
@@ -4322,7 +4325,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
 	auto usage = session.requestUsage();
@@ -4336,7 +4339,7 @@ unittest
 	import ae.net.asockets : socketManager;
 
 	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
 	auto usage = session.requestUsage();
@@ -4363,7 +4366,7 @@ unittest
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
 	string[] requestIds;
@@ -4420,7 +4423,7 @@ unittest
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
-	scope(exit) session.stop();
+	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
 	string[] expectedRequests;
@@ -4488,7 +4491,7 @@ unittest
 {
 	@JSONPartial static struct Probe { string type; @JSONOptional bool is_steering; }
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	bool[] steering;
 	session.onOutput = (TranslatedEvent event) {
 		auto probe = jsonParse!Probe(event.translated);
@@ -4575,7 +4578,7 @@ unittest
 		@JSONOptional string uuid;
 	}
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) {
 		events ~= event;
@@ -4612,7 +4615,7 @@ unittest
 	import cydo.protocol : AgentUnrecognizedEvent;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 	foreach (line; ["", `"queue-operation"`,
@@ -4658,7 +4661,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 
@@ -4697,7 +4700,7 @@ unittest
 	foreach (input; [`{"pattern":"queue-operation"}`, `{"type":"queue-operation"}`])
 	{
 		auto test = new ClaudeLiveReplyTest;
-		scope(exit) stopAndAwaitExit(test.session);
+		scope(exit) endAndAwaitExit(test.session);
 
 		test.assistant("grep-message", `{"type":"tool_use","id":"grep-tool","name":"Grep","input":`
 			~ input ~ "}");
@@ -4718,7 +4721,7 @@ unittest
 	string[] order;
 	auto session = new ClaudeCodeSession("true", null, null, null, SessionConfig.init,
 		(string sessionId, string cwd) { order ~= "register:" ~ sessionId ~ ":" ~ cwd; });
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onNativeSessionStarted = (string sessionId) {
 		order ~= "native:" ~ sessionId;
 	};
@@ -4746,7 +4749,7 @@ unittest
 
 	TranslatedEvent[] events;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 
 	string streamEvent(string event) { return `{"type":"stream_event","event":` ~ event ~ `}`; }
@@ -4800,7 +4803,7 @@ unittest
 		`{"type":"assistant","is_api_error_message":true,"message":{"id":"f3a3dd28-77e8-4082-a6b0-44509f6687ad","model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 forced test error"}]},"parent_tool_use_id":null}`;
 	TranslatedEvent[] liveEvents;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { liveEvents ~= event; };
 	session.translateAssistantLive(liveRaw);
 	assert(liveEvents.length == 1);
@@ -4824,10 +4827,51 @@ unittest
 	assert(historyEvents[0].raw == historyRaw);
 }
 
+@("Claude Kill withdraws an open permission prompt without answering it")
+unittest
+{
+	import core.sys.posix.signal : SIGKILL;
+
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+		"IFS= read -r initialize; exec cat >&2"]);
+	auto decision = new Promise!string;
+	string[] stages, withdrawn, stdinLines;
+	int[] statuses;
+	session.onOutput = (TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "item/permission")
+			stages ~= event.translated;
+	};
+	session.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+		return decision;
+	};
+	session.onToolPermissionRequestWithdrawn = (string id) { withdrawn ~= id; };
+	session.onStderr = (string line) { stdinLines ~= line; };
+	session.onExit = (int status) { statuses ~= status; };
+	session.translateLiveLine(`{"type":"control_request","request_id":"pending","request":`
+		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1","input":{}}}`);
+	assert(stages == [toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.asked))]);
+
+	session.kill();
+	assert(session.alive && session.canKill);
+	assert(withdrawn == ["toolu_1"]);
+	decision.fulfill(`{"behavior":"deny","message":"late decision"}`);
+	drainNextTicks();
+	socketManager.loop();
+
+	assert(statuses == [-SIGKILL] && !session.canKill);
+	assert(withdrawn == ["toolu_1"] && stages == [
+		toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.asked)),
+		toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.withdrawn)),
+	]);
+	assert(stdinLines.length == 0 && session.answeredPermissionRequests_.length == 0);
+}
+
 unittest
 {
 	import ae.net.asockets : socketManager;
-
 	import cydo.foundation.testing : drainNextTicks;
 
 	void assertRejected(Promise!AgentSubmissionReceipt submission,
@@ -4848,7 +4892,7 @@ unittest
 	// not wait for an app-server response that Claude does not provide.
 	{
 		auto session = new ClaudeCodeSession("true");
-		scope(exit) stopAndAwaitExit(session);
+		scope(exit) killAndAwaitExit(session);
 
 		bool fulfilled;
 		session.sendMessage([ContentBlock("text", "local enqueue")],
@@ -4929,7 +4973,6 @@ unittest
 		assertRejected(session.sendMessage([ContentBlock("text", "too late")]),
 			"agent input is closed");
 
-		session.killAfterTimeout(3.seconds);
 		socketManager.loop();
 		assert(statuses == [0]);
 	}
@@ -4939,7 +4982,7 @@ unittest
 	// handling.
 	{
 		auto session = new ClaudeCodeSession("true");
-		scope(exit) stopAndAwaitExit(session);
+		scope(exit) killAndAwaitExit(session);
 
 		Promise!AgentSubmissionReceipt submission;
 		try
@@ -6430,7 +6473,7 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import ae.sys.timing : setTimeout;
-	import core.sys.posix.signal : SIGKILL;
+
 	import std.file : mkdir, readText, rmdirRecurse, tempDir;
 	import std.path : buildPath;
 	import std.string : splitLines;
@@ -6444,8 +6487,8 @@ unittest
 	{
 		auto transcript = buildPath(root, "stdin.jsonl");
 		auto session = new ClaudeCodeSession("claude",
-			wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
-		auto watchdog = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
+			wrapperPrefix: ["sh", "-c", `cat > "$1"; exit 42`, "record-stdin", transcript]);
+		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
 		int[] exits;
 		string[] endings;
 		session.onExit = (int status) {
@@ -6466,7 +6509,7 @@ unittest
 		session.end(EndMode.cancelTurn);
 		assert(endings.length == 1);
 		socketManager.loop();
-		assert(exits == [0] && endings.length == 1);
+		assert(exits == [42] && endings.length == 1);
 
 		auto sent = readText(transcript).splitLines();
 		ClaudeControlRequest.Req[] expected;
@@ -6489,7 +6532,7 @@ unittest
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import ae.sys.timing : setTimeout;
-	import core.sys.posix.signal : SIGKILL;
+
 	import std.file : exists, mkdir, readText, rmdirRecurse, tempDir;
 	import std.path : buildPath;
 	import std.string : splitLines;
@@ -6536,7 +6579,7 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 				session.end(EndMode.cancelTurn);
 		};
 
-		auto watchdog = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
+		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
 		int[] exits;
 		string[] endings;
 		string[] nativeSessions;
@@ -6615,7 +6658,7 @@ unittest
 			: `IFS= read -r init; IFS= read -r user; exec 1>&-; while ! test -f "$1"; do sleep 0.05; done; exit 23`;
 		auto session = new ClaudeCodeSession("claude",
 			wrapperPrefix: ["sh", "-c", script, "ending-order", transcript]);
-		auto watchdog = setTimeout({ session.stop(); }, 5.seconds);
+		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
 		EndingCause[] endings;
 		int[] exits;
 		session.onEnding = (EndingCause cause, string reason) {
@@ -6625,6 +6668,12 @@ unittest
 			endings ~= cause;
 			session.onEnding = (EndingCause, string) { assert(false, "duplicate ending"); };
 			session.end(EndMode.cancelTurn);
+			if (reapFirst)
+			{
+				assert(!session.canKill);
+				auto effective = session.kill();
+				assert(!effective);
+			}
 			if (!reapFirst)
 			{
 				import std.file : write;
@@ -8334,7 +8383,7 @@ unittest
 	}
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	ClaudeCodeSession.rewindSupportByVersion_["event-coverage-fixture"] = false;
 	scope(exit) ClaudeCodeSession.rewindSupportByVersion_.remove("event-coverage-fixture");
 	session.onToolPermissionRequest = (PermissionPrompt req, PermissionEscalation escalation) => new Promise!string;
@@ -8449,7 +8498,7 @@ unittest
 
 	TranslatedEvent[] events;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 	foreach (level; ["warning", "suggestion", "notice", "info"])
 	{
@@ -8494,7 +8543,7 @@ unittest
 
 	TranslatedEvent[] events;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 
 	// Captured from a SessionStart shell hook that exits with status 1.
@@ -8584,7 +8633,7 @@ unittest
 		~ `"uuid":"1c07d4a2-84fc-450a-912e-fc144eba7269","session_id":"fixture"}`;
 	TranslatedEvent[] events;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 	session.translateLiveLine(live);
 	assert(events.length == 1);
@@ -8614,7 +8663,7 @@ unittest
 		~ `,"uuid":"c15ff70a-e5cc-49a7-8435-3ae041f95643"}`;
 	TranslatedEvent[] events;
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 	session.translateLiveLine(caveat);
 	assert(events.length == 0);
@@ -8676,7 +8725,7 @@ unittest
 	@JSONPartial static struct TextBlock { string text; }
 	@JSONPartial static struct UserItem { string item_type; TextBlock[] content; }
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	TranslatedEvent[] live;
 	session.onOutput = (TranslatedEvent event) { live ~= event; };
 	foreach (content; [
@@ -8746,7 +8795,7 @@ unittest
 	verify(history[0]);
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 	session.translateLiveLine(line);
@@ -9000,7 +9049,7 @@ unittest
 	import std.algorithm : canFind;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	string[] stops;
 	session.onOutput = (TranslatedEvent event) {
 		if (event.translated.canFind(`"type":"turn/stop"`))
@@ -9026,7 +9075,7 @@ unittest
 		"live stops must carry both a two-block count and a zero-block count");
 
 	auto orphan = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(orphan);
+	scope(exit) killAndAwaitExit(orphan);
 	bool rejected;
 	try orphan.translateLiveLine(`{"type":"stream_event","event":{"type":"message_stop"}}`);
 	catch (AssertError) rejected = true;
@@ -9428,7 +9477,7 @@ unittest
 	}
 
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 	enum thinking = ClaudeLiveReplyTest.interruptedThinking;
 	enum text = `{"type":"text","text":"fallback-text-answer"}`;
 	enum answer = `{"type":"text","text":"fallback-thinking-answer"}`;
@@ -9489,7 +9538,7 @@ unittest
 	import cydo.protocol : ItemAbandonedEvent, TurnStopEvent;
 
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 
 	// The cut at index 1 preserves the framed thinking block in capture 08.
 	test.cutAfterThinking();
@@ -9520,7 +9569,7 @@ unittest
 	import std.exception : assertThrown;
 
 	auto test = new ClaudeLiveReplyTest;
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) killAndAwaitExit(test.session);
 	test.startStream("framed");
 	test.stream(test.textStart);
 	test.assistant("framed", `{"type":"text","text":"persisted"}`);
@@ -9534,7 +9583,7 @@ unittest
 	import cydo.protocol : ItemStartedEvent;
 
 	auto test = new ClaudeLiveReplyTest();
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) endAndAwaitExit(test.session);
 	test.session.translateLiveLine(
 		`{"type":"stream_event","note":"decoy \"event\":{}","metadata":{"event":null},"event":`
 		~ "\t " ~ `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`);
@@ -9546,7 +9595,7 @@ unittest
 unittest
 {
 	auto test = new ClaudeLiveReplyTest();
-	scope(exit) stopAndAwaitExit(test.session);
+	scope(exit) endAndAwaitExit(test.session);
 	enum start = `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`;
 	test.session.translateLiveLine(
 		`{"type":"stream_event","metadata":{"event":` ~ start ~ `}}`);
@@ -9563,7 +9612,7 @@ unittest
 	import std.exception : assertThrown;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"A"}}}`);
 	assertThrown!AssertError(session.translateLiveLine(
 		`{"type":"stream_event","event":{"type":"message_stop"},"abandoned_blocks":{"api_message_id":"B","from_block_index":0}}`));
@@ -9576,7 +9625,7 @@ unittest
 	import std.exception : assertThrown;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"A"}}}`);
 	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}`);
 	assertThrown!AssertError(session.translateLiveLine(
@@ -9593,7 +9642,7 @@ unittest
 	}
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) killAndAwaitExit(session);
 	int[] counts;
 	session.onOutput = (TranslatedEvent event) {
 		auto parsed = jsonParse!Stop(event.translated);
@@ -9702,7 +9751,7 @@ unittest
 	import std.algorithm : canFind;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	string[] types;
 	session.onOutput = (TranslatedEvent event) {
 		@JSONPartial static struct Head { string type; }
@@ -9729,7 +9778,7 @@ unittest
 	import cydo.protocol : ItemCompletedEvent, ItemDeltaEvent;
 
 	auto session = new ClaudeCodeSession("true");
-	scope (exit) stopAndAwaitExit(session);
+	scope (exit) endAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent ev) { events ~= ev; };
 
@@ -9755,7 +9804,7 @@ unittest
 	import std.exception : collectException;
 
 	auto session = new ClaudeCodeSession("true");
-	scope (exit) stopAndAwaitExit(session);
+	scope (exit) endAndAwaitExit(session);
 	string[] events;
 	session.onOutput = (TranslatedEvent ev) { events ~= ev.translated; };
 
@@ -9790,7 +9839,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	string[] emitted;
 	session.onOutput = (TranslatedEvent event) { emitted ~= event.translated; };
 	void stream(string event)
@@ -9831,7 +9880,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	string[] types;
 	session.onOutput = (TranslatedEvent event) {
 		@JSONPartial static struct Head { string type; }
@@ -9880,7 +9929,7 @@ unittest
 	string[] translate(string fields)
 	{
 		auto session = new ClaudeCodeSession("true");
-		scope(exit) stopAndAwaitExit(session);
+		scope(exit) endAndAwaitExit(session);
 		string[] events;
 		session.onOutput = (TranslatedEvent event) { events ~= event.translated; };
 		session.translateLiveLine(assistant ~ fields ~ "}");
@@ -9913,7 +9962,7 @@ unittest
 	import cydo.protocol : ItemStartedEvent;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	string[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event.translated; };
 
@@ -9935,7 +9984,7 @@ unittest
 unittest
 {
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	string[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event.translated; };
 
@@ -9973,7 +10022,7 @@ unittest
 	foreach (flag; ["isMeta", "is_meta"])
 	{
 		auto test = new ClaudeLiveReplyTest;
-		scope(exit) stopAndAwaitExit(test.session);
+		scope(exit) endAndAwaitExit(test.session);
 
 		test.assistant("same-api-id", `{"type":"text","text":"first block"}`);
 		test.expect("item/started", "item/completed", "turn/delta");
@@ -10007,7 +10056,7 @@ unittest
 		~ `"message":{"role":"user","content":"The previous response failed to produce a valid tool call. Please retry the tool call now."}}`;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 	session.translateLiveLine(line);
@@ -10035,7 +10084,7 @@ unittest
 	import cydo.protocol : ItemStartedEvent;
 
 	auto session = new ClaudeCodeSession("true");
-	scope(exit) stopAndAwaitExit(session);
+	scope(exit) endAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 
