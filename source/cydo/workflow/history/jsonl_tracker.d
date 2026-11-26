@@ -1,4 +1,5 @@
 /// Claude live rows come from --session-mirror, which follows disk append order.
+/// The Claude row classifier accepts only JSON strings as UUIDs.
 /// Within a lineage, UUID-bearing rows are delivered exactly once in file order
 /// and UUID-less rows at most once, in order. Whole-file reads cover attach,
 /// exit, replay and mutation. The Claude driver unittest is the CLI canary.
@@ -13,6 +14,7 @@ import ae.sys.data : Data;
 import ae.sys.inotify : INotify;
 import ae.sys.timing : setTimeout, TimerTask;
 
+import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.claude_queue : ClaudeHistoryRowEligibility;
 import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations;
 import cydo.agent.contract : Agent, PersistedHistoryBoundary,
@@ -71,7 +73,9 @@ struct JsonlTracker
 	void delegate(int tid) onLineageInvalidated;
 	/// Consume persisted main-transcript rows from the Claude feed.
 	void delegate(int tid, string row) onClaudeTranscriptRow;
-	bool delegate(int tid, string row, int physicalLine, bool identityOnly) admitClaudeQueueRow;
+	bool delegate(int tid, string row, int physicalLine, bool identityOnly, string promptUuid) admitClaudeQueueRow;
+
+	private alias ClassifiedRow = ClaudeCodeAgent.ClassifiedRow;
 
 	private struct ClaudeTranscriptFeed
 	{
@@ -97,16 +101,12 @@ struct JsonlTracker
 				recordNew(uuid);
 		}
 
-		size_t deliveredPrefixLength(string content, ref int firstLine)
+		size_t deliveredPrefixLength(const(ClassifiedRow)[] rows)
 		{
-			foreach (row; content.jsonlRows)
-			{
-				auto uuid = transcriptRowUuid(row);
-				if (uuid.length && uuid !in fedUuids)
-					return cast(size_t)(row.ptr - content.ptr);
-				++firstLine;
-			}
-			return content.length;
+			foreach (i, ref input; rows)
+				if (input.probe.uuid.length && input.probe.uuid !in fedUuids)
+					return i;
+			return rows.length;
 		}
 
 		bool admitMirror(string uuid)
@@ -166,9 +166,9 @@ struct JsonlTracker
 		string raw = null, int sourceLine = 0,
 		bool registeredLocal = false)
 	{
-		import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+		import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 		@JSONPartial static struct Probe { string type; @JSONOptional string item_type;
-			@JSONOptional string uuid; @JSONOptional string item_id;
+			@JSONOptional JSONFragment uuid; @JSONOptional string item_id;
 			@JSONOptional bool is_meta; @JSONOptional bool is_synthetic; @JSONOptional bool pending; @JSONOptional bool is_sidechain;
 			@JSONOptional string parent_tool_use_id;
 			@JSONOptional int api_block_count = -1; }
@@ -186,7 +186,8 @@ struct JsonlTracker
 		if (kind == PersistedHistoryBoundaryKind.user && p.is_meta
 			&& requireLiveContext(tid).agent.driver == AgentDriver.claude)
 			return;
-		auto identity = p.uuid.length > 0 ? p.uuid : p.item_id;
+		auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
+		auto identity = uuid.length > 0 ? uuid : p.item_id;
 		if (kind == PersistedHistoryBoundaryKind.agent_turn
 			&& requireLiveContext(tid).agent.driver == AgentDriver.claude)
 		{
@@ -490,17 +491,17 @@ struct JsonlTracker
 
 	private void finalReconcileClaudeFeed(int tid, HistoryAccess access)
 	{
+		auto content = readCompleteJsonl(access.path);
+		auto rows = classifyClaudeFileRows(content);
+		auto inactive = admitClaudeQueueRow is null ? null : access.agent.inactiveHistoryLines(content);
 		auto feed = tid in claudeFeeds;
 		if (feed is null || !feed.attached)
 		{
 			auto context = liveContexts.get(tid,
 				LiveHistoryContext(access.agent, access.profile, access.sessionId, true));
-			attachClaudeFeed(tid, LiveHistoryWatchTarget(context, access.path));
+			attachClaudeFeed(tid, LiveHistoryWatchTarget(context, access.path), content, rows, inactive);
 		}
-
-		auto content = readCompleteJsonl(access.path);
-		auto inactive = admitClaudeQueueRow is null ? null : access.agent.inactiveHistoryLines(content);
-		ingestClaudeFileRows(tid, content, 1, false, inactive, null);
+		ingestClaudeFileRows(tid, rows, false, inactive, null);
 	}
 
 	private static string readCompleteJsonl(string path)
@@ -516,8 +517,9 @@ struct JsonlTracker
 	// Claude appends UUID-bearing rows serially and mirrors each appended chunk.
 	// Finding a delivered row after an undelivered one breaks the prefix contract
 	// and would leave live anchors inconsistent with replay.
-	private void ingestClaudeFileRows(int tid, string content, int firstLine,
-		bool admitUuidless, const bool[int] inactive, string deliveredPrefix)
+	private void ingestClaudeFileRows(int tid, ClassifiedRow[] inputs,
+		bool admitUuidless, const bool[int] inactive,
+		const(ClassifiedRow)[] deliveredPrefix)
 	{
 		import std.exception : enforce;
 		import std.format : format;
@@ -525,18 +527,16 @@ struct JsonlTracker
 		auto feed = &claudeFeeds[tid];
 		string firstUndelivered;
 		bool[string] readDelivered;
-		string[] rows;
-		int[] physicalLines;
+		ClassifiedRow[] rows;
 		ClaudeHistoryRowEligibility delivery;
-		foreach (row; deliveredPrefix.jsonlRows)
-			delivery.rememberUuid(row, transcriptRowUuid(row));
-		foreach (row; content.jsonlRows)
+		foreach (ref input; deliveredPrefix)
+			delivery.rememberUuid(input.row, input.probe.uuid);
+		foreach (ref input; inputs)
 		{
-			scope(exit) ++firstLine;
-			if (!delivery.includesDelivery(row))
+			if (!delivery.includesDelivery(input.row))
 				continue;
-			auto uuid = transcriptRowUuid(row);
-			delivery.rememberUuid(row, uuid);
+			auto uuid = input.probe.uuid;
+			delivery.rememberUuid(input.row, uuid);
 			bool admit;
 			if (uuid.length == 0)
 				admit = admitUuidless;
@@ -550,14 +550,11 @@ struct JsonlTracker
 			else
 				enforce(firstUndelivered.length == 0 || uuid in readDelivered,
 					format("Claude transcript row %s was delivered before earlier row %s", uuid, firstUndelivered));
-			if ((firstLine in inactive || admitClaudeIdentityRow(tid, uuid, row, firstLine, admit)) && admit)
-			{
-				rows ~= row;
-				physicalLines ~= firstLine;
-			}
+			if ((input.line in inactive || admitClaudeIdentityRow(tid, input, admit)) && admit)
+				rows ~= input;
 		}
 		if (rows.length > 0)
-			ingestPersistedRows(tid, rows, 0, physicalLines);
+			ingestPersistedRows(tid, null, 0, rows);
 	}
 
 	/// Check ownership before changing any local submission or boundary.
@@ -566,100 +563,108 @@ struct JsonlTracker
 		return claudeFeeds[tid].identities;
 	}
 
-	private bool admitClaudeIdentityRow(int tid, string uuid, string row, int line, bool deliver)
+	private bool admitClaudeIdentityRow(int tid, const ref ClassifiedRow input, bool deliver)
 	{
-		if (!row.length || admitClaudeQueueRow is null)
+		if (!input.row.length || admitClaudeQueueRow is null)
 			return true;
 		auto feed = tid in claudeFeeds;
-		if (uuid.length)
+		if (input.probe.uuid.length)
 		{
-			if (row in feed.seenUuidRows)
+			if (input.row in feed.seenUuidRows)
 				return true;
-			feed.seenUuidRows[row] = true;
+			feed.seenUuidRows[input.row] = true;
 		}
-		return admitClaudeQueueRow(tid, row, line, !deliver);
+		auto promptUuid = input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt ? input.probe.uuid : null;
+		return admitClaudeQueueRow(tid, input.row, input.line, !deliver, promptUuid);
 	}
 
-	private static string transcriptRowUuid(string row)
+	private static ClassifiedRow[] classifyClaudeFileRows(string content)
 	{
-		import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+		ClassifiedRow[] rows;
+		int line;
+		foreach (row; content.jsonlRows)
+		{
+			auto probe = row.length ? classifyClaudeTranscriptRow(row) : ClaudeCodeAgent.HistoryRow.init;
+			rows ~= ClassifiedRow(row, probe, ++line);
+		}
+		return rows;
+	}
 
-		@JSONPartial static struct Identity { @JSONOptional string uuid; }
-		// History replay counts empty lines for positions but skips them as records.
-		return row.length == 0 ? null : jsonParse!Identity(row).uuid;
+	private static ClaudeCodeAgent.HistoryRow classifyClaudeTranscriptRow(string row)
+	{
+		import std.exception : enforce;
+
+		auto probe = ClaudeCodeAgent.parseHistoryRow(row);
+		enforce(!probe.invalidJson, probe.structuralError);
+		return probe;
 	}
 
 	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target)
 	{
-		import std.algorithm : min;
 		import std.file : exists;
+
 		auto previous = tid in claudeFeeds;
 		if (previous !is null && previous.attached)
 			return;
+		auto content = exists(target.path) ? readCompleteJsonl(target.path) : null;
+		auto rows = classifyClaudeFileRows(content);
+		auto inactive = admitClaudeQueueRow is null ? null : target.context.agent.inactiveHistoryLines(content);
+		attachClaudeFeed(tid, target, content, rows, inactive);
+	}
 
+	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target, string content,
+		ClassifiedRow[] rows, const bool[int] inactive)
+	{
+		import std.algorithm : count, min;
+
+		auto previous = tid in claudeFeeds;
 		auto history = &getTask(tid).history;
 		auto sameHistory = previous !is null && previous.historyGeneration == history.generation
 			&& requireLiveContext(tid).sessionId == target.context.sessionId;
 		attachLiveContext(tid, target.context);
-		auto content = exists(target.path) ? readCompleteJsonl(target.path) : null;
-		auto inactive = admitClaudeQueueRow is null ? null : target.context.agent.inactiveHistoryLines(content);
-		ClaudeTranscriptFeed feed;
-		string prefix;
-		int firstLine = 1;
+
+		size_t prefixLength;
 		if (sameHistory)
-		{
-			// A client reload can detach the feed without replacing its history.
-			// Only the rows already accounted for can seed the reattach baseline.
-			feed = *previous;
-			prefix = content[0 .. feed.deliveredPrefixLength(content, firstLine)];
-		}
+			prefixLength = previous.deliveredPrefixLength(rows);
 		else
 		{
 			auto watermark = history.watermark;
 			auto pos = target.context.resuming && !watermark.isDeferred
 				? content.length : min(watermark.maxBytes, content.length);
-			prefix = completeJsonlPrefix(content[0 .. cast(size_t) pos]);
-			feed.historyGeneration = history.generation;
-			foreach (row; prefix.jsonlRows)
-			{
-				feed.noteBaseline(transcriptRowUuid(row));
-				++firstLine;
-			}
+			prefixLength = content[0 .. cast(size_t) pos].count('\n');
+			claudeFeeds[tid] = ClaudeTranscriptFeed.init;
 		}
+		auto feed = &claudeFeeds[tid];
+		feed.historyGeneration = history.generation;
 		feed.attached = true;
 		feed.pastAttachRead = content.length == 0;
-		claudeFeeds[tid] = feed;
 		if (!sameHistory)
-		{
-			int line = 1;
-			foreach (row; prefix.jsonlRows)
+			foreach (ref input; rows[0 .. prefixLength])
 			{
-				if (line !in inactive)
-					admitClaudeIdentityRow(tid, transcriptRowUuid(row), row, line, false);
-				++line;
+				feed.noteBaseline(input.probe.uuid);
+				if (input.line !in inactive)
+					admitClaudeIdentityRow(tid, input, false);
 			}
-		}
-		ingestClaudeFileRows(tid, content[prefix.length .. $], firstLine, true, inactive, prefix);
+		ingestClaudeFileRows(tid, rows[prefixLength .. $], true, inactive, rows[0 .. prefixLength]);
 	}
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
 	{
-		// The CLI appends before mirroring, so the next attach or exit read
-		// covers rows received while there is no attached feed.
 		auto feed = tid in claudeFeeds;
-		if (feed is null || !feed.attached)
-			return;
-
-		string[] newRows;
+		ClassifiedRow[] newRows;
 		foreach (row; rows)
 		{
-			auto uuid = transcriptRowUuid(row);
-			bool deliver = feed.admitMirror(uuid);
-			if (admitClaudeIdentityRow(tid, uuid, row, 0, deliver) && deliver)
-				newRows ~= row;
+			auto input = ClassifiedRow(row, classifyClaudeTranscriptRow(row));
+			// The CLI appends before mirroring. The next attach or exit read
+			// covers delivery of rows received without an attached feed.
+			if (feed is null || !feed.attached)
+				continue;
+			bool deliver = feed.admitMirror(input.probe.uuid);
+			if (admitClaudeIdentityRow(tid, input, deliver) && deliver)
+				newRows ~= input;
 		}
 		if (newRows.length > 0)
-			ingestPersistedRows(tid, newRows, 0);
+			ingestPersistedRows(tid, null, 0, newRows);
 	}
 
 	/// Attach the Claude mirror feed or start watching the file for Copilot.
@@ -825,7 +830,7 @@ struct JsonlTracker
 	}
 
 	private void ingestPersistedRows(int tid, const(string)[] rows, int firstLine,
-		const(int)[] physicalLines = null)
+		const(ClassifiedRow)[] classified = null)
 	{
 		import std.array : join;
 		import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -837,9 +842,9 @@ struct JsonlTracker
 
 		if (isClaude && onClaudeTranscriptRow !is null)
 		{
-			foreach (row; rows)
-				if (row.length > 0)
-					onClaudeTranscriptRow(tid, row);
+			foreach (ref input; classified)
+				if (input.row.length > 0)
+					onClaudeTranscriptRow(tid, input.row);
 		}
 		void processBoundary(PersistedHistoryBoundary boundary, int firstBlockIndex = -1, int lastBlockIndex = -1, bool joinedApiReply = false)
 		{
@@ -879,11 +884,11 @@ struct JsonlTracker
 		if (isClaude)
 		{
 			auto claude = cast(ClaudeCodeAgent) context.agent;
-			claude.visitPersistedHistoryRows(rows, firstLine, &processBoundary, () {
+			claude.visitPersistedHistoryRows(classified, &processBoundary, () {
 				// A turn.step rewrite can drop a block. Leave an incomplete
 				// message unpublished when its persisted span closes.
 				boundaryState[tid].lastAgentTurnAnchor = null;
-			}, physicalLines);
+			});
 		}
 		else
 			foreach (boundary; context.agent.extractPersistedHistoryBoundaries(rows.join("\n") ~ "\n", firstLine - 1))
@@ -2910,11 +2915,113 @@ unittest
 		"fresh and resumed delivery outcomes: " ~ results.to!string);
 }
 
+@("Claude feed treats malformed UUID kinds as identity-less")
+unittest
+{
+	import std.file : remove, write;
+
+	enum path = "/tmp/cydo-jsonl-tracker-malformed-identity.jsonl";
+	enum head = `{"type":"system","uuid":"head"}`;
+	enum tail = `{"type":"system","uuid":"tail"}`;
+	foreach (value; ["{}", "false", "[]", "42", "null"])
+	{
+		auto malformed = `{"type":"attachment","uuid":` ~ value ~ `}`;
+		write(path, head ~ "\n" ~ malformed ~ "\n");
+		scope(exit) remove(path);
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		auto agent = new ClaudeCodeAgent;
+		setTestLiveContext(tracker, 1, agent);
+		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
+		string[] rows;
+		tracker.onClaudeTranscriptRow = (int, string row) { rows ~= row; };
+		tracker.ingestMirrorRows(1, [malformed]);
+		startTestClaudeFeed(tracker, 1, path);
+		assert(rows == [head, malformed]);
+		tracker.ingestMirrorRows(1, [malformed]);
+		assert(rows == [head, malformed]);
+		tracker.ingestMirrorRows(1, [tail, malformed]);
+		assert(rows == [head, malformed, tail, malformed]);
+		write(path, head ~ "\n" ~ malformed ~ "\n" ~ tail ~ "\n" ~ malformed ~ "\n");
+		tracker.finalReconcileJsonlIfPresent(1);
+		tracker.invalidateLineage(1);
+		tracker.finalReconcileJsonlIfPresent(1);
+		assert(rows == [head, malformed, tail, malformed]);
+	}
+	foreach (row; [
+		`{"uuid":"saved"}`,
+		`{"uuid":"saved","type":{}}`,
+		`{"uuid":"saved","type":null}`,
+		`{"uuid":"saved","type":42}`,
+	])
+	{
+		write(path, "");
+		scope(exit) remove(path);
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		auto agent = new ClaudeCodeAgent;
+		setTestLiveContext(tracker, 1, agent);
+		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
+		string[] rows;
+		tracker.onClaudeTranscriptRow = (int, string row) { rows ~= row; };
+		startTestClaudeFeed(tracker, 1, path);
+		write(path, row ~ "\n");
+		tracker.finalReconcileJsonlIfPresent(1);
+		tracker.ingestMirrorRows(1, [row]);
+		tracker.invalidateLineage(1);
+		tracker.finalReconcileJsonlIfPresent(1);
+		assert(rows == [row]);
+	}
+}
+
+@("Claude mirror ingestion rejects corrupt JSON documents")
+unittest
+{
+	import std.exception : assertThrown;
+	import std.file : remove, write;
+
+	enum path = "/tmp/cydo-jsonl-tracker-corrupt-mirror-row.jsonl";
+	write(path, "");
+	scope (exit) remove(path);
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	string[] received;
+	tracker.onClaudeTranscriptRow = (int, string row) { received ~= row; };
+
+	void checkCorruptRows()
+	{
+		foreach (row; [
+			"",
+			`{"type":"system","uuid":"test"`,
+			`{"type":"system","uuid":"test"} trailing`,
+		])
+			assertThrown(tracker.ingestMirrorRows(1, [row]));
+		assert(received.length == 0);
+	}
+
+	checkCorruptRows();
+	startTestClaudeFeed(tracker, 1, path);
+	checkCorruptRows();
+	tracker.invalidateLineage(1);
+	checkCorruptRows();
+}
+
 @("Claude whole-file reads reject a delivered row after an undelivered one")
 unittest
 {
 	import std.exception : collectException;
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : remove, write;
 
 	enum path = "/tmp/cydo-jsonl-tracker-delivered-prefix.jsonl";

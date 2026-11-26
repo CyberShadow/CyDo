@@ -632,11 +632,13 @@ class ClaudeCodeAgent : Agent
 		JSONFragment attachment;
 		JSONFragment parentUuid;
 		string structuralError;
+		bool invalidJson;
 		Message message;
 		string messageId;
 		ClaudeHistoryUser user;
 		ClaudeHistoryUser.Item[] items;
 		string displayDecodeError;
+		bool boundaryDecoded;
 		bool userDecoded;
 		int apiBlockIndex = -1;
 		bool joinedApiReply;
@@ -666,15 +668,31 @@ class ClaudeCodeAgent : Agent
 			|| kind == HistoryRowKind.enqueue;
 	}
 
+	package(cydo) static string transcriptUuid(JSONFragment field)
+	{
+		return field.json.length && field.json[0] == '"' ? jsonParse!string(field.json) : null;
+	}
+
+	package(cydo) struct ClassifiedRow
+	{
+		string row;
+		HistoryRow probe;
+		int line;
+	}
+
+	version (unittest) package(cydo) static size_t historyRowClassifications;
+
 	package(cydo) static HistoryRow parseHistoryRow(string line)
 	{
 		import cydo.domain.tasks.model : isQueueOperationType;
 
+		version (unittest)
+			++historyRowClassifications;
+
 		// Keep wire fields as fragments so an invalid field cannot hide the row type.
 		@JSONPartial static struct WireRow
 		{
-			string type;
-			@JSONOptional JSONFragment uuid, timestamp, attachment, parentUuid;
+			@JSONOptional JSONFragment type, uuid, timestamp, attachment, parentUuid;
 			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id;
 			@JSONOptional JSONFragment isSidechain, isMeta, isApiErrorMessage, is_api_error_message;
 			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply;
@@ -690,7 +708,19 @@ class ClaudeCodeAgent : Agent
 		try
 		{
 			wire = jsonParse!WireRow(line);
-			row.type = wire.type;
+		}
+		catch (Exception e)
+		{
+			row.structuralError = e.msg;
+			try jsonParse!JSONFragment(line);
+			catch (Exception) row.invalidJson = true;
+			return row;
+		}
+
+		try
+		{
+			row.uuid = transcriptUuid(wire.uuid);
+			row.type = read!string(wire.type);
 			row.timestamp = wire.timestamp;
 			row.attachment = wire.attachment;
 			row.parentUuid = wire.parentUuid;
@@ -704,17 +734,13 @@ class ClaudeCodeAgent : Agent
 
 		try
 		{
-			row.uuid = read!string(wire.uuid);
 			row.message = read!(HistoryRow.Message)(wire.message);
 			row.parent_tool_use_id = read!string(wire.parent_tool_use_id);
 			row.isSidechain = read!bool(wire.isSidechain);
 			row.isMeta = read!bool(wire.isMeta);
 		}
 		catch (Exception)
-		{
-			row.uuid = null;
 			return row;
-		}
 
 		// Replay boundaries and user rendering validate different fields.
 		if (row.type == "user")
@@ -737,6 +763,7 @@ class ClaudeCodeAgent : Agent
 			row.joinedApiReply = read!bool(wire.joinedApiReply);
 			auto isApiErrorMessage = read!bool(wire.isApiErrorMessage);
 			auto isApiErrorMessageSnakeCase = read!bool(wire.is_api_error_message);
+			row.boundaryDecoded = true;
 			if (isQueueOperationType(row.type))
 				row.kind = operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.end;
 			else if (row.isSidechain && row.parent_tool_use_id.length == 0)
@@ -767,8 +794,7 @@ class ClaudeCodeAgent : Agent
 				}
 			}
 		}
-		catch (Exception)
-			row.uuid = null;
+		catch (Exception) {}
 		return row;
 	}
 
@@ -908,12 +934,6 @@ class ClaudeCodeAgent : Agent
 		return parseHistoryRow(line).kind == HistoryRowKind.prompt;
 	}
 
-	package(cydo) static string canonicalHistoryPromptUuid(string line)
-	{
-		auto row = parseHistoryRow(line);
-		return row.kind == HistoryRowKind.prompt ? row.uuid : null;
-	}
-
 	string rewriteSessionId(string line, string oldId, string newId)
 	{
 		import std.array : replace;
@@ -962,7 +982,8 @@ class ClaudeCodeAgent : Agent
 		foreach (line; content.jsonlRows)
 		{
 			lineNum++;
-			visitPersistedHistoryRow(line, lineNum, visitBoundary, endMessage);
+			auto row = parseHistoryRow(line);
+			visitPersistedHistoryRow(row, lineNum, visitBoundary, endMessage);
 		}
 	}
 
@@ -974,22 +995,30 @@ class ClaudeCodeAgent : Agent
 		{
 			auto line = physicalLines.length > 0 ? physicalLines[i]
 				: firstLine == 0 ? 0 : firstLine + cast(int) i;
-			visitPersistedHistoryRow(row, line, visitBoundary, endMessage);
+			auto probe = parseHistoryRow(row);
+			visitPersistedHistoryRow(probe, line, visitBoundary, endMessage);
 		}
 	}
 
-	private static void visitPersistedHistoryRow(string line, int lineNum,
+	package(cydo) void visitPersistedHistoryRows(const(ClassifiedRow)[] rows,
+		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
+		scope void delegate() endMessage = null)
+	{
+		foreach (ref row; rows)
+			visitPersistedHistoryRow(row.probe, row.line, visitBoundary, endMessage);
+	}
+
+	private static void visitPersistedHistoryRow(const ref HistoryRow row, int lineNum,
 		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
 		scope void delegate() endMessage)
 	{
-		auto row = parseHistoryRow(line);
 		auto kind = row.kind;
 		if (endMessage !is null && endsHistoryMessage(kind))
 			endMessage();
 		auto boundary = historyBoundary(row, kind, lineNum);
 		if (!boundary.isNull)
 		{
-			auto last = row.apiBlockIndex;
+			int last = row.apiBlockIndex;
 			if (row.apiBlockIndex >= 0)
 			{
 				auto blocks = jsonParse!(JSONFragment[])(row.message.content.json);
@@ -1052,7 +1081,7 @@ class ClaudeCodeAgent : Agent
 		import std.format : format;
 
 		auto row = parseHistoryRow(line);
-		if (row.type == "user" && row.uuid.length > 0)
+		if (row.boundaryDecoded && row.type == "user" && row.uuid.length > 0)
 			return row.uuid == recordId;
 		auto kind = row.kind;
 		if (kind == HistoryRowKind.enqueue)
@@ -2721,7 +2750,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		@JSONPartial static struct RowProbe
 		{
 			string type;
-			@JSONOptional string uuid;
+			@JSONOptional JSONFragment uuid;
 			@JSONOptional string sessionId;
 		}
 
@@ -2760,16 +2789,17 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		foreach (i, entry; entries)
 		{
 			auto row = jsonParse!RowProbe(entry.json);
+			auto uuid = ClaudeCodeAgent.transcriptUuid(row.uuid);
 			// Claude can mirror bookkeeping before init. A UUID-bearing row
 			// would be silently skipped by the attach baseline.
-			enforce(nativeSessionId_ !is null || row.uuid.length == 0,
+			enforce(nativeSessionId_ !is null || uuid.length == 0,
 				"Claude transcript mirror carried a conversation row before session init");
 			enforce(!freshBeforeInit || row.sessionId is null || row.sessionId == sessionId,
 				"Claude pre-init transcript mirror row belongs to another session");
 			switch (row.type)
 			{
 				case "user", "assistant", "attachment", "system":
-					enforce(row.uuid.length > 0, "Claude transcript mirror " ~ row.type ~ " row has no UUID");
+					enforce(uuid.length > 0, "Claude transcript mirror " ~ row.type ~ " row has no UUID");
 					break;
 				default:
 					break;
@@ -3021,7 +3051,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			@JSONOptional string parent_tool_use_id;
 			@JSONOptional bool isSidechain;
 			@JSONOptional bool is_api_error_message;
-			@JSONOptional string uuid;
+			@JSONOptional JSONFragment uuid;
 			@JSONOptional string local_command_source;
 			ClaudeMessage message;
 			/// Indexes into message.content of the thinking blocks the server
@@ -3208,7 +3238,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		ev.usage              = usage;
 		ev.parent_tool_use_id = raw.parent_tool_use_id;
 		ev.is_sidechain       = raw.isSidechain;
-		ev.uuid               = raw.uuid;
+		ev.uuid               = ClaudeCodeAgent.transcriptUuid(raw.uuid);
 		ev.extras             = extrasToFragment(raw._extras);
 		emitEvent(TranslatedEvent(toJson(ev), rawLine));
 	}
@@ -3226,7 +3256,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			@JSONOptional bool isMeta;
 			@JSONOptional bool isSteering;
 			@JSONOptional bool pending;
-			@JSONOptional string uuid;
+			@JSONOptional JSONFragment uuid;
 			@JSONOptional string parent_tool_use_id;
 			@JSONOptional bool isSidechain;
 			@JSONOptional JSONFragment toolUseResult;
@@ -3239,6 +3269,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		catch (Exception e)
 		{ tracef("normalizeUserLive: parse error: %s", e.msg); return; }
 
+		auto uuid = ClaudeCodeAgent.transcriptUuid(raw.uuid);
 		auto contentJson = raw.message.content.json;
 		if (contentJson is null || contentJson.length == 0)
 			return;
@@ -3263,9 +3294,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			ev.is_replay   = raw.isReplay;
 			ev.is_synthetic = raw.isSynthetic;
 			ev.is_meta     = raw.isMeta;
-			ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, raw.uuid);
+			ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, uuid);
 			ev.pending            = raw.pending;
-			ev.uuid               = raw.uuid;
+			ev.uuid               = uuid;
 			ev.parent_tool_use_id = raw.parent_tool_use_id;
 			ev.is_sidechain       = raw.isSidechain;
 			emitEvent(TranslatedEvent(toJson(ev), rawLine));
@@ -3341,9 +3372,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				ev.is_replay   = raw.isReplay;
 				ev.is_synthetic = raw.isSynthetic;
 				ev.is_meta     = raw.isMeta;
-				ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, raw.uuid);
+				ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, uuid);
 				ev.pending            = raw.pending;
-				ev.uuid               = raw.uuid;
+				ev.uuid               = uuid;
 				ev.parent_tool_use_id = raw.parent_tool_use_id;
 				ev.is_sidechain       = raw.isSidechain;
 				emitEvent(TranslatedEvent(toJson(ev), rawLine));
@@ -3615,12 +3646,13 @@ unittest
 		assert(false, "Malformed mirror rows must not reach the handler");
 	};
 	foreach (rowType; ["user", "assistant", "attachment", "system"])
-	{
-		auto failure = collectException(session.translateLiveLine(
-			`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[{"type":"`
-			~ rowType ~ `"}]}`));
-		assert(failure && failure.msg == "Claude transcript mirror " ~ rowType ~ " row has no UUID");
-	}
+		foreach (uuidField; ["", `,"uuid":42`])
+		{
+			auto failure = collectException(session.translateLiveLine(
+				`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[{"type":"`
+				~ rowType ~ `"` ~ uuidField ~ `}]}`));
+			assert(failure && failure.msg == "Claude transcript mirror " ~ rowType ~ " row has no UUID");
+		}
 }
 
 // can_use_tool requests reach the permission handler; a cancel for a pending
@@ -5199,7 +5231,7 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 		@JSONOptional string parent_tool_use_id;
 		@JSONOptional bool isSidechain;
 		@JSONOptional bool isApiErrorMessage;
-		@JSONOptional string uuid;
+		@JSONOptional JSONFragment uuid;
 		ClaudeMessage message;
 		@JSONOptional string type;
 		@JSONOptional string session_id;
@@ -5360,6 +5392,59 @@ unittest
 	}
 }
 
+@("Claude replay ignores non-string UUIDs on assistant and init rows")
+unittest
+{
+	auto agent = new ClaudeCodeAgent();
+	foreach (fixture; [
+		[`"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"answer"}]}`,
+			"item/started", "item/completed", "turn/stop"],
+		[`"type":"system","subtype":"init","session_id":"session","model":"claude","cwd":"/project"`,
+			"session/init"],
+	])
+	{
+		auto baseline = agent.createHistoryReplay();
+		auto expected = baseline.translateHistoryLine("{" ~ fixture[0] ~ "}", 1)
+			~ baseline.finishHistoryReplay();
+		assert(expected.length == fixture.length - 1);
+		foreach (i, type; fixture[1 .. $])
+			assert(parseJSON(expected[i].translated)["type"].str == type);
+		foreach (uuid; ["{}", "42", "null"])
+		{
+			auto replay = agent.createHistoryReplay();
+			auto row = "{" ~ fixture[0] ~ `,"uuid":` ~ uuid ~ "}";
+			auto events = replay.translateHistoryLine(row, 1) ~ replay.finishHistoryReplay();
+			assert(events.length == expected.length, row);
+			foreach (i, event; events)
+				assert(event.translated == expected[i].translated, row);
+		}
+	}
+}
+
+@("Claude numeric prompt UUIDs have no native identity")
+unittest
+{
+	auto agent = new ClaudeCodeAgent();
+	foreach (content; [`"hello"`, `[{"type":"text","text":"hello"}]`])
+	{
+		auto row = `{"type":"user","uuid":42,"message":{"content":` ~ content ~ "}}";
+		auto boundaries = agent.extractPersistedHistoryBoundaries(row, 6);
+		assert(boundaries.length == 1 && boundaries[0].kind == PersistedHistoryBoundaryKind.user);
+		assert(boundaries[0].anchor == "line:7");
+		assert(ClaudeCodeAgent.parseHistoryRow(row).uuid.length == 0);
+		assert(agent.forkIdMatchesLine(row, 7, "line:7"));
+		assert(agent.historyRecordIdMatchesLine(row, 7, "line:7"));
+		assert(!agent.historyRecordIdMatchesLine(row, 7, "42"));
+
+		auto replay = agent.createHistoryReplay();
+		auto events = replay.translateHistoryLine(row, 7);
+		assert(events.length == 1);
+		auto event = jsonParse!ItemStartedEvent(events[0].translated);
+		assert(event.item_type == "user_message" && event.uuid.length == 0);
+		assert(event.content.length == 1 && event.content[0].text == "hello");
+	}
+}
+
 /// Translate a Claude history user message to item/result + item/started events.
 private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeCodeAgent.HistoryRow row)
 {
@@ -5423,7 +5508,7 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 		ev.is_meta     = row.user.isMeta;
 		ev.is_steering        = row.user.isSteering;
 		ev.pending            = row.user.pending;
-		ev.uuid               = row.user.uuid;
+		ev.uuid               = row.uuid;
 		ev.parent_tool_use_id = row.user.parent_tool_use_id;
 		ev.is_sidechain       = row.user.isSidechain;
 		events ~= TranslatedEvent(toJson(ev), rawLine);
@@ -5945,7 +6030,7 @@ private string translateSessionInit(string rawLine, string agentName)
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
 		@JSONOptional string subtype;
-		@JSONOptional string uuid;
+		@JSONOptional JSONFragment uuid;
 		@JSONOptional string sessionId;
 		@JSONOptional string agentId;
 		@JSONOptional string parentUuid;
@@ -6058,7 +6143,7 @@ private string normalizeTurnResult(string rawLine)
 		@JSONOptional JSONFragment fallback_credit;
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
-		@JSONOptional string uuid;
+		@JSONOptional JSONFragment uuid;
 		@JSONOptional string session_id;
 		@JSONOptional string sessionId;
 		@JSONOptional string agentId;
@@ -6663,7 +6748,7 @@ private string normalizeTaskStarted(string rawLine)
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
 		@JSONOptional string subtype;
-		@JSONOptional string uuid;
+		@JSONOptional JSONFragment uuid;
 		@JSONOptional string session_id;
 		@JSONOptional string sessionId;
 		@JSONOptional string agentId;
@@ -6763,7 +6848,7 @@ private string normalizeTaskUpdated(string rawLine)
 		@JSONOptional string run_id;
 		@JSONOptional string type;
 		@JSONOptional string subtype;
-		@JSONOptional string uuid;
+		@JSONOptional JSONFragment uuid;
 		@JSONOptional string session_id;
 		JSONExtras _extras;
 	}
@@ -6813,7 +6898,7 @@ private string normalizeTaskNotification(string rawLine)
 		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 		@JSONOptional string type;
 		@JSONOptional string subtype;
-		@JSONOptional string uuid;
+		@JSONOptional JSONFragment uuid;
 		@JSONOptional string session_id;
 		@JSONOptional string sessionId;
 		@JSONOptional string agentId;

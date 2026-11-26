@@ -38,7 +38,6 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 	@JSONOptional bool isMeta;
 	@JSONOptional bool isSteering;
 	@JSONOptional bool pending;
-	@JSONOptional string uuid;
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool isSidechain;
 	@JSONOptional JSONFragment turnCompanion;

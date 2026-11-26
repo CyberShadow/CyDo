@@ -3536,13 +3536,12 @@ class App
 	/// depend on their delivery.
 	/// This runs synchronously within td.history.generation. The generation
 	/// ends at invalidateLineage and td.clearSubmissionCorrelationState().
-	private bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly)
+	private bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly, string promptUuid)
 	{
 		auto td = tid in tasks;
 		if (td is null)
 			return true;
 
-		import cydo.agent.drivers.claude : ClaudeCodeAgent;
 		import cydo.agent.drivers.claude_history_user :
 			ClaudeQueueHistoryError, claudeQueueObject, claudeQueueString, requireClaudeQueueUuid, isClaudeRootUser;
 		import cydo.agent.drivers.claude_queue : decodeClaudeQueueUser;
@@ -3627,7 +3626,7 @@ class App
 				members = merge.members;
 			}
 			identities.check(rowUuid, members, physicalLine);
-			if (!registered || (!members.length && !ClaudeCodeAgent.canonicalHistoryPromptUuid(row).length))
+			if (!registered || (!members.length && !promptUuid.length))
 			{
 				identities.record(rowUuid, members);
 				return true;
@@ -8113,6 +8112,70 @@ unittest
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
 		`{"type":"attachment","uuid":"attach-no-source","attachment":{"type":"queued_command"}}`]);
 	assert(td.nativeSubmissionCount == 0);
+}
+
+@("Claude tracker classifies each file or mirror row once with queue admission wired")
+unittest
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_store : loadTaskHistory;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto tracker = &fixture.app.jsonlTracker;
+	auto agent = fixture.app.agentsByName["claude"];
+	auto path = buildPath(tempDir(), "cydo-app-claude-single-classification.jsonl");
+	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"baseline"}}`;
+	enum canonical = "00000000-0000-0000-0000-000000000001";
+	enum mirrored = `{"type":"user","uuid":"` ~ canonical ~ `","message":{"content":"mirrored"}}`;
+	enum unread = `{"type":"user","uuid":"unread","message":{"content":"unread"}}`;
+	enum finalRow = `{"type":"user","uuid":"final","message":{"content":"final"}}`;
+	enum detachedRow = `{"type":"user","uuid":"detached","message":{"content":"detached"}}`;
+
+	string content = baseline ~ "\n\n";
+	write(path, content);
+	scope(exit) remove(path);
+	scope(exit) tracker.stopJsonlWatch(tid);
+	td.history.reset(watermarkFromPath(path));
+	td.history.load(maxBytes => loadTaskHistory(tid, path, null, maxBytes));
+	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path));
+
+	auto before = ClaudeCodeAgent.historyRowClassifications;
+	fixture.attachClaudeMirror(tid, path);
+	assert(ClaudeCodeAgent.historyRowClassifications - before == 1, "fresh attach");
+
+	td.reserveNativeSubmission(canonical, true, td.history.generation);
+	content ~= mirrored ~ "\n";
+	write(path, content);
+	before = ClaudeCodeAgent.historyRowClassifications;
+	tracker.ingestMirrorRows(tid, [mirrored]);
+	assert(ClaudeCodeAgent.historyRowClassifications - before == 1, "registered mirror row");
+	assert(td.nativeSubmission(canonical).tailState == SubmissionTailState.canonical);
+
+	tracker.invalidateLineage(tid);
+	content ~= unread ~ "\n";
+	write(path, content);
+	before = ClaudeCodeAgent.historyRowClassifications;
+	tracker.startJsonlWatch(tid);
+	assert(ClaudeCodeAgent.historyRowClassifications - before == 3, "same-generation reattach");
+
+	content ~= finalRow ~ "\n";
+	write(path, content);
+	before = ClaudeCodeAgent.historyRowClassifications;
+	tracker.finalReconcileJsonlIfPresent(tid);
+	assert(ClaudeCodeAgent.historyRowClassifications - before == 4, "exit with attached feed");
+
+	tracker.invalidateLineage(tid);
+	content ~= detachedRow ~ "\n";
+	write(path, content);
+	before = ClaudeCodeAgent.historyRowClassifications;
+	tracker.finalReconcileJsonlIfPresent(tid);
+	assert(ClaudeCodeAgent.historyRowClassifications - before == 5, "exit with detached feed");
 }
 
 @("Claude 2.1.330 queued_command mirror row absorbs the registered native submission")
