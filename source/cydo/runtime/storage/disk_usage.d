@@ -303,7 +303,6 @@ private enum STATX_BTIME = 0x0800;
 private enum STATX_TYPE = 0x0001;
 private enum STATX_INO = 0x0100;
 private enum STATX_SIZE = 0x0200;
-private extern(C) ulong gnu_dev_makedev(uint major, uint minor) nothrow @nogc;
 private extern(C) int statx(int dirfd, const(char)* path, int flags, uint mask,
 	Statx* info) nothrow @nogc;
 
@@ -323,7 +322,7 @@ private bool readSharedTmpEntry(string path, out Statx info)
 
 private SharedTmpEntryId sharedTmpEntryId(ref const Statx info)
 {
-	return SharedTmpEntryId(gnu_dev_makedev(info.devMajor, info.devMinor), info.inode,
+	return SharedTmpEntryId(makedev(info.devMajor, info.devMinor), info.inode,
 		info.birthTime.seconds, info.birthTime.nanoseconds);
 }
 
@@ -338,6 +337,19 @@ immutable(SharedTmpBaseline) snapshotSharedTmp(string sharedTmpDir)
 	}
 	// The snapshot owns the only reference to the assembled set.
 	return new immutable SharedTmpBaseline(cast(immutable) ids);
+}
+
+// Linux dev_t encoding shared by glibc and musl.
+private ulong makedev(uint major, uint minor) pure nothrow @nogc
+{
+	return ((cast(ulong) major & 0xfffff000) << 32) | ((major & 0xfff) << 8)
+		| ((cast(ulong) minor & 0xffffff00) << 12) | (minor & 0xff);
+}
+
+unittest
+{
+	assert(makedev(8, 1) == 0x0801);
+	assert(makedev(0x12345abc, 0x89abcdef) == 0x1234589abcdabcefUL);
 }
 
 private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entries,
