@@ -1913,32 +1913,23 @@ class App
 		});
 	}
 
-	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
-		MessageSource source, string browserNonce)
+	private void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
+		string textContent, string epTemplate, out ContentBlock[] messageToSend,
+		out string msgMeta)
 	{
-		auto td = &tasks[tid];
-		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-		auto epTemplate = taskTypeCatalog.getEntryPointsForProject(td.projectPath)
-			.byName(td.entryPoint).prompt_template;
-		auto typeDef = taskTypes.byName(td.taskType);
-		auto textContent = extractContentText(blocks);
-		auto messageToSend = blocks;
+		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+		messageToSend = blocks;
 		string sessionStartMsgSubject;
 		if (typeDef !is null)
 		{
 			import std.algorithm : filter;
 			import std.array : array;
-			string rendered;
-			auto preparation = preparePrompt({
-				rendered = renderPrompt(*typeDef, textContent,
-					taskTypeCatalog.promptSearchPath(td.projectPath),
-					taskPathResolver.outputPath(td), epTemplate);
-				rendered = prependTaskFraming(rendered,
-					taskSystemPromptForMessage(tid, typeDef),
-					loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
-			});
-			if (preparation.rejection !is null)
-				return resolve(preparation);
+			auto rendered = renderPrompt(*typeDef, textContent,
+				taskTypeCatalog.promptSearchPath(td.projectPath),
+				taskPathResolver.outputPath(td), epTemplate);
+			rendered = prependTaskFraming(rendered,
+				taskSystemPromptForMessage(td.tid, typeDef),
+				loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
 			auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
 			sessionStartMsgSubject = sessionStartSubject(sessionStartMsgName);
 			// Preserve image blocks alongside the rendered text prompt.
@@ -1947,13 +1938,28 @@ class App
 				KnownSystemMessageKind.sessionStart, rendered, sessionStartMsgSubject))
 				~ blocks.filter!(b => b.type == "image").array;
 		}
-		auto msgContent = blocks;
-		auto msgMeta = typeDef !is null
+		msgMeta = typeDef !is null
 			? systemMessageNormalizer.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.sessionStart,
 				sessionStartMsgSubject,
 				["task_description": textContent], "task_description")
 			: null;
+	}
+
+	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
+		MessageSource source, string browserNonce)
+	{
+		auto td = &tasks[tid];
+		auto epTemplate = taskTypeCatalog.getEntryPointsForProject(td.projectPath)
+			.byName(td.entryPoint).prompt_template;
+		auto textContent = extractContentText(blocks);
+		ContentBlock[] messageToSend;
+		string msgMeta;
+		auto preparation = preparePrompt({
+			renderSessionStartMessage(td, blocks, textContent, epTemplate, messageToSend, msgMeta);
+		});
+		if (preparation.rejection !is null)
+			return resolve(preparation);
 		void commitAcceptedInitialSubmission(TaskData* accepted)
 		{
 			if (accepted.description.length == 0)
@@ -1974,7 +1980,7 @@ class App
 		catch (WorktreePreparationFailure e)
 			return resolve(SubmissionOutcome(e));
 		return tasks[tid].processQueue.setGoal(ProcessState.Alive).then(() {
-			return sendTaskMessage(tid, messageToSend, msgContent, msgMeta,
+			return sendTaskMessage(tid, messageToSend, blocks, msgMeta,
 				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0);
 		}, (Exception e) => resolve(SubmissionOutcome(e)));
 	}
@@ -2327,46 +2333,23 @@ class App
 	{
 		auto textContent = extractContentText(blocks);
 
-		// Wrap first message in prompt template (e.g. conversation.md)
 		auto messageToSend = blocks;
 		string userMsgMeta;
 		if (initializesDescription)
 		{
-			auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-			if (typeDef !is null)
+			string entryPointTemplate;
+			if (td.entryPoint.length > 0)
 			{
-				import std.algorithm : filter;
-				import std.array : array;
-				string entryPointTemplate;
-				if (td.entryPoint.length > 0)
-				{
-					auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
-					if (ep !is null)
-						entryPointTemplate = ep.prompt_template;
-				}
-				string rendered;
-				auto preparation = preparePrompt({
-					rendered = renderPrompt(*typeDef, textContent, taskTypeCatalog.promptSearchPath(td.projectPath),
-						taskPathResolver.outputPath(td), entryPointTemplate);
-					rendered = prependTaskFraming(rendered,
-						taskSystemPromptForMessage(tid, typeDef),
-						loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
-				});
-				if (preparation.rejection !is null)
-					return resolve(preparation);
-				auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
-				auto sessionStartMsgSubject = sessionStartSubject(sessionStartMsgName);
-				// Preserve image blocks alongside the rendered text prompt.
-				messageToSend = ContentBlock("text", wrapKnownSystemMessage(
-					config.system_keyword,
-					KnownSystemMessageKind.sessionStart, rendered, sessionStartMsgSubject))
-					~ blocks.filter!(b => b.type == "image").array;
-				// Attach metadata so the frontend can render this as a collapsible system message.
-				userMsgMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
-					KnownSystemMessageKind.sessionStart,
-					sessionStartMsgSubject,
-					["task_description": textContent], "task_description");
+				auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
+				if (ep !is null)
+					entryPointTemplate = ep.prompt_template;
 			}
+			auto preparation = preparePrompt({
+				renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
+					messageToSend, userMsgMeta);
+			});
+			if (preparation.rejection !is null)
+				return resolve(preparation);
 		}
 		if (initializesDescription)
 			materializePendingTask(tid);
