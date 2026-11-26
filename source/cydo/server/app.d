@@ -8115,6 +8115,32 @@ unittest
 	assert(td.nativeSubmissionCount == 0);
 }
 
+@("Claude 2.1.330 queued_command mirror row absorbs the registered native submission")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	fixture.attachClaudeMirror(tid);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+
+	enum nativeUuid = "f96f6388-129f-4963-baed-e7e948ad324e";
+	enum prompt = `reply with "PROBE_QUEUED"`;
+	auto generation = td.history.generation;
+	td.reserveNativeSubmission(nativeUuid, true, generation, prompt);
+
+	// Verbatim Claude 2.1.330 transcript row 52.
+	enum row = `{"parentUuid":"289afce4-cadb-49fa-a850-205c12a295d7","isSidechain":false,"attachment":{"type":"queued_command","prompt":"reply with \"PROBE_QUEUED\"","source_uuid":"f96f6388-129f-4963-baed-e7e948ad324e","delivery_id":"70b68cc9-3df5-449a-855f-f7c6db97d313","commandMode":"prompt","timestamp":"2026-11-25T15:44:37.685Z"},"type":"attachment","uuid":"d2b2bf68-3899-49e2-ae1e-75e74e8688e0","timestamp":"2026-11-25T15:44:37.685Z","rendered":[{"content":"<system-reminder>\nThe user sent a new message while you were working:\nreply with \"PROBE_QUEUED\"\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>"}],"renderedRole":"system","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49282/v2-mirror-combined/project","sessionId":"55ce65d4-abd4-4034-ab9d-ba02aa758c14","version":"2.1.330","gitBranch":"HEAD"}`;
+	fixture.app.jsonlTracker.ingestMirrorRows(tid, [row]);
+
+	assert(td.nativeSubmission(nativeUuid).tailState == SubmissionTailState.absorbed);
+	// The tracker rejects a canonical identity it has already recorded as absorbed.
+	assertThrown!AssertError(fixture.app.jsonlTracker.noteQueueCanonicalIdentity(
+		tid, nativeUuid, generation));
+}
+
 @("Claude submission reconciliation is independent of mirror frame batching")
 unittest
 {
