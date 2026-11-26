@@ -1,0 +1,143 @@
+# Release setup (owner):
+# - Claim cydo and cydo-linux-x64. A one-time manual bootstrap publish
+#   may be needed to create the packages.
+# - Configure a GitHub Actions trusted publisher for each package with
+#   repository CyberShadow/CyDo, workflow release.yml, environment npm-publish.
+# - Protect the npm-publish environment with required reviewers and restrict
+#   deployments to release tags (v*).
+# - On a gated master commit, run git tag v0.0.$(git rev-list --count HEAD).
+#   Push that tag to the GitHub mirror.
+name: Release npm packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - name: Verify release tag
+        id: release
+        shell: bash
+        run: |
+          version=$(nix eval --raw .#cydo.version)
+          if [[ "$version" == unknown || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            printf 'Release tag %s does not match a versioned build (%s)\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo 'Release commit must be an ancestor of origin/master' >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke-test npm tarballs
+        run: nix build .#npmTarballs .#checks.x86_64-linux.npm-smoke
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-tarballs
+          path: |
+            result/*.tgz
+            result/SHA256SUMS
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    name: Smoke (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04 / Node 22.15.0
+            node: '22.15.0'
+          - name: Ubuntu 24.04 / Node 24
+            node: '24'
+          - name: Alpine 3.23
+            image: alpine:3.23
+          - name: Debian stable / Node 24
+            image: debian:stable-slim
+            node: '24'
+    steps:
+      - name: Install Alpine tools
+        if: matrix.image == 'alpine:3.23'
+        run: apk add --no-cache git nodejs npm
+      - name: Install Debian tools
+        if: matrix.image == 'debian:stable-slim'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: matrix.node
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarballs
+          path: npm-tarballs
+      - name: Verify and smoke-test npm tarballs
+        run: |
+          (cd npm-tarballs && sha256sum -c SHA256SUMS)
+          node packaging/npm/smoke.mjs npm-tarballs
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-24.04
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - run: npm install --global 'npm@^11.5.1'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarballs
+          path: npm-tarballs
+      - name: Verify and publish npm tarballs
+        working-directory: npm-tarballs
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          sha256sum -c SHA256SUMS
+
+          publish() {
+            local name=$1 tarball=$2 metadata local_integrity remote_integrity
+            if metadata=$(npm view "$name@$VERSION" version --json); then
+              if [[ -n "$metadata" ]]; then
+                remote_integrity=$(npm view "$name@$VERSION" dist.integrity)
+                local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+                if [[ "$remote_integrity" != "$local_integrity" ]]; then
+                  printf 'Integrity mismatch for %s@%s\n' "$name" "$VERSION" >&2
+                  return 1
+                fi
+                printf 'Already published with matching integrity: %s@%s\n' "$name" "$VERSION"
+                return
+              fi
+            elif ! jq -e '.error.code == "E404"' <<< "$metadata" >/dev/null; then
+              return 1
+            fi
+
+            npm publish "$tarball" --access public --provenance
+          }
+
+          publish cydo-linux-x64 "./cydo-linux-x64-$VERSION.tgz"
+          publish cydo "./cydo-$VERSION.tgz"
