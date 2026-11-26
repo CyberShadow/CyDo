@@ -126,3 +126,17 @@ export function TaskTypeIcon({
     />
   );
 }
+
+export function TaskIcon({
+  taskType,
+  taskTypes,
+  class: className,
+}: TaskTypeIconProps) {
+  return hasTaskTypeIcon(taskType, taskTypes) ? (
+    <TaskTypeIcon taskType={taskType} taskTypes={taskTypes} class={className} />
+  ) : (
+    <span
+      class={`task-type-icon task-type-icon-dot${className ? ` ${className}` : ""}`}
+    />
+  );
+}
