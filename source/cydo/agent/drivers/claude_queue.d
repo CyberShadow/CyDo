@@ -118,6 +118,40 @@ struct ClaudeQueueOutcome
 	int dequeueLine;
 }
 
+package(cydo) bool replayHistoryRowEligible(string row, bool inactive, bool duplicate)
+{
+	return row.length > 0 && !inactive && !duplicate;
+}
+
+package(cydo) struct ClaudeHistoryRowEligibility
+{
+	private bool[string] seen;
+
+	bool includes(string row, bool inactive) const
+	{
+		return replayHistoryRowEligible(row, inactive, (row in seen) !is null);
+	}
+
+	// Delivery still visits inactive rows. Only empty and byte-identical
+	// repeats of UUID-bearing rows are absent from its ordering scan.
+	bool includesDelivery(string row) const
+	{
+		return includes(row, false);
+	}
+
+	void rememberUuid(string row, string uuid)
+	{
+		if (uuid.length)
+			seen[row] = true;
+	}
+
+	void remember(string row, string rootUserUuid, string operation, string reason, string commandUuid)
+	{
+		rememberUuid(row, rootUserUuid.length ? rootUserUuid
+			: operation == "remove" && reason == "absorbed_mid_turn" ? commandUuid : null);
+	}
+}
+
 struct ClaudeQueueClassification
 {
 	ClaudeQueueOutcome[int] outcomes;
@@ -133,11 +167,11 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 {
 	string[] rows;
 	foreach (line; content.jsonlRows)
-		rows ~= cast(int) rows.length + 1 in inactiveLines ? null : line;
+		rows ~= line;
 
 	ClaudeQueueClassification result;
 	Entry[] enqueues;
-	auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows);
+	auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows, inactiveLines);
 	bool[] taken = new bool[enqueues.length];
 	bool[] resolved = new bool[claims.length];
 	if (!feasible(enqueues, taken, claims, resolved))
@@ -295,13 +329,13 @@ struct Claim
 }
 
 Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][int] merged,
-	out bool[int] duplicateRows)
+	out bool[int] duplicateRows, const bool[int] inactiveLines = null)
 {
 	Claim[] claims;
 	import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations;
 
 	ClaudeIdentityReservations identities;
-	bool[string] seenUuidRows;
+	ClaudeHistoryRowEligibility eligibility;
 	Run run;
 	int[string] firstEnqueue;
 	bool legacy = true;
@@ -325,15 +359,15 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 	foreach (index, line; rows)
 	{
 		auto lineNum = cast(int) index + 1;
-		if (line in seenUuidRows)
+		auto inactive = (lineNum in inactiveLines) !is null;
+		if (!eligibility.includes(line, inactive))
 		{
-			duplicateRows[lineNum] = true;
+			if (replayHistoryRowEligible(line, inactive, false))
+				duplicateRows[lineNum] = true;
 			continue;
 		}
 		auto row = Row.parse(line, lineNum, run.dequeues.length > 0);
-		if (row.uuid.length || (row.operation == "remove" && row.reason == "absorbed_mid_turn"
-			&& row.commandUuid.length))
-			seenUuidRows[line] = true;
+		eligibility.remember(line, row.uuid, row.operation, row.reason, row.commandUuid);
 		// Some bookkeeping rows omit the CLI version.
 		if (row.version_.length > 0)
 			legacy = versionBefore(row.version_, 2, 1, 250, lineNum);

@@ -19,7 +19,7 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundaryKind;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeQueueHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
-	classifyClaudeQueueRecords;
+	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, HistoryBoundary,
@@ -329,7 +329,8 @@ class HistoryEventPipeline
 
 			auto replay = ta.createHistoryReplay();
 			return loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
-				if (lineNum in inactiveLines || lineNum in queueClassification.duplicateRows)
+				if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
+					(lineNum in queueClassification.duplicateRows) !is null))
 					return [];
 				auto confirmations = queueConfirmations(queueClassification.outcomes,
 					queueOutcomeTargets, lineNum);
