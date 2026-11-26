@@ -1,5 +1,6 @@
 module cydo.agent.terminal;
 
+import core.stdc.config : c_long;
 import core.stdc.errno : EINVAL, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;
 import core.sys.posix.unistd : close, dup, setsid;
@@ -13,8 +14,31 @@ import ae.net.asockets : DisconnectType, FileConnection;
 import ae.sys.data : Data;
 import ae.sys.process : asyncWait;
 
-private extern(C) int pidfd_open(pid_t pid, uint flags) nothrow @nogc;
-private extern(C) int pidfd_send_signal(int fd, int sig, siginfo_t* info, uint flags) nothrow @nogc;
+private extern(C) c_long syscall(c_long number, ...) nothrow @nogc;
+
+version (X86_64)
+{
+	private enum __NR_pidfd_open = 434;
+	private enum __NR_pidfd_send_signal = 424;
+}
+else version (AArch64)
+{
+	private enum __NR_pidfd_open = 434;
+	private enum __NR_pidfd_send_signal = 424;
+}
+else
+	static assert(0, "Unsupported architecture for pidfd syscalls");
+
+private int pidfd_open(pid_t pid, uint flags) nothrow @nogc
+{
+	return cast(int) syscall(__NR_pidfd_open, pid, flags);
+}
+
+private int pidfd_send_signal(int fd, int sig, siginfo_t* info, uint flags) nothrow @nogc
+{
+	return cast(int) syscall(__NR_pidfd_send_signal, fd, sig, info, flags);
+}
+
 private enum PIDFD_SIGNAL_PROCESS_GROUP = 1u << 2;
 
 // Cleared for good once the kernel rejects PIDFD_SIGNAL_PROCESS_GROUP (added in
