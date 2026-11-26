@@ -3,9 +3,14 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { beforeAll, expect, it, vi } from "vitest";
 import * as treeSitter from "web-tree-sitter";
+import { renderHighlightedSource, tokenize } from "../highlight";
 import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
+import type { SourceNode } from "../lib/sourceTree";
 import { actStep, joinedRows } from "../test-support/preactAct";
+import { ThemeContext } from "../useTheme";
+import { SourceNodeView } from "./SourceNodeView";
+import { ToolCall } from "./ToolCall";
 import {
   changedColors,
   coloredPre,
@@ -20,6 +25,133 @@ import {
 beforeAll(configureInstalledBytesParser);
 beforeAll(warmHighlighter("bash", "python"));
 const run = joinedRows();
+
+function characterColors(node: Node, color = ""): string[] {
+  if (node instanceof HTMLElement) color = node.style.color || color;
+  if (node instanceof Text) return Array.from(node.data, () => color);
+  return Array.from(node.childNodes).flatMap((child) =>
+    characterColors(child, color),
+  );
+}
+
+const pythonBody = 'print("a")';
+const pythonHeredoc = `python3 - <<'PY'\n${pythonBody}\nPY`;
+const treeSelector = '[data-testid="source-tree-input"]';
+
+it.for([
+  { name: "Bash input", input: toolInput(pythonHeredoc, "dark") },
+  {
+    name: "a double-quoted code-mode command",
+    input: (
+      <ThemeContext.Provider value="dark">
+        <ToolCall
+          name="exec"
+          driver="codex"
+          toolUseId="tool-code-mode-python-heredoc"
+          input={{
+            input: `await tools.exec_command({cmd: ${JSON.stringify(pythonHeredoc)}});`,
+          }}
+        />
+      </ThemeContext.Provider>
+    ),
+  },
+])(
+  "renders one decoded, highlighted Python heredoc body in $name",
+  ({ input }, context) =>
+    run(context, async ({ root, poll }) => {
+      const tokens = await tokenize(pythonBody, "python", "github-dark");
+      expect(tokens).not.toBeNull();
+      await actStep(() => {
+        render(
+          <>
+            {input}
+            <pre data-testid="python-reference">
+              {renderHighlightedSource(pythonBody, tokens)}
+            </pre>
+          </>,
+          root,
+        );
+      });
+      const bodyBlocks = () =>
+        Array.from(
+          root.querySelectorAll(`${treeSelector} > pre.source-tree-block`),
+        ).filter((block) => block.textContent === pythonBody);
+      await poll({
+        description: "highlighted Python heredoc body",
+        ready: () =>
+          bodyBlocks().some((block) => characterColors(block).some(Boolean)),
+      });
+      const blocks = bodyBlocks();
+      expect(blocks).toHaveLength(1);
+      const body = blocks[0]!;
+      expect(body.textContent).toBe(pythonBody);
+      expect(
+        body.querySelector('[data-testid="source-projected-inline"]'),
+      ).toBeNull();
+      expect(characterColors(body)).toEqual(
+        characterColors(
+          root.querySelector('[data-testid="python-reference"]')!,
+        ),
+      );
+    }),
+);
+
+it("renders nested rich Markdown as a sibling between two code blocks", (context) =>
+  run(context, async ({ root }) => {
+    const markdown = "## Section\n\n- List item";
+    const prefix = 'note = """\n';
+    const suffix = '\n"""';
+    const start = prefix.length;
+    const end = start + markdown.length;
+    const text = prefix + markdown + suffix;
+    const tree: SourceNode = {
+      language: "bash",
+      text,
+      segments: [
+        {
+          kind: "embed",
+          span: { start: 0, end: text.length },
+          presentation: { kind: "rich" },
+          content: {
+            language: "python",
+            text,
+            segments: [
+              { kind: "text", span: { start: 0, end: start } },
+              {
+                kind: "embed",
+                span: { start, end },
+                presentation: { kind: "rich" },
+                content: {
+                  language: "markdown",
+                  text: markdown,
+                  segments: [
+                    { kind: "text", span: { start: 0, end: markdown.length } },
+                  ],
+                },
+              },
+              { kind: "text", span: { start: end, end: text.length } },
+            ],
+          },
+        },
+      ],
+    };
+
+    await actStep(() => {
+      render(<SourceNodeView root={tree} copyText={text} />, root);
+    });
+    const blocks = Array.from(
+      root.querySelectorAll(`${treeSelector} > .source-tree-block`),
+    );
+    expect(blocks.map((block) => block.tagName)).toEqual(["PRE", "DIV", "PRE"]);
+    const [before, rich, after] = blocks;
+    expect(before!.classList.contains("source-tree-block-start")).toBe(true);
+    expect(before!.textContent).toBe(prefix);
+    expect(rich!.classList.contains("source-tree-rich-block")).toBe(true);
+    expect(rich!.querySelector("h2")?.textContent).toBe("Section");
+    expect(rich!.querySelector("li")?.textContent).toBe("List item");
+    expect(after!.classList.contains("source-tree-block-end")).toBe(true);
+    expect(after!.textContent).toBe(suffix);
+  }));
 
 it("keeps recognized semantic and source-tree selectors through a theme rerender", (context) =>
   run(context, async ({ root, poll }) => {

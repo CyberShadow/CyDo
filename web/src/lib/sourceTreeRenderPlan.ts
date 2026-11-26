@@ -26,16 +26,18 @@ export type SourceRenderPiece =
       highlightSpan: SourceSpan;
       projection?: () => ProjectOffset;
     }
-  | {
+  | ({
       kind: "rich";
       id: string;
       text: string;
       sourceText: string;
       language: string;
-      mode: Exclude<SourceEmbedRenderMode, "inline">;
       document?: EmbedSegment["document"];
       sourceSpan: SourceSpan;
-    };
+    } & (
+      | { mode: "rich-code"; pieces: readonly SourceRenderPiece[] }
+      | { mode: "rich-markdown" | "rich-patch" }
+    ));
 
 function getRichRenderModeForLanguage(
   language: string,
@@ -140,16 +142,20 @@ function walkSourceRenderPieces(
     if (!sourceSpan) return false;
     const rawText = root.text.slice(sourceSpan.start, sourceSpan.end);
     if (!rawText) continue;
-    pieces.push({
-      kind: "rich",
+    const piece = {
+      kind: "rich" as const,
       id: segPath,
       text: segment.content.text,
       sourceText: rawText,
       language: segment.content.language,
-      mode,
       document: segment.document,
       sourceSpan,
-    });
+    };
+    pieces.push(
+      mode === "rich-code"
+        ? { ...piece, mode, pieces: buildSourceRenderPieces(segment.content) }
+        : { ...piece, mode },
+    );
   }
   return true;
 }

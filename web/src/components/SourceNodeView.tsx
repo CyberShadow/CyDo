@@ -22,16 +22,18 @@ import { SourceRenderedToggle } from "./file-preview/SourceRenderedToggle";
 
 type InlinePiece = Extract<SourceRenderPiece, { kind: "inline" }>;
 
-function useInlineHighlights(pieces: SourceRenderPiece[]) {
+function useInlineHighlights(blocks: RenderBlock[]) {
   const sources = useMemo(
     () => [
       ...new Set(
-        pieces.flatMap((piece) =>
-          piece.kind === "inline" ? [piece.highlightSource] : [],
+        blocks.flatMap((block) =>
+          block.kind === "inline"
+            ? block.pieces.map((piece) => piece.highlightSource)
+            : [],
         ),
       ),
     ],
-    [pieces],
+    [blocks],
   );
   const theme = useCurrentTheme() === "light" ? "github-light" : "github-dark";
   const [highlighted, setHighlighted] = useState<{
@@ -135,10 +137,6 @@ function SourceRichEmbedView({
   preClass: string;
   blockClass?: string;
 }) {
-  const tokens = useHighlight(
-    piece.mode === "rich-code" ? piece.text : null,
-    piece.mode === "rich-code" ? piece.language : null,
-  );
   const sourceTokens = useHighlight(
     piece.mode === "rich-markdown" ? piece.sourceText : null,
     piece.mode === "rich-markdown" ? "markdown" : null,
@@ -184,23 +182,17 @@ function SourceRichEmbedView({
     );
   }
 
-  if (piece.document) {
-    return (
-      <div class={`source-tree-rich-block${blockClassName}`}>
-        <FileContentPreview
-          filePath={piece.document.filePath}
-          content={piece.text}
-          sourceContent={piece.sourceText}
-          defaultSource={false}
-        />
-      </div>
-    );
-  }
-
+  if (!piece.document)
+    throw new Error("Rich code without a document must be expanded");
   return (
-    <pre class={`${preClass}${blockClassName}`}>
-      {renderHighlightedSource(piece.text, tokens)}
-    </pre>
+    <div class={`source-tree-rich-block${blockClassName}`}>
+      <FileContentPreview
+        filePath={piece.document.filePath}
+        content={piece.text}
+        sourceContent={piece.sourceText}
+        defaultSource={false}
+      />
+    </div>
   );
 }
 
@@ -218,14 +210,17 @@ type RichBlock = {
 
 type RenderBlock = InlineBlock | RichBlock;
 
-function toRenderBlocks(pieces: SourceRenderPiece[]): RenderBlock[] {
+function toRenderBlocks(
+  pieces: readonly SourceRenderPiece[],
+  prefix = "",
+): RenderBlock[] {
   const blocks: RenderBlock[] = [];
   let inline: Array<Extract<SourceRenderPiece, { kind: "inline" }>> = [];
   const flushInline = () => {
     if (inline.length === 0) return;
     blocks.push({
       kind: "inline",
-      id: inline[0]!.id,
+      id: prefix + inline[0]!.id,
       pieces: inline,
     });
     inline = [];
@@ -236,7 +231,13 @@ function toRenderBlocks(pieces: SourceRenderPiece[]): RenderBlock[] {
       continue;
     }
     flushInline();
-    blocks.push({ kind: "rich", id: piece.id, piece });
+    const id = prefix + piece.id;
+    if (piece.mode === "rich-code" && !piece.document) {
+      for (const block of toRenderBlocks(piece.pieces, id + "."))
+        blocks.push(block);
+    } else {
+      blocks.push({ kind: "rich", id, piece });
+    }
   }
   flushInline();
   return blocks;
@@ -258,9 +259,11 @@ export function SourceNodeView({
   copyText: string;
   preClass?: string;
 }) {
-  const pieces = useMemo(() => buildSourceRenderPieces(root), [root]);
-  const inlineHighlights = useInlineHighlights(pieces);
-  const blocks = toRenderBlocks(pieces);
+  const blocks = useMemo(
+    () => toRenderBlocks(buildSourceRenderPieces(root)),
+    [root],
+  );
+  const inlineHighlights = useInlineHighlights(blocks);
 
   return (
     <div

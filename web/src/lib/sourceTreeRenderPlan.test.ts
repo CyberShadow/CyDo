@@ -1,5 +1,5 @@
 import { beforeAll, describe, it, expect } from "vitest";
-import type { SourceNode } from "./sourceTree";
+import type { SourceNode, SourceSegment } from "./sourceTree";
 import { loadParsedShellDocument } from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
@@ -11,6 +11,33 @@ import {
 
 function sourceTextOfPiece(piece: SourceRenderPiece): string {
   return piece.kind === "rich" ? piece.sourceText : piece.text;
+}
+
+function textNode(language: string, text: string): SourceNode {
+  return {
+    language,
+    text,
+    segments: [{ kind: "text", span: { start: 0, end: text.length } }],
+  };
+}
+
+function withEmbed(
+  language: string,
+  prefix: string,
+  raw: string,
+  suffix: string,
+  embed: Omit<Extract<SourceSegment, { kind: "embed" }>, "kind" | "span">,
+): SourceNode {
+  const end = prefix.length + raw.length;
+  return {
+    language,
+    text: prefix + raw + suffix,
+    segments: [
+      { kind: "text", span: { start: 0, end: prefix.length } },
+      { kind: "embed", span: { start: prefix.length, end }, ...embed },
+      { kind: "text", span: { start: end, end: end + suffix.length } },
+    ],
+  };
 }
 
 beforeAll(() => {
@@ -67,30 +94,24 @@ describe("source tree render plan", () => {
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(root.text);
   });
 
-  it("carries the document into a rich render piece for a mid-line embed", () => {
-    const text = "<svg></svg>";
-    const prefix = "const svg = `";
-    const suffix = "`;";
-    const end = prefix.length + text.length;
-    const root: SourceNode = {
-      language: "javascript",
-      text: prefix + text + suffix,
-      segments: [
-        { kind: "text", span: { start: 0, end: prefix.length } },
-        {
-          kind: "embed",
-          span: { start: prefix.length, end },
-          presentation: { kind: "rich" },
-          document: { filePath: "x.svg" },
-          content: {
-            language: "xml",
-            text,
-            segments: [{ kind: "text", span: { start: 0, end: text.length } }],
-          },
-        },
-        { kind: "text", span: { start: end, end: end + suffix.length } },
-      ],
-    };
+  it("keeps the document and its preview text in a rich render piece", () => {
+    const text = "<svg>\t</svg>";
+    const raw = JSON.stringify(text).slice(1, -1);
+    const prefix = 'const svg = "';
+    const suffix = '";';
+    const root = withEmbed("javascript", prefix, raw, suffix, {
+      presentation: { kind: "rich" },
+      document: { filePath: "x.svg" },
+      content: textNode("xml", text),
+      projection: {
+        points: [
+          { child: 0, parent: 0 },
+          { child: 5, parent: 5 },
+          { child: 6, parent: 7 },
+          { child: text.length, parent: raw.length },
+        ],
+      },
+    });
 
     expect(buildSourceRenderPieces(root)).toMatchObject([
       { kind: "inline", text: prefix },
@@ -98,10 +119,132 @@ describe("source tree render plan", () => {
         kind: "rich",
         mode: "rich-code",
         text,
+        sourceText: raw,
         document: { filePath: "x.svg" },
       },
       { kind: "inline", text: suffix },
     ]);
+  });
+
+  it("projects an escaped inline embed in rich-code content coordinates", () => {
+    const decoded = textNode("markdown", "\n");
+    const content = withEmbed("python", 'note = "', String.raw`\n`, '"', {
+      content: decoded,
+      presentation: { kind: "inline" },
+      projection: {
+        points: [
+          { child: 0, parent: 0 },
+          { child: 1, parent: 2 },
+        ],
+      },
+    });
+    const root = withEmbed("bash", "python3 - <<'PY'\n", content.text, "\nPY", {
+      content,
+      presentation: { kind: "rich" },
+    });
+
+    expect(buildSourceRenderPieces(root)[1]).toMatchObject({
+      mode: "rich-code",
+      pieces: [
+        { kind: "inline", text: 'note = "', sourceSpan: { start: 0, end: 8 } },
+        {
+          kind: "inline",
+          language: "markdown",
+          text: String.raw`\n`,
+          sourceSpan: { start: 8, end: 10 },
+          highlightSource: decoded,
+          highlightSpan: { start: 0, end: 1 },
+          projectedInline: true,
+          projection: expect.any(Function) as unknown,
+        },
+        { kind: "inline", text: '"', sourceSpan: { start: 10, end: 11 } },
+      ],
+    });
+  });
+
+  it("keeps nested Markdown source spelling in the enclosing rich-code content", () => {
+    const markdown = textNode("markdown", "# Title\ttext");
+    const raw = String.raw`# Title\ttext`;
+    const prefix = 'note = """\n';
+    const suffix = '\n"""';
+    const content = withEmbed("python", prefix, raw, suffix, {
+      content: markdown,
+      presentation: { kind: "rich" },
+      projection: {
+        points: [
+          { child: 0, parent: 0 },
+          { child: 7, parent: 7 },
+          { child: 8, parent: 9 },
+          { child: markdown.text.length, parent: raw.length },
+        ],
+      },
+    });
+    const root = withEmbed("bash", "python3 - <<'PY'\n", content.text, "\nPY", {
+      content,
+      presentation: { kind: "rich" },
+    });
+
+    expect(buildSourceRenderPieces(root)[1]).toMatchObject({
+      mode: "rich-code",
+      pieces: [
+        { kind: "inline", text: prefix },
+        {
+          kind: "rich",
+          mode: "rich-markdown",
+          text: markdown.text,
+          sourceText: raw,
+          sourceSpan: { start: prefix.length, end: prefix.length + raw.length },
+        },
+        { kind: "inline", text: suffix },
+      ],
+    });
+  });
+
+  it("starts a new rendering root at each rich-code depth", () => {
+    const markdown = textNode("markdown", "# Title");
+    const python = withEmbed("python", 'note = """\n', markdown.text, '\n"""', {
+      content: markdown,
+      presentation: { kind: "rich" },
+    });
+    const javascript = withEmbed(
+      "javascript",
+      "const script = `",
+      python.text,
+      "`;",
+      {
+        content: python,
+        presentation: { kind: "rich" },
+      },
+    );
+    const root = withEmbed("bash", "cat <<'JS'\n", javascript.text, "\nJS", {
+      content: javascript,
+      presentation: { kind: "rich" },
+    });
+
+    expect(buildSourceRenderPieces(root)[1]).toMatchObject({
+      mode: "rich-code",
+      language: "javascript",
+      sourceText: javascript.text,
+      pieces: [
+        { kind: "inline", text: "const script = `" },
+        {
+          mode: "rich-code",
+          language: "python",
+          sourceText: python.text,
+          sourceSpan: { start: 16, end: 16 + python.text.length },
+          pieces: [
+            { kind: "inline", text: 'note = """\n' },
+            {
+              mode: "rich-markdown",
+              sourceText: markdown.text,
+              sourceSpan: { start: 11, end: 11 + markdown.text.length },
+            },
+            { kind: "inline", text: '\n"""' },
+          ],
+        },
+        { kind: "inline", text: "`;" },
+      ],
+    });
   });
 
   it("classifies heredoc body as rich markdown in safe heredoc context", async () => {
