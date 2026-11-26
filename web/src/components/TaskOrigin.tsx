@@ -1,14 +1,10 @@
-import type { CreatedByLink } from "../createdByLink";
+import { TaskLink } from "./TaskLink";
 
-export function TaskOrigin({ creator }: { creator: CreatedByLink }) {
+export function TaskOrigin({ creatorTid }: { creatorTid: number }) {
   return (
     <div class="task-origin">
-      <a href={creator.href}>
-        ↳{" "}
-        {creator.title
-          ? `Created by “${creator.title}”`
-          : `Created by task ${creator.tid}`}
-      </a>
+      <span class="banner-created-by-label">Created by</span>
+      <TaskLink layout="row" tid={creatorTid} testId="banner-created-by" />
     </div>
   );
 }

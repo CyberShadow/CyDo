@@ -43,7 +43,7 @@ test("CreateTask leaves a draft linked to its creator", async ({
       "This task description was written by another task " +
       `(\`tid\` ${creatorTid}) using mcp__cydo__CreateTask, not by the user.\n`,
   );
-  const provenance = page.locator(".task-origin:visible a");
+  const provenance = page.locator('[data-testid="banner-created-by"]:visible');
   await expect(provenance).toHaveAttribute("href", creatorHref);
   await provenance.click();
   await expect(creator).toHaveClass(/\bactive\b/);

@@ -67,6 +67,22 @@ function session(
   );
 }
 
+it("omits the creator label and chip when a session has no creator", () => {
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(
+    session({
+      historyLoaded: true,
+      messages: [{ id: "prompt", type: "user", content: [] }],
+    }),
+  );
+
+  const messages = root.querySelector(".message-list")!;
+  expect(messages.textContent).not.toContain("Created by");
+  expect(
+    messages.querySelector('[data-testid="banner-created-by"]'),
+  ).toBeNull();
+});
+
 it("keeps raw inspection but hides history mutations on import offers", () => {
   const state: Partial<TaskState> = {
     historyLoaded: true,

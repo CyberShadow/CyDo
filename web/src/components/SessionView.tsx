@@ -1,7 +1,6 @@
 import { normalizeFilePath } from "../lib/localFileLinks";
 import { isInteractiveTarget } from "../utils";
 import { LocalFileContext } from "./LocalFileContext";
-import type { CreatedByLink } from "../createdByLink";
 import { memo } from "preact/compat";
 import {
   useRef,
@@ -87,7 +86,7 @@ interface Props {
   agentDisplayName?: string;
   exportMode?: boolean;
   subtaskEnd?: SubtaskEnd;
-  createdBy?: CreatedByLink;
+  createdByTid?: number;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
 }
@@ -126,7 +125,7 @@ function SessionViewInner({
   agentDisplayName,
   exportMode,
   subtaskEnd,
-  createdBy,
+  createdByTid,
   heicConversion,
   getHeicConversion,
 }: Props) {
@@ -498,7 +497,7 @@ function SessionViewInner({
       ) : (
         <MessageList
           taskTid={tid}
-          createdBy={createdBy}
+          createdByTid={createdByTid}
           messages={task.messages}
           replacementEvents={task.replacementEvents}
           historyOperations={task.historyOperations}
@@ -632,7 +631,7 @@ interface DraftSessionViewProps {
   onToggleSidebar: () => void;
   hasGlobalAttention?: boolean;
   imageStore?: ControlledImageStore;
-  createdBy?: CreatedByLink;
+  createdByTid?: number;
 }
 
 export function DraftSessionView({
@@ -650,7 +649,7 @@ export function DraftSessionView({
   onToggleSidebar,
   hasGlobalAttention,
   imageStore,
-  createdBy,
+  createdByTid,
 }: DraftSessionViewProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const insertTextRef = useRef<((text: string) => void) | null>(null);
@@ -754,7 +753,9 @@ export function DraftSessionView({
       />
       <div class="welcome-prompt">
         <div class="session-empty-inner">
-          {createdBy && <TaskOrigin creator={createdBy} />}
+          {createdByTid !== undefined && (
+            <TaskOrigin creatorTid={createdByTid} />
+          )}
           <div class="welcome-page-header">
             <LogoBanner />
           </div>

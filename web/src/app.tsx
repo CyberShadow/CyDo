@@ -25,7 +25,6 @@ import { SearchPopup } from "./components/SearchPopup";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Toast } from "./components/Toast";
 import { NoticeBar } from "./components/NoticeBar";
-import { createdByLink } from "./createdByLink";
 import { subtaskResultParent } from "./subtaskResultParent";
 import {
   createControlledImageStore,
@@ -536,14 +535,12 @@ function AppContent() {
                       heicConversion={heicConversion}
                       getHeicConversion={getHeicConversion}
                       draftView={draftView}
-                      createdBy={createdByLink(
+                      createdByTid={
                         draftView.kind === "resolved" &&
-                          draftView.remoteTid !== null
-                          ? getByTid(draftView.remoteTid)
-                          : undefined,
-                        getByTid,
-                        getTaskHref,
-                      )}
+                        draftView.remoteTid !== null
+                          ? getByTid(draftView.remoteTid)?.creatorTid
+                          : undefined
+                      }
                       connected={connected}
                       tasksLoading={tasksLoading}
                       entryPoints={entryPoints}
@@ -613,7 +610,7 @@ function AppContent() {
                           heicConversion={heicConversion}
                           getHeicConversion={getHeicConversion}
                           task={task}
-                          createdBy={createdByLink(task, getByTid, getTaskHref)}
+                          createdByTid={task.creatorTid}
                           connected={connected}
                           tasksLoading={tasksLoading}
                           isActive={isActive}
