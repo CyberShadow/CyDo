@@ -195,7 +195,25 @@ export function shellFlowDocument(
   document: ParsedShellDocument,
 ): FlowDocument | SourceTreeRejection {
   assertValidParsedShellDocument(document);
-  return sourceTreeRejection(document) ?? analyzeShellDocument(document);
+  const rejection = sourceTreeRejection(document);
+  if (rejection !== null) return rejection;
+
+  const flow = analyzeShellDocument(document);
+  const pending = [flow];
+  while (pending.length > 0) {
+    for (const source of pending.pop()!.sources) {
+      if (source.child !== null) {
+        pending.push(source.child);
+      } else if (
+        source.sinks.some(
+          (sink) => sink.kind === "program" && sink.language === "bash",
+        )
+      ) {
+        throw new Error("Accepted Bash program source lacks a parsed child");
+      }
+    }
+  }
+  return flow;
 }
 
 export function buildShellSourceTree(
