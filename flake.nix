@@ -1328,6 +1328,27 @@ EOF
               touch $out
             '';
           };
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          npm-smoke = pkgs.runCommand "cydo-npm-smoke" {
+            nativeBuildInputs = [ pkgs.nodejs_22 pkgs.bubblewrap pkgs.python3 pkgs.binutils ];
+          } ''
+            # npm and npx execute the portable launcher through /usr/bin/env.
+            # The Nix sandbox supplies /bin/sh but has no /usr/bin/env.
+            cydo=$(bwrap --die-with-parent --tmpfs / \
+              --ro-bind /nix/store /nix/store --ro-bind /bin/sh /bin/sh \
+              --ro-bind ${pkgs.coreutils}/bin/env /usr/bin/env \
+              --bind "$PWD" "$PWD" --proc /proc --dev /dev --tmpfs /tmp \
+              --chdir "$PWD" "$(command -v node)" \
+              ${./packaging/npm}/smoke.mjs --jail ${self.packages.${system}.npmTarballs})
+            readelf -lW "$cydo" > program-headers
+            if grep -q INTERP program-headers; then
+              echo "Installed CyDo has an ELF interpreter" >&2
+              exit 1
+            fi
+            readelf -dW "$cydo" | grep -F 'There is no dynamic section'
+            python3 ${./tests/sandbox-init.py} "$cydo"
+            touch "$out"
+          '';
         } // testChecks)
       );
 
