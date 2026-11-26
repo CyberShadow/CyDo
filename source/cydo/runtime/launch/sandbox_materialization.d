@@ -132,29 +132,6 @@ string taskTmpAgentPath(string sharedTmpPath, int tid, bool isolateFilesystem)
 	return taskTmpHostPath(isolateFilesystem ? "/tmp" : sharedTmpPath, tid);
 }
 
-/// Return path to a guaranteed-empty directory for ro-bind mounts.
-package(cydo.runtime.launch) string emptyDirPath()
-{
-	auto path = buildPath(runtimeDir(), "empty-dir");
-
-	// If it exists as a file, remove it
-	if (exists(path) && !isDir(path))
-		remove(path);
-
-	if (!exists(path))
-		mkdirRecurse(path);
-
-	// Ensure empty (in case leftover from previous run)
-	foreach (entry; dirEntries(path, SpanMode.shallow))
-	{
-		if (isDir(entry.name))
-			rmdirRecurse(entry.name);
-		else
-			remove(entry.name);
-	}
-	return path;
-}
-
 /// Return path to a guaranteed-empty file for ro-bind mounts.
 package(cydo.runtime.launch) string emptyFilePath()
 {

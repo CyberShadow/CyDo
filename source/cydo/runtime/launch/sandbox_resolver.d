@@ -303,8 +303,8 @@ private bool isExposedByHostMount(const PlannedSandboxMount[] mounts, string loc
 		case PathMode.always_rw:
 			return true;
 		case PathMode.tmpfs:
-			return false;
 		case PathMode.empty_dir:
+			return false;
 		case PathMode.empty_file:
 			throw new Exception(format("sandbox symlink %s cannot be recreated "
 				~ "inside %s mount %s (origins %s)", location, topmost.mode,
@@ -881,11 +881,14 @@ unittest
 		== PathMode.tmpfs);
 	assert(maskedPlan.symlinks == [hopSymlink, tasksSymlink]);
 
-	// A symlink under an empty_dir mask cannot be recreated.
+	// An empty_dir also recreates symlinks before being remounted read-only.
 	SandboxPaths emptied;
 	emptied.set(wsRoot, PathMode.empty_dir, providerOrigin);
 	emptied.set(logicalTaskDir, PathMode.ro, taskOrigin);
-	assertThrown(planMounts(emptied, null, null));
+	auto emptiedPlan = planMounts(emptied, null, null);
+	assert(emptiedPlan.mounts[planMountIndex(emptiedPlan.mounts, wsRoot)].mode
+		== PathMode.empty_dir);
+	assert(emptiedPlan.symlinks == [hopSymlink, tasksSymlink]);
 
 	// Built-in symlinks merge with traversed ones and must agree on targets.
 	auto builtinSymlinkPlan = planMounts(uncoveredPaths, null, [hopSymlink]);

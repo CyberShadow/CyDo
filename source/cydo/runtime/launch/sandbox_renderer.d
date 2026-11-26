@@ -14,7 +14,7 @@ import ae.sys.file : realPath;
 
 import cydo.runtime.config : PathMode;
 import cydo.runtime.launch.sandbox_materialization : createGitConfigTempFile, createGroupTempFile,
-	createPasswdTempFile, cleanup, emptyDirPath, emptyFilePath;
+	createPasswdTempFile, cleanup, emptyFilePath;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,
 	isolatedChildHomeBaseline, resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxSymlink,
@@ -204,10 +204,8 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 
 		auto plan = planMounts(sandbox.paths, builtinMounts, builtinSymlinks);
 
-		// A tmpfs directory parent supports later child binds. The current
-		// read-only empty_dir lowering cannot create missing child mountpoints,
-		// and empty_file is a leaf. This is a representation limitation, not
-		// registry policy.
+		// An empty_dir is populated with child mounts before being made
+		// read-only. An empty_file remains a leaf.
 		foreach (entry; plan.mounts)
 		{
 			final switch (entry.mode)
@@ -220,10 +218,8 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 					args ~= ["--bind", entry.source, entry.destination];
 					break;
 				case PathMode.tmpfs:
-					args ~= ["--tmpfs", entry.destination];
-					break;
 				case PathMode.empty_dir:
-					args ~= ["--ro-bind", emptyDirPath(), entry.destination];
+					args ~= ["--tmpfs", entry.destination];
 					break;
 				case PathMode.empty_file:
 					args ~= ["--ro-bind", emptyFilePath(), entry.destination];
@@ -260,6 +256,10 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 			auto home = environment.get("HOME", "");
 			args ~= ["--ro-bind", gitTmp, buildPath(home, ".config/git/config")];
 		}
+
+		foreach_reverse (entry; plan.mounts)
+			if (entry.mode == PathMode.empty_dir)
+				args ~= ["--remount-ro", entry.destination];
 	}
 	else
 	{
@@ -1344,13 +1344,15 @@ unittest
 	assert(args.canFind(["--bind", rwPath, rwPath]));
 	assert(args.canFind(["--bind", alwaysRwPath, alwaysRwPath]));
 	assert(args.canFind(["--tmpfs", tmpfsPath]));
-	assert(args.canFind(["--ro-bind", emptyDirPath(), emptyDirPath_]));
+	assert(args.canFind(["--tmpfs", emptyDirPath_]));
+	assert(args.canFind(["--remount-ro", emptyDirPath_]));
 	assert(args.canFind(["--ro-bind", emptyFilePath(), emptyFilePath_]));
 	assert(repeatedArgs.canFind(["--ro-bind", roPath, roPath]));
 	assert(repeatedArgs.canFind(["--bind", rwPath, rwPath]));
 	assert(repeatedArgs.canFind(["--bind", alwaysRwPath, alwaysRwPath]));
 	assert(repeatedArgs.canFind(["--tmpfs", tmpfsPath]));
-	assert(repeatedArgs.canFind(["--ro-bind", emptyDirPath(), emptyDirPath_]));
+	assert(repeatedArgs.canFind(["--tmpfs", emptyDirPath_]));
+	assert(repeatedArgs.canFind(["--remount-ro", emptyDirPath_]));
 	assert(repeatedArgs.canFind(["--ro-bind", emptyFilePath(), emptyFilePath_]));
 
 	auto logicalAfter = sandbox.paths.snapshot;
@@ -1641,4 +1643,48 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	assert(bwrapSandbox.tempFiles.length == 0);
 	assert(error !is null);
 	assert(error.msg.canFind("systemd-run") && error.msg.canFind("memory limits"), error.msg);
+}
+
+unittest // An empty_dir can contain child binds while its own filesystem is read-only.
+{
+	import std.file : rmdirRecurse, symlink, tempDir, write;
+	import std.process : execute;
+	import std.uuid : randomUUID;
+
+	if (environment.get("CYDO_TEST_SKIP_BWRAP", "") != "")
+		return;
+	auto root = buildPath(tempDir(), "cydo-empty-" ~ randomUUID().toString());
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	auto previousHome = environment.get("HOME");
+	environment["HOME"] = root;
+	scope (exit)
+	{
+		if (previousHome is null)
+			environment.remove("HOME");
+		else
+			environment["HOME"] = previousHome;
+	}
+	auto child = buildPath(root, "child");
+	write(child, "child contents");
+	auto link = buildPath(root, "linked");
+	symlink("child", link);
+	write(buildPath(root, "hidden"), "host contents");
+
+	ResolvedSandbox sandbox;
+	sandbox.isolate_filesystem = true;
+	sandbox.gitName = "Empty directory test";
+	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, root, "empty_dir test");
+	sandbox.paths.set(root, PathMode.empty_dir, origin);
+	sandbox.paths.require(link, PathAccess.ro, origin);
+	auto args = buildCommandPrefix(sandbox, "");
+	scope (exit) cleanup(sandbox);
+	auto result = execute(args ~ ["/bin/sh", "-ec",
+		`test "$(ls -A "$1" | sort)" = "$(printf '.config\nchild\nlinked')" &&
+		test "$(readlink "$1/linked")" = child &&
+		test "$(cat "$1/linked")" = "child contents" &&
+		grep -q 'name = Empty directory test' "$1/.config/git/config" &&
+		! touch "$1/new"`,
+		"empty-dir-probe", root]);
+	assert(result.status == 0, result.output);
 }
