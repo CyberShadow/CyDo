@@ -133,10 +133,20 @@ unittest
 	assert(agent.driver == AgentDriver.claude);
 }
 
+private import core.sys.posix.termios : ECHO, TCSANOW, termios;
+
+version (CRuntime_Musl)
+{
+	// Druntime lacks these termios bindings for musl.
+	extern (C) private nothrow @nogc int tcgetattr(int, termios*);
+	extern (C) private nothrow @nogc int tcsetattr(int, int, const scope termios*);
+}
+else
+	private import core.sys.posix.termios : tcgetattr, tcsetattr;
+
 private struct PasswordPrompt
 {
 	import core.sys.posix.signal : SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM;
-	import core.sys.posix.termios : TCSANOW, tcsetattr, termios;
 	import core.sys.posix.unistd : STDIN_FILENO;
 
 	private enum terminatingSignals = [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGPIPE];
@@ -156,7 +166,6 @@ private struct PasswordPrompt
 	{
 		import core.sys.posix.signal : SA_RESETHAND, SIGTTOU, sigaction, sigaction_t,
 			sigaddset, sigemptyset;
-		import core.sys.posix.termios : ECHO, tcgetattr;
 		import std.exception : enforce, errnoEnforce;
 		import std.stdio : stdin;
 

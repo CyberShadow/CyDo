@@ -349,6 +349,10 @@ EOF
             dubBuildType = "release-debug";
           });
 
+          backendStaticMusl = import ./packaging/static-musl.nix {
+            inherit pkgs backendCommon;
+          };
+
           backendDebug = pkgs.buildDubPackage (backendCommon // {
             dubBuildType = "debug";
           });
@@ -689,6 +693,8 @@ EOF
         {
           inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli cydo cydoDebug cydoTest fake-bwrap screenshots;
           default = cydo;
+        } // lib.optionalAttrs (system == "x86_64-linux") {
+          inherit backendStaticMusl;
         });
 
       checks = forAllSystems (system:
