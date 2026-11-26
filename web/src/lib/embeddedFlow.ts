@@ -5,15 +5,17 @@ import {
   type FlowDocument,
   type FlowSource,
 } from "./contentFlow";
+import { analyzePythonScript } from "./pythonFlow";
 import {
   getCachedParsedShellDocument,
   loadParsedShellDocument,
   type ParseResult,
 } from "./shellParser";
 import { shellFlowDocument } from "./shellSourceTree";
+import { loadTreeSitterLanguage } from "./treeSitterRuntime";
 import { withTreeSitterTree } from "./treeSitterTree";
 
-export type EmbeddedLanguage = "bash" | "codex-code-mode";
+export type EmbeddedLanguage = "bash" | "codex-code-mode" | "python";
 
 type EmbeddedAnalyzer = {
   peek(text: string): FlowDocument | null | undefined;
@@ -101,12 +103,25 @@ function peekChildren(document: FlowDocument): FlowDocument | undefined {
 }
 
 const codeModeCache = new AsyncLruCache<FlowDocument>(8);
+const pythonCache = new AsyncLruCache<FlowDocument | null>(8);
 
 async function loadCodeModeCell(text: string): Promise<FlowDocument> {
   const document = await withTreeSitterTree("javascript", text, (root) =>
     analyzeCodeModeCell(root, text),
   );
   return attachChildren(document, pendingChildren(document));
+}
+
+async function loadPython(text: string): Promise<FlowDocument | null> {
+  const available = await loadTreeSitterLanguage("python").then(
+    () => true,
+    () => false,
+  );
+  return available
+    ? withTreeSitterTree("python", text, (root) =>
+        analyzePythonScript(root, text),
+      )
+    : null;
 }
 
 const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
@@ -135,6 +150,14 @@ const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
     },
     load(text) {
       return codeModeCache.load(text, () => loadCodeModeCell(text));
+    },
+  },
+  python: {
+    peek(text) {
+      return pythonCache.peek(text);
+    },
+    load(text) {
+      return pythonCache.load(text, () => loadPython(text));
     },
   },
 };

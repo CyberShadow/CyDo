@@ -515,6 +515,10 @@ test("semantic shell: wrapped python heredoc preserves wrapper syntax and conten
   await expect(semanticScript).toContainText("<<'PY'");
   await expect(semanticScript).toContainText("PY");
   await expect(semanticScript).toContainText('print("wrapped")');
+  const markdown = semanticScript.locator(
+    '[data-testid="source-projected-inline"][data-language="markdown"]',
+  );
+  await expect(markdown).toHaveText(String.raw`# T\n\n- a\n`);
   await expect(semanticScript).toContainText('"');
 });
 

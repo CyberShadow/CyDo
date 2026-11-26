@@ -67,6 +67,7 @@ type ExportNavigation = {
 
 type ExportAssets = {
   bash: readonly [ExportCdnFixture, ExportCdnFixture, ExportCdnFixture];
+  python: readonly [ExportCdnFixture, ExportCdnFixture, ExportCdnFixture];
   core: ExportCdnFixture;
   mermaid: Readonly<{ jsdelivr: ExportCdnFixture; unpkg: ExportCdnFixture }>;
   runtime: readonly [ExportCdnFixture, ExportCdnFixture, ExportCdnFixture];
@@ -219,12 +220,18 @@ function exportAssets(fixtures: ExportCdnFixtures): ExportAssets {
   );
   const runtimeFile = "files/web-tree-sitter/web-tree-sitter.wasm";
   const bashFile = "files/tree-sitter-bash/tree-sitter-bash.wasm";
+  const pythonFile = "files/tree-sitter-python/tree-sitter-python.wasm";
 
   return {
     bash: [
       fixtureForHost(fixtures, bashFile, JSDELIVR_HOST),
       fixtureForHost(fixtures, bashFile, UNPKG_HOST),
       fixtureForHost(fixtures, bashFile, ESM_HOST),
+    ],
+    python: [
+      fixtureForHost(fixtures, pythonFile, JSDELIVR_HOST),
+      fixtureForHost(fixtures, pythonFile, UNPKG_HOST),
+      fixtureForHost(fixtures, pythonFile, ESM_HOST),
     ],
     core: fixtureForHost(fixtures, coreFile, JSDELIVR_HOST),
     mermaid: {
@@ -498,6 +505,7 @@ test(
         expect.arrayContaining([
           assets.runtime[0].url,
           assets.bash[0].url,
+          assets.python[0].url,
           assets.core.url,
         ]),
       );
@@ -568,11 +576,13 @@ test(
         assets.runtime.slice(0, 2),
       );
       expectCandidateAttempts(navigation.routeState, assets.bash.slice(0, 2));
+      expectCandidateAttempts(navigation.routeState, assets.python.slice(0, 2));
       const primaryUrls = [
         assets.shiki.jsdelivr.url,
         assets.mermaid.jsdelivr.url,
         assets.runtime[0].url,
         assets.bash[0].url,
+        assets.python[0].url,
       ];
       const jsdelivrRequests = navigation.routeState.requests.filter(
         (url) => new URL(url).hostname === JSDELIVR_HOST,
@@ -602,6 +612,9 @@ test(
       expect(actionFor(navigation.routeState, assets.bash[1].url).action).toBe(
         "fulfill",
       );
+      expect(actionFor(navigation.routeState, assets.python[1].url).action).toBe(
+        "fulfill",
+      );
       await expectOnlyDiagnostics(
         navigation.diagnostics,
         primaryUrls.map(() => expectedBlockedResource),
@@ -622,10 +635,12 @@ test(
       const fixtures = readExportCdnFixtures();
       const assets = exportAssets(fixtures);
       const urlActions = Object.fromEntries(
-        [...assets.runtime, ...assets.bash].map((candidate, index) => [
-          candidate.url,
-          index % 3 === 2 ? "fulfill" : "abort",
-        ]),
+        [...assets.runtime, ...assets.bash, ...assets.python].map(
+          (candidate, index) => [
+            candidate.url,
+            index % 3 === 2 ? "fulfill" : "abort",
+          ],
+        ),
       ) as Record<string, "abort" | "fulfill">;
       const navigation = await navigateExport(page, outputPath, {
         defaultAction: "abort",
@@ -640,11 +655,12 @@ test(
       expectNoUnknownHttps(navigation.routeState);
       expectCandidateAttempts(navigation.routeState, assets.runtime);
       expectCandidateAttempts(navigation.routeState, assets.bash);
+      expectCandidateAttempts(navigation.routeState, assets.python);
       const esmRequests = navigation.routeState.requests.filter(
         (url) => new URL(url).hostname === ESM_HOST,
       );
       expect(esmRequests.slice().sort()).toEqual(
-        [assets.runtime[2].url, assets.bash[2].url].sort(),
+        [assets.runtime[2].url, assets.bash[2].url, assets.python[2].url].sort(),
       );
       expect(
         navigation.routeState.requests.filter(

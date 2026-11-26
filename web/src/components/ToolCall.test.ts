@@ -12,6 +12,7 @@ import { h } from "preact";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
+import { analyzeEmbedded } from "../lib/embeddedFlow";
 import {
   parseShellSemantic,
   type ShellSemanticResult,
@@ -472,7 +473,7 @@ describe("codex/fileChange path copy buttons", () => {
 });
 
 async function renderShellInput(command: string): Promise<string> {
-  await loadParsedShellDocument(command);
+  await analyzeEmbedded("bash", command);
   return renderToString(
     h(ToolCall, {
       name: "commandExecution",
@@ -1407,7 +1408,7 @@ describe("ToolCall asynchronous shell source tree", () => {
     for (const [command, selector] of cases) {
       const root = roots.create();
       await act(async () => {
-        await loadParsedShellDocument(command);
+        await analyzeEmbedded("bash", command);
         mountedShellInput(root, command);
         expect(
           root.querySelector(`[data-testid="${selector}"]`),
@@ -1431,7 +1432,7 @@ describe("ToolCall asynchronous shell source tree", () => {
 
     const root = roots.create();
     await act(async () => {
-      await loadParsedShellDocument(command);
+      await analyzeEmbedded("bash", command);
       roots.render(
         h(ToolCall, {
           name: "Bash",
@@ -1456,7 +1457,7 @@ describe("ToolCall asynchronous shell source tree", () => {
       'python3 -c "print(\\"first\\")\r\nprint(\\"second\\")\nprint(\\\r\\"third\\")"';
     const root = roots.create();
     await act(async () => {
-      await loadParsedShellDocument(command);
+      await analyzeEmbedded("bash", command);
       mountedShellInput(root, command);
     });
     expect(

@@ -4,9 +4,12 @@ import { act } from "preact/test-utils";
 import { beforeAll, expect, it, vi } from "vitest";
 import * as treeSitter from "web-tree-sitter";
 import { renderHighlightedSource, tokenize } from "../highlight";
+import { buildFlowSourceTree } from "../lib/contentFlow";
+import { analyzeEmbedded } from "../lib/embeddedFlow";
 import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
 import type { SourceNode } from "../lib/sourceTree";
+import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
 import { actStep, joinedRows } from "../test-support/preactAct";
 import { ThemeContext } from "../useTheme";
 import { SourceNodeView } from "./SourceNodeView";
@@ -18,6 +21,11 @@ import {
   directPreColors,
   expectHighlightedPre,
   processLike,
+  pythonMarkdown,
+  pythonNoteHeredoc,
+  pythonNoteScript,
+  pythonPrefix,
+  pythonSuffix,
   toolInput,
   warmHighlighter,
 } from "./ToolCall.shellSourceTree.fixture";
@@ -95,6 +103,239 @@ it.for([
       );
     }),
 );
+
+it("renders a Python note in place and copies the original Bash command", (context) =>
+  run(context, async ({ root, poll }) => {
+    const command = pythonNoteHeredoc(pythonNoteScript);
+    const [pythonTokens, markdownTokens] = await Promise.all([
+      tokenize(pythonNoteScript, "python", "github-dark"),
+      tokenize(pythonMarkdown, "markdown", "github-dark"),
+    ]);
+    expect(pythonTokens).not.toBeNull();
+    expect(markdownTokens).not.toBeNull();
+
+    await actStep(() => {
+      render(
+        <>
+          {toolInput(command, "dark")}
+          <pre id="note-python-reference">
+            {renderHighlightedSource(pythonNoteScript, pythonTokens)}
+          </pre>
+          <pre id="note-markdown-reference">
+            {renderHighlightedSource(pythonMarkdown, markdownTokens)}
+          </pre>
+        </>,
+        root,
+      );
+    });
+
+    const rich = `${treeSelector} > .source-tree-rich-block`;
+    await poll({
+      description: "the Python heredoc source tree",
+      ready: () => !!root.querySelector(treeSelector),
+    });
+    const blocks = Array.from(
+      root.querySelectorAll(`${treeSelector} > .source-tree-block`),
+    );
+    expect(blocks.map((block) => block.tagName)).toEqual([
+      "PRE",
+      "PRE",
+      "DIV",
+      "PRE",
+      "PRE",
+    ]);
+    const [header, before, note, after, terminator] = blocks;
+    expect(header!.textContent).toBe("python3 - <<'EOF'\n");
+    expect(before!.textContent).toBe(pythonPrefix);
+    expect(after!.textContent).toBe(pythonSuffix);
+    expect(terminator!.textContent).toBe("\nEOF");
+    expect(note!.matches(".source-tree-rich-block")).toBe(true);
+    expect(note!.querySelector(".text-content h2")?.textContent).toBe(
+      "Section",
+    );
+    expect(
+      Array.from(
+        note!.querySelectorAll(".text-content li"),
+        (li) => li.textContent,
+      ),
+    ).toEqual(["List item 1"]);
+
+    const markdownSpans = root.querySelectorAll(
+      `${treeSelector} span[data-testid="source-projected-inline"][data-language="markdown"]`,
+    );
+    expect(markdownSpans).toHaveLength(1);
+    expect(after!.contains(markdownSpans[0]!)).toBe(true);
+    expect(markdownSpans[0]!.textContent).toBe("\\n");
+
+    await poll(
+      coloredPre(
+        root,
+        `${treeSelector} > pre.source-tree-block:nth-of-type(2)`,
+      ),
+      coloredPre(
+        root,
+        `${treeSelector} > pre.source-tree-block:nth-of-type(3)`,
+      ),
+    );
+    expect(
+      new Set(characterColors(before!).filter(Boolean)).size,
+    ).toBeGreaterThan(1);
+    expect(
+      new Set(characterColors(after!).filter(Boolean)).size,
+    ).toBeGreaterThan(1);
+
+    const search = '"## Section"';
+    const searchStart = pythonSuffix.indexOf(search);
+    const referenceStart = pythonNoteScript.indexOf(search);
+    expect(
+      characterColors(after!).slice(searchStart, searchStart + search.length),
+    ).toEqual(
+      characterColors(root.querySelector("#note-python-reference")!).slice(
+        referenceStart,
+        referenceStart + search.length,
+      ),
+    );
+
+    await actStep(() => {
+      note!
+        .querySelector<HTMLButtonElement>('button[title="Show source"]')!
+        .click();
+    });
+    const source = `${rich} pre`;
+    await poll(coloredPre(root, source));
+    const raw = root.querySelector(source)!;
+    expect(raw.textContent).toBe(pythonMarkdown);
+    expect(characterColors(raw)).toEqual(
+      characterColors(root.querySelector("#note-markdown-reference")!),
+    );
+    expect(before!.textContent + raw.textContent + after!.textContent).toBe(
+      pythonNoteScript,
+    );
+
+    const writeText = vi
+      .fn<(text: string) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await actStep(() => {
+        root
+          .querySelector<HTMLButtonElement>(
+            `${treeSelector} > button[title="Copy to clipboard"]`,
+          )!
+          .click();
+      });
+      expect(writeText.mock.calls).toEqual([[command]]);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  }));
+
+it("renders decoded Markdown escapes and shows their raw Python spelling", (context) =>
+  run(context, async ({ root, poll }) => {
+    const raw = '# T\n\n- a\\tb \\"q\\"\n';
+    const script = `note = """\n${raw}"""\nopen("note.md", "w").write(note)`;
+    const rich = `${treeSelector} > .source-tree-rich-block`;
+    await actStep(() => {
+      render(toolInput(pythonNoteHeredoc(script), "dark"), root);
+    });
+    await poll({
+      description: "the Python heredoc source tree",
+      ready: () => !!root.querySelector(treeSelector),
+    });
+    expect(root.querySelector(`${rich} .text-content li`)?.textContent).toBe(
+      'a b "q"',
+    );
+    const document = (await analyzeEmbedded(
+      "bash",
+      pythonNoteHeredoc(script),
+    ))!;
+    const richPieces = buildSourceRenderPieces(
+      buildFlowSourceTree(document),
+    ).flatMap((piece) =>
+      piece.kind === "rich" && piece.mode === "rich-code" ? piece.pieces : [],
+    );
+    expect(
+      richPieces.find(
+        (piece) => piece.kind === "rich" && piece.mode === "rich-markdown",
+      )?.text,
+    ).toBe('# T\n\n- a\tb "q"\n');
+
+    await actStep(() => {
+      root
+        .querySelector<HTMLButtonElement>(
+          `${rich} button[title="Show source"]`,
+        )!
+        .click();
+    });
+    expect(root.querySelector(`${rich} pre`)?.textContent).toBe(raw);
+  }));
+
+it("suppresses a Markdown source that Python also prints to redirected stdout", (context) =>
+  run(context, async ({ root, poll }) => {
+    const script = [
+      's = """',
+      "## Redirected",
+      '"""',
+      'open("a.md", "w").write(s)',
+      'open("control.md", "w").write("""',
+      "## Control",
+      '""")',
+      "print(s)",
+    ].join("\n");
+    const command = `python3 - > b.py <<'EOF'\n${script}\nEOF`;
+    await actStep(() => {
+      render(toolInput(command, "dark"), root);
+    });
+    await poll({
+      description: "the rendered Markdown control",
+      ready: () =>
+        root.querySelector(`${treeSelector} h2`)?.textContent === "Control",
+    });
+    expect(
+      Array.from(
+        root.querySelectorAll(`${treeSelector} h2`),
+        (heading) => heading.textContent,
+      ),
+    ).toEqual(["Control"]);
+  }));
+
+it("keeps a note written to an untyped file in Python colors", (context) =>
+  run(context, async ({ root, poll }) => {
+    const script = pythonNoteScript.replace("plan.md", "notes.txt");
+    const tokens = await tokenize(script, "python", "github-dark");
+    expect(tokens).not.toBeNull();
+    await actStep(() => {
+      render(
+        <>
+          {toolInput(pythonNoteHeredoc(script), "dark")}
+          <pre id="untyped-python-reference">
+            {renderHighlightedSource(script, tokens)}
+          </pre>
+        </>,
+        root,
+      );
+    });
+    const body = `${treeSelector} > pre.source-tree-block:nth-of-type(2)`;
+    await poll(coloredPre(root, body));
+    expect(
+      root.querySelector(`${treeSelector} .source-tree-rich-block`),
+    ).toBeNull();
+    expect(
+      root.querySelector(
+        `${treeSelector} [data-testid="source-projected-inline"]`,
+      ),
+    ).toBeNull();
+    const block = root.querySelector(body)!;
+    expect(block.textContent).toBe(script);
+    expect(characterColors(block)).toEqual(
+      characterColors(root.querySelector("#untyped-python-reference")!),
+    );
+  }));
 
 it("renders nested rich Markdown as a sibling between two code blocks", (context) =>
   run(context, async ({ root }) => {
@@ -194,7 +435,10 @@ it("keeps recognized semantic and source-tree selectors through a theme rerender
         root,
         '[data-testid="source-tree-input"] pre.write-content',
       );
-      expect(parse).toHaveBeenCalledTimes(1);
+      expect(parse.mock.calls.map(([text]) => text)).toEqual([
+        command,
+        "print(1)",
+      ]);
 
       void act(() => {
         render(toolInput(command, "light"), root);
@@ -223,7 +467,10 @@ it("keeps recognized semantic and source-tree selectors through a theme rerender
       expect(
         root.querySelector('[data-testid="source-tree-input"]'),
       ).not.toBeNull();
-      expect(parse).toHaveBeenCalledTimes(1);
+      expect(parse.mock.calls.map(([text]) => text)).toEqual([
+        command,
+        "print(1)",
+      ]);
 
       await actStep();
       expect(unhandled).toEqual([]);

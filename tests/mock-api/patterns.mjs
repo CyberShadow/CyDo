@@ -716,7 +716,7 @@ export function matchPattern(userText) {
     return {
       type: "shell",
       command:
-        '/run/current-system/sw/bin/zsh -lc "python - <<\'PY\'\nprint(\\"wrapped\\")\nPY"',
+        '/run/current-system/sw/bin/zsh -lc "python - <<\'PY\'\nprint(\\"wrapped\\")\nfrom pathlib import Path\ndef _unused():\n    Path(\\"x.md\\").write_text(\\"# T\\n\\n- a\\n\\")\nPY"',
     };
 
   if (/semantic shell mixed quoted wrapper heredoc/i.test(userText))

@@ -5,49 +5,167 @@ import {
   getCachedEmbeddedAnalysis,
   pendingProgramSources,
 } from "./embeddedFlow";
+import { buildFlowSourceTree } from "./contentFlow";
 import * as shellParser from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
+import * as treeSitterTree from "./treeSitterTree";
 
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
 });
 
-const pythonScript = `note = """
-# Release notes
-
-The build is ready.
-"""
-open("notes.md", "w").write(note)`;
+const markdown = "## Section\n\n- List item 1\n";
+const pythonScript = `p = 'plan.md'; s = open(p).read()
+note = """
+${markdown}"""
+i = s.index("## Section")
+s = s[:i] + note.lstrip("\\n") + "\\n" + s[i:]
+open(p, 'w').write(s)`;
 const pythonHeredoc = `python3 - <<'EOF'\n${pythonScript}\nEOF`;
-
-it.each([
-  ["Claude Bash heredoc", pythonHeredoc],
-  ["Python -c argument", `python3 -c '${pythonScript}'`],
-  [
-    "heredoc inside a zsh wrapper",
-    `/run/current-system/sw/bin/zsh -lc "${pythonHeredoc.replaceAll('"', '\\"')}"`,
-  ],
-])("finds the pending Python program in a %s", async (_route, command) => {
-  const analysis = await analyzeEmbedded("bash", command);
-  expect(analysis).not.toBeNull();
-  expect([...pendingProgramSources(analysis!)]).toMatchObject([
-    {
-      language: "python",
-      source: { value: { text: pythonScript }, child: null },
-    },
-  ]);
+const pythonSource = {
+  value: { text: pythonScript },
+  child: {
+    language: "python",
+    text: pythonScript,
+    sources: [
+      {
+        layout: "block",
+        value: { text: markdown },
+        sinks: [{ kind: "file-fragment", path: "plan.md" }],
+      },
+      {
+        layout: "inline",
+        value: { text: "\n" },
+        sinks: [{ kind: "file-fragment", path: "plan.md" }],
+      },
+    ],
+  },
+};
+const bashSource = (command: string) => ({
+  value: { text: command },
+  child: { language: "bash", sources: [pythonSource] },
 });
 
-it("finds the pending Python program inside a Codex cell's Bash child", async () => {
+it.each([
+  ["Claude Bash heredoc", pythonHeredoc, pythonSource],
+  [
+    "Python -c argument",
+    `python3 -c '${pythonScript.replaceAll("'", "'\\''")}'`,
+    pythonSource,
+  ],
+  [
+    "heredoc inside a zsh wrapper",
+    `/run/current-system/sw/bin/zsh -lc "${pythonHeredoc
+      .replaceAll("\\", "\\\\")
+      .replaceAll('"', '\\"')}"`,
+    bashSource(pythonHeredoc),
+  ],
+] as const)(
+  "attaches Python analysis in a %s",
+  async (_route, command, source) => {
+    await expect(analyzeEmbedded("bash", command)).resolves.toMatchObject({
+      sources: [source],
+    });
+  },
+);
+
+it("attaches Python analysis inside a Codex cell's Bash child", async () => {
   const cell = `tools.exec_command({cmd: ${JSON.stringify(pythonHeredoc)}})`;
-  const analysis = await analyzeEmbedded("codex-code-mode", cell);
-  expect(analysis).not.toBeNull();
-  expect([...pendingProgramSources(analysis!)]).toMatchObject([
+  await expect(analyzeEmbedded("codex-code-mode", cell)).resolves.toMatchObject(
     {
-      language: "python",
-      source: { value: { text: pythonScript }, child: null },
+      sources: [bashSource(pythonHeredoc)],
     },
-  ]);
+  );
+});
+
+it("keeps a plain Python leaf when only the Python grammar fails", async () => {
+  vi.resetModules();
+  const { configureTreeSitterAssets } = await import("./treeSitterRuntime");
+  const { analyzeEmbedded } = await import("./embeddedFlow");
+  const loadLanguage = vi.fn<typeof installedTreeSitterBytes.loadLanguage>(
+    (grammar) =>
+      grammar === "python"
+        ? Promise.reject(new Error("Python grammar unavailable"))
+        : installedTreeSitterBytes.loadLanguage(grammar),
+  );
+  configureTreeSitterAssets({ ...installedTreeSitterBytes, loadLanguage });
+
+  const analysis = await analyzeEmbedded("bash", pythonHeredoc);
+  expect(loadLanguage.mock.calls).toEqual([["bash"], ["python"]]);
+  expect(analysis).toMatchObject({
+    language: "bash",
+    sources: [{ value: { text: pythonScript }, child: null }],
+  });
+  expect(buildFlowSourceTree(analysis!).segments).toContainEqual(
+    expect.objectContaining({
+      kind: "embed",
+      content: {
+        language: "python",
+        text: pythonScript,
+        segments: [
+          { kind: "text", span: { start: 0, end: pythonScript.length } },
+        ],
+      },
+    }),
+  );
+});
+
+it("renders exception-group scripts as a plain Python leaf", async () => {
+  const script = `handle = open("notes.md", "w")
+try:
+    raise ExceptionGroup("group", [ValueError(), TypeError()])
+except* ValueError:
+    handle = open("main.rs", "w")
+except* TypeError:
+    handle.write("witness fragment")
+handle.close()`;
+  const analysis = await analyzeEmbedded(
+    "bash",
+    `python3 - <<'PY'\n${script}\nPY`,
+  );
+  expect(analysis?.sources[0]?.child).toEqual({
+    language: "python",
+    text: script,
+    sources: [],
+  });
+  expect(buildFlowSourceTree(analysis!).segments).toContainEqual(
+    expect.objectContaining({
+      kind: "embed",
+      content: {
+        language: "python",
+        text: script,
+        segments: [{ kind: "text", span: { start: 0, end: script.length } }],
+      },
+    }),
+  );
+});
+
+it("peeks at the cached Python child without parsing it again", async () => {
+  const script = 'open("cache.md", "w").write("# Cached")';
+  const command = `python3 - <<'PY'\n${script}\nPY`;
+  const parse = vi.spyOn(treeSitterTree, "withTreeSitterTree");
+  try {
+    await shellParser.loadParsedShellDocument(command);
+    expect(getCachedEmbeddedAnalysis("python", script)).toBeUndefined();
+    expect(getCachedEmbeddedAnalysis("bash", command)).toBeUndefined();
+
+    const analysis = await analyzeEmbedded("bash", command);
+    const python = getCachedEmbeddedAnalysis("python", script);
+    expect(python).toMatchObject({
+      language: "python",
+      text: script,
+      sources: [{ value: { text: "# Cached" } }],
+    });
+    expect(analysis?.sources[0]?.child).toBe(python);
+    expect(getCachedEmbeddedAnalysis("bash", command)?.sources[0]?.child).toBe(
+      python,
+    );
+    expect(
+      parse.mock.calls.filter(([grammar]) => grammar === "python"),
+    ).toEqual([["python", script, expect.any(Function)]]);
+  } finally {
+    parse.mockRestore();
+  }
 });
 
 it("excludes a heredoc written to a shell file from pending programs", async () => {

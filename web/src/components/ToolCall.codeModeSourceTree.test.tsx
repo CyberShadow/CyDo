@@ -13,6 +13,9 @@ import {
   deferred,
   directPreColors,
   expectHighlightedPre,
+  pythonMarkdown,
+  pythonNoteHeredoc,
+  pythonNoteScript,
 } from "./ToolCall.shellSourceTree.fixture";
 
 const run = joinedRows();
@@ -58,6 +61,37 @@ beforeAll(async () => {
     tokenize(body, "markdown"),
   ]);
 });
+
+it("renders a Python Markdown note through an escaped exec_command string", (context) =>
+  run(context, async ({ root, poll }) => {
+    const cell = makeCell(JSON.stringify(pythonNoteHeredoc(pythonNoteScript)));
+    const preview = `${tree} > ${rich} .text-content`;
+    await actStep(() => {
+      render(toolInput(cell), root);
+    });
+    await poll({
+      description: "the code-mode source tree",
+      ready: () => !!root.querySelector(tree),
+    });
+    expect(root.querySelector(`${preview} h2`)?.textContent).toBe("Section");
+    expect(
+      Array.from(
+        root.querySelectorAll(`${preview} li`),
+        (li) => li.textContent,
+      ),
+    ).toEqual(["List item 1"]);
+
+    await actStep(() => {
+      root
+        .querySelector<HTMLButtonElement>(
+          `${tree} > ${rich} button[title="Show source"]`,
+        )!
+        .click();
+    });
+    expect(root.querySelector(`${tree} > ${rich} pre`)?.textContent).toBe(
+      pythonMarkdown,
+    );
+  }));
 
 it.for([
   ["template", templateCell, body],

@@ -407,3 +407,17 @@ export async function semanticInitFailure({ root, poll, signal }: JoinedRow) {
     processLike.off("unhandledRejection", listener);
   }
 }
+
+export const pythonMarkdown = "## Section\n\n- List item 1\n";
+export const pythonPrefix = `p = 'plan.md'; s = open(p).read()
+note = """
+`;
+export const pythonSuffix = `"""
+i = s.index("## Section")
+s = s[:i] + note.lstrip("\\n") + "\\n" + s[i:]
+open(p, 'w').write(s)`;
+export const pythonNoteScript = pythonPrefix + pythonMarkdown + pythonSuffix;
+
+export function pythonNoteHeredoc(script: string) {
+  return `python3 - <<'EOF'\n${script}\nEOF`;
+}
