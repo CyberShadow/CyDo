@@ -1,3 +1,4 @@
+import { useTaskLinks } from "./TaskLink";
 import { parseCreatedTaskResult } from "../cydoToolResults";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
@@ -237,7 +238,6 @@ interface Props {
   children?: ComponentChildren;
   onViewFile?: (filePath: string) => void;
   enrichment?: ItemEnrichment;
-  getTaskHref?: (id: string) => string;
 }
 
 function getToolCallFilePaths(
@@ -818,7 +818,6 @@ function formatTaskGetResult(
 function formatTaskSpecsInput(
   tasks: Array<Record<string, unknown>>,
   spawnedTids?: ReadonlyMap<number, number>,
-  getTaskHref?: (id: string) => string,
 ): h.JSX.Element {
   return (
     <div class="tool-input-formatted">
@@ -836,9 +835,7 @@ function formatTaskSpecsInput(
                 {taskType && <span class="tool-subtitle-tag">{taskType}</span>}
                 {description && <span class="field-value"> {description}</span>}
               </div>
-              {childTid != null && getTaskHref && (
-                <OpenTaskLink href={getTaskHref(String(childTid))} />
-              )}
+              {childTid != null && <OpenTaskLink tid={childTid} />}
             </div>
             {prompt && <Markdown text={prompt} />}
           </div>
@@ -2019,7 +2016,6 @@ function formatInput(
   input: Record<string, unknown>,
   result?: ToolResult,
   spawnedTids?: ReadonlyMap<number, number>,
-  getTaskHref?: (id: string) => string,
 ): h.JSX.Element {
   if (
     toolIs(name, driver, toolServer, "codex/fileChange") &&
@@ -2184,7 +2180,6 @@ function formatInput(
     return formatTaskSpecsInput(
       input.tasks as Array<Record<string, unknown>>,
       spawnedTids,
-      getTaskHref,
     );
   }
   if (toolIs(name, driver, toolServer, "cydo:Handoff")) {
@@ -2637,14 +2632,19 @@ const askToolNames = new Set([
 ]);
 
 function OpenTaskLink({
-  href,
+  tid,
   testId = "cydo-task-spec-open",
 }: {
-  href: string;
+  tid: number;
   testId?: string;
 }) {
+  const { getTaskHref } = useTaskLinks();
   return (
-    <a class="cydo-task-spec-open" data-testid={testId} href={href}>
+    <a
+      class="cydo-task-spec-open"
+      data-testid={testId}
+      href={getTaskHref(String(tid))}
+    >
       Open task →
     </a>
   );
@@ -2683,7 +2683,6 @@ export const ToolCall = memo(
     children,
     onViewFile,
     enrichment,
-    getTaskHref,
   }: Props) {
     // Collapse pending AskUserQuestion input — the interactive form shows the same content
     const qKey = qualifiedToolKey(name, toolServer, driver);
@@ -3066,15 +3065,12 @@ export const ToolCall = memo(
           )}
           <span class="tool-name">{name}</span>
           {subtitle}
-          {targetTid !== undefined && getTaskHref && (
-            <OpenTaskLink
-              href={getTaskHref(String(targetTid))}
-              testId="cydo-call-target-open"
-            />
+          {targetTid !== undefined && (
+            <OpenTaskLink tid={targetTid} testId="cydo-call-target-open" />
           )}
-          {createdTask && getTaskHref && (
+          {createdTask && (
             <OpenTaskLink
-              href={getTaskHref(String(createdTask.tid))}
+              tid={createdTask.tid}
               testId="cydo-create-task-open"
             />
           )}
@@ -3116,7 +3112,6 @@ export const ToolCall = memo(
             input,
             result,
             enrichment?.spawnedTids,
-            getTaskHref,
           )}
         {children}
         {result && hasResultContent && (
@@ -3208,13 +3203,9 @@ export const ToolCall = memo(
                                   <span class="field-value"> {desc}</span>
                                 )}
                               </div>
-                              {tidVal != null &&
-                                Number.isFinite(tidVal) &&
-                                getTaskHref && (
-                                  <OpenTaskLink
-                                    href={getTaskHref(String(tidVal))}
-                                  />
-                                )}
+                              {tidVal != null && Number.isFinite(tidVal) && (
+                                <OpenTaskLink tid={tidVal} />
+                              )}
                             </div>
                             {Object.keys(rest).length > 0 &&
                               Object.entries(rest).map(([k, v]) => (
@@ -3308,7 +3299,6 @@ export const ToolCall = memo(
     prev.input === next.input &&
     prev.result === next.result &&
     prev.enrichment === next.enrichment &&
-    prev.getTaskHref === next.getTaskHref &&
     prev.nativeTask === next.nativeTask &&
     prev.permission === next.permission &&
     prev.streaming === next.streaming &&

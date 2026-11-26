@@ -143,7 +143,6 @@ interface Props {
   sessionId?: number | null;
   semanticSelectors?: boolean;
   itemEnrichments?: Map<string, ItemEnrichment>;
-  getTaskHref?: (id: string) => string;
 }
 
 const denierHeadlines: Record<ItemDenier, string> = {
@@ -198,7 +197,6 @@ export const AssistantMessage = memo(
     sessionId,
     semanticSelectors = true,
     itemEnrichments,
-    getTaskHref,
   }: Props) {
     const devMode = useDevMode();
     const isStreaming = message.streaming === true;
@@ -376,7 +374,6 @@ export const AssistantMessage = memo(
                     enrichment={itemEnrichments?.get(
                       itemBlockKey(message.id, block.itemId),
                     )}
-                    getTaskHref={getTaskHref}
                   >
                     {block.denial !== undefined && (
                       <ToolDenial
@@ -432,7 +429,6 @@ export const AssistantMessage = memo(
                                   sessionId={sessionId}
                                   semanticSelectors={false}
                                   itemEnrichments={itemEnrichments}
-                                  getTaskHref={getTaskHref}
                                 />
                               </NestedMessageWrapper>
                             );
@@ -520,7 +516,6 @@ export const AssistantMessage = memo(
     shallowArrayEqual(prev.resolvedBlocks, next.resolvedBlocks) &&
     prev.childrenByParent === next.childrenByParent &&
     prev.itemEnrichments === next.itemEnrichments &&
-    prev.getTaskHref === next.getTaskHref &&
     prev.resolvedBlocksByMsg === next.resolvedBlocksByMsg &&
     prev.onViewFile === next.onViewFile &&
     prev.onApproveRetry === next.onApproveRetry &&

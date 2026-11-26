@@ -2,11 +2,12 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "../test-support/waitFor";
-import { render } from "preact";
+import { render, type ComponentProps } from "preact";
 import { ownedRoots } from "../test-support/preactAct";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import { MessageList } from "./MessageList";
+import { withTaskLinks } from "../test-support/taskLinks";
 import { DevModeContext } from "../devMode";
 import {
   makeTaskState,
@@ -108,6 +109,10 @@ it("opens undo beside the matching message and closes it on a second click", asy
   expect(selectedButton.getAttribute("aria-expanded")).toBe("false");
 });
 
+function MessageListWithTaskLinks(props: ComponentProps<typeof MessageList>) {
+  return withTaskLinks(<MessageList {...props} />);
+}
+
 describe("MessageList history editing", () => {
   it.each([{ edit_message: true }, { edit_raw_event: true }])(
     "gates edit controls independently for %j",
@@ -120,7 +125,7 @@ describe("MessageList history editing", () => {
       try {
         await act(() => {
           render(
-            <MessageList
+            <MessageListWithTaskLinks
               taskTid={1}
               messages={[
                 {
@@ -191,7 +196,7 @@ describe("MessageList parse-error rendering", () => {
       uuid: "user-uuid",
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[message]}
         replacementEvents={new Map()}
@@ -214,7 +219,7 @@ describe("MessageList parse-error rendering", () => {
 
   it("renders nested multipart users as the same sequence of child boxes", () => {
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[
           {
@@ -279,7 +284,7 @@ describe("MessageList parse-error rendering", () => {
       ],
     ]);
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[user]}
         replacementEvents={replacementEvents}
@@ -307,7 +312,7 @@ describe("MessageList parse-error rendering", () => {
     );
     expect(html).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
     const noIdentity = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[user]}
         replacementEvents={new Map()}
@@ -329,7 +334,7 @@ describe("MessageList parse-error rendering", () => {
     };
     const render = (checkpointUuid?: string) =>
       renderToString(
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[assistant]}
           replacementEvents={
@@ -389,7 +394,7 @@ describe("MessageList parse-error rendering", () => {
     };
     const render = (checkpoint_uuid?: string) =>
       renderToString(
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[message]}
           replacementEvents={
@@ -458,7 +463,7 @@ describe("MessageList parse-error rendering", () => {
       undo: { first_user?: "jsonl" };
     }) =>
       renderToString(
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[message]}
           replacementEvents={replacementEvents}
@@ -520,7 +525,7 @@ describe("MessageList parse-error rendering", () => {
       });
       const root = document.createElement("div");
       root.innerHTML = renderToString(
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={messages}
           replacementEvents={
@@ -576,7 +581,7 @@ describe("MessageList parse-error rendering", () => {
     );
     const root = document.createElement("div");
     root.innerHTML = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={messages}
         replacementEvents={replacementEvents}
@@ -605,7 +610,7 @@ describe("MessageList parse-error rendering", () => {
       pending: true,
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[message]}
         replacementEvents={
@@ -647,7 +652,7 @@ describe("MessageList parse-error rendering", () => {
       parentToolUseId: "tool",
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[nested]}
         replacementEvents={
@@ -689,7 +694,7 @@ describe("MessageList parse-error rendering", () => {
     };
 
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[parseError]}
         blocks={new Map()}
@@ -720,7 +725,7 @@ describe("MessageList parse-error rendering", () => {
 
     const normalHtml = renderToString(
       <DevModeContext.Provider value={false}>
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[parseError]}
           blocks={new Map()}
@@ -732,7 +737,7 @@ describe("MessageList parse-error rendering", () => {
     );
     const devHtml = renderToString(
       <DevModeContext.Provider value={true}>
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[parseError]}
           blocks={new Map()}
@@ -760,7 +765,7 @@ describe("MessageList metadata rendering", () => {
   it("omits metadata records entirely outside dev mode", () => {
     const html = renderToString(
       <DevModeContext.Provider value={false}>
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[metadata]}
           blocks={new Map()}
@@ -779,7 +784,7 @@ describe("MessageList metadata rendering", () => {
   it("renders metadata records with their source viewer in dev mode", () => {
     const html = renderToString(
       <DevModeContext.Provider value={true}>
-        <MessageList
+        <MessageListWithTaskLinks
           taskTid={1}
           messages={[metadata]}
           blocks={new Map()}
@@ -804,7 +809,7 @@ describe("MessageList task diagnostics", () => {
       body: "Try **again** shortly.",
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[
           {
@@ -866,7 +871,7 @@ describe("MessageList task diagnostics", () => {
     };
 
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[diagnostic]}
         blocks={new Map()}
@@ -901,7 +906,7 @@ describe("MessageList task diagnostics", () => {
       diagnostic: { severity: "warning", subject: "History is incomplete" },
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[diagnostic]}
         blocks={new Map()}
@@ -935,7 +940,7 @@ describe("MessageList task diagnostics", () => {
     };
 
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[framed]}
         blocks={new Map()}
@@ -967,7 +972,7 @@ describe("MessageList task diagnostics", () => {
     };
 
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[nudge]}
         blocks={new Map()}
@@ -990,7 +995,7 @@ describe("MessageList task diagnostics", () => {
       content: [{ type: "text", text: "hello there" }],
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[user]}
         blocks={new Map()}
@@ -1014,7 +1019,7 @@ describe("MessageList task diagnostics", () => {
       },
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[wrapped]}
         blocks={new Map()}
@@ -1039,7 +1044,7 @@ describe("MessageList task diagnostics", () => {
       ],
     };
     const html = renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[user]}
         blocks={new Map()}
@@ -1057,7 +1062,7 @@ describe("MessageList turn results", () => {
     resultData: Partial<NonNullable<DisplayMessage["resultData"]>>,
   ) {
     return renderToString(
-      <MessageList
+      <MessageListWithTaskLinks
         taskTid={1}
         messages={[
           {
@@ -1150,7 +1155,7 @@ describe("MessageList approval reconciliation", () => {
       const show = (state: TaskState) =>
         act(() => {
           render(
-            <MessageList
+            <MessageListWithTaskLinks
               taskTid={1}
               messages={state.messages}
               replacementEvents={state.replacementEvents}

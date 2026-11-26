@@ -64,7 +64,6 @@ interface Props {
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   onViewFile?: (filePath: string) => void;
   itemEnrichments?: Map<string, ItemEnrichment>;
-  getTaskHref?: (id: string) => string;
   subtaskEnd?: SubtaskEnd;
 }
 
@@ -589,7 +588,6 @@ const MessageView = memo(
     actionUuid,
     actionBoundary,
     itemEnrichments,
-    getTaskHref,
   }: {
     msg: DisplayMessage;
     tid: number;
@@ -612,7 +610,6 @@ const MessageView = memo(
       checkpointUuid?: string;
     };
     itemEnrichments?: Map<string, ItemEnrichment>;
-    getTaskHref?: (id: string) => string;
   }) {
     const devMode = useDevMode();
     const [showSource, setShowSource] = useState(false);
@@ -691,7 +688,6 @@ const MessageView = memo(
             onApproveRetry={onApproveRetry}
             sessionId={tid}
             itemEnrichments={itemEnrichments}
-            getTaskHref={getTaskHref}
           />
         );
         break;
@@ -945,8 +941,7 @@ const MessageView = memo(
     prev.actionBoundary?.checkpointUuid ===
       next.actionBoundary?.checkpointUuid &&
     prev.actionUuid === next.actionUuid &&
-    prev.itemEnrichments === next.itemEnrichments &&
-    prev.getTaskHref === next.getTaskHref,
+    prev.itemEnrichments === next.itemEnrichments,
 );
 
 /** A message the backend accepted that the agent has not yet consumed: its
@@ -1019,7 +1014,6 @@ export function MessageList({
   onEditRawEvent,
   onViewFile,
   itemEnrichments,
-  getTaskHref,
   subtaskEnd,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1291,7 +1285,6 @@ export function MessageList({
                     : undefined
                 }
                 itemEnrichments={itemEnrichments}
-                getTaskHref={getTaskHref}
               />
             );
           })}

@@ -1,4 +1,5 @@
-import { useCallback, useState } from "preact/hooks";
+import { TaskLinkContext } from "./components/TaskLink";
+import { useCallback, useMemo, useState } from "preact/hooks";
 import { useExportedTaskManager } from "./useExportedTaskManager";
 import { useTheme, ThemeContext } from "./useTheme";
 import { Sidebar } from "./components/Sidebar";
@@ -10,6 +11,7 @@ const noop = () => {
 
 export function ExportApp() {
   const {
+    tasks,
     activeTaskId,
     setActiveTaskId,
     sidebarTasks,
@@ -22,6 +24,10 @@ export function ExportApp() {
     getHeicConversion,
   } = useExportedTaskManager();
 
+  const taskLinks = useMemo(
+    () => ({ tasks, getTask: getByTid, getTaskHref, taskTypes: typeInfo }),
+    [tasks, getByTid, getTaskHref, typeInfo],
+  );
   const { theme, toggleTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -45,67 +51,68 @@ export function ExportApp() {
   }, []);
 
   return (
-    <ThemeContext.Provider value={theme}>
-      <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
-        {sidebarOpen && (
-          <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
-        )}
-        <Sidebar
-          tasks={sidebarTasks}
-          tasksLoading={false}
-          activeTaskId={activeTaskId}
-          attention={new Set()}
-          onSelectTask={handleSidebarSelect}
-          showBackButton={false}
-          getTaskHref={getTaskHref}
-          taskTypes={typeInfo}
-          visible={sidebarOpen}
-        />
-        {active ? (
-          <SessionView
-            heicConversion={heicConversion}
-            getHeicConversion={getHeicConversion}
-            task={active}
-            connected={false}
+    <TaskLinkContext.Provider value={taskLinks}>
+      <ThemeContext.Provider value={theme}>
+        <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
+          {sidebarOpen && (
+            <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
+          )}
+          <Sidebar
+            tasks={sidebarTasks}
             tasksLoading={false}
-            isActive={true}
-            onSend={noop}
-            onInterrupt={noop}
-            onStop={noop}
-            onCloseStdin={noop}
-            onResume={noop}
-            onFork={noop}
-            onUndo={noop}
-            onUndoConfirm={noop}
-            onUndoDismiss={noop}
-            onClearInputDraft={noop}
-            ordinaryDraftStore={ordinaryDraftStore}
-            onAskUserResponse={noop}
-            onPermissionPromptResponse={noop}
-            theme={theme}
-            onToggleTheme={toggleTheme}
-            onToggleSidebar={handleToggleSidebar}
-            exportMode={true}
+            activeTaskId={activeTaskId}
+            attention={new Set()}
+            onSelectTask={handleSidebarSelect}
+            showBackButton={false}
             getTaskHref={getTaskHref}
+            taskTypes={typeInfo}
+            visible={sidebarOpen}
           />
-        ) : (
-          <div class="session-empty">
-            <div class="session-empty-inner">
-              {exportLoadError ? (
-                <>
-                  <span>Failed to load exported task data</span>
-                  <details>
-                    <summary>Details</summary>
-                    <pre>{exportLoadError}</pre>
-                  </details>
-                </>
-              ) : (
-                <span>Select a task from the sidebar</span>
-              )}
+          {active ? (
+            <SessionView
+              heicConversion={heicConversion}
+              getHeicConversion={getHeicConversion}
+              task={active}
+              connected={false}
+              tasksLoading={false}
+              isActive={true}
+              onSend={noop}
+              onInterrupt={noop}
+              onStop={noop}
+              onCloseStdin={noop}
+              onResume={noop}
+              onFork={noop}
+              onUndo={noop}
+              onUndoConfirm={noop}
+              onUndoDismiss={noop}
+              onClearInputDraft={noop}
+              ordinaryDraftStore={ordinaryDraftStore}
+              onAskUserResponse={noop}
+              onPermissionPromptResponse={noop}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onToggleSidebar={handleToggleSidebar}
+              exportMode={true}
+            />
+          ) : (
+            <div class="session-empty">
+              <div class="session-empty-inner">
+                {exportLoadError ? (
+                  <>
+                    <span>Failed to load exported task data</span>
+                    <details>
+                      <summary>Details</summary>
+                      <pre>{exportLoadError}</pre>
+                    </details>
+                  </>
+                ) : (
+                  <span>Select a task from the sidebar</span>
+                )}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
-    </ThemeContext.Provider>
+          )}
+        </div>
+      </ThemeContext.Provider>
+    </TaskLinkContext.Provider>
   );
 }

@@ -86,7 +86,6 @@ interface Props {
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   agentDisplayName?: string;
   exportMode?: boolean;
-  getTaskHref?: (id: string) => string;
   subtaskEnd?: SubtaskEnd;
   createdBy?: CreatedByLink;
   heicConversion: HeicConversionStatus;
@@ -126,7 +125,6 @@ function SessionViewInner({
   onEditRawEvent,
   agentDisplayName,
   exportMode,
-  getTaskHref,
   subtaskEnd,
   createdBy,
   heicConversion,
@@ -529,7 +527,6 @@ function SessionViewInner({
           }
           onViewFile={openFileViewer}
           itemEnrichments={task.itemEnrichments}
-          getTaskHref={getTaskHref}
           subtaskEnd={subtaskEnd}
         />
       )}

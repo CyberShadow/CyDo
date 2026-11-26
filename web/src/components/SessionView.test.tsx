@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cloneElement } from "preact";
+import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
 import { ownedRoots } from "../test-support/preactAct";
+import { withTaskLinks } from "../test-support/taskLinks";
 import { describe, expect, it, vi } from "vitest";
 import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
@@ -29,8 +30,12 @@ import { SessionView } from "./SessionView";
 
 const roots = ownedRoots();
 
-function session(state: Partial<TaskState> = {}, exportMode = false) {
-  return (
+function session(
+  state: Partial<TaskState> = {},
+  exportMode = false,
+  addToast?: ComponentProps<typeof SessionView>["addToast"],
+) {
+  return withTaskLinks(
     <SessionView
       heicConversion={{ available: false }}
       getHeicConversion={() => ({ available: false })}
@@ -39,6 +44,7 @@ function session(state: Partial<TaskState> = {}, exportMode = false) {
       tasksLoading={false}
       isActive={true}
       exportMode={exportMode}
+      addToast={addToast}
       onSend={() => {}}
       onInterrupt={() => {}}
       onStop={() => {}}
@@ -57,7 +63,7 @@ function session(state: Partial<TaskState> = {}, exportMode = false) {
       theme="dark"
       onToggleTheme={() => {}}
       onToggleSidebar={() => {}}
-    />
+    />,
   );
 }
 
@@ -451,8 +457,8 @@ it.each([
     const addToast = vi.fn();
     const selectedText = "Text to quote";
     roots.render(
-      cloneElement(
-        session({
+      session(
+        {
           ...prompt,
           historyLoaded: true,
           messages: [
@@ -462,8 +468,9 @@ it.each([
               content: [{ type: "text", text: selectedText }],
             },
           ],
-        }),
-        { addToast },
+        },
+        false,
+        addToast,
       ),
       root,
     );

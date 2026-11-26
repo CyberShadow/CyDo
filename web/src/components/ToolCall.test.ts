@@ -9,6 +9,7 @@ import {
   vi,
 } from "vitest";
 import { h } from "preact";
+import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import {
@@ -516,42 +517,42 @@ describe("codex/commandExecution command fidelity", () => {
 function renderCydoTaskInput(
   tasks: Array<Record<string, unknown>>,
   enrichment?: ItemEnrichment,
-  getTaskHref?: (id: string) => string,
 ): string {
   return renderToString(
-    h(ToolCall, {
-      name: "Task",
-      toolServer: "cydo",
-      driver: "claude",
-      toolUseId: "tool-t1",
-      input: { tasks },
-      result: undefined,
-      enrichment,
-      getTaskHref,
-    }),
+    withTaskLinks(
+      h(ToolCall, {
+        name: "Task",
+        toolServer: "cydo",
+        driver: "claude",
+        toolUseId: "tool-t1",
+        input: { tasks },
+        result: undefined,
+        enrichment,
+      }),
+    ),
   );
 }
 
 function renderCydoTaskResult(
   taskItems: Array<Record<string, unknown>>,
-  getTaskHref?: (id: string) => string,
 ): string {
   return renderToString(
-    h(ToolCall, {
-      name: "Task",
-      toolServer: "cydo",
-      driver: "claude",
-      toolUseId: "tool-t1",
-      input: { tasks: taskItems },
-      result: {
+    withTaskLinks(
+      h(ToolCall, {
+        name: "Task",
+        toolServer: "cydo",
+        driver: "claude",
         toolUseId: "tool-t1",
-        content: [],
-        isError: false,
-        // parseCydoTaskResultPayload recognises {tasks:[...]} in toolResult
-        toolResult: { tasks: taskItems },
-      },
-      getTaskHref,
-    }),
+        input: { tasks: taskItems },
+        result: {
+          toolUseId: "tool-t1",
+          content: [],
+          isError: false,
+          // parseCydoTaskResultPayload recognises {tasks:[...]} in toolResult
+          toolResult: { tasks: taskItems },
+        },
+      }),
+    ),
   );
 }
 
@@ -577,13 +578,10 @@ function renderCydoAskUserQuestionResult(
 }
 
 describe("cydo:Task ToolCall Open task link", () => {
-  const getHref = (id: string) => `/task/${id}`;
-
   it("renders Open task link when the spec has a child enrichment", () => {
     const html = renderCydoTaskInput(
       [{ task_type: "research", description: "ping", prompt: "ping" }],
       { spawnedTids: new Map([[0, 42]]) },
-      getHref,
     );
     expect(html).toContain('data-testid="cydo-task-spec-open"');
     expect(html).toContain('href="/task/42"');
@@ -591,20 +589,9 @@ describe("cydo:Task ToolCall Open task link", () => {
   });
 
   it("does not render link when the spec has no child enrichment", () => {
-    const html = renderCydoTaskInput(
-      [{ task_type: "research", description: "ping", prompt: "ping" }],
-      undefined,
-      getHref,
-    );
-    expect(html).not.toContain('data-testid="cydo-task-spec-open"');
-  });
-
-  it("does not render link when getTaskHref is absent", () => {
-    const html = renderCydoTaskInput(
-      [{ task_type: "research", description: "ping", prompt: "ping" }],
-      { spawnedTids: new Map([[0, 42]]) },
-      undefined,
-    );
+    const html = renderCydoTaskInput([
+      { task_type: "research", description: "ping", prompt: "ping" },
+    ]);
     expect(html).not.toContain('data-testid="cydo-task-spec-open"');
   });
 
@@ -615,7 +602,6 @@ describe("cydo:Task ToolCall Open task link", () => {
         { task_type: "implement", description: "ping1", prompt: "p1" },
       ],
       { spawnedTids: new Map([[1, 99]]) },
-      getHref,
     );
     // Only spec index 1 has a link — href for task 99 appears once
     expect(html).toContain('href="/task/99"');
@@ -624,34 +610,16 @@ describe("cydo:Task ToolCall Open task link", () => {
   });
 
   it("result-side renders Open task link from tid in result payload", () => {
-    const html = renderCydoTaskResult(
-      [
-        {
-          task_type: "research",
-          description: "ping",
-          tid: 99,
-          status: "complete",
-        },
-      ],
-      getHref,
-    );
+    const html = renderCydoTaskResult([
+      {
+        task_type: "research",
+        description: "ping",
+        tid: 99,
+        status: "complete",
+      },
+    ]);
     expect(html).toContain('data-testid="cydo-task-spec-open"');
     expect(html).toContain('href="/task/99"');
-  });
-
-  it("result-side does not render link when getTaskHref is absent", () => {
-    const html = renderCydoTaskResult(
-      [
-        {
-          task_type: "research",
-          description: "ping",
-          tid: 99,
-          status: "complete",
-        },
-      ],
-      undefined,
-    );
-    expect(html).not.toContain('data-testid="cydo-task-spec-open"');
   });
 });
 
@@ -1613,14 +1581,15 @@ describe("CreateTask", () => {
   const roots = ownedRoots();
 
   function createTask(result?: ToolResult) {
-    return h(ToolCall, {
-      name: "CreateTask",
-      toolServer: "cydo",
-      toolUseId: "create",
-      input: { title: "Fix the widget", prompt: "Inspect the widget" },
-      result,
-      getTaskHref: (tid) => `/task/${tid}`,
-    });
+    return withTaskLinks(
+      h(ToolCall, {
+        name: "CreateTask",
+        toolServer: "cydo",
+        toolUseId: "create",
+        input: { title: "Fix the widget", prompt: "Inspect the widget" },
+        result,
+      }),
+    );
   }
 
   function render(result?: ToolResult) {
@@ -1710,7 +1679,6 @@ describe("CyDo call target link", () => {
     toolServer: "cydo",
     driver: "claude",
     toolUseId: "target-call",
-    getTaskHref: (tid: string) => `/task/${tid}`,
   };
   const message = "Keep this input collapsed";
 
@@ -1722,7 +1690,10 @@ describe("CyDo call target link", () => {
     "shows the pending %s target with input collapsed",
     async (name, input, enrichment) => {
       const root = roots.create();
-      roots.render(h(ToolCall, { ...props, name, input, enrichment }), root);
+      roots.render(
+        withTaskLinks(h(ToolCall, { ...props, name, input, enrichment })),
+        root,
+      );
       expect(root.querySelector(".tool-input-formatted")).not.toBeNull();
       await act(() => {
         root.querySelector<HTMLElement>(".tool-header")!.click();
@@ -1736,36 +1707,30 @@ describe("CyDo call target link", () => {
     },
   );
 
-  it("omits the target link without a task URL builder", () => {
-    const root = roots.create();
-    roots.render(
-      h(ToolCall, {
-        ...props,
-        name: "Ask",
-        input: { tid: 7 },
-        getTaskHref: undefined,
-      }),
-      root,
-    );
-    expect(root.querySelector(targetLink)).toBeNull();
+  it("requires TaskLinkContext for an explicit-tid Ask", () => {
+    expect(() =>
+      renderToString(h(ToolCall, { ...props, name: "Ask", input: { tid: 7 } })),
+    ).toThrow(/TaskLinkContext/);
   });
 
   it("renders the result task link independently of the header target", () => {
     const root = roots.create();
     roots.render(
-      h(ToolCall, {
-        ...props,
-        name: "Answer",
-        input: { qid: 3, message },
-        enrichment: { targetTid: 7 },
-        result: {
-          toolUseId: props.toolUseId,
-          content: "",
-          toolResult: {
-            tasks: [{ status: "completed", tid: 8, result_text: "Done" }],
+      withTaskLinks(
+        h(ToolCall, {
+          ...props,
+          name: "Answer",
+          input: { qid: 3, message },
+          enrichment: { targetTid: 7 },
+          result: {
+            toolUseId: props.toolUseId,
+            content: "",
+            toolResult: {
+              tasks: [{ status: "completed", tid: 8, result_text: "Done" }],
+            },
           },
-        },
-      }),
+        }),
+      ),
       root,
     );
 
@@ -1784,10 +1749,13 @@ describe("CyDo call target link", () => {
   it("adds the header link when only enrichment changes", () => {
     const root = roots.create();
     const call = { ...props, name: "Ask", input: { message } };
-    roots.render(h(ToolCall, call), root);
+    roots.render(withTaskLinks(h(ToolCall, call)), root);
     expect(root.querySelector(targetLink)).toBeNull();
 
-    roots.render(h(ToolCall, { ...call, enrichment: { targetTid: 7 } }), root);
+    roots.render(
+      withTaskLinks(h(ToolCall, { ...call, enrichment: { targetTid: 7 } })),
+      root,
+    );
     expect(root.querySelector(targetLink)?.getAttribute("href")).toBe(
       "/task/7",
     );

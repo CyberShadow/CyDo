@@ -1,7 +1,9 @@
 /** @vitest-environment jsdom */
 
 import { describe, expect, it } from "vitest";
-import { render } from "preact";
+import { render, type ComponentProps } from "preact";
+import { withTaskLinks } from "../test-support/taskLinks";
+import { ownedRoots } from "../test-support/preactAct";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
@@ -11,10 +13,18 @@ import { DevModeContext } from "../devMode";
 import type { Block, DisplayMessage } from "../types";
 import { AssistantMessage } from "./AssistantMessage";
 
+const roots = ownedRoots();
+
+function AssistantMessageWithTaskLinks(
+  props: ComponentProps<typeof AssistantMessage>,
+) {
+  return withTaskLinks(<AssistantMessage {...props} />);
+}
+
 function renderAssistantMessage(message: DisplayMessage, block: Block): string {
   return renderToString(
     <DevModeContext.Provider value={false}>
-      <AssistantMessage
+      <AssistantMessageWithTaskLinks
         message={message}
         resolvedBlocks={[block]}
         onViewFile={() => {}}
@@ -60,20 +70,19 @@ it("shows the child task link when its id arrives before the tool result", async
     resolvedBlocks,
     onViewFile: () => {},
     semanticSelectors: false,
-    getTaskHref: (id: string) => `/task/${id}`,
   };
   const linkSelector = '[data-testid="cydo-task-spec-open"]';
 
   try {
     await act(() => {
-      render(<AssistantMessage {...props} />, container);
+      render(<AssistantMessageWithTaskLinks {...props} />, container);
     });
     expect(container.textContent).toContain("Investigate");
     expect(container.querySelector(linkSelector)).toBeNull();
 
     await act(() => {
       render(
-        <AssistantMessage
+        <AssistantMessageWithTaskLinks
           {...props}
           itemEnrichments={
             new Map([
@@ -121,20 +130,19 @@ it("shows the target link when only the message's item enrichments change", asyn
     resolvedBlocks,
     onViewFile: () => {},
     semanticSelectors: false,
-    getTaskHref: (id: string) => `/task/${id}`,
   };
   const container = document.createElement("div");
   const linkSelector = '[data-testid="cydo-call-target-open"]';
 
   try {
     await act(() => {
-      render(<AssistantMessage {...props} />, container);
+      render(<AssistantMessageWithTaskLinks {...props} />, container);
     });
     expect(container.querySelector(linkSelector)).toBeNull();
 
     await act(() => {
       render(
-        <AssistantMessage
+        <AssistantMessageWithTaskLinks
           {...props}
           itemEnrichments={
             new Map([[`answer-message:${itemId}`, { targetTid: 7 }]])
@@ -151,6 +159,52 @@ it("shows the target link when only the message's item enrichments change", asyn
       render(null, container);
     });
   }
+});
+
+it("updates the target href when routing changes with identical message props", () => {
+  const itemId = "ask-call";
+  const props: ComponentProps<typeof AssistantMessage> = {
+    message: {
+      id: "ask-message",
+      type: "assistant",
+      content: [],
+      blockIds: [itemId],
+      streaming: true,
+    },
+    resolvedBlocks: [
+      {
+        itemId,
+        type: "tool_use",
+        name: "Ask",
+        toolServer: "cydo",
+        driver: "claude",
+        text: "",
+        input: { tid: 7, message: "Proceed?" },
+        completed: false,
+        creationOrder: 0,
+      },
+    ],
+    onViewFile: () => {},
+    semanticSelectors: false,
+  };
+  const root = roots.create();
+  const linkSelector = '[data-testid="cydo-call-target-open"]';
+
+  roots.render(
+    withTaskLinks(<AssistantMessage {...props} />, (id) => `/a/task/${id}`),
+    root,
+  );
+  expect(root.querySelector(linkSelector)?.getAttribute("href")).toBe(
+    "/a/task/7",
+  );
+
+  roots.render(
+    withTaskLinks(<AssistantMessage {...props} />, (id) => `/b/task/${id}`),
+    root,
+  );
+  expect(root.querySelector(linkSelector)?.getAttribute("href")).toBe(
+    "/b/task/7",
+  );
 });
 
 describe("AssistantMessage diagnostic blocks", () => {
