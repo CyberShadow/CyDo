@@ -81,9 +81,9 @@ const testState = vi.hoisted(() => {
             event: AgnosticEvent,
             correlationId?: string,
             nativeUuid?: string,
+            agentAcked?: boolean,
           ) => void)
         | null;
-      onAgentAck: ((tid: number, nonce: string) => void) | null;
       onControlMessage: ((message: ControlMessage) => void) | null;
       onStatusChange: Connection["onStatusChange"];
       onProtocolMismatch: Connection["onProtocolMismatch"];
@@ -223,7 +223,6 @@ vi.mock("./connection", () => {
       | null = null;
     onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null = null;
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
-    onAgentAck: ((tid: number, nonce: string) => void) | null = null;
     onControlMessage: ((message: ControlMessage) => void) | null = null;
     onStatusChange: Connection["onStatusChange"] = null;
     onProtocolMismatch: Connection["onProtocolMismatch"] = null;
@@ -1272,7 +1271,6 @@ describe("submission acknowledgement routing", () => {
         "other-browser-nonce",
         "submit before acknowledgement",
       );
-      connection.onAgentAck?.(61, "submission-uuid");
     });
     expect((await renderManager()).draftView?.lifecycle).toBe("submitting");
     expect(connection.createTask).toHaveBeenCalledTimes(1);
@@ -2621,7 +2619,18 @@ describe("submission acknowledgement routing", () => {
 
     try {
       await act(() => {
-        connection.onAgentAck?.(71, "a-agent-ack");
+        connection.onUnconfirmedUserMessage?.(
+          71,
+          {
+            type: "item/started",
+            item_type: "user_message",
+            item_id: "a-agent-ack",
+            content: [{ type: "text", text: "acknowledge A before B" }],
+          },
+          "a-agent-ack",
+          undefined,
+          true,
+        );
       });
       expect(sawControllerHandoff).toBe(true);
       expect(manager!.getByTid(71)?.messages).toContainEqual(
@@ -3693,7 +3702,6 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       acceptSubmission(71, "other-browser-nonce", "draft to delete");
-      connection.onAgentAck?.(71, "present-send-nonce");
       acceptSubmission(72, "present-send-nonce", "draft to delete");
     });
     expect((await renderManager()).draftView).toMatchObject(frozen);

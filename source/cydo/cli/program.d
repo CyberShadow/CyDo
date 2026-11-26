@@ -59,7 +59,7 @@ import cydo.mcp.tool_descriptions : checkConfiguredToolDescriptions, mcpToolDesc
 
 import cydo.agent.resolver : createConfiguredAgent, isConfiguredAgentName;
 import cydo.agent.contract : Agent;
-import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope, ContentBlock,
+import cydo.protocol : BatchResultEnvelope, ContentBlock,
 	ItemStartedEvent, SessionRateLimitEvent, TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, extractContentText;
 import cydo.agent.session : AgentSession;

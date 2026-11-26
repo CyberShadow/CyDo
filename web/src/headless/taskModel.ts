@@ -5,7 +5,6 @@ import { replaceHistoryBoundary } from "../sessionReducer";
 import {
   applyTaskControl,
   assertNever,
-  reduceAgentAck,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
   requestHistoryReply,
@@ -58,6 +57,7 @@ export class TaskModel {
     event: AgnosticEvent,
     browserNonce?: string,
     nativeUuid?: string,
+    agentAcked?: boolean,
     correlationId?: string,
   ) {
     const task = this.tasks.get(tid);
@@ -69,14 +69,10 @@ export class TaskModel {
           event,
           browserNonce,
           nativeUuid,
+          agentAcked,
           correlationId,
         ),
       );
-  }
-
-  applyAgentAck(tid: number, nonce: string) {
-    const task = this.tasks.get(tid);
-    if (task) this.tasks.set(tid, reduceAgentAck(task, nonce));
   }
 
   requestHistory(tid: number) {

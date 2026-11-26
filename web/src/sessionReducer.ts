@@ -1363,27 +1363,6 @@ export function rejectOrdinarySubmissionIn(
   return t;
 }
 
-export function reduceAgentAckIn(
-  b: WriteBatch,
-  s: SessionState,
-  nonce: string,
-): SessionState {
-  const idx = s.messages.findIndex(
-    (m) =>
-      m.type === "user" &&
-      m.ackState !== undefined &&
-      m.ackState > 1 &&
-      submissionIdentities(m).includes(nonce),
-  );
-  if (idx < 0) return s;
-  const t = b.object(s);
-  t.messages = b.array(t.messages);
-  const message = b.object(t.messages[idx]!);
-  t.messages[idx] = message;
-  message.ackState = 2;
-  return t;
-}
-
 export const supportedItemTypes: ReadonlySet<string> = new Set([
   "text",
   "thinking",
@@ -2448,13 +2427,6 @@ export function rejectOrdinarySubmission(
 ): SessionState {
   const batch = new WriteBatch();
   const next = rejectOrdinarySubmissionIn(batch, task, nonce);
-  batch.close();
-  return next;
-}
-
-export function reduceAgentAck(s: SessionState, nonce: string): SessionState {
-  const batch = new WriteBatch();
-  const next = reduceAgentAckIn(batch, s, nonce);
   batch.close();
   return next;
 }

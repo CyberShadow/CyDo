@@ -47,10 +47,10 @@ interface FrameHandlers {
         msg: AgnosticEvent,
         browserNonce?: string,
         nativeUuid?: string,
+        agentAcked?: boolean,
         correlationId?: string,
       ) => void)
     | null;
-  onAgentAck: ((tid: number, nonce: string) => void) | null;
   onControlMessage: ((msg: ControlMessage) => void) | null;
 
   reportClientError(message: string, detail?: unknown): void;
@@ -158,14 +158,9 @@ export function dispatchServerFrame(
         raw.unconfirmedUserEvent as AgnosticEvent,
         browserNonce,
         typeof raw.native_uuid === "string" ? raw.native_uuid : undefined,
+        raw.agent_acked === true,
         typeof raw.correlation_id === "string" ? raw.correlation_id : undefined,
       );
-    } else if (
-      "agentAck" in raw &&
-      typeof raw.agentAck === "string" &&
-      raw.agentAck
-    ) {
-      handlers.onAgentAck?.(raw.tid, raw.agentAck);
     } else if ("event" in raw) {
       const event = raw.event as AgnosticEvent;
       const seq = typeof raw.seq === "number" ? raw.seq : undefined;

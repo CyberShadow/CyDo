@@ -9,12 +9,10 @@ type BoundaryEvent = AgnosticEvent & {
 export type ReplayOperation =
   | { kind: "event"; event: AgnosticEvent; seq: number; ts: number }
   | { kind: "boundary"; event: BoundaryEvent; seq: number }
-  | { kind: "ack"; nonce: string }
   | { kind: "reject"; nonce: string };
 
 type Driver = "claude" | "codex";
 const queuedMessages = [
-  "ack",
   "reject",
   "replay",
   "pending-replay",
@@ -69,7 +67,6 @@ export function* replayStream(
     supports_file_revert: true,
   });
   yield* emit({ type: "session/metadata", model: "updated-model" });
-  yield { kind: "ack", nonce: "ack" };
   yield { kind: "reject", nonce: "reject" };
   yield* emit({
     type: "item/started",

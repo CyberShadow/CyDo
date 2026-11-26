@@ -139,7 +139,12 @@ it("records original and replacement events with their history sequence", () => 
   } satisfies HarnessClient["frames"][number];
 
   const wireOriginal = { ...original, ts: 123 };
-  const ack = { tid: 7, agentAck: "message-1" };
+  const ack = {
+    tid: 7,
+    unconfirmedUserEvent: event,
+    browser_nonce: "message-1",
+    agent_acked: true,
+  };
   const typed = { type: "title_update", tid: 8, title: "other", event };
   socket.receive(wireOriginal);
   socket.receive(ack);

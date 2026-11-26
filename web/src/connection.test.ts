@@ -501,6 +501,7 @@ describe("Connection client behavior", () => {
         event,
         browserNonce,
         nativeUuid,
+        false,
         correlationId,
       );
     },

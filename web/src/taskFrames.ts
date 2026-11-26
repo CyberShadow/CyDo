@@ -27,8 +27,6 @@ import {
   type UndoPending,
 } from "./types";
 
-export { reduceAgentAck } from "./sessionReducer";
-
 export const controlDisposition = {
   tasks_list: "task",
   task_created: "task",
@@ -396,10 +394,12 @@ export function reduceUnconfirmedUserMessage(
   msg: AgnosticEvent,
   browserNonce?: string,
   nativeUuid?: string,
+  agentAcked = false,
   correlationId?: string,
 ): TaskState {
   // An identity-less receipt has no provisional row for its echo to settle.
   if (!browserNonce && !nativeUuid) return prev;
+  const ackState = agentAcked ? 2 : 3;
   const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
   const content = ((msg as Record<string, unknown>).content as
     | AssistantContentBlock[]
@@ -412,7 +412,7 @@ export function reduceUnconfirmedUserMessage(
       next,
       browserNonce,
       correlationId,
-      3,
+      ackState,
       nativeUuid,
     );
     if (settled) return settled;
@@ -441,7 +441,7 @@ export function reduceUnconfirmedUserMessage(
         id: `pending-${msgIdCounter}`,
         type: "user" as const,
         content,
-        ackState: 3 as const,
+        ackState,
         pending: true,
         nonce: browserNonce,
         correlationId,

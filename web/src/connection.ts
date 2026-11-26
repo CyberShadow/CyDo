@@ -60,10 +60,10 @@ export class Connection {
         msg: AgnosticEvent,
         browserNonce?: string,
         nativeUuid?: string,
+        agentAcked?: boolean,
         correlationId?: string,
       ) => void)
     | null = null;
-  onAgentAck: ((tid: number, nonce: string) => void) | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
   onProtocolMismatch: ((serverBuildId: string | null) => void) | null = null;
   onSessionEnded: (() => void) | null = null;
@@ -197,7 +197,6 @@ export class Connection {
             onTaskMessage: this.onTaskMessage,
             onHistoryBoundaryReplaced: this.onHistoryBoundaryReplaced,
             onUnconfirmedUserMessage: this.onUnconfirmedUserMessage,
-            onAgentAck: this.onAgentAck,
             reportClientError: (message, detail) => {
               this.reportClientError(message, detail);
             },

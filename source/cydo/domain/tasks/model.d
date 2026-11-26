@@ -250,6 +250,7 @@ private:
     string[] rawSource_;
     int[]    sourceLine_;
     DataVec  pendingEvents_;
+    size_t[] bufferedReceiptIndices_;
     string[] pendingRaw_;
     bool[string] liveNativeTurnIds_;
     enum State : ubyte { uninitialized, loaded, deferred, loading }
@@ -390,11 +391,13 @@ public:
     ///
     /// history is the durable replay source; live broadcasts must not be treated as
     /// the only delivery path for persisted events.
-    size_t appendLive(Data event, string raw)
+    size_t appendLive(Data event, string raw, bool acceptedReceipt = false)
     {
         assertInitialized();
         if (state_ != State.loaded)
         {
+            if (acceptedReceipt)
+                bufferedReceiptIndices_ ~= pendingEvents_.length;
             pendingEvents_ ~= event;
             pendingRaw_ ~= raw;
             return cast(size_t) -1;
@@ -403,6 +406,15 @@ public:
         rawSource_ ~= raw;
         sourceLine_ ~= noSourceLine;
         return history_.length - 1;
+    }
+
+    /// The installed sequences whose accepted receipts still need publication.
+    size_t[] takeBufferedReceipts()
+    {
+        assert(isLoaded);
+        auto result = bufferedReceiptIndices_;
+        bufferedReceiptIndices_ = null;
+        return result;
     }
 
     /// Replace the most recently appended event (pending if deferred, history if loaded).
@@ -433,7 +445,7 @@ public:
     // -------- state transitions --------
 
     /// Initialize or re-initialize the store from an on-disk JSONL state. Clears
-    /// all content and pending events.
+    /// replayed history and supersedes pending events except accepted receipts.
     ///
     /// See Watermark for the three reset shapes (none/atBytes/unreadable).
     ///
@@ -448,6 +460,10 @@ public:
 
 	void reload(Watermark wm)
 	{
+		DataVec receipts;
+		foreach (index; bufferedReceiptIndices_)
+			receipts ~= state_ == State.loaded ? history_[index] : pendingEvents_[index];
+		bufferedReceiptIndices_ = null;
 		generation_++;
         history_ = DataVec();
         rawSource_ = null;
@@ -458,6 +474,11 @@ public:
         historyMode_ = 0;
         watermark_ = wm;
         state_ = wm.isDeferred ? State.deferred : State.loaded;
+        foreach (ref receipt; receipts)
+        {
+            bufferedReceiptIndices_ ~= isLoaded ? history_.length : pendingEvents_.length;
+            appendLive(receipt, null);
+        }
         if (onReset)
             onReset();
     }
@@ -516,14 +537,18 @@ private:
             rawSource_ ~= (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
             sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
         }
+        size_t nextReceipt;
         foreach (i, ref ev; pendingEvents_)
         {
             if (skipPending !is null && skipPending(cast(const(char)[]) ev.unsafeContents))
                 continue;
+            if (nextReceipt < bufferedReceiptIndices_.length && bufferedReceiptIndices_[nextReceipt] == i)
+                bufferedReceiptIndices_[nextReceipt++] = history_.length;
             history_ ~= ev;
             rawSource_ ~= (i < pendingRaw_.length ? pendingRaw_[i] : null);
             sourceLine_ ~= noSourceLine;
         }
+        assert(nextReceipt == bufferedReceiptIndices_.length);
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         state_ = State.loaded;

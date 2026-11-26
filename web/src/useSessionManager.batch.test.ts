@@ -17,11 +17,7 @@ import {
 import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import type { Connection } from "./connection";
-import {
-  reduceAgentAck,
-  reduceMessage,
-  replaceHistoryBoundary,
-} from "./sessionReducer";
+import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
 import { isReplaying } from "./taskFrames";
 import { deepFreeze } from "./testing/deepFreeze";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
@@ -87,7 +83,6 @@ const MockConnection = vi.hoisted(
       onUnconfirmedUserMessage!: NonNullable<
         Connection["onUnconfirmedUserMessage"]
       >;
-      onAgentAck!: NonNullable<Connection["onAgentAck"]>;
       onControlMessage!: NonNullable<Connection["onControlMessage"]>;
       onStatusChange!: NonNullable<Connection["onStatusChange"]>;
 
@@ -379,11 +374,13 @@ describe("task event batches", () => {
           content: [{ type: "text", text: "Pending prompt" }],
         },
         nonce,
+        undefined,
+        true,
       );
     });
     const before = currentTask();
     expect(before.messages).toContainEqual(
-      expect.objectContaining({ nonce, ackState: 3 }),
+      expect.objectContaining({ nonce, ackState: 2 }),
     );
 
     const replacement = {
@@ -396,15 +393,11 @@ describe("task event batches", () => {
     } as const;
     await flush(() => {
       connection.onHistoryBoundaryReplaced(tid, replacement, user.seq);
-      connection.onAgentAck(tid, nonce);
       connection.onHistoryBoundaryReplaced(tid, deferred, nextUser.seq);
       deliver(nextUser);
     });
 
-    const updated = reduceAgentAck(
-      replaceHistoryBoundary(before, replacement, user.seq),
-      nonce,
-    );
+    const updated = replaceHistoryBoundary(before, replacement, user.seq);
     expect(currentTask()).toEqual(
       replaceHistoryBoundary(
         reduceEvent(updated, nextUser),
@@ -497,6 +490,27 @@ describe("task event batches", () => {
       sessionStatus: task.isProcessing ? task.sessionStatus : null,
     };
   }
+
+  it("preserves a live agent acknowledgement through a history replay", async () => {
+    const nonce = "queued";
+    const event = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: nonce,
+      content: [{ type: "text", text: "Queued prompt" }],
+    } satisfies ReplayEvent["event"];
+    await flush(() => {
+      connection.onUnconfirmedUserMessage(tid, event, nonce, undefined, true);
+    });
+    expect(currentTask().messages.at(-1)).toMatchObject({ nonce, ackState: 2 });
+
+    await flush(() => {
+      startHistory();
+      connection.onUnconfirmedUserMessage(tid, event, nonce, undefined, true);
+      endHistory();
+    });
+    expect(currentTask().messages.at(-1)).toMatchObject({ nonce, ackState: 2 });
+  });
 
   it("publishes only history progress across five frames, then the full replay", async () => {
     await flush(startHistory);

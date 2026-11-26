@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  reduceAgentAck,
-  reduceAgentAckIn,
   reduceMessage,
   reduceMessageIn,
   rejectOrdinarySubmission,
@@ -30,10 +28,6 @@ function apply(state: TaskState, op: ReplayOperation, batch?: WriteBatch) {
       return batch
         ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq)
         : replaceHistoryBoundary(state, op.event, op.seq);
-    case "ack":
-      return batch
-        ? reduceAgentAckIn(batch, state, op.nonce)
-        : reduceAgentAck(state, op.nonce);
     case "reject":
       return batch
         ? rejectOrdinarySubmissionIn(batch, state, op.nonce)
@@ -548,15 +542,13 @@ it("returns the original state for a batch of no-ops", () => {
     delta_type: "text_delta",
     content: "ignored",
   });
-  const afterAck = reduceAgentAckIn(batch, output, "unknown-nonce");
   const afterReject = rejectOrdinarySubmissionIn(
     batch,
-    afterAck,
+    output,
     "unknown-nonce",
   );
   batch.close();
   expect(output).toBe(input);
-  expect(afterAck).toBe(input);
   expect(afterReject).toBe(input);
 });
 

@@ -11,13 +11,13 @@ import {
 
 // ──── ack-2 state-transition specs ────────────────────────────────────────
 
-// Codex only: asserts agentAck on the Codex turn/start response (6fddc2a5).
-test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@codex-only" }, async ({
+// Codex only: verifies the persisted receipt for the turn/start response.
+test("codex replays the turn/start acknowledgement", { tag: "@codex-only" }, async ({
   page,
   agentType,
 }) => {
 
-  // Capture agentAck frames before page.goto so the WebSocket listener is in
+  // Capture acknowledged unconfirmed envelopes before page.goto so the WebSocket listener is in
   // place when the connection is established.
   const agentAcks: string[] = [];
   page.on("websocket", (ws) => {
@@ -25,11 +25,11 @@ test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@code
       try {
         const data = JSON.parse(event.payload.toString());
         if (
-          "agentAck" in data &&
-          typeof data.agentAck === "string" &&
-          data.agentAck
+          data.agent_acked === true &&
+          typeof data.correlation_id === "string" &&
+          data.correlation_id
         ) {
-          agentAcks.push(data.agentAck);
+          agentAcks.push(data.correlation_id);
         }
       } catch {
         // ignore non-JSON frames
@@ -48,28 +48,30 @@ test("codex emits agentAck on turn/start response (ack-2 signal)", { tag: "@code
 
   const acksBeforeStall = agentAcks.length;
 
-  // Send a stalling second message — this starts a new turn via turn/start.
-  // agentAck is emitted as soon as turn/start returns (before the LLM stalls).
   await sendMessage(page, "stall session");
 
-  // The DOM transition ack-4 → ack-3 → ack-2 is too fast to observe directly
-  // (item/started fires within ~3 ms and replaces the placeholder).  Verify
-  // instead that the backend emitted an agentAck WebSocket frame — that is the
-  // agentAck signal that drives the ack-2 state.
   await expect
     .poll(() => agentAcks.length, { timeout: responseTimeout(agentType) })
     .toBeGreaterThan(acksBeforeStall);
+
+  const nonce = agentAcks[acksBeforeStall]!;
+  const beforeReplay = agentAcks.filter((ack) => ack === nonce).length;
+  await page.reload();
+  await expect
+    .poll(() => agentAcks.filter((ack) => ack === nonce).length, {
+      timeout: responseTimeout(agentType),
+    })
+    .toBeGreaterThan(beforeReplay);
   await killSession(page, agentType);
 });
 
-// Copilot only: asserts agentAck on the Copilot session.send response
-// (6fddc2a5).
-test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-only" }, async ({
+// Copilot only: verifies the persisted receipt for the session.send response.
+test("copilot replays the session.send acknowledgement", { tag: "@copilot-only" }, async ({
   page,
   agentType,
 }) => {
 
-  // Capture agentAck frames before page.goto so the WebSocket listener is in
+  // Capture acknowledged unconfirmed envelopes before page.goto so the WebSocket listener is in
   // place when the connection is established.
   const agentAcks: string[] = [];
   page.on("websocket", (ws) => {
@@ -77,11 +79,11 @@ test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-o
       try {
         const data = JSON.parse(event.payload.toString());
         if (
-          "agentAck" in data &&
-          typeof data.agentAck === "string" &&
-          data.agentAck
+          data.agent_acked === true &&
+          typeof data.correlation_id === "string" &&
+          data.correlation_id
         ) {
-          agentAcks.push(data.agentAck);
+          agentAcks.push(data.correlation_id);
         }
       } catch {
         // ignore non-JSON frames
@@ -91,8 +93,6 @@ test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-o
 
   await enterSession(page);
 
-  // Establish a real session by exchanging one message so the second message
-  // uses the normal handleUserMessage path (which attaches a nonce).
   await sendMessage(page, 'Please reply with "copilot-ack2-ready"');
   await expect(assistantText(page, "copilot-ack2-ready")).toBeVisible({
     timeout: responseTimeout(agentType),
@@ -100,18 +100,20 @@ test("copilot emits agentAck on session.send (ack-2 signal)", { tag: "@copilot-o
 
   const acksBeforeStall = agentAcks.length;
 
-  // Send a second message — this uses handleUserMessage which attaches a nonce,
-  // so agentAck is emitted once session.send returns.
   await sendMessage(page, 'Please reply with "copilot-ack2-test"');
 
-  // Verify the backend emitted an agentAck WebSocket frame — the agentAck signal.
-  // DOM-based ack-4/ack-3/ack-2 checks are not reliable for follow-up copilot
-  // turns because session.send returns in < 5 ms, so unconfirmedUserEvent +
-  // agentAck + item_started all land in one rAF batch and only the confirmed
-  // state is painted.
   await expect
     .poll(() => agentAcks.length, { timeout: responseTimeout(agentType) })
     .toBeGreaterThan(acksBeforeStall);
+
+  const nonce = agentAcks[acksBeforeStall]!;
+  const beforeReplay = agentAcks.filter((ack) => ack === nonce).length;
+  await page.reload();
+  await expect
+    .poll(() => agentAcks.filter((ack) => ack === nonce).length, {
+      timeout: responseTimeout(agentType),
+    })
+    .toBeGreaterThan(beforeReplay);
 
   // Full round-trip confirmation.
   await expect(lastAssistantText(page, "copilot-ack2-test")).toBeVisible({

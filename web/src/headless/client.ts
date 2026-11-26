@@ -117,6 +117,7 @@ export class HarnessClient {
               event,
               browserNonce,
               nativeUuid,
+              agentAcked,
               correlationId,
             ) => {
               this.model.applyUnconfirmed(
@@ -124,11 +125,9 @@ export class HarnessClient {
                 event,
                 browserNonce,
                 nativeUuid,
+                agentAcked,
                 correlationId,
               );
-            },
-            onAgentAck: (tid, nonce) => {
-              this.model.applyAgentAck(tid, nonce);
             },
             reportClientError: (message) => {
               throw new Error(message);

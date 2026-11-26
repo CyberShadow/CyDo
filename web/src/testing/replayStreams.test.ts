@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  reduceAgentAck,
   reduceMessage,
   rejectOrdinarySubmission,
   replaceHistoryBoundary,
@@ -182,7 +181,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
       }
       previousType = event.type;
     }
-    expect(kinds).toEqual(new Set(["event", "boundary", "ack", "reject"]));
+    expect(kinds).toEqual(new Set(["event", "boundary", "reject"]));
     expect(boundaries).toEqual(
       new Set(["user", "provisional_user", "agent_turn"]),
     );
@@ -339,12 +338,6 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
           expect(state.replacementEvents.get(operation.seq)).toEqual(
             operation.event,
           );
-          break;
-        case "ack":
-          state = reduceAgentAck(state, operation.nonce);
-          expect(
-            state.messages.find((m) => m.nonce === operation.nonce)?.ackState,
-          ).toBe(2);
           break;
         case "reject":
           expect(state.messages.some((m) => m.nonce === operation.nonce)).toBe(

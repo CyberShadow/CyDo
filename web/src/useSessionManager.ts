@@ -63,7 +63,7 @@ import {
 } from "./ordinaryDraftStore";
 import type { TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
-import { reduceAgentAckIn, replaceHistoryBoundaryIn } from "./sessionReducer";
+import { replaceHistoryBoundaryIn } from "./sessionReducer";
 import {
   applyTaskControl,
   hasHistoryBoundary,
@@ -1630,6 +1630,7 @@ export function useTaskManager(
       msg: AgnosticEvent,
       nonce?: string,
       nativeUuid?: string,
+      agentAcked = false,
       correlationId?: string,
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
@@ -1663,6 +1664,7 @@ export function useTaskManager(
         msg,
         nonce,
         nativeUuid,
+        agentAcked,
         correlationId,
       );
       commitTask(uuid, updated);
@@ -2622,9 +2624,9 @@ export function useTaskManager(
           msg: AgnosticEvent;
           browserNonce?: string;
           nativeUuid?: string;
+          agentAcked?: boolean;
           correlationId?: string;
         }
-      | { kind: "agentAck"; tid: number; nonce: string }
       | {
           kind: "draftUpdated";
           msg: DraftUpdatedMessage;
@@ -2642,34 +2644,6 @@ export function useTaskManager(
     >();
     let flushId: number | null = null;
     let flushTimerId: ReturnType<typeof setTimeout> | null = null;
-
-    const handleAgentAck = (dirty: Set<string>, tid: number, nonce: string) => {
-      if (tombstoneTidToEditorRef.current.has(tid)) return;
-      const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
-      const effects = editorId
-        ? applyDraftEvent({
-            type: "task-observed",
-            editorId,
-            observation: { tid, hasMessages: true },
-          }).effects
-        : [];
-      const uuid = tidToUuid.get(tid);
-      if (!uuid) {
-        executeDraftEffects(effects);
-        return;
-      }
-      const t = liveStates.get(uuid);
-      if (!t) {
-        executeDraftEffects(effects);
-        return;
-      }
-      // An unchanged identity can also mean the open batch edited in place.
-      const existingBatch = taskBatches.get(uuid);
-      const updated = reduceAgentAckIn(batchFor(uuid), t, nonce);
-      if (updated !== t) markDirty(dirty, uuid, updated);
-      else if (!existingBatch) sealTask(uuid);
-      executeDraftEffects(effects);
-    };
 
     const flush = () => {
       flushId = null;
@@ -2691,10 +2665,9 @@ export function useTaskManager(
             item.msg,
             item.browserNonce,
             item.nativeUuid,
+            item.agentAcked,
             item.correlationId,
           );
-        else if (item.kind === "agentAck")
-          handleAgentAck(dirty, item.tid, item.nonce);
         else if (item.kind === "historyBoundary") {
           if (tombstoneTidToEditorRef.current.has(item.tid)) continue;
           const uuid = tidToUuid.get(item.tid);
@@ -2957,6 +2930,7 @@ export function useTaskManager(
       msg,
       browserNonce,
       nativeUuid,
+      agentAcked,
       correlationId,
     ) => {
       // Settle delivery immediately while keeping history replay batched.
@@ -2968,11 +2942,9 @@ export function useTaskManager(
         msg,
         browserNonce,
         nativeUuid,
+        agentAcked,
         correlationId,
       });
-    };
-    conn.onAgentAck = (tid, nonce) => {
-      enqueue({ kind: "agentAck", tid, nonce });
     };
     conn.onControlMessage = (msg) => {
       if (msg.type === "cydo/submission_duplicate") {

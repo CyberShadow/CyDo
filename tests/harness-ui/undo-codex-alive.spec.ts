@@ -221,7 +221,7 @@ test(
       .poll(() =>
         rollbackFrames().some(
           (frame) =>
-            typeof frame?.agentAck === "string" && frame.agentAck.length > 0,
+            frame?.agent_acked === true && typeof frame.correlation_id === "string",
         ),
       )
       .toBe(true);

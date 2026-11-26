@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   reduceMessage,
-  reduceAgentAck,
   replaceHistoryBoundary,
   rejectOrdinarySubmission,
 } from "./sessionReducer";
@@ -1148,7 +1147,7 @@ describe("live user echo reconciliation", () => {
     );
   });
 
-  it("keeps a confirmed echo non-pending when its agent acknowledgement arrives late", () => {
+  it("clears the pending presentation when the native echo arrives", () => {
     const nonce = "steering-nonce";
     const placeholder = {
       ...makeState(),
@@ -1174,9 +1173,7 @@ describe("live user echo reconciliation", () => {
       }),
     );
     expect(echoed.messages[0]?.id).toBe("pending");
-    const afterAck = reduceAgentAck(echoed, nonce);
-    expect(afterAck).toBe(echoed);
-    expect(afterAck.messages[0]).not.toHaveProperty("ackState");
+    expect(echoed.messages[0]).not.toHaveProperty("ackState");
   });
 
   it("replaces an identified pending placeholder before boundary reconciliation", () => {

@@ -4,7 +4,7 @@ version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import std.algorithm : canFind, startsWith;
+import std.algorithm : canFind, countUntil, startsWith;
 import std.file : append, exists, mkdirRecurse, read;
 import std.format : format;
 import std.logger : infof, tracef, warningf;
@@ -70,6 +70,7 @@ struct HistoryEventPipelineHost
 	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 	bool delegate(int tid) latchClaudeHistoryRejection;
 	void delegate(int tid, Data data) sendToSubscribed;
+	void delegate(WebSocketAdapter origin, int tid, Data data, bool publishLive) sendBrowserSubmissionReceipt;
 	void delegate(WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations) subscribe;
 	HistoryOperations delegate(int tid, Agent agent) historyOperations;
 	void delegate(int tid) broadcastHistoryOperations;
@@ -130,12 +131,14 @@ class HistoryEventPipeline
 		ResolveHistoryPreview resolvePreview;
 		bool requiresLoad = true;
 		WebSocketAdapter requester;
+		Data[] postponed;
 		void delegate(string message) fail;
 	}
 
 	private static final class HistoryQueue
 	{
 		PendingHistory[] pending;
+		WebSocketAdapter[string] bufferedOrigins;
 		bool draining;
 	}
 
@@ -255,7 +258,7 @@ class HistoryEventPipeline
 					onNextTick(socketManager, () { drainHistoryQueue(tid, queue); });
 			};
 		}
-		queue.pending ~= PendingHistory(dg, resolvePreview, true, requester, fail);
+		queue.pending ~= PendingHistory(dg, resolvePreview, true, requester, null, fail);
 		drainHistoryQueue(tid, queue);
 	}
 
@@ -296,6 +299,12 @@ class HistoryEventPipeline
 					throw failure;
 				}
 				auto td = host_.getTask(tid);
+				if (td !is null && td.history.isLoaded)
+				{
+					auto receipts = td.history.takeBufferedReceipts();
+					if (receipts.length > 0)
+						publishBufferedReceipts(tid, td, queue, receipts);
+				}
 				Nullable!HistoryAccess preview;
 				if (next.requiresLoad && td !is null)
 				{
@@ -308,6 +317,8 @@ class HistoryEventPipeline
 						preview = next.resolvePreview(*td);
 						if (preview.isNull)
 						{
+							foreach (receipt; queue.pending[0].postponed)
+								host_.sendBrowserSubmissionReceipt(next.requester, tid, receipt, false);
 							queue.pending = queue.pending[1 .. $];
 							continue;
 						}
@@ -328,11 +339,19 @@ class HistoryEventPipeline
 				}
 
 				next.continuation();
+				if (!next.requiresLoad && next.requester.state == ConnectionState.connected)
+					foreach (receipt; queue.pending[0].postponed)
+						host_.sendBrowserSubmissionReceipt(next.requester, tid, receipt, false);
 			}
 			catch (Exception failure)
 			{
 				if (next.fail !is null)
+				{
 					next.fail(failure.msg);
+					if (next.requester.state == ConnectionState.connected)
+						foreach (receipt; queue.pending[0].postponed)
+							host_.sendBrowserSubmissionReceipt(next.requester, tid, receipt, false);
+				}
 				else if (continuationFailure is null)
 					continuationFailure = failure;
 			}
@@ -409,6 +428,7 @@ class HistoryEventPipeline
 					: null);
 			try
 			{
+				publishBufferedReceipts(tid, td, queue, td.history.takeBufferedReceipts());
 				if (failure !is null)
 				{
 					auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -426,6 +446,30 @@ class HistoryEventPipeline
 			}
 		}
 		drainHistoryQueue(tid, queue, publicationFailure);
+	}
+
+	private void publishBufferedReceipts(int tid, TaskData* task, HistoryQueue queue, size_t[] sequences)
+	{
+		if (queue.bufferedOrigins.length == 0)
+			return;
+		// The driver prefix determines the sequence of each buffered receipt.
+		foreach (seq; sequences)
+		{
+			auto stored = task.history[seq];
+			if (!readHistoryEnvelope(stored).isUnconfirmed)
+				continue;
+			auto raw = cast(string) stored.toGC();
+			auto receipt = jsonParse!UnconfirmedUserEventEnvelope(raw);
+			auto origin = receipt.browser_nonce in queue.bufferedOrigins;
+			if (origin is null)
+				continue;
+			auto index = queue.pending.countUntil!(entry => entry.requester is *origin);
+			if (index < 0)
+				host_.sendBrowserSubmissionReceipt(*origin, tid, Data(raw), false);
+			else
+				queue.pending[index].postponed ~= Data(raw);
+		}
+		queue.bufferedOrigins = null;
 	}
 
 	private void loadFileHistory(int tid, TaskData* td,
@@ -858,7 +902,7 @@ class HistoryEventPipeline
 
 		if (auto queue = tid in historyQueues_)
 		{
-			(*queue).pending ~= PendingHistory(&sendError, null, false);
+			(*queue).pending ~= PendingHistory(&sendError, null, false, ws);
 			drainHistoryQueue(tid, *queue);
 		}
 		else
@@ -917,7 +961,8 @@ class HistoryEventPipeline
 
 	void appendUnconfirmedUserMessage(int tid, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
-		string nonce = null, string nativeUuid = null, string browserNonce = null)
+		string nonce = null, string nativeUuid = null, string browserNonce = null, bool agentAcked = false,
+		WebSocketAdapter origin = null)
 	{
 		import cydo.protocol : ItemStartedEvent;
 
@@ -935,7 +980,7 @@ class HistoryEventPipeline
 		auto userEvent = toJson(ev);
 		if (cydoMeta.length > 0)
 			userEvent = userEvent[0 .. $ - 1] ~ `,"meta":` ~ cydoMeta ~ `}`;
-		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid);
+		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid, agentAcked);
 		auto data = Data(toJson(envelope).representation);
 		// File-backed history loads here. A driver read only starts: the
 		// message takes its place among the live events buffered behind it,
@@ -946,8 +991,16 @@ class HistoryEventPipeline
 			return;
 		if (nativeUuid.length > 0)
 			td.publishNativeSubmissionReceipt(nativeUuid, td.history.generation);
-		if (td.history.appendLive(data, null) != cast(size_t) -1)
-			host_.sendToSubscribed(tid, data);
+		auto seq = td.history.appendLive(data, null, agentAcked || origin !is null);
+		if (seq != cast(size_t) -1)
+		{
+			if (origin !is null)
+				host_.sendBrowserSubmissionReceipt(origin, tid, data, true);
+			else
+				host_.sendToSubscribed(tid, data);
+		}
+		else if (origin !is null)
+			historyQueues_[tid].bufferedOrigins[browserNonce] = origin;
 		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
 	}
 
@@ -2476,6 +2529,144 @@ version (unittest) private final class DriverHistoryPipelineFixture
 
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
 
+@("Buffered acceptance survives a superseding history reset")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import std.algorithm : countUntil;
+
+	foreach (queuedOrigin; [false, true])
+	foreach (replacement; [Watermark.driverServed(), Watermark.none(), Watermark.unreadable()])
+	{
+		auto fixture = new DriverHistoryPipelineFixture;
+		auto pipeline = fixture.pipeline;
+		enum tid = DriverHistoryPipelineFixture.tid;
+		auto origin = new StubWebSocketAdapter;
+		auto requester = queuedOrigin ? origin : new StubWebSocketAdapter;
+		scope(exit)
+		{
+			if (requester !is origin)
+				requester.disconnect("test complete", DisconnectType.requested);
+			origin.disconnect("test complete", DisconnectType.requested);
+		}
+		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+		pipeline.host_.onHistorySubscribed = (int) {};
+		pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter socket, int, Data data, bool) {
+			assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
+			socket.send(data);
+		};
+
+		pipeline.handleRequestHistory(requester, tid);
+		enum nonce = "00000000-0000-4000-8000-000000000001";
+		pipeline.appendUnconfirmedUserMessage(tid, [ContentBlock("text", "accepted")],
+			null, null, nonce, null, nonce, true, origin);
+		assert(fixture.reads.length == 1 && origin.sent.length == 0);
+
+		fixture.task.history.reset(Watermark.none());
+		fixture.task.history.reload(replacement);
+		if (replacement.isDeferred && !replacement.isDriverServed)
+			fixture.resolution = TaskHistoryResolution.unavailable(UnavailableHistory(
+				UnavailableHistoryKind.context, fixture.task.agentName,
+				fixture.task.agentSessionId, "Replacement history is unavailable"));
+		else if (!replacement.isDeferred)
+			fixture.resolution = TaskHistoryResolution.noSession();
+		fixture.reads[0].fulfill(DriverHistory.init);
+		drainNextTicks();
+		if (replacement.isDriverServed)
+		{
+			assert(fixture.reads.length == 2 && origin.sent.length == 0);
+			fixture.reads[1].fulfill(DriverHistory.init);
+			drainNextTicks();
+		}
+		assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
+		assert(origin.sent.countUntil!(frame => frame.canFind("unconfirmedUserEvent")) == (queuedOrigin ? 1 : 0));
+		size_t received;
+		foreach (frame; origin.sent)
+			if (frame.canFind("unconfirmedUserEvent"))
+			{
+				auto receipt = jsonParse!UnconfirmedUserEventEnvelope(frame);
+				assert(receipt.agent_acked && receipt.browser_nonce == nonce);
+				++received;
+			}
+		assert(received == 1);
+		assert(jsonParse!TaskHistoryEndMessage(requester.sent[$ - 1]).type == "task_history_end");
+	}
+}
+
+@("A receipt for an origin without a request waits for the driver history store")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = DriverHistoryPipelineFixture.tid;
+	auto origin = new StubWebSocketAdapter;
+	scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+	pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
+		assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
+		ws.send(data);
+	};
+	pipeline.whenHistoryLoaded(tid, () {});
+	enum nonce = "00000000-0000-4000-8000-000000000001";
+	pipeline.appendUnconfirmedUserMessage(tid, [ContentBlock("text", "prompt")],
+		null, null, nonce, null, nonce, true, origin);
+	assert(fixture.reads.length == 1 && origin.sent.length == 0);
+	fixture.reads[0].reject(new Exception("driver read failed"));
+	drainNextTicks();
+	assert(origin.sent.length == 1);
+	assert(jsonParse!UnconfirmedUserEventEnvelope(origin.sent[0]).agent_acked);
+}
+
+@("An agent-acknowledged submission waits for its origin's pending history replay")
+unittest
+{
+	import std.json : parseJSON;
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = DriverHistoryPipelineFixture.tid;
+	auto origin = new StubWebSocketAdapter;
+	scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int) {};
+	pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
+		ws.send(data);
+	};
+
+	pipeline.handleRequestHistory(origin, tid);
+	assert(fixture.reads.length == 1 && fixture.task.history.isLoading);
+	enum nonce = "00000000-0000-4000-8000-000000000001";
+	pipeline.appendUnconfirmedUserMessage(tid, [ContentBlock("text", "prompt")],
+		null, null, nonce, null, nonce, true, origin);
+	drainNextTicks();
+	assert(origin.sent.length == 0, "Receipt arrived before history replay");
+
+	fixture.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+	assert(origin.sent.length >= 3, "Replay must include both boundaries and the receipt");
+	assert(jsonParse!TaskHistoryStartMessage(origin.sent[0]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryEndMessage(origin.sent[$ - 1]).type == "task_history_end");
+	size_t receipts;
+	foreach (frame; origin.sent[1 .. $ - 1])
+	{
+		if ("unconfirmedUserEvent" !in parseJSON(frame))
+			continue;
+		++receipts;
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(frame);
+		assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
+		assert(fixture.task.history.length == 1
+			&& cast(string) fixture.task.history[0].toGC() == frame);
+	}
+	assert(receipts == 1);
+}
+
 // Resume provides an init even when the driver read cannot supply one.
 @("codex-child-history-init-order")
 unittest
@@ -3790,7 +3981,7 @@ JSONL");
 @("Claude history confirms the native UUID of the queued delivery")
 unittest
 {
-	import std.algorithm : canFind, startsWith;
+	import std.algorithm : any, canFind, startsWith;
 	import std.array : join;
 	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;

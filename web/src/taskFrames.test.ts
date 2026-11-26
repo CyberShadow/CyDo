@@ -6,7 +6,6 @@ import type {
 } from "./protocol";
 import {
   applyTaskControl,
-  reduceAgentAck,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
   requestHistoryReply,
@@ -389,12 +388,15 @@ it("inserts an unconfirmed user message once and acknowledges it by nonce", () =
   ]);
   const repeated = reduceUnconfirmedUserMessage(pending, userEvent, "nonce-1");
   expect(repeated.messages).toEqual(pending.messages);
-  expect(reduceAgentAck(repeated, "different-nonce").messages).toEqual(
-    pending.messages,
-  );
-  expect(reduceAgentAck(repeated, "nonce-1").messages).toMatchObject([
-    { nonce: "nonce-1", ackState: 2 },
-  ]);
+  expect(
+    reduceUnconfirmedUserMessage(
+      repeated,
+      userEvent,
+      "nonce-1",
+      undefined,
+      true,
+    ).messages,
+  ).toMatchObject([{ nonce: "nonce-1", ackState: 2 }]);
 });
 
 it("maps and clears a held End in task snapshots", () => {

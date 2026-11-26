@@ -398,7 +398,13 @@ it("routes unconfirmed messages and acknowledgments into the task transcript", (
       content: [{ text: "Pending prompt" }],
     },
   ]);
-  model.applyAgentAck(1, "nonce-1");
+  model.applyUnconfirmed(
+    1,
+    userMessage("Pending prompt"),
+    "nonce-1",
+    undefined,
+    true,
+  );
   expect(model.tasks.get(1)?.messages).toMatchObject([{ ackState: 2 }]);
 });
 

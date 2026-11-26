@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 10;
+enum protocolRevision = 11;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -1292,16 +1292,7 @@ struct UnconfirmedUserEventEnvelope
 	/// Present only for submissions from a browser.
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
-}
-
-/// Envelope signaling that the agent has acknowledged receipt of a user
-/// message but it has not yet entered the LLM context.
-/// Only emitted by agents that have a separable agent-ack signal (codex,
-/// copilot); skipped entirely by claude.
-struct AgentAckEnvelope
-{
-	int tid;
-	@JSONName("agentAck") string agentAck; // value: the correlation_id (nonce)
+	@JSONOptional bool agent_acked;
 }
 
 // ── Permission response structs ────────────────────────────────────────────
