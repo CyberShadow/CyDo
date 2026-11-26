@@ -21,7 +21,7 @@ import cydo.domain.storage.persistence : Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	ResolvedNativeHistoryContext;
-import cydo.runtime.launch.types : NativeHistoryProfile;
+import cydo.runtime.launch.types : NativeHistoryProfile, TaskIsolationOverrides;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
 	resolveSandboxForDiscovery;
 import cydo.domain.tasks.model : ProjectInfo, WorkspaceInfo;
@@ -37,6 +37,7 @@ struct DiscoveryTaskSnapshot
 	string agentName;
 	string workspace;
 	string projectPath;
+	TaskIsolationOverrides isolation;
 }
 
 struct NativeSessionKey
@@ -519,7 +520,7 @@ private:
 			try
 			{
 				auto context = ConfiguredNativeHistoryContext(td.agentName, td.workspace,
-					td.projectPath, false);
+					td.projectPath, false, td.isolation);
 				auto resolved = host_.resolveCurrentNativeHistoryContext(agent, context);
 				auto key = NativeSessionKey(resolved.profile.driver,
 					resolved.profile.root, td.agentSessionId);
@@ -1061,4 +1062,45 @@ unittest
 	socketManager.loop();
 	assert(entryDeletes == 0,
 		"a failed profile group must preserve its root-qualified cache entries");
+}
+
+unittest // Managed history in an inherited profile must not be offered again.
+{
+	import configy.attributes : SetInfo;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.protocol : TaskOverrides;
+	import cydo.runtime.launch.types : AgentScopeHost;
+	import std.typecons : Nullable;
+	import cydo.workflow.history.native_history : resolveNativeHistoryContext;
+	import std.process : environment;
+
+	enum profileRoot = "/tmp/cydo-discovery-inherited-profile";
+	auto previous = environment.get("CLAUDE_CONFIG_DIR");
+	environment["CLAUDE_CONFIG_DIR"] = profileRoot;
+	scope (exit)
+		if (previous is null)
+			environment.remove("CLAUDE_CONFIG_DIR");
+		else
+			environment["CLAUDE_CONFIG_DIR"] = previous;
+
+	CydoConfig config;
+	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	config.sandbox.env["HOME"] = "/tmp/cydo-discovery-home";
+	config.sandbox.isolate_environment = SetInfo!bool(true);
+	auto agent = new ClaudeCodeAgent;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		tryConfiguredAgent: (string name) => agent,
+		resolveCurrentNativeHistoryContext: (Agent actual,
+			const ref ConfiguredNativeHistoryContext context) =>
+			resolveNativeHistoryContext(config, actual, context, Nullable!AgentScopeHost.init),
+	));
+
+	TaskOverrides overrides;
+	overrides.isolate_environment = false;
+	DiscoveryTaskSnapshot[int] tasks;
+	tasks[1] = DiscoveryTaskSnapshot(1, 0, "completed", "managed-session", "claude", "",
+		"/tmp/project", TaskIsolationOverrides(overrides));
+	auto key = NativeSessionKey(AgentDriver.claude, profileRoot, "managed-session");
+	auto known = service.knownNativeSessionKeys(tasks);
+	assert(known.length == 1 && DiscoveryService.sessionKey(key) in known);
 }

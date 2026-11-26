@@ -241,6 +241,7 @@ workspaces: {}
 #       unsandboxed_command_execution: no
 #       isolate_processes: true
 #       isolate_environment: true
+#       allow_privileged_task_overrides: false
 #       paths:
 #         ~/work/shared: ro
 #       env:
@@ -282,6 +283,24 @@ workspaces: {}
 ##   untrusted repositories or prompts, or on a shared machine.
 # sandbox:
 #   unsandboxed_command_execution: no
+
+## allow_privileged_task_overrides
+## Purpose: Permits per-task prompt templates and settings that loosen the inherited sandbox.
+## Type: Boolean.
+## Default: False. A set agent value replaces the global value, and a set
+##   workspace value replaces both. Explicit false counts.
+##   A task may tighten read_only or the command verdict without this setting.
+##   A writable override on a read-only type, a more permissive command
+##   verdict, any per-task isolation flag, and prompt template overrides require it.
+##   Prompt template overrides render as the server user. A saved template
+##   requires permission when it is used. After the first submission is
+##   accepted, the first-message template is no longer used or checked.
+##   Task launches still refuse saved sandbox overrides that require permission
+##   when the setting is disabled.
+##   A read-only task cannot use read_only: false on an inherited worktree.
+##   A task's own worktree stays writable even with read_only: true.
+# sandbox:
+#   allow_privileged_task_overrides: false
 
 ## isolate_filesystem
 ## Purpose: Restricts filesystem access to sandbox mounts.
@@ -491,6 +510,7 @@ workspaces: {}
 #   unsandboxed_command_execution: no
 #   isolate_processes: true
 #   isolate_environment: true
+#   allow_privileged_task_overrides: false
 #   paths:
 #     /usr/share: ro
 #     ~/work/cydo-scratch: rw
@@ -765,6 +785,7 @@ workspaces: {}
 #       unsandboxed_command_execution: no
 #       isolate_processes: true
 #       isolate_environment: true
+#       allow_privileged_task_overrides: false
 #       paths:
 #         /usr/share: ro
 #       env:

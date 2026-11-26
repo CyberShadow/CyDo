@@ -54,6 +54,10 @@ export type {
   UserMessageMergedEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
+  TaskOverrides,
+  TaskPromptsMessage,
+  TaskSettingsDefaults,
+  TaskSettingsMessage,
 } from "./generated/protocol";
 
 import type {
@@ -94,6 +98,10 @@ import type {
   UserMessageMergedEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
+  TaskOverrides,
+  TaskPromptsMessage,
+  TaskSettingsMessage,
+  TaskSettingsDefaults,
 } from "./generated/protocol";
 import type { TaskStatus } from "./types";
 
@@ -273,6 +281,7 @@ export interface TaskListEntry {
   error?: string;
   created_at?: number;
   last_active?: number;
+  overrides?: TaskOverrides;
 }
 export interface TasksListMessage {
   type: "tasks_list";
@@ -323,17 +332,35 @@ export interface WorkspacesListMessage {
     default_task_type?: string;
   }[];
 }
+export interface EntryPointInfo {
+  name: string;
+  task_type: string;
+  description: string;
+  model_class: string;
+  model_classes?: Record<string, string>;
+  read_only: boolean;
+  icon?: string;
+  settings_defaults?: Record<string, TaskSettingsDefaults>;
+}
+
+export interface ModelChoice {
+  name: string;
+  model: string;
+  effort: string;
+}
+
+export interface AgentInfo {
+  name: string;
+  driver: string;
+  display_name?: string;
+  is_available?: boolean;
+  supports_effort?: boolean;
+  models?: ModelChoice[];
+}
+
 export interface TaskTypesListMessage {
   type: "task_types_list";
-  entry_points: {
-    name: string;
-    task_type: string;
-    description: string;
-    model_class: string;
-    model_classes?: Record<string, string>;
-    read_only: boolean;
-    icon?: string;
-  }[];
+  entry_points: EntryPointInfo[];
   type_info: {
     name: string;
     icon?: string;
@@ -343,15 +370,7 @@ export interface TaskTypesListMessage {
 export interface ProjectTaskTypesListMessage {
   type: "project_task_types_list";
   project_path: string;
-  entry_points: {
-    name: string;
-    task_type: string;
-    description: string;
-    model_class: string;
-    model_classes?: Record<string, string>;
-    read_only: boolean;
-    icon?: string;
-  }[];
+  entry_points: EntryPointInfo[];
   type_info: {
     name: string;
     icon?: string;
@@ -359,12 +378,7 @@ export interface ProjectTaskTypesListMessage {
 }
 export interface AgentsListMessage {
   type: "agents_list";
-  agents: {
-    name: string;
-    driver: string;
-    display_name?: string;
-    is_available?: boolean;
-  }[];
+  agents: AgentInfo[];
   default_agent?: string;
 }
 export type HistoryOperationMechanism =
@@ -506,6 +520,8 @@ export type ControlMessage =
   | TaskCreatedMessage
   | TasksListMessage
   | TaskUpdatedMessage
+  | TaskPromptsMessage
+  | TaskSettingsMessage
   | TaskReloadMessage
   | FocusHintMessage
   | TitleUpdateMessage

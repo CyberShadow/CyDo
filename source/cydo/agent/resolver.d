@@ -1,11 +1,13 @@
 module cydo.agent.resolver;
 
 import std.conv : to;
+import std.array : join;
 import configy.attributes : SetInfo;
 
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.registry : agentRegistry;
 import cydo.domain.policy.permissions : PermissionSettings;
+import cydo.protocol : TaskOverrides;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PermissionsConfig;
 
 struct ResolvedAgent
@@ -107,6 +109,47 @@ PermissionSettings resolvePermissionSettings(ref CydoConfig config,
 	}
 	result.promptTimeout = promptTimeout.seconds;
 	return result;
+}
+
+bool resolveAllowPrivilegedTaskOverrides(ref CydoConfig config, string agentName, string workspaceName)
+{
+	auto result = config.sandbox.allow_privileged_task_overrides;
+	auto agentSetting = resolveConfiguredAgent(config, agentName).config.sandbox.allow_privileged_task_overrides;
+	if (agentSetting.set)
+		result = agentSetting;
+	if (workspaceName.length == 0)
+		return result.set && result.value;
+
+	foreach (ref workspace; config.workspaces)
+		if (workspace.name == workspaceName)
+		{
+			auto setting = workspace.sandbox.allow_privileged_task_overrides;
+			if (setting.set)
+				return setting.value;
+			return result.set && result.value;
+		}
+	throw new Exception("Privileged task override settings for a deleted or unknown workspace: "
+		~ workspaceName);
+}
+
+final class PrivilegedTaskOverrideRefusal : Exception
+{
+	this(string message) { super(message); }
+}
+
+string privilegedTaskOverrideError(const TaskOverrides overrides, string agentName,
+	string workspaceName, lazy bool allowed, string[] loosenedFields = null,
+	bool usesPromptTemplate = true)
+{
+	string[] fields = loosenedFields;
+	if (usesPromptTemplate && !overrides.prompt_template.isNull)
+		fields ~= "prompt_template";
+	if (!overrides.system_prompt_template.isNull)
+		fields ~= "system_prompt_template";
+	if (fields.length == 0 || allowed)
+		return null;
+	return "Task override " ~ fields.join(", ") ~ " requires sandbox.allow_privileged_task_overrides for agent '"
+		~ agentName ~ "' / workspace '" ~ workspaceName ~ "'. Reset the override or enable the setting.";
 }
 
 SetInfo!string resolveUnsandboxedCommandExecution(ref CydoConfig config,
@@ -282,4 +325,55 @@ unittest
 	assert(resolveUnsandboxedCommandExecution(config, "codex", "local", source).value == "ask");
 	assert(source == "workspaces['local'].sandbox");
 	assertThrown!Exception(resolveUnsandboxedCommandExecution(config, "codex", "missing", source));
+}
+
+unittest
+{
+	import cydo.runtime.config.yaml : loadConfigYaml, parseConfigNode;
+
+	enum path = "task-loosening.yaml";
+	auto config = parseConfigNode!CydoConfig(loadConfigYaml(q"YAML
+sandbox:
+  allow_privileged_task_overrides: true
+agents:
+  inherited:
+    driver: claude
+  blocked:
+    driver: claude
+    sandbox:
+      allow_privileged_task_overrides: false
+  allowed:
+    driver: claude
+    sandbox:
+      allow_privileged_task_overrides: true
+workspaces:
+  inherited:
+    root: /tmp
+  blocked:
+    root: /tmp
+    sandbox:
+      allow_privileged_task_overrides: false
+  allowed:
+    root: /tmp
+    sandbox:
+      allow_privileged_task_overrides: true
+YAML", path), path);
+
+	assert(config.sandbox.allow_privileged_task_overrides.set);
+	assert(!config.agents["inherited"].sandbox.allow_privileged_task_overrides.set);
+	assert(!config.workspaces[0].sandbox.allow_privileged_task_overrides.set);
+	assert(resolveAllowPrivilegedTaskOverrides(config, "inherited", "inherited"));
+	assert(!resolveAllowPrivilegedTaskOverrides(config, "blocked", "inherited"));
+	assert(resolveAllowPrivilegedTaskOverrides(config, "allowed", "inherited"));
+	assert(!resolveAllowPrivilegedTaskOverrides(config, "allowed", "blocked"));
+	assert(resolveAllowPrivilegedTaskOverrides(config, "blocked", "allowed"));
+
+	auto defaults = parseConfigNode!CydoConfig(loadConfigYaml(q"YAML
+workspaces: {}
+agents:
+  local:
+    driver: claude
+YAML", path), path);
+	assert(!defaults.sandbox.allow_privileged_task_overrides.set);
+	assert(!resolveAllowPrivilegedTaskOverrides(defaults, "local", ""));
 }

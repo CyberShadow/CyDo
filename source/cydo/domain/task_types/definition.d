@@ -4,6 +4,10 @@
 /// See docs/task-types.md for the design document.
 module cydo.domain.task_types.definition;
 
+import std.typecons : Nullable;
+import cydo.protocol : TaskOverrides;
+import djinja.ast.node : TemplateAstNode = Node, TemplateNode;
+
 import configy.attributes : Key, Name, Optional;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
@@ -47,7 +51,7 @@ private:
 	string source_;
 
 public:
-	this(string source)
+	this(string source) pure
 	{
 		source_ = source;
 	}
@@ -135,6 +139,19 @@ struct UserEntryPointDef
 	{
 		return task_type.length > 0 ? task_type : name;
 	}
+}
+
+TaskTypeDef applyTaskOverrides(TaskTypeDef def, const TaskOverrides overrides) pure
+{
+	if (!overrides.model_class.isNull)
+		def.model_class = DjinjaTemplate(overrides.model_class.get);
+	if (!overrides.read_only.isNull)
+		def.read_only = overrides.read_only.get;
+	if (!overrides.allow_native_subagents.isNull)
+		def.allow_native_subagents = overrides.allow_native_subagents.get;
+	if (!overrides.unsandboxed_command_execution.isNull)
+		def.unsandboxed_command_execution = overrides.unsandboxed_command_execution.get;
+	return def;
 }
 
 struct TaskTypeDef
@@ -1875,7 +1892,6 @@ private string detectCycle(TaskTypeDef[] types, string current, string[] visited
 string promptTemplateSource(const(string)[] dirs, string name)
 {
 	import std.path : buildPath;
-	import std.regex : ctRegex, matchFirst, replaceAll;
 	import std.utf : UTFException, validate;
 
 	if (name.canFind('\0'))
@@ -1893,16 +1909,84 @@ string promptTemplateSource(const(string)[] dirs, string name)
 		catch (UTFException e)
 			throw new ConfigFileException(ConfigErrorKind.invalid, path, e.msg);
 
-		static immutable defaultPlaceholder = ctRegex!`\{\{\s*default\s*\}\}`;
-		if (source.matchFirst(defaultPlaceholder).empty)
-			return source;
-		auto overridden = promptTemplateSource(dirs[i + 1 .. $], name);
-		if (overridden is null)
-			throw new ConfigFileException(ConfigErrorKind.invalid, path, format(
-				"extends {{ default }}, but nothing further down the prompt search path has '%s'", name));
-		return source.replaceAll!(m => overridden)(defaultPlaceholder);
+		return expandTemplateDefault(source, path, name, promptTemplateSource(dirs[i + 1 .. $], name));
 	}
 	return null;
+}
+
+struct TaskOverrideDrop
+{
+	string field;
+	string reason;
+}
+
+struct TaskOverrideCarry
+{
+	TaskOverrides kept;
+	TaskOverrideDrop[] dropped;
+}
+
+struct TaskTemplateDefaults
+{
+	string prompt_template;
+	string system_prompt_template;
+}
+
+struct TaskTemplateAmendments
+{
+	bool prompt_template;
+	bool system_prompt_template;
+}
+
+TaskOverrideCarry carryOverridesToType(TaskOverrides overrides, const TaskTypeDef newType,
+	TaskTemplateDefaults previous, TaskTemplateDefaults destination,
+	TaskTemplateAmendments amendments = TaskTemplateAmendments.init) pure
+{
+	TaskOverrideCarry result;
+	result.kept = overrides;
+	if (!overrides.allow_native_subagents.isNull && overrides.allow_native_subagents.get
+		&& newType.creatable_tasks.length > 0)
+	{
+		result.kept.allow_native_subagents.nullify();
+		result.dropped ~= TaskOverrideDrop("allow_native_subagents", "the new type has creatable tasks");
+	}
+	static foreach (field; ["prompt_template", "system_prompt_template"])
+	{{
+		auto source = __traits(getMember, overrides, field);
+		if (!source.isNull)
+		{
+			string reason;
+			auto before = __traits(getMember, previous, field);
+			auto after = __traits(getMember, destination, field);
+			if (__traits(getMember, amendments, field))
+			{
+				if (after is null)
+					reason = "no default " ~ field ~ " in " ~ newType.name ~ " to extend";
+			}
+			else if ((before is null) != (after is null) || before != after)
+				reason = "full replacement written for a different default";
+			if (reason.length > 0)
+			{
+				__traits(getMember, result.kept, field).nullify();
+				result.dropped ~= TaskOverrideDrop(field, reason);
+			}
+		}
+	}}
+	return result;
+}
+
+private string expandTemplateDefault(string source, string path, string name, lazy string inheritedSource)
+{
+	import std.regex : ctRegex, matchFirst, replaceAll;
+
+	static immutable defaultPlaceholder = ctRegex!`\{\{\s*default\s*\}\}`;
+	if (source.matchFirst(defaultPlaceholder).empty)
+		return source;
+	auto inherited = inheritedSource;
+	if (inherited is null)
+		throw new ConfigFileException(ConfigErrorKind.invalid, path, format(
+			"extends {{ default }}, but nothing further down the prompt search path has '%s'", name));
+	return source.replaceAll!(m => inherited)(defaultPlaceholder);
 }
 
 unittest
@@ -1938,43 +2022,28 @@ unittest
 	assertThrown(promptTemplateSource(dirs, "prompts/b.md"));
 }
 
-/// Render a prompt template: `{{key}}` placeholders take their values from
-/// the given map, and `{{ read_file("path") }}` is the text of that file.
-string substituteVars(string text, string[string] vars)
+private TemplateNode parsePromptTemplate(string text)
 {
 	import std.conv : ConvException;
 	import std.utf : UTFException;
+	import cydo.foundation.text.template_functions : loadTemplate;
 
-	import djinja.ast : TemplateNode;
-	import djinja.ast.node : IdentNode;
-	import djinja.render : Render;
-	import uninode.serialization : serialize = serializeToUniNode;
-
-	import cydo.foundation.text.template_functions : loadTemplate, registerTemplateFunctions;
-
-	TemplateNode tmpl;
 	try
-		tmpl = loadTemplate(text);
+		return loadTemplate(text);
 	catch (ConvException e)
 		throw new PromptConfigException("Invalid numeric literal in prompt template: " ~ e.msg, e);
 	catch (UTFException e)
 		throw new PromptConfigException("Invalid UTF-8 in prompt template: " ~ e.msg, e);
+}
 
-	class StrictRenderer : Render
-	{
-		this() { super(tmpl); }
-
-		override void visit(IdentNode node)
-		{
-			if (node.name.length != 0 && node.name !in vars)
-				throw new PromptConfigException("Unknown template variable: " ~ node.name ~ " in " ~ text);
-			super.visit(node);
-		}
-	}
-
-	auto renderer = new StrictRenderer;
-	registerTemplateFunctions(renderer);
-	return renderer.render(serialize(vars));
+/// Render a prompt template: `{{key}}` placeholders take their values from
+/// the given map, and `{{ read_file("path") }}` is the text of that file.
+string substituteVars(string text, string[string] vars)
+{
+	try
+		return renderPromptTemplate(parsePromptTemplate(text), vars, true);
+	catch (PromptConfigException e)
+		throw new PromptConfigException(e.msg ~ " in " ~ text, e);
 }
 
 unittest // Line prefixes are literal in task templates.
@@ -2014,19 +2083,308 @@ unittest
 	assertThrown(substituteVars(`{{ read_file("/nonexistent/cydo-test.md") }}`, null));
 }
 
-/// Render a prompt template by reading the template file and substituting
-/// placeholders. Returns the raw description if no template is defined.
+struct TaskTemplateSource
+{
+	string text;
+	string inherited;
+	string overrideField;
+	private ParsedTemplateOverride parsedOverride;
+}
+
+TaskTemplateSource resolvePromptSource(ref TaskTypeDef def, string[] typesDirs,
+	string edgeTemplate = "", Nullable!string sourceOverride = Nullable!string.init)
+{
+	auto name = edgeTemplate.length > 0 ? edgeTemplate : def.prompt_template;
+	return resolveTemplateSource(typesDirs, name, sourceOverride, def.name ~ ".prompt_template");
+}
+
+TaskTemplateSource resolveSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
+	Nullable!string sourceOverride = Nullable!string.init)
+{
+	return resolveTemplateSource(typesDirs, def.system_prompt_template, sourceOverride,
+		def.name ~ ".system_prompt_template");
+}
+
+private TaskTemplateSource resolveTemplateSource(string[] typesDirs, string name,
+	Nullable!string sourceOverride, string field)
+{
+	auto inherited = () => name.length > 0 ? promptTemplateSource(typesDirs, name) : null;
+	if (sourceOverride.isNull)
+		return TaskTemplateSource(inherited());
+	auto source = sourceOverride.get;
+	auto parsed = parseTaskTemplateOverride(source, field);
+	if (!parsed.isAmendment)
+		return TaskTemplateSource(source, null, field, parsed);
+	auto defaultSource = inherited();
+	if (defaultSource is null)
+		throw new ConfigFileException(ConfigErrorKind.invalid, field, format(
+			"extends {{ default }}, but nothing further down the prompt search path has '%s'", name));
+	return TaskTemplateSource(source, defaultSource, field, parsed);
+}
+
+private struct ParsedTemplateOverride
+{
+	TemplateNode ast;
+	bool[string] locals;
+	bool[string] localFunctions;
+	bool[string] localMacros;
+	string[] references;
+	string[] assignmentReferences;
+
+	struct Callable
+	{
+		string name;
+		string kind;
+	}
+	Callable[] callables;
+
+	bool isAmendment;
+
+	void validateNames(string[string] vars)
+	{
+		import djinja.algo.functions : globalFunctions;
+		import djinja.algo.filters : globalFilters;
+		import djinja.algo.tests : globalTests;
+
+		// Djinja registers functions, filters and tests in the same namespace.
+		bool[string] globalCallables = ["read_file": true];
+		foreach (name; globalFunctions().keys ~ globalFilters().keys ~ globalTests().keys)
+			globalCallables[name] = true;
+		foreach (name; references)
+			if (name !in vars && name !in locals)
+				throw new PromptConfigException("Unknown template variable: " ~ name);
+		foreach (name; assignmentReferences)
+			if (name !in vars && name !in locals)
+				throw new PromptConfigException("Unknown template variable: " ~ name);
+		foreach (call; callables)
+			if (call.name !in localMacros
+				&& (call.kind == "macro" || (call.name !in globalCallables && call.name !in localFunctions)))
+				throw new PromptConfigException("Unknown template " ~ call.kind ~ ": " ~ call.name);
+	}
+}
+
+private ParsedTemplateOverride parseTemplateOverride(string source)
+{
+	import djinja.ast.node;
+	import std.traits : isArray, isAssociativeArray;
+
+	ParsedTemplateOverride parsed;
+	parsed.ast = parsePromptTemplate(source);
+
+	void visit(TemplateAstNode node)
+	{
+		if (node is null)
+			return;
+
+		void children(T)(T value)
+		{
+			static if (is(T : TemplateAstNode))
+				visit(value);
+			else static if (is(T == Nullable!U, U) && is(U : TemplateAstNode))
+			{
+				if (!value.isNull)
+					visit(value.get);
+			}
+			else static if ((isArray!T || isAssociativeArray!T) && !is(T == string))
+				foreach (child; value)
+					children(child);
+		}
+
+		void collectCall(TemplateAstNode expression, string kind)
+		{
+			auto args = cast(DictNode) expression;
+			auto nameNode = "name" in args.dict;
+			auto name = nameNode is null ? null : cast(StringNode) *nameNode;
+			enforce(name !is null && "varargs" in args.dict && "kwargs" in args.dict,
+				"Template call requires a named callable");
+			parsed.callables ~= ParsedTemplateOverride.Callable(name.str, kind);
+			children(args.dict["varargs"]);
+			children(args.dict["kwargs"]);
+		}
+
+		void collectArguments(Arg[] arguments)
+		{
+			foreach (argument; arguments)
+			{
+				parsed.locals[argument.name] = true;
+				children(argument.defaultExpr);
+			}
+			parsed.locals["varargs"] = true;
+			parsed.locals["kwargs"] = true;
+		}
+
+		if (auto templateNode = cast(TemplateNode) node)
+			children(templateNode.stmt);
+		else if (auto ident = cast(IdentNode) node)
+		{
+			if (ident.name.length > 0)
+				parsed.references ~= ident.name;
+			foreach (selector; ident.subIdents)
+			{
+				if (cast(CallArgsNode) selector)
+					collectCall(selector, "callable");
+				else
+					children(selector);
+			}
+		}
+		else if (auto binary = cast(BinOpNode) node)
+		{
+			import djinja.lexer : Operator;
+			children(binary.lhs);
+			if (binary.op == Operator.Filter || binary.op == Operator.Is)
+				collectCall(binary.rhs, binary.op == Operator.Filter ? "filter" : "test");
+			else
+				children(binary.rhs);
+		}
+		else if (auto block = cast(BlockNode) node)
+		{
+			// Render.visit(BlockNode) supplies super to an overriding block.
+			parsed.localFunctions["super"] = true;
+			children(block.stmt);
+		}
+		else if (auto filterBlock = cast(FilterBlockNode) node)
+		{
+			collectCall(filterBlock.args.get, "block filter");
+			children(filterBlock.block);
+		}
+		else if (auto target = cast(AssignableNode) node)
+		{
+			if (target.subIdents.length == 0)
+				parsed.locals[target.name] = true;
+			else
+				parsed.assignmentReferences ~= target.name;
+			children(target.subIdents);
+		}
+		else if (auto loop = cast(ForNode) node)
+		{
+			foreach (name; loop.keys)
+				parsed.locals[name] = true;
+			parsed.locals["loop"] = true;
+			parsed.localFunctions["cycle"] = true;
+			parsed.localFunctions["changed"] = true;
+			if (loop.isRecursive)
+				parsed.localFunctions["loop"] = true;
+			children(loop.iterable);
+			children(loop.cond);
+			children(loop.block);
+			children(loop.other);
+		}
+		else if (auto imported = cast(ImportNode) node)
+		{
+			foreach (name; imported.macrosNames)
+				parsed.localMacros[name.become] = true;
+			children(imported.tmplBlock);
+		}
+		else if (auto macroNode = cast(MacroNode) node)
+		{
+			parsed.localMacros[macroNode.name] = true;
+			collectArguments(macroNode.args);
+			children(macroNode.block);
+		}
+		else if (auto call = cast(CallNode) node)
+		{
+			parsed.localMacros["caller"] = true;
+			parsed.callables ~= ParsedTemplateOverride.Callable(call.macroName, "macro");
+			collectArguments(call.formArgs);
+			children(call.factArgs);
+			children(call.block);
+		}
+		else
+		{
+			static foreach (T; NodeTypes)
+				if (auto typed = cast(T) node)
+				{
+					static foreach (i; 0 .. T.tupleof.length)
+						children(typed.tupleof[i]);
+					return;
+				}
+			assert(false, "Unknown template AST node");
+		}
+	}
+
+	// Macro bodies can see bindings established after their declaration.
+	visit(parsed.ast);
+	parsed.isAmendment = parsed.references.canFind("default") || parsed.assignmentReferences.canFind("default");
+	return parsed;
+}
+
+private ParsedTemplateOverride parseTaskTemplateOverride(string source, string field)
+{
+	try
+		return parseTemplateOverride(source);
+	catch (Exception e)
+		throw new ConfigFileException(ConfigErrorKind.invalid, field, e.msg);
+}
+
+TaskTemplateAmendments taskTemplateAmendments(TaskOverrides overrides)
+{
+	TaskTemplateAmendments result;
+	static foreach (field; ["prompt_template", "system_prompt_template"])
+	{{
+		auto source = __traits(getMember, overrides, field);
+		if (!source.isNull)
+			__traits(getMember, result, field) = parseTaskTemplateOverride(source.get, field).isAmendment;
+	}}
+	return result;
+}
+
+private string renderPromptTemplate(TemplateNode ast, string[string] vars, bool checkEvaluatedNames)
+{
+	import djinja.ast.node : IdentNode;
+	import djinja.render : Render;
+	import cydo.foundation.text.template_functions : registerTemplateFunctions;
+	import uninode.serialization : serialize = serializeToUniNode;
+
+	class PromptRenderer : Render
+	{
+		this() { super(ast); }
+
+		override void visit(IdentNode node)
+		{
+			if (checkEvaluatedNames && node.name.length != 0 && node.name !in vars)
+				throw new PromptConfigException("Unknown template variable: " ~ node.name);
+			super.visit(node);
+		}
+	}
+
+	auto renderer = new PromptRenderer;
+	registerTemplateFunctions(renderer);
+	return renderer.render(serialize(vars));
+}
+
+private string validateTemplateOverride(ParsedTemplateOverride parsed, string defaultSource, string[string] vars)
+{
+	if (parsed.isAmendment)
+	{
+		enforce(defaultSource !is null, "Template references default, but has no default to extend");
+		vars["default"] = substituteVars(defaultSource, vars);
+	}
+	parsed.validateNames(vars);
+	return renderPromptTemplate(parsed.ast, vars, false);
+}
+
+private string renderTaskTemplate(TaskTemplateSource source, string[string] vars)
+{
+	if (source.overrideField.length == 0)
+		return substituteVars(source.text, vars);
+	try
+		return validateTemplateOverride(source.parsedOverride, source.inherited, vars);
+	catch (Exception e)
+		throw new ConfigFileException(ConfigErrorKind.invalid, source.overrideField, e.msg);
+}
+
 string renderPrompt(ref TaskTypeDef def, string description, string[] typesDirs,
 	string outputFile = "", string edgeTemplate = "", string[string] extraVars = null)
 {
+	auto source = resolvePromptSource(def, typesDirs, edgeTemplate);
+	return renderPromptSource(def, description, source, outputFile, extraVars);
+}
+
+string renderPromptSource(ref TaskTypeDef def, string description, TaskTemplateSource source,
+	string outputFile = "", string[string] extraVars = null)
+{
 	import std.path : dirName;
-
-	auto templateName = edgeTemplate.length > 0 ? edgeTemplate : def.prompt_template;
-	if (templateName.length == 0)
-		return description;
-
-	auto templateText = promptTemplateSource(typesDirs, templateName);
-	if (templateText is null)
+	if (source.text is null && source.overrideField.length == 0)
 		return description;
 
 	string[string] vars;
@@ -2040,7 +2398,7 @@ string renderPrompt(ref TaskTypeDef def, string description, string[] typesDirs,
 	}
 	foreach (k, v; extraVars)
 		vars[k] = v;
-	return substituteVars(templateText, vars);
+	return renderTaskTemplate(source, vars);
 }
 
 /// Load and render a system prompt template from disk. Returns null if the
@@ -2050,12 +2408,16 @@ string renderPrompt(ref TaskTypeDef def, string description, string[] typesDirs,
 string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
 	string outputFile = "", string[string] extraVars = null)
 {
+	return renderSystemPromptSource(def, typesDirs, resolveSystemPromptSource(def, typesDirs),
+		outputFile, extraVars);
+}
+
+string renderSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
+	TaskTemplateSource source, string outputFile = "", string[string] extraVars = null)
+{
 	import std.path : buildPath, dirName;
 
-	if (def.system_prompt_template.length == 0 || typesDirs.length == 0)
-		return null;
-	auto rolePromptText = promptTemplateSource(typesDirs, def.system_prompt_template);
-	if (rolePromptText is null)
+	if (source.text is null && source.overrideField.length == 0)
 		return null;
 	if ("generated_guidance" !in extraVars)
 		throw new Exception(format(
@@ -2071,7 +2433,7 @@ string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
 	}
 	foreach (k, v; extraVars)
 		vars[k] = v;
-	auto rolePrompt = substituteVars(rolePromptText, vars);
+	auto rolePrompt = renderTaskTemplate(source, vars);
 
 	auto masterText = promptTemplateSource(typesDirs, "system_prompts/master.md");
 	enforce!PromptConfigException(masterText !is null, format(
@@ -2082,32 +2444,39 @@ string loadSystemPrompt(ref TaskTypeDef def, string[] typesDirs,
 	return substituteVars(masterText, vars);
 }
 
-/// Read the project's MEMORY.md and wrap it in a preamble block.
-/// Returns null when def is null, def.memory is false, or projectPath is empty.
-/// Creates MEMORY.md on demand if missing. An empty or whitespace-only file
-/// renders as the placeholder "(Memory is currently empty.)".
-/// Re-reads from disk on every call — supports mid-session memory updates.
-string loadProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDirs)
+/// Ensure MEMORY.md exists for a task that uses project memory.
+void ensureProjectMemory(TaskTypeDef* def, string projectPath)
 {
-	import std.file : exists, mkdirRecurse, readText;
-	import std.file : write;
+	import std.file : exists, mkdirRecurse, write;
+	import std.path : buildPath;
+
+	if (def is null || !def.memory || projectPath.length == 0)
+		return;
+
+	auto memoryDir = buildPath(projectPath, ".cydo", "memory");
+	auto memoryFile = buildPath(memoryDir, "MEMORY.md");
+	if (!exists(memoryFile))
+	{
+		mkdirRecurse(memoryDir);
+		write(memoryFile, "");
+	}
+}
+
+/// Read and frame current project memory without creating files.
+string readProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDirs)
+{
+	import std.file : exists, readText;
 	import std.path : buildPath;
 	import std.utf : UTFException;
 
-	if (def is null || !def.memory)
-		return null;
-	if (projectPath.length == 0)
+	if (def is null || !def.memory || projectPath.length == 0)
 		return null;
 
 	auto memoryDir = buildPath(projectPath, ".cydo", "memory");
 	auto memoryFile = buildPath(memoryDir, "MEMORY.md");
-	mkdirRecurse(memoryDir);
-	if (!exists(memoryFile))
-		write(memoryFile, "");
-
 	string raw;
 	try
-		raw = readText(memoryFile);
+		raw = exists(memoryFile) ? readText(memoryFile) : null;
 	catch (UTFException e)
 		throw new PromptConfigException("Invalid UTF-8 in project memory '" ~ memoryFile ~ "': " ~ e.msg, e);
 	auto contents = raw.strip.length == 0
@@ -2122,6 +2491,12 @@ string loadProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDir
 		"memory_dir": memoryDir,
 		"memory_contents": contents,
 	]);
+}
+
+string loadProjectMemory(TaskTypeDef* def, string projectPath, string[] typesDirs)
+{
+	ensureProjectMemory(def, projectPath);
+	return readProjectMemory(def, projectPath, typesDirs);
 }
 
 unittest
@@ -2612,12 +2987,17 @@ string[string] buildTaskGuidancePromptVars(TaskTypeDef[] allTypes, string typeNa
 /// Load a task type system prompt with generated task/mode/handoff guidance.
 string loadTaskTypeSystemPrompt(ref TaskTypeDef def, TaskTypeDef[] allTypes,
 	string typeName, string[] typesDirs, string outputFile = "",
-	string[string] extraVars = null, SingletonDef[] singletons = null)
+	string[string] extraVars = null, SingletonDef[] singletons = null,
+	Nullable!string sourceOverride = Nullable!string.init,
+	TaskTemplateSource* sourceUsed = null)
 {
 	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons);
 	foreach (k, v; extraVars)
 		vars[k] = v;
-	return loadSystemPrompt(def, typesDirs, outputFile, vars);
+	auto source = resolveSystemPromptSource(def, typesDirs, sourceOverride);
+	if (sourceUsed !is null)
+		*sourceUsed = source;
+	return renderSystemPromptSource(def, typesDirs, source, outputFile, vars);
 }
 
 unittest
@@ -2850,4 +3230,296 @@ unittest
 	auto def = TaskTypeDef(name: "worker", unsandboxed_command_execution: "maybe");
 	auto errors = validateTaskTypes([def], [], [], &isKnownTestAgent);
 	assert(errors.canFind!(e => e.canFind("task type 'worker': unsandboxed_command_execution")));
+}
+
+unittest
+{
+	import ae.utils.json : jsonParse;
+
+	auto inherited = TaskTypeDef(name: "worker", prompt_template: "prompt.md",
+		system_prompt_template: "role.md");
+	inherited.read_only = true;
+	inherited.allow_native_subagents = true;
+	inherited.unsandboxed_command_execution = "ask";
+	auto unchanged = applyTaskOverrides(inherited, TaskOverrides.init);
+	assert(resolveModelClass(unchanged.model_class, "", "") == "large");
+	assert(unchanged.read_only && unchanged.allow_native_subagents);
+	assert(unchanged.unsandboxed_command_execution == "ask");
+
+	auto overrides = jsonParse!TaskOverrides(
+		`{"model_class":"small","read_only":false,"allow_native_subagents":false,"unsandboxed_command_execution":"no"}`);
+	auto patched = applyTaskOverrides(inherited, overrides);
+	assert(resolveModelClass(patched.model_class, "", "") == "small");
+	assert(!patched.read_only && !patched.allow_native_subagents);
+	assert(patched.unsandboxed_command_execution == "no");
+	assert(patched.name == "worker");
+	assert(patched.prompt_template == "prompt.md" && patched.system_prompt_template == "role.md");
+}
+
+unittest
+{
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.process : thisProcessID;
+	import std.conv : to;
+
+	auto root = buildPath(tempDir(), "cydo-task-override-templates-" ~ thisProcessID.to!string);
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, "prompt.md"), "task {{ description }}");
+	write(buildPath(root, "edge.md"), "edge {{ description }}");
+	write(buildPath(root, "role.md"), "base role");
+	auto type = TaskTypeDef(prompt_template: "prompt.md", system_prompt_template: "role.md");
+
+	auto vars = ["description": "description"];
+	auto prompt = resolvePromptSource(type, [root], "", Nullable!string("before {{ default }} after"));
+	assert(renderTaskTemplate(prompt, vars) == "before task description after");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root], "edge.md",
+		Nullable!string("{{ default }}")), vars) == "edge description");
+	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root],
+		Nullable!string("before {{ default }} after")), vars) == "before base role after");
+
+	foreach (placeholder; ["{{default}}", "{{  default  }}"])
+	{
+		auto amendment = Nullable!string("before " ~ placeholder);
+		assert(renderTaskTemplate(resolvePromptSource(type, [root], "", amendment), vars)
+			== "before task description");
+		assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], amendment), vars)
+			== "before base role");
+
+		import std.exception : assertThrown;
+		assertThrown!ConfigFileException(resolvePromptSource(type, [], "", amendment));
+		assertThrown!ConfigFileException(resolveSystemPromptSource(type, [], amendment));
+	}
+
+	foreach (i, text; [`{{ "{{ default }}" }}`, `{# {{ default }} #}replacement`])
+	{
+		auto source = Nullable!string(text);
+		auto expected = ["{{ default }}", "replacement"][i];
+		foreach (dirs; [cast(string[]) null, [root]])
+		{
+			auto first = resolvePromptSource(type, dirs, "", source);
+			auto role = resolveSystemPromptSource(type, dirs, source);
+			assert(first.inherited is null && role.inherited is null);
+			assert(renderTaskTemplate(first, vars) == expected);
+			assert(renderTaskTemplate(role, vars) == expected);
+		}
+	}
+
+	import std.exception : assertThrown;
+	auto filtered = Nullable!string("{{ default | upper }}");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root], "", filtered), vars) == "TASK DESCRIPTION");
+	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], filtered), vars) == "BASE ROLE");
+	assertThrown!ConfigFileException(resolvePromptSource(type, [], "", filtered));
+	assertThrown!ConfigFileException(resolveSystemPromptSource(type, [], filtered));
+
+	enum replacement = "replacement {{ output_file }}";
+	assert(resolvePromptSource(type, [], "", Nullable!string(replacement)).text == replacement);
+	assert(resolveSystemPromptSource(type, [], Nullable!string(replacement)).text == replacement);
+
+	auto included = buildPath(root, "included.md");
+	write(included, "included {{ description }}");
+	auto source = resolvePromptSource(type, [root], "",
+		Nullable!string(`{% include "` ~ included ~ `" %} {{ read_file(path) }}`));
+	vars["path"] = buildPath(root, "role.md");
+	assert(renderTaskTemplate(source, vars) == "included description base role");
+	auto base = buildPath(root, "base.md");
+	write(base, "{% block role %}base role{% endblock %}");
+	auto extension = "{% extends '" ~ base ~ "' %}{% block role %}{{ super() }} extended{% endblock %}";
+	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], Nullable!string(extension)), vars)
+		== "base role extended");
+	import std.exception : collectException;
+	auto invalid = "{% extends '" ~ base ~ "' %}{% block role %}{{ unknown_role_callable() }}{% endblock %}";
+	auto error = collectException!ConfigFileException(renderTaskTemplate(
+		resolveSystemPromptSource(type, [root], Nullable!string(invalid)), vars));
+	assert(error !is null && error.msg.canFind("Unknown template callable: unknown_role_callable"));
+
+	enum skippedName = "{% if false %}{{ unused_value }}{% endif %}{{ description }}";
+	write(buildPath(root, "prompt.md"), skippedName);
+	write(buildPath(root, "role.md"), skippedName);
+	auto skippedAmendment = Nullable!string("before {{ default }} after");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root]), vars) == "description");
+	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root]), vars) == "description");
+	assert(renderTaskTemplate(resolvePromptSource(type, [root], "", skippedAmendment), vars) == "before description after");
+	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], skippedAmendment), vars) == "before description after");
+	auto skippedOverride = resolvePromptSource(type, [root], "", Nullable!string(skippedName));
+	auto skippedError = collectException!ConfigFileException(renderTaskTemplate(skippedOverride, vars));
+	assert(skippedError !is null && skippedError.msg.canFind("Unknown template variable: unused_value"));
+}
+
+unittest // Invalid arithmetic and selectors fail as template render errors.
+{
+	import std.exception : collectException;
+
+	auto type = TaskTypeDef(name: "worker");
+	foreach (source, expected; [
+		"{{ 1 // 0 }}": "Division by zero",
+		"{% set data = [1] %}{{ data[{}] }}": "Mapping cannot be used as a selector",
+	])
+	{
+		auto prompt = resolvePromptSource(type, [], "", Nullable!string(source));
+		auto error = collectException!ConfigFileException(renderTaskTemplate(prompt, null));
+		assert(error !is null && error.msg.canFind(expected), error is null ? source : error.msg);
+	}
+}
+
+unittest // Instance settings survive a type change even if the destination is more restrictive.
+{
+	TaskOverrides overrides;
+	overrides.model_class = "small";
+	overrides.effort = "high";
+	overrides.read_only = false;
+	overrides.unsandboxed_command_execution = "yes";
+	overrides.isolate_filesystem = false;
+	overrides.isolate_processes = false;
+	overrides.isolate_environment = false;
+
+	auto destination = TaskTypeDef(read_only: true, unsandboxed_command_execution: "no");
+	auto result = carryOverridesToType(overrides, destination, TaskTemplateDefaults.init, TaskTemplateDefaults.init);
+	assert(result.kept == overrides);
+	assert(result.dropped.length == 0);
+}
+
+unittest // Native subagents can stay enabled only on a type without creatable tasks.
+{
+	TaskTypeDef destination;
+	TaskOverrides overrides;
+	overrides.allow_native_subagents = true;
+	auto allowed = carryOverridesToType(overrides, destination, TaskTemplateDefaults.init, TaskTemplateDefaults.init);
+	assert(allowed.kept == overrides);
+	assert(allowed.dropped.length == 0);
+
+	destination.creatable_tasks = [
+		CreatableTaskDef("execute", "implement", WorktreeMode.inherit, "", "",
+			"Implement the requested change."),
+	];
+	auto dropped = carryOverridesToType(overrides, destination, TaskTemplateDefaults.init, TaskTemplateDefaults.init);
+	assert(dropped.kept == TaskOverrides.init);
+	assert(dropped.dropped == [TaskOverrideDrop("allow_native_subagents", "the new type has creatable tasks")]);
+
+	overrides.allow_native_subagents = false;
+	auto disabled = carryOverridesToType(overrides, destination, TaskTemplateDefaults.init, TaskTemplateDefaults.init);
+	assert(disabled.kept == overrides);
+	assert(disabled.dropped.length == 0);
+
+	auto unset = carryOverridesToType(TaskOverrides.init, destination, TaskTemplateDefaults.init, TaskTemplateDefaults.init);
+	assert(unset.kept == TaskOverrides.init);
+	assert(unset.dropped.length == 0);
+}
+
+unittest // Template carry compares resolved defaults, distinguishing empty from absent.
+{
+	auto type = TaskTypeDef(name: "destination");
+	static foreach (field; ["prompt_template", "system_prompt_template"])
+	{{
+		TaskOverrides overrides;
+		TaskTemplateDefaults emptyDefault;
+		__traits(getMember, emptyDefault, field) = "";
+		TaskTemplateDefaults otherDefault;
+		__traits(getMember, otherDefault, field) = "other";
+		auto absent = TaskTemplateDefaults.init;
+
+		foreach (placeholder; ["{{ default }}", "{{default}}", "{{  default  }}", "{{ default | upper }}"])
+		{
+			__traits(getMember, overrides, field) = "before " ~ placeholder ~ " after";
+			auto kept = carryOverridesToType(overrides, type, otherDefault, emptyDefault, taskTemplateAmendments(overrides));
+			assert(kept.kept == overrides && kept.dropped.length == 0, field);
+			auto missing = carryOverridesToType(overrides, type, emptyDefault, absent, taskTemplateAmendments(overrides));
+			assert(missing.kept == TaskOverrides.init, field);
+			assert(missing.dropped == [TaskOverrideDrop(field,
+				"no default " ~ field ~ " in destination to extend")], field);
+		}
+
+		foreach (replacement; ["replacement {{ output_file }}", "", `{{ "{{ default }}" }}`, `{# {{ default }} #}replacement`])
+		{
+			__traits(getMember, overrides, field) = replacement;
+			foreach (unchanged; [absent, emptyDefault, otherDefault])
+			{
+				auto kept = carryOverridesToType(overrides, type, unchanged, unchanged, taskTemplateAmendments(overrides));
+				assert(kept.kept == overrides && kept.dropped.length == 0, field);
+			}
+			foreach (changed; [absent, otherDefault])
+			{
+				auto dropped = carryOverridesToType(overrides, type, emptyDefault, changed, taskTemplateAmendments(overrides));
+				assert(dropped.kept == TaskOverrides.init, field);
+				assert(dropped.dropped == [TaskOverrideDrop(field,
+					"full replacement written for a different default")], field);
+			}
+		}
+	}}
+}
+
+unittest // Override variables are checked even along branches the render skips.
+{
+	import std.exception : collectException;
+
+	auto vars = ["task_description": "", "output_file": "/tmp/output.md"];
+	foreach (source; [
+		"{% if task_description %}{{ unknown_variable }}{% endif %}",
+		`{% if output_file == "/tmp/other.md" %}{{ unknown_variable }}{% endif %}`,
+		"{% for item in [] %}{{ unknown_variable }}{% endfor %}",
+		"{% macro render(value) %}{{ unknown_variable }}{% endmacro %}",
+	])
+	{
+		auto error = collectException(validateTemplateOverride(parseTemplateOverride(source), null, vars));
+		assert(error !is null && error.msg.canFind("unknown_variable"));
+	}
+
+	auto type = TaskTypeDef(name: "branch-test");
+	auto noDefault = Nullable!string("{% if task_description %}{{ default }}{% endif %}");
+	auto firstError = collectException!ConfigFileException(resolvePromptSource(type, null, "", noDefault));
+	auto roleError = collectException!ConfigFileException(resolveSystemPromptSource(type, null, noDefault));
+	assert(firstError !is null && firstError.msg.canFind("prompt_template"));
+	assert(roleError !is null && roleError.msg.canFind("system_prompt_template"));
+
+	auto role = resolveSystemPromptSource(type, null, Nullable!string(
+		"{% if generated_guidance %}{{ hidden_role_variable }}{% endif %}"));
+	auto unknownRole = collectException!ConfigFileException(renderSystemPromptSource(
+		type, null, role, "", ["generated_guidance": ""]));
+	assert(unknownRole !is null && unknownRole.msg.canFind("hidden_role_variable")
+		&& unknownRole.msg.canFind("system_prompt_template"));
+
+	enum locals = `{% set title = "local" %}{{ title }}`
+		~ `{% for item in [" loop"] %}{{ item }}{% endfor %}`
+		~ `{% macro label(value) %}{{ value }}{% endmacro %}{{ label(" macro") }}`;
+	assert(validateTemplateOverride(parseTemplateOverride(locals), null, vars) == "local loop macro");
+
+	enum callerExample = `{% macro wrap() %}{{ caller("positional", label="named") }}{% endmacro %}`
+		~ `{% call wrap() %}{{ varargs[0] }} {{ kwargs.label }}{% endcall %}`;
+	assert(validateTemplateOverride(parseTemplateOverride(callerExample), null, vars) == "positional named");
+
+	enum builtins = `{% filter upper %}hello{% endfilter %} `
+		~ `{{ " world" | upper }} {{ length(range(3)) }} {{ 1 is number }}`;
+	assert(validateTemplateOverride(parseTemplateOverride(builtins), null, vars) == "HELLO  WORLD 3 true");
+
+	enum laterBinding = `{% macro show() %}{{ label }}{% endmacro %}`
+		~ `{% set label = "ready" %}{{ show() }}`;
+	assert(validateTemplateOverride(parseTemplateOverride(laterBinding), null, vars) == "ready");
+
+	enum laterMacro = `{% macro show() %}{{ helper() }}{% endmacro %}`
+		~ `{% macro helper() %}ready{% endmacro %}{{ show() }}`;
+	assert(validateTemplateOverride(parseTemplateOverride(laterMacro), null, vars) == "ready");
+}
+
+unittest // Djinja's variable, function and macro namespaces resolve each name kind.
+{
+	import std.exception : collectException;
+
+	enum bracket = `{% macro bracket(s) %}{% endmacro return '[' ~ s ~ ']' %}`;
+	enum wrapper = `{% macro wrap() %}{{ caller() }}{% endmacro %}`;
+	foreach (row; [
+		["variable", "{{ value }}", "{{ unknown_name }}", "text"],
+		["callable", "{{ length(value) }}", "{{ unknown_name(value) }}", "4"],
+		["filter", bracket ~ "{{ value | bracket }}", "{{ value | unknown_name }}", "[text]"],
+		["block filter", bracket ~ "{% filter bracket %}text{% endfilter %}", "{% filter unknown_name %}text{% endfilter %}", "[text]"],
+		["test", "{{ value is defined }}", "{{ value is unknown_name }}", "true"],
+		["macro", wrapper ~ "{% call wrap() %}text{% endcall %}", "{% call unknown_name() %}text{% endcall %}", "text"],
+		["variable", "{% set values = [0] %}{% set values[0] = 1 %}{{ values[0] }}", "{% set unknown_name[0] = 1 %}", "1"],
+	])
+	{
+		auto vars = ["value": "text"];
+		assert(validateTemplateOverride(parseTemplateOverride(row[1]), null, vars) == row[3], row[0]);
+		auto error = collectException(validateTemplateOverride(parseTemplateOverride(row[2]), null, vars));
+		assert(error !is null && error.msg.canFind("Unknown template " ~ row[0] ~ ": unknown_name"), error is null ? row[2] : error.msg);
+	}
 }

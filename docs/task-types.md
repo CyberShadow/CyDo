@@ -115,15 +115,22 @@ different wording for different model families.
 
 ## Prompt Templates
 
-Every prompt CyDo sends is a [Jinja](https://jinja.palletsprojects.com/)
-template under `prompts/` or `system_prompts/`. CyDo takes the first
-matching file in this search order:
+Configured prompts use [Jinja](https://jinja.palletsprojects.com/) templates
+under `prompts/` or `system_prompts/`. CyDo takes the first matching file in
+this search order:
 
 1. `<project>/.cydo/defs/`
 2. Project pack directories, in reverse lexical order
 3. `~/.config/cydo/defs/`
 4. User pack directories, in reverse lexical order
 5. Shipped `defs/`
+
+A task can override its first-message template (`prompt_template`) or its
+role template (`system_prompt_template`). An override replaces the configured
+template, or can extend it with `{{ default }}` when a configured template exists.
+Overrides render as the server user. Setting an override and using a saved
+override require `sandbox.allow_privileged_task_overrides`. After the first
+submission is accepted, later messages skip the first-message template.
 
 A file higher up replaces the one below it. To add to a prompt instead of
 replacing it, write `{{ default }}` where the prompt from further down should

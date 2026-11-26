@@ -1,9 +1,11 @@
 module cydo.runtime.launch.types;
 
+import std.typecons : Nullable;
+
+import cydo.protocol : TaskOverrides;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.config : AgentDriver, MemorySize;
-import std.typecons : Nullable;
 
 struct AgentSandboxConfig
 {
@@ -31,6 +33,20 @@ struct AgentMemoryScope
 {
 	MemoryLimits limits;
 	AgentScopeHost host;
+}
+
+struct TaskIsolationOverrides
+{
+	Nullable!bool isolate_filesystem;
+	Nullable!bool isolate_processes;
+	Nullable!bool isolate_environment;
+
+	this(const TaskOverrides overrides) pure
+	{
+		isolate_filesystem = overrides.isolate_filesystem;
+		isolate_processes = overrides.isolate_processes;
+		isolate_environment = overrides.isolate_environment;
+	}
 }
 
 struct ResolvedSandbox

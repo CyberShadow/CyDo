@@ -2,6 +2,16 @@ module cydo.domain.policy.unsandboxed_command;
 
 import cydo.runtime.config : UnsandboxedCommandExecution, parseUnsandboxedCommandExecution;
 
+int restrictivenessRank(UnsandboxedCommandExecution verdict) pure
+{
+	final switch (verdict)
+	{
+		case UnsandboxedCommandExecution.no: return 0;
+		case UnsandboxedCommandExecution.ask: return 1;
+		case UnsandboxedCommandExecution.yes: return 2;
+	}
+}
+
 enum string defaultUnsandboxedCommandExecutionExpr = `{{ "ask" if interactive else "no" }}`;
 
 UnsandboxedCommandExecution evaluateUnsandboxedCommandExecution(string expression,
@@ -50,4 +60,11 @@ unittest
 	auto error = collectException(evaluate(`{{ "maybe" }}`, "workspace 'local'",
 		"chat", true));
 	assert(error && error.msg.canFind("workspace 'local'") && error.msg.canFind("maybe"));
+}
+
+unittest
+{
+	alias Verdict = UnsandboxedCommandExecution;
+	assert(restrictivenessRank(Verdict.no) < restrictivenessRank(Verdict.ask));
+	assert(restrictivenessRank(Verdict.ask) < restrictivenessRank(Verdict.yes));
 }

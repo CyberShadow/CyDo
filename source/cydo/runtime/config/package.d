@@ -58,6 +58,7 @@ struct SandboxConfig
 	@Optional SetInfo!bool isolate_filesystem;
 	@Optional SetInfo!bool isolate_processes;
 	@Optional SetInfo!bool isolate_environment;
+	@Optional SetInfo!bool allow_privileged_task_overrides;
 	@Optional PathMode[string] paths;
 	@Optional string[string] env;
 	@Optional GitIdentityConfig git;

@@ -4,6 +4,7 @@ module cydo.agent.protocol_codegen;
 
 import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
+import std.typecons : Nullable;
 import std.traits : EnumMembers, Fields, FieldNameTuple, isArray, ForeachType;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
 import cydo.protocol;
@@ -32,6 +33,8 @@ template tsTypeName(T)
 		enum tsTypeName = "Record<" ~ tsTypeName!K ~ ", " ~ tsTypeName!V ~ ">";
 	else static if (isArray!T && !is(T == string))
 		enum tsTypeName = tsTypeName!(ForeachType!T) ~ "[]";
+	else static if (is(T == Nullable!U, U))
+		enum tsTypeName = tsTypeName!U ~ " | null";
 	else static if (is(T == struct))
 		enum tsTypeName = T.stringof;
 	else
@@ -269,6 +272,16 @@ string generateAll() pure
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";
 	out_ ~= generateStruct!SetDraftRequest() ~ "\n";
+	out_ ~= generateStruct!TaskOverrides() ~ "\n";
+	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
+	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";
+	static foreach (Variant; TaskPromptPreview.Variants)
+		out_ ~= generateStruct!Variant() ~ "\n";
+	out_ ~= "export type TaskPromptPreview = ";
+	static foreach (i, Variant; TaskPromptPreview.Variants)
+		out_ ~= (i ? " | " : "") ~ Variant.stringof;
+	out_ ~= ";\n\n";
+	out_ ~= generateStruct!TaskPromptsMessage() ~ "\n";
 
 	// Event structs
 	static foreach (S; EventStructs)

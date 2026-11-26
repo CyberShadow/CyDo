@@ -1,6 +1,85 @@
 module cydo.domain.tasks.lifecycle;
 
+import cydo.domain.task_types.definition : TaskTypeDef, TaskOverrideCarry, TaskTemplateDefaults,
+	carryOverridesToType, resolvePromptSource, resolveSystemPromptSource, taskTemplateAmendments;
+import cydo.protocol : TaskOverrides;
 import cydo.domain.tasks.model : TaskData, TaskStatus;
+
+struct TaskTypeChange
+{
+	private string destination;
+	TaskOverrideCarry carry;
+
+	this(TaskOverrides overrides, TaskTypeDef previousType, TaskTypeDef type,
+		string[] dirs, string previousEntryTemplate, string entryTemplate, bool usesPromptTemplate = true)
+	{
+		destination = type.name;
+		auto storedPrompt = overrides.prompt_template;
+		if (!usesPromptTemplate)
+			overrides.prompt_template.nullify();
+		auto amendments = taskTemplateAmendments(overrides);
+		TaskTemplateDefaults previous;
+		TaskTemplateDefaults next;
+		if (!overrides.prompt_template.isNull)
+		{
+			if (!amendments.prompt_template)
+				previous.prompt_template = resolvePromptSource(previousType, dirs, previousEntryTemplate).text;
+			auto sameInput = previousEntryTemplate == entryTemplate
+				&& (entryTemplate.length > 0 || previousType.prompt_template == type.prompt_template);
+			next.prompt_template = !amendments.prompt_template && sameInput ? previous.prompt_template
+				: resolvePromptSource(type, dirs, entryTemplate).text;
+		}
+		if (!overrides.system_prompt_template.isNull)
+		{
+			if (!amendments.system_prompt_template)
+				previous.system_prompt_template = resolveSystemPromptSource(previousType, dirs).text;
+			next.system_prompt_template = !amendments.system_prompt_template
+				&& previousType.system_prompt_template == type.system_prompt_template
+				? previous.system_prompt_template : resolveSystemPromptSource(type, dirs).text;
+		}
+		carry = carryOverridesToType(overrides, type, previous, next, amendments);
+		if (!usesPromptTemplate)
+			carry.kept.prompt_template = storedPrompt;
+	}
+
+	void commit(TaskData* task, int tid, void delegate(int, string) persistType,
+		void delegate(int, TaskOverrides) persistOverrides, void delegate(int) publish)
+	{
+		task.taskType = destination;
+		persistType(tid, destination);
+		if (carry.dropped.length)
+		{
+			task.overrides = carry.kept;
+			persistOverrides(tid, carry.kept);
+		}
+		publish(tid);
+	}
+}
+
+unittest // Amendments depend only on the destination default.
+{
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-carry-default-" ~ randomUUID().toString());
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, "invalid.md"), "{{ default }}");
+	write(buildPath(root, "destination.md"), "Destination default");
+
+	auto source = TaskTypeDef(name: "previous", prompt_template: "invalid.md",
+		system_prompt_template: "invalid.md");
+	auto destination = TaskTypeDef(name: "destination", prompt_template: "destination.md",
+		system_prompt_template: "destination.md");
+	TaskOverrides overrides;
+	overrides.prompt_template = "{{ default | upper }}";
+	overrides.system_prompt_template = "{{ default }}";
+
+	auto change = TaskTypeChange(overrides, source, destination, [root], "", "");
+	assert(change.carry.kept == overrides);
+	assert(change.carry.dropped.length == 0);
+}
 
 enum TaskNotificationChange
 {

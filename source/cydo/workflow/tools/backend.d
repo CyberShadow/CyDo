@@ -1,12 +1,14 @@
 module cydo.workflow.tools.backend;
 
 import core.time : Duration;
+import std.array : join;
 import std.datetime.systime : Clock, SysTime;
 import std.exception : enforce;
 import std.format : format;
 import std.logger : errorf, infof, tracef, warningf;
 import std.process : execute;
 import std.string : strip;
+import std.typecons : Nullable;
 
 import ae.sys.timing : TimerTask, setTimeout;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
@@ -25,7 +27,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, Dj
 	substituteVars;
 import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord, QuestionState;
 import cydo.domain.tasks.model;
-import cydo.domain.tasks.lifecycle : TaskNotificationChange;
+import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	followUpFromParentSubject, handoffSubject, modeSwitchSubject,
@@ -37,7 +39,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AnswerResult, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, QuestionResult, decomposeToolName;
+import cydo.protocol : AnswerResult, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, QuestionResult, TaskOverrides, decomposeToolName;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -62,10 +64,13 @@ struct UserTaskSpec
 
 struct WorkflowToolsHost
 {
+	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
+	void delegate(const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) validateStoredTemplateOverrides;
 	TaskData* delegate(int tid) getTask;
 	int delegate(string workspace, string projectPath, string agentName) createTask;
 	void delegate(int tid, string taskType) persistTaskType;
-	void delegate(int tid, string description) persistDescription;
+	void delegate(int tid, TaskOverrides overrides) persistTaskOverrides;
+	void delegate(int tid, string description) persistWorkflowAssignment;
 	void delegate(int tid, int parentTid) persistParentTid;
 	void delegate(int tid, string relationType) persistRelationType;
 	void delegate(int tid, string title) persistTitle;
@@ -87,7 +92,7 @@ struct WorkflowToolsHost
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
 	bool delegate(string agentName) isConfiguredAgentName;
 	Agent delegate(int tid) agentForTask;
-	string delegate(int tid, TaskTypeDef* typeDef) taskSystemPromptForMessage;
+	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
 	string delegate(KnownSystemMessageKind kind, string subject,
@@ -192,13 +197,15 @@ unittest
 
 	int lastQid;
 	auto backend = new WorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
+		validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
 		getTask: (int tid) { auto td = tid in tasks; return td is null ? null : td; },
 		createTask: (string workspace, string projectPath, string agentName) {
 			auto tid = nextTid++; tasks[tid] = TaskData(tid, workspace, projectPath);
 			tasks[tid].agentName = agentName; return tid;
 		},
 		persistTaskType: (int tid, string taskType) {},
-		persistDescription: (int tid, string description) {},
+		persistWorkflowAssignment: (int tid, string description) {},
 		persistParentTid: (int tid, int parentTid) {},
 		persistRelationType: (int tid, string relationType) {},
 		persistTitle: (int tid, string title) {},
@@ -220,7 +227,7 @@ unittest
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		isConfiguredAgentName: (string agentName) => agentName == "fake",
 		agentForTask: (int tid) { assert(0); return cast(Agent) null; },
-		taskSystemPromptForMessage: (int tid, TaskTypeDef* typeDef) => "",
+		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
 		systemKeyword: () => "SYSTEM",
@@ -409,12 +416,13 @@ public:
 				"Created child task must exist");
 			childTd.taskType = resolvedTaskType;
 			childTd.description = prompt;
+			childTd.firstSubmissionAccepted = true;
 			childTd.parentTid = parentTid;
 			childTd.relationType = "subtask";
 			childTd.title = description;
 
 			host_.persistTaskType(childTid, resolvedTaskType);
-			host_.persistDescription(childTid, prompt);
+			host_.persistWorkflowAssignment(childTid, prompt);
 			host_.persistParentTid(childTid, parentTid);
 			host_.persistRelationType(childTid, "subtask");
 			host_.persistTitle(childTid, childTd.title);
@@ -613,6 +621,20 @@ public:
 				~ "'. Available modes: "
 				~ (validModes.length > 0 ? validModes : "(none)") ~ ".",
 				true);
+		}
+
+		if (td.overrides != TaskOverrides.init)
+		{
+			auto destination = host_.taskTypesForProject(td.projectPath).byName(contDef.task_type);
+			if (destination is null)
+				return McpResult("Unknown successor task type: " ~ contDef.task_type, true);
+			try
+			{
+				auto dirs = host_.promptSearchPath(td.projectPath);
+				prepareContinuationChange(td, *typeDef, *destination, dirs);
+			}
+			catch (Exception e)
+				return McpResult(e.msg, true);
 		}
 
 		auto result = McpResult(
@@ -2382,12 +2404,13 @@ private:
 		auto renderedPrompt = renderPrompt(*typeDef, prompt, searchPath,
 			host_.outputPath(td), edgeTemplate, vars);
 		return prependTaskFraming(renderedPrompt,
-			host_.taskSystemPromptForMessage(tid, typeDef),
+			host_.taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template),
 			loadProjectMemory(typeDef, td.repoPath, searchPath));
 	}
 
 	string prepareModeSwitchMessage(int tid, TaskData* td, TaskTypeDef* typeDef,
 		ContinuationDef contDef, string edgeName, string acceptedSwitchMode,
+		Nullable!string roleOverride,
 		out string abortedToolCallCorrection)
 	{
 		auto searchPath = host_.promptSearchPath(td.projectPath);
@@ -2396,7 +2419,7 @@ private:
 			["result_text": td.resultText, "output_dir": host_.taskDir(td)]);
 		auto message = prependTaskFraming(
 			"`SwitchMode` to `" ~ edgeName ~ "` successful.\n\n" ~ prompt,
-			host_.taskSystemPromptForMessage(tid, typeDef),
+			host_.taskSystemPromptForMessage(td, typeDef, roleOverride),
 			loadProjectMemory(typeDef, td.repoPath, searchPath));
 		if (acceptedSwitchMode.length > 0)
 			abortedToolCallCorrection = host_.readPromptFile(
@@ -2430,6 +2453,21 @@ private:
 		recordChildTerminal(tid);
 	}
 
+	TaskTypeChange prepareContinuationChange(const TaskData* task, TaskTypeDef previous,
+		TaskTypeDef destination, string[] dirs)
+	{
+		auto entry = host_.entryPointsForProject(task.projectPath).byName(task.entryPoint);
+		auto entryTemplate = entry is null ? null : entry.prompt_template;
+		auto usesPromptTemplate = !task.firstSubmissionAccepted;
+		if (!task.overrides.prompt_template.isNull || !task.overrides.system_prompt_template.isNull)
+			host_.validateStoredTemplateOverrides(task, task.overrides, usesPromptTemplate);
+		auto change = TaskTypeChange(task.overrides, previous, destination, dirs,
+			entryTemplate, entryTemplate, usesPromptTemplate);
+		if (change.carry.kept != TaskOverrides.init)
+			host_.validateContinuationLaunch(task, destination, change.carry.kept);
+		return change;
+	}
+
 	/// `acceptedSwitchMode`: the result of the SwitchMode call that asked for
 	/// this continuation, when the agent's session ended without receiving it.
 	void executeContinuation(int tid, ContinuationDef contDef,
@@ -2438,8 +2476,8 @@ private:
 	{
 		auto td = requireTask(tid,
 			"Continuation execution requires a live task");
-		auto newTypeDef = host_.taskTypesForProject(td.projectPath)
-			.byName(contDef.task_type);
+		auto types = host_.taskTypesForProject(td.projectPath);
+		auto newTypeDef = types.byName(contDef.task_type);
 		if (newTypeDef is null)
 		{
 			failContinuation(tid, "Continuation failed",
@@ -2455,45 +2493,63 @@ private:
 		if (contDef.keep_context)
 		{
 			string renderedContinuationPrompt, correction;
+			TaskTypeChange change;
+			auto sourceTaskType = td.taskType;
 			try
+			{
+				auto dirs = host_.promptSearchPath(td.projectPath);
+				auto previous = types.byName(sourceTaskType);
+				change = prepareContinuationChange(td, previous is null ? TaskTypeDef.init : *previous,
+					*newTypeDef, dirs);
 				renderedContinuationPrompt = prepareModeSwitchMessage(tid, td,
-					newTypeDef, contDef, edgeName, acceptedSwitchMode, correction);
+					newTypeDef, contDef, edgeName, acceptedSwitchMode,
+					change.carry.kept.system_prompt_template, correction);
+			}
 			catch (Exception e)
 			{
 				failContinuation(tid, "Continuation failed", e.msg, true);
 				return;
 			}
 
-			auto sourceTaskType = td.taskType;
 			auto wasActive = td.status == TaskStatus.active;
-			// A committed SwitchMode starts a new assignment on this task.
-			// Resume and gate retry keep the existing assignment and its yield.
-			td.taskType = contDef.task_type;
-			td.yielded = false;
-			td.resultText = "";
-			host_.persistTaskType(tid, contDef.task_type);
-
-			if (!wasActive)
-				host_.transitionTaskFrom(tid,
-					[TaskStatus.pending, TaskStatus.alive, TaskStatus.waiting,
-						TaskStatus.completed, TaskStatus.failed], TaskStatus.active,
-					TaskNotificationChange.preserve);
-			host_.emitTaskReload(tid, "continuation", excludedUserUuid);
+			void activate()
+			{
+				if (!wasActive)
+					host_.transitionTaskFrom(tid,
+						[TaskStatus.pending, TaskStatus.alive, TaskStatus.waiting,
+							TaskStatus.completed, TaskStatus.failed], TaskStatus.active,
+						TaskNotificationChange.preserve);
+			}
 
 			auto modeSwitchMsgSubject = modeSwitchSubject(
 				sourceTaskType, edgeName);
+			string[] reasons;
+			foreach (drop; change.carry.dropped)
+				reasons ~= drop.field ~ " (" ~ drop.reason ~ ")";
+			if (reasons.length > 0)
+				modeSwitchMsgSubject ~= " reset: " ~ reasons.join(", ");
 			auto contMeta = host_.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.modeSwitch,
 				modeSwitchMsgSubject, null, null);
 			Promise!void delegate() beforeSubmit;
 			if (acceptedSwitchMode.length > 0)
 				beforeSubmit = () => host_.correctAbortedToolCall(tid, correction);
-			submitInitialTaskMessage(tid, KnownSystemMessageKind.modeSwitch,
-				renderedContinuationPrompt, modeSwitchMsgSubject, contMeta,
-				(Exception e) { failContinuation(tid, "Continuation failed", e.msg); },
-				() { sendPendingChildAnswerReminder(tid); }, beforeSubmit);
-			if (wasActive)
-				host_.broadcastTaskUpdate(tid);
+			change.commit(td, tid, host_.persistTaskType, host_.persistTaskOverrides, (int id) {
+				// A committed SwitchMode starts a new assignment on this task.
+				td.yielded = false;
+				td.resultText = "";
+				if (reasons.length)
+					infof("Continuation: tid=%d %s → %s reset overrides: %s",
+						id, sourceTaskType, td.taskType, reasons.join(", "));
+				activate();
+				host_.emitTaskReload(id, "continuation", excludedUserUuid);
+				submitInitialTaskMessage(id, KnownSystemMessageKind.modeSwitch,
+					renderedContinuationPrompt, modeSwitchMsgSubject, contMeta,
+					(Exception e) { failContinuation(id, "Continuation failed", e.msg); },
+					() { sendPendingChildAnswerReminder(id); }, beforeSubmit);
+				if (wasActive)
+					host_.broadcastTaskUpdate(id);
+			});
 		}
 		else
 		{
@@ -2517,12 +2573,13 @@ private:
 				"Created continuation task must exist");
 			childTd.taskType = contDef.task_type;
 			childTd.description = successorPrompt;
+			childTd.firstSubmissionAccepted = true;
 			childTd.parentTid = tid;
 			childTd.relationType = "continuation";
 			childTd.title = td.title;
 
 			host_.persistTaskType(childTid, contDef.task_type);
-			host_.persistDescription(childTid, successorPrompt);
+			host_.persistWorkflowAssignment(childTid, successorPrompt);
 			host_.persistParentTid(childTid, tid);
 			host_.persistRelationType(childTid, "continuation");
 			host_.persistTitle(childTid, childTd.title);
@@ -2594,6 +2651,7 @@ unittest
 	import std.path : buildPath;
 	import std.process : execute;
 	import std.string : strip;
+import std.typecons : Nullable;
 
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -2635,6 +2693,8 @@ unittest
 
 	int lastQid;
 	auto backend = new WorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
+		validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
 		getTask: (int tid) {
 			auto td = tid in tasks;
 			return td is null ? null : td;
@@ -2646,7 +2706,7 @@ unittest
 			return tid;
 		},
 		persistTaskType: (int tid, string taskType) {},
-		persistDescription: (int tid, string description) {},
+		persistWorkflowAssignment: (int tid, string description) {},
 		persistParentTid: (int tid, int parentTid) {},
 		persistRelationType: (int tid, string relationType) {},
 		persistTitle: (int tid, string title) {},
@@ -2680,7 +2740,7 @@ unittest
 			assert(0, "agentForTask should not be needed for this test");
 			return cast(Agent) null;
 		},
-		taskSystemPromptForMessage: (int tid, TaskTypeDef* typeDef) => "",
+		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
@@ -2984,6 +3044,8 @@ version (unittest)
 		WorkflowToolsBackend makeBackend()
 		{
 			return new WorkflowToolsBackend(WorkflowToolsHost(
+				validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
+				validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
 				getTask: (int tid) {
 					auto task = tid in tasks;
 					return task is null ? null : task;
@@ -2995,7 +3057,7 @@ version (unittest)
 					return tid;
 				},
 				persistTaskType: (int tid, string taskType) {},
-				persistDescription: (int tid, string description) {},
+				persistWorkflowAssignment: (int tid, string description) {},
 				persistParentTid: (int tid, int parentTid) {},
 				persistRelationType: (int tid, string relationType) {},
 				persistTitle: (int tid, string title) {},
@@ -3019,7 +3081,7 @@ version (unittest)
 				treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 				resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 				isConfiguredAgentName: (string agentName) => agentName == "fake",
-				taskSystemPromptForMessage: (int tid, TaskTypeDef* typeDef) => "",
+				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 				tasksShareWorkspace: (int aTid, int bTid) => true,
 				taskWorkspaceLabel: (int tid) => "local",
 				systemKeyword: () => "SYSTEM",
@@ -3330,6 +3392,89 @@ unittest
 		backend.handleCreateUserTask("1", "Review this", "", "review", "", true));
 	assert(result.isError && result.text == "broken attribution template", result.text);
 	assert(f.createdUserTasks.length == 0 && f.startedUserTids.length == 0);
+}
+
+unittest // Failed destination rendering preserves type and overrides.
+{
+
+	auto f = new BatchInvariantFixture;
+	assert(f.persistence.createTask() == 1);
+	f.persistence.setTaskType(1, "parent");
+	f.tasks[1].overrides.system_prompt_template = "{{ default }}";
+	f.tasks[1].overrides.prompt_template = "Replacement to drop on a successful switch";
+	auto original = f.tasks[1].overrides;
+	f.persistence.setOverrides(1, toJson(original));
+	auto b = f.makeBackend();
+	b.host_.persistTaskType = &f.persistence.setTaskType;
+	b.host_.persistTaskOverrides = (int tid, TaskOverrides overrides) {
+		f.persistence.setOverrides(tid, toJson(overrides));
+	};
+	b.host_.taskSystemPromptForMessage = (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) {
+		assert(sourceOverride.isNull);
+		throw new Exception("Destination role render failed");
+	};
+
+	assert(!b.handleSwitchMode("1", "keep").isError);
+	b.spawnContinuation(1);
+	assert(f.tasks[1].status == TaskStatus.failed && f.sendCalls == 0);
+	auto stored = f.persistence.loadTasks()[0];
+	assert(f.tasks[1].taskType == "parent" && stored.taskType == "parent");
+	assert(f.tasks[1].overrides == original && stored.overrides.jsonParse!TaskOverrides == original);
+	assert(f.diagnosticSubjects == ["Continuation failed"]);
+	assert(f.diagnosticBodies == ["Destination role render failed"]);
+}
+
+unittest // An exit-driven keep-context refusal settles the child and releases its parent.
+{
+	import configy.attributes : SetInfo;
+	import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError;
+	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, WorkspaceConfig;
+	import cydo.workflow.sessions.task_runner : resolveCheckedTaskSandboxPolicy;
+
+	foreach (field; ["system_prompt_template", "isolate_environment"])
+	{
+		auto f = new BatchInvariantFixture;
+		f.taskTypes[1].on_yield = ContinuationDef(task_type: "parent", keep_context: true);
+		assert(f.persistence.createTask() == 1);
+		assert(f.persistence.createTask() == 2);
+		f.persistence.setTaskType(2, "child");
+		auto child = &f.tasks[2];
+		child.firstSubmissionAccepted = true;
+		if (field == "system_prompt_template")
+			child.overrides.system_prompt_template = "Stored role";
+		else
+			child.overrides.isolate_environment = false;
+		auto original = child.overrides;
+		f.persistence.setOverrides(2, toJson(original));
+
+		CydoConfig config;
+		config.agents["fake"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+		config.workspaces = [WorkspaceConfig(name: "local")];
+		auto backend = f.makeBackend();
+		backend.host_.validateStoredTemplateOverrides = (const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) {
+			auto error = privilegedTaskOverrideError(overrides, task.agentName, task.workspace,
+				false, usesPromptTemplate: usesPromptTemplate);
+			if (error !is null)
+				throw new PrivilegedTaskOverrideRefusal(error);
+		};
+		backend.host_.validateContinuationLaunch = (const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) {
+			resolveCheckedTaskSandboxPolicy(config, task, destination, overrides, false, false);
+		};
+		backend.host_.persistResultText = &f.persistence.setResultText;
+
+		McpResult outcome;
+		backend.registerBatchAndAwait("1", [LaunchedTask(2)])
+			.then((McpResult result) { outcome = result; }).ignoreResult();
+		backend.spawnOnYieldContinuation(2);
+		drainNextTicks();
+
+		assert(child.status == TaskStatus.failed && child.taskType == "child");
+		assert(child.overrides == original && f.persistence.loadTasks()[1].overrides.jsonParse!TaskOverrides == original);
+		assert(outcome.isError && outcome.text.canFind(field)
+			&& outcome.text.canFind("sandbox.allow_privileged_task_overrides"), outcome.text);
+		assert(f.diagnosticSubjects == ["Continuation failed"]);
+		assert(f.sendCalls == 0 && f.wakeCalls == 0);
+	}
 }
 
 // An accepted SwitchMode waits for queue preparation and history correction.
@@ -5459,6 +5604,8 @@ version (unittest) private class CreateWorktreeTestFixture
 			worktreePath: (const TaskData* td) => worktree,
 		));
 		backend = new WorkflowToolsBackend(WorkflowToolsHost(
+			validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
+			validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
 			getTask: &getTask,
 			taskTypesForProject: (string projectPath) => types,
 			worktreePath: (const TaskData* td) => worktree,
@@ -5489,6 +5636,7 @@ unittest
 	import std.file : readLink, rmdirRecurse;
 	import std.path : buildPath;
 	import std.string : strip;
+import std.typecons : Nullable;
 
 	auto f = new CreateWorktreeTestFixture("success");
 	scope(exit) rmdirRecurse(f.root);
@@ -5641,8 +5789,8 @@ unittest
 			f.persistence.addTaskDep(parent, child, batch, ordinal);
 		};
 		if (failure == Failure.prompt)
-			b.host_.taskSystemPromptForMessage = (int tid, TaskTypeDef* typeDef) {
-				if (tid == 4)
+			b.host_.taskSystemPromptForMessage = (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) {
+				if (task.tid == 4)
 				{
 					assert(f.tasks[3].status == TaskStatus.active);
 					throw new Exception("second child system prompt unavailable");
@@ -7500,8 +7648,8 @@ unittest
 		};
 		auto ownerError = new Exception("Handoff worktree ownership write failed");
 		if (failure == Failure.systemPrompt)
-			b.host_.taskSystemPromptForMessage = (int tid, TaskTypeDef* type) {
-				assert(tid == 3);
+			b.host_.taskSystemPromptForMessage = (const TaskData* task, TaskTypeDef* type, Nullable!string) {
+				assert(task.tid == 3);
 				throw new Exception("successor system prompt unavailable");
 			};
 		else
@@ -7707,3 +7855,162 @@ unittest { assertRecordedFollowUp(RecordedFollowUp.running, true); }
 
 @("restart preserves a held result when its unrecorded sibling is replaced")
 unittest { assertRecordedFollowUp(RecordedFollowUp.failure, true, true); }
+
+unittest // A keep-context switch persists carried overrides and explains any resets.
+{
+	import cydo.foundation.system.known_messages : KnownSystemMessageMatch, tryKnownSystemMessageMatch;
+	import cydo.protocol : ItemStartedEvent;
+	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+	import std.algorithm : canFind, startsWith;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-mode-carry-" ~ randomUUID().toString());
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, "prompt.md"), "Destination default");
+	import cydo.runtime.launch.sandbox : cleanup;
+	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, withGitMetadataLaunchFixture,
+		gitMetadataTaskCatalog, gitMetadataTestRunner, LinkedWorktreeSandboxTestAgent;
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : SandboxConfig;
+
+	enum tid = 1;
+	enum mode = "keep";
+	enum nativeReset = "allow_native_subagents (the new type has creatable tasks)";
+	enum promptReset = "system_prompt_template (no default system_prompt_template in child to extend)";
+
+	foreach (scenario; ["drops", "no drops", "self edge", "started with gate off"])
+	{
+		auto f = new BatchInvariantFixture;
+		const dropOverrides = scenario == "drops";
+		const selfEdge = scenario == "self edge";
+		if (selfEdge)
+			f.taskTypes[0].continuations[mode].task_type = "parent";
+		f.taskTypes[1].prompt_template = "prompt.md";
+		f.taskTypes[1].creatable_tasks = f.taskTypes[0].creatable_tasks;
+		assert(f.persistence.createTask() == tid);
+		f.persistence.setTaskType(tid, f.tasks[tid].taskType);
+		if (selfEdge)
+		{
+			f.tasks[tid].yielded = true;
+			f.tasks[tid].resultText = "Previous assignment report";
+			f.persistence.setYieldedOutcome(tid, f.tasks[tid].resultText);
+		}
+		TaskOverrides kept;
+		kept.model_class = "small";
+		kept.prompt_template = selfEdge ? "Replacement that must stay" : "Before {{ default }}";
+		const started = scenario == "started with gate off";
+		if (started)
+		{
+			f.tasks[tid].firstSubmissionAccepted = true;
+			kept.prompt_template = "{% include 'missing-first-message-template.md' %}";
+		}
+		auto original = kept;
+		if (dropOverrides)
+		{
+			original.allow_native_subagents = true;
+			original.system_prompt_template = "Role amendment {{ default }}";
+		}
+		f.tasks[tid].overrides = original;
+		f.persistence.setOverrides(tid, toJson(original));
+
+		auto b = f.makeBackend();
+		b.host_.persistTaskType = &f.persistence.setAssignmentTaskType;
+		if (started)
+		{
+			import cydo.agent.resolver : privilegedTaskOverrideError;
+			b.host_.validateStoredTemplateOverrides = (const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) {
+				auto error = privilegedTaskOverrideError(overrides, task.agentName, task.workspace,
+					false, usesPromptTemplate: usesPromptTemplate);
+				enforce(error is null, error);
+			};
+		}
+		b.host_.promptSearchPath = (string projectPath) => [root];
+		TaskOverrides[] broadcasted;
+		auto broadcast = b.host_.broadcastTaskUpdate;
+		b.host_.broadcastTaskUpdate = (int updatedTid) {
+			broadcast(updatedTid);
+			if (updatedTid == tid)
+				broadcasted ~= f.tasks[tid].overrides;
+		};
+		int[] persisted;
+		b.host_.persistTaskOverrides = (int updatedTid, TaskOverrides overrides) {
+			persisted ~= updatedTid;
+			f.persistence.setOverrides(updatedTid, toJson(overrides));
+		};
+		auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+			systemKeyword: () => "SYSTEM"));
+		string subject;
+		string liveMeta;
+		b.host_.buildKnownSystemMessageMeta = (KnownSystemMessageKind kind, string label,
+			string[string] vars, string bodyVar) {
+			assert(kind == KnownSystemMessageKind.modeSwitch);
+			subject = label;
+			liveMeta = normalizer.buildKnownSystemMessageMeta(kind, label, vars, bodyVar);
+			return liveMeta;
+		};
+		b.host_.readPromptFile = (string path, string projectPath, string[string] vars) => vars["result"];
+		b.host_.correctAbortedToolCall = (int correctedTid, string correction) => resolve();
+		string[] messages;
+		b.host_.sendTaskMessage = (int sentTid, const(ContentBlock)[] content,
+			const(ContentBlock)[] broadcastContent, string meta, string nonce) {
+			assert(sentTid == tid && content.length == 1);
+			messages ~= content[0].text;
+			return resolve(SubmissionOutcome());
+		};
+
+		assert(!b.handleSwitchMode("1", mode).isError);
+		b.spawnContinuation(tid);
+		drainNextTicks();
+
+		assert(f.tasks[tid].taskType == (selfEdge ? "parent" : "child"));
+		assert(f.tasks[tid].overrides == kept);
+		auto row = f.persistence.loadTasks()[0];
+		assert(row.overrides.jsonParse!TaskOverrides == kept);
+		if (selfEdge)
+		{
+			assert(!f.tasks[tid].yielded && f.tasks[tid].resultText.length == 0);
+			assert(!row.yielded && row.resultText.length == 0);
+		}
+		assert(f.releasedTids.canFind(tid));
+		assert(broadcasted.canFind(kept));
+		assert(messages.length == 1);
+		assert(messages[0].startsWith("[SYSTEM: " ~ subject ~ "]"));
+		assert(messages[0].canFind("Continue from where you left off."));
+		auto replay = normalizer.normalizeKnownSystemMessageMeta(
+			toJson(ItemStartedEvent(item_type: "user_message", text: messages[0])), tid);
+		assert(replay.canFind(`"meta":` ~ liveMeta));
+		KnownSystemMessageMatch match;
+		assert(tryKnownSystemMessageMatch(subject, match));
+		assert(match.kind == KnownSystemMessageKind.modeSwitch);
+		if (dropOverrides)
+			withGitMetadataLaunchFixture("cydo-model-after-override-carry", (GitMetadataLaunchFixture fixture) {
+				auto catalog = gitMetadataTaskCatalog(fixture,
+					"task_types:\n  child: {model_class: large}\n");
+				auto child = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("child");
+				auto agent = new LinkedWorktreeSandboxTestAgent;
+				f.tasks[tid].agentName = "claude";
+				f.tasks[tid].projectPath = fixture.linkedCheckout;
+				auto runner = gitMetadataTestRunner(&f.tasks, catalog, fixture, SandboxConfig(
+					allow_privileged_task_overrides: SetInfo!bool(true)),
+					"", fixture.linkedCheckout, agentForTask: (int) => agent);
+				auto carried = runner.prepareTaskSessionLaunch(tid, agent, child);
+				scope (exit) cleanup(carried.processLaunch.sandbox);
+				assert(carried.sessionConfig.model == agent.resolveModelSpec("small").model);
+				assert(carried.sessionConfig.model != agent.resolveModelSpec("large").model);
+			});
+		if (dropOverrides)
+		{
+			assert(persisted == [tid]);
+			assert(match.label.canFind("reset:"));
+			assert(match.label.canFind(nativeReset) && match.label.canFind(promptReset));
+		}
+		else
+		{
+			assert(persisted.length == 0);
+			assert(match.label == "Mode switch: " ~ mode);
+		}
+	}
+}

@@ -75,6 +75,7 @@ private struct MutationReplySocket
 
 struct TaskMutationServiceHost
 {
+	void delegate(const TaskData* source) validateForkDestination;
 	TaskData* delegate(int tid) getTask;
 	void delegate(int tid, TaskData td) putTask;
 
@@ -252,7 +253,14 @@ public:
 			HistoryOperation.fork) == HistoryOperationMechanism.jsonl,
 			"A file-backed history forks by its file");
 
-		auto destination = host_.prepareHistoryForkDestination(tid);
+		HistoryForkDestination destination;
+		try
+			destination = host_.prepareHistoryForkDestination(tid);
+		catch (Exception e)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
+			return;
+		}
 		auto result = forkTask(*host_.persistence(), tid, source, boundary.anchor,
 			td.projectPath, td.workspace, td.title, destination,
 			&ta.rewriteSessionId, &ta.forkIdMatchesLine, &ta.historyLinesDependentOn, td.description, td.taskType,
@@ -276,7 +284,9 @@ public:
 		newTd.status = TaskStatus.completed;
 		newTd.agentName = td.agentName;
 		newTd.description = td.description;
+		newTd.firstSubmissionAccepted = true;
 		newTd.taskType = td.taskType;
+		newTd.overrides = td.overrides;
 		newTd.worktreeTid = td.worktreeTid;
 		newTd.createdAt = Clock.currStdTime;
 		newTd.lastActive = newTd.createdAt;
@@ -397,6 +407,17 @@ public:
 				return;
 			}
 			ws.send(Data(toJson(message).representation));
+			return;
+		}
+
+		try
+		{
+			if (json.revert_conversation)
+				host_.validateForkDestination(td);
+		}
+		catch (Exception e)
+		{
+			ws.sendError(tid, "Undo failed: " ~ e.msg);
 			return;
 		}
 
@@ -709,6 +730,7 @@ private:
 
 		try
 		{
+			host_.validateForkDestination(td);
 			childTid = createForkTask(*host_.persistence(), tid, "", sourceProjectPath,
 				sourceWorkspace, sourceTitle, sourceDescription, sourceTaskType,
 				sourceAgentName);
@@ -722,7 +744,9 @@ private:
 			newTd.status = TaskStatus.completed;
 			newTd.agentName = sourceAgentName;
 			newTd.description = sourceDescription;
+			newTd.firstSubmissionAccepted = true;
 			newTd.taskType = sourceTaskType;
+			newTd.overrides = td.overrides;
 			newTd.worktreeTid = sourceWorktreeTid;
 			newTd.createdAt = Clock.currStdTime;
 			newTd.lastActive = newTd.createdAt;
@@ -846,7 +870,10 @@ private:
 		}
 		CodexForkSourceOperation operation;
 		try
+		{
+			host_.validateForkDestination(host_.getTask(tid));
 			operation = host_.openCodexForkSourceOperation(tid, source);
+		}
 		catch (Exception e)
 		{
 			fail(e.msg);
@@ -1565,7 +1592,9 @@ private:
 			bTd.status = TaskStatus.completed;
 			bTd.agentName = td.agentName;
 			bTd.description = td.description;
+			bTd.firstSubmissionAccepted = true;
 			bTd.taskType = td.taskType;
+			bTd.overrides = td.overrides;
 			bTd.worktreeTid = td.worktreeTid;
 			bTd.createdAt = Clock.currStdTime;
 			bTd.lastActive = bTd.createdAt;

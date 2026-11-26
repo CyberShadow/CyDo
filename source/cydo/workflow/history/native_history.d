@@ -16,7 +16,7 @@ import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
 import cydo.runtime.launch.types : AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
-	NativeHistoryRule, ResolvedSandbox;
+	NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 
 struct ConfiguredNativeHistoryContext
 {
@@ -24,6 +24,7 @@ struct ConfiguredNativeHistoryContext
 	string workspaceName;
 	string projectDir;
 	bool readOnly;
+	TaskIsolationOverrides isolation;
 }
 
 struct ResolvedNativeHistoryContext
@@ -403,7 +404,7 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 
 	auto sandbox = resolveSandbox(config.sandbox, configured.config.sandbox,
 		workspaceSandbox, agentSandbox, context.projectDir, workspaceRoot,
-		context.readOnly);
+		context.readOnly, context.isolation);
 	version (linux)
 	{
 		import cydo.runtime.launch.memory_scope : resolveAgentMemoryScope;

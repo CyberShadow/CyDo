@@ -19,7 +19,7 @@ import ae.utils.statequeue : StateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : AgentSubmissionReceipt;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : ContentBlock, ItemStartedEvent, decomposeToolName;
+import cydo.protocol : ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
@@ -650,6 +650,8 @@ struct TaskData
 	int tid;
 	string agentSessionId;
 	string description;
+	// The browser must leave the initial prompt alone once accepted or assigned by a workflow.
+	bool firstSubmissionAccepted;
 	string entryPoint;
 	string taskType = "blank";
 	string agentName = "claude";
@@ -660,6 +662,7 @@ struct TaskData
 	string projectPath;
 	int worktreeTid;  // 0 = no worktree; own tid = owns worktree; other tid = shares worktree
 	string taskStartHead;
+	TaskOverrides overrides;
 	string title;
 	TaskStatus status = TaskStatus.pending;
 	bool archived;
@@ -1317,6 +1320,7 @@ struct WsMessage
 {
 	string type;
 	string title;
+	@JSONOptional TaskOverrides overrides;
 	@JSONOptional JSONFragment content;  // string (for legacy fields) or ContentBlock[] (for messages)
 	int tid = -1;
 	int seq = -1;
@@ -1398,6 +1402,7 @@ struct TaskListEntry
 	string error;
 	long created_at;
 	long last_active;
+	TaskOverrides overrides;
 }
 
 struct ProjectInfo
@@ -1431,6 +1436,7 @@ struct EntryPointEntry
 	string[string] model_classes; // rendered per configured agent
 	bool read_only;      // from task type
 	string icon;         // from task type
+	TaskSettingsDefaults[string] settings_defaults;
 }
 
 struct TypeInfoEntry
@@ -1455,12 +1461,21 @@ struct ProjectTaskTypesListMessage
 	TypeInfoEntry[] type_info;
 }
 
+struct ModelChoice
+{
+	string name;
+	string model;
+	string effort;
+}
+
 struct AgentInfoEntry
 {
 	string name;           // user-chosen agent name (or driver name when no agents{} block)
 	string driver;         // "claude" | "codex" | "copilot"
 	string display_name;   // "Claude Code", "Codex", "Copilot"
 	bool is_available;
+	bool supports_effort;
+	ModelChoice[] models;
 }
 
 struct AgentsListMessage

@@ -4,14 +4,14 @@ import std.conv : to;
 import std.logger : infof;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, toJson;
+import ae.utils.json : JSONFragment, jsonParse, toJson;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, SessionConfig;
 import cydo.agent.resolver : tryCreateConfiguredAgent;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
-import cydo.runtime.launch.types : AgentScopeHost;
-import cydo.protocol : TaskEventSeqEnvelope, TranslatedEvent;
+import cydo.runtime.launch.types : AgentScopeHost, TaskIsolationOverrides;
+import cydo.protocol : TaskEventSeqEnvelope, TaskOverrides, TranslatedEvent;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TypeInfoEntry, stdTimeToUnixMillis;
 import cydo.workflow.history.jsonl_store : loadTaskHistory;
@@ -172,7 +172,7 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 			throw new Exception("Cannot export task " ~ t.tid.to!string
 				~ ": task context is unavailable");
 		auto context = ConfiguredNativeHistoryContext(t.agentName, t.workspace,
-			(*td).repoPath, false);
+			(*td).repoPath, false, TaskIsolationOverrides(jsonParse!TaskOverrides(t.overrides)));
 		auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init);
 		if (auto driver = HistoryAccess.driverServingHistory(agent))
 		{
@@ -275,4 +275,43 @@ string buildExportHtml(string templatePath, string jsonData)
 	auto html = readText(templatePath);
 	auto escaped = jsonData.replace("</script>", `<\/script>`);
 	return html.replace("__CYDO_EXPORT_DATA__", escaped);
+}
+
+unittest // Export locates history in the profile inherited by a task's environment.
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.json : parseJSON;
+	import std.path : buildPath;
+	import std.process : environment;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-export-profile-" ~ randomUUID().toString());
+	auto profile = buildPath(root, "inherited");
+	auto projects = buildPath(profile, "projects", "project");
+	mkdirRecurse(projects);
+	scope (exit) rmdirRecurse(root);
+	auto previous = environment.get("CLAUDE_CONFIG_DIR");
+	environment["CLAUDE_CONFIG_DIR"] = profile;
+	scope (exit)
+		if (previous is null)
+			environment.remove("CLAUDE_CONFIG_DIR");
+		else
+			environment["CLAUDE_CONFIG_DIR"] = previous;
+
+	CydoConfig config;
+	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	config.sandbox.env["HOME"] = root;
+	config.sandbox.isolate_environment = SetInfo!bool(true);
+	enum sessionId = "export-overridden-profile";
+	write(buildPath(projects, sessionId ~ ".jsonl"),
+		`{"type":"user","uuid":"message","message":{"role":"user","content":"from inherited profile"}}` ~ "\n");
+
+	TaskData[int] tasks;
+	tasks[1] = TaskData(1, "", root);
+	auto row = Persistence.TaskRow(tid: 1, agentName: "claude", agentSessionId: sessionId,
+		overrides: `{"isolate_environment":false}`);
+	auto events = parseJSON(exportTaskData([row], config, &tasks, null))["events"]["1"].array;
+	assert(events.length == 1);
 }

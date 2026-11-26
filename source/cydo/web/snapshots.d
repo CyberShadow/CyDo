@@ -13,8 +13,9 @@ import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage, EntryPointEn
 	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, TypeInfoEntry, WorkspaceInfo,
 	WorkspacesListMessage, stdTimeToUnixMillis;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
-	resolveModelClass;
+	resolveModelClass, isInteractive;
 
+import cydo.protocol : TaskSettingsDefaults;
 import cydo.runtime.config : UiConfig;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
@@ -27,7 +28,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.title, td.workspace, td.projectPath, td.parentTid, childCount, td.relationType,
 		td.creatorTid, cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, usageProfile, td.archived, td.archiving, td.draft, td.error,
-		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive));
+		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides);
 }
 
 string buildTasksList(TaskListEntry[] entries, bool complete)
@@ -149,6 +150,10 @@ string buildWorkspacesList(WorkspaceInfo[] workspacesInfo)
 	return toJson(WorkspacesListMessage("workspaces_list", workspacesInfo));
 }
 
+alias TaskSettingsDefaultsScope = TaskSettingsDefaults delegate(
+	TaskTypeDef type, string edgeTemplate, bool interactive, string workspace, string agentName,
+	string modelClass);
+
 string buildTaskTypesList(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
@@ -156,12 +161,13 @@ string buildTaskTypesList(
 	string workspace = "",
 	string defaultAgent = "",
 	string[] agents = null,
+	TaskSettingsDefaultsScope settingsDefaults = null,
 )
 {
 	TypeInfoEntry[] typeInfo;
 	return toJson(TaskTypesListMessage(
 		"task_types_list",
-		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, typeInfo),
+		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, settingsDefaults, typeInfo),
 		typeInfo,
 		defaultTaskType,
 	));
@@ -174,13 +180,14 @@ string buildTaskTypesListForProject(
 	string workspace = "",
 	string defaultAgent = "",
 	string[] agents = null,
+	TaskSettingsDefaultsScope settingsDefaults = null,
 )
 {
 	TypeInfoEntry[] typeInfo;
 	return toJson(ProjectTaskTypesListMessage(
 		"project_task_types_list",
 		projectPath,
-		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, typeInfo),
+		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, settingsDefaults, typeInfo),
 		typeInfo,
 	));
 }
@@ -251,6 +258,7 @@ private EntryPointEntry[] buildEntryPointEntries(
 	string workspace,
 	string defaultAgent,
 	string[] agents,
+	TaskSettingsDefaultsScope settingsDefaults,
 	out TypeInfoEntry[] typeInfo,
 )
 {
@@ -266,10 +274,27 @@ private EntryPointEntry[] buildEntryPointEntries(
 		entry.description = ep.description;
 		if (typeDef !is null)
 		{
-			entry.model_class = resolveModelClass(typeDef.model_class, workspace, defaultAgent);
+			auto interactive = types.isInteractive(entryPoints, typeDef.name);
 			foreach (agent; agents)
-				entry.model_classes[agent] = resolveModelClass(typeDef.model_class,
-					workspace, agent);
+			{
+				try
+				{
+					auto modelClass = resolveModelClass(typeDef.model_class, workspace, agent);
+					entry.model_classes[agent] = modelClass is null ? "" : modelClass;
+					if (settingsDefaults !is null)
+						entry.settings_defaults[agent] = settingsDefaults(*typeDef, ep.prompt_template,
+							interactive, workspace, agent, modelClass);
+				}
+				catch (Exception e)
+				{
+					if (settingsDefaults is null)
+						throw e;
+					entry.settings_defaults[agent] = TaskSettingsDefaults(error: e.msg);
+				}
+			}
+			entry.model_class = settingsDefaults is null
+				? resolveModelClass(typeDef.model_class, workspace, defaultAgent)
+				: entry.model_classes.get(defaultAgent, "");
 			entry.read_only = typeDef.read_only;
 			entry.icon = typeDef.icon;
 		}
@@ -329,7 +354,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, "completed", 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"isProcessing":false,"stdinClosed":false,"canStop":false,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"error":null,"created_at":0,"last_active":0}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"isProcessing":false,"stdinClosed":false,"canStop":false,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

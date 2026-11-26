@@ -56,6 +56,8 @@ export const controlDisposition = {
   agents_list: "global", // Populates the agent picker.
   notices_list: "global", // Updates notices and toasts.
   agent_usage: "global", // Updates the usage display.
+  task_settings: "global", // Supplies task settings to the browser.
+  task_prompts: "global", // Updates the draft prompt preview.
   error: "fail", // The browser displays the error; the harness fails the test.
 } satisfies Record<
   ControlMessage["type"],

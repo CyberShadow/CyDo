@@ -3,8 +3,8 @@ module cydo.server.app;
 import core.lifetime : move;
 import core.time : seconds;
 
-import std.algorithm : sort;
-import std.array : appender;
+import std.algorithm : sort, uniq;
+import std.array : appender, join;
 import std.exception : enforce;
 import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
@@ -49,7 +49,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 	buildServerStatus, buildTaskEntry, buildTasksListPackets, buildTaskTypesList,
-	buildTaskTypesListForProject, buildWorkspacesList;
+	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance;
@@ -73,7 +73,7 @@ import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskSessionLaunch, TaskSessionRunner,
-	TaskSessionRunnerHost;
+	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
 	LiveFileLookupResult, LiveFileLookupStatus, LiveFileReady,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
@@ -81,36 +81,37 @@ import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
 import cydo.workflow.usage.service : ClaudeUsageService;
 
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	effectiveDefaultAgentName, isConfiguredAgentName, resolvePermissionSettings,
-	tryCreateConfiguredAgent;
+	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError,
+	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
 import cydo.protocol : RequestHistory;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
-	TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PathMode, SandboxConfig, WorkspaceConfig, memoryLimitingInUse;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
-import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap;
+import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
 version (unittest) import cydo.runtime.image.converter : UnavailableHeicConverter;
 import cydo.server.attachment_intake : AttachmentRejection, SubmissionIntake, needsNormalization;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, runtimeDir, sharedTmpBaseDir;
-import cydo.runtime.launch.types : AgentScopeHost, NativeHistoryProfile, NativeHistoryRule;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
-	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, renderPrompt, substituteVars,
-	loadProjectMemory, resolveAgent;
+import cydo.runtime.launch.types : AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.domain.task_types.definition : DjinjaTemplate, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
+	isInteractive, loadProjectMemory, readProjectMemory,
+	resolveAgent, resolveModelClass, resolveSystemPromptSource;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
@@ -118,12 +119,92 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.domain.tasks.model;
-import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange,
+import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange,
 	isLegalTaskStatusTransition;
 import cydo.foundation.text.title : truncateTitle;
 import cydo.workflow.history.jsonl_store : findNextUserUuid,
 	HistoryForkDestination;
 import cydo.workflow.workspace.worktree;
+
+private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
+	const TaskTypeDef inherited, const TaskOverrides replacement, bool alive, bool interactive,
+	AgentDriver driver, void delegate(string field) validateTemplate)
+{
+	import std.algorithm : canFind;
+	import std.traits : FieldNameTuple;
+
+	string[] changed;
+	foreach (field; FieldNameTuple!TaskOverrides)
+		if (__traits(getMember, td.overrides, field) != __traits(getMember, replacement, field))
+			changed ~= field;
+	if (changed.length == 0)
+		return null;
+	if (alive)
+		return "End the task to change " ~ changed.join(", ");
+
+	TaskOverrides privilegedChanges;
+	TaskOverrides sandboxChanges;
+	foreach (field; FieldNameTuple!TaskOverrides)
+	{
+		if (!changed.canFind(field))
+			continue;
+		static if (field == "prompt_template" || field == "system_prompt_template")
+		{
+			static if (field == "prompt_template")
+				if (td.firstSubmissionAccepted)
+					return "Cannot change " ~ field ~ " after the first message";
+			__traits(getMember, privilegedChanges, field) = __traits(getMember, replacement, field);
+		}
+		else static if (field == "allow_native_subagents")
+		{
+			if (!replacement.allow_native_subagents.isNull && replacement.allow_native_subagents.get
+				&& inherited.creatable_tasks.length > 0)
+				return "allow_native_subagents=true requires a type without creatable_tasks";
+		}
+		else static if (field == "effort")
+		{
+			if (!replacement.effort.isNull && replacement.effort.get.length > 0
+				&& !driverSupportsEffort(driver))
+				return "The configured agent does not support effort";
+		}
+		else static if (field != "model_class")
+		{
+			__traits(getMember, sandboxChanges, field) = __traits(getMember, replacement, field);
+		}
+	}
+
+	string[] loosenedFields;
+	if (sandboxChanges != TaskOverrides.init)
+	{
+		try
+		{
+			auto policy = resolveTaskSandboxPolicy(config, td.agentName, td.workspace,
+				inherited, sandboxChanges, interactive);
+			loosenedFields = policy.loosenedFields;
+		}
+		catch (Exception e)
+			return changed.join(", ") ~ ": " ~ e.msg;
+	}
+	auto error = privilegedTaskOverrideError(privilegedChanges, td.agentName, td.workspace,
+		resolveAllowPrivilegedTaskOverrides(config, td.agentName, td.workspace), loosenedFields);
+	if (error !is null)
+		return error;
+
+	try
+		validateTaskReadOnly(inherited.read_only, sandboxChanges.read_only, td.hasWorktree, td.ownsWorktree());
+	catch (Exception e)
+		return changed.join(", ") ~ ": " ~ e.msg;
+
+	static foreach (field; ["prompt_template", "system_prompt_template"])
+		if (!__traits(getMember, privilegedChanges, field).isNull)
+		{
+			try
+				validateTemplate(field);
+			catch (Exception e)
+				return field ~ ": " ~ e.msg;
+		}
+	return null;
+}
 
 private enum maxToolDescriptionNoticeViolations = 3;
 
@@ -502,6 +583,8 @@ class App
 				loadTemplateText: &loadTemplateText,
 			));
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			validateContinuationLaunch: &validateContinuationLaunch,
+			validateStoredTemplateOverrides: &validateStoredTemplateOverrides,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			createTask: (string workspace, string projectPath, string agentName) {
 				return createTask(workspace, projectPath, agentName);
@@ -510,8 +593,11 @@ class App
 			settleFailedOutcome: (int tid, string reason, string fallback) {
 				taskSessionRunner.settleFailedOutcome(tid, reason, fallback);
 			},
-			persistDescription: (int tid, string description) {
-				persistence.setDescription(tid, description);
+			persistTaskOverrides: (int tid, TaskOverrides overrides) {
+				persistence.setOverrides(tid, toJson(overrides));
+			},
+			persistWorkflowAssignment: (int tid, string description) {
+				persistence.recordFirstSubmission(tid, description);
 			},
 			persistParentTid: (int tid, int parentTid) {
 				persistence.setParentTid(tid, parentTid);
@@ -902,6 +988,7 @@ class App
 					requestedAnchor, boundary, opensConversation);
 			},
 			prepareHistoryForkDestination: &prepareHistoryForkDestination,
+			validateForkDestination: (const TaskData* td) { taskSessionRunner.forkDestinationReadOnly(td); },
 			getUndoJsonl: (int tid) => jsonlTracker.getUndoJsonl(tid),
 			clearUndoJsonl: (int tid) {
 				jsonlTracker.clearUndoJsonl(tid);
@@ -983,6 +1070,7 @@ class App
 			auto td = TaskData(row.tid, row.workspace, row.projectPath);
 			td.agentSessionId = row.agentSessionId;
 			td.description = row.description;
+			td.firstSubmissionAccepted = row.firstSubmissionAccepted;
 			td.entryPoint = row.entryPoint;
 			td.taskType = row.taskType;
 			td.agentName = row.agentName;
@@ -992,6 +1080,7 @@ class App
 			td.worktreeTid = row.worktreeTid;
 			td.taskStartHead = row.taskStartHead;
 			td.title = row.title;
+			td.overrides = jsonParse!TaskOverrides(row.overrides);
 			td.status = parseTaskStatus(row.status);
 			td.archived = row.archived;
 			td.draft = row.draft;
@@ -1191,14 +1280,7 @@ class App
 		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
 		clientHub.add(ws);
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
-		ws.send(Data(buildTaskTypesList(
-			taskTypeCatalog.getTaskTypes(),
-			taskTypeCatalog.getEntryPoints(),
-			config.default_task_type,
-			"",
-			defaultAgentName(""),
-			configuredAgentNames(),
-		).representation));
+		ws.send(Data(globalTaskTypesSnapshot("").representation));
 		ws.send(Data(buildAgentsList(snapshotAgentEntries(), config.default_agent).representation));
 		auto taskListPackets = buildCurrentTasksListPackets();
 		foreach (packet; taskListPackets)
@@ -1489,7 +1571,7 @@ class App
 
 	private string[] workspacesWithProject(string projectPath)
 	{
-		import std.algorithm : sort;
+		import std.algorithm : sort, uniq;
 		import std.array : array;
 
 		bool[string] names;
@@ -1587,6 +1669,9 @@ class App
 			case "set_archived":      handleSetArchivedMsg(ws, json); break;
 			case "set_task_title":    handleSetTaskTitleMsg(ws, json); break;
 			case "suggestion_feedback": handleSuggestionFeedbackMsg(ws, json); break;
+			case "set_task_overrides": handleSetTaskOverridesMsg(ws, json); break;
+			case "request_task_settings": handleRequestTaskSettingsMsg(ws, json); break;
+			case "request_task_prompts": handleRequestTaskPromptsMsg(ws, json); break;
 			case "set_draft":         handleSetDraftMsg(ws, json); break;
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
@@ -1595,8 +1680,8 @@ class App
 			case "approve_retry":     handleApproveRetryMsg(json); break;
 			case "refresh_workspaces": handleRefreshWorkspacesMsg(); break;
 			case "promote_task":     handlePromoteTaskMsg(ws, json); break;
-			case "set_task_type":    handleSetTaskTypeMsg(json); break;
-			case "set_entry_point":  handleSetEntryPointMsg(json); break;
+			case "set_task_type":    handleSetTaskTypeMsg(ws, json); break;
+			case "set_entry_point":  handleSetEntryPointMsg(ws, json); break;
 			case "set_agent_name":   handleSetAgentNameMsg(json); break;
 			case "request_task_types": handleRequestTaskTypesMsg(ws, json); break;
 			default: break;
@@ -1646,21 +1731,253 @@ class App
 		clientHub.sendTo(ws, Data(toJson(event).representation));
 	}
 
-	private void handleSetTaskTypeMsg(WsMessage json)
+	private void handleSetTaskTypeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks) return;
-		if (taskAlive(tid)) return; // can't change type of a running task
-		if (json.task_type.length == 0) return;
-		if (taskTypeCatalog.getTaskTypesForProject(tasks[tid].projectPath).byName(json.task_type) is null) return;
-		tasks[tid].entryPoint = "";
-		persistence.setEntryPoint(tid, "");
-		tasks[tid].taskType = json.task_type;
-		persistence.setTaskType(tid, json.task_type);
-		broadcastTaskUpdate(tid);
+		auto td = tid in tasks;
+		if (tid < 0 || td is null || taskAlive(tid) || json.task_type.length == 0) return;
+		auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(json.task_type);
+		if (type is null) return;
+		setTaskTypeFromBrowser(ws, tid, td, type, "", "");
 	}
 
-	private void handleSetEntryPointMsg(WsMessage json)
+	private void setTaskTypeFromBrowser(WebSocketAdapter ws, int tid, TaskData* td,
+		TaskTypeDef* type, string entryPoint, string entryTemplate)
+	{
+		TaskTypeChange change;
+		try
+		{
+			auto usesPromptTemplate = !td.firstSubmissionAccepted;
+			validateStoredTemplateOverrides(td, td.overrides, usesPromptTemplate);
+			auto previous = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+			auto previousEntry = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
+			change = TaskTypeChange(td.overrides, previous is null ? TaskTypeDef.init : *previous,
+				*type, taskTypeCatalog.promptSearchPath(td.projectPath),
+				previousEntry is null ? null : previousEntry.prompt_template, entryTemplate, usesPromptTemplate);
+		}
+		catch (Exception e)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
+			return;
+		}
+		td.entryPoint = entryPoint;
+		persistence.setEntryPoint(tid, entryPoint);
+		auto previousType = td.taskType;
+		change.commit(td, tid, (int id, string destination) {
+			if (destination != previousType)
+				persistence.setTaskType(id, destination);
+		}, (int id, TaskOverrides overrides) { persistence.setOverrides(id, toJson(overrides)); },
+			&broadcastTaskUpdate);
+	}
+
+	private void handleSetTaskOverridesMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		auto td = json.tid in tasks;
+		string error;
+		if (td is null)
+			error = "Task does not exist";
+		else if (td.overrides == json.overrides)
+			return;
+		else
+		{
+			try
+				error = validateOverridesForTask(td, json.overrides, taskAlive(json.tid), td.draft);
+			catch (Exception e)
+				error = e.msg;
+		}
+		if (error.length > 0)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
+			return;
+		}
+		td.overrides = json.overrides;
+		persistence.setOverrides(json.tid, toJson(td.overrides));
+		broadcastTaskUpdate(json.tid);
+	}
+
+	private void validateSettingsWorkspace(string workspace)
+	{
+		import std.algorithm : canFind;
+		enforce(workspace.length == 0 || config.workspaces.canFind!(ws => ws.name == workspace),
+			"Unknown workspace: " ~ workspace);
+	}
+
+	private string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
+		bool alive, string description)
+	{
+		validateSettingsWorkspace(td.workspace);
+		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
+		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
+		auto typeDef = types.byName(td.taskType);
+		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
+		auto ep = entryPoints.byName(td.entryPoint);
+		auto dirs = taskTypeCatalog.promptSearchPath(td.projectPath);
+		auto driver = resolveConfiguredAgent(config, td.agentName).driver;
+		return validateTaskOverrides(config, td, def, replacement, alive,
+			types.isInteractive(entryPoints, td.taskType), driver, (string field) {
+				auto output = taskPathResolver.outputPath(td);
+				if (field == "prompt_template")
+				{
+					auto source = resolvePromptSource(def, dirs,
+						ep is null ? null : ep.prompt_template, replacement.prompt_template);
+					renderPromptSource(def, description, source, output);
+				}
+				else
+				{
+					auto singletons = singletonsOfferedTo(types, entryPoints,
+						taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
+					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs, output,
+						singletons: singletons, sourceOverride: replacement.system_prompt_template);
+				}
+			});
+	}
+
+	private TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
+	{
+		return (TaskTypeDef def, string edgeTemplate, bool interactive, string workspace,
+			string agentName, string modelClass) {
+			auto agent = agentsByName.get(agentName, null);
+			if (agent is null)
+				agent = tryCreateConfiguredAppAgent(agentName);
+			enforce(agent !is null, "Unknown configured agent: " ~ agentName);
+			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
+				agentName, agent, modelClass, dirs);
+		};
+	}
+
+	private TaskSettingsDefaults resolveTaskSettingsDefaults(TaskTypeDef def, string edgeTemplate,
+		bool interactive, string workspace, string agentName, Agent agent, string modelClass, string[] dirs)
+	{
+		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;
+		auto role = resolveSystemPromptSource(def, dirs).text;
+		return taskSettingsDefaults(config, workspace, agentName, def, interactive, modelClass,
+			agent.resolveModelSpec(modelClass), prompt, role);
+	}
+
+	private static TaskSettingsDefaults taskSettingsDefaults(ref CydoConfig config, string workspace,
+		string agentName, const TaskTypeDef def, bool interactive, string modelClass, ModelSpec spec,
+		string prompt, string role)
+	{
+		import std.conv : to;
+
+		TaskSettingsDefaults result;
+		auto configured = resolveConfiguredAgent(config, agentName);
+		result.model_class = modelClass is null ? "" : modelClass;
+		result.model = spec.model is null ? "" : spec.model;
+		result.effort = spec.effort is null ? "" : spec.effort;
+		result.supports_effort = driverSupportsEffort(configured.driver);
+		auto policy = resolveTaskSandboxPolicy(config, agentName, workspace, def,
+			TaskOverrides.init, interactive);
+		result.read_only = policy.readOnly;
+		result.allow_native_subagents = def.allow_native_subagents;
+		result.native_subagents_permitted = def.creatable_tasks.length == 0;
+		result.unsandboxed_command_execution = to!string(policy.verdict);
+		result.allow_privileged_overrides = resolveAllowPrivilegedTaskOverrides(config, agentName, workspace);
+
+		SandboxConfig workspaceSandbox;
+		foreach (ref candidate; config.workspaces)
+			if (candidate.name == workspace)
+			{
+				workspaceSandbox = candidate.sandbox;
+				break;
+			}
+		ResolvedSandbox isolation;
+		resolveIsolationFlags(isolation, config.sandbox, configured.config.sandbox,
+			workspaceSandbox, TaskIsolationOverrides.init);
+		result.isolate_filesystem = isolation.isolate_filesystem;
+		result.isolate_processes = isolation.isolate_processes;
+		result.isolate_environment = isolation.isolate_environment;
+		result.prompt_template = prompt is null ? "" : prompt;
+		if (role !is null)
+			result.system_prompt_template = role;
+		return result;
+	}
+
+	private void handleRequestTaskSettingsMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		try
+		{
+			auto td = json.tid in tasks;
+			enforce(td !is null, "Task does not exist");
+			auto agent = agentForTask(td.tid);
+			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
+			auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
+			auto typeDef = types.byName(td.taskType);
+			auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
+			auto ep = entryPoints.byName(td.entryPoint);
+			auto modelClass = resolveModelClass(def.model_class, td.workspace, td.agentName);
+			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
+				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
+				taskTypeCatalog.promptSearchPath(td.projectPath));
+			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, defaults: defaults,
+				overrides: td.overrides)).representation));
+		}
+		catch (Exception e)
+			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
+	}
+
+	private void handleRequestTaskPromptsMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		TaskPromptsMessage result;
+		result.tid = json.tid;
+		try
+		{
+			auto td = json.tid in tasks;
+			enforce(td !is null, "Task does not exist");
+			validateSettingsWorkspace(td.workspace);
+			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
+			auto ep = entryPoints.byName(td.entryPoint);
+			auto description = jsonParse!string(json.content.json);
+			auto agent = agentForTask(td.tid);
+			auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+			string role;
+			try
+			{
+				TaskTemplateSource roleSource;
+				role = renderTaskRolePrompt(td, typeDef, td.overrides.system_prompt_template, &roleSource);
+				if (roleSource.text !is null || roleSource.overrideField.length > 0)
+					result.system_prompt_template = roleSource.text;
+				if (role !is null)
+					result.system_prompt = TaskPromptPreview.rendered(role);
+			}
+			catch (PrivilegedTaskOverrideRefusal)
+				result.system_prompt = TaskPromptPreview.refused();
+			catch (Exception e)
+				result.system_prompt = TaskPromptPreview.diagnostic(e.msg);
+
+			try
+			{
+				auto rendered = renderFirstMessageTemplate(td, typeDef, description,
+					ep is null ? null : ep.prompt_template, &result.first_message_template);
+				const embedsRole = !agent.supportsDeveloperPrompt;
+				if (embedsRole && (result.system_prompt.outcome == TaskPromptOutcome.refused
+					|| result.system_prompt.outcome == TaskPromptOutcome.diagnostic))
+					result.first_message = TaskPromptPreview.diagnostic("The embedded role is unavailable. See the System prompt tab.");
+				else
+				{
+					ContentBlock[] firstMessage;
+					string metadata;
+					frameSessionStartMessage(td, typeDef, [ContentBlock("text", description)],
+						description, rendered, embedsRole ? role : null, firstMessage, metadata, true);
+					auto first = extractContentText(firstMessage);
+					result.first_message = TaskPromptPreview.rendered(first is null ? "" : first);
+				}
+			}
+			catch (PrivilegedTaskOverrideRefusal)
+				result.first_message = TaskPromptPreview.refused();
+			catch (Exception e)
+				result.first_message = TaskPromptPreview.diagnostic(e.msg);
+		}
+		catch (Exception e)
+		{
+			auto failure = TaskPromptPreview.diagnostic(e.msg);
+			result.first_message = failure;
+			result.system_prompt = failure;
+		}
+		ws.send(Data(toJson(result).representation));
+	}
+
+	private void handleSetEntryPointMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks) return;
@@ -1669,11 +1986,8 @@ class App
 		auto ep = taskTypeCatalog.getEntryPointsForProject(tasks[tid].projectPath).byName(json.entry_point);
 		if (ep is null) return;
 		auto td = &tasks[tid];
-		td.entryPoint = json.entry_point;
-		persistence.setEntryPoint(tid, td.entryPoint);
-		td.taskType = ep.resolvedType;
-		persistence.setTaskType(tid, td.taskType);
-		broadcastTaskUpdate(tid);
+		auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(ep.resolvedType);
+		setTaskTypeFromBrowser(ws, tid, td, type, json.entry_point, ep.prompt_template);
 	}
 
 	private void handleSetAgentNameMsg(WsMessage json)
@@ -1698,7 +2012,6 @@ class App
 
 	private void handleCreateTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
-		auto at = json.agent_name.length > 0 ? json.agent_name : defaultAgentName(json.workspace);
 		string projectPath;
 		if (json.project_path.length > 0)
 		{
@@ -1733,14 +2046,14 @@ class App
 		if (blocks.length > 0 && !validateBrowserMessageNonce(ws, json.correlation_id, -1))
 			return;
 		if (!needsNormalization(blocks))
-			return createBrowserTask(ws, json, projectPath, at, ep, blocks);
+			return createBrowserTask(ws, json, projectPath, ep, blocks);
 
 		submissionIntake.normalize(blocks).then((ContentBlock[] normalized) {
 			// Run creation in the event loop so exceptions follow the synchronous create path.
 			onNextTick(socketManager, {
 				auto current = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
 				if (current !is null)
-					createBrowserTask(ws, json, projectPath, at, current, normalized);
+					createBrowserTask(ws, json, projectPath, current, normalized);
 			});
 		}, (Exception e) {
 			auto rejection = cast(AttachmentRejection) e;
@@ -1772,9 +2085,47 @@ class App
 	}
 
 	private void createBrowserTask(WebSocketAdapter ws, WsMessage json, string projectPath,
-		string agentName, const UserEntryPointDef* ep, ContentBlock[] blocks)
+		const UserEntryPointDef* ep, ContentBlock[] blocks)
 	{
+		string agentName;
+		string title;
+		auto error = validateUserTitle(json.title, true, title);
+		if (error.length == 0)
+		{
+			try
+			{
+				validateSettingsWorkspace(json.workspace);
+				agentName = json.agent_name.length > 0 ? json.agent_name : defaultAgentName(json.workspace);
+				resolveConfiguredAgent(config, agentName);
+				if (json.overrides != TaskOverrides.init)
+				{
+					enum validationOnlyTid = 1;
+					auto proposed = TaskData(validationOnlyTid, json.workspace, projectPath);
+					proposed.agentName = agentName;
+					proposed.entryPoint = ep.name;
+					proposed.taskType = ep.resolvedType;
+					error = validateOverridesForTask(&proposed, json.overrides, false, extractContentText(blocks));
+				}
+			}
+			catch (Exception e)
+				error = e.msg;
+		}
+		if (error.length > 0)
+		{
+			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", error)).representation));
+			sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
+				BrowserSubmissionRejectionKind.validation, error);
+			return;
+		}
+
 		auto tid = createEntryPointTask(json.workspace, projectPath, agentName, ep);
+		auto td = &tasks[tid];
+		td.title = title;
+		td.overrides = json.overrides;
+		if (title.length > 0)
+			persistence.setTitle(tid, title);
+		if (json.overrides != TaskOverrides.init)
+			persistence.setOverrides(tid, toJson(json.overrides));
 		// Send task_created only to the requesting client (unicast) so that
 		// parallel test workers don't steal each other's task IDs.
 		clientHub.sendTo(ws, Data(toJson(TaskCreatedMessage("task_created", tid, json.workspace, projectPath, 0, "", json.correlation_id)).representation));
@@ -1887,7 +2238,7 @@ class App
 	{
 		return prepareAndSubmitInitialMessage(tid, blocks, source, browserNonce).then((SubmissionOutcome outcome) {
 			auto e = outcome.rejection;
-			if (e is null)
+			if (e is null || (source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
 				return outcome;
 			auto failed = tid in tasks;
 			assert(failed !is null,
@@ -1913,61 +2264,95 @@ class App
 		});
 	}
 
+	private void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
+		const TaskOverrides overrides)
+	{
+		auto types = taskTypeCatalog.getTaskTypesForProject(task.projectPath);
+		auto entries = taskTypeCatalog.getEntryPointsForProject(task.projectPath);
+		// Carry has already checked the stored template before parsing it.
+		resolveCheckedTaskSandboxPolicy(config, task, destination, overrides,
+			types.isInteractive(entries, destination.name), false);
+	}
+
+	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
+	{
+		auto error = privilegedTaskOverrideError(overrides, td.agentName, td.workspace,
+			resolveAllowPrivilegedTaskOverrides(config, td.agentName, td.workspace), usesPromptTemplate: usesPromptTemplate);
+		if (error !is null)
+			throw new PrivilegedTaskOverrideRefusal(error);
+	}
+
+	private string renderFirstMessageTemplate(TaskData* td, TaskTypeDef* typeDef,
+		string textContent, string epTemplate, string* templateText = null)
+	{
+		validateStoredTemplateOverrides(td, TaskOverrides(prompt_template: td.overrides.prompt_template), true);
+		if (typeDef is null && td.overrides.prompt_template.isNull)
+			return textContent;
+		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
+		auto source = resolvePromptSource(def, taskTypeCatalog.promptSearchPath(td.projectPath),
+			epTemplate, td.overrides.prompt_template);
+		if (templateText !is null && source.text !is null)
+			*templateText = source.text;
+		return renderPromptSource(def, textContent, source, taskPathResolver.outputPath(td));
+	}
+
 	private void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
 		string textContent, string epTemplate, out ContentBlock[] messageToSend,
 		out string msgMeta)
 	{
 		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+		auto rendered = renderFirstMessageTemplate(td, typeDef, textContent, epTemplate);
+		auto role = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
+		frameSessionStartMessage(td, typeDef, blocks, textContent, rendered, role, messageToSend, msgMeta);
+	}
+
+	private void frameSessionStartMessage(TaskData* td, TaskTypeDef* typeDef,
+		ContentBlock[] blocks, string textContent, string rendered, string rolePrompt,
+		out ContentBlock[] messageToSend, out string msgMeta, bool preview = false)
+	{
+		import std.algorithm : filter;
+		import std.array : array;
+
 		messageToSend = blocks;
-		string sessionStartMsgSubject;
-		if (typeDef !is null)
-		{
-			import std.algorithm : filter;
-			import std.array : array;
-			auto rendered = renderPrompt(*typeDef, textContent,
-				taskTypeCatalog.promptSearchPath(td.projectPath),
-				taskPathResolver.outputPath(td), epTemplate);
-			rendered = prependTaskFraming(rendered,
-				taskSystemPromptForMessage(td.tid, typeDef),
-				loadProjectMemory(typeDef, td.repoPath, taskTypeCatalog.promptSearchPath(td.projectPath)));
-			auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
-			sessionStartMsgSubject = sessionStartSubject(sessionStartMsgName);
-			// Preserve image blocks alongside the rendered text prompt.
-			messageToSend = ContentBlock("text", wrapKnownSystemMessage(
-				config.system_keyword,
-				KnownSystemMessageKind.sessionStart, rendered, sessionStartMsgSubject))
-				~ blocks.filter!(b => b.type == "image").array;
-		}
-		msgMeta = typeDef !is null
-			? systemMessageNormalizer.buildKnownSystemMessageMeta(
-				KnownSystemMessageKind.sessionStart,
-				sessionStartMsgSubject,
-				["task_description": textContent], "task_description")
-			: null;
+		if (typeDef is null && td.overrides.prompt_template.isNull && rolePrompt.length == 0)
+			return;
+
+		auto dirs = taskTypeCatalog.promptSearchPath(td.projectPath);
+		auto memory = preview ? readProjectMemory(typeDef, td.repoPath, dirs)
+			: loadProjectMemory(typeDef, td.repoPath, dirs);
+		rendered = prependTaskFraming(rendered, rolePrompt, memory);
+		auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
+		auto subject = sessionStartSubject(sessionStartMsgName);
+		// Preserve image blocks alongside the rendered text prompt.
+		messageToSend = ContentBlock("text", wrapKnownSystemMessage(config.system_keyword,
+			KnownSystemMessageKind.sessionStart, rendered, subject))
+			~ blocks.filter!(b => b.type == "image").array;
+		msgMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
+			KnownSystemMessageKind.sessionStart, subject,
+			["task_description": textContent], "task_description");
 	}
 
 	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, ContentBlock[] blocks,
 		MessageSource source, string browserNonce)
 	{
 		auto td = &tasks[tid];
-		auto epTemplate = taskTypeCatalog.getEntryPointsForProject(td.projectPath)
-			.byName(td.entryPoint).prompt_template;
 		auto textContent = extractContentText(blocks);
 		ContentBlock[] messageToSend;
 		string msgMeta;
 		auto preparation = preparePrompt({
+			if (source == MessageSource.user)
+				taskSessionRunner.preflightRetryableTaskLaunch(tid);
+			auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
+			auto epTemplate = ep is null ? null : ep.prompt_template;
 			renderSessionStartMessage(td, blocks, textContent, epTemplate, messageToSend, msgMeta);
 		});
 		if (preparation.rejection !is null)
 			return resolve(preparation);
 		void commitAcceptedInitialSubmission(TaskData* accepted)
 		{
-			if (accepted.description.length == 0)
-			{
-				accepted.description = textContent;
-				persistence.setDescription(tid, textContent);
-			}
-			if (accepted.title.length == 0)
+			if (source == MessageSource.user || !accepted.firstSubmissionAccepted)
+				recordAcceptedDescription(accepted, textContent);
+			if (accepted.title.length == 0 && textContent.length > 0)
 			{
 				accepted.title = truncateTitle(textContent, 80);
 				persistence.setTitle(tid, accepted.title);
@@ -2272,11 +2657,10 @@ class App
 		if (msgNonce.length > 0)
 			td.inFlightUiNonceGeneration[msgNonce] = submissionGeneration;
 
-		auto initializesDescription = td.description.length == 0;
 		auto draftAtSubmission = td.draft;
 		submissionIntake.submit(tid, blocks, (ContentBlock[] normalized) {
 			dispatchBrowserSubmission(ws, tid, msgNonce, submissionGeneration, normalized,
-				initializesDescription, draftAtSubmission);
+				draftAtSubmission);
 		}, (AttachmentRejection rejection) {
 			if (auto current = tid in tasks)
 				releaseUiNonceLease(current, msgNonce, submissionGeneration);
@@ -2286,8 +2670,7 @@ class App
 	}
 
 	private void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
-		ulong submissionGeneration, ContentBlock[] blocks, bool initializesDescription,
-		string draftAtSubmission)
+		ulong submissionGeneration, ContentBlock[] blocks, string draftAtSubmission)
 	{
 		auto td = tid in tasks;
 		auto refusal = browserSubmissionRefusal(tid, submissionGeneration);
@@ -2319,8 +2702,7 @@ class App
 		}
 
 		scope (failure) releaseUiNonceLease(td, msgNonce, submissionGeneration);
-		prepareBrowserSubmission(td, tid, msgNonce, submissionGeneration, blocks,
-			initializesDescription, draftAtSubmission)
+		prepareBrowserSubmission(td, tid, msgNonce, submissionGeneration, blocks, draftAtSubmission)
 			.then((SubmissionOutcome outcome) {
 				if (outcome.rejection !is null)
 					rejectSubmission(outcome.rejection);
@@ -2328,38 +2710,35 @@ class App
 	}
 
 	private Promise!SubmissionOutcome prepareBrowserSubmission(TaskData* td, int tid, string msgNonce,
-		ulong submissionGeneration, ContentBlock[] blocks, bool initializesDescription,
-		string draftAtSubmission)
+		ulong submissionGeneration, ContentBlock[] blocks, string draftAtSubmission)
 	{
 		auto textContent = extractContentText(blocks);
 
 		auto messageToSend = blocks;
 		string userMsgMeta;
-		if (initializesDescription)
+		auto firstSubmission = !td.firstSubmissionAccepted;
+		if (firstSubmission)
 		{
-			string entryPointTemplate;
-			if (td.entryPoint.length > 0)
-			{
-				auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
-				if (ep !is null)
-					entryPointTemplate = ep.prompt_template;
-			}
 			auto preparation = preparePrompt({
+				taskSessionRunner.preflightRetryableTaskLaunch(tid);
+				string entryPointTemplate;
+				if (td.entryPoint.length > 0)
+				{
+					auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
+					if (ep !is null)
+						entryPointTemplate = ep.prompt_template;
+				}
 				renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
 					messageToSend, userMsgMeta);
 			});
 			if (preparation.rejection !is null)
 				return resolve(preparation);
 		}
-		if (initializesDescription)
+		if (firstSubmission)
 			materializePendingTask(tid);
 		void commitAcceptedBrowserSubmission(TaskData* accepted)
 		{
-			if (initializesDescription && accepted.description.length == 0)
-			{
-				accepted.description = textContent;
-				persistence.setDescription(tid, textContent);
-			}
+			recordAcceptedDescription(accepted, textContent);
 			// A waiting task resumes when a tool result is delivered or
 			// assistant work is observed.
 			if (accepted.status != TaskStatus.active && accepted.status != TaskStatus.waiting)
@@ -2369,7 +2748,7 @@ class App
 				accepted.status = TaskStatus.active;
 				persistence.setStatus(tid, cast(string) TaskStatus.active);
 			}
-			if (accepted.title.length == 0)
+			if (accepted.title.length == 0 && textContent.length > 0)
 			{
 				accepted.title = truncateTitle(textContent, 80);
 				persistence.setTitle(tid, accepted.title);
@@ -2412,31 +2791,39 @@ class App
 		// Only resume if we have an agent session ID and no running process
 		if (td.agentSessionId.length == 0)
 			return;
-		if (taskAlive(tid))
+		if (taskAlive(tid) || td.processQueue.goalState == ProcessState.Alive)
 			return;
 		if (taskSessionRunner.forkSourceOperationInProgress(tid))
 			return;
+		try
+			taskSessionRunner.preflightRetryableTaskLaunch(tid);
+		catch (PrivilegedTaskOverrideRefusal e)
+		{
+			auto diagnostic = historyPipeline.appendTaskDiagnostic(tid, "Failed to resume session", e.msg);
+			broadcastAppendedTaskEvent(tid, diagnostic);
+			return;
+		}
 		transitionTask(tid, [TaskStatus.pending, TaskStatus.active,
 			TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
 			TaskStatus.alive, TaskNotificationChange.clearAttention);
-			td.processQueue.setGoal(ProcessState.Alive).then(() {
-				try
-					derivedTextJobs.generateSuggestions(tid);
-				catch (Exception e)
-					warningf("Error generating suggestions: %s", e.msg);
+		td.processQueue.setGoal(ProcessState.Alive).then(() {
+			try
+				derivedTextJobs.generateSuggestions(tid);
+			catch (Exception e)
+				warningf("Error generating suggestions: %s", e.msg);
 
-				workflowTools.pump(tid);
-			}).except((Exception e) {
-				auto current = tid in tasks;
-				assert(current !is null,
-					"Manual recovery delivery rejected after task deletion");
-				if (current.status == TaskStatus.alive)
-					transitionTask(tid, TaskStatus.alive, TaskStatus.waiting,
-						TaskNotificationChange.preserve);
-				assert(current.status == TaskStatus.waiting
-					|| current.status == TaskStatus.failed,
-					"Manual recovery delivery rejection escaped its process owner state");
-			}).ignoreResult();
+			workflowTools.pump(tid);
+		}).except((Exception e) {
+			auto current = tid in tasks;
+			assert(current !is null,
+				"Manual recovery delivery rejected after task deletion");
+			if (current.status == TaskStatus.alive)
+				transitionTask(tid, TaskStatus.alive, TaskStatus.waiting,
+					TaskNotificationChange.preserve);
+			assert(current.status == TaskStatus.waiting
+				|| current.status == TaskStatus.failed,
+				"Manual recovery delivery rejection escaped its process owner state");
+		}).ignoreResult();
 	}
 
 	private void handleInterruptMsg(WsMessage json)
@@ -2761,6 +3148,24 @@ class App
 			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated);
 	}
 
+	private void recordAcceptedDescription(TaskData* task, string text)
+	{
+		if (!task.firstSubmissionAccepted)
+			recordFirstSubmission(task, task.description.length == 0 ? text : task.description);
+		else if (task.description.length == 0 && text.length > 0)
+		{
+			persistence.setDescription(task.tid, text);
+			task.description = text;
+		}
+	}
+
+	private void recordFirstSubmission(TaskData* task, string description)
+	{
+		persistence.recordFirstSubmission(task.tid, description);
+		task.description = description;
+		task.firstSubmissionAccepted = true;
+	}
+
 	/// Send a prepared message to the agent and emit the matching pending UI echo.
 	///
 	/// System messages are ordinary prepared messages with a stable wrapper format
@@ -2857,6 +3262,8 @@ class App
 
 			if (acceptedSubmissionMutation !is null)
 				acceptedSubmissionMutation(accepted);
+			if (!accepted.firstSubmissionAccepted)
+				recordFirstSubmission(accepted, accepted.description);
 			historyPipeline.appendUnconfirmedUserMessage(tid, content,
 				broadcastContent, cydoMeta, nonce, nativeSubmissionUuid, browserOriginated ? nonce : null);
 			if (browserOriginated)
@@ -2884,21 +3291,32 @@ class App
 		});
 	}
 
-	private string taskSystemPromptForMessage(int tid, TaskTypeDef* typeDef)
+	private string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
+		Nullable!string sourceOverride)
 	{
-		if (typeDef is null)
+		if (typeDef is null && sourceOverride.isNull)
+			return null;
+		auto embedsRole = !agentForTask(td.tid).supportsDeveloperPrompt;
+		auto role = renderTaskRolePrompt(td, typeDef, sourceOverride);
+		return embedsRole ? role : null;
+	}
+
+	private string renderTaskRolePrompt(const TaskData* td, TaskTypeDef* typeDef,
+		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null)
+	{
+		if (typeDef is null && sourceOverride.isNull)
 			return null;
 
-		auto taskAgent = agentForTask(tid);
-		auto td = &tasks[tid];
+		validateStoredTemplateOverrides(td, TaskOverrides(system_prompt_template: sourceOverride), false);
+		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
 		auto singletons = singletonsOfferedTo(taskTypes,
 			taskTypeCatalog.getEntryPointsForProject(td.projectPath),
-			taskTypeCatalog.singletonsForProject(td.projectPath), typeDef.name);
-		auto prompt = loadTaskTypeSystemPrompt(*typeDef, taskTypes, typeDef.name,
+			taskTypeCatalog.singletonsForProject(td.projectPath), def.name);
+		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
 			taskTypeCatalog.promptSearchPath(td.projectPath), taskPathResolver.outputPath(*td),
-			singletons: singletons);
-		return taskAgent.supportsDeveloperPrompt ? null : prompt;
+			singletons: singletons, sourceOverride: sourceOverride,
+			sourceUsed: sourceUsed);
 	}
 
 	/// Run a prompt preparation step, which persists and publishes nothing.
@@ -2909,6 +3327,8 @@ class App
 
 		try
 			prepare();
+		catch (PrivilegedTaskOverrideRefusal e)
+			return SubmissionOutcome(e);
 		catch (PromptConfigException e)
 			return SubmissionOutcome(e);
 		catch (ConfigFileException e)
@@ -3060,7 +3480,7 @@ class App
 		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
 		string systemPrompt;
 		auto preparation = preparePrompt({
-			systemPrompt = taskSystemPromptForMessage(tid, typeDef);
+			systemPrompt = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
 		});
 		if (preparation.rejection is null && systemPrompt.length == 0)
 			return false;
@@ -3145,13 +3565,14 @@ class App
 				td.agentName,
 				td.workspace,
 				td.projectPath,
+				TaskIsolationOverrides(td.overrides),
 			);
 		return snapshot;
 	}
 
 	private ConfiguredNativeHistoryContext[] snapshotNativeHistoryContexts()
 	{
-		import std.algorithm : sort;
+		import std.algorithm : sort, uniq;
 		import std.array : array;
 
 		auto agentNames = config.agents.byKey.array;
@@ -3331,7 +3752,8 @@ class App
 		auto access = resolution.requireAccess();
 		enforce(workspace.length == 0 || workspaceHasProjectPath(workspace, task.projectPath),
 			"The selected workspace does not contain the import preview checkout");
-		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false);
+		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false,
+			TaskIsolationOverrides(task.overrides));
 		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_);
 		enforce(resolved.profile == access.profile && task.agentSessionId == access.sessionId,
 			"Import preview for session " ~ access.sessionId ~ " belongs to " ~ access.profile.root
@@ -3432,6 +3854,7 @@ class App
 
 		auto td = sourceTid in tasks;
 		assert(td !is null, "History fork destination requires an existing source task");
+		auto context = taskSessionRunner.forkDestinationHistoryContext(td);
 		auto source = resolveTaskHistory(sourceTid);
 		enforce(source.kind == TaskHistoryResolutionKind.access,
 			"History fork destination requires readable source history");
@@ -3440,10 +3863,6 @@ class App
 		enforce(agent !is null, "History fork destination requires a configured agent");
 		enforce(agent.driver == sourceAccess.agent.driver,
 			"Generic history forks cannot convert between native history drivers");
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath)
-			.byName(td.taskType);
-		auto context = ConfiguredNativeHistoryContext(td.agentName, td.workspace,
-			td.repoPath, typeDef !is null && typeDef.read_only);
 		auto resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_);
 		enforce(resolved.profile.root == sourceAccess.profile.root,
 			"Generic history forks cannot move between native history profiles");
@@ -3520,7 +3939,7 @@ class App
 	private void materializePendingTask(int tid)
 	{
 		auto td = &tasks[tid];
-		if (taskAlive(tid) || td.status != "pending" || td.description.length > 0)
+		if (taskAlive(tid) || td.status != "pending" || td.firstSubmissionAccepted)
 			return;
 
 		if (td.entryPoint.length == 0)
@@ -4065,8 +4484,7 @@ class App
 		auto td = &tasks[tid];
 		if (!td.hasWorktree)
 			return YieldGateFinding(YieldGate.worktreeBranch);
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-		if (typeDef !is null && typeDef.read_only)
+		if (taskSessionRunner.taskReadOnly(td))
 			return YieldGateFinding(YieldGate.worktreeBranch);
 
 		auto wtPath = taskPathResolver.worktreePath(td);
@@ -4287,7 +4705,7 @@ class App
 		try
 		{
 			auto context = ConfiguredNativeHistoryContext((*record).agentName,
-				json.workspace, td.repoPath, false);
+				json.workspace, td.repoPath, false, TaskIsolationOverrides(td.overrides));
 			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, agentScopeHost_);
 		}
 		catch (Exception e)
@@ -4357,6 +4775,7 @@ class App
 		enforce(persistence.db.db.changes == 1,
 			"Importable task promotion must update exactly one task row");
 		td.workspace = json.workspace;
+		td.firstSubmissionAccepted = true;
 		td.status = TaskStatus.completed;
 		importableScanRecords_.remove(tid);
 		broadcastTaskUpdate(tid);
@@ -4485,14 +4904,7 @@ class App
 		infof("Project config changed for %s, reloading task types...", projectPath);
 		taskTypeCatalog.reloadProject(projectPath);
 		taskSessionRunner.invalidateUsageProfiles();
-		clientHub.broadcast(buildTaskTypesListForProject(
-			projectPath,
-			taskTypeCatalog.getTaskTypesForProject(projectPath),
-			taskTypeCatalog.getEntryPointsForProject(projectPath),
-			workspaceNameForProjectPath(projectPath),
-			defaultAgentName(workspaceNameForProjectPath(projectPath)),
-			configuredAgentNames(),
-		));
+		clientHub.broadcast(projectTaskTypesSnapshot(projectPath));
 	}
 
 	private void onUserTaskTypesChanged()
@@ -4520,22 +4932,30 @@ class App
 		return true;
 	}
 
+	private string globalTaskTypesSnapshot(string workspace)
+	{
+		auto types = taskTypeCatalog.getTaskTypes();
+		auto entryPoints = taskTypeCatalog.getEntryPoints();
+		return buildTaskTypesList(types, entryPoints, config.default_task_type, workspace,
+			defaultAgentName(workspace), configuredAgentNames(),
+			resolveSnapshotSettings(taskTypeCatalog.promptSearchPath("")));
+	}
+
+	private string projectTaskTypesSnapshot(string projectPath)
+	{
+		auto types = taskTypeCatalog.getTaskTypesForProject(projectPath);
+		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(projectPath);
+		auto workspace = workspaceNameForProjectPath(projectPath);
+		return buildTaskTypesListForProject(projectPath, types, entryPoints, workspace,
+			defaultAgentName(workspace), configuredAgentNames(),
+			resolveSnapshotSettings(taskTypeCatalog.promptSearchPath(projectPath)));
+	}
+
 	private void broadcastTaskTypeLists()
 	{
-		clientHub.broadcast(buildTaskTypesList(
-			taskTypeCatalog.getTaskTypes(),
-			taskTypeCatalog.getEntryPoints(),
-			config.default_task_type,
-		));
+		clientHub.broadcast(globalTaskTypesSnapshot(""));
 		foreach (projectPath; configWatcher.watchedProjects())
-			clientHub.broadcast(buildTaskTypesListForProject(
-				projectPath,
-				taskTypeCatalog.getTaskTypesForProject(projectPath),
-				taskTypeCatalog.getEntryPointsForProject(projectPath),
-				workspaceNameForProjectPath(projectPath),
-				defaultAgentName(workspaceNameForProjectPath(projectPath)),
-				configuredAgentNames(),
-			));
+			clientHub.broadcast(projectTaskTypesSnapshot(projectPath));
 	}
 
 	private void handleRefreshWorkspacesMsg()
@@ -4715,14 +5135,7 @@ class App
 	private void handleRequestTaskTypesMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		if (json.project_path.length == 0)
-			ws.send(Data(buildTaskTypesList(
-				taskTypeCatalog.getTaskTypes(),
-				taskTypeCatalog.getEntryPoints(),
-				config.default_task_type,
-				json.workspace,
-				defaultAgentName(json.workspace),
-				configuredAgentNames(),
-			).representation));
+			ws.send(Data(globalTaskTypesSnapshot(json.workspace).representation));
 		else
 		{
 			string projectPath;
@@ -4734,15 +5147,7 @@ class App
 					"Project path must be an existing directory")).representation));
 				return;
 			}
-			auto workspace = workspaceNameForProjectPath(projectPath);
-			ws.send(Data(buildTaskTypesListForProject(
-				projectPath,
-				taskTypeCatalog.getTaskTypesForProject(projectPath),
-				taskTypeCatalog.getEntryPointsForProject(projectPath),
-				workspace,
-				defaultAgentName(workspace),
-				configuredAgentNames(),
-			).representation));
+			ws.send(Data(projectTaskTypesSnapshot(projectPath).representation));
 		}
 	}
 
@@ -4785,11 +5190,21 @@ class App
 			if (ac.display_name.length > 0)
 				displayName = ac.display_name;
 
+			ModelChoice[] models;
+			foreach (modelName; sort(["small", "medium", "large"] ~ ac.model_aliases.keys).uniq)
+			{
+				auto model = a.resolveModelSpec(modelName);
+				models ~= ModelChoice(modelName, model.model is null ? "" : model.model,
+					model.effort is null ? "" : model.effort);
+			}
+
 			entries ~= AgentInfoEntry(
 				name,
 				to!string(driver),
 				displayName,
 				execPath.length > 0,
+				driverSupportsEffort(driver),
+				models,
 			);
 		}
 		return entries;
@@ -5233,6 +5648,8 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 			: resolveTaskHistoryOverride(tid);
 	}
 
+	override void preflightRetryableTaskLaunch(int tid) {}
+
 	override Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
 		return (ProcessState state) {
@@ -5501,6 +5918,7 @@ version (unittest) private final class GatedSubmissionFixture
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
 		app.tasks[tid].taskType = "test";
 		app.tasks[tid].description = "existing description";
+		app.tasks[tid].firstSubmissionAccepted = true;
 		app.tasks[tid].title = "existing title";
 		app.tasks[tid].status = TaskStatus.active;
 		app.tasks[tid].history.reset(Watermark.none());
@@ -5965,6 +6383,8 @@ unittest
 	app.tasks[target] = TaskData(target, "local", "/tmp/cydo-app-delete-ask");
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: &app.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		getTask: (int tid) => tid in app.tasks,
 		tasksShareWorkspace: (int, int) => true,
 		shuttingDown: () => false,
@@ -6022,6 +6442,8 @@ version (unittest) private final class PendingBatchDeletionFixture
 		}
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			validateContinuationLaunch: &app.validateContinuationLaunch,
+			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 			getTask: (int tid) => tid in app.tasks,
 			broadcastFocusHint: (int fromTid, int toTid) {
 				focusHints ~= [fromTid, toTid];
@@ -6112,6 +6534,72 @@ unittest
 			assert(f.deliveries[0].canFind("survivor-result"));
 			assert(f.focusHints == [[f.survivor, f.parent]]);
 		}
+		f.assertBatchCleared();
+	}
+}
+
+unittest // A privileged refusal during restart settles the restored batch.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	foreach (restoredStatus; [TaskStatus.active, TaskStatus.waiting, TaskStatus.alive])
+	{
+		auto f = new PendingBatchDeletionFixture(false);
+		auto app = f.app;
+		auto child = &app.tasks[f.deleted];
+		child.status = restoredStatus;
+		child.agentSessionId = "restored-child-session";
+		child.firstSubmissionAccepted = true;
+		child.overrides.system_prompt_template = "Saved role";
+		app.persistence.setStatus(f.deleted, cast(string) restoredStatus);
+		app.persistence.setAgentSessionId(f.deleted, child.agentSessionId);
+		app.persistence.setOverrides(f.deleted, toJson(child.overrides));
+		app.tasks[f.parent].status = TaskStatus.waiting;
+		app.tasks[f.parent].processQueue = new StateQueue!ProcessState(
+			(ProcessState goal) => resolve(goal), ProcessState.Dead);
+		app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+		app.config.workspaces = [WorkspaceConfig(name: "local")];
+		auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+		app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
+			(string name) => true);
+		app.taskTypeCatalog.reloadGlobal();
+
+		auto agent = new TestClaudePromptAgent;
+		string diagnostic;
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			snapshotTaskIds: () => [f.parent, f.deleted],
+			isSingletonTask: (const TaskData*) => false,
+			hasRestoredWork: &app.workflowTools.hasRestoredWork,
+			agentForTask: (int id) => agent,
+			currentConfig: () => &app.config,
+			shuttingDown: () => false,
+			taskTypeCatalog: app.taskTypeCatalog,
+			persistResultText: &app.persistence.setResultText,
+			transitionTaskFrom: (int id, TaskStatus[] expected, TaskStatus to, TaskNotificationChange) {
+				assert(id == f.deleted && expected.canFind(child.status));
+				child.status = to;
+				app.persistence.setStatus(id, cast(string) to);
+			},
+			appendTaskDiagnostic: (int id, string subject, string body) {
+				assert(id == f.deleted && subject == "Failed to resume session");
+				return body;
+			},
+			broadcastAppendedTaskEvent: (int id, string body) { diagnostic = body; },
+			recordChildTerminal: &app.workflowTools.recordChildTerminal,
+		));
+		child.processQueue = new StateQueue!ProcessState(
+			app.taskSessionRunner.makeProcessQueueSF(f.deleted), ProcessState.Dead);
+		app.resumeInFlightTasks();
+		drainNextTicks();
+
+		assert(child.status == TaskStatus.failed && child.processQueue.goalState == ProcessState.Dead);
+		assert(app.taskSessionRunner.sessionForTask(f.deleted) is null);
+		assert(child.overrides.system_prompt_template.get == "Saved role");
+		assert(diagnostic.canFind("sandbox.allow_privileged_task_overrides"));
+		assert(f.deliveries.length == 1 && f.deliveries[0].canFind("system_prompt_template")
+			&& f.deliveries[0].canFind("sandbox.allow_privileged_task_overrides"));
 		f.assertBatchCleared();
 	}
 }
@@ -6622,6 +7110,7 @@ unittest
 	td.status = TaskStatus.waiting;
 	fixture.app.persistence.setStatus(fixture.tid, cast(string) td.status);
 	td.description = "";
+	td.firstSubmissionAccepted = false;
 	td.title = "";
 	td.draft = "saved retry draft";
 	fixture.app.persistence.setDraft(fixture.tid, td.draft);
@@ -6787,6 +7276,7 @@ unittest
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.status = TaskStatus.waiting;
 	td.description = "";
+	td.firstSubmissionAccepted = false;
 	td.title = "";
 
 	auto message = testBrowserSubmission(fixture.tid, "disconnecting message",
@@ -7060,6 +7550,8 @@ unittest
 	write(buildPath(defs, "prompts", "start.md"), "Review request: {{task_description}}\n");
 	write(buildPath(defs, "prompts", "created_by_task.md"),
 		"{{prompt}}\n\nCreated by task {{creator_tid}}.\n");
+	mkdirRecurse(buildPath(defs, "system_prompts"));
+	write(buildPath(defs, "system_prompts", "master.md"), "Role: {{ role_prompt }}\n");
 	write(buildPath(defs, "task-types.yaml"),
 		"user_entry_points:\n"
 		~ "  isolated:\n"
@@ -7067,9 +7559,14 @@ unittest
 		~ "    description: Isolated\n"
 		~ "    prompt_template: prompts/start.md\n"
 		~ "    worktree: require\n"
+		~ "  isolated_alias:\n"
+		~ "    task_type: direct_test\n"
+		~ "    description: Isolated alias\n"
+		~ "    prompt_template: prompts/start.md\n"
+		~ "    worktree: require\n"
 		~ "task_types:\n"
 		~ "  direct_test:\n"
-		~ "    model_class: large\n"
+		~ "    model_class: \"{{ 'small' if agent == 'copilot' else 'large' }}\"\n"
 		~ "    creatable_entry_points: { isolated: {} }\n"
 		~ "singletons:\n"
 		~ "  internal:\n"
@@ -7250,6 +7747,18 @@ unittest
 	invalid = createMessage("invalid submission", "create-unknown-entry-point-nonce");
 	invalid.entry_point = "unknown";
 	assertCreateValidationRejected(invalid, "Unknown entry point: unknown");
+
+	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000200");
+	invalid.title = "first line\nsecond line";
+	assertCreateValidationRejected(invalid, "Title must be a single line without control characters");
+
+	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000201");
+	invalid.agent_name = "deleted-agent";
+	assertCreateValidationRejected(invalid, "Unknown configured agent: deleted-agent");
+
+	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000202");
+	invalid.workspace = "deleted-workspace";
+	assertCreateValidationRejected(invalid, "Unknown workspace: deleted-workspace");
 
 	auto systemEntryPoint = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath)
 		.byName("internal");
@@ -7681,6 +8190,518 @@ unittest
 	assertUserTaskStart("Keep this title");
 	assertUserTaskStart("");
 
+	import configy.attributes : SetInfo;
+	auto gate = &fixture.app.config.workspaces[0].sandbox.allow_privileged_task_overrides;
+	enum gateKey = "sandbox.allow_privileged_task_overrides";
+	foreach (field, stored; [
+		"prompt_template": `{"prompt_template":"First message override"}`,
+		"system_prompt_template": `{"system_prompt_template":"Role override"}`,
+	])
+	{
+		auto type = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("direct_test");
+		auto inheritedRole = type.system_prompt_template;
+		type.system_prompt_template = "prompts/gate-preview-role.md";
+		write(buildPath(defs, type.system_prompt_template), "Fixture role");
+		scope (exit) type.system_prompt_template = inheritedRole;
+		auto replacement = jsonParse!TaskOverrides(stored);
+		auto draft = createMessage("", "privileged-template-" ~ field);
+		draft.content = JSONFragment.init;
+		draft.overrides = replacement;
+		auto beforeCreate = latestTid();
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
+		assert(latestTid() == beforeCreate && fixture.socket.sent.length == 2);
+		auto createError = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+		assert(createError.type == "error");
+		assert(createError.message.canFind(field) && createError.message.canFind(gateKey), createError.message);
+
+		*gate = SetInfo!bool(true);
+		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
+		auto tid = latestTid();
+		assert(tid > beforeCreate && rowFor(tid).overrides == toJson(replacement));
+
+		*gate = SetInfo!bool(false);
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+			tid: tid, content: JSONFragment(toJson("Preview the stored override")))));
+		assert(fixture.socket.sent.length == 1);
+		auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		assert(preview.type == "task_prompts" && preview.tid == tid);
+		if (field == "system_prompt_template")
+		{
+			assert(preview.system_prompt.outcome == TaskPromptOutcome.refused);
+			assert(preview.first_message.outcome == TaskPromptOutcome.rendered);
+			assert(preview.first_message.text.canFind("Preview the stored override"));
+		}
+		else
+		{
+			assert(preview.first_message.outcome == TaskPromptOutcome.refused);
+			assert(preview.system_prompt.outcome == TaskPromptOutcome.rendered);
+			assert(preview.system_prompt.text.canFind("Fixture role"));
+		}
+		assert(rowFor(tid).overrides == toJson(replacement));
+
+		auto settings = WsMessage(type: "set_task_overrides", tid: tid);
+		fixture.app.handleWsMessage(fixture.socket, toJson(settings));
+		assert(rowFor(tid).overrides == "{}");
+
+		settings.overrides = replacement;
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(settings));
+		assert(fixture.socket.sent.length == 1);
+		auto setError = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+		assert(setError.type == "error" && setError.tid == tid);
+		assert(setError.message.canFind(field) && setError.message.canFind(gateKey), setError.message);
+		assert(rowFor(tid).overrides == "{}");
+
+		*gate = SetInfo!bool(true);
+		fixture.app.handleWsMessage(fixture.socket, toJson(settings));
+		assert(rowFor(tid).overrides == toJson(replacement));
+		*gate = SetInfo!bool(false);
+	}
+
+	*gate = SetInfo!bool(true);
+	// Validate direct creation before inserting a task, and preserve the preset through launch.
+	auto invalidTemplate = createMessage("invalid template", "10000000-0000-4000-8000-000000000203");
+	invalidTemplate.overrides.prompt_template = "{{ unknown_variable }}";
+	auto beforeInvalid = latestTid();
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(invalidTemplate));
+	assert(latestTid() == beforeInvalid && fixture.socket.sent.length == 2);
+	assert(fixture.socket.sent[0].canFind("prompt_template")
+		&& fixture.socket.sent[0].canFind("unknown_variable"));
+
+	auto preset = createMessage("review with a preset", "10000000-0000-4000-8000-000000000204");
+	preset.title = "  Preset title  ";
+	auto markerPath = buildPath(root, "template-marker.md");
+	write(markerPath, "File read by the override");
+	preset.overrides.prompt_template = "Send to {{ output_file }}\n{{ default }}\n"
+		~ "{{ read_file(" ~ toJson(markerPath) ~ ") }}";
+	auto presetSendIndex = fixture.session.sendCalls;
+	auto titleReadsBeforePreset = fixture.titlePromptReads;
+	fixture.app.handleWsMessage(fixture.socket, toJson(preset));
+	auto presetTid = latestTid();
+	assert(presetTid > beforeInvalid);
+	assert(rowFor(presetTid).title == "Preset title"
+		&& rowFor(presetTid).overrides == toJson(preset.overrides));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == presetSendIndex + 1);
+	auto presetText = extractContentText(fixture.session.contents[presetSendIndex]);
+	assert(presetText.canFind(fixture.app.taskPathResolver.outputPath(fixture.app.tasks[presetTid]))
+		&& presetText.canFind("Review request: review with a preset")
+		&& presetText.canFind("File read by the override"));
+	fixture.session.accept(presetSendIndex, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(rowFor(presetTid).title == "Preset title"
+		&& fixture.titlePromptReads == titleReadsBeforePreset);
+
+	// A pending task's preview and first submission share framing and the actual task path.
+	auto draft = createMessage("", "override-draft-nonce");
+	draft.content = JSONFragment.init;
+	fixture.app.handleWsMessage(fixture.socket, toJson(draft));
+	auto draftTid = latestTid();
+	auto taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
+	taskTypes.byName("direct_test").memory = true;
+
+	auto setOverrides = WsMessage(type: "set_task_overrides", tid: draftTid);
+	foreach (case_; [
+		["{% if task_description %}{{ undeclared_variable }}{% endif %}", "undeclared_variable"],
+		["{% filter missing_block_filter %}text{% endfilter %}", "missing_block_filter"],
+		["{{ task_description | missing_filter }}", "missing_filter"],
+		["{{ missing_function() }}", "missing_function"],
+		["{{ task_description.missing_method() }}", "missing_method"],
+		["{{ task_description is missing_test }}", "missing_test"],
+		["{% call missing_macro() %}text{% endcall %}", "missing_macro"],
+	])
+	{
+		setOverrides.overrides.prompt_template = case_[0];
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
+		assert(fixture.socket.sent.length == 1);
+		auto validation = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+		assert(validation.type == "error" && validation.tid == draftTid);
+		assert(validation.message.canFind("prompt_template") && validation.message.canFind(case_[1]));
+		assert(rowFor(draftTid).overrides == "{}");
+	}
+	setOverrides.overrides.prompt_template.nullify();
+	setOverrides.overrides.system_prompt_template =
+		"{% if generated_guidance %}{{ hidden_role_function() }}{% endif %}";
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
+	assert(fixture.socket.sent.length == 1);
+	auto roleError = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+	assert(roleError.type == "error" && roleError.tid == draftTid);
+	assert(roleError.message.canFind("system_prompt_template")
+		&& roleError.message.canFind("hidden_role_function"));
+	assert(rowFor(draftTid).overrides == "{}");
+	setOverrides.overrides.system_prompt_template.nullify();
+	setOverrides.overrides.model_class = "small";
+	fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
+	assert(rowFor(draftTid).overrides == `{"model_class":"small"}`);
+	setOverrides.overrides.model_class.nullify();
+	setOverrides.overrides.prompt_template = preset.overrides.prompt_template;
+	setOverrides.overrides.system_prompt_template = "Preview role {{ output_file }}";
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
+	assert(fixture.socket.sent.length == 1);
+	assert(fixture.socket.sent[0].canFind(`"overrides":` ~ toJson(setOverrides.overrides)));
+	assert(rowFor(draftTid).overrides == toJson(setOverrides.overrides));
+
+	auto memoryPath = buildPath(projectPath, ".cydo", "memory", "MEMORY.md");
+	assert(!exists(memoryPath));
+	enum previewContent = "description for preview";
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+		tid: draftTid, content: JSONFragment(toJson(previewContent)))));
+	assert(fixture.socket.sent.length == 1);
+	auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+	assert(preview.first_message.outcome == TaskPromptOutcome.rendered);
+	assert(preview.first_message_template == preset.overrides.prompt_template.get);
+	assert(!exists(memoryPath));
+
+	foreach (field; ["prompt_template", "system_prompt_template"])
+	{
+		auto td = &fixture.app.tasks[draftTid];
+		auto previous = td.overrides;
+		scope (exit) td.overrides = previous;
+		if (field == "prompt_template")
+			td.overrides.prompt_template = "{% if %}";
+		else
+			td.overrides.system_prompt_template = "{% if %}";
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
+		assert(fixture.socket.sent.length == 1);
+		auto failed = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		if (field == "prompt_template")
+		{
+			assert(failed.first_message.outcome == TaskPromptOutcome.diagnostic);
+			assert(failed.system_prompt == preview.system_prompt);
+		}
+		else
+		{
+			assert(failed.system_prompt.outcome == TaskPromptOutcome.diagnostic);
+			assert(failed.first_message == preview.first_message);
+		}
+	}
+
+	{
+		import std.file : mkdirRecurse, remove;
+		mkdirRecurse(buildPath(projectPath, ".cydo", "memory"));
+		write(memoryPath, [cast(ubyte) 0xFF]);
+		scope (exit) remove(memoryPath);
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
+		assert(fixture.socket.sent.length == 1);
+		auto failed = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		assert(failed.first_message.outcome == TaskPromptOutcome.diagnostic);
+		assert(failed.first_message.message.canFind("Invalid UTF-8 in project memory"));
+		assert(failed.system_prompt == preview.system_prompt);
+	}
+
+	enum rolePrefix = "Role: Preview role ";
+	auto outputPath = fixture.app.taskPathResolver.outputPath(&fixture.app.tasks[draftTid]);
+	assert(preview.system_prompt == TaskPromptPreview.rendered(rolePrefix ~ outputPath ~ "\n"));
+	assert(!preview.first_message.text.canFind(rolePrefix));
+	fixture.app.tasks[draftTid].agentName = "test";
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+		tid: draftTid, content: JSONFragment(toJson(previewContent)))));
+	assert(fixture.socket.sent.length == 1);
+	auto codexPreview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+	assert(codexPreview.system_prompt == preview.system_prompt);
+	assert(codexPreview.first_message.outcome == TaskPromptOutcome.rendered);
+	assert(codexPreview.first_message.text.canFind(rolePrefix ~ outputPath));
+	assert(!exists(memoryPath));
+	foreach (expected; [TaskPromptOutcome.diagnostic, TaskPromptOutcome.refused])
+	{
+		auto td = &fixture.app.tasks[draftTid];
+		auto previous = td.overrides;
+		auto previousGate = *gate;
+		scope (exit)
+		{
+			td.overrides = previous;
+			*gate = previousGate;
+		}
+		td.overrides.prompt_template.nullify();
+		if (expected == TaskPromptOutcome.diagnostic)
+			td.overrides.system_prompt_template = "{% if %}";
+		else
+			*gate = SetInfo!bool(false);
+
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
+		assert(fixture.socket.sent.length == 1);
+		auto failed = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		assert(failed.system_prompt.outcome == expected);
+		assert(failed.first_message.outcome == TaskPromptOutcome.diagnostic);
+		assert(failed.first_message.message.canFind("See the System prompt tab"));
+	}
+	fixture.app.tasks[draftTid].agentName = "claude";
+
+	auto previewSendIndex = fixture.session.sendCalls;
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(draftTid, previewContent, "10000000-0000-4000-8000-000000000207"));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == previewSendIndex + 1);
+	assert(extractContentText(fixture.session.contents[previewSendIndex]) == preview.first_message.text);
+	assert(exists(memoryPath));
+	fixture.session.accept(previewSendIndex, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+
+	*gate = SetInfo!bool.init;
+	// Settings requested by task ID match the entry-point snapshot on the same scope.
+	import cydo.runtime.config : ModelSpec, ModelSpecFields;
+	auto config = &fixture.app.config;
+	auto settingsType = taskTypes.byName("direct_test");
+	auto entryPoints = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath);
+	auto dirs = fixture.app.taskTypeCatalog.promptSearchPath(projectPath);
+	TaskSettingsDefaults defaultsFor(string agentName)
+	{
+		auto modelClass = resolveModelClass(settingsType.model_class, "create", agentName);
+		return fixture.app.resolveTaskSettingsDefaults(*settingsType, entryPoints.byName("isolated").prompt_template,
+			taskTypes.isInteractive(entryPoints, settingsType.name), "create", agentName,
+			fixture.app.agentsByName.get(agentName, fixture.app.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
+	}
+	auto baseline = defaultsFor("claude");
+	assert(baseline.isolate_filesystem && baseline.isolate_processes && baseline.isolate_environment);
+	assert(!baseline.allow_privileged_overrides);
+	config.sandbox.isolate_filesystem = SetInfo!bool(false, true);
+	config.agents["claude"].sandbox.isolate_environment = SetInfo!bool(false, true);
+	config.workspaces[0].sandbox.isolate_processes = SetInfo!bool(false, true);
+	config.workspaces[0].sandbox.allow_privileged_task_overrides = SetInfo!bool(true, true);
+	config.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string("ask", true);
+	auto aliasSpec = ModelSpec(ModelSpecFields("fixture-model", "high"));
+	config.agents["claude"].model_aliases = ["large": aliasSpec, "special": aliasSpec];
+	fixture.app.agentsByName["claude"].setModelAliases(config.agents["claude"].model_aliases);
+	config.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+	settingsType.read_only = true;
+	settingsType.allow_native_subagents = true;
+	settingsType.system_prompt_template = "prompts/settings-role.md";
+	write(buildPath(defs, settingsType.system_prompt_template), "Fixture role {{ output_file }}");
+
+	auto defaults = defaultsFor("claude");
+	assert(defaults == TaskSettingsDefaults(model_class: "large", model: "fixture-model",
+		effort: "high", supports_effort: true, read_only: true, allow_native_subagents: true,
+		native_subagents_permitted: true,
+		unsandboxed_command_execution: "ask", allow_privileged_overrides: true,
+		prompt_template: "Review request: {{task_description}}\n",
+		system_prompt_template: Nullable!string("Fixture role {{ output_file }}")));
+	auto projectSnapshot = jsonParse!ProjectTaskTypesListMessage(buildTaskTypesListForProject(
+		projectPath, taskTypes, entryPoints, "create", "claude", ["claude"],
+		fixture.app.resolveSnapshotSettings(dirs)));
+	import std.algorithm : find;
+	auto isolated = projectSnapshot.entry_points.find!(ep => ep.name == "isolated");
+	assert(isolated.length > 0 && isolated[0].settings_defaults["claude"] == defaults);
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_settings",
+		tid: draftTid)));
+	assert(fixture.socket.sent.length == 1);
+	auto settings = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
+	assert(settings.defaults == defaults && settings.overrides == setOverrides.overrides);
+
+	// An invalid verdict for a single type/agent stays local to that snapshot pair.
+	config.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string.init;
+	config.agents["copilot"].sandbox.unsandboxed_command_execution = SetInfo!string(
+		`{{ "invalid-verdict" if task_type == "direct_test" else "no" }}`, true);
+	config.workspaces[0].default_agent = "copilot";
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_types",
+		workspace: "create")));
+	assert(fixture.socket.sent.length == 1);
+	auto partial = jsonParse!TaskTypesListMessage(fixture.socket.sent[0]);
+	assert(partial.type == "task_types_list");
+	auto affected = partial.entry_points.find!(ep => ep.name == "isolated");
+	assert(affected.length > 0);
+	assert(affected[0].model_classes["copilot"] == "small" && affected[0].model_class == "small");
+	auto issue = affected[0].settings_defaults["copilot"].error;
+	assert(issue.canFind("unsandboxed_command_execution") && issue.canFind("invalid-verdict"));
+	assert(affected[0].settings_defaults["claude"].error.length == 0);
+	auto unaffected = partial.entry_points.find!(ep => ep.name == "blank");
+	assert(unaffected.length > 0 && unaffected[0].settings_defaults["copilot"].error.length == 0);
+	config.workspaces[0].default_agent = "claude";
+	config.agents["copilot"].sandbox.unsandboxed_command_execution = SetInfo!string.init;
+	config.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string("ask", true);
+
+	auto agentEntries = fixture.app.snapshotAgentEntries();
+	foreach (name, driver; ["claude": "claude", "copilot": "copilot", "test": "codex"])
+	{
+		auto configured = agentEntries.find!(agent => agent.name == name);
+		assert(configured.length > 0 && configured[0].driver == driver);
+		auto agent = configured[0];
+		assert(agent.supports_effort == (driver != "copilot"));
+		if (name == "claude")
+		{
+			assert(agent.models.length == 4);
+			assert(agent.models.canFind(ModelChoice("large", "fixture-model", "high")));
+			assert(agent.models.canFind(ModelChoice("special", "fixture-model", "high")));
+		}
+		else
+			assert(agent.models.length == 3);
+	}
+
+	import cydo.domain.task_types.definition : CreatableTaskDef;
+	settingsType.creatable_tasks = [CreatableTaskDef("delegate", "blank")];
+	auto constrained = defaultsFor("copilot");
+	assert(!constrained.native_subagents_permitted && !constrained.supports_effort);
+	settingsType.creatable_tasks = null;
+
+	settingsType.read_only = false;
+	settingsType.allow_native_subagents = false;
+	settingsType.system_prompt_template = "";
+
+	// Keep replacements for unchanged defaults and drop the first-message replacement when its default changes.
+	draft.correlation_id = "entry-point-draft-nonce";
+	fixture.app.handleWsMessage(fixture.socket, toJson(draft));
+	auto switchTid = latestTid();
+	auto switchOverrides = WsMessage(type: "set_task_overrides", tid: switchTid);
+	switchOverrides.overrides.model_class = "small";
+	switchOverrides.overrides.prompt_template = "Old first message {{ task_description }}";
+	switchOverrides.overrides.system_prompt_template = "Old role";
+	fixture.app.handleWsMessage(fixture.socket, toJson(switchOverrides));
+	assert(rowFor(switchTid).overrides == toJson(switchOverrides.overrides));
+	foreach (entry; ["isolated_alias", "blank"])
+	{
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_entry_point",
+			tid: switchTid, entry_point: entry)));
+		if (entry == "blank")
+			switchOverrides.overrides.prompt_template.nullify();
+		auto switchRow = rowFor(switchTid);
+		assert(switchRow.entryPoint == entry && switchRow.overrides == toJson(switchOverrides.overrides));
+		assert(fixture.socket.sent.length == 1);
+		auto published = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+		assert(published.task.tid == switchTid && published.task.entry_point == entry);
+		assert(published.task.overrides == switchOverrides.overrides);
+	}
+
+	{
+		draft.correlation_id = "amendment-destination-nonce";
+		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
+		auto amendmentTid = latestTid();
+		auto amendment = WsMessage(type: "set_task_overrides", tid: amendmentTid);
+		amendment.overrides.prompt_template =
+			`{% macro show() %}{{ later }}{% endmacro %}{% set later = "later binding" %}{{ show() }} {{ default }}`;
+		settingsType.system_prompt_template = "prompts/settings-role.md";
+		scope (exit) settingsType.system_prompt_template = "";
+		amendment.overrides.system_prompt_template = "Amended role: {{ default }}";
+		fixture.app.handleWsMessage(fixture.socket, toJson(amendment));
+		assert(rowFor(amendmentTid).overrides == toJson(amendment.overrides));
+		auto previewRequest = WsMessage(type: "request_task_prompts", tid: amendmentTid,
+			content: JSONFragment(toJson("description after type switch")));
+		TaskPromptsMessage readPreview()
+		{
+			fixture.socket.sent = null;
+			fixture.app.handleWsMessage(fixture.socket, toJson(previewRequest));
+			assert(fixture.socket.sent.length == 1);
+			return jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		}
+		auto beforeSwitch = readPreview();
+		assert(beforeSwitch.first_message.outcome == TaskPromptOutcome.rendered);
+		assert(beforeSwitch.first_message.text.canFind("later binding Review request:"));
+		assert(beforeSwitch.system_prompt.text.canFind("Amended role: Fixture role"));
+
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_entry_point",
+			tid: amendmentTid, entry_point: "blank")));
+		amendment.overrides.system_prompt_template.nullify();
+		assert(rowFor(amendmentTid).entryPoint == "blank");
+		assert(rowFor(amendmentTid).overrides == toJson(amendment.overrides));
+		assert(fixture.socket.sent.length == 1);
+		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.overrides == amendment.overrides);
+		auto afterSwitch = readPreview();
+		assert(afterSwitch.first_message.outcome == TaskPromptOutcome.rendered);
+		assert(afterSwitch.system_prompt.outcome == TaskPromptOutcome.none && afterSwitch.system_prompt_template.isNull);
+		assert(afterSwitch.first_message.text.canFind("later binding Blank prompt"));
+		auto sendIndex = fixture.session.sendCalls;
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(amendmentTid, "description after type switch", "10000000-0000-4000-8000-000000000208"));
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sendIndex + 1);
+		assert(extractContentText(fixture.session.contents[sendIndex]) == afterSwitch.first_message.text);
+		fixture.session.accept(sendIndex, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+	}
+
+	// A reload can remove an agent while the task row still refers to it.
+	{
+		auto orphan = &fixture.app.tasks[switchTid];
+		auto claudeConfig = config.agents["claude"];
+		auto claude = fixture.app.agentsByName["claude"];
+		config.agents.remove("claude");
+		fixture.app.agentsByName.remove("claude");
+		scope (exit)
+		{
+			config.agents["claude"] = claudeConfig;
+			fixture.app.agentsByName["claude"] = claude;
+		}
+		switchOverrides.overrides.model_class = "medium";
+		foreach (request; [WsMessage(type: "request_task_settings", tid: orphan.tid), switchOverrides])
+		{
+			fixture.socket.sent = null;
+			fixture.app.handleWsMessage(fixture.socket, toJson(request));
+			assert(fixture.socket.sent.length == 1);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+			assert(error.type == "error" && error.tid == orphan.tid);
+			assert(error.message.canFind("Unknown configured agent: claude"), error.message);
+		}
+		fixture.socket.sent = null;
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
+			tid: orphan.tid, content: JSONFragment(toJson("description")))));
+		assert(fixture.socket.sent.length == 1);
+		auto error = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+		assert(error.type == "task_prompts" && error.tid == orphan.tid);
+		assert(error.first_message.outcome == TaskPromptOutcome.diagnostic);
+		assert(error.first_message.message.canFind("Unknown configured agent: claude"));
+		assert(error.system_prompt == error.first_message);
+	}
+
+	// Clearing the entry point while retaining its type drops an amendment that needs its default.
+	{
+		draft.correlation_id = "same-type-entry-point-removal";
+		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
+		auto tid = latestTid();
+		assert(rowFor(tid).entryPoint == "isolated" && rowFor(tid).taskType == "direct_test");
+		auto amendment = WsMessage(type: "set_task_overrides", tid: tid);
+		amendment.overrides.prompt_template = "Amendment: {{ default }}";
+		fixture.app.handleWsMessage(fixture.socket, toJson(amendment));
+		assert(rowFor(tid).overrides == toJson(amendment.overrides));
+
+		enum description = "description after entry-point removal";
+		auto request = WsMessage(type: "request_task_prompts", tid: tid,
+			content: JSONFragment(toJson(description)));
+		TaskPromptsMessage readPreview()
+		{
+			fixture.socket.sent = null;
+			fixture.app.handleWsMessage(fixture.socket, toJson(request));
+			assert(fixture.socket.sent.length == 1);
+			auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
+			assert(preview.first_message.outcome == TaskPromptOutcome.rendered);
+			return preview;
+		}
+		assert(readPreview().first_message.text.canFind("Amendment: Review request: " ~ description));
+
+		fixture.app.handleWsMessage(fixture.socket,
+			toJson(WsMessage(type: "set_task_type", tid: tid, task_type: "direct_test")));
+		auto row = rowFor(tid);
+		assert(row.entryPoint.length == 0 && row.taskType == "direct_test");
+		assert(jsonParse!TaskOverrides(row.overrides) == TaskOverrides.init);
+
+		auto after = readPreview();
+		assert(after.first_message.text.canFind(description));
+		assert(!after.first_message.text.canFind("Amendment:") && !after.first_message.text.canFind("Review request:"));
+		auto sendIndex = fixture.session.sendCalls;
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(tid, description, "10000000-0000-4000-8000-000000000209"));
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sendIndex + 1);
+		assert(extractContentText(fixture.session.contents[sendIndex]) == after.first_message.text);
+		fixture.session.accept(sendIndex, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+	}
+
 	// Reuse the real entry point and worktree fixture for the attachment cases.
 	fixture.session.acceptsImages = true;
 	auto photoCreate = createMessage("first photo", "00000000-0000-4000-8000-000000000059");
@@ -7789,6 +8810,315 @@ unittest
 	assertPendingPhoto(true);
 
 	{
+		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto task = &fixture.app.tasks[tid];
+		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
+		auto overrideRequest = WsMessage(type: "set_task_overrides", tid: tid,
+			overrides: TaskOverrides(prompt_template: Nullable!string("Override {{ task_description }}")));
+		*gate = SetInfo!bool(true);
+		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
+		assert(task.overrides == overrideRequest.overrides);
+		*gate = SetInfo!bool(false);
+
+		auto sends = fixture.session.sendCalls;
+		fixture.socket.sent = null;
+		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-00000000020a"));
+		drainNextTicks();
+		assert(submissionRejectionCount(fixture.socket.sent) == 1);
+		assert(fixture.socket.sent[$ - 1].canFind(gateKey));
+		assert(task.status == TaskStatus.pending && rowFor(tid).status == TaskStatus.pending);
+		assert(task.worktreeTid == 0 && !exists(path) && fixture.session.sendCalls == sends);
+		assert(rowFor(tid).overrides == toJson(overrideRequest.overrides));
+
+		overrideRequest.overrides = TaskOverrides.init;
+		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
+		assert(task.overrides == TaskOverrides.init);
+		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-00000000020b"));
+		drainNextTicks();
+		assert(task.worktreeTid == tid && rowFor(tid).worktreeTid == tid && exists(path));
+		assert(fixture.session.sendCalls == sends + 1);
+		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		*gate = SetInfo!bool(true);
+	}
+
+	{
+		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto task = &fixture.app.tasks[tid];
+		auto overrideRequest = WsMessage(type: "set_task_overrides", tid: tid,
+			overrides: TaskOverrides(prompt_template: Nullable!string("Image prompt")));
+		*gate = SetInfo!bool(true);
+		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
+		assert(task.overrides == overrideRequest.overrides);
+
+		auto sends = fixture.session.sendCalls;
+		auto imageOnly = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020c");
+		imageOnly.content = JSONFragment(toJson([testNormalizedJpeg()]));
+		fixture.app.handleUserMessage(fixture.socket, imageOnly);
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sends + 1);
+		assert(!task.firstSubmissionAccepted && !rowFor(tid).firstSubmissionAccepted);
+		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(task.firstSubmissionAccepted && rowFor(tid).firstSubmissionAccepted);
+		assert(task.description.length == 0 && rowFor(tid).description.length == 0);
+
+		*gate = SetInfo!bool(false);
+		fixture.socket.sent = null;
+		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "text follow-up", "10000000-0000-4000-8000-00000000020d"));
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sends + 2);
+		assert(fixture.session.contents[sends + 1] == [ContentBlock("text", "text follow-up")]);
+		fixture.session.accept(sends + 1, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(rowFor(tid).description == "text follow-up" && rowFor(tid).overrides == toJson(overrideRequest.overrides));
+		*gate = SetInfo!bool(true);
+	}
+
+	foreach (createWithContent; [false, true])
+	{
+		auto imageContent = JSONFragment(toJson([testNormalizedJpeg()]));
+		auto sends = fixture.session.sendCalls;
+		int tid;
+		if (createWithContent)
+		{
+			auto imageCreate = createMessage("", "10000000-0000-4000-8000-000000000205");
+			imageCreate.content = imageContent;
+			fixture.app.handleWsMessage(fixture.socket, toJson(imageCreate));
+			tid = latestTid();
+		}
+		else
+		{
+			auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+			tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+			auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
+			imageSend.content = imageContent;
+			fixture.app.handleWsMessage(fixture.socket, toJson(imageSend));
+		}
+
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sends + 1);
+		assert(extractContentText(fixture.session.contents[sends]).canFind("Review request:"));
+		assert(fixture.session.contents[sends][$ - 1] == testNormalizedJpeg());
+		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		auto task = &fixture.app.tasks[tid];
+		assert(task.firstSubmissionAccepted && task.description.length == 0);
+		assert(rowFor(tid).firstSubmissionAccepted && rowFor(tid).description.length == 0);
+
+		enum firstText = "Describe the image";
+		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, firstText, "10000000-0000-4000-8000-00000000020f"));
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sends + 2);
+		assert(fixture.session.contents[sends + 1] == [ContentBlock("text", firstText)]);
+		assert(task.description.length == 0 && rowFor(tid).description.length == 0);
+		fixture.session.accept(sends + 1, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(task.description == firstText && rowFor(tid).description == firstText);
+	}
+
+	{
+		auto app = fixture.app;
+		app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, true);
+		scope (exit) app.taskSessionRunner = runner;
+		auto previousWorkflow = app.workflowTools;
+		scope (exit) app.workflowTools = previousWorkflow;
+		app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int tid) => tid in app.tasks,
+			shuttingDown: () => false,
+		));
+		auto previousSuggestions = app.config.suggestions;
+		scope (exit) app.config.suggestions = previousSuggestions;
+		app.config.suggestions = false;
+		auto tid = app.createTask("create", projectPath, "claude");
+		auto task = &app.tasks[tid];
+		task.agentSessionId = "resumable-session";
+		task.status = TaskStatus.completed;
+		app.persistence.setStatus(tid, cast(string) task.status);
+
+		auto request = toJson(WsMessage(type: "resume", tid: tid));
+		app.handleWsMessage(fixture.socket, request);
+		app.handleWsMessage(fixture.socket, request);
+		assert(task.status == TaskStatus.alive && !app.taskAlive(tid));
+		drainNextTicks();
+		assert(app.taskAlive(tid) && task.status == TaskStatus.alive && rowFor(tid).status == TaskStatus.alive);
+
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => tid in app.tasks,
+			shuttingDown: () => true,
+		));
+		auto stoppedTid = app.createTask("create", projectPath, "claude");
+		auto stopped = &app.tasks[stoppedTid];
+		stopped.agentSessionId = "session-before-shutdown";
+		stopped.status = TaskStatus.completed;
+		app.persistence.setStatus(stoppedTid, cast(string) stopped.status);
+
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "resume", tid: stoppedTid)));
+		assert(stopped.status == TaskStatus.alive && !app.taskAlive(stoppedTid));
+		drainNextTicks();
+		assert(stopped.status == TaskStatus.waiting && rowFor(stoppedTid).status == TaskStatus.waiting);
+		assert(stopped.processQueue.goalState == ProcessState.Dead && !app.taskAlive(stoppedTid));
+	}
+
+	{
+		auto app = fixture.app;
+		size_t queuedLaunches;
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => tid in app.tasks,
+			agentForTask: (int tid) => app.agentsByName["claude"],
+			currentConfig: () => &app.config,
+			shuttingDown: () {
+				queuedLaunches++;
+				return false;
+			},
+			taskTypeCatalog: app.taskTypeCatalog,
+			persistResultText: &app.persistence.setResultText,
+			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
+				app.taskLifecycle.transitionTask(tid, from, to, notification);
+			},
+			appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+			broadcastAppendedTaskEvent: &app.broadcastAppendedTaskEvent,
+			recordChildTerminal: (int tid) => false,
+		));
+		scope (exit) app.taskSessionRunner = runner;
+
+		enum LaunchPath { draftSend, createWithContent, resume }
+		foreach (field, stored; [
+			"system_prompt_template": `{"system_prompt_template":"Saved Claude role"}`,
+			"isolate_environment": `{"isolate_environment":false}`,
+		])
+		foreach (launchPath; [LaunchPath.draftSend, LaunchPath.createWithContent, LaunchPath.resume])
+		{
+			*gate = SetInfo!bool(true);
+			auto overrides = jsonParse!TaskOverrides(stored);
+			auto socket = new SubmissionCaptureWebSocket((string payload) {
+				if (launchPath == LaunchPath.createWithContent && payload.canFind(`"type":"task_created"`))
+					*gate = SetInfo!bool(false);
+			});
+			socket.handleDisconnect = (string reason, DisconnectType type) {
+				app.onWebSocketDisconnected(socket, reason, type);
+			};
+			app.clientHub.add(socket);
+			scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+			int tid;
+			if (launchPath == LaunchPath.createWithContent)
+			{
+				auto request = createMessage("first request", "10000000-0000-4000-8000-000000000206");
+				request.overrides = overrides;
+				app.handleWsMessage(socket, toJson(request));
+				tid = latestTid();
+				assert(!gate.value, "The gate must turn off after create-time validation");
+			}
+			else
+			{
+				auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+				tid = app.createEntryPointTask("create", projectPath, "claude", ep);
+				auto task = &app.tasks[tid];
+				if (launchPath == LaunchPath.resume)
+				{
+					task.agentSessionId = "resumable-session";
+					task.firstSubmissionAccepted = true;
+					task.status = TaskStatus.completed;
+					app.persistence.setStatus(tid, cast(string) task.status);
+				}
+				app.handleWsMessage(socket, toJson(WsMessage(
+					type: "set_task_overrides", tid: tid, overrides: overrides)));
+				assert(task.overrides == overrides);
+				*gate = SetInfo!bool(false);
+				if (launchPath == LaunchPath.resume)
+					app.handleWsMessage(socket, toJson(WsMessage(type: "resume", tid: tid)));
+				else
+					app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-000000000210")));
+			}
+
+			drainNextTicks();
+			auto task = &app.tasks[tid];
+			auto expectedStatus = launchPath == LaunchPath.resume ? TaskStatus.completed : TaskStatus.pending;
+			assert(task.status == expectedStatus && rowFor(tid).status == expectedStatus);
+			assert(task.worktreeTid == 0 && rowFor(tid).worktreeTid == 0 && queuedLaunches == 0);
+			assert(task.processQueue.goalState == ProcessState.Dead && rowFor(tid).overrides == toJson(overrides));
+			if (launchPath == LaunchPath.resume)
+				assert(task.history.lastEventContents().canFind(field) && task.history.lastEventContents().canFind(gateKey));
+			else
+			{
+				assert(submissionRejectionCount(socket.sent) == 1);
+				assert(socket.sent[$ - 1].canFind(field) && socket.sent[$ - 1].canFind(gateKey));
+			}
+		}
+		*gate = SetInfo!bool(true);
+	}
+
+	{
+		import cydo.domain.task_types.definition : DjinjaTemplate;
+		import cydo.mcp.tools : ToolCallEnricher;
+		import cydo.protocol : CydoItemEnrichedEvent;
+
+		auto app = fixture.app;
+		auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+		auto parentTid = app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto workflow = new WorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int tid) => tid in app.tasks,
+			createTask: (string workspace, string project, string agent) => app.createTask(workspace, project, agent),
+			persistTaskType: &app.persistence.setTaskType,
+			persistWorkflowAssignment: &app.persistence.recordFirstSubmission,
+			persistParentTid: &app.persistence.setParentTid,
+			persistRelationType: &app.persistence.setRelationType,
+			persistTitle: &app.persistence.setTitle,
+			persistResultText: &app.persistence.setResultText,
+			taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
+			resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => parentAgent,
+			isConfiguredAgentName: (string agent) => (agent in app.config.agents) !is null,
+			taskProducesCommitOutput: (string project, string taskType) => false,
+			outputPath: (const TaskData* task) => app.taskPathResolver.outputPath(task),
+			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			systemKeyword: () => "SYSTEM",
+			broadcastTaskCreated: (TaskCreatedMessage message) {},
+			broadcastTaskUpdate: &app.broadcastTaskUpdate,
+			broadcastFocusHint: (int fromTid, int toTid) {},
+			ensureProcessQueueAlive: (int tid) => app.tasks[tid].processQueue.setGoal(ProcessState.Alive),
+			sendTaskMessage: (int tid, const(ContentBlock)[] content,
+				const(ContentBlock)[] echo, string meta, string nonce) =>
+				app.sendTaskMessage(tid, content, echo, meta, nonce),
+			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
+				app.taskLifecycle.transitionTask(tid, from, to, notification);
+			},
+			onNextTick: (void delegate() fn) { onNextTick(socketManager, fn); },
+		));
+
+		enum assignment = "Keep the workflow assignment";
+		auto enricher = new class ToolCallEnricher
+		{
+			void enrich(CydoItemEnrichedEvent event) {}
+		};
+		auto validated = workflow.handleCreateTask(parentTid.to!string, enricher, 0,
+			"Child title", "direct_test", assignment);
+		assert(validated.launch !is null && !validated.error.isError);
+		auto sends = fixture.session.sendCalls;
+		auto childTid = validated.launch().childTid;
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sends + 1);
+		assert(extractContentText(fixture.session.contents[sends]).canFind(assignment));
+		fixture.session.reject(sends, "Child assignment rejected at delivery");
+		drainNextTicks();
+		assert(app.tasks[childTid].status == TaskStatus.failed);
+
+		enum recovery = "Continue from the browser";
+		app.handleWsMessage(fixture.socket, toJson(testBrowserSubmission(childTid, recovery, "10000000-0000-4000-8000-000000000211")));
+		drainNextTicks();
+		assert(fixture.session.sendCalls == sends + 2);
+		assert(fixture.session.contents[sends + 1] == [ContentBlock("text", recovery)]);
+		fixture.session.accept(sends + 1, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(app.tasks[childTid].description == assignment && rowFor(childTid).description == assignment);
+		assert(rowFor(childTid).firstSubmissionAccepted);
+	}
+
+	{
 		import std.exception : collectException;
 
 		enum insertFailure = "test task insert failure";
@@ -7871,6 +9201,8 @@ unittest
 	caller.projectPath = unbornProject;
 	caller.taskType = "direct_test";
 	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: &fixture.app.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &fixture.app.validateStoredTemplateOverrides,
 		getTask: (int tid) => tid in fixture.app.tasks,
 		taskTypesForProject: &fixture.app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,
@@ -7978,6 +9310,7 @@ unittest
 	fixture.app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
 
 	auto agent = new GatedSubmissionCodexAgent;
+	fixture.app.config.agents["codex"] = fixture.app.config.agents["test"];
 	fixture.app.agentsByName["codex"] = agent;
 	bool historyReset;
 	auto runner = new PreparedSubmissionExitRunner(root, TaskSessionRunnerHost(
@@ -9411,6 +10744,7 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 			~ "user_entry_points:\n  start:\n    task_type: worker\n    description: Start work\n"
 			~ "    prompt_template: prompts/blank.md\n");
 		app = new App;
+		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.config.default_agent = "claude";
 		AgentConfig claudeConfig;
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
@@ -9699,6 +11033,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: &app.validateContinuationLaunch,
+		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		getTask: &getTask,
 		permissionSettings: &permissionSettings,
 		sendPermissionPrompt: (int id, const PendingPermission pending) {
@@ -9808,11 +11144,114 @@ unittest
 		return app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName("parent");
 	}
 
-	auto codexPrompt = app.taskSystemPromptForMessage(41, currentTypeDef());
+	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	auto codexPrompt = app.taskSystemPromptForMessage(&app.tasks[41], currentTypeDef(), app.tasks[41].overrides.system_prompt_template);
 	assert(codexPrompt.canFind("ROLE MARKER"), codexPrompt);
 	assert(codexPrompt.canFind("GUIDANCE TASK MARKER"), codexPrompt);
 	assert(codexPrompt.canFind("GUIDANCE SWITCH MARKER"), codexPrompt);
 	assert(codexPrompt.canFind("GUIDANCE HANDOFF MARKER"), codexPrompt);
+
+	{
+		import std.exception : assertThrown;
+		auto td = &app.tasks[41];
+		td.taskType = "removed-type";
+		scope (exit)
+		{
+			td.taskType = "parent";
+			td.overrides.system_prompt_template.nullify();
+		}
+
+		assert(app.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template) is null);
+		td.overrides.system_prompt_template = "{{default}}";
+		assertThrown!ConfigFileException(app.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template));
+		td.overrides.system_prompt_template = "REPLACEMENT ROLE";
+		auto role = app.taskSystemPromptForMessage(td, null, td.overrides.system_prompt_template);
+		assert(app.buildPostCompactionReminder(td.taskType, role).canFind("REPLACEMENT ROLE"));
+
+		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
+		ContentBlock[] firstMessage;
+		string metadata;
+		app.renderSessionStartMessage(td, [ContentBlock("text", "original first message")],
+			"original first message", null, firstMessage, metadata);
+		auto text = extractContentText(firstMessage);
+		assert(text.canFind("REPLACEMENT ROLE") && text.canFind("original first message"));
+	}
+
+	// Claude receives the role as a developer prompt, but the continuation must validate it.
+	{
+		auto types = app.taskTypeCatalog.getTaskTypesForProject(projectPath);
+		auto parent = types.byName("parent");
+		auto destination = types.byName("review");
+		destination.system_prompt_template = parent.system_prompt_template;
+		parent.knowledge_base = "source knowledge";
+		scope (exit)
+		{
+			destination.system_prompt_template = null;
+			parent.knowledge_base = null;
+		}
+
+		auto store = Persistence(":memory:");
+		auto tid = store.createTask();
+		app.tasks[tid] = TaskData(tid, "local", projectPath);
+		scope (exit) app.tasks.remove(tid);
+		auto task = &app.tasks[tid];
+		task.taskType = "parent";
+		task.agentName = "claude";
+		task.status = TaskStatus.active;
+		task.overrides.system_prompt_template = "{{ default }} ({{ knowledge_base }})";
+		auto original = task.overrides;
+		store.setTaskType(tid, task.taskType);
+		store.setOverrides(tid, toJson(original));
+		app.agentsByName["claude"] = new TestClaudePromptAgent;
+		assert(app.agentForTask(tid).supportsDeveloperPrompt);
+		assert(app.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source knowledge"));
+
+		string diagnostic;
+		auto workflow = new WorkflowToolsBackend(WorkflowToolsHost(
+			validateContinuationLaunch: &app.validateContinuationLaunch,
+			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+			getTask: (int id) => id in app.tasks,
+			persistTaskType: &store.setTaskType,
+			persistTaskOverrides: (int id, TaskOverrides overrides) {
+				store.setOverrides(id, toJson(overrides));
+			},
+			persistResultText: &store.setResultText,
+			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange) {
+				assert(id == tid && from.canFind(task.status));
+				task.status = to;
+			},
+			appendTaskDiagnostic: (int id, string subject, string body) {
+				assert(id == tid && subject == "Continuation failed");
+				diagnostic = body;
+			},
+			taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+			entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
+			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
+			taskDir: (const TaskData* td) => app.taskPathResolver.taskDir(td),
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			emitTaskReload: (int id, string reason, string excludedUuid) { assert(false, "Invalid continuation reached submission"); },
+		));
+		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+		auto refusal = workflow.handleSwitchMode(tid.to!string, "review");
+		assert(refusal.isError && refusal.text.canFind("system_prompt_template")
+			&& refusal.text.canFind("sandbox.allow_privileged_task_overrides"));
+		assert(task.pendingContinuation is null && task.status == TaskStatus.active
+			&& task.taskType == "parent" && task.overrides == original && diagnostic is null);
+		task.overrides = TaskOverrides(isolate_environment: Nullable!bool(false));
+		refusal = workflow.handleSwitchMode(tid.to!string, "review");
+		assert(refusal.isError && refusal.text.canFind("isolate_environment"));
+		assert(task.pendingContinuation is null && task.status == TaskStatus.active && task.taskType == "parent");
+		task.overrides = original;
+		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		assert(!workflow.handleSwitchMode(tid.to!string, "review").isError);
+		workflow.spawnContinuation(tid);
+		auto saved = store.loadTasks()[0];
+		assert(task.status == TaskStatus.failed);
+		assert(diagnostic.canFind("system_prompt_template") && diagnostic.canFind("knowledge_base"), diagnostic);
+		assert(task.taskType == "parent" && saved.taskType == "parent");
+		assert(task.overrides == original && saved.overrides == toJson(original));
+	}
 
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) {
@@ -10475,6 +11914,8 @@ unittest
 	// Use the fixture's Codex agent, which receives task instructions as user messages.
 	td.agentName = "test";
 	td.projectPath = root;
+	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 	app.config.system_keyword = "SYSTEM";
 	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions, (string name) => true);
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
@@ -10490,6 +11931,22 @@ unittest
 
 	app.planHistoryBroadcast(fixture.tid, compacted);
 	assert(fixture.session.sendCalls == 1, "An in-flight reminder must suppress a second submission");
+
+	// A catalog reload removed the role while the task was still running.
+	td.compactionReminderInFlight = false;
+	td.taskType = "vanished-type";
+	td.overrides.system_prompt_template = "{{ default }}";
+	auto historyLength = td.history.length;
+	app.historyPipeline.broadcastTask(fixture.tid, compacted);
+	assert(td.history.length == historyLength + 1);
+	assert(fixture.submissionMessages[$ - 1].canFind(`"type":"session/compacted"`));
+	drainNextTicks();
+
+	assert(fixture.session.sendCalls == 1 && !td.compactionReminderInFlight);
+	assert(td.history.length == historyLength + 2);
+	assert(fixture.socket.sent.canFind!(payload => payload.canFind("Failed to deliver post-compaction reminder")
+		&& payload.canFind("nothing further down the prompt search path")));
+
 }
 
 version (unittest) private final class DriverHistoryTurnFixture
@@ -11202,6 +12659,7 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	task.agentName = "test";
 	task.status = TaskStatus.pending;
 	task.description = "";
+	task.firstSubmissionAccepted = false;
 	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title",
 		tid: fixture.tid, title: "Preset title")));
 	app.handleUserMessage(socket,
@@ -12291,17 +13749,17 @@ unittest
 	assert(caller !is null && worker !is null);
 
 	app.tasks[tid].agentName = "claude";
-	assert(app.taskSystemPromptForMessage(tid, caller) is null);
+	assert(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template) is null);
 	write(rolePath, `{{ read_file("relative.md") }}`);
-	auto error = collectException(app.taskSystemPromptForMessage(tid, caller));
+	auto error = collectException(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template));
 	assert(error !is null && error.msg.canFind("relative.md"));
 
 	write(rolePath, "Role marker");
 	app.tasks[tid].agentName = "test";
-	auto callerPrompt = app.taskSystemPromptForMessage(tid, caller);
+	auto callerPrompt = app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template);
 	assert(callerPrompt.canFind("Role marker"));
 	assert(callerPrompt.canFind("Singleton guidance marker"));
-	auto workerPrompt = app.taskSystemPromptForMessage(tid, worker);
+	auto workerPrompt = app.taskSystemPromptForMessage(&app.tasks[tid], worker, app.tasks[tid].overrides.system_prompt_template);
 	assert(workerPrompt.canFind("Role marker"));
 	assert(!workerPrompt.canFind("Singleton guidance marker"));
 	assert(app.tasks[tid].taskType == "caller");
@@ -12386,6 +13844,7 @@ unittest
 				break;
 			case Sender.message:
 				td.description = "";
+				td.firstSubmissionAccepted = false;
 				td.entryPoint = "direct";
 				app.handleUserMessage(fixture.socket,
 					testBrowserSubmission(tid, "browser message", "00000000-0000-4000-8000-0000000000f3"));
@@ -12439,4 +13898,397 @@ unittest
 		foreach (agentName; ["claude", "test"])
 			foreach (sender; [Sender.create, Sender.message, Sender.compaction])
 				checkSender(agentName, sender, role, reason);
+}
+
+version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
+	WsMessage request, string expectedEntryPoint)
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
+	app.taskSessionRunner = new GatedSubmissionRunner(null);
+	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
+		(string name) => true);
+	app.taskTypeCatalog.reloadGlobal();
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.status = status;
+	task.agentName = "test";
+	task.taskType = "blank";
+	task.entryPoint = "blank";
+	task.description = status == TaskStatus.pending ? "" : "existing description";
+	task.firstSubmissionAccepted = status != TaskStatus.pending;
+	task.overrides = jsonParse!TaskOverrides(
+		`{"model_class":"small","system_prompt_template":"Previous role","allow_native_subagents":true}`);
+	app.persistence.setStatus(tid, cast(string) status);
+	app.persistence.setTaskType(tid, task.taskType);
+	app.persistence.setEntryPoint(tid, task.entryPoint);
+	app.persistence.setDescription(tid, task.description);
+	app.persistence.setOverrides(tid, toJson(task.overrides));
+
+	enum destination = "conversation";
+	auto definition = app.taskTypeCatalog.getTaskTypesForProject(task.projectPath).byName(destination);
+	assert(definition !is null && definition.creatable_tasks.length > 0);
+	auto expectedOverrides = TaskOverrides.init;
+	expectedOverrides.model_class = "small";
+
+	auto observer = new SubmissionCaptureWebSocket();
+	scope (exit) observer.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(observer);
+	app.clientHub.subscribe(observer, tid);
+	request.tid = tid;
+	app.handleWsMessage(fixture.socket, toJson(request));
+
+	auto row = app.persistence.loadTasks()[0];
+	assert(row.tid == tid && row.taskType == destination && row.entryPoint == expectedEntryPoint);
+	assert(jsonParse!TaskOverrides(row.overrides) == expectedOverrides,
+		request.type ~ " must persist only the carried model class");
+	assert(observer.sent.length == 1, request.type ~ " must broadcast the change");
+	auto update = jsonParse!TaskUpdatedMessage(observer.sent[0]);
+	assert(update.type == "task_updated" && update.task.tid == tid
+		&& update.task.task_type == destination && update.task.entry_point == expectedEntryPoint
+		&& update.task.overrides == expectedOverrides);
+}
+
+unittest // The legacy type command carries compatible overrides on a pending task.
+{
+	testWebSocketTaskTypeChange(TaskStatus.pending,
+		WsMessage(type: "set_task_type", task_type: "conversation"), "");
+}
+
+unittest // The entry point command carries compatible overrides on a stopped task.
+{
+	testWebSocketTaskTypeChange(TaskStatus.completed,
+		WsMessage(type: "set_entry_point", entry_point: "agentic"), "agentic");
+}
+
+unittest // A deferred first submission uses the override after its type and entry point are removed.
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto task = &fixture.app.tasks[fixture.tid];
+	task.agentName = "test";
+	task.taskType = "removed-type";
+	task.entryPoint = "removed-entry";
+	task.status = TaskStatus.pending;
+	task.description = "";
+	task.firstSubmissionAccepted = false;
+	auto app = fixture.app;
+	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		workspaces: () => app.config.workspaces,
+		taskDirTemplate: () => "{{ workspace_root }}/cydo-prompt-override/{{ tid }}",
+	));
+	app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
+
+	import std.exception : assertThrown;
+	ContentBlock[] rendered;
+	string metadata;
+	auto blocks = [ContentBlock("text", "first request")];
+	task.overrides.prompt_template = "{{ default }}";
+	assertThrown!ConfigFileException(app.renderSessionStartMessage(task, blocks,
+		"first request", null, rendered, metadata));
+	task.overrides.prompt_template.nullify();
+	app.renderSessionStartMessage(task, blocks, "first request", null, rendered, metadata);
+	assert(rendered is blocks && metadata is null);
+	task.overrides.prompt_template = "{{ default }}";
+	app.handleWsMessage(fixture.socket,
+		toJson(testBrowserSubmission(fixture.tid, "first request", "10000000-0000-4000-8000-000000000212")));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 0 && task.description.length == 0);
+	assert("10000000-0000-4000-8000-000000000212" !in task.inFlightUiNonceGeneration);
+	auto receipt = fixture.socket.sent[$ - 1];
+	assert(receipt.canFind(`"type":"cydo/submission_rejected"`)
+		&& receipt.canFind("10000000-0000-4000-8000-000000000212")
+		&& receipt.canFind("nothing further down the prompt search path"));
+
+	task.overrides.prompt_template = "Override instruction for {{ task_description }}";
+
+	fixture.app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(fixture.tid, "first request", "10000000-0000-4000-8000-000000000213"));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+	assert(extractContentText(fixture.session.contents[0]).canFind(
+		"Override instruction for first request"));
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(task.description == "first request");
+}
+
+unittest // A read-only task can yield after its workspace is removed.
+{
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-yield-removed-workspace-" ~ randomUUID().toString());
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	auto definitions = buildPath(root, "task-types.yaml");
+	write(definitions, "task_types: {reader: {read_only: true}}");
+	mkdirRecurse(buildPath(root, "prompts"));
+	write(buildPath(root, "prompts", "blank.md"), "Blank prompt");
+
+	auto app = new App();
+	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions, (string name) => name == "claude");
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		taskTypeCatalog: app.taskTypeCatalog,
+		currentConfig: () => &app.config,
+	));
+	app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
+	enum tid = 41;
+	app.tasks[tid] = TaskData(tid, "local", root);
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.taskType = "reader";
+	task.worktreeTid = 42;
+	app.config.workspaces = [];
+
+	auto inherited = app.taskTypeCatalog.getTaskTypesForProject(root).byName("reader");
+	assert(inherited && inherited.read_only);
+	auto finding = app.checkWorktreeBranchGate(tid);
+	assert(finding.gate == YieldGate.worktreeBranch && !finding.found);
+}
+
+unittest // The sandbox gate rejects each loosening field and accepts tightening.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	auto inherited = TaskTypeDef(name: "worker", read_only: true,
+		unsandboxed_command_execution: "ask");
+
+	foreach (field, changes; [
+		"read_only": `{"read_only":false}`,
+		"unsandboxed_command_execution": `{"unsandboxed_command_execution":"yes"}`,
+		"isolate_filesystem": `{"isolate_filesystem":false}`,
+		"isolate_processes": `{"isolate_processes":true}`,
+		"isolate_environment": `{"isolate_environment":false}`,
+	])
+	{
+		auto replacement = jsonParse!TaskOverrides(changes);
+		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+		auto error = validateTaskOverrides(config, &td, inherited, replacement,
+			false, false, AgentDriver.claude, null);
+		assert(error.canFind(field) && error.canFind("sandbox.allow_privileged_task_overrides"), error);
+
+		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		assert(validateTaskOverrides(config, &td, inherited, replacement,
+			false, false, AgentDriver.claude, null) is null, field);
+	}
+
+	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+	inherited.read_only = false;
+	auto tightening = jsonParse!TaskOverrides(`{"read_only":true,"unsandboxed_command_execution":"no"}`);
+	assert(validateTaskOverrides(config, &td, inherited, tightening,
+		false, false, AgentDriver.claude, null) is null);
+}
+
+unittest // Opting into loosening cannot make a shared worktree writable.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	td.worktreeTid = 2;
+	auto inherited = TaskTypeDef(name: "worker", read_only: true);
+	auto replacement = jsonParse!TaskOverrides(`{"read_only":false}`);
+	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null);
+	assert(error.canFind("read_only") && error.canFind("sandbox.allow_privileged_task_overrides"), error);
+
+	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	error = validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null);
+	assert(error.canFind("read_only") && error.canFind("shared worktree"), error);
+
+	td.worktreeTid = td.tid;
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null) is null);
+}
+
+unittest // An alive task rejects changes, including clearing an existing override.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	td.overrides.model_class = "small";
+	auto inherited = TaskTypeDef(name: "worker");
+
+	assert(validateTaskOverrides(config, &td, inherited, td.overrides,
+		true, false, AgentDriver.claude, null) is null);
+	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+		true, false, AgentDriver.claude, null);
+	assert(error.canFind("model_class"), error);
+}
+
+unittest // A first message freezes its template. A stopped task can change its role template.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	td.description = "Already submitted";
+	td.firstSubmissionAccepted = true;
+	td.status = TaskStatus.completed;
+	auto inherited = TaskTypeDef(name: "worker");
+	td.overrides.prompt_template = "First message";
+	td.overrides.system_prompt_template = "Role";
+
+	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+		false, false, AgentDriver.claude, null);
+	assert(error.canFind("prompt_template"), error);
+
+	auto replacement = td.overrides;
+	replacement.system_prompt_template.nullify();
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null) is null);
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		true, false, AgentDriver.claude, null).canFind("system_prompt_template"));
+
+	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	replacement.system_prompt_template = "Updated role";
+	bool validated;
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, (string field) {
+			assert(field == "system_prompt_template");
+			validated = true;
+		}) is null && validated);
+}
+
+unittest // A launched, stopped task can change or reset isolation settings.
+{
+	import configy.attributes : SetInfo;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	td.agentSessionId = "previous-session";
+	td.status = TaskStatus.completed;
+	auto inherited = TaskTypeDef(name: "worker");
+
+	static foreach (field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
+	{{
+		td.overrides = TaskOverrides.init;
+		__traits(getMember, td.overrides, field) = true;
+		auto replacement = td.overrides;
+		__traits(getMember, replacement, field) = false;
+
+		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		assert(validateTaskOverrides(config, &td, inherited, replacement,
+			false, false, AgentDriver.claude, null) is null);
+
+		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+		assert(validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+			false, false, AgentDriver.claude, null) is null);
+	}}
+}
+
+unittest // A disabled gate permits clearing a stored sandbox-loosening override.
+{
+	import configy.attributes : SetInfo;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	td.agentName = "claude";
+	td.overrides.read_only = false;
+	auto inherited = TaskTypeDef(name: "worker", read_only: true);
+	assert(validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+		false, false, AgentDriver.claude, null) is null);
+}
+
+unittest // A template validation error names both the field and the unknown variable.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	auto td = TaskData(1, "", "");
+	auto inherited = TaskTypeDef(name: "worker");
+	auto replacement = jsonParse!TaskOverrides(
+		`{"prompt_template":"{{ missing_variable }}"}`);
+	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, (string field) {
+			assert(field == "prompt_template");
+			throw new Exception("Unknown variable missing_variable");
+		});
+	assert(error.canFind("prompt_template") && error.canFind("missing_variable"), error);
+}
+
+unittest // Native subagents conflict with a type that can create CyDo tasks.
+{
+	import configy.attributes : SetInfo;
+	import cydo.domain.task_types.definition : CreatableTaskDef;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	auto inherited = TaskTypeDef(name: "worker");
+	inherited.creatable_tasks = [
+		CreatableTaskDef("execute", "implement", WorktreeMode.inherit, "", "",
+			"Implement the requested change."),
+	];
+	auto replacement = jsonParse!TaskOverrides(`{"allow_native_subagents":true}`);
+	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null);
+	assert(error.canFind("allow_native_subagents"), error);
+
+	replacement.allow_native_subagents = false;
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null) is null);
+}
+
+unittest // Copilot rejects an effort override that a driver with effort support accepts.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = [
+		"claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude)),
+		"copilot": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot)),
+	];
+	auto td = TaskData(1, "", "");
+	auto inherited = TaskTypeDef(name: "worker");
+	auto replacement = jsonParse!TaskOverrides(`{"effort":"high"}`);
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null) is null);
+
+	td.agentName = "copilot";
+	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.copilot, null);
+	assert(error.canFind("effort"), error);
+}
+
+unittest // The sandbox verdict override accepts literal verdicts only.
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto td = TaskData(1, "", "");
+	auto inherited = TaskTypeDef(name: "worker");
+	auto replacement = jsonParse!TaskOverrides(
+		`{"unsandboxed_command_execution":"{{ default }}"}`);
+	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null);
+	assert(error.canFind("unsandboxed_command_execution"), error);
 }

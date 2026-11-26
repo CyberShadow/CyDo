@@ -229,6 +229,16 @@ struct Persistence
 			"ALTER TABLE tasks ADD COLUMN yielded INTEGER NOT NULL DEFAULT 0;",
 			// Migration 32: preserve answer reminder claims through restart.
 			"ALTER TABLE questions ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;",
+			// Migration 33: instance-specific task settings.
+			"ALTER TABLE tasks ADD COLUMN overrides TEXT NOT NULL DEFAULT '{}';",
+			// Migration 34: distinguish an accepted image-only submission from a draft.
+			"ALTER TABLE tasks ADD COLUMN first_submission_accepted INTEGER NOT NULL DEFAULT 0;" ~
+			"UPDATE tasks SET first_submission_accepted = 1 " ~
+			"WHERE description != '' OR (COALESCE(agent_session_id, '') != '' " ~
+			"AND status IN ('active', 'waiting', 'alive', 'completed'));",
+			// Migration 35: workflow children already have an assigned first prompt.
+			"UPDATE tasks SET first_submission_accepted = 1 " ~
+			"WHERE relation_type IN ('subtask', 'continuation');",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -333,6 +343,11 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET agent_session_id = ? WHERE tid = ?".exec(agentSessionId, tid);
 	}
 
+	void setOverrides(int tid, string json)
+	{
+		db.stmt!"UPDATE tasks SET overrides = ? WHERE tid = ?".exec(json, tid);
+	}
+
 	void setTitle(int tid, string title)
 	{
 		db.stmt!"UPDATE tasks SET title = COALESCE(?, '') WHERE tid = ?".exec(title, tid);
@@ -341,6 +356,12 @@ struct Persistence
 	void setDescription(int tid, string description)
 	{
 		db.stmt!"UPDATE tasks SET description = COALESCE(?, '') WHERE tid = ?".exec(description, tid);
+	}
+
+	void recordFirstSubmission(int tid, string description)
+	{
+		db.stmt!"UPDATE tasks SET description = COALESCE(?, ''), first_submission_accepted = 1 WHERE tid = ?"
+			.exec(description, tid);
 	}
 
 	void setStatus(int tid, string status)
@@ -359,7 +380,7 @@ struct Persistence
 
 	void promoteImportableTask(int tid, string workspace)
 	{
-		db.stmt!"UPDATE tasks SET workspace = COALESCE(?, ''), status = 'completed' WHERE tid = ? AND status = 'importable'"
+		db.stmt!"UPDATE tasks SET workspace = COALESCE(?, ''), status = 'completed', first_submission_accepted = 1 WHERE tid = ? AND status = 'importable'"
 			.exec(workspace, tid);
 	}
 
@@ -448,6 +469,8 @@ struct Persistence
 		NaggedYieldGates naggedYieldGates;
 		int creatorTid;
 		bool yielded;
+		string overrides;
+		bool firstSubmissionAccepted;
 	}
 
 	TaskRow[] loadTasks()
@@ -456,11 +479,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0);
 		}
 		return result;
 	}
@@ -671,10 +694,10 @@ int createForkTask(ref Persistence persistence, int sourceTid, string agentSessi
 {
 	import std.datetime : Clock;
 	auto forkTitle = title.length > 0 ? title ~ " (fork)" : "(fork)";
-	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active) VALUES (?, ?, COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?)"
+	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active, overrides, first_submission_accepted) VALUES (?, ?, COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, (SELECT overrides FROM tasks WHERE tid = ?), 1)"
 		.exec(agentSessionId, forkTitle, workspace, projectPath, sourceTid, "fork", "completed",
 			description, taskType.length > 0 ? taskType : "blank", agentName,
-			Clock.currStdTime, Clock.currStdTime);
+			Clock.currStdTime, Clock.currStdTime, sourceTid);
 	return cast(int) persistence.db.db.lastInsertRowID;
 }
 
@@ -787,7 +810,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 33);
+	assert(userVersion == 36);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -823,7 +846,8 @@ unittest
 		"relation_type", "workspace", "project_path", "title", "status",
 		"worktree_path", "has_worktree", "agent_type", "archived", "draft",
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
-		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded",
+		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded", "overrides",
+		"first_submission_accepted",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -886,7 +910,8 @@ unittest
 			"('other', '/profiles/one', 'same-id', 2, '/recorded', 'Other session', 1);"
 		);
 		// Later migrations alter the tasks and task_deps tables.
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL);");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
+			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
 		legacy.db.exec("PRAGMA user_version = 22;");
 	}
@@ -895,7 +920,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 33);
+	assert(userVersion == 36);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -924,6 +949,8 @@ unittest
 		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		legacy.db.db.exec("PRAGMA user_version = 25;");
 	}
 
@@ -931,7 +958,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 33);
+	assert(userVersion == 36);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
 }
@@ -954,6 +981,8 @@ unittest
 		old.createTask("workspace", "project");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yield_gates_nagged;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
+		old.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
+		old.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		old.db.db.exec("DROP TABLE questions;");
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN batch_id;");
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN ordinal;");
@@ -983,7 +1012,8 @@ unittest
 	{
 		auto legacy = Database(dbPath);
 		legacy.db.exec("CREATE TABLE tasks (" ~
-			"tid INTEGER PRIMARY KEY, status TEXT NOT NULL, parent_tid INTEGER);");
+			"tid INTEGER PRIMARY KEY, status TEXT NOT NULL, parent_tid INTEGER, " ~
+			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec("INSERT INTO tasks (tid, status) VALUES " ~
 			"(1, 'completed'), (2, 'completed'), (3, 'completed'), (4, 'completed'), " ~
 			"(5, 'failed'), (6, 'pending'), " ~
@@ -1025,6 +1055,8 @@ unittest
 		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		legacy.db.db.exec("PRAGMA user_version = 26;");
 	}
 
@@ -1032,7 +1064,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 33);
+	assert(userVersion == 36);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1083,7 +1115,8 @@ unittest
 		auto legacy = Database(path);
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER, batch_id INTEGER, ordinal INTEGER);");
 		legacy.db.exec("INSERT INTO task_deps VALUES (1, 2, 2, 0);");
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY);");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
+			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec(questionsSchema);
 		legacy.db.exec("PRAGMA user_version = 30;");
 	}
@@ -1242,6 +1275,8 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 		{
 			auto legacy = Database(path);
 			legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
+			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
+				"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 			legacy.db.exec("CREATE TABLE auth_sessions ("
 				~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
 				~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
@@ -1253,7 +1288,6 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 				legacy.db.exec("ALTER TABLE auth_sessions ADD COLUMN persistent INTEGER NOT NULL DEFAULT 1;");
 				legacy.db.exec("UPDATE auth_sessions SET persistent = 0 WHERE token_hash = 'legacy-a';");
 			}
-			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY);");
 			legacy.db.exec(questionsSchema);
 			legacy.db.exec(versionNumber == 28 ? "PRAGMA user_version = 28;" : "PRAGMA user_version = 29;");
 		}
@@ -1297,6 +1331,8 @@ unittest
 		legacy.setYieldGatesNagged(tid, NaggedYieldGates(1));
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		legacy.db.db.exec("PRAGMA user_version = 31;");
 	}
 	auto row = Persistence(path).loadTasks()[0];
@@ -1321,4 +1357,90 @@ unittest
 	assert(rows[0].tid == tid && rows[0].yielded && rows[0].resultText == "yielded report");
 	assert(rows[1].tid == otherTid && !rows[1].yielded && rows[1].resultText.length == 0);
 	assertThrown!AssertError(persistence.setYieldedOutcome(otherTid + 1, "missing task"));
+}
+
+unittest
+{
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.process : thisProcessID;
+	import std.conv : to;
+
+	auto root = buildPath(tempDir(), "cydo-overrides-migration-" ~ thisProcessID.to!string);
+	mkdirRecurse(root);
+	scope (exit) rmdirRecurse(root);
+	auto dbPath = buildPath(root, "cydo.db");
+	int tid;
+	{
+		auto legacy = Persistence(dbPath);
+		tid = legacy.createTask("workspace", "project");
+		legacy.setTitle(tid, "legacy task");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		legacy.db.db.exec("PRAGMA user_version = 33;");
+	}
+
+	enum overrides = `{"effort":"high","read_only":false}`;
+	{
+		auto upgraded = Persistence(dbPath);
+		int userVersion;
+		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
+			userVersion = value;
+		assert(userVersion == 36);
+
+		auto rows = upgraded.loadTasks();
+		assert(rows.length == 1);
+		assert(rows[0].tid == tid && rows[0].title == "legacy task");
+		assert(rows[0].overrides == "{}");
+		upgraded.setOverrides(tid, overrides);
+	}
+	auto reopened = Persistence(dbPath);
+	assert(reopened.loadTasks()[0].overrides == overrides);
+}
+
+unittest // Accepted empty submissions survive a restart and legacy history marks the boundary.
+{
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto path = buildPath(tempDir(), "cydo-first-submission-" ~ randomUUID().toString ~ ".sqlite");
+	scope (exit) remove(path);
+	int draft;
+	int legacyText;
+	int legacyImage;
+	int workflowChild;
+	{
+		auto legacy = Persistence(path);
+		draft = legacy.createTask();
+		legacyText = legacy.createTask();
+		legacyImage = legacy.createTask();
+		workflowChild = legacy.createTask();
+		legacy.setRelationType(workflowChild, "continuation");
+		legacy.setDescription(legacyText, "first message");
+		legacy.setAgentSessionId(legacyImage, "native-session");
+		legacy.setStatus(legacyImage, "completed");
+		legacy.setAgentSessionId(draft, "opened-before-acceptance");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		legacy.db.db.exec("PRAGMA user_version = 34;");
+	}
+	{
+		auto migrated = Persistence(path);
+		auto rows = migrated.loadTasks();
+		assert(rows.length == 4);
+		bool[int] acceptedByTid;
+		foreach (row; rows)
+			acceptedByTid[row.tid] = row.firstSubmissionAccepted;
+		assert((draft in acceptedByTid) && (legacyText in acceptedByTid) && (legacyImage in acceptedByTid));
+		assert(workflowChild in acceptedByTid);
+		assert(!acceptedByTid[draft] && acceptedByTid[legacyText] && acceptedByTid[legacyImage]
+			&& acceptedByTid[workflowChild]);
+		migrated.recordFirstSubmission(draft, null);
+	}
+	auto reopened = Persistence(path);
+	import std.algorithm : find;
+	import std.range : empty, front;
+	auto rows = reopened.loadTasks().find!(row => row.tid == draft);
+	assert(!rows.empty);
+	assert(rows.front.firstSubmissionAccepted && rows.front.description.length == 0);
 }

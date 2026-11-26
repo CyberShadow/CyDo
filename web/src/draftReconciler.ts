@@ -1,4 +1,7 @@
+import type { AgentInfo, EntryPointInfo } from "./protocol";
 import type { TaskStatus } from "./types";
+
+export type { AgentInfo, EntryPointInfo, ModelChoice } from "./protocol";
 
 export type ProjectKey = string;
 export type DraftId = string;
@@ -98,27 +101,10 @@ export interface EditorState {
   saveSchedule: SaveSchedule | null;
 }
 
-export interface EntryPointInfo {
-  name: string;
-  task_type: string;
-  description: string;
-  model_class: string;
-  model_classes?: Record<string, string>;
-  read_only: boolean;
-  icon?: string;
-}
-
 export interface ProjectDraftDefaults {
   project: ProjectIdentity;
   entryPoint: string | null;
   agent: string | null;
-}
-
-export interface AgentInfo {
-  name: string;
-  driver: string;
-  display_name?: string;
-  is_available?: boolean;
 }
 
 interface DraftMetadata {

@@ -3,6 +3,7 @@ module cydo.workflow.sessions.task_runner;
 import core.time : Duration, seconds;
 
 import std.conv : to;
+import std.algorithm : canFind;
 import std.file : exists, isFile, mkdirRecurse;
 import std.exception : enforce;
 import std.path : buildPath, dirName, isAbsolute;
@@ -16,21 +17,23 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, SessionConfig;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
-import cydo.agent.resolver : resolveUnsandboxedCommandExecution;
+import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
+	resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, TranslatedEvent;
+	ProcessStderrEvent, TaskOverrides, TranslatedEvent;
 import cydo.domain.usage.claude_usage : UsageSource;
-import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, SandboxConfig, UnsandboxedCommandExecution;
+import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
+	driverSupportsEffort, parseUnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
 import cydo.runtime.launch.types : AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
-	NativeHistoryRule, ProcessLaunch;
+	NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution,
@@ -43,7 +46,7 @@ import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessSt
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
-import cydo.domain.policy.unsandboxed_command : evaluateUnsandboxedCommandExecution;
+import cydo.domain.policy.unsandboxed_command : evaluateUnsandboxedCommandExecution, restrictivenessRank;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, failureNote, checkYieldGates,
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate;
 import cydo.runtime.storage.disk_usage : SharedTmpBaseline, snapshotSharedTmp;
@@ -53,7 +56,7 @@ import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, loadTaskTypeSystemPrompt, byName;
+	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
@@ -65,6 +68,104 @@ version (unittest) import cydo.agent.drivers.claude : ClaudeCodeAgent;
 version (unittest) import cydo.agent.drivers.copilot : CopilotAgent;
 
 package(cydo):
+
+struct TaskMountPolicy
+{
+	bool readOnly;
+	TaskIsolationOverrides isolation;
+	string[] loosenedFields;
+}
+
+struct TaskSandboxPolicy
+{
+	TaskMountPolicy mount;
+	alias mount this;
+	UnsandboxedCommandExecution verdict;
+	bool loosens;
+}
+
+bool effectiveReadOnly(const TaskTypeDef inherited, const TaskOverrides overrides) pure
+{
+	return overrides.read_only.isNull ? inherited.read_only : overrides.read_only.get;
+}
+
+void validateTaskReadOnly(bool inheritedReadOnly, const Nullable!bool readOnlyOverride,
+	bool hasWorktree, bool ownsWorktree) pure
+{
+	if (inheritedReadOnly && !readOnlyOverride.isNull && !readOnlyOverride.get
+		&& !canLoosenTaskReadOnly(hasWorktree, ownsWorktree))
+		throw new Exception("Task override read_only=false cannot make a shared worktree writable. "
+			~ "Reset the override or use a task with its own worktree.");
+}
+
+TaskMountPolicy resolveTaskMountPolicy(const TaskTypeDef inherited, const TaskOverrides overrides,
+	bool hasWorktree, bool ownsWorktree)
+{
+	validateTaskReadOnly(inherited.read_only, overrides.read_only, hasWorktree, ownsWorktree);
+	return taskMountPolicy(inherited, overrides);
+}
+
+private TaskMountPolicy taskMountPolicy(const TaskTypeDef inherited, const TaskOverrides overrides)
+{
+	TaskMountPolicy result;
+	result.readOnly = effectiveReadOnly(inherited, overrides);
+	result.isolation = TaskIsolationOverrides(overrides);
+	if (inherited.read_only && !result.readOnly)
+		result.loosenedFields ~= "read_only";
+	static foreach (field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
+		if (!__traits(getMember, result.isolation, field).isNull)
+			result.loosenedFields ~= field;
+	return result;
+}
+
+TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentName,
+	string workspaceName, const TaskTypeDef inherited, const TaskOverrides overrides,
+	bool interactive)
+{
+	TaskSandboxPolicy result;
+	result.mount = taskMountPolicy(inherited, overrides);
+	result.verdict = evaluateUnsandboxedCommandExecution(inherited.unsandboxed_command_execution,
+		"task type '" ~ inherited.name ~ "'", inherited.name, interactive);
+	string source;
+	auto setting = resolveUnsandboxedCommandExecution(config, agentName, workspaceName, source);
+	if (setting.set)
+		result.verdict = evaluateUnsandboxedCommandExecution(setting.value, source,
+			inherited.name, interactive, to!string(result.verdict));
+	if (!overrides.unsandboxed_command_execution.isNull)
+	{
+		auto requested = parseUnsandboxedCommandExecution(
+			overrides.unsandboxed_command_execution.get, "task override");
+		bool loosensVerdict = restrictivenessRank(requested) > restrictivenessRank(result.verdict);
+		if (loosensVerdict)
+			result.loosenedFields ~= "unsandboxed_command_execution";
+		if (!loosensVerdict || resolveAllowPrivilegedTaskOverrides(config, agentName, workspaceName))
+			result.verdict = requested;
+	}
+	result.loosens = result.loosenedFields.length > 0;
+	return result;
+}
+
+TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(ref CydoConfig config, const TaskData* task,
+	const TaskTypeDef inherited, const TaskOverrides overrides, bool interactive,
+	bool rendersDeveloperPrompt)
+{
+	validateTaskReadOnly(inherited.read_only, overrides.read_only, task.hasWorktree, task.ownsWorktree);
+	auto policy = resolveTaskSandboxPolicy(config, task.agentName, task.workspace,
+		inherited, overrides, interactive);
+	TaskOverrides renderedOverrides;
+	if (rendersDeveloperPrompt)
+		renderedOverrides.system_prompt_template = overrides.system_prompt_template;
+	auto error = privilegedTaskOverrideError(renderedOverrides, task.agentName, task.workspace,
+		resolveAllowPrivilegedTaskOverrides(config, task.agentName, task.workspace), policy.loosenedFields);
+	if (error !is null)
+		throw new PrivilegedTaskOverrideRefusal(error);
+	return policy;
+}
+
+bool canLoosenTaskReadOnly(bool hasWorktree, bool ownsWorktree) pure
+{
+	return !hasWorktree || ownsWorktree;
+}
 
 private PathAccess pathAccessFor(PathMode mode)
 {
@@ -556,11 +657,10 @@ class TaskSessionRunner
 			return null;
 
 		auto td = host_.getTask(tid);
-		auto typeDef = currentTaskTypeDef(td);
 		auto context = ConfiguredNativeHistoryContext(td.agentName, td.workspace,
-			td.repoPath, typeDef !is null && typeDef.read_only);
-		if (auto profile = context in usageProfiles_)
-			return *profile;
+			td.repoPath, taskReadOnly(td), TaskIsolationOverrides(td.overrides));
+		if (auto cached = context in usageProfiles_)
+			return *cached;
 
 		string profile;
 		try
@@ -608,7 +708,7 @@ class TaskSessionRunner
 		enforce(tid !in forkSourceOperations_,
 			"Codex fork source operation is already active for this task");
 
-		auto typeDef = currentTaskTypeDef(td);
+		auto typeDef = inheritedTaskTypeDef(td);
 		TaskSessionLaunch launch;
 		CodexForkSourceOperation operation;
 		try
@@ -677,9 +777,7 @@ class TaskSessionRunner
 		ResolvedNativeHistoryContext resolved;
 		try
 		{
-			auto typeDef = currentTaskTypeDef(td);
-			auto context = ConfiguredNativeHistoryContext(td.agentName, td.workspace,
-				td.repoPath, typeDef !is null && typeDef.read_only);
+			auto context = taskNativeHistoryContext(td);
 			resolved = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost());
 		}
 		catch (Exception e)
@@ -782,7 +880,7 @@ public:
 			}, () {
 				assert(!launched, "A history read obtains one launch");
 				auto td = requireTask(tid, "History launch requires an existing task");
-				auto launch = buildTaskSessionLaunch(tid, access.agent, currentTaskTypeDef(td),
+				auto launch = buildTaskSessionLaunch(tid, access.agent, inheritedTaskTypeDef(td),
 					LaunchOwnership.operation, access.previewWorkspace);
 				readLaunch = launch.processLaunch;
 				launched = true;
@@ -892,7 +990,7 @@ public:
 		bool owned = td.launch.nativeHistoryProfile.root.length == 0;
 		auto launch = owned
 			? prepareOperationSessionLaunch(tid, host_.agentForTask(tid),
-				currentTaskTypeDef(td)).processLaunch
+				inheritedTaskTypeDef(td)).processLaunch
 			: td.launch;
 
 		AgentProcess child;
@@ -937,36 +1035,44 @@ public:
 		auto taskTypes = host_.taskTypeCatalog.getTaskTypesForProject(td.projectPath);
 		auto entryPoints = host_.taskTypeCatalog.getEntryPointsForProject(td.projectPath);
 		bool interactive = taskTypes.isInteractive(entryPoints, td.taskType);
+		assert(td.status != TaskStatus.importable || !previewWorkspace.isNull,
+			"Importable driver history requires an explicit preview workspace");
+		auto workspace = previewWorkspace.isNull ? td.workspace : previewWorkspace.get;
+		auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
+		inherited.name = td.taskType;
+		TaskMountPolicy mount;
 		auto verdict = UnsandboxedCommandExecution.no;
+		const rendersDeveloperPrompt = ownership == LaunchOwnership.task && taskAgent.supportsDeveloperPrompt;
 		if (ownership == LaunchOwnership.task)
 		{
-			const def = typeDef is null ? TaskTypeDef.init : *typeDef;
-			verdict = evaluateUnsandboxedCommandExecution(def.unsandboxed_command_execution,
-				"task type '" ~ td.taskType ~ "'", td.taskType, interactive);
-			string source;
-			auto setting = resolveUnsandboxedCommandExecution(*host_.currentConfig(),
-				td.agentName, td.workspace, source);
-			if (setting.set)
-				verdict = evaluateUnsandboxedCommandExecution(setting.value, source,
-					td.taskType, interactive, to!string(verdict));
+			auto policy = resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), td,
+				inherited, td.overrides, interactive, rendersDeveloperPrompt);
+			verdict = policy.verdict;
+			mount = policy.mount;
+		}
+		else
+			mount = resolveTaskMountPolicy(inherited, td.overrides, td.hasWorktree, td.ownsWorktree);
+		auto patched = applyTaskOverrides(inherited, td.overrides);
+		if (patched.allow_native_subagents)
+		{
+			enforce(patched.creatable_tasks.length == 0,
+				"Task override allow_native_subagents=true requires a type without creatable_tasks");
+			sessionConfig.allowNativeSubagents = true;
 		}
 		auto singletons = singletonsOfferedTo(taskTypes, entryPoints,
 			host_.taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
 		auto singletonsSummary = formatCompactSingletonToolSummary(singletons);
-		if (typeDef !is null)
+		if (typeDef !is null || !td.overrides.model_class.isNull || !td.overrides.effort.isNull)
 		{
-			import cydo.domain.task_types.definition : resolveModelClass;
-			auto modelClass = resolveModelClass(typeDef.model_class, td.workspace,
-				td.agentName);
-			auto spec = taskAgent.resolveModelSpec(modelClass);
+			auto spec = resolveTaskModel(td, taskAgent, patched);
 			sessionConfig.model = spec.model;
 			sessionConfig.effort = spec.effort;
-			if (taskAgent.supportsDeveloperPrompt)
-				sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(*typeDef, taskTypes,
-					td.taskType,
-					host_.taskTypeCatalog.promptSearchPath(td.projectPath),
-					host_.outputPath(td), singletons: singletons);
 		}
+		if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
+			sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
+				td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
+				host_.outputPath(td), singletons: singletons,
+				sourceOverride: td.overrides.system_prompt_template);
 		sessionConfig.mcpSocketPath = host_.mcpSocketPath();
 
 		auto workDir = td.repoPath.length > 0 ? td.repoPath : null;
@@ -977,11 +1083,9 @@ public:
 		auto taskCwd = host_.effectiveCwd(td);
 		auto chdir = taskCwd.length > 0 ? taskCwd : workDir;
 
-		bool readOnly = typeDef !is null && typeDef.read_only;
-		assert(td.status != TaskStatus.importable || !previewWorkspace.isNull,
-			"Importable driver history requires an explicit preview workspace");
-		auto workspace = previewWorkspace.isNull ? td.workspace : previewWorkspace.get;
-		auto context = ConfiguredNativeHistoryContext(td.agentName, workspace, workDir, readOnly);
+		bool readOnly = mount.readOnly;
+		auto context = ConfiguredNativeHistoryContext(td.agentName, workspace, workDir, readOnly,
+			mount.isolation);
 		auto nativeHistoryContext = resolveNativeHistoryContext(*host_.currentConfig(),
 			taskAgent, context, host_.currentAgentScopeHost());
 		enforce(nativeHistoryContext.agent.driver == taskAgent.driver,
@@ -1111,8 +1215,6 @@ public:
 			td.taskType, singletonsSummary, renderedToolOptions);
 		sessionConfig.toolPlaceholders = sessionTools.placeholders;
 		sessionConfig.includeTools = sessionTools.includeTools;
-		if (typeDef !is null && typeDef.allow_native_subagents)
-			sessionConfig.allowNativeSubagents = true;
 		sessionConfig.allowScheduledWakeups = interactive;
 
 		sessionConfig.permissions = host_.permissionSettings(td.agentName, td.workspace);
@@ -1145,21 +1247,20 @@ public:
 
 	private StartedTaskSession startTaskSession(int tid)
 	{
-		discardPendingExit(tid);
 		auto td = requireTask(tid, "Task must exist before spawning session");
 		assert(td.taskType.length > 0,
 			"Task must have a task_type before spawning session");
+		auto taskAgent = host_.agentForTask(tid);
+		auto typeDef = inheritedTaskTypeDef(td);
+		auto launch = prepareTaskSessionLaunch(tid, taskAgent, typeDef);
+		td = requireTask(tid, "Task disappeared before session creation");
+		discardPendingExit(tid);
 		td.wasKilledByUser = false;
 		td.hadTurnResult = false;
 		td.lastTurnFailed = false;
 		td.stdinClosed = false;
 		td.clearLastSessionStatus();
 		td.compactionReminderInFlight = false;
-
-		auto taskAgent = host_.agentForTask(tid);
-		auto typeDef = currentTaskTypeDef(td);
-		auto launch = prepareTaskSessionLaunch(tid, taskAgent, typeDef);
-		td = requireTask(tid, "Task disappeared before session creation");
 		auto resumeSessionId = td.agentSessionId;
 		// The shared directory and TMPDIR exist, and the agent cannot write yet.
 		auto sharedBaseline = snapshotSharedTmp(launch.processLaunch.sandbox.sharedTmpPath);
@@ -1750,6 +1851,31 @@ public:
 		return false;
 	}
 
+	/// A user may correct a refused override before asking the queue to launch.
+	void preflightRetryableTaskLaunch(int tid)
+	{
+		auto task = requireTask(tid, "Task must exist before checking a user launch");
+		if (task.overrides == TaskOverrides.init || sessionForTask(tid) !is null)
+			return;
+
+		try
+		{
+			auto typeDef = inheritedTaskTypeDef(task);
+			auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
+			inherited.name = task.taskType;
+			auto types = host_.taskTypeCatalog.getTaskTypesForProject(task.projectPath);
+			auto entries = host_.taskTypeCatalog.getEntryPointsForProject(task.projectPath);
+			resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), task, inherited, task.overrides,
+				types.isInteractive(entries, task.taskType), host_.agentForTask(tid).supportsDeveloperPrompt);
+		}
+		catch (PrivilegedTaskOverrideRefusal e)
+			throw e;
+		catch (Exception)
+		{
+			// The actual launch owns ordinary setup failures and their diagnostics.
+		}
+	}
+
 	Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
 		return (ProcessState goal) => processTransition(tid, goal);
@@ -1952,17 +2078,73 @@ private:
 		return td;
 	}
 
-	TaskTypeDef* currentTaskTypeDef(const TaskData* td)
+	private TaskTypeDef* inheritedTaskTypeDef(const TaskData* td)
 	{
 		return host_.taskTypeCatalog.getTaskTypesForProject(td.projectPath)
 			.byName(td.taskType);
 	}
 
+public:
+	TaskTypeDef currentTaskTypeDef(const TaskData* td)
+	{
+		auto inherited = inheritedTaskTypeDef(td);
+		return applyTaskOverrides(inherited is null ? TaskTypeDef.init : *inherited, td.overrides);
+	}
+
+	ModelSpec resolveTaskModel(const TaskData* td)
+	{
+		return resolveTaskModel(td, host_.agentForTask(td.tid), currentTaskTypeDef(td));
+	}
+
+	private ModelSpec resolveTaskModel(const TaskData* td, Agent agent, TaskTypeDef def)
+	{
+		auto modelClass = td.overrides.model_class.isNull
+			? resolveModelClass(def.model_class, td.workspace, td.agentName)
+			: td.overrides.model_class.get;
+		auto spec = agent.resolveModelSpec(modelClass);
+		if (!td.overrides.effort.isNull)
+			spec.effort = td.overrides.effort.get;
+		enforce(spec.effort.length == 0 || driverSupportsEffort(agent.driver),
+			"Agent '" ~ td.agentName ~ "' does not support model effort. Clear the effort setting.");
+		return spec;
+	}
+
+	bool taskReadOnly(const TaskData* td)
+	{
+		auto typeDef = inheritedTaskTypeDef(td);
+		return effectiveReadOnly(typeDef is null ? TaskTypeDef.init : *typeDef, td.overrides);
+	}
+
+	bool forkDestinationReadOnly(const TaskData* source)
+	{
+		auto typeDef = inheritedTaskTypeDef(source);
+		auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
+		// A history fork inherits the source worktree without owning it.
+		validateTaskReadOnly(inherited.read_only, source.overrides.read_only, source.hasWorktree, false);
+		return effectiveReadOnly(inherited, source.overrides);
+	}
+
+	ConfiguredNativeHistoryContext taskNativeHistoryContext(const TaskData* td)
+	{
+		auto typeDef = inheritedTaskTypeDef(td);
+		auto mount = resolveTaskMountPolicy(typeDef is null ? TaskTypeDef.init : *typeDef, td.overrides, td.hasWorktree, td.ownsWorktree);
+		return ConfiguredNativeHistoryContext(td.agentName, td.workspace, td.repoPath,
+			mount.readOnly, mount.isolation);
+	}
+
+	ConfiguredNativeHistoryContext forkDestinationHistoryContext(const TaskData* source)
+	{
+		auto readOnly = forkDestinationReadOnly(source);
+		return ConfiguredNativeHistoryContext(source.agentName, source.workspace, source.repoPath,
+			readOnly, TaskIsolationOverrides(source.overrides));
+	}
+
+private:
 	TaskTypeDef* currentOnYieldDef(const TaskData* td)
 	{
 		if (td.pendingContinuation !is null)
 			return null;
-		auto typeDef = currentTaskTypeDef(td);
+		auto typeDef = inheritedTaskTypeDef(td);
 		if (typeDef is null || typeDef.on_yield.task_type.length == 0)
 			return null;
 		return typeDef;
@@ -2246,7 +2428,7 @@ unittest
 	assert(log == ["last-active", "status:active"]);
 }
 
-version (unittest) private final class LinkedWorktreeSandboxTestAgent : ClaudeCodeAgent
+version (unittest) package(cydo) final class LinkedWorktreeSandboxTestAgent : ClaudeCodeAgent
 {
 	override string executableName(string[string] env)
 	{
@@ -2339,7 +2521,7 @@ unittest
 		"cydo-task-runner-linked-worktree-empty-file", "writable", PathMode.empty_file, true);
 }
 
-version (unittest) private struct GitMetadataLaunchFixture
+version (unittest) package(cydo) struct GitMetadataLaunchFixture
 {
 	string root;
 	string workspaceRoot;
@@ -2349,7 +2531,7 @@ version (unittest) private struct GitMetadataLaunchFixture
 	string commonGitDir;
 }
 
-version (unittest) private void withGitMetadataLaunchFixture(string fixtureName,
+version (unittest) package(cydo) void withGitMetadataLaunchFixture(string fixtureName,
 	void delegate(GitMetadataLaunchFixture fixture) test)
 {
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
@@ -2409,7 +2591,7 @@ version (unittest) private void withGitMetadataLaunchFixture(string fixtureName,
 	test(fixture);
 }
 
-version (unittest) private TaskTypeCatalog gitMetadataTaskCatalog(
+version (unittest) package(cydo) TaskTypeCatalog gitMetadataTaskCatalog(
 	GitMetadataLaunchFixture fixture, string yaml)
 {
 	import std.file : mkdirRecurse, write;
@@ -2433,7 +2615,7 @@ version (unittest) private SandboxConfig unrestrictedLaunchTestSandbox()
 	);
 }
 
-version (unittest) private TaskSessionRunner gitMetadataTestRunner(
+version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 	TaskData[int]* tasks, TaskTypeCatalog catalog, GitMetadataLaunchFixture fixture,
 	SandboxConfig workspaceSandbox, string worktreePath, string taskCwd,
 	string mcpSocketPath = "", string taskDirPath = "",
@@ -2675,6 +2857,8 @@ unittest
 			td.launch.nativeHistoryProfile.root = buildPath(fixture.root, "live-profile");
 			td.launch.cmdPrefix = ["false", "--"];
 			td.launch.sandboxPrefix = ["env", "MARK=live"];
+			assert(td.overrides == TaskOverrides.init);
+			runner.host_.currentConfig().workspaces = [];
 			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(1,
 				["/bin/sh", "-c", "printf %s \"$MARK\""]));
 			assert(result.status == 0);
@@ -5068,9 +5252,10 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				emitTaskReload: (int tid, string reason, string excludedUuid) {},
 				persistTaskType: &persistence.setAssignmentTaskType,
 				taskTypesForProject: &catalog.getTaskTypesForProject,
+				entryPointsForProject: &catalog.getEntryPointsForProject,
 				promptSearchPath: (string path) => [defs],
 				taskDir: (const TaskData* td) => fixture.root,
-				taskSystemPromptForMessage: (int tid, TaskTypeDef* def) {
+				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* def, Nullable!string sourceOverride) {
 					if (probe.blankSwitchFailure)
 						throw new Exception(" \t");
 					return "";
@@ -6942,4 +7127,283 @@ unittest
 				else
 					assert(agent.sessions.length == 1 && runner.sessionForTask(1) is agent.sessions[0]);
 			});
+}
+
+unittest
+{
+	import ae.utils.json : jsonParse;
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig;
+
+	alias Verdict = UnsandboxedCommandExecution;
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto inherited = TaskTypeDef(name: "worker");
+	config.sandbox.unsandboxed_command_execution = SetInfo!string("yes");
+	auto overrides = jsonParse!TaskOverrides(`{"unsandboxed_command_execution":"ask"}`);
+	auto tightened = resolveTaskSandboxPolicy(config, "claude", "", inherited, overrides, false);
+	assert(tightened.verdict == Verdict.ask && !tightened.loosens);
+
+	config.sandbox.unsandboxed_command_execution = SetInfo!string("ask");
+	overrides.unsandboxed_command_execution = "yes";
+	auto blocked = resolveTaskSandboxPolicy(config, "claude", "", inherited, overrides, false);
+	assert(blocked.verdict == Verdict.ask && blocked.loosens);
+	assert(blocked.loosenedFields == ["unsandboxed_command_execution"]);
+
+	config.sandbox.unsandboxed_command_execution = SetInfo!string("no");
+	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	auto allowed = resolveTaskSandboxPolicy(config, "claude", "", inherited, overrides, false);
+	assert(allowed.verdict == Verdict.yes && allowed.loosens);
+}
+
+unittest
+{
+	import ae.utils.json : jsonParse;
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig;
+
+	CydoConfig config;
+	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
+	auto inherited = TaskTypeDef(name: "worker", read_only: true);
+	auto overrides = jsonParse!TaskOverrides(`{"read_only":false}`);
+	auto writable = resolveTaskSandboxPolicy(config, "claude", "", inherited, overrides, false);
+	assert(!writable.readOnly && writable.loosens);
+	assert(writable.loosenedFields == ["read_only"]);
+
+	overrides = jsonParse!TaskOverrides(`{"isolate_environment":false}`);
+	auto unisolated = resolveTaskSandboxPolicy(config, "claude", "", inherited, overrides, false);
+	assert(unisolated.readOnly && unisolated.loosens);
+	assert(unisolated.loosenedFields == ["isolate_environment"]);
+}
+
+unittest // Only launches that render developer prompts check the stored role template.
+{
+	import ae.utils.json : jsonParse;
+	import configy.attributes : SetInfo;
+	import std.file : mkdirRecurse, write;
+
+	withGitMetadataLaunchFixture("cydo-task-override-template-gate", (GitMetadataLaunchFixture fixture) {
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n  worker: {model_class: large}\n");
+		auto systemPrompts = buildPath(fixture.root, "defs", "system_prompts");
+		mkdirRecurse(systemPrompts);
+		write(buildPath(systemPrompts, "master.md"), "{{ role_prompt }}");
+		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
+		TaskData[int] tasks;
+		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+		auto td = &tasks[1];
+		td.agentName = "claude";
+		td.taskType = "worker";
+		auto agent = new LinkedWorktreeSandboxTestAgent();
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
+			"", fixture.linkedCheckout);
+		auto config = runner.host_.currentConfig();
+
+		td.overrides.system_prompt_template = "Role override";
+		runner.host_.agentForTask = (int tid) => agent;
+		runner.host_.shuttingDown = () => false;
+		import std.exception : collectException;
+		auto refusal = collectException!PrivilegedTaskOverrideRefusal(runner.preflightRetryableTaskLaunch(1));
+		assert(refusal && refusal.msg.canFind("system_prompt_template")
+			&& refusal.msg.canFind("sandbox.allow_privileged_task_overrides"));
+		assert(td.status == TaskStatus.pending && td.overrides.system_prompt_template.get == "Role override");
+
+		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
+		assert(operation.sessionConfig.appendSystemPrompt is null);
+		launchSandbox.cleanup(operation.processLaunch.sandbox);
+
+		config.workspaces[0].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		auto launch = runner.prepareTaskSessionLaunch(1, agent, type);
+		assert(launch.sessionConfig.appendSystemPrompt.canFind("Role override"));
+		launchSandbox.cleanup(launch.processLaunch.sandbox);
+		td.launch = ProcessLaunch.init;
+
+		td.firstSubmissionAccepted = true;
+		td.agentSessionId = "previous-session";
+		td.overrides = jsonParse!TaskOverrides(`{"prompt_template":"First message override"}`);
+		config.workspaces[0].sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+		auto resumed = runner.prepareTaskSessionLaunch(1, agent, type);
+		scope (exit) launchSandbox.cleanup(resumed.processLaunch.sandbox);
+		assert(td.overrides.prompt_template.get == "First message override");
+	});
+}
+
+unittest
+{
+	import configy.attributes : SetInfo;
+	import std.exception : collectException;
+
+	withGitMetadataLaunchFixture("cydo-task-override-isolation", (GitMetadataLaunchFixture fixture) {
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n  worker: {model_class: large}\n");
+		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
+		TaskData[int] tasks;
+		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+		tasks[1].agentName = "claude";
+		tasks[1].taskType = "worker";
+		auto agent = new LinkedWorktreeSandboxTestAgent();
+		auto sandbox = unrestrictedLaunchTestSandbox();
+		sandbox.isolate_environment = SetInfo!bool(true);
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "",
+			fixture.linkedCheckout);
+		auto baseline = runner.prepareTaskSessionLaunch(1, agent, type);
+		assert(baseline.processLaunch.sandbox.isolate_environment);
+		launchSandbox.cleanup(baseline.processLaunch.sandbox);
+		tasks[1].launch = ProcessLaunch.init;
+
+		tasks[1].agentSessionId = "previous-session";
+		tasks[1].overrides.isolate_environment = false;
+		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, type));
+		assert(failure && failure.msg == "Task override isolate_environment requires "
+			~ "sandbox.allow_privileged_task_overrides for agent 'claude' / workspace 'local'. "
+			~ "Reset the override or enable the setting.");
+		assert(!tasks[1].overrides.isolate_environment.get);
+
+		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
+		assert(!operation.processLaunch.sandbox.isolate_environment);
+		launchSandbox.cleanup(operation.processLaunch.sandbox);
+
+		sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "", fixture.linkedCheckout);
+		auto launched = runner.prepareTaskSessionLaunch(1, agent, type);
+		assert(!launched.processLaunch.sandbox.isolate_environment);
+		auto context = runner.taskNativeHistoryContext(&tasks[1]);
+		auto history = resolveNativeHistoryContext(*runner.host_.currentConfig(), agent, context, runner.host_.currentAgentScopeHost());
+		assert(!history.sandbox.isolate_environment);
+		assert(history.profile == launched.processLaunch.nativeHistoryProfile);
+	});
+}
+
+unittest
+{
+	import configy.attributes : SetInfo;
+	import std.exception : collectException;
+
+	withGitMetadataLaunchFixture("cydo-task-override-shared-worktree", (GitMetadataLaunchFixture fixture) {
+		auto checkout = buildPath(fixture.workspaceRoot, "managed");
+		assert(execute(["git", "-C", fixture.primaryRepo, "worktree", "add", "--detach",
+			checkout]).status == 0);
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n  reader: {read_only: true}\n  writer: {}\n");
+		auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
+		TaskData[int] tasks;
+		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+		tasks[1].agentName = "claude";
+		tasks[1].taskType = "reader";
+		auto sandbox = unrestrictedLaunchTestSandbox();
+		sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, checkout, checkout);
+		auto agent = new LinkedWorktreeSandboxTestAgent();
+		tasks[1].overrides.read_only = false;
+		tasks[1].worktreeTid = 2;
+		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, types.byName("reader")));
+		assert(failure && failure.msg.canFind("read_only=false") && failure.msg.canFind("shared worktree"));
+		auto operationFailure = collectException(
+			runner.prepareOperationSessionLaunch(1, agent, types.byName("reader")));
+		assert(operationFailure && operationFailure.msg == failure.msg);
+
+		tasks[1].worktreeTid = 1;
+		auto owned = runner.prepareTaskSessionLaunch(1, agent, types.byName("reader"));
+		assert(owned.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.rw);
+		auto forkFailure = collectException(runner.forkDestinationReadOnly(&tasks[1]));
+		assert(forkFailure && forkFailure.msg == failure.msg);
+
+		tasks[1].worktreeTid = 0;
+		auto absent = runner.prepareTaskSessionLaunch(1, agent, types.byName("reader"));
+		assert(absent.processLaunch.sandbox.paths.exact(fixture.linkedCheckout).get.effectiveMode == PathMode.rw);
+
+		tasks[1].taskType = "writer";
+		tasks[1].overrides.read_only = true;
+		tasks[1].worktreeTid = 2;
+		auto tightened = runner.prepareTaskSessionLaunch(1, agent, types.byName("writer"));
+		assert(tightened.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.ro);
+		tasks[1].worktreeTid = 1;
+		auto ownedTightened = runner.prepareTaskSessionLaunch(1, agent, types.byName("writer"));
+		assert(ownedTightened.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.rw);
+	});
+}
+
+unittest
+{
+	import cydo.runtime.config : ModelSpecFields;
+	import std.exception : collectException;
+
+	withGitMetadataLaunchFixture("cydo-task-override-model", (GitMetadataLaunchFixture fixture) {
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n  worker: {model_class: '{{ workspace }}'}\n");
+		TaskData[int] tasks;
+		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+		auto td = &tasks[1];
+		td.agentName = "claude";
+		td.taskType = "worker";
+		auto agent = new LinkedWorktreeSandboxTestAgent();
+		agent.setModelAliases([
+			"local": ModelSpec(ModelSpecFields("inherited-model")),
+			"custom": ModelSpec(ModelSpecFields("selected-model", "high")),
+		]);
+		auto sandbox = unrestrictedLaunchTestSandbox();
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "",
+			fixture.linkedCheckout, agentForTask: (int) => agent);
+		assert(runner.resolveTaskModel(td).model == "inherited-model");
+
+		td.overrides.model_class = "custom";
+		assert(runner.resolveTaskModel(td) == ModelSpec(ModelSpecFields("selected-model", "high")));
+		td.overrides.effort = "low";
+		assert(runner.resolveTaskModel(td) == ModelSpec(ModelSpecFields("selected-model", "low")));
+
+		td.taskType = "removed-type";
+		td.overrides.allow_native_subagents = true;
+		auto config = runner.host_.currentConfig();
+		size_t configLookups;
+		runner.host_.currentConfig = () {
+			configLookups++;
+			return config;
+		};
+		auto operation = runner.prepareOperationSessionLaunch(1, agent, null);
+		scope (exit) launchSandbox.cleanup(operation.processLaunch.sandbox);
+		assert(configLookups == 1);
+		assert(operation.sessionConfig.model == "selected-model");
+		assert(operation.sessionConfig.effort == "low");
+		assert(operation.sessionConfig.allowNativeSubagents);
+		td.taskType = "worker";
+
+		auto copilot = new CopilotAgent;
+		td.agentName = "copilot";
+		auto copilotRunner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "",
+			fixture.linkedCheckout, driver: AgentDriver.copilot, agentForTask: (int) => copilot);
+		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
+		auto failure = collectException(copilotRunner.prepareTaskSessionLaunch(1, copilot, type));
+		assert(failure && failure.msg.canFind("copilot") && failure.msg.canFind("does not support model effort"));
+	});
+}
+
+unittest // A historical task's usage profile is cached even if its workspace disappears.
+{
+	withGitMetadataLaunchFixture("cydo-usage-profile-cache", (GitMetadataLaunchFixture fixture) {
+		auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}");
+		TaskData[int] tasks;
+		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+		tasks[1].agentName = "claude";
+		tasks[1].taskType = "worker";
+		auto agent = new LinkedWorktreeSandboxTestAgent;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout);
+		auto config = runner.host_.currentConfig();
+		runner.host_.usageProfileForSession = (int tid) => string.init;
+		runner.host_.tryAgentForTask = (int tid) => agent;
+		size_t lookups;
+		runner.host_.currentConfig = () {
+			lookups++;
+			return config;
+		};
+		auto profile = runner.usageProfileForTask(1);
+		assert(profile == buildPath(fixture.root, "claude-profile") && lookups == 1);
+
+		config.workspaces = [];
+		assert(runner.usageProfileForTask(1) == profile && lookups == 1);
+
+		runner.invalidateUsageProfiles();
+		assert(runner.usageProfileForTask(1) is null && lookups == 2);
+		assert(runner.usageProfileForTask(1) is null && lookups == 2);
+	});
 }

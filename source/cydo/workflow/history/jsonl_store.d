@@ -354,6 +354,8 @@ unittest
 	mkdirRecurse(root);
 	auto persistence = Persistence(dbPath);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
+	enum overrides = `{"effort":"high","read_only":false}`;
+	persistence.setOverrides(sourceTid, overrides);
 	Agent agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, buildPath(root, "profile"));
 	auto sourcePath = buildPath(profile.root, "projects", "-tmp-fork-project",
@@ -385,6 +387,9 @@ unittest
 	assert(result.agentSessionId == destination.sessionId);
 	assert(result.destinationPath == destination.path);
 	assert(readText(destination.path) == "child-session first\n");
+	import std.algorithm : find;
+	auto forkRows = persistence.loadTasks().find!(row => row.tid == result.tid);
+	assert(forkRows.length > 0 && forkRows[0].overrides == overrides);
 }
 
 /// Truncate a task's JSONL file in-place after the given fork ID.

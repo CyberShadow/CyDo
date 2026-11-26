@@ -20,7 +20,7 @@ import cydo.runtime.config : GitIdentityConfig, PathMode, SandboxConfig;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount,
 	PlannedSandboxSymlink, SandboxMountPlan, SandboxPathOrigin, SandboxPathOriginKind,
 	SandboxPaths, SandboxPathView;
-import cydo.runtime.launch.types : AgentSandboxConfig, ResolvedSandbox;
+import cydo.runtime.launch.types : AgentSandboxConfig, ResolvedSandbox, TaskIsolationOverrides;
 
 /// Absolute path to the currently running cydo binary, resolved at
 /// module init to avoid /proc/self/exe returning a "(deleted)" suffix
@@ -44,7 +44,7 @@ string cydoBinaryDir()
 ResolvedSandbox resolveSandbox(SandboxConfig global, SandboxConfig agentTypeConfig,
 	SandboxConfig workspace, AgentSandboxConfig agent, string projectDir,
 	string wsRoot = "",
-	bool readOnly = false)
+	bool readOnly = false, TaskIsolationOverrides isolation = TaskIsolationOverrides.init)
 {
 	ResolvedSandbox result;
 
@@ -87,7 +87,7 @@ ResolvedSandbox resolveSandbox(SandboxConfig global, SandboxConfig agentTypeConf
 	renderResolvedEnv(result.env);
 	resolveGitIdentity(result, agent.gitName, agent.gitEmail,
 		global.git, agentTypeConfig.git, workspace.git);
-	resolveIsolationFlags(result, global, agentTypeConfig, workspace);
+	resolveIsolationFlags(result, global, agentTypeConfig, workspace, isolation);
 
 	return result;
 }
@@ -479,21 +479,18 @@ void resolveGitIdentity(ref ResolvedSandbox result, string agentGitName, string 
 		result.gitEmail = workspaceGit.email;
 }
 
-void resolveIsolationFlags(ref ResolvedSandbox result, SandboxConfig global,
-	SandboxConfig agentTypeConfig, SandboxConfig workspace)
+package(cydo) void resolveIsolationFlags(ref ResolvedSandbox result, SandboxConfig global,
+	SandboxConfig agentTypeConfig, SandboxConfig workspace, TaskIsolationOverrides isolation)
 {
-	result.isolate_filesystem = true;
-	result.isolate_processes = true;
-	result.isolate_environment = true;
-	overrideBool(result.isolate_filesystem, global.isolate_filesystem);
-	overrideBool(result.isolate_filesystem, agentTypeConfig.isolate_filesystem);
-	overrideBool(result.isolate_filesystem, workspace.isolate_filesystem);
-	overrideBool(result.isolate_processes, global.isolate_processes);
-	overrideBool(result.isolate_processes, agentTypeConfig.isolate_processes);
-	overrideBool(result.isolate_processes, workspace.isolate_processes);
-	overrideBool(result.isolate_environment, global.isolate_environment);
-	overrideBool(result.isolate_environment, agentTypeConfig.isolate_environment);
-	overrideBool(result.isolate_environment, workspace.isolate_environment);
+	static foreach (field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
+	{
+		__traits(getMember, result, field) = true;
+		overrideBool(__traits(getMember, result, field), __traits(getMember, global, field));
+		overrideBool(__traits(getMember, result, field), __traits(getMember, agentTypeConfig, field));
+		overrideBool(__traits(getMember, result, field), __traits(getMember, workspace, field));
+		if (!__traits(getMember, isolation, field).isNull)
+			__traits(getMember, result, field) = __traits(getMember, isolation, field).get;
+	}
 }
 
 void resolveIsolationFlags(ref ResolvedSandbox result, SandboxConfig global,

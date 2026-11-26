@@ -145,6 +145,8 @@ export class TaskModel {
       case "agents_list":
       case "notices_list":
       case "agent_usage":
+      case "task_settings":
+      case "task_prompts":
         break;
       case "error":
         throw new Error(JSON.stringify(msg));

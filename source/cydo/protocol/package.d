@@ -1,7 +1,200 @@
 module cydo.protocol;
 
+import std.typecons : Nullable;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
+
+struct TaskOverrides
+{
+	@JSONOptional Nullable!string model_class;
+	@JSONOptional Nullable!string effort;
+	@JSONOptional Nullable!bool read_only;
+	@JSONOptional Nullable!bool allow_native_subagents;
+	@JSONOptional Nullable!string unsandboxed_command_execution;
+	@JSONOptional Nullable!bool isolate_filesystem;
+	@JSONOptional Nullable!bool isolate_processes;
+	@JSONOptional Nullable!bool isolate_environment;
+	@JSONOptional Nullable!string prompt_template;
+	@JSONOptional Nullable!string system_prompt_template;
+}
+
+struct TaskSettingsDefaults
+{
+	string model_class = "";
+	string model = "";
+	string effort = "";
+	bool supports_effort;
+	bool read_only;
+	bool allow_native_subagents;
+	bool native_subagents_permitted;
+	string unsandboxed_command_execution = "";
+	bool isolate_filesystem;
+	bool isolate_processes;
+	bool isolate_environment;
+	bool allow_privileged_overrides;
+	string prompt_template = "";
+	Nullable!string system_prompt_template;
+	@JSONOptional string error;
+}
+
+struct TaskSettingsMessage
+{
+	string type = "task_settings";
+	int tid;
+	TaskSettingsDefaults defaults;
+	TaskOverrides overrides;
+}
+
+enum TaskPromptOutcome { none, rendered, refused, diagnostic }
+
+struct TaskPromptNone
+{
+	@JSONName("outcome") string type = "none";
+}
+
+struct TaskPromptRendered
+{
+	@JSONName("outcome") string type = "rendered";
+	string text;
+}
+
+struct TaskPromptRefused
+{
+	@JSONName("outcome") string type = "refused";
+}
+
+struct TaskPromptDiagnostic
+{
+	@JSONName("outcome") string type = "diagnostic";
+	string message;
+}
+
+struct TaskPromptPreview
+{
+	import std.meta : AliasSeq;
+	alias Variants = AliasSeq!(TaskPromptNone, TaskPromptRendered, TaskPromptRefused, TaskPromptDiagnostic);
+
+	private TaskPromptOutcome outcome_;
+	private string payload;
+
+	@property TaskPromptOutcome outcome() const { return outcome_; }
+	@property string text() const
+	{
+		assert(outcome == TaskPromptOutcome.rendered);
+		return payload;
+	}
+	@property string message() const
+	{
+		assert(outcome == TaskPromptOutcome.diagnostic);
+		return payload;
+	}
+
+	static TaskPromptPreview rendered(string text)
+	{
+		return TaskPromptPreview(TaskPromptOutcome.rendered, text);
+	}
+
+	static TaskPromptPreview refused()
+	{
+		return TaskPromptPreview(TaskPromptOutcome.refused);
+	}
+
+	static TaskPromptPreview diagnostic(string message)
+	{
+		return TaskPromptPreview(TaskPromptOutcome.diagnostic, message);
+	}
+
+	JSONFragment toJSON() const
+	{
+		final switch (outcome)
+		{
+			case TaskPromptOutcome.none: return JSONFragment(toJson(TaskPromptNone()));
+			case TaskPromptOutcome.rendered: return JSONFragment(toJson(TaskPromptRendered(text: text)));
+			case TaskPromptOutcome.refused: return JSONFragment(toJson(TaskPromptRefused()));
+			case TaskPromptOutcome.diagnostic: return JSONFragment(toJson(TaskPromptDiagnostic(message: message)));
+		}
+	}
+
+	static TaskPromptPreview fromJSON(JSONFragment json)
+	{
+		import std.conv : to;
+		import std.exception : enforce;
+		import std.json : parseJSON;
+
+		auto fields = parseJSON(json.json).object;
+		auto outcome = "outcome" in fields;
+		enforce(outcome !is null, "Prompt preview requires an outcome");
+
+		string readPayload(string field)
+		{
+			auto value = field in fields;
+			enforce(fields.length == 2 && value !is null,
+				"Prompt preview requires exactly one '" ~ field ~ "' field");
+			return value.str;
+		}
+
+		final switch (to!TaskPromptOutcome(outcome.str))
+		{
+			case TaskPromptOutcome.none:
+				enforce(fields.length == 1, "None prompt preview cannot have a payload");
+				return TaskPromptPreview.init;
+			case TaskPromptOutcome.rendered:
+				return rendered(readPayload("text"));
+			case TaskPromptOutcome.refused:
+				enforce(fields.length == 1, "Refused prompt preview cannot have a payload");
+				return refused();
+			case TaskPromptOutcome.diagnostic:
+				return diagnostic(readPayload("message"));
+		}
+	}
+}
+
+unittest
+{
+	foreach (preview, json; [
+		TaskPromptPreview.init: `{"outcome":"none"}`,
+		TaskPromptPreview.rendered("hello"): `{"outcome":"rendered","text":"hello"}`,
+		TaskPromptPreview.rendered(""): `{"outcome":"rendered","text":""}`,
+		TaskPromptPreview.refused(): `{"outcome":"refused"}`,
+		TaskPromptPreview.diagnostic("bad template"): `{"outcome":"diagnostic","message":"bad template"}`,
+	])
+	{
+		assert(toJson(preview) == json);
+		assert(jsonParse!TaskPromptPreview(json) == preview);
+	}
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+	foreach (json; [
+		`{}`,
+		`{"outcome":null}`,
+		`{"outcome":0}`,
+		`{"outcome":"unrecognized"}`,
+		`{"outcome":"rendered"}`,
+		`{"outcome":"rendered","text":null}`,
+		`{"outcome":"rendered","text":13}`,
+		`{"outcome":"rendered","text":"hello","message":"extra"}`,
+		`{"outcome":"diagnostic"}`,
+		`{"outcome":"diagnostic","message":null}`,
+		`{"outcome":"diagnostic","message":13}`,
+		`{"outcome":"diagnostic","message":"bad template","text":"extra"}`,
+		`{"outcome":"none","text":"extra"}`,
+		`{"outcome":"refused","message":"extra"}`,
+	])
+		assertThrown(jsonParse!TaskPromptPreview(json), json);
+}
+
+struct TaskPromptsMessage
+{
+	string type = "task_prompts";
+	int tid;
+	TaskPromptPreview first_message;
+	TaskPromptPreview system_prompt;
+	string first_message_template = "";
+	Nullable!string system_prompt_template;
+}
 
 /// Convert a JSONExtras map to a JSONFragment wrapping it as a JSON object.
 /// Returns JSONFragment.init (null) if the extras map is empty.
@@ -899,4 +1092,17 @@ unittest
 		"2026-03-30T14:29:14++1:00", "2026-03-30T14:29:14+00:+1",
 	])
 		assertThrown(parseIso8601Timestamp(timestamp), "accepted invalid timestamp: " ~ timestamp);
+}
+
+unittest
+{
+	assert(toJson(jsonParse!TaskOverrides("{}")) == "{}");
+	auto overrides = jsonParse!TaskOverrides(`{"model_class":"small","read_only":false,"isolate_environment":true,"prompt_template":""}`);
+	assert(overrides.model_class.get == "small");
+	assert(!overrides.read_only.get);
+	assert(overrides.isolate_environment.get);
+	assert(overrides.prompt_template.get == "");
+	assert(overrides.effort.isNull);
+	assert(toJson(overrides) ==
+		`{"model_class":"small","read_only":false,"isolate_environment":true,"prompt_template":""}`);
 }

@@ -124,6 +124,73 @@ export interface SetDraftRequest {
   trigger?: string;
 }
 
+export interface TaskOverrides {
+  model_class?: string | null;
+  effort?: string | null;
+  read_only?: boolean | null;
+  allow_native_subagents?: boolean | null;
+  unsandboxed_command_execution?: string | null;
+  isolate_filesystem?: boolean | null;
+  isolate_processes?: boolean | null;
+  isolate_environment?: boolean | null;
+  prompt_template?: string | null;
+  system_prompt_template?: string | null;
+}
+
+export interface TaskSettingsDefaults {
+  model_class: string;
+  model: string;
+  effort: string;
+  supports_effort: boolean;
+  read_only: boolean;
+  allow_native_subagents: boolean;
+  native_subagents_permitted: boolean;
+  unsandboxed_command_execution: string;
+  isolate_filesystem: boolean;
+  isolate_processes: boolean;
+  isolate_environment: boolean;
+  allow_privileged_overrides: boolean;
+  prompt_template: string;
+  system_prompt_template: string | null;
+  error?: string;
+}
+
+export interface TaskSettingsMessage {
+  type: "task_settings";
+  tid: number;
+  defaults: TaskSettingsDefaults;
+  overrides: TaskOverrides;
+}
+
+export interface TaskPromptNone {
+  outcome: "none";
+}
+
+export interface TaskPromptRendered {
+  outcome: "rendered";
+  text: string;
+}
+
+export interface TaskPromptRefused {
+  outcome: "refused";
+}
+
+export interface TaskPromptDiagnostic {
+  outcome: "diagnostic";
+  message: string;
+}
+
+export type TaskPromptPreview = TaskPromptNone | TaskPromptRendered | TaskPromptRefused | TaskPromptDiagnostic;
+
+export interface TaskPromptsMessage {
+  type: "task_prompts";
+  tid: number;
+  first_message: TaskPromptPreview;
+  system_prompt: TaskPromptPreview;
+  first_message_template: string;
+  system_prompt_template: string | null;
+}
+
 export interface SessionInitEvent {
   type: "session/init";
   session_id: string;
