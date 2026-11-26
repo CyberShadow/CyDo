@@ -533,15 +533,28 @@ describe.each(imageCompanionStreams)("$name", ({ events }) => {
   });
 });
 
-it("returns the original state for a batch of no-ops", () => {
+const unknownItemDelta = {
+  type: "item/delta",
+  item_id: "unknown-item",
+  delta_type: "text_delta",
+  content: "ignored",
+} as const;
+
+it("throws for a delta targeting an unknown item in full replay", () => {
   const input = deepFreeze(replayInitialState("claude"));
-  const batch = new WriteBatch();
-  const output = reduceMessageIn(batch, input, {
-    type: "item/delta",
-    item_id: "unknown-item",
-    delta_type: "text_delta",
-    content: "ignored",
+
+  expect(() => reduceMessage(input, unknownItemDelta, 1)).toThrow(
+    "Cannot apply delta to unknown item unknown-item",
+  );
+});
+
+it("returns the original state for a batch of no-ops", () => {
+  const input = deepFreeze({
+    ...replayInitialState("claude"),
+    historyWindowStart: 1,
   });
+  const batch = new WriteBatch();
+  const output = reduceMessageIn(batch, input, unknownItemDelta);
   const afterReject = rejectOrdinarySubmissionIn(
     batch,
     output,

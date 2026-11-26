@@ -1525,8 +1525,11 @@ function reduceItemDelta(
 ): SessionState {
   const blockKey = s.itemIdMap.get(event.item_id) ?? event.item_id;
   const block = s.blocks.get(blockKey);
-  // Output can arrive after the item that started it falls outside the window.
-  if (!block) return s;
+  if (!block) {
+    // Output can arrive after the item that started it falls outside the window.
+    if (s.historyWindowStart > 0) return s;
+    throw new Error(`Cannot apply delta to unknown item ${event.item_id}`);
+  }
 
   const t = b.object(s);
   t.blocks = b.map(t.blocks);
