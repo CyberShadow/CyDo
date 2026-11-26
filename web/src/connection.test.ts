@@ -1008,6 +1008,21 @@ describe("Connection client behavior", () => {
     expect(editRequest).not.toHaveProperty("after_" + "uuid");
   });
 
+  it("omits the event budget and window boundary when requesting all history", () => {
+    const conn = new Connection();
+    conn.connect();
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
+
+    conn.requestHistory(7, "", 0, 0);
+
+    expect(ws.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(ws.send.mock.calls[0]![0] as string)).toEqual({
+      type: "request_history",
+      tid: 7,
+      workspace: "",
+    });
+  });
+
   describe("undo request serialization", () => {
     function lastSentJson(ws: MockWebSocket): Record<string, unknown> {
       const call = ws.send.mock.calls.at(-1);

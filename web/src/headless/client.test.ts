@@ -243,7 +243,14 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   expect(newSocket.sentFrames()).toEqual([{ type: "request_history", tid: 2 }]);
   const replayCompleted = vi.fn();
   const history = client.waitForHistory().then(replayCompleted);
-  newSocket.receive({ type: "task_history_start", tid: 2, total: 1 });
+  newSocket.receive({
+    type: "task_history_start",
+    tid: 2,
+    total: 1,
+    window_start: 0,
+    history_length: 1,
+    user_before_window: false,
+  });
   newSocket.receive({
     tid: 2,
     seq: 1,
@@ -271,7 +278,14 @@ it("replaces live messages with the empty replay", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
-  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
+  socket.receive({
+    type: "task_history_start",
+    tid: 1,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+  });
   socket.receive({ type: "task_history_end", tid: 1 });
   const event = {
     type: "item/started",
@@ -285,7 +299,14 @@ it("replaces live messages with the empty replay", async () => {
     { cydoMeta: { label: "Live label" } },
   ]);
   const replay = client.reloadHistory(1);
-  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
+  socket.receive({
+    type: "task_history_start",
+    tid: 1,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+  });
   socket.receive({ type: "task_history_end", tid: 1 });
   await vi.advanceTimersByTimeAsync(25);
   await replay;
@@ -407,7 +428,14 @@ it("returns the replay state even when a live message arrives before the next po
     },
   });
   const replayed = client.reloadHistory(1);
-  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
+  socket.receive({
+    type: "task_history_start",
+    tid: 1,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
+  });
   socket.receive({ type: "task_history_end", tid: 1 });
   socket.receive({ tid: 1, event: { ...live, content: [...live.content] } });
   await vi.advanceTimersByTimeAsync(25);
@@ -417,28 +445,53 @@ it("returns the replay state even when a live message arrives before the next po
   ]);
 });
 
-it("balances pending replies after a server-initiated task reload", () => {
+it("waits for the replay to end after a server-initiated task reload", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
-  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
-  socket.receive({ type: "task_history_end", tid: 1 });
-  expect(client.tasks.get(1)?.historyRequests).toEqual([]);
+  historyReply(socket, 1);
+  await client.waitForHistory();
 
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
+  expect(socket.sentFrames()).toEqual([
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+  ]);
   expect(client.tasks.get(1)?.historyRequests).toEqual(["replace"]);
   expect(client.tasks.get(1)?.historyLoaded).toBe(false);
-  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
-  expect(client.tasks.get(1)?.historyRequests).toEqual(["replace"]);
-  socket.receive({ type: "task_history_end", tid: 1 });
-  expect(client.tasks.get(1)).toMatchObject({
-    historyRequests: [],
-    historyLoaded: true,
+  const settled = vi.fn();
+  const history = client.waitForHistory().then(settled);
+  socket.receive({
+    type: "task_history_start",
+    tid: 1,
+    total: 0,
+    window_start: 0,
+    history_length: 0,
+    user_before_window: false,
   });
+  await vi.advanceTimersByTimeAsync(25);
+  expect(settled).not.toHaveBeenCalled();
+
+  socket.receive({ type: "task_history_end", tid: 1 });
+  await vi.advanceTimersByTimeAsync(25);
+  expect(settled).toHaveBeenCalledOnce();
+  await history;
+  expect(client.tasks.get(1)?.historyLoaded).toBe(true);
 });
 
+function startHistory(socket: MockWebSocket, tid: number, length: number) {
+  socket.receive({
+    type: "task_history_start",
+    tid,
+    total: length,
+    window_start: 0,
+    history_length: length,
+    user_before_window: false,
+  });
+}
+
 function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
-  socket.receive({ type: "task_history_start", tid, total: rows.length });
+  startHistory(socket, tid, rows.length);
   rows.forEach((text, seq) => {
     socket.receive({
       tid,
@@ -477,23 +530,30 @@ it("rejects ambiguous attribution before either distinct bundle arrives", async 
   await rejected;
 });
 
-it("applies overlapping background history bundles without duplicating the final user row", () => {
+it("settles after both overlapping history bundles without duplicating the final user row", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toHaveLength(2);
 
+  const settled = vi.fn();
+  const history = client.waitForHistory().then(settled);
   historyReply(socket, 1, "retained");
+  await vi.advanceTimersByTimeAsync(25);
+  expect(settled).not.toHaveBeenCalled();
+
   historyReply(socket, 1, "retained");
-  client.assertHealthy();
+  await vi.advanceTimersByTimeAsync(25);
+  expect(settled).toHaveBeenCalledOnce();
+  await history;
   expect(client.tasks.get(1)?.messages).toMatchObject([
     { type: "user", content: [{ text: "retained" }] },
   ]);
   expect(client.tasks.get(1)?.historyRequests).toEqual([]);
 });
 
-it("discards a deleted task’s pending reload while another task finishes replaying", async () => {
+it("rejects a deleted task’s pending reload while another task finishes replaying", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
@@ -507,7 +567,9 @@ it("discards a deleted task’s pending reload while another task finishes repla
   ]);
   socket.receive({ type: "task_created", tid: 2 });
   const drained = vi.fn();
-  void client.waitForHistory().then(drained);
+  const history = client
+    .waitForHistory()
+    .then(drained, (error: unknown) => error);
   await vi.advanceTimersByTimeAsync(25);
   expect(drained).not.toHaveBeenCalled();
 
@@ -519,13 +581,72 @@ it("discards a deleted task’s pending reload while another task finishes repla
   expect(client.tasks.has(1)).toBe(false);
   expect(drained).not.toHaveBeenCalled();
 
+  socket.receive({
+    type: "error",
+    tid: 1,
+    operation: "request_history",
+    message: "Task history is unavailable",
+  });
   historyReply(socket, 2, "surviving history");
   await vi.advanceTimersByTimeAsync(25);
+  client.assertHealthy();
   expect(drained).toHaveBeenCalledOnce();
+  expect(await history).toBeUndefined();
   expect(client.tasks.get(2)?.messages).toMatchObject([
     { type: "user", content: [{ text: "surviving history" }] },
   ]);
 });
+
+it.each(["queued", "started", "crossing"] as const)(
+  "drains a deleted task’s %s history reply without changing task state",
+  async (phase) => {
+    const client = new HarnessClient();
+    const socket = completeHandshake(sockets[0]!);
+    socket.receive({ type: "task_created", tid: 1 });
+    if (phase === "started") startHistory(socket, 1, 0);
+    if (phase === "crossing")
+      socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
+    socket.receive({ type: "task_created", tid: 2 });
+    socket.receive({ type: "task_deleted", tid: 1 });
+
+    const drained = vi.fn();
+    const history = client
+      .waitForHistory()
+      .then(drained, (error: unknown) => error);
+    historyReply(socket, 2, "surviving history");
+    await vi.advanceTimersByTimeAsync(25);
+    expect(drained).not.toHaveBeenCalled();
+
+    const sendHistoryError = () => {
+      socket.receive({
+        type: "error",
+        tid: 1,
+        operation: "request_history",
+        message: "Task history is unavailable",
+      });
+    };
+    if (phase === "queued") {
+      sendHistoryError();
+    } else {
+      if (phase === "crossing") startHistory(socket, 1, 0);
+      socket.receive({ type: "task_history_end", tid: 1 });
+      if (phase === "crossing") {
+        await vi.advanceTimersByTimeAsync(25);
+        expect(drained).not.toHaveBeenCalled();
+        sendHistoryError();
+      }
+    }
+
+    await vi.advanceTimersByTimeAsync(25);
+    client.assertHealthy();
+    expect(drained).toHaveBeenCalledOnce();
+    expect(await history).toBeUndefined();
+    expect([...client.tasks.keys()]).toEqual([2]);
+    expect(client.tasks.get(2)?.messages).toMatchObject([
+      { type: "user", content: [{ text: "surviving history" }] },
+    ]);
+  },
+);
 
 it("does not request history when an observed root task reloads", () => {
   const observer = new HarnessClient();

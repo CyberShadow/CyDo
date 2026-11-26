@@ -1066,6 +1066,17 @@ it("snapshots the suffix from the undo boundary", () => {
   ).toEqual(["u1", "u2", "u3", "p1"]);
 });
 
+it("preserves pending Claude recovery before an omitted submission", () => {
+  expect(
+    reconcileInputDraft({
+      ...makeTaskState(1, true, true),
+      driver: "claude",
+      inputDraft: "Withdrawn prompt",
+      preReloadDrafts: [{ text: "Omitted prompt", identities: ["omitted"] }],
+    }),
+  ).toBe("Withdrawn prompt\n\nOmitted prompt");
+});
+
 it.each([
   { driver: "claude", replayIdentity: "uuid" },
   { driver: "codex", replayIdentity: "correlation_id" },

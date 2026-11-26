@@ -1,3 +1,4 @@
+import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   TaskOverrides,
   TaskPromptsMessage,
@@ -69,6 +70,8 @@ import {
   applyTaskControl,
   hasHistoryBoundary,
   isReplaying,
+  historyBusy,
+  stagesHistoryReplay,
   reduceTaskEventIn,
   reduceUnconfirmedUserMessage,
   enqueueHistoryRequest,
@@ -289,6 +292,8 @@ export interface TaskManager {
     revertFiles: boolean,
   ) => void;
   undoPreview: (tid: number, anchor: string) => void;
+  loadMoreHistory: (tid: number) => void;
+  loadAllHistory: (tid: number) => void;
   unsendMessage: (tid: number, nonce: string) => void;
   backgroundToolCall: (tid: number, toolUseId: string) => void;
   /** Overrule the auto mode classifier's denial of a tool call and let the
@@ -622,6 +627,13 @@ function findByTid(tid: number): TaskState | undefined {
 export const getLiveTaskForTest =
   import.meta.env.MODE === "test" ? findByTid : undefined;
 
+function historyRequestBudget(task: TaskState): number | undefined {
+  const requested = task.historyWindowRequest;
+  return requested === undefined || requested === 0
+    ? requested
+    : Math.max(requested, task.historyLength - task.historyWindowStart);
+}
+
 function useTaskPublication() {
   const [tasks, setTasks] = useState(new Map<string, TaskState>());
   const publishedTasksRef = useRef(tasks);
@@ -641,6 +653,13 @@ function useTaskPublication() {
         ? deepFreeze(state)
         : state;
 
+    const stageReplay = (uuid: string, next: TaskState) => {
+      if (!isReplaying(next) || !publishedTasksRef.current.has(uuid))
+        throw new Error(`Cannot stage replay for task ${uuid}`);
+      liveStates.set(uuid, next);
+      sealTask(uuid);
+    };
+
     const commitTask = (
       uuid: string,
       next: TaskState,
@@ -648,6 +667,12 @@ function useTaskPublication() {
     ) => {
       if (next === liveStates.get(uuid))
         throw new Error(`Commit of unchanged task ${uuid}`);
+      // Control frames such as history_operations can arrive in a
+      // separate flush before task_history_end closes an expansion.
+      if (stagesHistoryReplay(next)) {
+        stageReplay(uuid, next);
+        return;
+      }
       liveStates.set(uuid, next);
       sealTask(uuid);
       publish((previous) => {
@@ -676,7 +701,8 @@ function useTaskPublication() {
         let next = previous;
         for (const uuid of dirty) {
           const live = liveStates.get(uuid);
-          if (!live || !taskBatches.has(uuid)) continue;
+          if (!live || (!taskBatches.has(uuid) && !stagesHistoryReplay(live)))
+            continue;
 
           let state: TaskState;
           if (isReplaying(live)) {
@@ -688,7 +714,11 @@ function useTaskPublication() {
               permissionAwaitingAgent(live) ===
               permissionAwaitingAgent(published)
             ) {
-              state = { ...published, historyReceived: live.historyReceived };
+              state = {
+                ...published,
+                historyTotal: live.historyTotal,
+                historyReceived: live.historyReceived,
+              };
             } else {
               sealTask(uuid);
               state = live;
@@ -1036,6 +1066,9 @@ export function useTaskManager(
   const unsendRequestsRef = useRef(new Map<string, string>());
   // Track which tasks have had history requested (avoid duplicate requests), keyed by uuid
   const requestedHistoryRef = useRef(new Map<string, string>());
+  const deletedHistoryRequestsRef = useRef(
+    new Map<number, { outstanding: number; started: boolean }>(),
+  );
   const outboxReplayedEpochRef = useRef<number | null>(null);
   const outboxAttemptedNoncesRef = useRef(new Set<string>());
   const tasksListEpochRef = useRef<number | null>(null);
@@ -1220,7 +1253,7 @@ export function useTaskManager(
       const config = historyConfigRef.current;
       if (!config) throw new Error("History request requires server status");
       const budget =
-        maxEvents ?? task.historyWindowRequest ?? config.initial_events;
+        maxEvents ?? historyRequestBudget(task) ?? config.initial_events;
       if (
         !connRef.current?.requestHistory(
           task.tid!,
@@ -1250,6 +1283,48 @@ export function useTaskManager(
       return true;
     },
     [commitTask, requestHistory],
+  );
+
+  const expandHistory = useCallback(
+    (tid: number, all: boolean) => {
+      const task = findByTid(tid);
+      if (!task || !task.historyLoaded || task.historyWindowStart === 0)
+        throw new Error(
+          `History expansion requires a loaded window for task ${tid}`,
+        );
+      if (historyBusy(task)) return;
+      const maxEvents = all
+        ? 0
+        : 2 * (task.historyLength - task.historyWindowStart);
+      const startBefore = all ? 0 : task.historyWindowStart;
+      const workspace =
+        task.status === "importable"
+          ? (readBrowserRoute().workspace ?? "")
+          : "";
+      const requested = requestHistory(
+        task,
+        "expand",
+        workspace,
+        maxEvents,
+        startBefore,
+      );
+      if (!requested)
+        throw new Error(`History expansion failed for task ${tid}`);
+      commitTask(task.uuid, requested);
+    },
+    [commitTask, requestHistory],
+  );
+  const loadMoreHistory = useCallback(
+    (tid: number) => {
+      expandHistory(tid, false);
+    },
+    [expandHistory],
+  );
+  const loadAllHistory = useCallback(
+    (tid: number) => {
+      expandHistory(tid, true);
+    },
+    [expandHistory],
   );
 
   const sendMessageAttempt = useCallback(
@@ -1663,6 +1738,7 @@ export function useTaskManager(
   // notifications, then enqueues a Preact state update for rendering.
   const handleUnconfirmedUserMessage = useCallback(
     (
+      dirty: Set<string>,
       tid: number,
       msg: AgnosticEvent,
       nonce?: string,
@@ -1706,7 +1782,15 @@ export function useTaskManager(
         seq,
         correlationId,
       );
-      if (updated !== prev) commitTask(uuid, updated);
+      const replaying = isReplaying(prev);
+      const next = replaying
+        ? { ...updated, historyReceived: (updated.historyReceived ?? 0) + 1 }
+        : updated;
+      if (stagesHistoryReplay(prev)) {
+        markDirty(dirty, uuid, next);
+      } else if (next !== prev) {
+        commitTask(uuid, next);
+      }
       executeDraftEffectsRef.current(effects);
     },
     [applyDraftEvent, commitTask],
@@ -1750,9 +1834,11 @@ export function useTaskManager(
             unsendRequestsRef.current.delete(msg.correlation_id);
         }
       }
-      if (recoveredDraft !== undefined)
-        commitTask(uuid, { ...updated, inputDraft: recoveredDraft });
-      else markDirty(dirty, uuid, updated);
+      if (recoveredDraft !== undefined) {
+        const recovered = { ...updated, inputDraft: recoveredDraft };
+        if (!stagesHistoryReplay(updated)) commitTask(uuid, recovered);
+        else markDirty(dirty, uuid, recovered);
+      } else markDirty(dirty, uuid, updated);
       executeDraftEffectsRef.current(effects);
     },
     [applyDraftEvent, commitTask],
@@ -1977,13 +2063,31 @@ export function useTaskManager(
   );
 
   const handleControlMessage = useCallback(
-    (msg: Exclude<ControlMessage, DraftUpdatedMessage>) => {
+    (dirty: Set<string>, msg: Exclude<ControlMessage, DraftUpdatedMessage>) => {
       const controlledTid =
         msg.type === "task_updated"
           ? msg.task.tid
           : "tid" in msg && typeof msg.tid === "number"
             ? msg.tid
             : undefined;
+      const historyReply =
+        msg.type === "task_history_start"
+          ? "start"
+          : msg.type === "task_history_end"
+            ? "end"
+            : msg.type === "error" && msg.operation === "request_history"
+              ? "error"
+              : undefined;
+      if (historyReply && controlledTid !== undefined) {
+        const deleted = deletedHistoryRequestsRef.current.get(controlledTid);
+        if (deleted) {
+          assertHistoryReplyPhase(historyReply, deleted, controlledTid);
+          deleted.started = historyReply === "start";
+          if (historyReply !== "start" && --deleted.outstanding === 0)
+            deletedHistoryRequestsRef.current.delete(controlledTid);
+          return;
+        }
+      }
       if (
         controlledTid !== undefined &&
         msg.type !== "task_write_result" &&
@@ -2429,6 +2533,7 @@ export function useTaskManager(
           if (!t0) break;
           const t = applyTaskControl(t0, msg);
           commitTask(t0.uuid, t, "if-present");
+          if (stagesHistoryReplay(t)) dirty.add(t0.uuid);
           break;
         }
         case "task_history_end": {
@@ -2471,6 +2576,12 @@ export function useTaskManager(
         }
         case "task_deleted": {
           const { tid } = msg;
+          const task = findByTid(tid);
+          if (task?.historyRequests.length)
+            deletedHistoryRequestsRef.current.set(tid, {
+              outstanding: task.historyRequests.length,
+              started: task.historyReplyStarted,
+            });
           const editorId =
             controlledOwnerByTidRef.current.get(tid)?.editorId ??
             tombstoneTidToEditorRef.current.get(tid);
@@ -2704,11 +2815,14 @@ export function useTaskManager(
       const dirty = new Set<string>();
       for (const item of batch) {
         if (!isCurrentOpenEpoch(item.epoch)) continue;
+        if ("tid" in item && deletedHistoryRequestsRef.current.has(item.tid))
+          continue;
         if (item.kind === "draftUpdated")
           handleDraftUpdatedMessage(item.msg, item.receipt);
-        else if (item.kind === "control") handleControlMessage(item.msg);
+        else if (item.kind === "control") handleControlMessage(dirty, item.msg);
         else if (item.kind === "unconfirmed")
           handleUnconfirmedUserMessage(
+            dirty,
             item.tid,
             item.msg,
             item.browserNonce,
@@ -2913,6 +3027,7 @@ export function useTaskManager(
         cancelPendingFlush();
         buffer = [];
         pendingHistoryBoundaries.clear();
+        deletedHistoryRequestsRef.current.clear();
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
         taskSettingsRef.current = new Map();
@@ -3914,6 +4029,8 @@ export function useTaskManager(
     fork,
     undo,
     undoPreview,
+    loadMoreHistory,
+    loadAllHistory,
     unsendMessage,
     backgroundToolCall,
     approveRetry,

@@ -2515,6 +2515,21 @@ button.task-bar-title {
   transition: width 0.15s ease-out;
 }
 
+.history-window-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+  color: var(--text-dim);
+  font-size: 0.85rem;
+}
+
+.history-window-row .session-loading-progress {
+  margin-top: 0;
+}
+
 .resume-bar {
   display: flex;
   justify-content: center;

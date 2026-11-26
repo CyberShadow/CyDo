@@ -3,6 +3,7 @@ import { assertHistoryReplyPhase } from "../historyReplyPhase";
 interface HistoryRequest {
   outstanding: number;
   started: boolean;
+  deleted?: true;
   capture?: (error?: string) => void;
 }
 
@@ -42,11 +43,12 @@ export class HistoryRequests {
   complete(tid: number, finishReplay: () => void) {
     const request = this.requests.get(tid);
     assertHistoryReplyPhase("end", request, tid);
-    finishReplay();
+    if (!request.deleted) finishReplay();
     --request.outstanding;
     request.started = false;
     request.capture?.();
     request.capture = undefined;
+    if (request.deleted && request.outstanding === 0) this.requests.delete(tid);
   }
 
   reject(tid: number, message: string) {
@@ -55,10 +57,17 @@ export class HistoryRequests {
     --request.outstanding;
     request.capture?.(message);
     request.capture = undefined;
+    if (request.deleted && request.outstanding === 0) this.requests.delete(tid);
   }
 
   removeTask(tid: number) {
-    this.requests.delete(tid);
+    const request = this.requests.get(tid);
+    if (request?.outstanding) request.deleted = true;
+    else this.requests.delete(tid);
+  }
+
+  isDeleted(tid: number) {
+    return this.requests.get(tid)?.deleted === true;
   }
 
   pendingTids() {

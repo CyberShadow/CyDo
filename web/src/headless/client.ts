@@ -101,7 +101,8 @@ export class HarnessClient {
               this.received.push(
                 seq === undefined ? { tid, event } : { tid, event, seq },
               );
-              this.model.applyEvent(tid, event, seq, ts);
+              if (!this.historyRequests.isDeleted(tid))
+                this.model.applyEvent(tid, event, seq, ts);
             },
             onHistoryBoundaryReplaced: (tid, event, seq) => {
               this.received.push({
@@ -110,7 +111,8 @@ export class HarnessClient {
                 event,
                 seq,
               });
-              this.model.replaceBoundary(tid, event, seq);
+              if (!this.historyRequests.isDeleted(tid))
+                this.model.replaceBoundary(tid, event, seq);
             },
             onUnconfirmedUserMessage: (
               tid,
@@ -121,6 +123,7 @@ export class HarnessClient {
               seq,
               correlationId,
             ) => {
+              if (this.historyRequests.isDeleted(tid)) return;
               this.model.applyUnconfirmed(
                 tid,
                 event,
@@ -150,7 +153,8 @@ export class HarnessClient {
       msg.operation === "request_history" &&
       msg.tid !== undefined
     ) {
-      this.model.applyControl(msg);
+      if (!this.historyRequests.isDeleted(msg.tid))
+        this.model.applyControl(msg);
       this.historyRequests.reject(msg.tid, msg.message);
       return;
     }
@@ -160,7 +164,10 @@ export class HarnessClient {
       });
       return;
     }
-    if (msg.type === "task_history_start") this.historyRequests.start(msg.tid);
+    if (msg.type === "task_history_start") {
+      this.historyRequests.start(msg.tid);
+      if (this.historyRequests.isDeleted(msg.tid)) return;
+    }
     this.model.applyControl(msg);
     switch (msg.type) {
       case "tasks_list":

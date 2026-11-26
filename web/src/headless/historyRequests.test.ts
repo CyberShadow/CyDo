@@ -72,11 +72,21 @@ it("rejects a second start for the same history request", () => {
   }).toThrow("Unexpected history start for tid 7");
 });
 
-it("forgets outstanding history when the task is removed", () => {
+it("drains a deleted task’s outstanding history without applying its replay", () => {
   const requests = new HistoryRequests(vi.fn());
-  requests.tryExplicitReload(1, vi.fn());
-  expect(requests.pendingTids()).toEqual([1]);
+  requests.subscribe(1);
+  requests.reloadSubscribed(1);
+  requests.start(1);
 
   requests.removeTask(1);
+  expect(requests.pendingTids()).toEqual([1]);
+
+  const finishReplay = vi.fn();
+  requests.complete(1, finishReplay);
+  expect(finishReplay).not.toHaveBeenCalled();
+  expect(requests.pendingTids()).toEqual([1]);
+
+  requests.reject(1, "Task history is unavailable");
   expect(requests.pendingTids()).toEqual([]);
+  expect(requests.isDeleted(1)).toBe(false);
 });

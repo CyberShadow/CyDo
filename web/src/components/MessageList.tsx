@@ -48,7 +48,10 @@ import errorIcon from "../icons/error.svg?raw";
 import { MessageBox } from "./MessageBox";
 import closeIcon from "../icons/close.svg?raw";
 
+import { HistoryWindowRow } from "./HistoryWindowRow";
+
 interface Props {
+  historyWindow?: Parameters<typeof HistoryWindowRow>[0] & { start: number };
   userBeforeWindow?: boolean;
   taskTid: number;
   messages: DisplayMessage[];
@@ -1046,6 +1049,7 @@ export function MessageList({
   messages,
   replacementEvents,
   userBeforeWindow,
+  historyWindow,
   historyOperations,
   blocks,
   bandStatus,
@@ -1301,6 +1305,9 @@ export function MessageList({
             </span>
           )}
         <div class="message-list-inner">
+          {historyWindow && historyWindow.start > 0 && (
+            <HistoryWindowRow {...historyWindow} />
+          )}
           {topLevelMessages.map((msg) => {
             const resolvedBlocks =
               msg.type === "assistant"

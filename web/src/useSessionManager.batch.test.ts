@@ -147,6 +147,27 @@ async function flush(deliverMessages: () => void) {
   deepFreeze(manager.tasks);
 }
 
+function publishTaskList() {
+  return flush(() => {
+    connection.onControlMessage({ type: "workspaces_list", workspaces: [] });
+    connection.onControlMessage({
+      type: "tasks_list",
+      complete: true,
+      tasks: [
+        {
+          tid,
+          driver: "claude",
+          child_count: 0,
+          alive: true,
+          resumable: false,
+          isProcessing: true,
+          status: "active",
+        },
+      ],
+    });
+  });
+}
+
 function publishServerStatus(initialEvents: number) {
   return flush(() => {
     connection.onControlMessage({
@@ -194,23 +215,7 @@ describe("task event batches", () => {
     await act(() => {
       render(h(Probe, {}), root);
     });
-    await flush(() => {
-      connection.onControlMessage({ type: "workspaces_list", workspaces: [] });
-      connection.onControlMessage({
-        type: "tasks_list",
-        complete: true,
-        tasks: [
-          {
-            tid,
-            child_count: 0,
-            alive: true,
-            resumable: false,
-            isProcessing: true,
-            status: "active",
-          },
-        ],
-      });
-    });
+    await publishTaskList();
     expect(currentTask()).toBeDefined();
   });
 
@@ -332,21 +337,7 @@ describe("task event batches", () => {
     });
     expect(connection.requestHistory).not.toHaveBeenCalled();
 
-    await flush(() => {
-      connection.onControlMessage({
-        type: "server_status",
-        protocol_fingerprint: PROTOCOL_FINGERPRINT,
-        dev_mode: false,
-        build_id: "",
-        ui: {
-          history: { initial_events: 50 },
-          usage: { coloring: "pace", remaining: false },
-          sidebar: { order: "oldest_first", sort: "creation" },
-        },
-        heic_conversion: { available: true },
-        auth_enabled: false,
-      });
-    });
+    await publishServerStatus(50);
     expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
       tid,
       "",
@@ -549,6 +540,781 @@ describe("task event batches", () => {
     connection.onControlMessage({ type: "task_history_end", tid });
   }
 
+  it("ignores deleted history replies while the next selected task loads", async () => {
+    const survivorTid = tid + 1;
+    const user = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "replayed-user",
+      uuid: "replayed-user",
+      content: [{ type: "text", text: "Replayed user prompt" }],
+    } satisfies ReplayEvent["event"];
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    await publishServerStatus(3);
+    await flush(() => {
+      connection.onControlMessage({ type: "task_reload", tid, reason: "exit" });
+    });
+    expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([
+      tid,
+      tid,
+    ]);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: {
+          tid: survivorTid,
+          child_count: 0,
+          alive: true,
+          resumable: false,
+          isProcessing: false,
+          status: "active",
+        },
+      });
+      startHistory(1);
+    });
+    await flush(() => {
+      connection.onControlMessage({ type: "task_deleted", tid });
+    });
+
+    path = `/source/project/task/${survivorTid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    expect(connection.requestHistory.mock.lastCall?.[0]).toBe(survivorTid);
+    const survivor = manager.getByTid(survivorTid);
+    expect(survivor?.historyRequests).toEqual(["replace"]);
+    await flush(() => {
+      connection.onTaskMessage(tid, user, 0);
+      endHistory();
+      connection.onControlMessage({
+        type: "error",
+        tid,
+        operation: "request_history",
+        message: "Task history is unavailable",
+      });
+    });
+    expect(manager.getByTid(tid)).toBeUndefined();
+    expect(manager.getByTid(survivorTid)).toEqual(survivor);
+    expect(manager.serverError).toBeNull();
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_start",
+        tid: survivorTid,
+        total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
+      });
+      connection.onTaskMessage(survivorTid, user, 0);
+      connection.onControlMessage({
+        type: "task_history_end",
+        tid: survivorTid,
+      });
+    });
+    expect(manager.getByTid(survivorTid)).toMatchObject({
+      historyLoaded: true,
+      messages: [{ uuid: user.uuid }],
+    });
+  });
+
+  const historyUser = (uuid: string) =>
+    ({
+      type: "item/started",
+      item_type: "user_message",
+      item_id: uuid,
+      uuid,
+      content: [{ type: "text", text: uuid }],
+    }) satisfies ReplayEvent["event"];
+
+  function startWindow(windowStart: number, total: number) {
+    connection.onControlMessage({
+      type: "task_history_start",
+      tid,
+      total,
+      window_start: windowStart,
+      history_length: 12,
+      user_before_window: windowStart > 0,
+    });
+  }
+
+  async function publishWindow() {
+    await flush(() => {
+      startWindow(9, 1);
+      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      endHistory();
+    });
+  }
+
+  it("verifier keeps an omitted live acknowledgement out of the window while settling the outbox", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const { outbox } = await import("./outbox");
+    const accept = vi.spyOn(outbox, "acceptSend");
+    await flush(() => {
+      connection.onUnconfirmedUserMessage(
+        tid,
+        historyUser("visible-receipt"),
+        "receipt-in-window",
+        undefined,
+        true,
+        10,
+      );
+    });
+    expect(currentTask().messages.at(-1)).toMatchObject({
+      ackState: 2,
+      nonce: "receipt-in-window",
+    });
+    const before = currentTask().messages;
+    await flush(() => {
+      connection.onTaskMessage(tid, historyUser("omitted-event"), 7);
+    });
+    expect(currentTask().messages).toEqual(before);
+    accept.mockClear();
+    await flush(() => {
+      connection.onUnconfirmedUserMessage(
+        tid,
+        historyUser("omitted-receipt"),
+        "receipt-under-window",
+        undefined,
+        true,
+        8,
+      );
+      expect(accept.mock.calls).toEqual([[tid, "receipt-under-window"]]);
+      connection.onTaskMessage(tid, historyUser("after-omitted-receipt"), 11);
+    });
+    expect(currentTask().messages.slice(0, -1)).toEqual(before);
+    expect(currentTask().messages.at(-1)?.uuid).toBe("after-omitted-receipt");
+  });
+
+  it("upgrades an existing optimistic row below the window without adding a row", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    await act(() => {
+      manager.send(currentTask().uuid, "Held prompt");
+    });
+    const held = currentTask().messages.at(-1)!;
+    expect(held.ackState).toBe(4);
+    expect(typeof held.nonce).toBe("string");
+    await flush(() => {
+      connection.onUnconfirmedUserMessage(
+        tid,
+        historyUser("accepted"),
+        held.nonce,
+        undefined,
+        true,
+        8,
+      );
+      connection.onTaskMessage(tid, historyUser("next"), 11);
+    });
+    expect(currentTask().messages).toMatchObject([
+      { uuid: "recent" },
+      { id: held.id, nonce: held.nonce, ackState: 2 },
+      { uuid: "next" },
+    ]);
+  });
+
+  it("counts a persisted agent-acked envelope during initial replay", async () => {
+    await requestInitialHistory(3);
+    await flush(() => {
+      startWindow(9, 3);
+      connection.onTaskMessage(tid, historyUser("persisted"), 9);
+    });
+    expect(currentTask().historyReceived).toBe(1);
+    await flush(() => {
+      connection.onUnconfirmedUserMessage(
+        tid,
+        historyUser("acked"),
+        "acked-nonce",
+        undefined,
+        true,
+      );
+    });
+    expect(currentTask().messages.at(-1)).toMatchObject({ ackState: 2 });
+    expect(currentTask().historyReceived).toBe(2);
+  });
+
+  it("requests twice the visible history span, then requests the entire history", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    await act(() => {
+      manager.loadMoreHistory(tid);
+    });
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 6, 9);
+
+    await flush(() => {
+      startWindow(6, 2);
+      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      endHistory();
+    });
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 0, 0);
+  });
+
+  it("publishes expansion progress while keeping the old messages until replay ends", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const oldMessages = currentTask().messages;
+    await act(() => {
+      manager.loadMoreHistory(tid);
+    });
+
+    const expectProgress = (received: number) => {
+      expect
+        .soft(currentTask(), `after ${received} replayed events`)
+        .toMatchObject({
+          historyLoaded: true,
+          historyRequests: ["expand"],
+          historyTotal: 2,
+          historyReceived: received,
+          messages: oldMessages,
+        });
+    };
+
+    await flush(() => {
+      startWindow(6, 2);
+    });
+    expectProgress(0);
+    await flush(() => {
+      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+    });
+    expectProgress(1);
+    await flush(() => {
+      connection.onUnconfirmedUserMessage(tid, historyUser("queued"), "queued");
+    });
+    expectProgress(2);
+    const operations = { fork: { user: "jsonl" as const }, undo: {} };
+    await flush(() => {
+      connection.onControlMessage({
+        type: "history_operations",
+        tid,
+        history_operations: operations,
+      });
+    });
+    expectProgress(2);
+
+    await flush(endHistory);
+    expect(currentTask()).toMatchObject({
+      historyLoaded: true,
+      historyRequests: [],
+      historyReceived: undefined,
+      historyTotal: undefined,
+      historyOperations: operations,
+      messages: [{ uuid: "earlier" }, { nonce: "queued", ackState: 3 }],
+    });
+  });
+
+  it("reuses the expanded budget on reload and waits for fresh status on reconnect", async () => {
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    await publishServerStatus(3);
+    await publishWindow();
+    await act(() => {
+      manager.loadMoreHistory(tid);
+    });
+    await flush(() => {
+      startWindow(6, 1);
+      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      endHistory();
+    });
+    connection.requestHistory.mockClear();
+    await flush(() => {
+      connection.onControlMessage({ type: "task_reload", tid, reason: "edit" });
+    });
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      6,
+      0,
+    );
+
+    connection.requestHistory.mockClear();
+    await act(() => {
+      connection.disconnect();
+    });
+    await act(() => {
+      connection.connect();
+    });
+    await publishTaskList();
+    expect(connection.requestHistory).not.toHaveBeenCalled();
+
+    await publishServerStatus(4);
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      4,
+      0,
+    );
+  });
+
+  it("applies an inactive reload bundle before the next subscribed live delta", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    await flush(() => {
+      connection.onTaskMessage(
+        tid,
+        { ...historyUser("not-persisted"), pending: true },
+        12,
+      );
+    });
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_reload",
+        tid,
+        reason: "continuation",
+      });
+    });
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 0, 0);
+
+    await flush(() => {
+      startWindow(0, 2);
+      connection.onTaskMessage(tid, historyUser("recent"), 0);
+      connection.onTaskMessage(
+        tid,
+        {
+          type: "item/started",
+          item_type: "text",
+          item_id: "subscribed-assistant",
+          text: "Before",
+        },
+        1,
+      );
+      endHistory();
+    });
+    await flush(() => {
+      connection.onTaskMessage(
+        tid,
+        {
+          type: "item/delta",
+          delta_type: "text_delta",
+          item_id: "subscribed-assistant",
+          content: " and after",
+        },
+        2,
+      );
+    });
+    const task = currentTask();
+    expect(task).toMatchObject({
+      historyLoaded: true,
+      historyWindowStart: 0,
+      inputDraft: "not-persisted",
+    });
+    expect(
+      task.blocks.get(task.itemIdMap.get("subscribed-assistant")!),
+    ).toMatchObject({
+      text: "Before and after",
+    });
+  });
+
+  it("renders an import preview after a rejected preview on the same socket", async () => {
+    async function route(workspace: string) {
+      path = `/${workspace}/project/task/${tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        render(h(Probe, {}), root);
+      });
+    }
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: {
+          tid,
+          child_count: 0,
+          alive: false,
+          isProcessing: false,
+          resumable: true,
+          status: "importable",
+        },
+      });
+    });
+    await route("other");
+    await publishServerStatus(3);
+    const socket = connection;
+    expect(socket.requestHistory).toHaveBeenLastCalledWith(tid, "other", 3, 0);
+    await flush(() => {
+      socket.onControlMessage({
+        type: "error",
+        tid,
+        operation: "request_history",
+        message: "Incompatible preview workspace",
+      });
+    });
+    expect(manager.serverError).toMatchObject({
+      tid,
+      message: "Incompatible preview workspace",
+    });
+
+    await route("local");
+    expect(connection).toBe(socket);
+    expect(socket.requestHistory).toHaveBeenLastCalledWith(tid, "local", 3, 0);
+    await flush(() => {
+      startWindow(9, 1);
+      socket.onTaskMessage(tid, historyUser("valid preview"), 9);
+      endHistory();
+    });
+    expect(currentTask()).toMatchObject({
+      historyLoaded: true,
+      historyWindowStart: 9,
+      messages: [{ uuid: "valid preview" }],
+    });
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    expect(currentTask().historyRequests).toEqual(["expand"]);
+    await flush(() => {
+      socket.onControlMessage({
+        type: "error",
+        tid,
+        message: "Unrelated error",
+      });
+    });
+    expect(currentTask().historyRequests).toEqual(["expand"]);
+    await flush(() => {
+      socket.onControlMessage({
+        type: "error",
+        tid,
+        operation: "request_history",
+        message: "Preview no longer available",
+      });
+    });
+    expect(manager.serverError?.message).toBe("Preview no longer available");
+    expect(currentTask()).toMatchObject({
+      historyLoaded: true,
+      historyWindowStart: 9,
+      historyRequests: [],
+    });
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    expect(currentTask().historyRequests).toEqual(["expand"]);
+  });
+
+  it("reopens an import preview with its widened span in another workspace", async () => {
+    async function route(workspace: string) {
+      path = `/${workspace}/project/task/${tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        render(h(Probe, {}), root);
+      });
+    }
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: {
+          tid,
+          child_count: 0,
+          alive: false,
+          isProcessing: false,
+          resumable: true,
+          status: "importable",
+        },
+      });
+    });
+    await route("local");
+    await publishServerStatus(3);
+    await publishWindow();
+    await act(() => {
+      manager.loadMoreHistory(tid);
+    });
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(
+      tid,
+      "local",
+      6,
+      9,
+    );
+
+    await flush(() => {
+      startWindow(3, 2);
+      connection.onTaskMessage(tid, historyUser("earlier"), 3);
+      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      endHistory();
+    });
+    expect(currentTask()).toMatchObject({
+      historyLength: 12,
+      historyWindowStart: 3,
+      historyWindowRequest: 6,
+    });
+
+    await route("another");
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(
+      tid,
+      "another",
+      9,
+      0,
+    );
+  });
+
+  it("reuses an unanswered Load all budget on reload and preserves the recovered draft", async () => {
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    await publishServerStatus(3);
+    await publishWindow();
+    await flush(() => {
+      connection.onTaskMessage(
+        tid,
+        { ...historyUser("unpersisted"), pending: true },
+        12,
+      );
+    });
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_reload",
+        tid,
+        reason: "continuation",
+      });
+    });
+    expect(connection.requestHistory.mock.calls.slice(-2)).toEqual([
+      [tid, "", 0, 0],
+      [tid, "", 0, 0],
+    ]);
+
+    for (const [index, uuid] of ["recent", "newer replay"].entries()) {
+      await flush(() => {
+        startWindow(0, 1);
+        connection.onTaskMessage(tid, historyUser(uuid), 0);
+        endHistory();
+      });
+      expect(currentTask()).toMatchObject({
+        historyLoaded: true,
+        historyWindowStart: 0,
+        historyRequests: index === 0 ? ["replace"] : [],
+        messages: [{ uuid }],
+      });
+      expect(currentTask().inputDraft).toBe(
+        index === 0 ? undefined : "unpersisted",
+      );
+    }
+  });
+
+  it("hands both recovered drafts to the composer after two inactive replays", async () => {
+    async function route(open: boolean) {
+      path = open ? `/source/project/task/${tid}` : "/source/project";
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        render(h(Probe, {}), root);
+      });
+    }
+
+    await route(true);
+    await publishServerStatus(3);
+    await publishWindow();
+    const reload = () => {
+      connection.onControlMessage({
+        type: "task_reload",
+        tid,
+        reason: "continuation",
+      });
+    };
+    await flush(() => {
+      connection.onTaskMessage(
+        tid,
+        { ...historyUser("draft A"), pending: true },
+        12,
+      );
+      reload();
+      reload();
+    });
+    expect(connection.requestHistory).toHaveBeenCalledTimes(3);
+    await route(false);
+    await publishWindow();
+    expect(currentTask().inputDraft).toBeUndefined();
+    await publishWindow();
+    expect(currentTask().inputDraft).toBe("draft A");
+    await route(true);
+
+    await flush(() => {
+      connection.onTaskMessage(
+        tid,
+        { ...historyUser("draft B"), pending: true },
+        12,
+      );
+      reload();
+    });
+    await route(false);
+    await publishWindow();
+    await route(true);
+    expect(manager.activeTaskId).toBe(String(tid));
+    expect(currentTask().inputDraft).toBe("draft A\n\ndraft B");
+    await act(() => {
+      manager.clearInputDraft(tid);
+    });
+    expect(currentTask().inputDraft).toBeUndefined();
+  });
+
+  it.each([
+    "active Load more",
+    "inactive Load more",
+    "inactive Load all",
+  ] as const)(
+    "renders the expanded window after %s and reload",
+    async (mode) => {
+      async function route(open: boolean) {
+        path = open ? `/source/project/task/${tid}` : "/source/project";
+        vi.stubGlobal("location", { pathname: path });
+        await act(() => {
+          render(h(Probe, {}), root);
+        });
+      }
+
+      async function reply(start: number) {
+        await flush(() => {
+          startWindow(start, 1);
+          connection.onTaskMessage(tid, historyUser(`user-${start}`), start);
+          endHistory();
+        });
+      }
+
+      await route(true);
+      await publishServerStatus(3);
+      await reply(9);
+      const all = mode === "inactive Load all";
+      const inactive = mode !== "active Load more";
+      await act(() => {
+        if (all) manager.loadAllHistory(tid);
+        else manager.loadMoreHistory(tid);
+      });
+      const expandedStart = all ? 0 : 3;
+      await reply(expandedStart);
+
+      if (inactive) await route(false);
+      connection.requestHistory.mockClear();
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_reload",
+          tid,
+          reason: "edit",
+        });
+      });
+      if (inactive) {
+        expect(connection.requestHistory).not.toHaveBeenCalled();
+        await route(true);
+      }
+
+      // Model the server snapping forward to the first eligible boundary.
+      const budget = connection.requestHistory.mock.lastCall![2];
+      const cut = budget === 0 ? 0 : 12 - budget;
+      await reply([0, 3, 9].find((start) => start >= cut)!);
+      expect(currentTask()).toMatchObject({
+        historyLoaded: true,
+        historyWindowStart: expandedStart,
+        messages: [{ uuid: `user-${expandedStart}` }],
+      });
+    },
+  );
+
+  it("discards a partially received Load all bundle when reconnecting", async () => {
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    await publishServerStatus(3);
+    await publishWindow();
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    await flush(() => {
+      startWindow(0, 4);
+      connection.onTaskMessage(tid, historyUser("partially-replayed"), 0);
+    });
+    expect(currentTask()).toMatchObject({
+      historyRequests: ["expand"],
+      messages: [{ uuid: "recent" }],
+    });
+
+    connection.requestHistory.mockClear();
+    await act(() => {
+      connection.disconnect();
+      connection.connect();
+    });
+    await publishTaskList();
+    expect(connection.requestHistory).not.toHaveBeenCalled();
+    await publishServerStatus(3);
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      3,
+      0,
+    );
+    await publishWindow();
+    expect(currentTask()).toMatchObject({
+      historyLoaded: true,
+      historyRequests: [],
+      messages: [{ uuid: "recent" }],
+    });
+  });
+
+  it("deduplicates a live event before Load all and retains the event immediately after it", async () => {
+    await requestInitialHistory(2);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_start",
+        tid,
+        total: 2,
+        window_start: 1,
+        history_length: 3,
+        user_before_window: true,
+      });
+      connection.onTaskMessage(tid, historyUser("older"), 1);
+      connection.onTaskMessage(tid, historyUser("recent"), 2);
+      endHistory();
+    });
+    await act(() => {
+      manager.loadAllHistory(tid);
+    });
+    expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 0, 0);
+    await flush(() => {
+      connection.onTaskMessage(tid, historyUser("live-before"), 3);
+      connection.onControlMessage({
+        type: "task_history_start",
+        tid,
+        total: 4,
+        window_start: 0,
+        history_length: 4,
+        user_before_window: false,
+      });
+      for (const [seq, uuid] of [
+        "first",
+        "older",
+        "recent",
+        "live-before",
+      ].entries()) {
+        connection.onTaskMessage(tid, historyUser(uuid), seq);
+      }
+      endHistory();
+      connection.onTaskMessage(tid, historyUser("live-after"), 4);
+    });
+    expect(currentTask()).toMatchObject({
+      historyLoaded: true,
+      historyWindowStart: 0,
+      historyRequests: [],
+      messages: ["first", "older", "recent", "live-before", "live-after"].map(
+        (uuid) => ({ uuid }),
+      ),
+    });
+  });
+
   it("discards a pre-window replacement before the next replay can reuse its sequence", async () => {
     await requestInitialHistory(3);
     const olderUser = {
@@ -592,10 +1358,8 @@ describe("task event batches", () => {
     });
     expect(currentTask()).toBe(before);
 
-    path = `/source/project/task/${tid}`;
-    vi.stubGlobal("location", { pathname: path });
-    await flush(() => {
-      connection.onControlMessage({ type: "task_reload", tid, reason: "exit" });
+    await act(() => {
+      manager.loadAllHistory(tid);
     });
     await flush(() => {
       connection.onControlMessage({
@@ -1170,6 +1934,118 @@ describe("task event batches", () => {
       inputDraft: text,
     });
   });
+
+  it.each([true, false])(
+    "only restores the withdrawn draft for its requester across a normal reload (requester %s)",
+    async (requester) => {
+      await requestInitialHistory(3);
+      const prompt = "Withdraw this queued prompt";
+      const queued = {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "cc-user-msg",
+        pending: true,
+        content: [{ type: "text", text: prompt }],
+      } satisfies ReplayEvent["event"];
+      const nonce = "withdraw-reset-nonce";
+      await flush(() => {
+        startHistory(1);
+        connection.onUnconfirmedUserMessage(
+          tid,
+          queued,
+          nonce,
+          undefined,
+          false,
+        );
+        endHistory();
+      });
+      expect(currentTask().messages).toContainEqual(
+        expect.objectContaining({ nonce, ackState: 3 }),
+      );
+      if (requester) {
+        await act(() => {
+          manager.unsendMessage(tid, nonce);
+        });
+        expect(connection.unsendMessage).toHaveBeenCalledWith(tid, nonce);
+      }
+      path = `/source/project/task/${tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_reload",
+          tid,
+          reason: "exit",
+        });
+      });
+      await flush(() => {
+        startHistory(1);
+        connection.onTaskMessage(
+          tid,
+          {
+            type: "user_message/consumed",
+            uuid: "withdrawn-native",
+            consumed_as: "cancelled",
+            correlation_id: nonce,
+          },
+          0,
+          1,
+        );
+        endHistory();
+      });
+      expect(currentTask().inputDraft).toBe(requester ? prompt : undefined);
+    },
+  );
+
+  it.each(["requesting tab", "fresh tab", "reloaded requester"] as const)(
+    "restores a withdrawn draft only for its requester (%s)",
+    async (tab) => {
+      const text = "Restore my queued prompt";
+      let nonce = "old-cancellation";
+      if (tab !== "fresh tab") {
+        await act(() => {
+          manager.send(currentTask().uuid, text);
+        });
+        nonce = connection.sendMessage.mock.lastCall![2]!;
+        await act(() => {
+          manager.unsendMessage(tid, nonce);
+        });
+      }
+      if (tab === "reloaded requester") {
+        await act(() => {
+          render(null, root);
+        });
+        await act(() => {
+          render(h(Probe, {}), root);
+        });
+        await publishTaskList();
+      }
+      const confirm = () => {
+        connection.onTaskMessage(
+          tid,
+          {
+            type: "user_message/consumed",
+            uuid: "queued-prompt",
+            consumed_as: "cancelled",
+            correlation_id: nonce,
+          },
+          0,
+          1,
+        );
+      };
+      if (tab === "requesting tab") {
+        await flush(confirm);
+        expect(currentTask().inputDraft).toBe(text);
+      } else {
+        await requestInitialHistory(3);
+        await flush(() => {
+          startHistory(1);
+          confirm();
+          endHistory();
+        });
+        expect(currentTask().inputDraft).toBeUndefined();
+      }
+    },
+  );
 
   it("keeps a root pending message when a nested replay echo matches its text", async () => {
     await requestInitialHistory(3);

@@ -15,6 +15,7 @@ import {
   useCallback,
 } from "preact/hooks";
 import { MarkdownQuote, selectionToMarkdown } from "../vendor/quote-selection";
+import { historyBusy } from "../taskFrames";
 import type { TaskState } from "../types";
 import { permissionAwaitingAgent } from "../permissionHandoff";
 import type { SubtaskEnd } from "../subtaskResultParent";
@@ -69,6 +70,8 @@ interface Props {
   onPromote?: (tid: number) => void;
   onFork: (tid: number, anchor: string) => void;
   onUndo: (tid: number, anchor: string) => void;
+  onLoadMoreHistory?: (tid: number) => void;
+  onLoadAllHistory?: (tid: number) => void;
   onUnsend?: (tid: number, nonce: string) => void;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
@@ -183,6 +186,8 @@ function SessionViewInner({
   onPromote,
   onFork,
   onUndo,
+  onLoadMoreHistory,
+  onLoadAllHistory,
   onUnsend,
   onBackgroundToolCall,
   onApproveRetry,
@@ -706,6 +711,22 @@ function SessionViewInner({
           messages={task.messages}
           replacementEvents={task.replacementEvents}
           userBeforeWindow={task.historyUserBeforeWindow}
+          historyWindow={
+            !exportMode && onLoadMoreHistory && onLoadAllHistory
+              ? {
+                  start: task.historyWindowStart,
+                  expanding: historyBusy(task),
+                  received: task.historyReceived,
+                  total: task.historyTotal,
+                  loadMore: () => {
+                    onLoadMoreHistory(tid);
+                  },
+                  loadAll: () => {
+                    onLoadAllHistory(tid);
+                  },
+                }
+              : undefined
+          }
           historyOperations={task.historyOperations}
           blocks={task.blocks}
           isProcessing={task.isProcessing}

@@ -62,6 +62,8 @@ function AppContent() {
     fork,
     undo,
     undoPreview,
+    loadMoreHistory,
+    loadAllHistory,
     unsendMessage,
     backgroundToolCall,
     approveRetry,
@@ -660,6 +662,8 @@ function AppContent() {
                           onPromote={promote}
                           onFork={fork}
                           onUndo={undoPreview}
+                          onLoadMoreHistory={loadMoreHistory}
+                          onLoadAllHistory={loadAllHistory}
                           onUnsend={unsendMessage}
                           onBackgroundToolCall={backgroundToolCall}
                           onApproveRetry={approveRetry}

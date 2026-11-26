@@ -240,6 +240,8 @@ export function useExportedTaskManager(): TaskManager {
     fork: noop,
     undo: noop,
     undoPreview: noop,
+    loadMoreHistory: noop,
+    loadAllHistory: noop,
     unsendMessage: noop,
     backgroundToolCall: noop,
     approveRetry: noop,

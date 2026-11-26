@@ -1893,3 +1893,63 @@ describe("native task status in tool headers", () => {
     }
   });
 });
+
+describe("MessageList history window", () => {
+  it("shows expansion controls only when there is earlier history", async () => {
+    const root = document.createElement("div");
+    const loadMore = vi.fn();
+    const loadAll = vi.fn();
+    const show = (start: number, expanding = false) =>
+      act(() => {
+        render(
+          <MessageList
+            taskTid={1}
+            messages={[]}
+            replacementEvents={new Map()}
+            blocks={new Map()}
+            isProcessing={false}
+            bandStatus=""
+            historyWindow={{ start, expanding, loadMore, loadAll }}
+          />,
+          root,
+        );
+      });
+    const row = () => root.querySelector(".history-window-row");
+    const button = (action: string) =>
+      row()!.querySelector<HTMLButtonElement>(
+        `[data-testid="history-load-${action}"]`,
+      )!;
+
+    try {
+      await show(0);
+      expect(row()).toBeNull();
+
+      await show(9, true);
+      const inner = root.querySelector(".message-list-inner");
+      expect(inner?.firstElementChild).toBe(row());
+      expect(button("more").disabled).toBe(true);
+      expect(button("all").disabled).toBe(true);
+      await act(() => {
+        button("more").click();
+        button("all").click();
+      });
+      expect(loadMore).not.toHaveBeenCalled();
+      expect(loadAll).not.toHaveBeenCalled();
+
+      await show(9);
+      await act(() => {
+        button("more").click();
+      });
+      expect(loadMore).toHaveBeenCalledOnce();
+      expect(loadAll).not.toHaveBeenCalled();
+      await act(() => {
+        button("all").click();
+      });
+      expect(loadAll).toHaveBeenCalledOnce();
+    } finally {
+      await act(() => {
+        render(null, root);
+      });
+    }
+  });
+});
