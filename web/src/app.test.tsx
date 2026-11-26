@@ -2210,7 +2210,7 @@ describe("welcome theme toggle", () => {
       const welcome = root.querySelector(".welcome-page-container")!;
       expect(welcome.querySelector(".sidebar-account")).toBeNull();
       const toggle = welcome.querySelector<HTMLButtonElement>(
-        ".theme-toggle.theme-toggle-corner",
+        ".welcome-corner-controls .theme-toggle",
       )!;
       expect(toggle.title).toBe("Switch to light theme");
       await act(() => {

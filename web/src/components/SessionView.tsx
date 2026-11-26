@@ -1,4 +1,5 @@
 import { normalizeFilePath } from "../lib/localFileLinks";
+import { isInteractiveTarget } from "../utils";
 import { LocalFileContext } from "./LocalFileContext";
 import type { CreatedByLink } from "../createdByLink";
 import { memo } from "preact/compat";
@@ -345,12 +346,7 @@ function SessionViewInner({
   useLayoutEffect(() => {
     if (!isActive) return;
     const handler = (e: KeyboardEvent) => {
-      const target = e.target;
-      if (
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLInputElement
-      )
-        return;
+      if (isInteractiveTarget(e.target)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       // Quote-reply: press r with text selected inside the message list
@@ -691,12 +687,7 @@ export function DraftSessionView({
   useLayoutEffect(() => {
     if (disabled) return;
     const handler = (event: KeyboardEvent) => {
-      const target = event.target;
-      if (
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLInputElement
-      )
-        return;
+      if (isInteractiveTarget(event.target)) return;
       if (
         event.ctrlKey ||
         event.metaKey ||

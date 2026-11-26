@@ -1,3 +1,4 @@
+import { AccountMenu } from "./components/AccountMenu";
 import { ThemeToggle } from "./components/ThemeToggle";
 import {
   useCallback,
@@ -271,10 +272,12 @@ function AppContent() {
       <DevModeContext.Provider value={devMode}>
         <ThemeContext.Provider value={theme}>
           <div class="app welcome-page-container">
-            <ThemeToggle corner theme={theme} onToggle={toggleTheme} />
+            <div class="welcome-corner-controls">
+              {connected && authEnabled && <AccountMenu />}
+              <ThemeToggle theme={theme} onToggle={toggleTheme} />
+            </div>
             {connected ? (
               <WelcomePage
-                authEnabled={authEnabled}
                 workspaces={workspaces}
                 tasks={tasks}
                 tasksLoaded={tasksLoaded}
@@ -484,7 +487,6 @@ function AppContent() {
           )}
           {!connected && signedOut && connectionOverlay}
           <Sidebar
-            authEnabled={authEnabled}
             tasks={sidebarTasks}
             tasksLoading={tasksLoading}
             activeTaskId={activeTaskId}

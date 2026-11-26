@@ -847,8 +847,10 @@ button.task-bar-title {
   justify-content: center;
 }
 
-.theme-toggle-corner {
+.welcome-corner-controls {
   position: fixed;
+  display: flex;
+  gap: 6px;
   top: calc((var(--task-bar-height) - var(--icon-btn-size)) / 2);
   right: var(--task-bar-pad-x);
   z-index: 501;
@@ -1019,7 +1021,8 @@ button.task-bar-title {
   font-size: 12px;
 }
 
-.btn.undo-menu-item {
+.btn.undo-menu-item,
+.btn.account-menu-item {
   padding: 6px 10px;
   text-align: left;
 }
@@ -3514,7 +3517,8 @@ button.task-bar-title {
 }
 
 .task-panel,
-.undo-menu {
+.undo-menu,
+.account-menu-panel {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
   box-shadow: 0 6px 16px var(--overlay-dark);
@@ -4000,36 +4004,49 @@ pre.extra-field-value {
   justify-content: flex-end;
 }
 
-.account-sign-in {
+.account-menu {
+  position: relative;
+}
+
+.btn.account-menu-trigger {
   display: grid;
-  gap: 4px;
-}
-
-.account-sign-in-label {
+  place-items: center;
+  width: var(--icon-btn-size);
+  height: var(--icon-btn-size);
+  padding: 0;
+  background: none;
   color: var(--text-dim);
-  font-size: 0.75rem;
 }
 
-.account-sign-in-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-}
-
-.account-sign-in-actions button {
-  padding: 4px 8px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: 0.75rem;
-  cursor: pointer;
-}
-
-.account-sign-in-actions button:hover {
-  background: var(--bg-tertiary);
+.btn.account-menu-trigger:hover,
+.btn.account-menu-trigger[aria-expanded="true"] {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--text);
+}
+
+.account-menu-panel {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  right: 0;
+  width: max-content;
+  padding: 4px;
+}
+
+.btn.account-menu-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+.btn.account-menu-item:hover,
+.btn.account-menu-item:focus-visible {
+  background: var(--bg-tertiary);
+}
+
+.btn.account-menu-item:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .auth-sessions-overlay {
@@ -4037,7 +4054,7 @@ pre.extra-field-value {
   right: 0;
   bottom: 0;
   left: 0;
-  z-index: 201;
+  z-index: 502;
 }
 
 .auth-sessions {
@@ -4098,26 +4115,9 @@ pre.extra-field-value {
   font-size: 0.8rem;
 }
 
-.auth-sessions button {
+.auth-sessions .btn {
   padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
   font-size: 0.8rem;
-  cursor: pointer;
-}
-
-.auth-sessions button:focus {
-  outline: 1px solid currentColor;
-  outline-offset: 2px;
-}
-
-.auth-sessions button:hover:enabled {
-  background: var(--bg-tertiary);
-  border-color: var(--accent);
-  color: var(--accent);
 }
 
 .auth-session-revoke {
@@ -4668,6 +4668,15 @@ pre.extra-field-value {
   z-index: 500;
   color: var(--text-dim);
   font-size: 16px;
+}
+
+.connection-overlay .notice-item {
+  color: var(--text);
+}
+
+.connection-overlay .notice-impact,
+.connection-overlay .notice-action {
+  opacity: 1;
 }
 
 /* Toast overlay */

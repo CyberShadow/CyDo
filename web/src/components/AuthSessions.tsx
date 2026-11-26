@@ -130,7 +130,7 @@ export function AuthSessions({ onClose }: { onClose: () => void }) {
       >
         <header>
           <h2 id="auth-sessions-title">Sessions</h2>
-          <button type="button" onClick={onClose}>
+          <button class="btn" type="button" onClick={onClose}>
             Close
           </button>
         </header>
@@ -163,7 +163,7 @@ export function AuthSessions({ onClose }: { onClose: () => void }) {
                 {session.current === 0 && (
                   <button
                     type="button"
-                    class="auth-session-revoke"
+                    class="btn auth-session-revoke"
                     disabled={revoking !== undefined}
                     onClick={() => void revoke(session.id)}
                   >

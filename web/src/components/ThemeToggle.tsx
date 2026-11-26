@@ -5,15 +5,13 @@ import moonIcon from "../icons/moon.svg?raw";
 export function ThemeToggle({
   theme,
   onToggle,
-  corner,
 }: {
   theme: Theme;
   onToggle: () => void;
-  corner?: boolean;
 }) {
   return (
     <button
-      class={corner ? "theme-toggle theme-toggle-corner" : "theme-toggle"}
+      class="theme-toggle"
       onClick={onToggle}
       title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
     >

@@ -2,7 +2,8 @@ import { expect, it } from "vitest";
 import styles from "../styles.css?inline";
 
 it("uses the task bar dimensions to position the welcome theme toggle", () => {
-  const corner = styles.match(/\.theme-toggle-corner\s*\{([^}]*)\}/)?.[1] ?? "";
+  const corner =
+    styles.match(/\.welcome-corner-controls\s*\{([^}]*)\}/)?.[1] ?? "";
   const bar = styles.match(/^\.task-bar\s*\{([^}]*)\}/m)?.[1] ?? "";
   for (const property of ["--task-bar-height", "--task-bar-pad-x"]) {
     expect(corner).toContain(`var(${property})`);

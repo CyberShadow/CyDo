@@ -18,6 +18,12 @@ function newTask(page: Page) {
   return page.getByRole("link", { name: "New Task", exact: true });
 }
 
+function accountTrigger(page: Page) {
+  return page
+    .locator(".welcome-corner-controls")
+    .getByRole("button", { name: "Signed in", exact: true });
+}
+
 async function submitPassword(page: Page, value = password) {
   await page.getByLabel("Password").fill(value);
   await page.getByRole("button", { name: "Log in" }).click();
@@ -118,7 +124,9 @@ async function expectLoginPwaAssets(page: Page) {
     ]);
     const linkedIcons = await page
       .locator('link[rel="icon"], link[rel="apple-touch-icon"]')
-      .evaluateAll((links: HTMLLinkElement[]) => links.map((link) => link.href));
+      .evaluateAll((links: HTMLLinkElement[]) =>
+        links.map((link) => link.href),
+      );
     expect(linkedIcons).toHaveLength(2);
     for (const icon of [...icons.map(({ src }) => src), ...linkedIcons]) {
       expect((await page.request.get(icon)).status(), icon).toBe(200);
@@ -264,7 +272,23 @@ lockedTest(
     await expect(page.getByLabel("Password")).toBeVisible();
     await submitPassword(page);
     await expect(page).toHaveURL(baseURL + "/");
-    await expect(page.getByRole("region", { name: "Signed in" })).toBeVisible();
+    const corner = page.locator(".welcome-corner-controls");
+    const account = accountTrigger(page);
+    await expect(account).toBeVisible();
+    await expect(corner.locator(".theme-toggle")).toBeVisible();
+
+    await account.press("Space");
+    await expect(account).toHaveAttribute("aria-expanded", "true");
+    const sessionsAction = page.getByRole("button", {
+      name: "Sessions…",
+      exact: true,
+    });
+    await sessionsAction.press("Space");
+    const sessions = page.getByRole("dialog", { name: "Sessions" });
+    await expect(sessions).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(sessions).toBeHidden();
+    await expect(account).toBeFocused();
   },
 );
 
@@ -284,12 +308,13 @@ passwordTest(
   "Log out revokes the current session",
   claudeOnly,
   async ({ page, context, baseURL }) => {
-    await page.goto(projectPath);
+    await page.goto("/");
     await submitPassword(page);
-    await expect(newTask(page)).toBeVisible();
+    await expect(page).toHaveURL(baseURL + "/");
     const cookies = await sessionCookies(context);
     expect(cookies).toHaveLength(1);
 
+    await accountTrigger(page).click();
     await page.getByRole("button", { name: "Log out", exact: true }).click();
     await expect(page).toHaveURL(baseURL + "/auth/login");
     expect(await sessionCookies(context)).toEqual([]);
@@ -310,14 +335,15 @@ passwordTest(
     try {
       const otherPage = await otherContext.newPage();
       const otherPath = projectPath + "?browser=second";
-      await page.goto(projectPath);
+      await page.goto("/");
       await submitPassword(page);
-      await expect(newTask(page)).toBeVisible();
+      await expect(page).toHaveURL(baseURL + "/");
       await otherPage.goto(otherPath);
       await submitPassword(otherPage);
       await expect(otherPage).toHaveURL(baseURL + otherPath);
       await expect(newTask(otherPage)).toBeVisible();
 
+      await accountTrigger(page).click();
       await page
         .getByRole("button", { name: "Log out everywhere", exact: true })
         .click();
@@ -391,10 +417,10 @@ passwordTest(
   async ({ page, context, browser, baseURL }) => {
     const otherContext = await browser.newContext({ baseURL });
     try {
-      await page.goto(projectPath);
+      await page.goto("/");
       await expect(page.getByLabel("Keep me signed in")).not.toBeChecked();
       await submitPassword(page);
-      await expect(newTask(page)).toBeVisible();
+      await expect(page).toHaveURL(baseURL + "/");
       const cookies = await sessionCookies(context);
       expect(cookies).toHaveLength(1);
       expect(cookies[0].expires).toBe(-1);
@@ -411,9 +437,13 @@ passwordTest(
       expect(otherCookies).toHaveLength(1);
       expect(otherCookies[0].expires).toBeGreaterThan(Date.now() / 1000);
 
-      const account = page.getByRole("region", { name: "Signed in" });
-      await account.getByRole("button", { name: "Sessions" }).click();
+      const account = accountTrigger(page);
+      await account.click();
+      await page
+        .getByRole("button", { name: "Sessions…", exact: true })
+        .click();
       const sessions = page.getByRole("dialog", { name: "Sessions" });
+      await expect(sessions).toBeInViewport({ ratio: 1 });
       await expect(
         sessions.getByText("This device", { exact: true }),
       ).toBeVisible();
@@ -424,11 +454,101 @@ passwordTest(
         otherPage.getByText("Signed out", { exact: true }),
       ).toBeVisible();
 
+      await sessions
+        .getByRole("button", { name: "Close", exact: true })
+        .click();
+      await expect(sessions).toBeHidden();
+      await expect(account).toBeFocused();
+
       await page.reload();
+      await expect(page).toHaveURL(baseURL + "/");
+      await expect(account).toBeVisible();
+
+      await page.goto(projectPath);
       await expect(page).toHaveURL(baseURL + projectPath);
       await expect(newTask(page)).toBeVisible();
     } finally {
       await otherContext.close();
     }
+  },
+);
+
+passwordTest(
+  "the welcome account menu supports keyboard navigation and dismissal on mobile",
+  claudeOnly,
+  async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await submitPassword(page);
+    await expect(page).toHaveURL(baseURL + "/");
+
+    const account = accountTrigger(page);
+    const logOut = page.getByRole("button", { name: "Log out", exact: true });
+    await expect(account).toHaveAttribute("aria-expanded", "false");
+    await expect(logOut).toBeHidden();
+
+    await account.press("Enter");
+    await expect(account).toHaveAttribute("aria-expanded", "true");
+    for (const name of ["Log out", "Log out everywhere", "Sessions…"]) {
+      await page.keyboard.press("Tab");
+      await expect(
+        page.getByRole("button", { name, exact: true }),
+      ).toBeFocused();
+    }
+    await page.keyboard.press("Escape");
+    await expect(account).toHaveAttribute("aria-expanded", "false");
+    await expect(account).toBeFocused();
+    await expect(logOut).toBeHidden();
+
+    await account.press("Space");
+    await expect(account).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Tab");
+    await expect(logOut).toBeFocused();
+    await page.mouse.click(380, 820);
+    await expect(account).toHaveAttribute("aria-expanded", "false");
+    await expect(account).toBeFocused();
+
+    await account.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(logOut).toBeFocused();
+    const row = (await logOut.boundingBox())!;
+    await page.mouse.move(row.x + row.width / 2, row.y + row.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(380, 820);
+    await page.mouse.up();
+    await expect(account).toHaveAttribute("aria-expanded", "false");
+    await expect(account).toBeFocused();
+
+    await account.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(logOut).toBeFocused();
+    const filter = page.getByPlaceholder("Filter projects...");
+    await filter.click({ position: { x: 10, y: 10 } });
+    await expect(account).toHaveAttribute("aria-expanded", "false");
+    await expect(filter).toBeFocused();
+    await expect(logOut).toBeHidden();
+  },
+);
+
+passwordTest(
+  "the mobile workspace sidebar omits the account strip when no usage is available",
+  claudeOnly,
+  async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await submitPassword(page);
+    await expect(accountTrigger(page)).toBeVisible();
+    await page.locator(`a[href="${projectPath}"]`).click();
+    await expect(page).toHaveURL(baseURL + projectPath);
+    await page.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(newTask(page)).toBeVisible();
+
+    const sidebar = page.locator(".sidebar");
+    expect(
+      await sidebar
+        .getByRole("button", { name: "Signed in", exact: true })
+        .count(),
+    ).toBe(0);
+    expect(await sidebar.locator(".sidebar-account").count()).toBe(0);
   },
 );

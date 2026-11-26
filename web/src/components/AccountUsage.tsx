@@ -1,4 +1,3 @@
-import type { ComponentChildren } from "preact";
 import type {
   AgentUsageLimitWindow,
   AgentUsageMessage,
@@ -108,11 +107,9 @@ function usageTitle(
 export function AccountUsage({
   claudeUsage,
   ui,
-  children,
 }: {
   claudeUsage?: AgentUsageMessage;
   ui?: UiConfig;
-  children?: ComponentChildren;
 }) {
   const remaining = ui?.usage?.remaining ?? false;
   const nowSeconds = Date.now() / 1000;
@@ -141,7 +138,7 @@ export function AccountUsage({
   const showClaudeUsage = usageRows.some((row) =>
     Number.isFinite(row.window?.utilization),
   );
-  if (!showClaudeUsage && !loginWarning && !children) return null;
+  if (!showClaudeUsage && !loginWarning) return null;
   return (
     <div class="sidebar-account">
       {loginWarning && (
@@ -192,7 +189,6 @@ export function AccountUsage({
           })}
         </div>
       )}
-      {children}
     </div>
   );
 }

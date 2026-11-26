@@ -1,34 +1,107 @@
-import { useState } from "preact/hooks";
+import {
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "preact/hooks";
 import { AuthSessions } from "./AuthSessions";
 
 export function AccountMenu() {
+  const [open, setOpen] = useState(false);
   const [showSessions, setShowSessions] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+
+  useLayoutEffect(() => {
+    if (!open) return;
+
+    function onClick(event: MouseEvent) {
+      if (menu.current!.contains(event.target as Node)) return;
+      const focused = document.activeElement;
+      if (
+        !focused ||
+        focused === document.body ||
+        menu.current!.contains(focused)
+      )
+        trigger.current!.focus({ preventScroll: true });
+      setOpen(false);
+    }
+
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current!.focus();
+    }
+
+    document.addEventListener("click", onClick);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("click", onClick);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
+  const closeSessions = useCallback(() => {
+    setShowSessions(false);
+  }, []);
+
   return (
-    <section class="account-sign-in" aria-label="Signed in">
-      <span class="account-sign-in-label">Signed in</span>
-      <div class="account-sign-in-actions">
-        <form method="post" action="/auth/logout">
-          <button type="submit">Log out</button>
-        </form>
-        <form method="post" action="/auth/logout-all">
-          <button type="submit">Log out everywhere</button>
-        </form>
-        <button
-          type="button"
-          onClick={() => {
-            setShowSessions(true);
-          }}
+    <div class="account-menu" ref={menu}>
+      <button
+        type="button"
+        class="btn account-menu-trigger"
+        aria-label="Signed in"
+        title="Signed in"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        ref={trigger}
+        onClick={() => {
+          setOpen(!open);
+        }}
+      >
+        <svg
+          class="action-icon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          aria-hidden="true"
         >
-          Sessions
-        </button>
-      </div>
-      {showSessions && (
-        <AuthSessions
-          onClose={() => {
-            setShowSessions(false);
-          }}
-        />
+          <circle cx="12" cy="7" r="4" />
+          <path d="M4 21v-2a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2" />
+        </svg>
+      </button>
+      {open && (
+        <div class="account-menu-panel" id={panelId}>
+          <form method="post" action="/auth/logout">
+            <button class="btn account-menu-item" type="submit">
+              Log out
+            </button>
+          </form>
+          <form method="post" action="/auth/logout-all">
+            <button class="btn account-menu-item" type="submit">
+              Log out everywhere
+            </button>
+          </form>
+          <button
+            class="btn account-menu-item"
+            type="button"
+            onClick={() => {
+              trigger.current!.focus();
+              setOpen(false);
+              setShowSessions(true);
+            }}
+          >
+            Sessions…
+          </button>
+        </div>
       )}
-    </section>
+      {showSessions && <AuthSessions onClose={closeSessions} />}
+    </div>
   );
 }

@@ -1,6 +1,5 @@
 import type { AgentUsageMessage, SidebarUiConfig, UiConfig } from "../protocol";
 import { AccountUsage } from "./AccountUsage";
-import { AccountMenu } from "./AccountMenu";
 import { memo } from "preact/compat";
 import {
   useCallback,
@@ -708,7 +707,6 @@ const SidebarItem = memo(function SidebarItem({
 // --- Sidebar component ---
 
 interface Props {
-  authEnabled?: boolean;
   tasks: SidebarTask[];
   tasksLoading: boolean;
   activeTaskId: string | null;
@@ -732,7 +730,6 @@ interface Props {
 }
 
 export const Sidebar = memo(function Sidebar({
-  authEnabled,
   tasks,
   tasksLoading,
   activeTaskId,
@@ -981,9 +978,7 @@ export const Sidebar = memo(function Sidebar({
           )}
         </div>
       </div>
-      <AccountUsage claudeUsage={claudeUsage} ui={ui}>
-        {authEnabled && <AccountMenu />}
-      </AccountUsage>
+      <AccountUsage claudeUsage={claudeUsage} ui={ui} />
       <div
         class="sidebar-list-wrapper"
         data-glow-above={glowAbove === "none" ? undefined : glowAbove}

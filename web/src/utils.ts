@@ -9,6 +9,15 @@ export function isPlainLeftClick(e: MouseEvent): boolean {
   );
 }
 
+export function isInteractiveTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest(
+      'button, a[href], input, select, textarea, summary, [role^="menuitem"], [tabindex], [contenteditable]',
+    ) !== null
+  );
+}
+
 export function relativeTime(ms: number): string {
   const diff = Date.now() - ms;
   if (diff < 60_000) return "just now";
