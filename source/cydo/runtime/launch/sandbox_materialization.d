@@ -1,10 +1,10 @@
 module cydo.runtime.launch.sandbox_materialization;
 
 import std.algorithm : canFind;
-import std.file : SpanMode, dirEntries, exists, isDir, isFile, mkdirRecurse, readText,
+import std.file : SpanMode, dirEntries, exists, isDir, isFile, readText,
 	remove, rmdirRecurse, tempDir, write;
 import std.logger : warningf;
-import std.path : buildPath;
+import std.path : buildPath, dirName;
 import std.process : environment;
 import std.random : uniform;
 
@@ -25,6 +25,14 @@ void cleanup(ref ResolvedSandbox sandbox)
 	sandbox.tempFiles = null;
 }
 
+package(cydo) final class RuntimeDirectoryError : Exception
+{
+	this(string message)
+	{
+		super(message);
+	}
+}
+
 /// Return the CyDo runtime directory (e.g. /run/user/1000/cydo/).
 /// Uses $XDG_RUNTIME_DIR if set, otherwise /tmp/cydo-<uid>/.
 string runtimeDir()
@@ -33,13 +41,53 @@ string runtimeDir()
 	auto xdg = environment.get("XDG_RUNTIME_DIR", "");
 	string base;
 	if (xdg.length > 0)
+	{
+		if (!exists(xdg))
+		{
+			auto parent = dirName(xdg);
+			if (!exists(parent) || !isDir(parent))
+				throw new RuntimeDirectoryError("XDG_RUNTIME_DIR requires an existing parent directory: "
+					~ parent ~ " (for " ~ xdg ~ ")");
+			makePrivateDirectory(xdg);
+		}
 		base = buildPath(xdg, "cydo");
+	}
 	else
 		base = buildPath("/tmp", tmpRuntimeDirName());
 
 	if (!exists(base))
-		mkdirRecurse(base);
+		makePrivateDirectory(base);
 	return base;
+}
+
+/// Create a private directory without changing the permissions of an existing entry.
+package(cydo) void makePrivateDirectory(string path)
+{
+	import core.stdc.errno : EEXIST, errno;
+	import core.sys.posix.fcntl : O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, open;
+	import core.sys.posix.sys.stat : chmod, fstat, mkdir, stat_t;
+	import core.sys.posix.unistd : close;
+	import std.conv : octal, to;
+	import std.exception : enforce, errnoEnforce;
+	import std.string : toStringz;
+
+	auto name = path.toStringz;
+	if (mkdir(name, octal!700) != 0)
+	{
+		errnoEnforce(errno == EEXIST, "Cannot create " ~ path);
+		return;
+	}
+
+	// Restore owner bits masked by umask on the pinned directory inode.
+	auto fd = open(name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	errnoEnforce(fd >= 0, "Cannot open " ~ path);
+	scope (exit) close(fd);
+	stat_t metadata;
+	errnoEnforce(fstat(fd, &metadata) == 0, "Cannot inspect " ~ path);
+	enforce(metadata.st_uid == getuid(), "Unexpected owner for " ~ path);
+	if ((metadata.st_mode & octal!7777) != octal!700)
+		errnoEnforce(chmod(buildPath("/proc/self/fd", fd.to!string).toStringz, octal!700) == 0,
+			"Cannot set permissions for " ~ path);
 }
 
 /// Return the base directory for sandboxed tasks' shared /tmp trees.

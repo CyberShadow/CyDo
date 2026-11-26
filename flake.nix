@@ -770,7 +770,8 @@ EOF
               codex
               git
               sqlite
-            ] ++ extraNativeBuildInputs;
+            ] ++ lib.optional (lib.hasPrefix "e2e/auth.spec.ts:" testMatch) pkgs.which
+              ++ extraNativeBuildInputs;
 
             FONTCONFIG_FILE = pkgs.makeFontsConf {
               fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];

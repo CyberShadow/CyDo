@@ -327,6 +327,10 @@ type TestFixtures = {
     baseURL: string;
     pid: number;
     wsDir: string;
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    executable: string;
+    controlSocket: string;
     restart: () => Promise<void>;
   };
   backendEnv: Record<string, string>;
@@ -350,6 +354,7 @@ export const test = base.extend<TestFixtures>({
 
   backend: async ({ backendEnv, auth, cydoConfig }, use, testInfo: TestInfo) => {
     const workDir = "/tmp/cydo-backend";
+    const runtimeDir = `${workDir}/runtime`;
     mkdirSync(`${workDir}/data`, { recursive: true });
     symlinkSync("/tmp/cydo-test-workspace/defs", `${workDir}/defs`);
 
@@ -361,8 +366,10 @@ export const test = base.extend<TestFixtures>({
       ...process.env,
       ...backendEnv,
       XDG_DATA_HOME: `${workDir}/data`,
+      XDG_RUNTIME_DIR: runtimeDir,
     };
     const cydo = process.env.CYDO_BIN!;
+    const controlSocket = join(runtimeDir, "cydo", "control", "control.sock");
     if (auth.mode === "disabled") env.CYDO_AUTH = "disabled";
     if (auth.mode === "password")
       execFileSync(cydo, ["passwd"], { cwd: workDir, env, input: `${auth.password}\n` });
@@ -436,6 +443,10 @@ export const test = base.extend<TestFixtures>({
           return proc.pid!;
         },
         wsDir: "/tmp/cydo-test-workspace",
+        cwd: workDir,
+        env,
+        executable: cydo,
+        controlSocket,
         restart: async () => {
           await stop(proc);
           proc = await start();

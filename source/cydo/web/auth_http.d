@@ -1,7 +1,7 @@
 /// HTTP password login and session enforcement, including live WebSocket revocation.
 module cydo.web.auth_http;
 
-import core.time : MonoTime, minutes;
+import core.time : MonoTime, minutes, seconds;
 import std.datetime : Clock;
 import std.typecons : Nullable;
 
@@ -12,6 +12,7 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.timing : TimerTask, setInterval;
 import ae.utils.promise.concurrency : threadAsync;
 
+import cydo.auth : randomToken, tokenHash;
 import cydo.auth.credential : PasswordCredential, verifyPassword;
 import cydo.auth.rate_limit : LoginRateLimiter;
 import cydo.auth.sessions : AuthMethod, SessionStore, defaultLifetimeSeconds;
@@ -48,9 +49,17 @@ final class AuthGate
 	private string[2] cookieNames;
 	private string[WebSocketAdapter] sockets;
 	private TimerTask sweepTimer;
+	private MonoTime delegate() linkClock;
+	private struct LoginLink
+	{
+		string next;
+		MonoTime expires;
+	}
+	private LoginLink[string] links;
 
 	this(bool enabled, Persistence* persistence, Nullable!PasswordCredential credential,
-		Verifier verify = null, long delegate() lifetime = null)
+		Verifier verify = null, MonoTime delegate() linkClock = null,
+		long delegate() lifetime = null)
 	{
 		import std.digest : LetterCase, toHexString;
 		import std.digest.sha : sha256Of;
@@ -59,6 +68,7 @@ final class AuthGate
 		this.enabled = enabled;
 		if (!enabled)
 			return;
+		this.linkClock = linkClock is null ? () => MonoTime.currTime() : linkClock;
 		this.verify = verify is null
 			? (string password, PasswordCredential saved) => verifyPassword(password, saved)
 			: verify;
@@ -68,19 +78,43 @@ final class AuthGate
 		this.lifetime = lifetime is null ? () => cast(long) defaultLifetimeSeconds : lifetime;
 		sessions = SessionStore(persistence, () => Clock.currTime(), this.lifetime);
 		limiter = LoginRateLimiter(() => MonoTime.currTime());
-		setCredential(credential);
+		this.credential = credential;
+		sessions.revokeOtherEpochs(epoch);
 	}
 
-	void setCredential(Nullable!PasswordCredential value)
+	bool setCredential(Nullable!PasswordCredential value)
 	{
+		auto previousEpoch = epoch;
 		credential = value;
+		if (epoch == previousEpoch)
+			return false;
 		disconnect(sessions.revokeOtherEpochs(epoch));
+		return true;
+	}
+
+	string issueLink(string next)
+	{
+		auto now = linkClock();
+		sweepLinks(now);
+		auto token = randomToken();
+		links[tokenHash(token)] = LoginLink(next, now + 60.seconds);
+		return token;
+	}
+
+	private void sweepLinks(MonoTime now)
+	{
+		foreach (hash; links.keys)
+			if (links[hash].expires <= now)
+				links.remove(hash);
 	}
 
 	void startSweep()
 	{
 		if (enabled)
-			sweepTimer = setInterval(&sweepSessions, 10.minutes);
+			sweepTimer = setInterval({
+				sweepSessions();
+				sweepLinks(linkClock());
+			}, 10.minutes);
 	}
 
 	void sweepSessions()
@@ -194,7 +228,7 @@ final class AuthGate
 		return response;
 	}
 
-	bool handleRequest(HttpRequest request, HttpServerConnection conn)
+	bool handleRequest(HttpRequest request, HttpServerConnection conn, bool tls)
 	{
 		switch (request.method ~ " " ~ request.path)
 		{
@@ -215,6 +249,9 @@ final class AuthGate
 					conn.sendResponse(authenticate(request, response, true).isNull
 						? loginPage(next, HttpStatusCode.OK) : response);
 				}
+				return true;
+			case "GET /auth/link":
+				conn.sendResponse(redeemLink(request, tls));
 				return true;
 			case "POST /auth/login":
 				login(request, conn);
@@ -253,6 +290,42 @@ final class AuthGate
 			default:
 				return false;
 		}
+	}
+
+	private HttpResponseEx redeemLink(HttpRequest request, bool secure)
+	{
+		string token;
+		try
+			token = request.urlParameters.get("token", "");
+		catch (Exception) {}
+
+		auto hash = tokenHash(token);
+		if (auto link = hash in links)
+		{
+			auto issued = *link;
+			links.remove(hash);
+			if (linkClock() < issued.expires)
+			{
+				auto response = startSession(request, issued.next, AuthMethod.login_link, secure, true);
+				response.headers["Referrer-Policy"] = "no-referrer";
+				return response;
+			}
+		}
+
+		auto response = (new HttpResponseEx).redirect("/auth/login");
+		response.headers["Referrer-Policy"] = "no-referrer";
+		response.headers["Cache-Control"] = "no-store";
+		return response;
+	}
+
+	private HttpResponseEx startSession(HttpRequest request, string next, AuthMethod method, bool secure, bool persistent)
+	{
+		revokeCarried(readCookies(request));
+		auto token = sessions.create(method, epoch, persistent);
+		auto response = (new HttpResponseEx).redirect(next);
+		response.headers["Cache-Control"] = "no-store";
+		response.headers["Set-Cookie"] = cookie(secure, token, persistent ? Nullable!long(lifetime()) : Nullable!long.init);
+		return response;
 	}
 
 	private void login(HttpRequest request, HttpServerConnection conn)
@@ -312,12 +385,7 @@ final class AuthGate
 				return;
 			}
 
-			revokeCarried(readCookies(request));
-			auto token = sessions.create(AuthMethod.password, epoch, persistent);
-			auto response = (new HttpResponseEx).redirect(next);
-			response.headers["Cache-Control"] = "no-store";
-			response.headers["Set-Cookie"] = cookie(secure, token, persistent ? Nullable!long(lifetime()) : Nullable!long.init);
-			conn.sendResponse(response);
+			conn.sendResponse(startSession(request, next, AuthMethod.password, secure, persistent));
 		}, (Exception e) {
 			limiter.finish();
 			if (conn.connected)

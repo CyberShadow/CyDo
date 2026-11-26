@@ -192,23 +192,35 @@ unittest // A Unix listener starts without any extra authentication settings.
 			symlink(defs, "defs");
 			mkdirRecurse(configDir());
 			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
+			auto socketPath = makeStaleControlSocket(root);
 			auto env = startupEnvironment();
 			env["CYDO_LISTEN_SOCKET"] = "http.sock";
 			if (disabled)
 				env["CYDO_AUTH"] = "disabled";
 			enum waitForSocket = `
+				ln "$2" stale-control.sock || exit 1
 				"$1" server 2>&1 &
 				pid=$!
 				trap 'kill "$pid" 2>/dev/null; wait "$pid"' EXIT
-				until [ -S http.sock ]; do
+				until [[ -S "$2" && ! "$2" -ef stale-control.sock ]]; do
 					kill -0 "$pid" 2>/dev/null || exit 1
 					sleep 0.05
 				done
+				"$1" open 2>&1
+				test "$?" -eq 1
 			`;
-			auto result = execute(["timeout", "30", "bash", "-c", waitForSocket, "cydo", cydoCli()],
+			auto result = execute(["timeout", "30", "bash", "-c", waitForSocket, "cydo", cydoCli(), socketPath],
 				env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert(result.output.canFind("No password is set") == !disabled, result.output);
+			enum diagnostic = "CyDo is listening on a unix socket (CYDO_LISTEN_SOCKET), so "
+				~ "`cydo open` cannot know its address. Open CyDo through your reverse proxy and log in "
+				~ "with the password set by `cydo passwd`.";
+			import std.string : splitLines;
+			assert(result.output.splitLines.canFind(diagnostic), result.output);
+			assert(!result.output.canFind("Unknown field") && !result.output.canFind("Exception@"),
+				result.output);
+			assert(!exists(socketPath), "Graceful shutdown must remove the replacement control socket.");
 		});
 }
 
@@ -301,22 +313,191 @@ unittest // Init requires an existing absolute HOME before writing.
 	});
 }
 
-unittest // Passwd stores a verifier for the password read from stdin.
+version (unittest) private string makeStaleControlSocket(string root)
+{
+	import cydo.web.control : prepareControlDirectory;
+	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
+
+	auto directory = prepareControlDirectory();
+	assert(directory == buildPath(root, "runtime", "cydo", "control"));
+	auto path = buildPath(directory, "control.sock");
+	auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+	listener.bind(new UnixAddress(path));
+	listener.listen(1);
+	listener.close();
+	assert(exists(path));
+	return path;
+}
+
+unittest // Open reports a stopped server for both missing and stale control sockets.
+{
+	import cydo.runtime.config.paths : configDir;
+	import std.file : write;
+	import std.string : strip;
+
+	foreach (stale; [false, true])
+		withInitCliFixture("cydo-main-open-cli-no-server", (string root) {
+			mkdirRecurse(configDir());
+			write(configPath(), "workspaces: {}\n");
+			auto path = stale ? makeStaleControlSocket(root)
+				: buildPath(root, "runtime", "cydo", "control", "control.sock");
+			auto result = runCydo(["open"]);
+			assert(result.status == 1 && result.output.strip()
+				== "CyDo server is not running (no control socket at " ~ path ~ ")", result.output);
+		});
+}
+
+unittest // Open creates a missing XDG runtime directory and its CyDo child with mode 0700.
+{
+	import cydo.runtime.config.paths : configDir;
+	import std.conv : octal;
+	import std.file : getAttributes, write;
+	import std.string : strip;
+
+	foreach (mask; ["0002", "0777"])
+		withInitCliFixture("cydo-main-xdg-runtime-missing", (string root) {
+			mkdirRecurse(configDir());
+			write(configPath(), "workspaces: {}\n");
+			auto xdg = environment["XDG_RUNTIME_DIR"];
+			auto runtime = buildPath(xdg, "cydo");
+			auto socketPath = buildPath(runtime, "control", "control.sock");
+			assert(!exists(xdg));
+			auto result = execute(["bash", "-c", "umask \"$2\" && exec \"$1\" open 2>&1",
+				"cydo", cydoCli(), mask]);
+			assert(result.status == 1 && result.output.strip()
+				== "CyDo server is not running (no control socket at " ~ socketPath ~ ")", result.output);
+			assert((getAttributes(xdg) & octal!7777) == octal!700);
+			assert((getAttributes(runtime) & octal!7777) == octal!700);
+		});
+}
+
+unittest // A missing XDG runtime parent is a CLI error and no ancestors are created.
+{
+	import cydo.runtime.config.paths : configDir;
+	import std.file : write;
+	import std.string : strip;
+
+	withInitCliFixture("cydo-main-xdg-runtime-parent-missing", (string root) {
+		mkdirRecurse(configDir());
+		write(configPath(), "workspaces: {}\n");
+		auto parent = buildPath(root, "missing");
+		auto xdg = buildPath(parent, "runtime");
+		environment["XDG_RUNTIME_DIR"] = xdg;
+		auto expected = "XDG_RUNTIME_DIR requires an existing parent directory: "
+			~ parent ~ " (for " ~ xdg ~ ")";
+		auto opened = runCydo(["open"]);
+		assert(opened.status == 1 && opened.output.strip() == expected, opened.output);
+		auto saved = execute(["bash", "-c", "exec \"$1\" passwd <<< 'test password' 2>&1", "cydo", cydoCli()]);
+		assert(saved.status == 1 && saved.output.strip() == expected, saved.output);
+		assert(!exists(parent));
+	});
+}
+
+unittest // Passwd stores a verifier from stdin even with a missing or stale control socket.
 {
 	import cydo.auth.credential : loadCredential, verifyPassword;
 
-	withInitCliFixture("cydo-main-passwd-cli-success", (string root)
-	{
-		enum password = "test password from stdin";
-		auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< \"$2\" 2>&1",
-			"cydo", cydoCli(), password]);
-		assert(result.status == 0, result.output);
+	foreach (stale; [false, true])
+		withInitCliFixture("cydo-main-passwd-cli-success", (string root) {
+			if (stale)
+				makeStaleControlSocket(root);
+			enum password = "test password from stdin";
+			auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< \"$2\" 2>&1",
+				"cydo", cydoCli(), password]);
+			assert(result.status == 0, result.output);
+			assert(result.output.canFind("Password saved. Start the server to apply it."),
+				result.output);
 
-		auto path = buildPath(root, "data-home", "cydo", "password.json");
-		assert(!(cast(string) read(path)).canFind(password));
-		auto credential = loadCredential(path).get;
-		assert(verifyPassword(password, credential));
-	});
+			auto path = buildPath(root, "data-home", "cydo", "password.json");
+			assert(!(cast(string) read(path)).canFind(password));
+			auto credential = loadCredential(path).get;
+			assert(verifyPassword(password, credential));
+		});
+}
+
+unittest // First startup uses private directories under a user-private-group umask.
+{
+	import cydo.runtime.config.paths : configDir;
+	import std.conv : octal;
+	import std.file : getAttributes, symlink, write;
+	import std.path : absolutePath;
+	import std.string : splitLines;
+
+	auto defs = absolutePath(environment.get("CYDO_TEST_DEFS", "defs"));
+	foreach (disabled; [false, true])
+		withInitCliFixture("cydo-main-passwd-live", (string root) {
+			symlink(defs, "defs");
+			mkdirRecurse(configDir());
+			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
+			auto env = startupEnvironment();
+			env["CYDO_LISTEN_SOCKET"] = "http.sock";
+			if (disabled)
+				env["CYDO_AUTH"] = "disabled";
+			auto runtime = buildPath(root, "runtime", "cydo");
+			auto control = buildPath(runtime, "control");
+			enum launch = `
+				set -e
+				umask 0002
+				"$1" server 2>&1 &
+				pid=$!
+				trap 'kill "$pid" 2>/dev/null; wait "$pid"' EXIT
+				until [[ -S "$2" ]]; do
+					kill -0 "$pid" 2>/dev/null || exit 1
+					sleep 0.05
+				done
+				XDG_DATA_HOME="$3" "$1" passwd <<< 'different data dir'
+				"$1" passwd <<< 'test password'
+			`;
+			auto result = execute(["timeout", "30", "bash", "-c", launch, "cydo", cydoCli(),
+				buildPath(control, "control.sock"), buildPath(root, "other-data")], env, Config.newEnv);
+			assert(result.status == 0, result.output);
+			assert((getAttributes(runtime) & octal!7777) == octal!700);
+			assert((getAttributes(control) & octal!7777) == octal!700);
+			auto lines = result.output.splitLines;
+			if (disabled)
+			{
+				enum warning = "Password saved. The server is running with CYDO_AUTH=disabled. "
+					~ "Restart it without CYDO_AUTH=disabled to use the password.";
+				assert(lines.canFind(warning), result.output);
+			}
+			else
+			{
+				assert(lines.canFind("Password saved. The running server's credential is unchanged."),
+					result.output);
+				assert(lines.canFind("Password saved and applied to the running server. "
+					~ "Other sessions were signed out."), result.output);
+			}
+		});
+}
+
+unittest // Open and passwd report unsafe pre-existing directories without a stack trace.
+{
+	import core.sys.posix.sys.stat : chmod;
+	import cydo.runtime.config.paths : configDir;
+	import std.conv : octal;
+	import std.file : getAttributes, write;
+	import std.string : strip, toStringz;
+
+	foreach (unsafeRuntime; [true, false])
+		withInitCliFixture("cydo-main-unsafe-control-directory", (string root) {
+			mkdirRecurse(configDir());
+			write(configPath(), "workspaces: {}\n");
+			auto runtime = buildPath(root, "runtime", "cydo");
+			auto control = buildPath(runtime, "control");
+			mkdirRecurse(control);
+			assert(chmod(runtime.toStringz, unsafeRuntime ? octal!770 : octal!700) == 0);
+			assert(chmod(control.toStringz, octal!750) == 0);
+			auto expected = unsafeRuntime
+				? "CyDo runtime directory must be owned by the current user and not writable by group or others: "
+					~ runtime
+				: "CyDo control directory must be owned by the current user and have mode 0700: " ~ control;
+			auto opened = runCydo(["open"]);
+			assert(opened.status == 1 && opened.output.strip() == expected, opened.output);
+			auto saved = execute(["bash", "-c", "exec \"$1\" passwd <<< 'test password' 2>&1", "cydo", cydoCli()]);
+			assert(saved.status == 1 && saved.output.strip() == expected, saved.output);
+			assert((getAttributes(runtime) & octal!7777) == (unsafeRuntime ? octal!770 : octal!700));
+			assert((getAttributes(control) & octal!7777) == octal!750);
+		});
 }
 
 unittest // Passwd rejects an empty input line without creating a credential.

@@ -40,6 +40,7 @@ import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, me
 import cydo.runtime.storage.disk_usage : DiskScanInput;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
 import cydo.web.client_hub : ClientHub;
+import cydo.web.control : ControlServer, prepareControlDirectory;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
 import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
@@ -225,6 +226,7 @@ class App
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
 
 	private TransportAdapter transport;
+	private ControlServer controlServer;
 	private ClientHub clientHub;
 	private bool[int] pendingHistoryOperations;
 	private TaskData[int] tasks;
@@ -311,7 +313,7 @@ class App
 		{
 			credential = loadCredential();
 			if (credential.isNull)
-				warningf("No password is set. Run cydo passwd on the server, then restart to apply it.");
+				warningf("No password is set. Run cydo passwd on the server, or open CyDo with cydo open.");
 		}
 		else
 			setNotice("auth_disabled", Nullable!Notice(Notice(NoticeLevel.warning,
@@ -357,8 +359,8 @@ class App
 					if (workflowTools !is null) workflowTools.onTaskTerminal(tid);
 				},
 			);
-			import cydo.runtime.launch.sandbox : runtimeDir;
-			createPidFile("cydo.pid", runtimeDir());
+			import std.path : dirName;
+			createPidFile("cydo.pid", dirName(prepareControlDirectory()));
 		}
 		auto auth = new AuthGate(authEnabled, &persistence, credential,
 			lifetime: () => config.auth.lifetimeSeconds());
@@ -1036,6 +1038,7 @@ class App
 		auto server = transport.server;
 
 		auto listenSocket = serverEnv.listenSocket;
+		ushort boundPort;
 		if (listenSocket)
 		{
 			import std.file : remove;
@@ -1057,11 +1060,12 @@ class App
 			auto listenPort = to!ushort(serverEnv.listenPort is null ? "3940" : serverEnv.listenPort);
 			auto listenAddr = listenAddrEnv == "*" ? null : listenAddrEnv;
 
-			auto port = server.listen(listenPort, listenAddr);
+			boundPort = server.listen(listenPort, listenAddr);
 			auto proto = sslCert ? "https" : "http";
 			auto addrStr = listenAddr ? listenAddr : "*";
-			infof("CyDo server listening on %s://%s:%d", proto, addrStr, port);
+			infof("CyDo server listening on %s://%s:%d", proto, addrStr, boundPort);
 		}
+		controlServer = new ControlServer(auth, listenSocket ? null : listenAddrEnv, boundPort, transport.tls);
 	}
 
 	/// Graceful shutdown: stop all agent sessions and close servers.
@@ -1123,6 +1127,7 @@ class App
 		auto mcpServer = transport is null ? null : transport.mcpServer;
 		if (mcpServer)
 		{
+			controlServer.close();
 			mcpServer.close();
 			// mcpServer.close() only disconnects idle connections; force-close any
 			// remaining active ones (e.g. in-flight MCP tool calls) so the event

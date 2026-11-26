@@ -229,7 +229,8 @@ are set to `false`, CyDo runs the two image tools directly without needing
 Run `nix develop` to get the build dependencies and
 `git config core.hooksPath .githooks` to gate updates of master on the full test suite.
 Use the build steps above for first-run setup. `dub run` starts the backend at
-http://localhost:3940. For frontend hot reload, use `npm --prefix web run dev`.
+http://localhost:3940. Set the sign-in password with `build/cydo passwd`.
+For frontend hot reload, use `npm --prefix web run dev`.
 Regenerate protocol types after changing the shared D definitions in
 `source/cydo/protocol/`. Run the full test suite with `nix flake check`.
 

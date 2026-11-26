@@ -6,7 +6,7 @@ import std.exception : enforce;
 import std.file : exists, isSymlink, readLink;
 import std.format : format;
 import std.logger : warningf;
-import std.path : dirName, expandTilde, isAbsolute, pathSplitter;
+import std.path : buildNormalizedPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
 import std.process : environment, execute;
 import std.string : lastIndexOf, strip;
 
@@ -166,12 +166,18 @@ private:
 /// way the host does, which is what host tools recording canonical paths
 /// (e.g. Git worktree backlinks) rely on.
 ///
-/// Built-in mounts are lowered after the registry: a registry path planned
-/// at the same destination replaces the built-in mount there.
+/// Registry mounts take precedence over built-in host binds at the same
+/// destination. A hidden host directory is masked where a bind would expose
+/// it. An optional prior bind represents a mount already emitted by the
+/// renderer, before any mounts in the plan. Renderer-specific validation
+/// runs on the resolved mounts before the planner applies masks.
 public SandboxMountPlan planMounts(
 	const ref SandboxPaths paths,
-	const PathMode[string] builtinHostMounts,
-	const PlannedSandboxSymlink[] builtinSymlinks)
+	const PathMode[string] builtinMounts,
+	const PlannedSandboxSymlink[] builtinSymlinks,
+	string hiddenHostDirectory = null,
+	PlannedSandboxMount priorBind = PlannedSandboxMount.init,
+	void function(const ref PlannedSandboxMount) validateMount = null)
 {
 	string[string] symlinkTargets;
 	void recordSymlink(PlannedSandboxSymlink symlink)
@@ -222,17 +228,72 @@ public SandboxMountPlan planMounts(
 			origins);
 	}
 
-	foreach (hostPath, mode; builtinHostMounts)
+	foreach (hostPath, mode; builtinMounts)
 	{
-		assert(isHostContent(mode), "built-in sandbox mounts carry host content");
+		assert(isHostContent(mode), "ordinary built-in sandbox mounts carry host content");
 		auto destination = resolvePhysicalPath(hostPath, &recordSymlink);
 		if (destination in destinationIndexes)
 			continue;
 		destinationIndexes[destination] = plan.mounts.length;
-		firstLogicalPaths ~= hostPath;
 		plan.mounts ~= PlannedSandboxMount(destination, destination, mode,
-			[SandboxPathOrigin(SandboxPathOriginKind.builtinDefault, "renderer",
-				hostPath)]);
+			[SandboxPathOrigin(SandboxPathOriginKind.builtinDefault, "renderer", hostPath)]);
+	}
+	if (validateMount !is null)
+		foreach (ref mount; plan.mounts)
+			validateMount(mount);
+
+	if (hiddenHostDirectory.length)
+	{
+		auto hidden = realPath(hiddenHostDirectory);
+		const(PlannedSandboxMount)* coveringMount(string path)
+		{
+			const(PlannedSandboxMount)* covering;
+			foreach (ref mount; plan.mounts)
+				if ((path == mount.destination || isStrictlyInside(path, mount.destination))
+					&& (covering is null || mount.destination.length > covering.destination.length))
+					covering = &mount;
+			return covering;
+		}
+
+		void rejectNestedHostBind(string source)
+		{
+			enforce(!isStrictlyInside(source, hidden),
+				"Cannot bind a path inside the CyDo control directory: " ~ source);
+		}
+		foreach (ref mount; plan.mounts)
+			if (isHostContent(mount.mode))
+				rejectNestedHostBind(mount.source);
+		foreach (location, _; symlinkTargets)
+			rejectNestedHostBind(location);
+
+		string priorMask;
+		if (priorBind.source.length)
+		{
+			rejectNestedHostBind(priorBind.source);
+			if (hidden == priorBind.source || isStrictlyInside(hidden, priorBind.source))
+			{
+				auto aliasPath = buildNormalizedPath(priorBind.destination,
+					relativePath(hidden, priorBind.source));
+				// The renderer emits the prior bind before regular mounts.
+				if (coveringMount(aliasPath) is null)
+					priorMask = aliasPath;
+			}
+		}
+
+		auto covering = coveringMount(hidden);
+		auto maskOrigin = SandboxPathOrigin(SandboxPathOriginKind.builtinDefault,
+			"renderer", hiddenHostDirectory);
+		if (covering !is null && isHostContent(covering.mode))
+		{
+			// Replace an exact bind, or cover the directory exposed by its parent.
+			if (covering.destination == hidden)
+				plan.mounts[destinationIndexes[hidden]] = PlannedSandboxMount(
+					"", hidden, PathMode.empty_dir, [maskOrigin]);
+			else
+				plan.mounts ~= PlannedSandboxMount("", hidden, PathMode.empty_dir, [maskOrigin]);
+		}
+		if (priorMask.length)
+			plan.mounts ~= PlannedSandboxMount("", priorMask, PathMode.empty_dir, [maskOrigin]);
 	}
 
 	foreach (ref mount; plan.mounts)

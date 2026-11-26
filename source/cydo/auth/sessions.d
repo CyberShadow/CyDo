@@ -1,6 +1,6 @@
 module cydo.auth.sessions;
 
-import cydo.auth : randomToken;
+import cydo.auth : randomToken, tokenHash;
 import cydo.domain.storage.persistence : Persistence;
 import std.datetime : SysTime;
 import std.typecons : Nullable;
@@ -15,14 +15,6 @@ struct ValidatedSession
 {
 	string hash;
 	int persistent;
-}
-
-private string tokenHash(string token)
-{
-	import std.digest : LetterCase, toHexString;
-	import std.digest.sha : sha256Of;
-
-	return toHexString!(LetterCase.lower)(sha256Of(token)).idup;
 }
 
 struct SessionStore

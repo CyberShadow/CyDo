@@ -13,12 +13,13 @@ import core.sys.posix.unistd : X_OK, access;
 import ae.sys.file : realPath;
 
 import cydo.runtime.config : PathMode;
+import cydo.web.control : prepareControlDirectory;
 import cydo.runtime.launch.sandbox_materialization : createGitConfigTempFile, createGroupTempFile,
 	createPasswdTempFile, cleanup, emptyFilePath;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,
 	isolatedChildHomeBaseline, resolveNativeHistoryProfile;
-import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxSymlink,
-	SandboxPathOrigin, SandboxPathOriginKind;
+import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, PlannedSandboxSymlink,
+	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath, planMounts;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
@@ -139,6 +140,8 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 	args ~= "--share-net";
 	args ~= "--die-with-parent";
 
+	// A read-only parent mount still permits connecting to Unix sockets.
+	auto controlDir = prepareControlDirectory();
 	if (sandbox.isolate_filesystem)
 	{
 		// Restricted mode: selective bind mounts
@@ -146,14 +149,18 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		// Host content and symlinks the renderer always provides; planned
 		// together with the registry so that every mount lands at its
 		// physical path.
-		PathMode[string] builtinMounts;
 		PlannedSandboxSymlink[] builtinSymlinks;
+		PathMode[string] builtinMounts;
+		PlannedSandboxMount sharedTmpBind;
 
 		// Pseudo-filesystems
 		args ~= ["--dev", "/dev"];
 		args ~= ["--proc", "/proc"];
 		if (sandbox.sharedTmpPath.length > 0)
+		{
 			args ~= ["--bind", sandbox.sharedTmpPath, "/tmp"];
+			sharedTmpBind = PlannedSandboxMount(realPath(sandbox.sharedTmpPath), "/tmp", PathMode.rw);
+		}
 		else
 			args ~= ["--tmpfs", "/tmp"];
 
@@ -202,7 +209,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		if (exists("/sys/fs/cgroup"))
 			builtinMounts["/sys/fs/cgroup"] = PathMode.rw;
 
-		auto plan = planMounts(sandbox.paths, builtinMounts, builtinSymlinks);
+		auto plan = planMounts(sandbox.paths, builtinMounts, builtinSymlinks, controlDir, sharedTmpBind);
 
 		// An empty_dir is populated with child mounts before being made
 		// read-only. An empty_file remains a leaf.
@@ -267,6 +274,8 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		// filesystem access including device nodes, /proc, etc.
 		// bwrap always creates a mount namespace, so this is required.
 		args ~= ["--dev-bind", "/", "/"];
+		auto destination = realPath(controlDir);
+		args ~= ["--tmpfs", destination, "--remount-ro", destination];
 	}
 
 	// Environment
@@ -1687,4 +1696,230 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 		! touch "$1/new"`,
 		"empty-dir-probe", root]);
 	assert(result.status == 0, result.output);
+}
+
+unittest // Bubblewrap hides the control socket even when its parent is mounted.
+{
+	import core.sys.posix.sys.stat : S_IRWXU;
+	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
+	import std.exception : collectException;
+	import std.file : getAttributes, remove, rmdirRecurse, symlink, write;
+	import std.process : execute;
+	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
+	import std.typecons : tuple;
+	import std.uuid : randomUUID;
+
+	// Keep the fixture below the Unix socket path length limit regardless of TMPDIR.
+	auto root = buildPath("/tmp", "c6-" ~ randomUUID().toString()[0 .. 8]);
+	mkdirRecurse(root);
+	auto previousRuntime = environment.get("XDG_RUNTIME_DIR");
+	auto runtimeTarget = buildPath(root, "runtime-target");
+	auto runtimeLink = buildPath(root, "runtime-link");
+	environment["XDG_RUNTIME_DIR"] = runtimeTarget;
+	scope (exit)
+	{
+		if (previousRuntime is null)
+			environment.remove("XDG_RUNTIME_DIR");
+		else
+			environment["XDG_RUNTIME_DIR"] = previousRuntime;
+		rmdirRecurse(root);
+	}
+
+	auto runtime = runtimeDir();
+	auto control = buildPath(runtime, "control");
+	assert(!exists(control));
+	symlink("runtime-target", runtimeLink);
+	auto mcpPath = buildPath(runtime, "mcp.sock");
+	auto controlPath = buildPath(control, "control.sock");
+
+	auto oldPath = environment.get("PATH", "");
+	auto skipBwrap = environment.get("CYDO_TEST_SKIP_BWRAP", "") != "";
+	if (skipBwrap)
+	{
+		write(buildPath(root, "bwrap"), "");
+		environment["PATH"] = root ~ ":" ~ oldPath;
+	}
+	scope (exit) environment["PATH"] = oldPath;
+
+	ResolvedSandbox unrestricted;
+	unrestricted.isolate_processes = true;
+	auto unrestrictedArgs = buildCommandPrefix(unrestricted, "");
+	assert(unrestrictedArgs.canFind(["--dev-bind", "/", "/"]));
+	assert(unrestrictedArgs.canFind(["--tmpfs", control]));
+	assert(unrestrictedArgs.canFind(["--remount-ro", control]));
+	assert((getAttributes(control) & 0x1ff) == S_IRWXU);
+	write(buildPath(runtime, "visible"), "runtime contents");
+
+	auto privateFile = buildPath(control, "private");
+	write(privateFile, "");
+	ResolvedSandbox invalid;
+	invalid.isolate_filesystem = true;
+	invalid.paths.require(privateFile, PathAccess.ro,
+		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, privateFile, "invalid control bind"));
+	auto rejected = collectException(buildCommandPrefix(invalid, ""));
+	assert(rejected !is null && rejected.msg == "Cannot bind a path inside the CyDo control directory: " ~ privateFile);
+
+	foreach (profile; [
+		tuple(runtimeTarget, "", PathMode.ro),
+		tuple(runtimeTarget, runtime, PathMode.ro),
+		tuple(runtimeTarget, runtimeTarget, PathMode.empty_dir),
+		tuple(runtimeLink, root, PathMode.empty_dir),
+		tuple("/tmp/runtime-target", "", PathMode.rw),
+	])
+	{
+		auto sharedTmp = profile[2] == PathMode.rw;
+		auto unrestrictedProfile = profile[1].length == 0 && !sharedTmp;
+		environment["XDG_RUNTIME_DIR"] = sharedTmp ? runtimeTarget : profile[0];
+		auto agentRuntime = buildPath(profile[0], "cydo");
+		auto agentMcp = buildPath(agentRuntime, "mcp.sock");
+		auto agentControl = buildPath(agentRuntime, "control");
+		auto mask = sharedTmp ? agentControl : control;
+		auto masked = profile[2] != PathMode.empty_dir;
+		ResolvedSandbox sandbox;
+		sandbox.isolate_filesystem = !unrestrictedProfile;
+		sandbox.isolate_processes = unrestrictedProfile;
+		auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, profile[1], "socket parent");
+		if (sharedTmp)
+			sandbox.sharedTmpPath = root;
+		else if (!unrestrictedProfile)
+			sandbox.paths.set(profile[1], profile[2], origin);
+		Socket mcp;
+		scope (exit)
+			if (mcp !is null)
+			{
+				mcp.close();
+				remove(mcpPath);
+			}
+		if (!skipBwrap)
+		{
+			mcp = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+			mcp.bind(new UnixAddress(mcpPath));
+			mcp.listen(1);
+			if (profile[2] == PathMode.empty_dir)
+				sandbox.paths.require(agentMcp, PathAccess.ro, origin);
+		}
+		auto args = buildCommandPrefix(sandbox, "");
+		scope (exit) cleanup(sandbox);
+		assert(args.canFind(["--tmpfs", mask]) == masked, profile[0]);
+		assert(args.canFind(["--remount-ro", mask]) == masked, profile[0]);
+		if (sharedTmp)
+			assert(!args.canFind(["--tmpfs", control]));
+		if (skipBwrap)
+			continue;
+
+		// Probe the mount namespace directly. The unit test executable has no sandbox-init subcommand.
+		if (unrestrictedProfile)
+			args = args[0 .. $ - 3];
+
+		auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+		scope (exit) listener.close();
+		listener.bind(new UnixAddress(controlPath));
+		scope (exit) remove(controlPath);
+		listener.listen(1);
+
+		enum probe = `const net = require("node:net");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const [, mcp, control, masked, physicalRuntime] = process.argv;
+if (masked === "true") {
+    assert.deepEqual(fs.readdirSync(control), []);
+    assert.throws(() => fs.writeFileSync(path.join(control, "probe"), ""), { code: "EROFS" });
+} else {
+    assert.throws(() => fs.statSync(control), { code: "ENOENT" });
+}
+if (physicalRuntime) {
+    assert.throws(() => fs.statSync(physicalRuntime), { code: "ENOENT" });
+    assert.equal(fs.readFileSync(path.join(control, "../visible"), "utf8"), "runtime contents");
+}
+net.createConnection(mcp).on("connect", function () {
+    this.destroy();
+    net.createConnection(path.join(control, "control.sock"))
+        .on("connect", () => assert.fail("control socket reachable in the sandbox"))
+        .on("error", error => assert.equal(error.code, "ENOENT"));
+});
+`;
+		auto result = execute(args ~ [realPath(resolveExecutablePath("node", null)), "-e",
+			probe, agentMcp, agentControl, masked ? "true" : "false", sharedTmp ? runtime : ""]);
+		assert(result.status == 0, profile[0] ~ ": " ~ result.output);
+	}
+}
+
+unittest // Helper jails hide the control socket with and without a runtime bind.
+{
+	import cydo.runtime.launch.helper_jail : HelperJail, buildHelperJailCommand;
+	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
+	import std.file : rmdirRecurse, write;
+	import std.process : execute;
+	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
+	import std.uuid : randomUUID;
+
+	if (environment.get("CYDO_TEST_SKIP_BWRAP", "") != "")
+		return;
+
+	// The helper mounts its own /tmp, so put the host fixture outside it.
+	auto root = buildPath("/dev/shm", "cydo-helper-" ~ randomUUID().toString());
+	mkdirRecurse(root);
+	auto previousRuntime = environment.get("XDG_RUNTIME_DIR");
+	environment["XDG_RUNTIME_DIR"] = root;
+	scope (exit)
+	{
+		if (previousRuntime is null)
+			environment.remove("XDG_RUNTIME_DIR");
+		else
+			environment["XDG_RUNTIME_DIR"] = previousRuntime;
+		rmdirRecurse(root);
+	}
+
+	auto runtime = runtimeDir();
+	auto marker = buildPath(runtime, "visible");
+	write(marker, "runtime contents");
+	auto controlSocket = buildPath(prepareControlDirectory(), "control.sock");
+	auto address = new UnixAddress(controlSocket);
+	auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+	scope (exit) listener.close();
+	listener.bind(address);
+	listener.listen(1);
+	auto client = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+	scope (exit) client.close();
+	client.connect(address);
+	listener.accept().close();
+
+	auto node = resolveExecutablePath("node", null);
+	assert(node.length, "node is required for the helper jail probe");
+	node = realPath(node);
+	enum probe = `const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+const [, runtime, visible] = process.argv;
+const control = path.join(runtime, "control");
+if (visible === "true") {
+    assert.equal(fs.readFileSync(path.join(runtime, "visible"), "utf8"), "runtime contents");
+    assert.deepEqual(fs.readdirSync(control), []);
+    assert.throws(() => fs.writeFileSync(path.join(control, "probe"), ""), { code: "EROFS" });
+} else {
+    assert.throws(() => fs.statSync(runtime), { code: "ENOENT" });
+}
+net.createConnection(path.join(control, "control.sock"))
+    .on("connect", function () {
+        this.destroy();
+        assert.fail("control socket reachable in the helper jail");
+    })
+    .on("error", error => assert.equal(error.code, "ENOENT"));
+`;
+
+	foreach (bindRoot; [runtime, root, ""])
+	{
+		auto jail = HelperJail(SandboxPaths.init, 4096);
+		auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+			runtime, "helper runtime bind");
+		if (bindRoot.length)
+			jail.paths.require(bindRoot, PathAccess.ro, origin);
+		jail.paths.require("/nix", PathAccess.ro, origin);
+		auto args = buildHelperJailCommand(jail,
+			[node, "-e", probe, runtime, bindRoot.length == 0 ? "false" : "true"], findBwrap());
+		auto result = execute(args);
+		assert(result.status == 0, bindRoot ~ ": " ~ result.output);
+	}
 }

@@ -21,6 +21,14 @@ string randomToken()
 	return Base64URLNoPadding.encode(bytes[]).idup;
 }
 
+package(cydo) string tokenHash(string token)
+{
+	import std.digest : LetterCase, toHexString;
+	import std.digest.sha : sha256Of;
+
+	return toHexString!(LetterCase.lower)(sha256Of(token)).idup;
+}
+
 unittest // Byte equality requires matching contents and lengths.
 {
 	const ubyte[] bytes = [0x12, 0x34, 0x56];

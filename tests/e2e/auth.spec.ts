@@ -1,4 +1,7 @@
 import type { BrowserContext, Page } from "@playwright/test";
+import { execFileSync, spawnSync } from "child_process";
+import { readFileSync, writeFileSync } from "fs";
+import { join } from "path";
 import { test, expect } from "./fixtures";
 
 const password = "pw-auth-browser";
@@ -24,6 +27,67 @@ async function sessionCookies(context: BrowserContext) {
   return (await context.cookies()).filter(({ name }) =>
     name.startsWith("cydo-session-"),
   );
+}
+
+function changePassword(
+  backend: { executable: string; cwd: string; env: NodeJS.ProcessEnv },
+  value: string,
+) {
+  const { executable, cwd, env } = backend;
+  const output = execFileSync(executable, ["passwd"], {
+    cwd,
+    env,
+    input: value + "\n",
+    encoding: "utf8",
+  });
+  expect(output.trim()).toBe(
+    "Password saved and applied to the running server. Other sessions were signed out.",
+  );
+}
+
+function launcherURL(
+  backend: {
+    executable: string;
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    controlSocket: string;
+    wsDir: string;
+  },
+  next: string,
+) {
+  const { executable, cwd, env, controlSocket, wsDir } = backend;
+  if (spawnSync("sh", ["-c", "command -v chromium"], { env }).status === 0) {
+    // The launcher prefers Chromium's app mode over BROWSER.
+    const reply = execFileSync(
+      "curl",
+      [
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--unix-socket",
+        controlSocket,
+        "--json",
+        JSON.stringify({ next }),
+        "http://localhost/control/login-link",
+      ],
+      { env, encoding: "utf8" },
+    );
+    return JSON.parse(reply).url as string;
+  }
+
+  const browser = join(cwd, "record-browser-url");
+  const output = join(cwd, "browser-url");
+  writeFileSync(
+    browser,
+    '#!/bin/sh\nprintf "%s\\n" "$1" > "$CYDO_TEST_BROWSER_URL"\n',
+    { mode: 0o700 },
+  );
+  // The stub inherits stdout, so the capture pipe closes after it writes the URL.
+  execFileSync(executable, ["open", wsDir], {
+    cwd,
+    env: { ...env, BROWSER: browser, CYDO_TEST_BROWSER_URL: output },
+  });
+  return readFileSync(output, "utf8").trim();
 }
 
 async function canOpenWebSocket(page: Page, url: string) {
@@ -152,9 +216,9 @@ passwordTest(
 );
 
 lockedTest(
-  "locked startup gives setup instructions without a password form",
+  "locked startup allows launcher login and enables password login after passwd",
   claudeOnly,
-  async ({ page, request, baseURL }) => {
+  async ({ page, context, request, baseURL, backend }) => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/auth\/login\?/);
     await expect(page.getByText(/No password is set/)).toBeVisible();
@@ -167,6 +231,20 @@ lockedTest(
     });
     expect(response.status()).toBe(403);
     expect(await response.text()).toContain("No password is set");
+
+    const launcherPage = await context.newPage();
+    await launcherPage.goto(launcherURL(backend, projectPath));
+    await expect(launcherPage).toHaveURL(baseURL + projectPath);
+    await expect(newTask(launcherPage)).toBeVisible();
+    await launcherPage.close();
+    await context.clearCookies();
+
+    changePassword(backend, password);
+    await page.reload();
+    await expect(page.getByLabel("Password")).toBeVisible();
+    await submitPassword(page);
+    await expect(page).toHaveURL(baseURL + "/");
+    await expect(page.getByRole("region", { name: "Signed in" })).toBeVisible();
   },
 );
 
@@ -239,5 +317,50 @@ passwordTest(
     } finally {
       await otherContext.close();
     }
+  },
+);
+
+passwordTest(
+  "changing the password signs out the open app and replaces the login password",
+  claudeOnly,
+  async ({ page, baseURL, backend }) => {
+    const newPassword = "pw-auth-rotated";
+    await page.goto(projectPath);
+    await submitPassword(page);
+    await expect(newTask(page)).toBeVisible();
+
+    await expect(page.getByText("Connecting…", { exact: true })).toBeHidden();
+    changePassword(backend, newPassword);
+    await expect(page.getByText("Signed out", { exact: true })).toBeVisible();
+    await page.getByRole("link", { name: "Log in", exact: true }).click();
+    await submitPassword(page);
+    await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
+    await submitPassword(page, newPassword);
+    await expect(page).toHaveURL(baseURL + projectPath);
+    await expect(newTask(page)).toBeVisible();
+  },
+);
+
+passwordTest(
+  "a launcher login link sets a Strict cookie on redirect and works only once",
+  claudeOnly,
+  async ({ page, context, baseURL, backend }) => {
+    const url = launcherURL(backend, projectPath);
+    const response = await page.goto(url);
+    await expect(page).toHaveURL(baseURL + projectPath);
+    await expect(newTask(page)).toBeVisible();
+    const cookies = await sessionCookies(context);
+    expect(cookies).toEqual([expect.objectContaining({ sameSite: "Strict" })]);
+    const redirectedRequest = response!.request();
+    expect(redirectedRequest.redirectedFrom()?.url()).toBe(url);
+    expect(await redirectedRequest.headerValue("cookie")).toContain(
+      `${cookies[0].name}=${cookies[0].value}`,
+    );
+
+    await context.clearCookies();
+    await page.goto(url);
+    await expect(page).toHaveURL(baseURL + "/auth/login");
+    await expect(page.getByLabel("Password")).toBeVisible();
+    expect(await sessionCookies(context)).toEqual([]);
   },
 );

@@ -235,11 +235,12 @@ static:
 		writeln("Run cydo passwd to set a password for signing in.");
 	}
 
-	@(`Set the password for signing in to CyDo.`)
+	@(`Set the password for signing in to CyDo and apply it to the running server.`)
 	void passwd()
 	{
 		import core.sys.posix.unistd : STDIN_FILENO, isatty;
 		import cydo.auth.credential : hashPassword, saveCredential;
+		import cydo.web.control : CredentialReload, requestCredentialReload;
 		import std.stdio : stdin, writeln;
 
 		char[] password;
@@ -252,7 +253,22 @@ static:
 			password = password[0 .. $ - 1];
 		auto credential = hashPassword(password);
 		saveCredential(credential);
-		writeln("Password saved. Restart the server to apply.");
+		final switch (requestCredentialReload())
+		{
+			case CredentialReload.serverStopped:
+				writeln("Password saved. Start the server to apply it.");
+				break;
+			case CredentialReload.applied:
+				writeln("Password saved and applied to the running server. Other sessions were signed out.");
+				break;
+			case CredentialReload.authDisabled:
+				writeln("Password saved. The server is running with CYDO_AUTH=disabled. "
+					~ "Restart it without CYDO_AUTH=disabled to use the password.");
+				break;
+			case CredentialReload.unchanged:
+				writeln("Password saved. The running server's credential is unchanged.");
+				break;
+		}
 	}
 
 	@(`Start the CyDo backend.`)
@@ -436,7 +452,7 @@ static:
 		runDiscover(root, name, isProjectExpr, recurseWhenExpr, cast(string[]) exclude);
 	}
 
-	@(`Open CyDo in a browser.`)
+	@(`Open CyDo in a browser using a one-time sign-in link from the running server.`)
 	void open(
 		Parameter!(string, "Path to open.") path = null,
 	)
@@ -445,8 +461,9 @@ static:
 		import cydo.workflow.discovery.scanner : discoverProjects;
 		import std.file : getcwd;
 		import cydo.foundation.platform.path : canonicalProjectPath;
-		import std.process : browse, environment, execute, spawnProcess;
-		import std.string : indexOf, replace, strip;
+		import std.process : browse, execute, spawnProcess;
+		import std.string : replace, strip;
+		import cydo.web.control : requestLoginLink;
 
 		auto config = loadConfig();
 
@@ -484,17 +501,6 @@ static:
 			break;
 		}
 
-		// Build URL
-		auto sslCert = environment.get("CYDO_TLS_CERT", null);
-		auto proto = sslCert ? "https" : "http";
-		auto listenAddr = environment.get("CYDO_LISTEN_ADDRESS", "localhost");
-		if (listenAddr == "*") listenAddr = "localhost";
-		auto listenPort = environment.get("CYDO_LISTEN_PORT", "3940");
-
-		string hostPort = listenAddr.indexOf(':') >= 0
-			? "[" ~ listenAddr ~ "]:" ~ listenPort
-			: listenAddr ~ ":" ~ listenPort;
-
 		// Build path portion: /{workspace}/{encoded-project}
 		// Project names use : instead of / in URLs
 		string urlPath = "/";
@@ -505,7 +511,7 @@ static:
 				urlPath ~= projectName.replace("/", ":");
 		}
 
-		auto url = proto ~ "://" ~ hostPort ~ urlPath;
+		auto url = requestLoginLink(urlPath);
 
 		// Try chromium --app mode first, fall back to browse()
 		auto chromiumResult = execute(["which", "chromium"]);
@@ -767,6 +773,9 @@ void dispatch(
 void run(string[] args)
 {
 	import configy.exceptions : ConfigException;
+	import core.stdc.stdlib : exit;
+	import cydo.runtime.launch.sandbox_materialization : RuntimeDirectoryError;
+	import cydo.web.control : ControlError;
 	import dyaml.exception : MarkedYAMLException;
 
 	enum config = () { import std.getopt : config; FunOptConfig c; c.getoptConfig = [config.stopOnFirstNonOption]; return c; }();
@@ -774,6 +783,11 @@ void run(string[] args)
 		funopt!(dispatch, config, usageFun)(args);
 	catch (Exception e)
 	{
+		if (cast(ControlError) e || cast(RuntimeDirectoryError) e)
+		{
+			stderr.writeln(e.msg);
+			exit(1);
+		}
 		if (cast(ConfigException) e || cast(MarkedYAMLException) e)
 			// ae.utils.main reports uncaught exceptions through their message.
 			throw new Exception(yamlConfigDiagnostic(e), e.file, e.line);

@@ -196,6 +196,11 @@ class TransportAdapter
 		infof("MCP socket listening on %s", mcpSocketPath_);
 	}
 
+	@property bool tls() const
+	{
+		return tls_;
+	}
+
 	@property HttpServer server()
 	{
 		return server_;
@@ -267,7 +272,7 @@ class TransportAdapter
 			}
 		}
 
-		if (auth_.handleRequest(request, conn))
+		if (auth_.handleRequest(request, conn, tls_))
 			return;
 
 		const webSocket = request.path == webSocketResource;
@@ -1081,7 +1086,7 @@ unittest
 version (unittest) private HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
-	string extraCookieField = null)
+	string extraCookieField = null, bool tls = false)
 {
 	import std.file : mkdir, rmdirRecurse, write;
 	import std.uuid : randomUUID;
@@ -1116,6 +1121,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 			ready(LiveFileLookupResult(LiveFileLookupStatus.taskNotFound));
 		}, McpCallbacks.init, gate);
 	adapter.startHttpServer(null, null);
+	adapter.tls_ = tls;
 
 	auto socketPath = buildPath(webDistDir, "http.sock");
 	auto server = adapter.server;
@@ -1807,5 +1813,45 @@ unittest // Navigation and status can refresh the persistent cookie after a WebS
 		assert(response.status == (resource == "/" ? HttpStatusCode.OK : HttpStatusCode.NoContent));
 		assert(response.headers.getAll("Set-Cookie") ==
 			[cookie ~ "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"]);
+	}
+}
+
+unittest // Launcher links start sessions while locked, expire, and are consumed once.
+{
+	import core.time : MonoTime;
+
+	auto persistence = Persistence(":memory:");
+	auto now = MonoTime.currTime();
+	auto gate = new AuthGate(true, &persistence, Nullable!PasswordCredential.init, null, () => now);
+
+	auto expired = gate.issueLink("/");
+	now += 60.seconds;
+	auto rejected = requestOverUnixSocket(true, "/auth/link?token=" ~ expired, "localhost",
+		null, "GET", gate);
+	assert(rejected.status == HttpStatusCode.SeeOther);
+	assert(rejected.headers.get("Location", "") == "/auth/login");
+
+	string previousCookie;
+	foreach (tls; [false, true])
+	{
+		enum next = "/local/project?from=launcher";
+		auto token = gate.issueLink(next);
+		auto resource = "/auth/link?token=" ~ token;
+		auto redeemed = requestOverUnixSocket(true, resource, "localhost", null, "GET",
+			gate, previousCookie, null, null, null, tls);
+		assert(redeemed.headers.get("Location", "") == next);
+		assert(redeemed.headers.get("Referrer-Policy", "") == "no-referrer");
+		assert(redeemed.headers.get("Cache-Control", "") == "no-store");
+		auto cookie = sessionCookie(redeemed, tls, true);
+		assert(requestOverUnixSocket(true, "/auth/status", "localhost", null, "GET", gate, cookie)
+			.status == HttpStatusCode.NoContent);
+		if (previousCookie.length)
+			assert(requestOverUnixSocket(true, "/auth/status", "localhost", null, "GET", gate, previousCookie)
+				.status == HttpStatusCode.Unauthorized);
+		previousCookie = cookie;
+		auto replayed = requestOverUnixSocket(true, resource, "localhost", null, "GET", gate);
+		assert(replayed.status == HttpStatusCode.SeeOther);
+		assert(replayed.headers.get("Location", "") == "/auth/login");
+		assert(replayed.headers.getAll("Set-Cookie").length == 0);
 	}
 }
