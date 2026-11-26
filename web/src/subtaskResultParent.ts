@@ -21,7 +21,6 @@ export function subtaskResultParent(
 /** End-of-log summary shown on a finished sub-task, linking back to the task
  * its result is reported to. */
 export interface SubtaskEnd {
-  parentHref: string;
-  parentTitle?: string;
+  parentTid: number;
   failed: boolean;
 }

@@ -929,16 +929,13 @@ button.task-bar-title {
   font-weight: bold;
 }
 
-.subtask-end-link {
+.subtask-end-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
   min-width: 0;
-  overflow-wrap: anywhere;
-  color: var(--accent);
-  text-decoration: none;
-}
-
-.subtask-end-link:hover {
-  text-decoration: underline;
+  white-space: nowrap;
 }
 
 /* Message wrapper (action buttons) */

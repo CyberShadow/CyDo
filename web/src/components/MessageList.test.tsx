@@ -113,6 +113,59 @@ function MessageListWithTaskLinks(props: ComponentProps<typeof MessageList>) {
   return withTaskLinks(<MessageList {...props} />);
 }
 
+describe("MessageList sub-task end footer", () => {
+  it.each([
+    {
+      tasks: new Map([
+        [
+          "42",
+          {
+            ...makeTaskState(42),
+            title: "Review the task-link changes across all message surfaces",
+            isProcessing: true,
+          },
+        ],
+      ]),
+      title: "Review the task-link changes across all message surfaces",
+      status: "Running",
+    },
+    {
+      tasks: new Map<string, TaskState>(),
+      title: "Task #42",
+      status: "",
+    },
+  ])("links back to $title", ({ tasks, title, status }) => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        <MessageList
+          taskTid={43}
+          messages={[]}
+          replacementEvents={new Map()}
+          blocks={new Map()}
+          isProcessing={false}
+          bandStatus=""
+          subtaskEnd={{ parentTid: 42, failed: false }}
+        />,
+        { tasks, getTaskHref: (id) => `/workspace/tasks/${id}` },
+      ),
+    );
+
+    const footer = root.querySelector(
+      '[data-testid="subtask-finished-footer"]',
+    );
+    const parent = footer?.querySelector(
+      'a.task-link-chip[data-testid="subtask-end-parent"]',
+    );
+    expect(parent?.previousSibling?.textContent?.trim()).toBe("Back to");
+    expect(parent?.getAttribute("href")).toBe("/workspace/tasks/42");
+    expect(parent?.querySelector(".task-link-title")?.textContent).toBe(title);
+    expect(parent?.querySelector(".task-link-status")?.textContent ?? "").toBe(
+      status,
+    );
+  });
+});
+
 describe("MessageList history editing", () => {
   it.each([{ edit_message: true }, { edit_raw_event: true }])(
     "gates edit controls independently for %j",

@@ -1,3 +1,4 @@
+import { TaskLink } from "./TaskLink";
 import type { CreatedByLink } from "../createdByLink";
 import { TaskOrigin } from "./TaskOrigin";
 import { partitionTimeline } from "../lib/timeline";
@@ -89,10 +90,14 @@ function SubtaskEndFooter({ end }: { end: SubtaskEnd }) {
       <span class="subtask-end-label">
         {end.failed ? "Sub-task failed" : "Sub-task complete"}
       </span>
-      <a class="subtask-end-link" href={end.parentHref}>
-        ← Back to{" "}
-        {end.parentTitle === undefined ? "parent task" : `“${end.parentTitle}”`}
-      </a>
+      <span class="subtask-end-back">
+        Back to
+        <TaskLink
+          layout="chip"
+          tid={end.parentTid}
+          testId="subtask-end-parent"
+        />
+      </span>
     </div>
   );
 }

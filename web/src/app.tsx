@@ -651,10 +651,7 @@ function AppContent() {
                             resultParentTid === undefined
                               ? undefined
                               : {
-                                  parentHref: getTaskHref(
-                                    String(resultParentTid),
-                                  ),
-                                  parentTitle: getByTid(resultParentTid)?.title,
+                                  parentTid: resultParentTid,
                                   failed: task.status === "failed",
                                 }
                           }
