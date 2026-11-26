@@ -251,7 +251,7 @@ final class AuthGate
 				}
 				return true;
 			case "GET /auth/link":
-				conn.sendResponse(redeemLink(request, tls));
+				conn.sendResponse(redeemLink(request, conn, tls));
 				return true;
 			case "POST /auth/login":
 				login(request, conn);
@@ -262,6 +262,10 @@ final class AuthGate
 				response.setStatus(!enabled || !authenticate(request, response, true).isNull
 					? HttpStatusCode.NoContent : HttpStatusCode.Unauthorized);
 				conn.sendResponse(response);
+				return true;
+			case "GET /auth/sessions":
+			case "POST /auth/sessions/revoke":
+				handleSessions(request, conn);
 				return true;
 			case "POST /auth/logout":
 			case "POST /auth/logout-all":
@@ -292,7 +296,37 @@ final class AuthGate
 		}
 	}
 
-	private HttpResponseEx redeemLink(HttpRequest request, bool secure)
+	private void handleSessions(HttpRequest request, HttpServerConnection conn)
+	{
+		auto response = new HttpResponseEx;
+		response.headers["Cache-Control"] = "no-store";
+		auto current = enabled ? authenticate(request, response) : Nullable!string.init;
+		if (current.isNull)
+		{
+			conn.sendResponse(reject(request, false));
+			return;
+		}
+		if (request.method == "GET")
+		{
+			conn.sendResponse(response.serveJson(sessions.list(epoch, current.get)));
+			return;
+		}
+		string id;
+		try
+			id = request.decodePostData().get("id", "");
+		catch (Exception)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response);
+			return;
+		}
+		auto revoked = sessions.revokeById(id, current.get);
+		disconnect(revoked);
+		response.setStatus(revoked.length ? HttpStatusCode.NoContent : HttpStatusCode.NotFound);
+		conn.sendResponse(response);
+	}
+
+	private HttpResponseEx redeemLink(HttpRequest request, HttpServerConnection conn, bool secure)
 	{
 		string token;
 		try
@@ -306,7 +340,7 @@ final class AuthGate
 			links.remove(hash);
 			if (linkClock() < issued.expires)
 			{
-				auto response = startSession(request, issued.next, AuthMethod.login_link, secure, true);
+				auto response = startSession(request, conn, issued.next, AuthMethod.login_link, secure, true);
 				response.headers["Referrer-Policy"] = "no-referrer";
 				return response;
 			}
@@ -318,10 +352,11 @@ final class AuthGate
 		return response;
 	}
 
-	private HttpResponseEx startSession(HttpRequest request, string next, AuthMethod method, bool secure, bool persistent)
+	private HttpResponseEx startSession(HttpRequest request, HttpServerConnection conn, string next, AuthMethod method, bool secure, bool persistent)
 	{
 		revokeCarried(readCookies(request));
-		auto token = sessions.create(method, epoch, persistent);
+		auto token = sessions.create(method, epoch, persistent,
+			request.headers.get("User-Agent", ""), conn.remoteAddressStr(null));
 		auto response = (new HttpResponseEx).redirect(next);
 		response.headers["Cache-Control"] = "no-store";
 		response.headers["Set-Cookie"] = cookie(secure, token, persistent ? Nullable!long(lifetime()) : Nullable!long.init);
@@ -385,7 +420,7 @@ final class AuthGate
 				return;
 			}
 
-			conn.sendResponse(startSession(request, next, AuthMethod.password, secure, persistent));
+			conn.sendResponse(startSession(request, conn, next, AuthMethod.password, secure, persistent));
 		}, (Exception e) {
 			limiter.finish();
 			if (conn.connected)

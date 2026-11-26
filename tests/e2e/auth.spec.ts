@@ -364,3 +364,51 @@ passwordTest(
     expect(await sessionCookies(context)).toEqual([]);
   },
 );
+
+passwordTest(
+  "Sessions revokes another browser while keeping this device signed in",
+  claudeOnly,
+  async ({ page, context, browser, baseURL }) => {
+    const otherContext = await browser.newContext({ baseURL });
+    try {
+      await page.goto(projectPath);
+      await expect(page.getByLabel("Keep me signed in")).not.toBeChecked();
+      await submitPassword(page);
+      await expect(newTask(page)).toBeVisible();
+      const cookies = await sessionCookies(context);
+      expect(cookies).toHaveLength(1);
+      expect(cookies[0].expires).toBe(-1);
+
+      const otherPage = await otherContext.newPage();
+      await otherPage.goto(projectPath);
+      await otherPage.getByLabel("Keep me signed in").check();
+      await submitPassword(otherPage);
+      await expect(newTask(otherPage)).toBeVisible();
+      await expect(
+        otherPage.getByText("Connecting…", { exact: true }),
+      ).toBeHidden();
+      const otherCookies = await sessionCookies(otherContext);
+      expect(otherCookies).toHaveLength(1);
+      expect(otherCookies[0].expires).toBeGreaterThan(Date.now() / 1000);
+
+      const account = page.getByRole("region", { name: "Signed in" });
+      await account.getByRole("button", { name: "Sessions" }).click();
+      const sessions = page.getByRole("dialog", { name: "Sessions" });
+      await expect(
+        sessions.getByText("This device", { exact: true }),
+      ).toBeVisible();
+      const revoke = sessions.getByRole("button", { name: "Revoke" });
+      await revoke.click();
+      await expect(revoke).toHaveCount(0);
+      await expect(
+        otherPage.getByText("Signed out", { exact: true }),
+      ).toBeVisible();
+
+      await page.reload();
+      await expect(page).toHaveURL(baseURL + projectPath);
+      await expect(newTask(page)).toBeVisible();
+    } finally {
+      await otherContext.close();
+    }
+  },
+);

@@ -4166,6 +4166,98 @@ pre.extra-field-value {
   color: var(--accent);
 }
 
+.auth-sessions-overlay {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 201;
+}
+
+.auth-sessions {
+  width: 34rem;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  padding: 16px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.auth-sessions > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-sessions h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.auth-sessions ul {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.auth-sessions li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+
+.auth-session-device {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.auth-session-device span {
+  color: var(--accent);
+  font-size: 0.75rem;
+}
+
+.auth-session-details {
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+  font-size: 0.8rem;
+}
+
+.auth-sessions button {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.auth-sessions button:focus {
+  outline: 1px solid currentColor;
+  outline-offset: 2px;
+}
+
+.auth-sessions button:hover:enabled {
+  background: var(--bg-tertiary);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.auth-session-revoke {
+  align-self: start;
+}
+
 .sidebar-search-btn {
   width: 28px;
   height: 28px;

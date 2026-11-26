@@ -17,6 +17,18 @@ struct ValidatedSession
 	int persistent;
 }
 
+struct SessionInfo
+{
+	string id;
+	string user_agent;
+	string peer_address;
+	long created_at;
+	long last_seen_at;
+	string auth_method;
+	int persistent;
+	int current;
+}
+
 struct SessionStore
 {
 	alias Clock = SysTime delegate();
@@ -32,16 +44,17 @@ struct SessionStore
 		this.lifetime = lifetime is null ? () => cast(long) defaultLifetimeSeconds : lifetime;
 	}
 
-	string create(AuthMethod method, string epoch, bool persistent = true)
+	string create(AuthMethod method, string epoch, bool persistent = true,
+		string userAgent = "", string peerAddress = "")
 	{
 		import std.conv : to;
 
 		auto token = randomToken();
 		auto now = clock().toUnixTime();
 		persistence.db.stmt!("INSERT INTO auth_sessions "
-			~ "(token_hash, credential_epoch, auth_method, created_at, last_seen_at, persistent) "
-			~ "VALUES (?, COALESCE(?, ''), ?, ?, ?, ?)")
-			.exec(tokenHash(token), epoch, method.to!string, now, now, persistent);
+			~ "(id, token_hash, credential_epoch, auth_method, created_at, last_seen_at, persistent, user_agent, peer_address) "
+			~ "VALUES (lower(hex(randomblob(16))), ?, COALESCE(?, ''), ?, ?, ?, ?, COALESCE(?, ''), COALESCE(?, ''))")
+			.exec(tokenHash(token), epoch, method.to!string, now, now, persistent, userAgent, peerAddress);
 		return token;
 	}
 
@@ -73,6 +86,29 @@ struct SessionStore
 		string[] hashes;
 		foreach (string hash; persistence.db.stmt!(
 			"DELETE FROM auth_sessions WHERE token_hash = ? RETURNING token_hash").iterate(tokenHash(token)))
+			hashes ~= hash;
+		return hashes;
+	}
+
+	SessionInfo[] list(string currentEpoch, string currentHash)
+	{
+		SessionInfo[] result;
+		foreach (string id, string userAgent, string peerAddress, long createdAt, long lastSeenAt,
+			string authMethod, int persistent, int current; persistence.db.stmt!(
+			"SELECT id, user_agent, peer_address, created_at, last_seen_at, auth_method, persistent, token_hash = ? "
+			~ "FROM auth_sessions WHERE credential_epoch = COALESCE(?, '') AND last_seen_at > ? "
+			~ "ORDER BY token_hash = ? DESC, last_seen_at DESC, id")
+			.iterate(currentHash, currentEpoch, clock().toUnixTime() - lifetime(), currentHash))
+			result ~= SessionInfo(id, userAgent, peerAddress, createdAt, lastSeenAt, authMethod, persistent, current);
+		return result;
+	}
+
+	string[] revokeById(string id, string currentHash)
+	{
+		string[] hashes;
+		foreach (string hash; persistence.db.stmt!(
+			"DELETE FROM auth_sessions WHERE id = ? AND token_hash != ? RETURNING token_hash")
+			.iterate(id, currentHash))
 			hashes ~= hash;
 		return hashes;
 	}
@@ -235,4 +271,34 @@ unittest // Revocation reports the hashes it removed and leaves other sessions u
 	assert(store.validate(current, "b").isNull);
 	assert(store.validate(link, "b").isNull);
 	assert(store.revokeAll().length == 0);
+}
+
+unittest // The list includes only live sessions from the current epoch and identifies this device.
+{
+	import core.time : days, hours;
+
+	auto now = SysTime.fromUnixTime(1_700_000_000);
+	auto persistence = Persistence(":memory:");
+	auto store = SessionStore(&persistence, () => now);
+	store.create(AuthMethod.password, "current");
+	now += 7.days;
+	store.create(AuthMethod.password, "old");
+	auto current = store.create(AuthMethod.password, "current", false, "Browser A", "192.0.2.1");
+	auto currentHash = store.validate(current, "current").get.hash;
+	auto created = now.toUnixTime();
+	now += 2.hours;
+	assert(store.touch(currentHash));
+	auto other = store.create(AuthMethod.login_link, "current", true, "Browser B", "192.0.2.2");
+	auto otherHash = store.validate(other, "current").get.hash;
+	auto seen = now.toUnixTime();
+
+	auto sessions = store.list("current", currentHash);
+	assert(sessions.length == 2);
+	auto currentId = sessions[0].id;
+	auto otherId = sessions[1].id;
+	assert(currentId.length && otherId.length && currentId != otherId);
+	foreach (id; [currentId, otherId])
+		assert(id != currentHash && id != otherHash && id != current && id != other);
+	assert(sessions[0] == SessionInfo(currentId, "Browser A", "192.0.2.1", created, seen, "password", 0, 1));
+	assert(sessions[1] == SessionInfo(otherId, "Browser B", "192.0.2.2", seen, seen, "login_link", 1, 0));
 }

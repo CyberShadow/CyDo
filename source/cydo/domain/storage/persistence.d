@@ -193,6 +193,12 @@ struct Persistence
 			"created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL);",
 			// Migration 28: preserve existing persistent cookies.
 			"ALTER TABLE auth_sessions ADD COLUMN persistent INTEGER NOT NULL DEFAULT 1;",
+			// Migration 29: identifying information for the sessions view.
+			"ALTER TABLE auth_sessions ADD COLUMN id TEXT NOT NULL DEFAULT '';" ~
+			"ALTER TABLE auth_sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';" ~
+			"ALTER TABLE auth_sessions ADD COLUMN peer_address TEXT NOT NULL DEFAULT '';" ~
+			"UPDATE auth_sessions SET id = lower(hex(randomblob(16)));" ~
+			"CREATE UNIQUE INDEX auth_sessions_id ON auth_sessions(id);",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -703,7 +709,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 29);
+	assert(userVersion == 30);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -811,7 +817,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 29);
+	assert(userVersion == 30);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -844,7 +850,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 29);
+	assert(userVersion == 30);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
 }
@@ -940,7 +946,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 29);
+	assert(userVersion == 30);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1020,26 +1026,52 @@ unittest
 	assert(row.createdAt != 0 && row.lastActive == row.createdAt);
 }
 
-unittest // Existing sessions used persistent cookies before the flag became configurable.
+unittest // Legacy auth sessions keep their cookies and receive distinct public IDs.
 {
 	import std.file : remove, tempDir;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-auth-migration-" ~ randomUUID().toString() ~ ".sqlite");
-	scope (exit) remove(path);
+	// Migration indices start at zero, so version 28 has already applied migration 27.
+	foreach (versionNumber; [28, 29])
 	{
-		auto legacy = Database(path);
-		legacy.db.exec("CREATE TABLE auth_sessions ("
-			~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
-			~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
-			~ "created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL);");
-		legacy.db.exec("INSERT INTO auth_sessions VALUES ('legacy', 'epoch', 'password', 100, 200);");
-		legacy.db.exec("PRAGMA user_version = 28;");
+		auto path = buildPath(tempDir(), "cydo-auth-migration-" ~ randomUUID().toString() ~ ".sqlite");
+		scope (exit) remove(path);
+		{
+			auto legacy = Database(path);
+			legacy.db.exec("CREATE TABLE auth_sessions ("
+				~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
+				~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
+				~ "created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL);");
+			legacy.db.exec("INSERT INTO auth_sessions VALUES "
+				~ "('legacy-a', 'epoch', 'password', 100, 200), ('legacy-b', 'epoch', 'login_link', 300, 400);");
+			if (versionNumber == 29)
+			{
+				legacy.db.exec("ALTER TABLE auth_sessions ADD COLUMN persistent INTEGER NOT NULL DEFAULT 1;");
+				legacy.db.exec("UPDATE auth_sessions SET persistent = 0 WHERE token_hash = 'legacy-a';");
+			}
+			legacy.db.exec(versionNumber == 28 ? "PRAGMA user_version = 28;" : "PRAGMA user_version = 29;");
+		}
+
+		auto migrated = Persistence(path);
+		struct Row
+		{
+			string hash, epoch, method;
+			long created, seen;
+			int persistent;
+			string id, agent, peer;
+		}
+		Row[] rows;
+		foreach (string hash, string epoch, string method, long created, long seen, int persistent,
+			string id, string agent, string peer; migrated.db.stmt!("SELECT token_hash, credential_epoch, auth_method, "
+			~ "created_at, last_seen_at, persistent, id, user_agent, peer_address "
+			~ "FROM auth_sessions ORDER BY token_hash").iterate())
+			rows ~= Row(hash, epoch, method, created, seen, persistent, id, agent, peer);
+		assert(rows.length == 2);
+		auto firstId = rows[0].id;
+		auto secondId = rows[1].id;
+		assert(firstId.length && secondId.length && firstId != secondId);
+		assert(rows[0] == Row("legacy-a", "epoch", "password", 100, 200, versionNumber == 28 ? 1 : 0, firstId, "", ""));
+		assert(rows[1] == Row("legacy-b", "epoch", "login_link", 300, 400, 1, secondId, "", ""));
 	}
-	auto migrated = Persistence(path);
-	int[] flags;
-	foreach (int persistent; migrated.db.stmt!"SELECT persistent FROM auth_sessions".iterate())
-		flags ~= persistent;
-	assert(flags == [1]);
 }

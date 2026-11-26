@@ -1855,3 +1855,38 @@ unittest // Launcher links start sessions while locked, expire, and are consumed
 		assert(replayed.headers.getAll("Set-Cookie").length == 0);
 	}
 }
+
+unittest // The sessions endpoints require authentication and can revoke only another session.
+{
+	import std.algorithm : canFind;
+	import std.json : parseJSON;
+	import std.string : indexOf;
+	import cydo.auth : tokenHash;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	assert(auth.get("/auth/sessions").status == HttpStatusCode.Unauthorized);
+	assert(auth.post("/auth/sessions/revoke", "id=unknown").status == HttpStatusCode.Unauthorized);
+
+	auto current = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto other = sessionCookie(auth.post("/auth/login", "password=correct&persistent=on"), false, true);
+	auto response = auth.get("/auth/sessions", current);
+	assert(response.status == HttpStatusCode.OK);
+	auto body = responseBody(response);
+	foreach (cookie; [current, other])
+	{
+		auto token = cookie[cookie.indexOf('=') + 1 .. $];
+		assert(!body.canFind(token) && !body.canFind(tokenHash(token)));
+	}
+	auto sessions = parseJSON(body).array;
+	assert(sessions.length == 2);
+	assert(sessions[0]["current"].integer == 1 && sessions[0]["persistent"].integer == 0);
+	assert(sessions[1]["current"].integer == 0 && sessions[1]["persistent"].integer == 1);
+	auto currentId = "id=" ~ sessions[0]["id"].str;
+	auto otherId = "id=" ~ sessions[1]["id"].str;
+	assert(auth.post("/auth/sessions/revoke", currentId, current).status == HttpStatusCode.NotFound);
+	assert(auth.get("/auth/status", current).status == HttpStatusCode.NoContent);
+	assert(auth.post("/auth/sessions/revoke", otherId, current).status == HttpStatusCode.NoContent);
+	assert(auth.get("/auth/status", other).status == HttpStatusCode.Unauthorized);
+	assert(auth.get("/auth/status", current).status == HttpStatusCode.NoContent);
+	assert(parseJSON(responseBody(auth.get("/auth/sessions", current))).array == sessions[0 .. 1]);
+}
