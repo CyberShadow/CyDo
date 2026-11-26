@@ -12,12 +12,16 @@ export type FlowValue = Readonly<{
   projection: SourceProjection;
 }>;
 
-export type FlowSink =
+export type StreamSink =
   | Readonly<{ kind: "file"; path: string; mode: "overwrite" | "append" }>
   | Readonly<{ kind: "program"; language: string; channel: "stdin" | "argv" }>
   | Readonly<{ kind: "discard" }>
   | Readonly<{ kind: "tool-output" }>
   | Readonly<{ kind: "unknown" }>;
+
+export type FlowSink =
+  | StreamSink
+  | Readonly<{ kind: "file-fragment"; path: string }>;
 
 export type FlowSource = Readonly<{
   span: SourceSpan;
@@ -40,23 +44,26 @@ export function resolveFlowLanguage(sinks: readonly FlowSink[]): Readonly<{
 }> {
   const languages = new Set<string>();
   const paths = new Set<string>();
-  let hasProgram = false;
+  let onlyFileDocuments = true;
   for (const sink of sinks) {
     if (sink.kind === "program") {
       languages.add(sink.language);
-      hasProgram = true;
-    } else if (sink.kind === "file") {
+      onlyFileDocuments = false;
+    } else if (sink.kind === "file" || sink.kind === "file-fragment") {
+      if (sink.kind === "file-fragment") onlyFileDocuments = false;
       const language = langFromPath(sink.path);
       if (language !== null) {
         languages.add(language);
-        paths.add(sink.path);
+        if (sink.kind === "file") paths.add(sink.path);
       }
     }
   }
   return {
     language: languages.size === 1 ? [...languages][0]! : "text",
     document:
-      !hasProgram && paths.size === 1 ? { filePath: [...paths][0]! } : null,
+      onlyFileDocuments && paths.size === 1
+        ? { filePath: [...paths][0]! }
+        : null,
   };
 }
 
@@ -131,9 +138,15 @@ function buildSegments(
   for (const candidate of candidates) {
     if (candidate.span.start < cursor || candidate.span.end > source.length)
       throw new Error("source-tree candidate span invariant");
+    const { language, document } = resolveFlowLanguage(candidate.sinks);
+    if (
+      candidate.layout === "inline" &&
+      candidate.child === null &&
+      language === "text"
+    )
+      continue;
     const before = textSegment(cursor, candidate.span.start);
     if (before) segments.push(before);
-    const { language, document } = resolveFlowLanguage(candidate.sinks);
     const content =
       candidate.child === null
         ? plainNode(language, candidate.value.text)

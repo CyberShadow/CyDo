@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildFlowSourceTree,
+  isFileWriteFlow,
   resolveFlowLanguage,
   type FlowSink,
   type FlowSource,
@@ -12,6 +13,10 @@ function file(
   mode: "overwrite" | "append" = "overwrite",
 ): FlowSink {
   return { kind: "file", path, mode };
+}
+
+function fragment(path: string): FlowSink {
+  return { kind: "file-fragment", path };
 }
 
 describe("resolveFlowLanguage", () => {
@@ -69,11 +74,48 @@ describe("resolveFlowLanguage", () => {
       ],
       language: "python",
     },
+    {
+      name: "a typed fragment",
+      sinks: [fragment("a.md")],
+      language: "markdown",
+    },
+    {
+      name: "a file and a fragment for the same path",
+      sinks: [file("x.svg"), fragment("x.svg")],
+      language: "xml",
+    },
+    {
+      name: "fragments with the same language",
+      sinks: [fragment("a.md"), fragment("b.md")],
+      language: "markdown",
+    },
+    {
+      name: "fragments with conflicting languages",
+      sinks: [fragment("a.md"), fragment("b.py")],
+      language: "text",
+    },
+    {
+      name: "an untyped fragment",
+      sinks: [fragment("notes")],
+      language: "text",
+    },
   ])("resolves $name", ({ sinks, language, filePath }) => {
     expect(resolveFlowLanguage(sinks)).toEqual({
       language,
       document: filePath === undefined ? null : { filePath },
     });
+  });
+});
+
+describe("isFileWriteFlow", () => {
+  it.each([
+    { name: "only a fragment", sinks: [fragment("a.md")] },
+    {
+      name: "a file and a fragment",
+      sinks: [file("a.md"), fragment("a.md")],
+    },
+  ])("rejects $name as a whole-file write", ({ sinks }) => {
+    expect(isFileWriteFlow(sinks)).toBe(false);
   });
 });
 
@@ -97,6 +139,51 @@ function literal(start: number, text: string, language: string): FlowSource {
 }
 
 describe("buildFlowSourceTree", () => {
+  it.each([
+    { name: "an untyped fragment", sinks: [fragment("notes")] },
+    {
+      name: "conflicting fragments",
+      sinks: [fragment("a.md"), fragment("b.py")],
+    },
+  ])("keeps an inline source for $name in parent text", ({ sinks }) => {
+    const text = 'body = "hello"';
+    const source = {
+      ...literal(text.indexOf("hello"), "hello", "text"),
+      origin: { language: "python", construct: "string-literal" },
+      sinks: structuredClone(sinks),
+    };
+    const flow = { language: "python", text, sources: [source] };
+
+    expect(buildFlowSourceTree(flow).segments).toEqual([
+      { kind: "text", span: { start: 0, end: text.length } },
+    ]);
+    expect(flow.sources[0]?.sinks).toEqual(sinks);
+  });
+
+  it("embeds the body of a Bash heredoc with an unknown sink as text", () => {
+    const body = "payload";
+    const text = "command <<EOF\n" + body + "\nEOF";
+    const start = text.indexOf(body);
+    const tree = buildFlowSourceTree({
+      language: "bash",
+      text,
+      sources: [
+        {
+          ...literal(start, body, "text"),
+          layout: "block",
+          origin: { language: "bash", construct: "heredoc-body" },
+          sinks: [{ kind: "unknown" }],
+        },
+      ],
+    });
+
+    expect(tree.segments[1]).toMatchObject({
+      kind: "embed",
+      span: { start, end: start + body.length },
+      content: { language: "text", text: body },
+    });
+  });
+
   it("selects the widest source at a shared start and skips later overlaps", () => {
     const tree = buildFlowSourceTree({
       language: "bash",
@@ -197,6 +284,7 @@ describe("buildFlowSourceTree", () => {
   it.each([
     { layout: "block", language: "markdown", presentation: "rich" },
     { layout: "inline", language: "markdown", presentation: "inline" },
+    { layout: "inline", language: "bash", presentation: "inline" },
     { layout: "block", language: "bash", presentation: "inline" },
     { layout: "block", language: "text", presentation: "inline" },
   ] as const)(

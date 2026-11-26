@@ -1,7 +1,7 @@
 import {
   buildFlowSourceTree,
   type FlowDocument,
-  type FlowSink,
+  type StreamSink,
   type FlowSource,
 } from "./contentFlow";
 import {
@@ -26,7 +26,7 @@ const unknownSink = { kind: "unknown" } as const;
 function heredocSinks(
   document: ParsedShellDocument,
   redirect: ParsedShellHeredocRedirect,
-): readonly FlowSink[] {
+): readonly StreamSink[] {
   const owner = document.commands[redirect.ownerId]!;
   if (owner.name.kind !== "literal" || redirect.header.continuation)
     return [unknownSink];

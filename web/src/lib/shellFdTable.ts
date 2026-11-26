@@ -1,4 +1,4 @@
-import type { FlowSink } from "./contentFlow";
+import type { StreamSink } from "./contentFlow";
 import {
   assertValidParsedShellDocument,
   type ParsedShellCommand,
@@ -8,7 +8,7 @@ import {
 } from "./shellParser";
 
 export type ShellFdBinding =
-  | FlowSink
+  | StreamSink
   | { kind: "source"; redirectId: number }
   | { kind: "inherited-stdin" };
 
@@ -67,7 +67,10 @@ function describeRedirect(redirect: ParsedShellRedirect) {
   return { descriptor, fd, path, duplicates, duplicateFd, combined };
 }
 
-export function fileSink(path: string, mode: "overwrite" | "append"): FlowSink {
+export function fileSink(
+  path: string,
+  mode: "overwrite" | "append",
+): StreamSink {
   return path === "/dev/null"
     ? { kind: "discard" }
     : { kind: "file", path, mode };

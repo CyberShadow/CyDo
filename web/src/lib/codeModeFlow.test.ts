@@ -349,7 +349,7 @@ it.each([
   },
 );
 
-it("keeps a const shared by Bash and apply_patch as inline text", async () => {
+it("keeps a const shared by Bash and apply_patch as JavaScript", async () => {
   const cell = bindPatch(quotedPatch) + exec("patch") + "\n" + patchReference;
   const { flow, tree, pieces } = await analyze(cell);
   expect(flow.sources).toMatchObject([
@@ -363,11 +363,9 @@ it("keeps a const shared by Bash and apply_patch as inline text", async () => {
       child: null,
     },
   ]);
-  expect(embeds(tree)).toEqual([[[0], "text", "inline"]]);
-  expect(pieces.map(({ kind, language }) => [kind, language])).toEqual([
-    ["inline", "javascript"],
-    ["inline", "text"],
-    ["inline", "javascript"],
+  expect(embeds(tree)).toEqual([]);
+  expect(pieces).toMatchObject([
+    { kind: "inline", language: "javascript", text: cell },
   ]);
 });
 
