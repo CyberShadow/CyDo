@@ -133,12 +133,32 @@ passwordTest(
   claudeOnly,
   async ({ page, context, baseURL }) => {
     const target = projectPath + "?auth-test=1";
+    await page.emulateMedia({ colorScheme: "dark" });
     await page.goto(target);
     await expect(page).toHaveURL(
       baseURL + "/auth/login?next=" + encodeURIComponent(target),
     );
 
     await expectLoginPwaAssets(page);
+    await expect(
+      page.locator('link[rel="stylesheet"][href="/login.css"]'),
+    ).toHaveCount(1);
+    await expect(page.locator("body")).toHaveCSS(
+      "background-color",
+      "rgb(17, 17, 17)",
+    );
+    await expect(
+      page.getByRole("img", { name: "CyDo", exact: true }),
+    ).toHaveAttribute("src", "/logo-banner.svg");
+    for (const [path, contentType] of [
+      ["/login.css", "text/css"],
+      ["/logo-banner.svg", "image/svg+xml"],
+    ]) {
+      const response = await page.request.get(path);
+      expect(response.status(), path).toBe(200);
+      expect(response.headers()["content-type"], path).toContain(contentType);
+    }
+    await expect(page.locator("script")).toHaveCount(0);
     await submitPassword(page, "wrong-password");
     await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
     expect(await context.cookies()).toEqual([]);

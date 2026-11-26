@@ -1,0 +1,31 @@
+[data-theme="light"],
+.login-page {
+  --bg: #f5f5f5;
+  --bg-secondary: #e8e8e8;
+  --bg-tertiary: #ddd;
+  --text: #1a1a1a;
+  --text-dim: #666;
+  --accent: #555;
+  --accent-dim: #777;
+  --info: #3a6a8a;
+  --warn: #8a6a30;
+  --special: #6a4a8a;
+  --filepath: #3a7a3a;
+  --pattern: #7a6a20;
+  --user-bg: #e0e0e0;
+  --assistant-bg: #ebebeb;
+  --tool-bg: #f0f0f0;
+  --border: #ccc;
+  --processing: #b8860b;
+  --success: hsl(122, 40%, 40%);
+  --error: #d32f2f;
+  --user-border: #888;
+  --assistant-border: #bbb;
+  --heading-color: #111;
+  --overlay-dark: rgba(0, 0, 0, 0.06);
+  --overlay-faint: rgba(0, 0, 0, 0.04);
+  --overlay-light: rgba(0, 0, 0, 0.04);
+  --overlay-light-less: rgba(0, 0, 0, 0.02);
+  --overlay-light-more: rgba(0, 0, 0, 0.07);
+  --scrollbar-hover: #999;
+}

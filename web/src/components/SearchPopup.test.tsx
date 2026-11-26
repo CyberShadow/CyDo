@@ -59,7 +59,7 @@ describe("SearchPopup", () => {
   const searchInput = () =>
     container.querySelector<HTMLInputElement>(".search-input")!;
   const checkbox = () =>
-    container.querySelector<HTMLInputElement>(".search-option-checkbox")!;
+    container.querySelector<HTMLInputElement>(".checkbox")!;
   const resultLinks = () =>
     Array.from(container.querySelectorAll(".search-result-item"), (row) =>
       row.getAttribute("href"),

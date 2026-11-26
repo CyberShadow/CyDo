@@ -216,7 +216,7 @@ export function SearchPopup({
           <label class="search-option" title="Include sub-tasks (Alt+S)">
             <input
               type="checkbox"
-              class="search-option-checkbox"
+              class="checkbox"
               checked={includeSubtasks}
               onChange={() => {
                 toggleIncludeSubtasks();

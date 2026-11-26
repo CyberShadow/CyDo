@@ -1,0 +1,45 @@
+@import "./theme.css";
+@import "./theme-light.css" (prefers-color-scheme: light);
+@import "./controls.css";
+
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+}
+
+main {
+  display: grid;
+  gap: 16px;
+  width: min(24rem, calc(100% - 48px));
+}
+
+h1 {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+
+form {
+  display: grid;
+  gap: 12px;
+}
+
+.keep-signed-in {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.btn {
+  justify-self: start;
+}
+
+[role="alert"] {
+  color: var(--error);
+}

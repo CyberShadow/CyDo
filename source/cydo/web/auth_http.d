@@ -21,7 +21,8 @@ import cydo.web.request_policy : parseOrigin;
 
 package(cydo):
 
-private enum lockedText = "No password is set. Run cydo passwd on the server, or open CyDo with cydo open.";
+private enum lockedText = "No password is set. Run <code class=\"inline-code\">cydo passwd</code> on the server, " ~
+	"or open CyDo with <code class=\"inline-code\">cydo open</code>.";
 
 string sanitizeNext(string next)
 {
@@ -438,16 +439,16 @@ final class AuthGate
 <input type="hidden" name="username" value="cydo" autocomplete="username">
 <input type="hidden" name="next" value="%s">
 <label for="password">Password</label>
-<input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-<label class="keep-signed-in"><input name="persistent" type="checkbox">Keep me signed in</label>
-<button type="submit">Log in</button>
+<input class="text-input" id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+<label class="keep-signed-in"><input class="checkbox" name="persistent" type="checkbox">Keep me signed in</label>
+<button class="btn" type="submit">Log in</button>
 </form>`;
 		auto content = credential.isNull
 			? "<p>" ~ lockedText ~ "</p>"
 			: form.format(encodeEntities(next));
 		auto response = new HttpResponseEx;
 		response.setStatus(status);
-		response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; "
+		response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; "
 			~ "img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 		response.headers["Cache-Control"] = "no-store";
 		response.headers["Referrer-Policy"] = "same-origin";

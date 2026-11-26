@@ -22,6 +22,7 @@ const allowedExportOutputPaths = new Set([
   "favicon.svg",
   "icon-192.png",
   "icon-512.png",
+  "logo-banner.svg",
   "manifest.json",
 ]);
 
@@ -218,6 +219,8 @@ describe("export CDN Vite configuration", () => {
     ).toBe(false);
     const html = readFileSync(join(outDir, "export.html"), "utf8");
     const document = new JSDOM(html).window.document;
+    expect(html).toMatch(/data:image\/svg\+xml,%3csvg[^"]*?logo-gradient/);
+    expect(html).not.toContain("/logo-banner.svg");
     const importMaps = document.querySelectorAll('script[type="importmap"]');
     const moduleScripts = document.querySelectorAll('script[type="module"]');
 

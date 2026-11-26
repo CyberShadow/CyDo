@@ -1333,13 +1333,22 @@ struct ScanStatusMessage
 
 enum NoticeLevel { info, warning, alert }
 
+enum NoticePartKind { text, code }
+
+struct NoticePart
+{
+	NoticePartKind kind;
+	string text;
+}
+
 struct Notice
 {
 	NoticeLevel level;
 	string description;
 	string impact;
-	string action;
+	@JSONOptional string action;
 	string action_kind;
+	@JSONOptional NoticePart[] action_parts;
 }
 
 struct NoticesListMessage

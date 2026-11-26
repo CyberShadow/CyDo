@@ -4,7 +4,7 @@
     "csstools/value-no-unknown-custom-properties": [
       true,
       {
-        "importFrom": ["./src/styles.css"]
+        "importFrom": ["./src/theme.css", "./src/styles.css"]
       }
     ]
   }

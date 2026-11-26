@@ -445,8 +445,9 @@ export interface Notice {
   level: "info" | "warning" | "alert";
   description: string;
   impact: string;
-  action: string;
+  action?: string;
   action_kind?: string;
+  action_parts?: { kind: "text" | "code"; text: string }[];
 }
 export interface NoticesListMessage {
   type: "notices_list";

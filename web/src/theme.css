@@ -1,0 +1,38 @@
+:root {
+  --task-bar-height: 44px;
+  --task-bar-pad-x: 12px;
+  --icon-btn-size: 28px;
+  --bg: #111;
+  --bg-secondary: #191919;
+  --bg-tertiary: #2a2a2a;
+  --text: #e0e0e0;
+  --text-dim: #888;
+  --accent: #aaa;
+  --accent-dim: #888;
+  --info: #88a0b0;
+  --warn: #b09870;
+  --init: #cdb147;
+  --special: #a090b0;
+  --filepath: #8ab080;
+  --pattern: #b0a068;
+  --user-bg: #222;
+  --assistant-bg: #1a1a1a;
+  --tool-bg: #141414;
+  --border: #333;
+  --processing: #f0d050;
+  --success: hsl(122, 40%, 50%);
+  --error: #f44336;
+  --user-border: #aaa;
+  --assistant-border: #444;
+  --heading-color: #fff;
+  --overlay-dark: rgba(0, 0, 0, 0.2);
+  --overlay-faint: rgba(0, 0, 0, 0.15);
+  --overlay-light: rgba(255, 255, 255, 0.05);
+  --overlay-light-less: rgba(255, 255, 255, 0.02);
+  --overlay-light-more: rgba(255, 255, 255, 0.1);
+  --scrollbar-hover: #555;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
+    sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", monospace;
+}

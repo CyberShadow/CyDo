@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="login-page">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,39 +7,11 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<style>
-  :root { color-scheme: light dark; font: 1rem system-ui, sans-serif; }
-  body { display: grid; place-items: center; min-height: 100dvh; margin: 0; }
-  main { width: min(24rem, calc(100vw - 3rem)); }
-  h1 { display: flex; align-items: center; gap: .6rem; }
-  img { width: 2rem; height: 2rem; }
-  form { display: grid; gap: .7rem; }
-  .keep-signed-in { display: flex; align-items: center; gap: .5rem; }
-  input, button { appearance: none; border-radius: 0; font: inherit; }
-  #password, button { padding: .55rem .7rem; }
-  input[type="checkbox"] {
-    width: 1rem;
-    height: 1rem;
-    border: 1px solid currentColor;
-    display: grid;
-    place-items: center;
-  }
-  input[type="checkbox"]:checked::before {
-    content: "";
-    width: .25rem;
-    height: .5rem;
-    border: solid currentColor;
-    border-width: 0 2px 2px 0;
-    transform: translateY(-1px) rotate(45deg);
-  }
-  input:focus-visible, button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-  button { justify-self: start; cursor: pointer; }
-  [role="alert"] { font-weight: 600; }
-</style>
+<link rel="stylesheet" href="/login.css">
 </head>
 <body>
 <main>
-<h1><img src="/favicon.svg" alt="">CyDo</h1>
+<h1><img class="logo-banner" src="/logo-banner.svg" alt="CyDo"></h1>
 %s
 %s
 </main>

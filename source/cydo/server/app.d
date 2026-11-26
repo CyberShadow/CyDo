@@ -316,10 +316,17 @@ class App
 				warningf("No password is set. Run cydo passwd on the server, or open CyDo with cydo open.");
 		}
 		else
-			setNotice("auth_disabled", Nullable!Notice(Notice(NoticeLevel.warning,
-				"Authentication is disabled.",
-				"Any local user or process that can reach the server can view and control all sessions.",
-				"Unset CYDO_AUTH and run cydo passwd to enable authentication.")));
+			setNotice("auth_disabled", Nullable!Notice(Notice(
+				level: NoticeLevel.warning,
+				description: "Authentication is disabled.",
+				impact: "Any local user or process that can reach the server can view and control all sessions.",
+				action_parts: [
+					NoticePart(NoticePartKind.text, "Unset "),
+					NoticePart(NoticePartKind.code, "CYDO_AUTH"),
+					NoticePart(NoticePartKind.text, " and run "),
+					NoticePart(NoticePartKind.code, "cydo passwd"),
+					NoticePart(NoticePartKind.text, " to enable authentication."),
+				])));
 
 		config = loadRuntimeConfig();
 		configureHeicConverter();
@@ -4446,7 +4453,15 @@ class App
 			if (logNotice)
 			{
 				if (newNotice.level == NoticeLevel.alert || newNotice.level == NoticeLevel.warning)
-					warningf("NOTICE [%s]: %s — %s — %s", id, newNotice.description, newNotice.impact, newNotice.action);
+				{
+					import std.algorithm : map;
+					import std.array : join;
+
+					auto action = newNotice.action_parts.length
+						? newNotice.action_parts.map!(part => part.text).join("")
+						: newNotice.action;
+					warningf("NOTICE [%s]: %s — %s — %s", id, newNotice.description, newNotice.impact, action);
+				}
 				else
 					infof("NOTICE [%s]: %s", id, newNotice.description);
 			}

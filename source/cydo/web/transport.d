@@ -123,6 +123,8 @@ class TransportAdapter
 		"icon-512.png",
 		"apple-touch-icon.png",
 		"favicon.svg",
+		"logo-banner.svg",
+		"login.css",
 	];
 
 	private HttpServer server_;
@@ -1509,13 +1511,16 @@ unittest // Overlong project routes still navigate to login or the SPA.
 	assert(responseBody(index) == "<html>CyDo</html>");
 }
 
-unittest // PWA resources are public even while the server is locked.
+unittest // Public PWA and login assets are available without a session, even while locked.
 {
 	foreach (credential; [testPassword(), Nullable!PasswordCredential.init])
 	{
 		auto auth = new AuthHttpFixture(credential, (password, saved) => false);
 		foreach (pub; TransportAdapter.pwaPublicFiles)
 			assert(auth.get("/" ~ pub).status == HttpStatusCode.OK, pub);
+		assert(auth.get("/login.css").status == HttpStatusCode.OK);
+		assert(auth.get("/logo-banner.svg").status == HttpStatusCode.OK);
+		assert(auth.get("/assets/app.js").status == HttpStatusCode.Unauthorized);
 	}
 }
 
@@ -1644,7 +1649,10 @@ unittest // Locked submissions neither invoke verification nor use the peer's lo
 	auto locked = auth.get("/auth/login");
 	assert(locked.status == HttpStatusCode.OK);
 	auto body = responseBody(locked);
-	assert(body.canFind("cydo passwd") && body.canFind("cydo open"));
+	assert(body.canFind(`<code class="inline-code">cydo passwd</code>`));
+	assert(body.canFind(`<code class="inline-code">cydo open</code>`));
+	assert(body.canFind(`href="/login.css"`) && body.canFind(`src="/logo-banner.svg"`));
+	assert(locked.headers.get("Content-Security-Policy", "").canFind("style-src 'self';"));
 	assert(!body.canFind("<form") && !body.canFind(`type="password"`));
 
 	foreach (attempt; 0 .. 20)

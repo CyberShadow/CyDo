@@ -1,77 +1,11 @@
-:root {
-  --task-bar-height: 44px;
-  --task-bar-pad-x: 12px;
-  --icon-btn-size: 28px;
-  --bg: #111;
-  --bg-secondary: #191919;
-  --bg-tertiary: #2a2a2a;
-  --text: #e0e0e0;
-  --text-dim: #888;
-  --accent: #aaa;
-  --accent-dim: #888;
-  --info: #88a0b0;
-  --warn: #b09870;
-  --init: #cdb147;
-  --special: #a090b0;
-  --filepath: #8ab080;
-  --pattern: #b0a068;
-  --user-bg: #222;
-  --assistant-bg: #1a1a1a;
-  --tool-bg: #141414;
-  --border: #333;
-  --processing: #f0d050;
-  --success: hsl(122, 40%, 50%);
-  --error: #f44336;
-  --user-border: #aaa;
-  --assistant-border: #444;
-  --heading-color: #fff;
-  --overlay-dark: rgba(0, 0, 0, 0.2);
-  --overlay-faint: rgba(0, 0, 0, 0.15);
-  --overlay-light: rgba(255, 255, 255, 0.05);
-  --overlay-light-less: rgba(255, 255, 255, 0.02);
-  --overlay-light-more: rgba(255, 255, 255, 0.1);
-  --scrollbar-hover: #555;
-  --font-sans:
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
-    sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", monospace;
-}
+@import "./theme.css";
+@import "./theme-light.css";
+@import "./controls.css";
 
 @property --status-color {
   syntax: "<color>";
   inherits: true;
   initial-value: rgb(255, 200, 40);
-}
-
-[data-theme="light"] {
-  --bg: #f5f5f5;
-  --bg-secondary: #e8e8e8;
-  --bg-tertiary: #ddd;
-  --text: #1a1a1a;
-  --text-dim: #666;
-  --accent: #555;
-  --accent-dim: #777;
-  --info: #3a6a8a;
-  --warn: #8a6a30;
-  --special: #6a4a8a;
-  --filepath: #3a7a3a;
-  --pattern: #7a6a20;
-  --user-bg: #e0e0e0;
-  --assistant-bg: #ebebeb;
-  --tool-bg: #f0f0f0;
-  --border: #ccc;
-  --processing: #b8860b;
-  --success: hsl(122, 40%, 40%);
-  --error: #d32f2f;
-  --user-border: #888;
-  --assistant-border: #bbb;
-  --heading-color: #111;
-  --overlay-dark: rgba(0, 0, 0, 0.06);
-  --overlay-faint: rgba(0, 0, 0, 0.04);
-  --overlay-light: rgba(0, 0, 0, 0.04);
-  --overlay-light-less: rgba(0, 0, 0, 0.02);
-  --overlay-light-more: rgba(0, 0, 0, 0.07);
-  --scrollbar-hover: #999;
 }
 
 [data-theme="light"] .task-type-icon.processing {
@@ -89,23 +23,6 @@
 
 [data-theme="light"] .sidebar-item.asking {
   background: rgba(180, 120, 0, 0.12);
-}
-
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
-
-html,
-body,
-#app {
-  height: 100%;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-sans);
-  font-size: 15px;
-  overscroll-behavior: none;
 }
 
 .app {
@@ -1847,13 +1764,6 @@ button.task-bar-title {
   font-size: 1.1em;
 }
 
-.markdown code {
-  background: var(--overlay-dark);
-  padding: 2px 5px;
-  font-family: var(--font-mono);
-  font-size: 0.9em;
-}
-
 .markdown pre {
   background: var(--overlay-dark);
   padding: 12px;
@@ -2062,27 +1972,6 @@ button.task-bar-title {
   color: var(--accent);
 }
 
-/* Text inputs: the shared look of the composer and form fields. Rules
-   for specific fields follow and only adjust layout and typography. */
-.text-input {
-  width: 100%;
-  padding: 8px 12px;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--border);
-  font-family: inherit;
-  font-size: 14px;
-  outline: none;
-}
-
-.text-input:focus {
-  border-color: var(--accent);
-}
-
-.text-input:disabled {
-  opacity: 0.5;
-}
-
 /* Input box */
 .input-box {
   --composer-btn-h: 36px;
@@ -2146,24 +2035,6 @@ button.task-bar-title {
 
 .input-textarea:placeholder-shown {
   text-overflow: ellipsis;
-}
-
-.btn {
-  padding: 10px 20px;
-  border: 1px solid var(--border);
-  background: var(--bg-tertiary);
-  color: var(--text);
-  font-size: 14px;
-  cursor: pointer;
-}
-
-.btn:hover:not(:disabled) {
-  border-color: var(--accent);
-}
-
-.btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
 }
 
 .input-file {
@@ -3848,11 +3719,6 @@ pre.extra-field-value {
   gap: 12px;
 }
 
-.logo-banner {
-  width: 300px;
-  height: auto;
-}
-
 .workspace-group {
   margin-bottom: 32px;
 }
@@ -4694,48 +4560,7 @@ pre.extra-field-value {
   color: var(--text);
 }
 
-.search-option-checkbox {
-  appearance: none;
-  position: relative;
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  flex-shrink: 0;
-  border: 1px solid var(--text-dim);
-  background: var(--bg-secondary);
-  cursor: pointer;
-  transition:
-    border-color 0.15s,
-    background 0.15s;
-}
-
-.search-option:hover .search-option-checkbox {
-  border-color: var(--text);
-}
-
-.search-option-checkbox:checked {
-  background: var(--accent);
-  border-color: var(--accent);
-}
-
-.search-option-checkbox:checked::after {
-  content: "";
-  position: absolute;
-  left: 4px;
-  top: 1px;
-  width: 3px;
-  height: 7px;
-  border: solid var(--bg);
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg);
-}
-
-.search-option-checkbox:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.search-option:has(.search-option-checkbox:checked) {
+.search-option:has(.checkbox:checked) {
   color: var(--text);
 }
 

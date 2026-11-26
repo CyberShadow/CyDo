@@ -14,6 +14,18 @@ export function NoticeBar({ notices }: Props) {
         <div key={id} class={`notice-item notice-${n.level}`}>
           <strong>{n.description}</strong>
           {n.impact && <span class="notice-impact"> {n.impact}</span>}
+          {n.action_parts && (
+            <span class="notice-action">
+              {" "}
+              {n.action_parts.map((part) =>
+                part.kind === "code" ? (
+                  <code class="inline-code">{part.text}</code>
+                ) : (
+                  part.text
+                ),
+              )}
+            </span>
+          )}
           {n.action &&
             (n.action_kind === "reload" ? (
               <>
