@@ -11,7 +11,7 @@ import std.string : splitLines, strip;
 
 import ae.utils.promise : Promise, resolve;
 
-import cydo.agent.session : AgentSession, SessionSubmissionCancelled, SubmissionOutcome;
+import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.tasks.model : TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
@@ -403,7 +403,7 @@ unittest
 		},
 	));
 	delivery.sendSystemRestartNudge(1, old, true).ignoreResult();
-	old.closeStdin();
+	old.end(EndMode.finishTurn);
 	mapped = replacement;
 	tick();
 	assert(sends == 0 && task.status == TaskStatus.active);

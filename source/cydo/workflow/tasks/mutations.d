@@ -20,7 +20,7 @@ import cydo.agent.contract : Agent, FileRevertPreview, PersistedHistoryBoundary,
 	SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
-import cydo.agent.session : AgentSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.storage.persistence : Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, ErrorMessage,
@@ -84,13 +84,12 @@ struct TaskMutationServiceHost
 	AgentSession delegate(int tid) sessionForTask;
 	AgentSession delegate(int tid) writableSession;
 	bool delegate(int tid) taskAlive;
-	void delegate(int tid) stopTask;
 
 	TaskSessionLaunch delegate(int tid, Agent taskAgent,
 		TaskTypeDef* typeDef) prepareOperationSessionLaunch;
 	TaskTypeDef* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
-	Promise!void delegate(int tid, void delegate() granted) requestTaskDead;
+	Promise!void delegate(int tid, void delegate() granted, EndMode mode) requestTaskDead;
 	Promise!void delegate(int tid, void delegate() granted) waitForTaskExit;
 	Promise!void delegate(int tid, TaskWakeWrite write) wakeSession;
 	Promise!ArchiveState delegate(ArchiveState) delegate(int tid) makeArchiveQueueSF;
@@ -451,7 +450,7 @@ public:
 
 		host_.requestTaskDead(tid, {
 			performUndoExecution(ws, tid, json, boundary, mechanism, access, ProcessLaunch.init);
-		}).except((Exception e) {
+		}, EndMode.cancelTurn).except((Exception e) {
 			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
 		}).ignoreResult();
 	}
@@ -1105,7 +1104,7 @@ private:
 							auto revert = new CodexRevert(ws, tid, kind);
 							host_.requestTaskDead(tid, {
 								revertStoppedCodexThread(revert, access, turnId);
-							}).except(&revert.settle).ignoreResult();
+							}, EndMode.cancelTurn).except(&revert.settle).ignoreResult();
 						}
 					}, &backupFailed);
 				}
@@ -1167,7 +1166,7 @@ private:
 			if (kind_ == CodexRevertKind.live && failure !is null
 				&& host_.sessionForTask(tid) is live_ && live_.alive)
 			{
-				host_.requestTaskDead(tid, null).ignoreResult();
+				host_.requestTaskDead(tid, null, EndMode.cancelTurn).ignoreResult();
 			}
 
 			auto task = host_.getTask(tid);
@@ -1235,8 +1234,7 @@ private:
 		if (auto live = host_.sessionForTask(tid))
 			live.invalidatePendingSubmittedMessages();
 		host_.unsubscribeTaskHistorySubscribers(tid);
-		host_.requestTaskDead(tid, granted).except(failed).ignoreResult();
-		host_.stopTask(tid);
+		host_.requestTaskDead(tid, granted, EndMode.cancelTurn).except(failed).ignoreResult();
 	}
 
 	void stopAndRevertBusyCodexThread(CodexRevert revert, HistoryAccess access, string turnId)
@@ -1394,10 +1392,9 @@ private:
 			{
 				failUndo(e.msg);
 			}
-		}).except((Exception e) {
+		}, EndMode.cancelTurn).except((Exception e) {
 			failUndo(e.msg);
 		}).ignoreResult();
-			host_.stopTask(tid);
 		}
 		catch (Exception e)
 			failUndo(e.msg);
@@ -1833,7 +1830,6 @@ unittest
 	host.sessionForTask = (int) => null;
 	host.taskAlive = (int) => false;
 	host.nativeSessionState = (int) => NativeSessionState.dead;
-	host.stopTask = (int) { sideEffects++; assert(false); };
 	host.resolveTaskHistory = (int) {
 		if (resolution == Resolution.unavailable)
 			return TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -2095,10 +2091,10 @@ unittest
 		bool throwOnRevert;
 
 		override @property bool alive() { return !closed; }
-		override void closeStdin()
+		override void end(EndMode mode)
 		{
 			closed = true;
-			super.closeStdin();
+			super.end(mode);
 		}
 		string[] reverts;
 		Promise!void revert;
@@ -2206,8 +2202,12 @@ unittest
 	bool expectResume, rejectStop;
 	Promise!ProcessState stopped;
 	Promise!void stopFailure;
-	host.requestTaskDead = (int id, void delegate() granted) =>
-		rejectStop ? stopFailure : task.processQueue.requestDead(granted);
+	host.requestTaskDead = (int id, void delegate() granted, EndMode mode) {
+		assert(mode == EndMode.cancelTurn);
+		if (task.undoStopInProgress)
+			effects ~= "cancel";
+		return rejectStop ? stopFailure : task.processQueue.requestDead(granted);
+	};
 	host.wakeSession = (int id, TaskWakeWrite write) =>
 		task.processQueue.requestAlive(() => write(session));
 	host.broadcastTaskUpdate = (int) {
@@ -2220,7 +2220,7 @@ unittest
 	};
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
 	host.generateSuggestions = (int) {};
-	host.stopTask = (int) { effects ~= "stop"; };
+
 	auto privateSession = makeSession();
 	auto owner = new CodexForkSourceOwner(privateSession, access.sessionId);
 	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
@@ -2317,7 +2317,7 @@ unittest
 			if (busy)
 				return stopped;
 			if (alive)
-				session.closeStdin();
+				session.end(EndMode.finishTurn);
 			return resolve(ProcessState.Dead);
 		}, alive ? ProcessState.Alive : ProcessState.Dead);
 
@@ -2333,13 +2333,13 @@ unittest
 				session.closed = true;
 			}
 			else if (outcome == Outcome.closed)
-				session.closeStdin();
+				session.end(EndMode.finishTurn);
 		}
 		else if (busy)
 		{
 			service.stopAndRevertBusyCodexThread(transaction, access, "t2");
 			drainNextTicks();
-			assert(task.undoStopInProgress && effects == ["unsubscribe", "stop"]);
+			assert(task.undoStopInProgress && effects == ["unsubscribe", "cancel"]);
 			if (outcome == Outcome.stopFailure)
 				stopFailure.reject(new Exception("busy stop failed"));
 			else
@@ -2383,7 +2383,7 @@ unittest
 		string[] expected;
 		if (busy)
 		{
-			expected ~= ["unsubscribe", "stop"];
+			expected ~= ["unsubscribe", "cancel"];
 			if (!verified && outcome != Outcome.stopFailure)
 				expected ~= "status";
 		}
@@ -2484,12 +2484,7 @@ unittest
 	assert(revertAgent.sessions.length == 1);
 	host.sessionForTask = &runner.sessionForTask;
 	host.writableSession = &runner.writableSession;
-	int stops;
-	host.stopTask = (int id) {
-		++stops;
-		runner.stopTask(id);
-	};
-	host.requestTaskDead = &runner.requestDead;
+	host.requestTaskDead = (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode);
 	host.waitForTaskExit = &runner.waitForTaskExit;
 	host.wakeSession = &runner.wakeSession;
 	StubCodexSession reverting;
@@ -2509,6 +2504,7 @@ unittest
 	service = new TaskMutationService(host);
 
 	replies = null;
+	__traits(getMember, revertAgent.sessions[0], "startupOutstanding_") = true;
 	auto busyUndo = service.new CodexRevert(MutationReplySocket(reply), tid, Kind.busy);
 	service.stopAndRevertBusyCodexThread(busyUndo, access, "t2");
 	drainNextTicks();
@@ -2630,7 +2626,9 @@ unittest
 	service.handleUndoTaskMsg(reply, undo("before:t2"));
 	assert(ending.reverts.length == 0 && replies.length == 0);
 	assert(task.nativeUndoState == NativeUndoState.backingUp && task.undoStopInProgress);
-	assert(stops == 2 && ending.inputClosed);
+	assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.cancelTurn && !ending.inputClosed);
+	drainNextTicks();
+	assert(ending.inputClosed);
 	shuttingDown = true;
 	drainNextTicksAndDueTimers();
 }
@@ -2662,8 +2660,8 @@ unittest
 		sessionForTask: (int) => session,
 		historyOperationsChanged: (int) {},
 		unsubscribeTaskHistorySubscribers: (int) {},
-		requestTaskDead: (int id, void delegate() granted) => task.processQueue.requestDead(granted),
-		stopTask: (int) => session.stop(),
+		requestTaskDead: (int id, void delegate() granted, EndMode mode) => task.processQueue.requestDead(granted),
+
 	));
 	auto transaction = service.new CodexRevert(MutationReplySocket.init,
 		1, TaskMutationService.CodexRevertKind.busy, null);
@@ -2703,16 +2701,32 @@ unittest
 	{
 		int stops;
 		int closes;
-		void delegate(int) finish;
+		void delegate(int) exitCallback;
+
+		void finish(int status)
+		{
+			if (ending_.begin(EndingCause.exited))
+				ending_.notify("test exit");
+			exitCallback(status);
+		}
 
 		Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[], string, bool,
 			string, MessageSource) { assert(false, "unexpected submission"); }
 		void invalidatePendingSubmittedMessages() {}
 		@property bool supportsImages() const { return false; }
 		void interrupt() {}
-		void sigint() {}
+
 		void stop() { ++stops; }
-		void closeStdin() { ++closes; }
+		EndMode endMode;
+		void end(EndMode mode)
+		{
+			endMode = mode;
+			++closes;
+			if (ending_.begin(EndingCause.requested))
+				ending_.notify("test end");
+		}
+		SessionEnding ending_;
+		@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 		@property bool canStopAfterCloseStdin() const { return false; }
 		void killAfterTimeout(Duration) {}
 		@property void onNativeSessionStarted(void delegate(string)) {}
@@ -2720,7 +2734,7 @@ unittest
 		@property string startupFailure() { return null; }
 		@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 		@property void onStderr(void delegate(string)) {}
-		@property void onExit(void delegate(int) callback) { finish = callback; }
+		@property void onExit(void delegate(int) callback) { exitCallback = callback; }
 		@property void onToolCallsAbandoned(void delegate() callback) {}
 		@property bool toolCallsSurviveStdinClose() { return false; }
 		@property bool inputClosed() { return closes != 0; }
@@ -2826,8 +2840,8 @@ unittest
 			sessionForTask: &runner.sessionForTask,
 			writableSession: &runner.writableSession,
 			taskAlive: &runner.taskAlive,
-			stopTask: &runner.stopTask,
-			requestTaskDead: &runner.requestDead,
+
+			requestTaskDead: (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode),
 			wakeSession: &runner.wakeSession,
 			makeProcessQueueSF: &runner.makeProcessQueueSF,
 			makeArchiveQueueSF: (int) => delegate(ArchiveState goal) => resolve(goal),
@@ -2928,9 +2942,8 @@ unittest
 		else
 		{
 			drainNextTicks();
-			assert(original.stops == 1 && task.undoStopInProgress);
-			if (ordering == Ordering.endBeforeUndo)
-				assert(original.closes == 0);
+			assert(original.stops == 0 && task.undoStopInProgress);
+			assert(original.closes == 1 && original.endMode == EndMode.cancelTurn);
 			assert(agent.sessions.length == 1 && resumes == 0 && target is null);
 			assert(deliveries.length == 0);
 			assert(replies.length == 0 && reloads == 0 && readText(path) == retained ~ removed);

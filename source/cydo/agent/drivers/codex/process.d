@@ -13,9 +13,10 @@ import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection;
 
 import cydo.foundation.version_info : cydoVersion;
+import cydo.agent.session : EndingCause;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
-import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ReadinessQueue, RpcRetirement,
+import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue, RpcRetirement,
 	SandboxInitLaunch, scheduleOwnerExit;
 import cydo.protocol : TranslatedEvent;
 
@@ -95,6 +96,17 @@ class AppServerProcess
 		};
 
 		process.onExit = &confirmedExit;
+		process.onEnding = (ProcessEnding cause, string reason) {
+			final switch (cause)
+			{
+			case ProcessEnding.transportLost:
+				beginRetiring(Retirement.transport, EndingCause.lost, "lost contact with the Codex app-server: " ~ reason);
+				break;
+			case ProcessEnding.reaped:
+				beginRetiring(Retirement.transport, EndingCause.exited, "Codex app-server exited");
+				break;
+			}
+		};
 		sendInitialize();
 	}
 
@@ -157,7 +169,7 @@ class AppServerProcess
 
 	package void confirmedExit(int status)
 	{
-		retire(Retirement.transport);
+		beginRetiring(Retirement.transport, EndingCause.exited, "Codex app-server exited");
 		if (exitQueued_)
 			return;
 		exitQueued_ = true;
@@ -271,20 +283,41 @@ class AppServerProcess
 	void shutdown() { retire(Retirement.shutdown); }
 	void terminate() { retire(Retirement.terminate); }
 
-	private void retire(Retirement cause)
+	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
 	{
 		if (dead)
-			return;
+			return false;
 		state_ = State.retiring;
 		retirement_ = cause;
 		if (onShutdown_)
 			onShutdown_();
-		if (process !is null)
-			process.retire(RpcRetirement.codex);
-		else if (codec is null)
-			confirmedExit(1);
+		foreach (session; allSessions())
+			if (session.beginEnding !is null)
+				session.beginEnding(routeCause, reason);
+		return true;
 	}
 
+	private void retire(Retirement cause, string detail = null)
+	{
+		string reason;
+		switch (cause)
+		{
+			case Retirement.transport: reason = "lost contact with the Codex app-server"; break;
+			case Retirement.startupFailure: reason = "Codex app-server startup failed"; break;
+			default: reason = "shutting down"; break;
+		}
+		if (detail.length)
+			reason ~= ": " ~ detail;
+		auto routeCause = cause == Retirement.startupFailure ? EndingCause.startupFailed : EndingCause.lost;
+		auto started = beginRetiring(cause, routeCause, reason);
+		if (process !is null)
+			process.retire(RpcRetirement.codex);
+		else if (started)
+		{
+			if (codec is null)
+				confirmedExit(1);
+		}
+	}
 	/// Send a JSON-RPC request to the Codex server.
 	package Promise!JsonRpcResponse sendRequest(string method, string params)
 	{
@@ -365,7 +398,7 @@ class AppServerProcess
 	{
 		if (!readiness_.isOpen && readinessError_ is null)
 			readinessError_ = new Exception("JSON-RPC connection closed: " ~ reason);
-		retire(Retirement.transport);
+		retire(Retirement.transport, reason);
 	}
 
 	private void failStartup(Exception error)
@@ -383,7 +416,7 @@ class AppServerProcess
 			return;
 		}
 		readinessError_ = error;
-		retire(Retirement.startupFailure);
+		retire(Retirement.startupFailure, error.msg);
 	}
 
 	private void onLoginCompleted()

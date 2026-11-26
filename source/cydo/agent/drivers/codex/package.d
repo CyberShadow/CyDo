@@ -40,7 +40,7 @@ public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TranslatedEvent;
-import cydo.agent.session : AbortedToolCallCorrection, AgentSession,
+import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, SubmissionHistoryCancelled;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -94,7 +94,7 @@ public:
 				return;
 			try
 			{
-				enforce(session_.alive,
+				enforce(session_.acceptsWork,
 					"Codex fork source owner exited before its route was ready");
 				enforce(session_.currentThreadId == sourceThreadId_,
 					"Codex fork source owner resumed a different thread");
@@ -133,7 +133,7 @@ public:
 			routeReady_.reject(new Exception(
 				"Codex fork source owner closed before its route was ready"));
 		}
-		session_.closeStdin();
+		session_.end(EndMode.finishTurn);
 	}
 
 	@property void onClosed(void delegate() handler)
@@ -274,7 +274,7 @@ class CodexAgent : DriverServedHistoryAgent
 			if (owner !is null)
 				owner.closeStdin();
 			else if (session !is null)
-				session.closeStdin();
+				session.end(EndMode.finishTurn);
 			else
 				server.cancelOperationRouteReservation(routeTid);
 			throw e;
@@ -311,7 +311,7 @@ class CodexAgent : DriverServedHistoryAgent
 		auto configOverride = buildConfigOverride(mcpTid, config);
 
 		server.onReady(() {
-			if (!session.alive)
+			if (!session.acceptsWork)
 				return;
 			void startFreshThread()
 			{
@@ -426,7 +426,7 @@ class CodexAgent : DriverServedHistoryAgent
 		string sourceThreadId, string turnId, HistoryBoundaryKind boundaryKind,
 		ProcessLaunch childLaunch, SessionConfig childConfig)
 	{
-		enforce(forkOwner !is null && forkOwner.alive,
+		enforce(forkOwner !is null && forkOwner.acceptsWork,
 			"Codex native fork requires a live parent session");
 		enforce(forkOwner.currentThreadId == sourceThreadId,
 			"Codex native fork source does not match its parent session");
@@ -489,7 +489,7 @@ class CodexAgent : DriverServedHistoryAgent
 					auto release = server.unsubscribeThread(result.thread.id);
 					try
 					{
-						enforce(forkOwner.alive, "Codex fork parent exited");
+						enforce(forkOwner.acceptsWork, "Codex fork parent exited");
 					}
 					catch (Exception e)
 					{
@@ -1529,7 +1529,7 @@ unittest
 	assert(comparableConfig(freshRequest, 71) == expectedConfig);
 	connection.respond(freshRequest, threadResponse("fresh-thread"));
 	drainNextTicks();
-	fresh.closeStdin();
+	fresh.end(EndMode.finishTurn);
 	JsonRpcResponse unsubscribed;
 	unsubscribed.result = SO.from(["status": "unsubscribed"]);
 	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
@@ -2158,6 +2158,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			(TranslatedEvent ev) {
 				output_.publish(ev);
 			},
+			&beginEnding,
+			() => ending_.begun,
 		);
 	}
 
@@ -2266,7 +2268,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		threadStartError_ = error;
 		// Queued submissions cannot reach the wire after setup fails.
 		rejectQueuedMessages(error);
-		closeStdin();
+		beginEnding(EndingCause.startupFailed, error.msg);
+		closeThread();
 	}
 
 	private void drainPendingMessages()
@@ -2727,6 +2730,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		auto wasAvailable = canRevertThread;
 		alive_ = false;
 		notifyRevertAvailability(wasAvailable);
+		beginEnding(EndingCause.exited, "Codex app-server exited");
 		auto cb = exitHandler_;
 		exitHandler_ = null;
 		if (cb)
@@ -2816,11 +2820,6 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			}).ignoreResult();
 	}
 
-	void sigint()
-	{
-		interrupt();
-	}
-
 	void stop()
 	{
 		if (!alive)
@@ -2831,7 +2830,13 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		server.terminate();
 	}
 
-	void closeStdin()
+	void end(EndMode mode)
+	{
+		beginEnding(EndingCause.requested, "ending Codex session");
+		closeThread();
+	}
+
+	private void closeThread()
 	{
 		if (!alive_ || server.dead)
 			return;
@@ -2845,6 +2850,14 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		finishClose(threadStartError_ is null ? 0 : 1);
 	}
 
+	private SessionEnding ending_;
+	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
+
+	void beginEnding(EndingCause cause, string reason)
+	{
+		if (ending_.begin(cause))
+			ending_.notify(reason);
+	}
 	private void finishClose(int status)
 	{
 		rejectRouteReadiness();
@@ -2855,6 +2868,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		auto wasAvailable = canRevertThread;
 		alive_ = false;
 		notifyRevertAvailability(wasAvailable);
+		assert(ending_.begun);
 		auto cb = exitHandler_;
 		exitHandler_ = null;
 		if (cb)
@@ -2920,7 +2934,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	private @property bool acceptsWork() const { return alive_ && (server is null || !server.dead); }
-	@property bool alive() { return acceptsWork; }
+	@property bool alive() { return alive_; }
 	@property bool inputClosed()
 	{
 		return !alive_ || closing_ || (server !is null && server.inputClosed);
@@ -3211,12 +3225,17 @@ version (unittest) package final class TestCodexConnection : IConnection
 
 	void respond(JsonRpcRequest request, JsonRpcResponse response)
 	{
+		response.id = request.id;
+		receive(toJson(response));
+	}
+
+	void receive(string message)
+	{
 		import ae.utils.array : asBytes;
 
 		assert(readDataHandler !is null,
-			"Codex test connection has no response handler");
-		response.id = request.id;
-		readDataHandler(Data(toJson(response).asBytes));
+			"Codex test connection has no request handler");
+		readDataHandler(Data(message.asBytes));
 	}
 
 	void receiveNotification(string notification)
@@ -4314,7 +4333,7 @@ unittest
 			test.echo();
 			test.reject();
 			if (closeBeforeDrain)
-				test.session.closeStdin();
+				test.session.end(EndMode.cancelTurn);
 			assertThrown!AssertError(drainNextTicks());
 			drainNextTicks();
 		}
@@ -4323,7 +4342,7 @@ unittest
 		invalidStart.echo();
 		invalidStart.connection.respond(invalidStart.request, invalidStart.success(""));
 		if (closeBeforeDrain)
-			invalidStart.session.closeStdin();
+			invalidStart.session.end(EndMode.cancelTurn);
 		assertThrown!AssertError(drainNextTicks());
 		drainNextTicks();
 	}
@@ -4402,7 +4421,7 @@ version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto test = new TestCodexEchoOrder;
-	test.observeTurn(&test.session.closeStdin);
+	test.observeTurn(() { test.session.end(EndMode.finishTurn); });
 	test.submit("B");
 	assert(test.connection.sentMessages.length == 0);
 	test.echo();
@@ -4632,7 +4651,7 @@ unittest // The diagnostic callback can re-enter after the echo match.
 		{
 			test.order ~= "diagnostic";
 			test.tool();
-			test.session.closeStdin();
+			test.session.end(EndMode.cancelTurn);
 		}
 		if (event.translated.canFind(`"item_type":"user_message"`))
 			test.order ~= "echo";
@@ -4940,8 +4959,11 @@ unittest
 		assert(session !is null);
 		string[] startupFailures;
 		int[] exitStatuses;
+		EndingCause[] endings;
+		session.onEnding = (EndingCause cause, string reason) { endings ~= cause; };
 		session.onExit = (int status) {
 			startupFailures ~= session.startupFailure;
+			assert(endings == [EndingCause.startupFailed]);
 			exitStatuses ~= status;
 		};
 		auto setupRequest = connection.takeRequest(expectedMethod);
@@ -5282,7 +5304,7 @@ unittest
 				session.onExit = (int status) { exitStatuses ~= status; };
 				session.onToolCallsAbandoned = () { abandonments++; };
 			}
-			session.closeStdin();
+			session.end(EndMode.finishTurn);
 		}, false);
 	assert(exitStatuses == [0]);
 	assert(abandonments == 0);
@@ -5721,8 +5743,15 @@ unittest
 
 	// The app-server ending mid-request settles it.
 	observe(session.revertThread("turn-2"));
+	int[] exitOrder;
+	session.onEnding = (EndingCause cause, string reason) {
+		assert(cause == EndingCause.exited && reason == "Codex app-server exited");
+		exitOrder ~= 1;
+	};
+	session.onExit = (int status) { exitOrder ~= status + 1; };
 	session.onServerExit(1);
 	drainNextTicks();
+	assert(exitOrder == [1, 2]);
 	assert(outcomes[2] == "Codex app-server exited during a thread request");
 
 	// A rejected transport promise reports the revert failure to its caller
@@ -5811,7 +5840,7 @@ unittest
 	auto closedRevert = connection.takeRequest("thread/revert");
 	auto queued = new TestSubmissionOutcome(session.sendMessage(
 		[ContentBlock("text", "queued during close")], "close-queued"));
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	drainNextTicks();
 	assert(outcomes == ["Codex session closed during a thread request"],
 		"explicit close left a dispatched revert unsettled");
@@ -5838,7 +5867,7 @@ unittest
 
 	foreach (actionIndex, retireAction; [
 		(CodexSession session) { session.stop(); },
-		(CodexSession session) { session.closeStdin(); },
+		(CodexSession session) { session.end(EndMode.finishTurn); },
 		(CodexSession session) { session.invalidatePendingSubmittedMessages(); },
 	])
 	{
@@ -6010,7 +6039,7 @@ unittest
 	auto owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
 	observe(agent.loadHistory("thread", profile, () => owner, delegate const(bool[string])() => null, &noLaunch));
 	auto read = connection.takeRequest("thread/read");
-	owner.closeStdin();
+	owner.end(EndMode.finishTurn);
 	assert(!server.dead, "the read keeps the app-server");
 	connection.respond(read, result(silentThread));
 	drainNextTicks();
@@ -6049,7 +6078,7 @@ unittest
 	connection.respond(connection.takeRequest("thread/read"), result(silentThread));
 	drainNextTicks();
 	connection.takeRequest("thread/turns/list");
-	owner.closeStdin();
+	owner.end(EndMode.finishTurn);
 	assert(!server.dead && outcomes.length == 0);
 	assert(__traits(getMember, server, "operationRouteReservations_").length == 1);
 	connection.disconnect("history EOF", DisconnectType.graceful);
@@ -6284,7 +6313,7 @@ unittest
 			connection.respond(start, refused);
 			break;
 		case Outcome.closed:
-			owner.closeStdin();
+			owner.end(EndMode.finishTurn);
 			break;
 		case Outcome.invalidated:
 			owner.invalidatePendingSubmittedMessages();
@@ -6548,6 +6577,8 @@ unittest
 	auto queued = new TestSubmissionOutcome(session.sendMessage(
 		[ContentBlock("text", "queued during initialize")], "startup-queued"));
 	int[] exits;
+	EndingCause[] endings;
+	session.onEnding = (EndingCause cause, string reason) { endings ~= cause; };
 	session.onExit = (int status) { exits ~= status; };
 	auto operation = agent.openForkSourceOwner(1, "thread", launch, config);
 	string routeFailure;
@@ -6572,6 +6603,7 @@ unittest
 	assert(routeFailure == diagnostic);
 	assert(queued.rejectedCount == 1 && queued.rejectionMessage == diagnostic);
 	assert(server.dead && exits == [1]);
+	assert(endings == [EndingCause.startupFailed]);
 	assert(__traits(getMember, server, "operationRouteReservations_").length == 0);
 	assert(connection.sentMessages.length == 0, "a rejected initialize must not start login or a thread");
 }
@@ -6605,7 +6637,7 @@ unittest
 		auto request = connection.takeRequest(method);
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
-		session.closeStdin();
+		session.end(EndMode.finishTurn);
 		auto submitted = new TestSubmissionOutcome(session.sendMessage(
 			[ContentBlock("text", "after close")], "after-close"));
 		drainNextTicks();
@@ -6794,6 +6826,8 @@ unittest
 			connection.takeRequest("initialize");
 		int[] exits;
 		CodexSessionRouteTarget route;
+		EndingCause[] endings;
+		route.beginEnding = (EndingCause ending, string reason) { endings ~= ending; };
 		route.onServerExit = (int status) { exits ~= status; };
 		server.registerSessionByTid(1, route);
 		auto reservation = server.reserveOperationRouteTid();
@@ -6818,6 +6852,7 @@ unittest
 		drainNextTicksAndDueTimers();
 
 		assert(rejected == ["Codex app-server is not running"] && exits == [expected]);
+		assert(endings == [EndingCause.lost]);
 		assertThrown!Exception(server.registerSessionByTid(2, route));
 		server.cancelOperationRouteReservation(reservation);
 	}
@@ -6980,7 +7015,7 @@ unittest
 		session.onExit = (int status) { exits ~= status; };
 		session.startThread("thread/start", "{}", null, "model", "/work");
 		auto request = connection.takeRequest("thread/start");
-		session.closeStdin();
+		session.end(EndMode.finishTurn);
 		assert(session.closing_ && session.alive && exits.length == 0);
 		if (stopAfterClose)
 			session.stop();
@@ -7066,7 +7101,7 @@ version (unittest) private void checkPooledCodexCloseOnHeldResult(string method,
 	ThreadStartResult started;
 	started.thread.id = "echo-order-operation";
 	operation.onThreadStarted(started, null, "model", "/work", "");
-	test.observeTurn(&test.session.closeStdin);
+	test.observeTurn(() { test.session.end(EndMode.finishTurn); });
 	test.echo();
 	test.submit("B");
 	assert(test.connection.sentMessages.length == 0);
@@ -7185,7 +7220,7 @@ unittest
 		if (closing)
 		{
 			session.startThread("thread/start", "{}", null, "model", "/work");
-			session.closeStdin();
+			session.end(EndMode.finishTurn);
 			assert(startupFailures.length == 0, "Close must await the outstanding startup");
 		}
 
@@ -7221,7 +7256,7 @@ version (linux) unittest
 		server.shutdown();
 		socketManager.loop();
 	}
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	assert(exits == [0]);
 }
 
@@ -7280,4 +7315,164 @@ version (unittest) package(cydo) void deliverCodexUserEchoForTest(CodexSession s
 		~ toJson(text) ~ `}]}}`);
 	params.item.clientId = session.expectedEchoMessages_[0].wireId;
 	session.handleItemStarted(params, null);
+}
+
+@("Ready Codex transport retirement notifies every route before confirmed exit")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto agent = new CodexAgent;
+	string[][2] endings;
+	int[][2] exits;
+
+	void registerRoute(int tid, RouteOwnerKind kind, size_t index, string threadId)
+	{
+		auto session = agent.makeSession(server, tid, SessionConfig.init, kind);
+		ThreadStartResult started;
+		started.thread.id = threadId;
+		session.onThreadStarted(started, null, "model", "/work", "");
+		session.onEnding = (EndingCause cause, string reason) { endings[index] ~= reason; };
+		session.onExit = (int status) { exits[index] ~= status; };
+	}
+	registerRoute(1, RouteOwnerKind.task, 0, "first");
+	registerRoute(server.reserveOperationRouteTid(), RouteOwnerKind.forkOperation, 1, "operation");
+	connection.peerDisconnected("stdout EOF");
+	drainNextTicksAndDueTimers();
+
+	enum reason = "lost contact with the Codex app-server: stdout EOF";
+	assert(server.state == AppServerProcess.State.retiring);
+	assert(endings[0] == [reason] && endings[1] == [reason]);
+	assert(exits[0].length == 0 && exits[1].length == 0);
+
+	server.confirmedExit(42);
+	drainNextTicksAndDueTimers();
+	assert(exits[0] == [42] && exits[1] == [42]);
+	assert(endings[0] == [reason] && endings[1] == [reason]);
+}
+
+@("Codex owner writer loss evicts the pool entry and reap preserves the exit status")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
+	import std.file : exists, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-codex-ending-order-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto previous = signal(SIGPIPE, SIG_IGN);
+	scope (exit) signal(SIGPIPE, previous);
+	foreach (reapFirst; [false, true])
+	{
+		auto agent = new CodexAgent;
+		auto termMarker = buildPath(root, reapFirst ? "reaped-term" : "original-term");
+		auto release = buildPath(root, "release");
+		ProcessLaunch launch;
+		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, root);
+		launch.executablePath = "/unused/codex";
+		launch.wrapperPrefix = ["env", "-u", "CODEX_API_KEY", "sh", "-c", q"SCRIPT
+trap 'touch "$1"; exit 42' TERM
+IFS= read -r initialize || exit 1
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+IFS= read -r ready || exit 2
+if test "$3" = reap; then sleep 1 & exit 23; fi
+exec 0<&-
+echo "stdin closed" >&2
+for tick in $(seq 100); do
+	if test -f "$2"; then exit 23; fi
+	sleep 0.05
+done
+exit 1
+SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer"];
+		auto owner = agent.getOrCreateServer("test", launch);
+		auto session = new CodexSession(owner, 1, SessionConfig.init, "SYSTEM");
+		owner.registerSessionByTid(1, session.asRouteTarget());
+		EndingCause[] endings;
+		int[] exits;
+		session.onStderr = (string line) {
+			assert(line == "stdin closed");
+			owner.sendRequest("detect/writer", "{}").ignoreResult();
+		};
+		session.onEnding = (EndingCause cause, string reason) {
+			endings ~= cause;
+			assert(cause == (reapFirst ? EndingCause.exited : EndingCause.lost));
+			assert(owner.dead && session.alive && session.inputClosed && exits.length == 0);
+			assert(session.canStopAfterCloseStdin && "test" !in agent.serverPool);
+			if (!reapFirst)
+			{
+				auto replacementLaunch = launch;
+				replacementLaunch.wrapperPrefix = launch.wrapperPrefix.dup;
+				replacementLaunch.wrapperPrefix[$ - 3] = buildPath(root, "replacement-term");
+				auto replacement = agent.getOrCreateServer("test", replacementLaunch);
+				assert(replacement !is owner);
+				replacement.shutdown();
+				write(release, "");
+			}
+		};
+		session.onExit = (int status) {
+			assert(endings.length == 1 && !session.alive);
+			exits ~= status;
+		};
+		owner.onReady(() { owner.sendRequest("ready", "{}").ignoreResult(); },
+			(Exception error) { assert(false, error.msg); });
+		socketManager.loop();
+		assert(endings.length == 1 && exits == [23]);
+		assert(!exists(termMarker));
+	}
+}
+
+@("Codex approval RPCs decline a detached thread on a still-ready owner")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto connection = new TestCodexConnection;
+	auto owner = makeTestAppServerProcess(connection);
+	auto agent = new CodexAgent;
+
+	CodexSession attach(int tid, RouteOwnerKind kind, string id)
+	{
+		auto session = agent.makeSession(owner, tid, SessionConfig.init, kind);
+		ThreadStartResult started;
+		started.thread.id = id;
+		session.onThreadStarted(started, null, "model", "/work", "");
+		return session;
+	}
+
+	auto detached = attach(1, RouteOwnerKind.task, "detached");
+	auto live = attach(owner.reserveOperationRouteTid(), RouteOwnerKind.forkOperation, "live");
+	detached.end(EndMode.finishTurn);
+	JsonRpcResponse unsubscribed;
+	unsubscribed.result = SO.from(["status": "unsubscribed"]);
+	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	drainNextTicksAndDueTimers();
+	assert(!detached.alive && live.alive && !owner.dead);
+
+	struct RequestParams
+	{
+		string threadId, turnId, itemId;
+		long startedAtMs;
+	}
+	foreach (method; ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"])
+	foreach (thread, decision; ["detached": "decline", "live": "acceptForSession"])
+	{
+		JsonRpcRequest request;
+		request.id = SO.from(37);
+		request.method = method;
+		request.params = jsonParse!SO(toJson(RequestParams(thread, "turn", "item", 0)));
+		connection.receive(toJson(request));
+		drainNextTicksAndDueTimers();
+		assert(connection.sentMessages.length == 1);
+		auto response = jsonParse!JsonRpcResponse(connection.sentMessages[0]);
+		connection.sentMessages = null;
+		assert(!response.isError);
+		assert(jsonParse!ApprovalDecision(toJson(response.result)).decision == decision);
+	}
 }

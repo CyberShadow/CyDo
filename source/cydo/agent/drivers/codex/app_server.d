@@ -4,6 +4,7 @@ import ae.net.jsonrpc.binding : RPCName, RPCNamedParams;
 import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
+import cydo.agent.session : EndingCause;
 import cydo.agent.drivers.codex.rpc;
 import cydo.protocol : SessionCompactedEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TranslatedEvent;
@@ -20,6 +21,8 @@ package struct CodexSessionRouteTarget
 	void delegate(int) onServerExit;
 	void delegate(string) emitStderr;
 	void delegate(TranslatedEvent) emitTranslatedEvent;
+	void delegate(EndingCause, string) beginEnding;
+	bool delegate() ending;
 
 	@property bool valid() const
 	{
@@ -97,10 +100,10 @@ package interface ICodexServer
 	Promise!void accountLoginCompleted();
 
 	@RPCName("item/commandExecution/requestApproval")
-	Promise!ApprovalDecision commandExecutionApproval(ItemStartedParams params);
+	Promise!ApprovalDecision commandExecutionApproval(ApprovalRequestParams params);
 
 	@RPCName("item/fileChange/requestApproval")
-	Promise!ApprovalDecision fileChangeApproval(ItemStartedParams params);
+	Promise!ApprovalDecision fileChangeApproval(ApprovalRequestParams params);
 
 	@RPCName("item/fileChange/outputDelta")
 	Promise!void itemFileChangeOutputDelta(DeltaParams params);
@@ -464,18 +467,18 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
-	Promise!ApprovalDecision commandExecutionApproval(ItemStartedParams params)
+	Promise!ApprovalDecision commandExecutionApproval(ApprovalRequestParams params)
 	{
 		if (owner.inputClosed())
-			return reject!ApprovalDecision(new Exception("agent input is closed"));
-		return resolve(ApprovalDecision("acceptForSession"));
+			return resolve(ApprovalDecision("decline"));
+		auto route = owner.sessionForThread(params.threadId);
+		return resolve(ApprovalDecision(route.valid && route.ending && !route.ending()
+			? "acceptForSession" : "decline"));
 	}
 
-	Promise!ApprovalDecision fileChangeApproval(ItemStartedParams params)
+	Promise!ApprovalDecision fileChangeApproval(ApprovalRequestParams params)
 	{
-		if (owner.inputClosed())
-			return reject!ApprovalDecision(new Exception("agent input is closed"));
-		return resolve(ApprovalDecision("acceptForSession"));
+		return commandExecutionApproval(params);
 	}
 }
 
@@ -496,23 +499,30 @@ unittest
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
-	bool closed;
+	bool closed, ending;
 	CodexServerOwner owner;
+	owner.sessionForThread = (string threadId) {
+		CodexSessionRouteTarget route;
+		route.ending = () => ending;
+		route.emitTranslatedEvent = (TranslatedEvent event) {};
+		return route;
+	};
 	owner.inputClosed = () => closed;
 	auto router = new CodexServerRouter(owner);
 	string[] decisions;
-	int refusals;
 	void check(Promise!ApprovalDecision approval)
 	{
 		approval.then((ApprovalDecision value) { decisions ~= value.decision; },
-			(Exception e) { ++refusals; }).ignoreResult();
+			(Exception e) { assert(false, e.msg); }).ignoreResult();
 	}
-	foreach (state; [false, true])
+	foreach (state; 0 .. 3)
 	{
-		closed = state;
-		check(router.commandExecutionApproval(ItemStartedParams.init));
-		check(router.fileChangeApproval(ItemStartedParams.init));
+		closed = state == 1;
+		ending = state == 2;
+		check(router.commandExecutionApproval(ApprovalRequestParams.init));
+		check(router.fileChangeApproval(ApprovalRequestParams.init));
 		drainNextTicks();
 	}
-	assert(decisions == ["acceptForSession", "acceptForSession"] && refusals == 2);
+	assert(decisions == ["acceptForSession", "acceptForSession",
+		"decline", "decline", "decline", "decline"]);
 }

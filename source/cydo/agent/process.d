@@ -263,9 +263,10 @@ private final class AgentDuplex : ConnectionAdapter
 	}
 }
 
+enum ProcessEnding { transportLost, reaped }
+
 /// Manages a child process with event-loop-integrated I/O.
-/// Uses FileConnection to wrap pipe fds, Duplex to combine stdin/stdout,
-/// and a framing adapter (LineBufferedAdapter or ContentLengthAdapter) for message splitting.
+/// Uses FileConnection for the pipes and a framing adapter for message splitting.
 class AgentProcess
 {
 	private Pid pid;
@@ -279,7 +280,8 @@ class AgentProcess
 
 	private bool codecAttached;
 	private bool retiring;
-	private bool exitFired;
+	private enum Phase { running, ending, exited }
+	private Phase phase_;
 	private TimerTask pipeDrainTimer;
 	private TimerTask killTimer;
 	private TimerTask killForcedTimer;
@@ -290,6 +292,7 @@ class AgentProcess
 	void delegate(string line) onStdoutLine;
 	void delegate(string line) onStderrLine;
 	void delegate(int status) onExit;
+	void delegate(ProcessEnding cause, string reason) onEnding;
 
 	/// Called when a line handler throws. These handlers run from the socket
 	/// event loop, which has no way to attribute a fault to one agent: an
@@ -418,6 +421,7 @@ class AgentProcess
 
 			// Duplex for stdin (write) / stdout (read)
 			duplex = new AgentDuplex(stdoutConn, stdinConn);
+			stdinConn.handleDisconnect = &onStdinDisconnect;
 
 			ConnectionAdapter framedConn;
 			if (mode == FramingMode.contentLength)
@@ -490,6 +494,9 @@ class AgentProcess
 		asyncWait(pid, (int status) {
 			reaped = true;
 			exitStatus = status;
+			beginEnding(ProcessEnding.reaped, "agent process exited");
+			if (duplex !is null)
+				duplex.writer.forceClose("child exited");
 			tryFireExit();
 		});
 	}
@@ -518,7 +525,7 @@ class AgentProcess
 	/// Available in and after the exit callback.
 	@property Nullable!ExecFailure execFailure()
 	{
-		enforce(exitFired, "Exec failure is only available after exit");
+		enforce(exited, "Exec failure is only available after exit");
 		return execFailure_;
 	}
 
@@ -531,13 +538,12 @@ class AgentProcess
 	/// Deliver exit after reaping the child and draining both read pipes.
 	private void tryFireExit()
 	{
-		if (!reaped || exitFired || !execStatusSettled)
+		if (!reaped || exited || !execStatusSettled)
 			return;
 		if (stdoutEOF && stderrEOF)
 		{
-			if (duplex !is null)
-				duplex.writer.forceClose("child exited");
-			exitFired = true;
+			assert(phase_ == Phase.ending);
+			phase_ = Phase.exited;
 			if (pipeDrainTimer !is null)
 			{
 				pipeDrainTimer.cancel();
@@ -577,14 +583,30 @@ class AgentProcess
 		stdoutLines.send(Data(line.asBytes));
 	}
 
-	private void onStdoutDisconnect(string, DisconnectType)
+	private void onStdinDisconnect(string reason, DisconnectType type)
+	{
+		if (type != DisconnectType.requested)
+			beginEnding(ProcessEnding.transportLost, reason);
+	}
+
+	private void onStdoutDisconnect(string reason, DisconnectType)
 	{
 		stdoutEOF = true;
+		beginEnding(ProcessEnding.transportLost, reason);
 		tryFireExit();
 	}
 
-	@property bool inputClosed() { return duplex is null || duplex.inputClosed; }
-	@property bool exited() { return exitFired; }
+	private void beginEnding(ProcessEnding cause, string reason)
+	{
+		if (phase_ != Phase.running)
+			return;
+		phase_ = Phase.ending;
+		if (onEnding)
+			onEnding(cause, reason);
+	}
+
+	@property bool inputClosed() { return reaped || duplex is null || duplex.inputClosed; }
+	@property bool exited() { return phase_ == Phase.exited; }
 
 	/// Transfer the framed transport to a codec, forwarding disconnect after
 	/// the codec settles its pending requests.
@@ -599,6 +621,7 @@ class AgentProcess
 			scope (exit) tryFireExit();
 			if (onDisconnect !is null)
 				onDisconnect(reason, type);
+			beginEnding(ProcessEnding.transportLost, reason);
 		}, () => inputClosed);
 	}
 
@@ -671,26 +694,26 @@ class AgentProcess
 	/// If it still hasn't exited after another 2 seconds, send SIGKILL.
 	void killAfterTimeout(Duration timeout, void delegate() onTimeout = null)
 	{
-		if (exitFired)
+		if (exited)
 			return;
 		killTimer = setTimeout({
 			killTimer = null;
-			if (exitFired)
+			if (exited)
 				return;
 			if (onTimeout !is null)
 				onTimeout();
-			if (exitFired)
+			if (exited)
 				return;
 			sendSignal(SIGTERM);
 			killForcedTimer = setTimeout({
 				killForcedTimer = null;
-				if (exitFired)
+				if (exited)
 					return;
 				sendSignal(SIGKILL);
 				import core.time : msecs;
 				killStdoutDrainTimer = setTimeout({
 					killStdoutDrainTimer = null;
-					if (exitFired)
+					if (exited)
 						return;
 					forceClosePipes();
 				}, 500.msecs);
@@ -974,16 +997,22 @@ unittest
 	auto watchdog = setTimeout(&child.forceClosePipes, 5.seconds);
 	child.onStdoutLine = (string line) {
 		descendant = line.to!pid_t;
-		import std.array : replicate;
-		child.sendMessage("x".replicate(1024 * 1024));
-		child.closeInput();
-		assert(child.duplex.writer.state == ConnectionState.disconnecting);
 		reportedAt = MonoTime.currTime;
 		assert(!child.exited);
+	};
+	ProcessEnding[] endings;
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(cause == ProcessEnding.reaped && !child.exited && !child.stdoutEOF);
+		assert(child.inputClosed);
+		import std.exception : collectException;
+		auto error = collectException(child.sendMessage("too late"));
+		assert(error !is null && error.msg == "agent input is closed");
+		endings ~= cause;
 	};
 	child.onExit = (int status) {
 		if (watchdog.isWaiting)
 			watchdog.cancel();
+		assert(endings == [ProcessEnding.reaped]);
 		statuses ~= status;
 		assert(descendant > 0);
 		assert(child.duplex.writer.state == ConnectionState.disconnected);
@@ -1040,8 +1069,8 @@ unittest
 
 	assert(!watchdogFired);
 	assert(disconnectReasons == ["force close after SIGKILL"]);
-	assert(writerStatesAtDisconnect == [ConnectionState.disconnecting],
-		"stdout must disconnect while stdin is still flushing");
+	assert(writerStatesAtDisconnect == [ConnectionState.disconnected],
+		"stdin must be closed by reap before the stdout drain ends");
 	assert(statuses == [-SIGKILL]);
 	assert(writerStatesAtExit == [ConnectionState.disconnected]);
 }
@@ -1055,6 +1084,11 @@ unittest
 	auto child = new AgentProcess(["sh", "-c", "echo ready; sleep 0.2; wc -c"]);
 	string[] output;
 	int[] exits;
+	ProcessEnding[] endings;
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(!child.exited && reason != "closing stdin");
+		endings ~= cause;
+	};
 	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 5.seconds);
 	child.onStdoutLine = (string line) {
 		if (line == "ready")
@@ -1068,6 +1102,7 @@ unittest
 	};
 	child.onExit = (int status) {
 		watchdog.cancel();
+		assert(endings.length == 1);
 		exits ~= status;
 	};
 	socketManager.loop();
@@ -1090,4 +1125,149 @@ unittest
 	child.onExit = (int status) { statuses ~= status; };
 	socketManager.loop();
 	assert(received == bytes && chunks > 1 && statuses == [0]);
+}
+
+@("AgentProcess reports transport loss once across writer and reader failures")
+unittest
+{
+	auto child = new AgentProcess(["sh", "-c", "echo ready; cat >/dev/null; exit 23"]);
+	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 5.seconds);
+	string[] losses;
+	int[] exits;
+	bool writerNotifiedBeforeReader;
+	bool readerDisconnectedBeforeReap;
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(cause == ProcessEnding.transportLost && !child.exited);
+		losses ~= reason;
+		child.onEnding = (ProcessEnding second, string detail) {
+			assert(false, "ending callback repeated after re-registration");
+		};
+	};
+	child.onStdoutLine = (string line) {
+		assert(line == "ready");
+		child.duplex.writer.forceClose("stdin pipe failed");
+		writerNotifiedBeforeReader = losses == ["stdin pipe failed"] && !child.stdoutEOF;
+		child.stdoutLines.disconnect("stdout pipe failed", DisconnectType.error);
+		readerDisconnectedBeforeReap = child.stdoutEOF && !child.reaped;
+	};
+	child.onExit = (int status) {
+		assert(losses.length == 1);
+		watchdog.cancel();
+		exits ~= status;
+	};
+	socketManager.loop();
+
+	assert(writerNotifiedBeforeReader && readerDisconnectedBeforeReap);
+	assert(exits == [23]);
+	assert(losses == ["stdin pipe failed"]);
+}
+
+@("AgentProcess stdout loss wins over a later writer error")
+unittest
+{
+	import std.exception : collectException;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-process-eof-first-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto release = buildPath(root, "release");
+	auto child = new AgentProcess(["sh", "-c",
+		`trap 'exit 42' TERM; echo ready; while ! test -f "$1"; do sleep 0.05; done; exit 23`,
+		"eof-first", release]);
+	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 5.seconds);
+	ProcessEnding[] endings;
+	int[] exits;
+	child.onStdoutLine = (string line) {
+		assert(line == "ready");
+		child.stdoutLines.disconnect("stdout lost", DisconnectType.error);
+		assert(endings == [ProcessEnding.transportLost] && !child.reaped);
+		child.onStdinDisconnect("Broken pipe", DisconnectType.error);
+		assert(endings == [ProcessEnding.transportLost]);
+		write(release, "");
+	};
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(!child.reaped && child.inputClosed && reason == "stdout lost");
+		auto error = collectException(child.sendMessage("too late"));
+		assert(error !is null && error.msg == "agent input is closed");
+		endings ~= cause;
+	};
+	child.onExit = (int status) {
+		assert(endings == [ProcessEnding.transportLost]);
+		watchdog.cancel();
+		exits ~= status;
+	};
+	socketManager.loop();
+	assert(exits == [23]);
+}
+
+@("AgentProcess graceful close suppresses a later flush error")
+unittest
+{
+	import ae.sys.timing : setInterval;
+	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
+	import core.time : msecs;
+	import std.array : replicate;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-process-flush-loss-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto breakInput = buildPath(root, "break-input");
+	auto releaseStdout = buildPath(root, "release-stdout");
+	auto releaseExit = buildPath(root, "release-exit");
+	auto previous = signal(SIGPIPE, SIG_IGN);
+	scope (exit) signal(SIGPIPE, previous);
+
+	auto child = new AgentProcess(["sh", "-c", q"SCRIPT
+trap 'exit 42' TERM
+echo ready
+while ! test -f "$1"; do sleep 0.05; done
+exec 0<&-
+echo "stdin closed" >&2
+while ! test -f "$2"; do sleep 0.05; done
+exec 1>&-
+while ! test -f "$3"; do sleep 0.05; done
+exit 23
+SCRIPT", "flush-loss", breakInput, releaseStdout, releaseExit]);
+	auto watchdog = setTimeout({ child.sendSignal(SIGKILL); }, 10.seconds);
+	TimerTask poll;
+	scope (exit) if (poll !is null && poll.isWaiting) poll.cancel();
+	ProcessEnding[] endings;
+	int[] exits;
+	bool failedFlush;
+	child.onStdoutLine = (string line) {
+		assert(line == "ready");
+		child.sendMessage("x".replicate(1024 * 1024));
+		child.closeInput();
+		assert(endings.length == 0 && child.duplex.writer.state == ConnectionState.disconnecting);
+		write(breakInput, "");
+	};
+	child.onStderrLine = (string line) {
+		assert(line == "stdin closed");
+		poll = setInterval({
+			if (child.duplex.writer.state != ConnectionState.disconnected)
+				return;
+			poll.cancel();
+			assert(!child.stdoutEOF && !child.reaped && endings.length == 0);
+			failedFlush = true;
+			write(releaseStdout, "");
+		}, 10.msecs);
+	};
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(failedFlush && !child.reaped && cause == ProcessEnding.transportLost);
+		endings ~= cause;
+		write(releaseExit, "");
+	};
+	child.onExit = (int status) {
+		assert(endings == [ProcessEnding.transportLost]);
+		watchdog.cancel();
+		exits ~= status;
+	};
+	socketManager.loop();
+	assert(exits == [23]);
 }

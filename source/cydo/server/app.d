@@ -94,7 +94,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
-import cydo.agent.session : AbortedToolCallCorrection, AgentSession, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -928,9 +928,6 @@ class App
 			sessionForTask: &sessionForTask,
 			writableSession: &taskSessionRunner.writableSession,
 			taskAlive: &taskAlive,
-			stopTask: (int tid) {
-				taskSessionRunner.stopTask(tid);
-			},
 			prepareOperationSessionLaunch: (int tid, Agent taskAgent,
 				TaskTypeDef* typeDef) {
 				return taskSessionRunner.prepareOperationSessionLaunch(tid,
@@ -940,7 +937,7 @@ class App
 				return taskTypeCatalog.getTaskTypesForProject(projectPath).byName(taskTypeName);
 			},
 			makeProcessQueueSF: &makeProcessQueueSF,
-			requestTaskDead: (int tid, void delegate() granted) => taskSessionRunner.requestDead(tid, granted),
+			requestTaskDead: (int tid, void delegate() granted, EndMode mode) => taskSessionRunner.requestDead(tid, granted, mode),
 			waitForTaskExit: (int tid, void delegate() granted) => taskSessionRunner.waitForTaskExit(tid, granted),
 			wakeSession: (int tid, TaskWakeWrite write) => taskSessionRunner.wakeSession(tid, write),
 			makeArchiveQueueSF: &makeArchiveQueueSF,
@@ -1670,7 +1667,6 @@ class App
 			case "interrupt":         handleInterruptMsg(json); break;
 			case "unsend_message":    handleUnsendMessage(ws, json); break;
 			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
-			case "sigint":            handleSigintMsg(json); break;
 			case "close_stdin":       handleCloseStdinMsg(json); break;
 			case "stop":              handleStopMsg(json); break;
 			case "dismiss_attention": handleDismissAttention(json); break;
@@ -3047,26 +3043,12 @@ class App
 		}).ignoreResult();
 	}
 
-	private void handleSigintMsg(WsMessage json)
-	{
-		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
-			return;
-		taskSessionRunner.sigintTask(tid);
-	}
-
 	private void handleCloseStdinMsg(WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		auto td = &tasks[tid];
-		if (sessionForTask(tid) !is null)
-		{
-			td.stdinClosed = true;
-			taskSessionRunner.endTask(tid);
-			broadcastTaskUpdate(tid);
-		}
+		taskSessionRunner.endTask(tid);
 	}
 
 	private void handleStopMsg(WsMessage json)
@@ -5235,7 +5217,7 @@ class App
 
 	private bool taskCanStop(int tid)
 	{
-		return taskSessionRunner.taskCanStop(tid, tasks[tid].stdinClosed);
+		return taskSessionRunner.taskCanStop(tid, tasks[tid].ending);
 	}
 
 	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
@@ -5866,6 +5848,7 @@ version (unittest) private final class GatedSubmissionSession : AgentSession, Ab
 	void deliverServerExit(int status)
 	{
 		alive_ = false;
+		beginEnding(EndingCause.exited);
 		auto cb = exitHandler_;
 		exitHandler_ = null;
 		if (cb !is null)
@@ -5911,17 +5894,18 @@ version (unittest) private final class GatedSubmissionSession : AgentSession, Ab
 	void invalidatePendingSubmittedMessages() {}
 	@property bool supportsImages() const { return acceptsImages; }
 	void interrupt() {}
-	void sigint() {}
+
 	int stops, closes;
 	bool exitsOnClose;
 	void stop()
 	{
 		++stops;
 	}
-	void closeStdin()
+	void end(EndMode mode)
 	{
 		++closes;
 		closed_ = true;
+		beginEnding(EndingCause.requested);
 		if (exitsOnClose)
 			deliverServerExit(0);
 	}
@@ -5938,6 +5922,14 @@ version (unittest) private final class GatedSubmissionSession : AgentSession, Ab
 	@property string startupFailure() { return null; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 	@property void onStderr(void delegate(string line) dg) {}
+	private SessionEnding ending_;
+	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
+	private void beginEnding(EndingCause cause)
+	{
+		if (ending_.begin(cause))
+			ending_.notify("test ending");
+	}
+
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) {}
 	@property bool toolCallsSurviveStdinClose() { return false; }
@@ -6505,7 +6497,7 @@ unittest
 		assert(fixture.app.sessionForTask(fixture.tid) is null);
 		cancelled = outcome.cancelled;
 	}).ignoreResult();
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	assert(fixture.app.sessionForTask(fixture.tid) is null);
 	drainNextTicksAndDueTimers();
 	assert(cancelled);
@@ -6537,7 +6529,7 @@ unittest
 	assert(failure !is null && failure.msg == "driver refused the message");
 
 	send(replacement);
-	replacement.closeStdin();
+	replacement.end(EndMode.finishTurn);
 	replacement.reject(1, "closed");
 	drainNextTicks();
 	assert(cast(SessionSubmissionCancelled) failure);
@@ -10221,7 +10213,8 @@ unittest
 		"pre-exit wake after reset", "same tick", "two stale sends", "kill after send",
 		"kill before send", "send before end", "healthy send", "undo before exit",
 		"transport closed", "transport closes after wake", "transport closes after wake with reset",
-		"transport exits between grants", "transport late third send", "retry genuine delivery failure",
+		"transport exits between grants", "transport late third send",
+		"transport closes after wake and queues a late send", "retry genuine delivery failure",
 		"crash supersedes send", "restart nudge", "shutdown wake",
 		"question during auto-end", "question during auto-end then crash", "question during consumer auto-end",
 		"question during failed consumer auto-end", "mailbox rejected before exit", "mailbox rejected after exit"])
@@ -10544,7 +10537,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		drainNextTicks();
 		assert(session.closes == 1 && session.sendCalls == 0);
 		assert(submissionRejectionCount(fixture.socket.sent) == 1 && task.history.length == 0);
-		auto receipt = jsonParse!RejectionReceipt(fixture.socket.sent[$ - 1]);
+		import std.algorithm : filter;
+		@JSONPartial struct EventType { string type; }
+		auto receipts = fixture.socket.sent.filter!(frame =>
+			jsonParse!EventType(frame).type == "cydo/submission_rejected");
+		auto receipt = jsonParse!RejectionReceipt(receipts.front);
 		assert(receipt.kind == cast(string) BrowserSubmissionRejectionKind.session_ended
 			&& receipt.tid == createdTid
 			&& receipt.correlation_id == (atomic ? message.correlation_id : "00000000-0000-4000-8000-000000000102"));
@@ -10867,7 +10864,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 
 		bool transportClosure = scenario.startsWith("transport");
 		bool transportExitBetweenGrants = scenario == "transport exits between grants";
-		bool lateThirdSend = scenario == "transport late third send";
+		bool lateThirdSend = scenario == "transport late third send"
+			|| scenario == "transport closes after wake and queues a late send";
 		bool twoBrowserSends = lateThirdSend || scenario == "two stale sends" || scenario == "transport closes after wake"
 			|| transportExitBetweenGrants;
 		bool sendBeforeEnd = scenario == "send before end" || scenario == "healthy send"
@@ -10883,7 +10881,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		}
 
 		if (transportClosure)
+		{
 			old.alive_ = false;
+			old.beginEnding(EndingCause.lost);
+			assert(task.ending && task.processQueue.deadPending);
+		}
 		else if (scenario == "kill before send")
 		{
 			old.exitsOnClose = true;
@@ -14135,7 +14137,7 @@ unittest
 	auto socket = fixture.base.socket;
 	auto message = WsMessage(tid: fixture.tid, workspace: "local");
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
-		"background_tool_call", "sigint", "close_stdin", "stop", "dismiss_attention", "fork_task", "undo_task",
+		"background_tool_call", "close_stdin", "stop", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
 		"ask_user_response", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",
@@ -16429,7 +16431,7 @@ unittest
 				++corrections;
 				if (replace)
 				{
-					source.closeStdin();
+					source.end(EndMode.finishTurn);
 					app.taskSessionRunner = new GatedSubmissionRunner(replacement, app);
 				}
 				return app.correctAbortedToolCall(lookupTid, target, correction);

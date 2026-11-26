@@ -81,6 +81,35 @@ interface AbortedToolCallCorrection
 	Promise!void correctAbortedToolCall(string correction);
 }
 
+enum EndMode { finishTurn, cancelTurn }
+
+enum EndingCause { requested, lost, startupFailed, exited }
+
+struct SessionEnding
+{
+	private bool begun_;
+	private EndingCause cause_;
+	void delegate(EndingCause, string) handler;
+
+	@property bool begun() const { return begun_; }
+	@property EndingCause cause() const { assert(begun_); return cause_; }
+
+	bool begin(EndingCause cause)
+	{
+		if (begun_)
+			return false;
+		cause_ = cause;
+		begun_ = true;
+		return true;
+	}
+
+	void notify(string reason)
+	{
+		if (handler)
+			handler(cause, reason);
+	}
+}
+
 interface AgentSession
 {
 	/// Send a user message to the agent.
@@ -110,17 +139,17 @@ interface AgentSession
 	/// Send a protocol-level interrupt (cancel current turn gracefully).
 	void interrupt();
 
-	/// Send SIGINT signal to the agent process.
-	void sigint();
-
 	/// Stop the agent (SIGTERM).
 	void stop();
 
-	/// Stop protocol writes and withdraw prompts that require an input reply.
-	/// Retain correlation for written requests and late events until exit.
-	void closeStdin();
+	/// Stop starting turns and writing to the agent. Wait for onExit.
+	void end(EndMode mode);
 
-	/// Whether force-stop remains actionable after closeStdin() has been requested.
+	/// Called once before onExit. The first cause wins. After ending begins,
+	/// end only closes input, except when cancelling a failed startup.
+	@property void onEnding(void delegate(EndingCause cause, string reason) callback);
+
+	/// Whether force-stop remains actionable after end() has been requested.
 	/// Used by UI capability rendering during "Ending..." state.
 	@property bool canStopAfterCloseStdin() const;
 
@@ -152,7 +181,7 @@ interface AgentSession
 	/// Whether the session is still alive (process running, pipes open).
 	@property bool alive();
 
-	/// Whether in-flight tool calls are still awaited after closeStdin returns.
+	/// Whether in-flight tool calls are still awaited after end returns.
 	@property bool toolCallsSurviveStdinClose();
 
 	/// Closure is observable before any rejection it causes. Requests and

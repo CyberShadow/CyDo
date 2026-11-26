@@ -17,7 +17,7 @@ import ae.utils.promise : Promise, PromiseQueue, resolve;
 import ae.utils.statequeue : LockingStateQueue, StateQueue;
 
 import cydo.agent.contract : FileRevertPreview;
-import cydo.agent.session : AgentSession, AgentSubmissionReceipt, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
@@ -599,8 +599,21 @@ final class TaskProcessQueue
 {
 	private alias Queue = LockingStateQueue!(ProcessState, true);
 	private Queue queue_;
-	private size_t pendingDead_, supersedingDead_;
+	private size_t supersedingDead_;
+	private bool[DeadRequest] pendingDead_;
 	private void delegate() afterDead_;
+
+	struct DeadIntent
+	{
+		EndMode mode;
+		bool shutdown;
+	}
+
+	private final class DeadRequest
+	{
+		DeadIntent intent;
+		ulong incarnation;
+	}
 	private bool taskDeleted_;
 
 	void markTaskDeleted() { taskDeleted_ = true; }
@@ -619,7 +632,7 @@ final class TaskProcessQueue
 		queue_ = Queue(stateFunc, initial);
 	}
 
-	@property bool deadPending() { return pendingDead_ > 0; }
+	@property bool deadPending() { return pendingDead_.length > 0; }
 	@property bool alivePending() { return wakes_.length > 0; }
 
 	void repumpAfterDead(void delegate() callback)
@@ -659,18 +672,15 @@ final class TaskProcessQueue
 				wake.result.reject(new SessionSubmissionCancelled("superseded by a later end of the session"));
 				return;
 			}
+			removeHead();
 			try
 			{
 				auto write = wake.granted();
-				if (wake.ticket != ticket)
-					return;
-				removeHead();
 				write.then({ wake.result.fulfill(); },
 					(Exception error) { wake.result.reject(error); }).ignoreResult();
 			}
 			catch (Exception error)
 			{
-				removeHead();
 				wake.result.reject(error);
 			}
 		}, (Exception error) {
@@ -683,22 +693,53 @@ final class TaskProcessQueue
 	}
 
 	/// Move the whole pending Alive prefix behind one transport-implied Dead
-	/// under the triggering grant, before another caller can enqueue a wake.
-	void retryWakesAfterTransportClose(ulong incarnation)
+	/// before another caller can enqueue a wake.
+	void requeueWakesAfterTransportLoss(ulong incarnation)
 	{
-		assert(!deadPending && wakes_.length);
-		requestDead(null, false).ignoreResult();
+		assert(!deadPending);
+		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
 		foreach (wake; wakes_)
 			enqueueWake(wake);
 	}
 
-	Promise!void requestDead(void delegate() granted = null, bool supersedes = true)
+	/// Upgrade the existing barrier without superseding wakes queued behind it.
+	bool cancelPendingTurn(ulong incarnation)
 	{
-		++pendingDead_;
+		foreach (request; pendingDead_.byKey)
+		{
+			if (request.incarnation != incarnation)
+				continue;
+			request.intent.mode = EndMode.cancelTurn;
+			return true;
+		}
+		return false;
+	}
+
+	DeadIntent deadIntentFor(ulong incarnation)
+	{
+		DeadIntent intent;
+		foreach (request; pendingDead_.byKey)
+		{
+			if (request.incarnation != incarnation)
+				continue;
+			if (request.intent.mode == EndMode.cancelTurn)
+				intent.mode = EndMode.cancelTurn;
+			intent.shutdown |= request.intent.shutdown;
+		}
+		return intent;
+	}
+
+	Promise!void requestDead(void delegate() granted = null, bool supersedes = true,
+		DeadIntent intent = DeadIntent.init, ulong incarnation = 0)
+	{
+		auto request = new DeadRequest;
+		request.intent = intent;
+		request.incarnation = incarnation;
+		pendingDead_[request] = true;
 		supersedingDead_ += supersedes;
 		void dequeue()
 		{
-			--pendingDead_;
+			pendingDead_.remove(request);
 			supersedingDead_ -= supersedes;
 		}
 		return queue_.addGoal(ProcessState.Dead).then((Queue.Lock lock) {
@@ -715,7 +756,7 @@ final class TaskProcessQueue
 			return resolve();
 		}, (Exception) {
 			dequeue();
-			return requestDead(granted, supersedes);
+			return requestDead(granted, supersedes, intent, incarnation);
 		});
 	}
 }
@@ -725,6 +766,21 @@ version (unittest) package(cydo) TaskData* withTestProcessQueue(TaskData* task)
 	if (task !is null && task.processQueue is null)
 		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
 	return task;
+}
+
+@("Dead requests merge only for the session they target")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+	queue.requestDead(null, true, TaskProcessQueue.DeadIntent(EndMode.cancelTurn, true), 1).ignoreResult();
+	queue.requestDead(null, true, TaskProcessQueue.DeadIntent.init, 1).ignoreResult();
+	queue.requestDead(null, true, TaskProcessQueue.DeadIntent.init, 2).ignoreResult();
+	assert(queue.deadIntentFor(1) == TaskProcessQueue.DeadIntent(EndMode.cancelTurn, true));
+	assert(queue.deadIntentFor(2) == TaskProcessQueue.DeadIntent.init);
+	socketManager.loop();
+	assert(!queue.deadPending && queue.deadIntentFor(1) == TaskProcessQueue.DeadIntent.init);
 }
 
 unittest
@@ -1143,7 +1199,7 @@ struct TaskData
 	NativeUndoState nativeUndoState = NativeUndoState.idle;
 	ulong sessionIncarnation;
 	bool exitRequested;
-	bool stdinClosed = false;      // explicit End, cleared on session restart/exit
+	bool ending;
 	package(cydo) MailboxDeliveryClaim mailboxDelivery;
 	package(cydo) ulong mailboxTerminalGeneration;
 	bool needsAttention = false;

@@ -391,6 +391,12 @@ struct TurnStartResult
 	TurnRef turn;
 }
 
+@RPCFlatten @JSONPartial
+struct ApprovalRequestParams
+{
+	string threadId;
+}
+
 @JSONPartial
 struct ApprovalDecision
 {

@@ -685,6 +685,7 @@ unittest
 
 unittest
 {
+	import cydo.agent.session : EndMode;
 	import ae.net.asockets : socketManager;
 	import configy.attributes : SetInfo;
 	import std.algorithm : canFind, sort;
@@ -871,7 +872,7 @@ unittest
 			auto mcpPath = buildPath(profileRoot, "mcp-configs", "cydo-71.json");
 			assert(golden.agent.lastMcpConfigPath == mcpPath);
 			assert(exists(mcpPath));
-			session.closeStdin();
+			session.end(EndMode.finishTurn);
 			socketManager.loop();
 		}
 		else

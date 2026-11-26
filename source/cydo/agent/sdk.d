@@ -2,19 +2,21 @@ module cydo.agent.sdk;
 
 import std.typecons : Nullable;
 import std.exception : enforce;
+import std.typecons : Nullable;
 
 import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection;
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher,
 	RPCFlatten, RPCName, RPCNamedParams;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
+import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.serialization.store : SerializedObject;
 
 private alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ReadinessQueue,
+import cydo.agent.session : EndingCause;
+import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
 	RpcRetirement, SandboxInitLaunch, scheduleOwnerExit;
 
 // ---------------------------------------------------------------------------
@@ -34,8 +36,17 @@ struct SdkPermissionRequest
 
 struct SdkPermissionResult
 {
-	string kind;  // "approved" or "denied-interactively-by-user"
+	string kind;
 	@JSONOptional string feedback;
+
+	enum denied = SdkPermissionResult("denied-no-approval-rule-and-could-not-request-from-user");
+}
+
+package(cydo.agent) struct HandlePermissionRequestParams
+{
+	string sessionId;
+	string requestId;
+	SdkPermissionResult result;
 }
 
 // ---- Tool call ----
@@ -128,9 +139,11 @@ package(cydo.agent) interface SdkSessionHandler
 	void handleEvent(SdkEvent event);
 	@property bool inputClosed();
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params);
+	Nullable!SdkPermissionResult permissionEventDecision();
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params);
 	void handleStderr(string line);
 	void handleServerExit(int status, Exception startupError);
+	void beginEnding(EndingCause cause, string reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +177,16 @@ private class SdkServerRouter : ISdkServer
 
 	Promise!void sessionEvent(SdkSessionEventParams params)
 	{
-		if (auto session = params.sessionId in server.sessions)
+		auto session = params.sessionId in server.sessions;
+		if (params.event.type == "permission.requested")
+		{
+			auto decision = session is null || (*session).inputClosed
+				? Nullable!SdkPermissionResult(SdkPermissionResult.denied)
+				: (*session).permissionEventDecision();
+			if (!decision.isNull)
+				server.respondToPermissionEvent(params.sessionId, params.event.data, decision.get);
+		}
+		else if (session !is null)
 			(*session).handleEvent(params.event);
 		return resolve();
 	}
@@ -173,7 +195,7 @@ private class SdkServerRouter : ISdkServer
 	{
 		auto session = params.sessionId in server.sessions;
 		if (server.inputClosed || session is null || (*session).inputClosed)
-			return reject!SdkPermissionResult(new Exception("agent input is closed"));
+			return resolve(SdkPermissionResult.denied);
 		return (*session).handlePermissionRequest(params);
 	}
 
@@ -243,6 +265,17 @@ class SdkProcess
 		};
 
 		process.onExit = &confirmedExit;
+		process.onEnding = (ProcessEnding cause, string reason) {
+			final switch (cause)
+			{
+			case ProcessEnding.transportLost:
+				beginRetiring(Retirement.transport, EndingCause.lost, "lost contact with the Copilot SDK: " ~ reason);
+				break;
+			case ProcessEnding.reaped:
+				beginRetiring(Retirement.transport, EndingCause.exited, "Copilot SDK exited");
+				break;
+			}
+		};
 
 		sendPing();
 	}
@@ -289,22 +322,39 @@ class SdkProcess
 
 	void shutdown() { retire(Retirement.shutdown); }
 
-	private void retire(Retirement cause)
+	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
 	{
 		if (dead)
-			return;
+			return false;
 		state_ = State.retiring;
 		retirement_ = cause;
+		foreach (session; sessions.values)
+			session.beginEnding(routeCause, reason);
+		return true;
+	}
+
+	private void retire(Retirement cause, string detail = null)
+	{
+		string reason;
+		switch (cause)
+		{
+			case Retirement.transport: reason = "lost contact with the Copilot SDK"; break;
+			case Retirement.startupFailure: reason = "Copilot SDK startup failed"; break;
+			default: reason = "shutting down"; break;
+		}
+		if (detail.length)
+			reason ~= ": " ~ detail;
+		auto routeCause = cause == Retirement.startupFailure ? EndingCause.startupFailed : EndingCause.lost;
+		auto started = beginRetiring(cause, routeCause, reason);
 		if (process !is null)
 			process.retire(RpcRetirement.copilot);
-		else
+		else if (started)
 		{
 			version (unittest)
 				if (exitOnRetireForTest)
 					confirmedExit(1);
 		}
 	}
-
 	void onReady(void delegate() ready, void delegate(Exception) failed)
 	{
 		readiness_.wait(ready, failed);
@@ -312,7 +362,7 @@ class SdkProcess
 
 	package(cydo.agent) void confirmedExit(int status)
 	{
-		retire(Retirement.transport);
+		beginRetiring(Retirement.transport, EndingCause.exited, "Copilot SDK exited");
 		if (exitQueued_)
 			return;
 		exitQueued_ = true;
@@ -325,6 +375,30 @@ class SdkProcess
 		readiness_.close(startupError_ is null ? new Exception("Copilot SDK exited") : startupError_);
 		foreach (session; sessions.values)
 			session.handleServerExit(retirement_ == Retirement.shutdown ? 1 : status, startupError_);
+	}
+
+	/// Respond to the event-based permission request while the SDK is writable.
+	private void respondToPermissionEvent(string sessionId, SO data, SdkPermissionResult result)
+	{
+		if (inputClosed)
+			return;
+		@JSONPartial static struct Request
+		{
+			string requestId;
+			bool resolvedByHook;
+		}
+		Request req;
+		try req = jsonParse!Request(data.toJson());
+		catch (Exception) return;
+		if (req.requestId.length == 0 || req.resolvedByHook)
+			return;
+
+		sendRequest("session.permissions.handlePendingPermissionRequest",
+			toJson(HandlePermissionRequestParams(sessionId, req.requestId, result)))
+			.then((JsonRpcResponse) {}, (Exception e) {
+				import std.logger : warningf;
+				warningf("Copilot permission response failed: %s", e.msg);
+			}).ignoreResult();
 	}
 
 	/// Send a JSON-RPC request, returning a promise for the response.
@@ -397,9 +471,9 @@ class SdkProcess
 
 	private void onTransportDisconnect(string reason, DisconnectType)
 	{
-		if (!dead && !readiness_.isOpen)
+		if ((!dead || retirement_ == Retirement.transport) && !readiness_.isOpen && startupError_ is null)
 			startupError_ = new Exception("JSON-RPC connection closed: " ~ reason);
-		retire(Retirement.transport);
+		retire(Retirement.transport, reason);
 	}
 
 	private void failStartup(Exception error)
@@ -412,7 +486,7 @@ class SdkProcess
 	private void recordStartupReplyFailure(Exception error)
 	{
 		startupError_ = error;
-		retire(Retirement.startupFailure);
+		retire(Retirement.startupFailure, error.msg);
 	}
 }
 
@@ -430,6 +504,7 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 	void handleEvent(SdkEvent) { assert(false); }
 	@property bool inputClosed() { return false; }
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest) { assert(false); }
+	Nullable!SdkPermissionResult permissionEventDecision() { assert(false); }
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest) { assert(false); }
 	void handleStderr(string line) { assert(false, line); }
 	void handleServerExit(int status, Exception startupError)
@@ -439,6 +514,7 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 		else
 			startupErrors ~= startupError.msg;
 	}
+	void beginEnding(EndingCause cause, string reason) {}
 }
 
 unittest

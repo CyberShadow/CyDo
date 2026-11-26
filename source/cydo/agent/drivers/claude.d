@@ -24,8 +24,8 @@ import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseClaudeUsageReport;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
-import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork, MessageSource;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
+import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1754,6 +1754,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// The background tasks (commands, monitors, agents) the CLI reports as
 	/// live, per its latest `background_tasks_changed`.
 	private BackgroundWork[] liveBackgroundTasks_;
+	private bool turnProcessing_;
 	private string executablePath_;
 	private string agentName_;
 
@@ -1890,6 +1891,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
 		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args), logName: "claude");
 
+		process.onEnding = (ProcessEnding cause, string reason) {
+			final switch (cause)
+			{
+			case ProcessEnding.transportLost: beginEnding(EndingCause.lost, "lost contact with Claude"); break;
+			case ProcessEnding.reaped: beginEnding(EndingCause.exited, "Claude exited"); break;
+			}
+		};
 		process.onStdoutLine = (string line) {
 			translateLiveLine(line);
 		};
@@ -1900,7 +1908,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		};
 
 		process.onExit = (int status) {
-			pendingPermissionRequests_ = null;
+			assert(ending_.begun);
+			withdrawPendingPermissionRequests();
 			startedCommands_ = null;
 			queuedCommands_ = null;
 			auto unanswered = pendingControlRequests_;
@@ -1979,6 +1988,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		try
 		{
 			process.sendMessage(serializeClaudeInput(content, nativeSubmissionUuid, source));
+			turnProcessing_ = true;
 		}
 		catch (Exception e)
 			return reject!AgentSubmissionReceipt(e);
@@ -2043,26 +2053,45 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		process.sendMessage(toJson(req));
 	}
 
-	void sigint()
-	{
-		process.interrupt();
-	}
-
 	void stop()
 	{
 		forcedStop_ = true;
 		process.terminate();
 	}
 
-	void closeStdin()
+	void end(EndMode mode)
 	{
+		import std.uuid : randomUUID;
+		if (!inputClosed && (!ending_.begun || ending_.cause == EndingCause.startupFailed))
+		{
+			if (mode == EndMode.cancelTurn && turnProcessing_)
+				interrupt();
+			foreach (work; liveBackgroundTasks_)
+			{
+				if (inputClosed)
+					break;
+				ClaudeControlRequest request;
+				request.request_id = randomUUID().toString();
+				request.request.subtype = "stop_task";
+				request.request.task_id = work.id;
+				process.sendMessage(toJson(request));
+			}
+		}
 		process.closeInput();
-		auto pending = pendingPermissionRequests_;
-		pendingPermissionRequests_ = null;
-		foreach (toolUseId; pending)
-			withdrawPermissionRequest(toolUseId);
+		beginEnding(EndingCause.requested, "ending Claude session");
 	}
 
+	private SessionEnding ending_;
+	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
+
+	void beginEnding(EndingCause cause, string reason)
+	{
+		if (ending_.begin(cause))
+		{
+			withdrawPendingPermissionRequests();
+			ending_.notify(reason);
+		}
+	}
 	void killAfterTimeout(Duration timeout)
 	{
 		process.killAfterTimeout(timeout);
@@ -2185,6 +2214,20 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		auto envelope = jsonParse!Envelope(rawLine);
 		enforce(envelope.request_id.length > 0,
 			"Claude control request carries no request_id");
+
+		if (ending_.begun)
+		{
+			enum reason = "Claude session is ending";
+			if (envelope.request.subtype == "can_use_tool")
+			{
+				import cydo.domain.policy.permissions : makePermissionDenyJson;
+				sendControlResponse(ClaudeControlResponse.success(envelope.request_id,
+					JSONFragment(makePermissionDenyJson(reason))));
+			}
+			else
+				sendControlResponse(ClaudeControlResponse.error(envelope.request_id, reason));
+			return;
+		}
 
 		if (envelope.request.subtype == "hook_callback")
 		{
@@ -2350,6 +2393,14 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		auto withdrawn = *toolUseId;
 		pendingPermissionRequests_.remove(requestId);
 		withdrawPermissionRequest(withdrawn, rawLine);
+	}
+
+	private void withdrawPendingPermissionRequests()
+	{
+		auto pending = pendingPermissionRequests_;
+		pendingPermissionRequests_ = null;
+		foreach (toolUseId; pending)
+			withdrawPermissionRequest(toolUseId);
 	}
 
 	private void withdrawPermissionRequest(string toolUseId, string rawLine = null)
@@ -2624,8 +2675,6 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private void translateLiveLine(string rawLine)
 	{
-		if (startupFailure_.length > 0)
-			return;
 		import std.datetime : Clock;
 		lineReceiptTs_ = AbsTime(Clock.currStdTime);
 		@JSONPartial static struct LiveProbe
@@ -2638,9 +2687,17 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			probe = jsonParse!LiveProbe(rawLine);
 		catch (Exception)
 		{
+			if (startupFailure_.length > 0)
+				return;
 			import cydo.protocol : makeUnrecognizedEvent;
 			import ae.utils.json : toJson;
 			emitEvent(TranslatedEvent(makeUnrecognizedEvent("non-JSON output"), toJson(rawLine)));
+			return;
+		}
+		if (startupFailure_.length > 0)
+		{
+			if (probe.type == "control_request")
+				handleCliControlRequest(rawLine);
 			return;
 		}
 
@@ -2698,7 +2755,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			if (claudeMcpStartupFailed(init.mcp_servers))
 			{
 				startupFailure_ = "Claude reported that the CyDo MCP server failed to connect.";
-				killAfterTimeout(0.seconds);
+				beginEnding(EndingCause.startupFailed, startupFailure_);
 				return;
 			}
 			notifyNativeSessionStarted(init.session_id, init.cwd);
@@ -2707,6 +2764,11 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		if (probe.type == "system" && probe.subtype == "background_tasks_changed")
 			liveBackgroundTasks_ = parseLiveBackgroundTasks(rawLine);
+
+		if (probe.type == "result")
+			turnProcessing_ = false;
+		else if (probe.type == "assistant")
+			turnProcessing_ = true;
 
 		switch (probe.type)
 		{
@@ -2988,6 +3050,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				assert(currentMessageId_.length == 0 && activeItemIds_.length == 0,
 					"Claude message_start while another message is open");
 				assert(message.id.length > 0, "Claude message_start without message.id");
+				turnProcessing_ = true;
 				currentMessageId_ = message.id;
 				return;
 			}
@@ -3713,7 +3776,7 @@ unittest
 		auto timeout = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
 		session.process.onStdoutLine = (string line) {
 			assert(line == "ready");
-			session.closeStdin();
+			session.end(EndMode.finishTurn);
 			assert(session.alive && session.inputClosed);
 			if (stopAfterClose)
 				session.stop();
@@ -3910,7 +3973,7 @@ private void stopAndAwaitExit(ClaudeCodeSession session)
 	import ae.net.asockets : socketManager;
 
 	session.stop();
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	socketManager.loop();
 }
 
@@ -4217,7 +4280,7 @@ unittest
 	assert(models[0].display_name == "Fable");
 	assert(models[0].utilization.get == 42.5);
 
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	socketManager.loop();
 	auto sent = readText(transcript).splitLines();
 	assert(sent.length == 2);
@@ -4279,7 +4342,7 @@ unittest
 	auto usage = session.requestUsage();
 	drainNextTicks();
 	assert(session.pendingControlRequests_.length == 1);
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	socketManager.loop();
 	assertUsageTestRejection(usage, "Claude exited before answering");
 }
@@ -4333,7 +4396,7 @@ unittest
 	assert(rejection == "Claude refused the control request: Background tasks are disabled in this session.",
 		rejection);
 
-	session.closeStdin();
+	session.end(EndMode.cancelTurn);
 	socketManager.loop();
 	auto sent = readText(transcript).splitLines();
 	assert(sent.length == 1 + requestIds.length);
@@ -4410,7 +4473,7 @@ unittest
 	answerUsageTestRequest(session, `"subtype":"error","error":"rewind unavailable"`);
 	assert(rejection == "Claude refused the control request: rewind unavailable", rejection);
 
-	session.closeStdin();
+	session.end(EndMode.finishTurn);
 	socketManager.loop();
 	auto sent = readText(transcript).splitLines();
 	assert(sent.length == 1 + expectedRequests.length);
@@ -4849,7 +4912,7 @@ unittest
 			~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1","input":{}}}`;
 		session.translateLiveLine(request);
 		assert(prompts == 1);
-		session.closeStdin();
+		session.end(EndMode.finishTurn);
 		assert(session.alive && session.inputClosed);
 		session.interrupt();
 		session.translateLiveLine(`{"type":"control_request","request_id":"late","request":`
@@ -4897,7 +4960,7 @@ struct ClaudeControlRequest
 {
 	string type = "control_request";
 	string request_id;
-	struct Req { string subtype; }
+	struct Req { string subtype; @JSONOptional string task_id; }
 	Req request;
 }
 
@@ -6362,31 +6425,223 @@ unittest
 	assert(claudeMcpStartupFailed(servers[2 .. $]));
 }
 
-@("Claude stops before reporting native readiness when CyDo MCP startup fails")
+@("Claude ends a processing turn with ordered background-task controls before EOF")
 unittest
 {
-	static class StartupTestSession : ClaudeCodeSession
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setTimeout;
+	import core.sys.posix.signal : SIGKILL;
+	import std.file : mkdir, readText, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-claude-end-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+
+	foreach (mode; [EndMode.finishTurn, EndMode.cancelTurn])
 	{
-		Duration[] stopTimeouts;
+		auto transcript = buildPath(root, "stdin.jsonl");
+		auto session = new ClaudeCodeSession("claude",
+			wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+		auto watchdog = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
+		int[] exits;
+		string[] endings;
+		session.onExit = (int status) {
+			if (watchdog.isWaiting)
+				watchdog.cancel();
+			exits ~= status;
+		};
+		session.onEnding = (EndingCause cause, string reason) {
+			assert(cause == EndingCause.requested && session.inputClosed && exits.length == 0);
+			endings ~= reason;
+			session.onEnding = (EndingCause lateCause, string lateReason) { endings ~= lateReason; };
+		};
+		session.sendMessage([ContentBlock("text", "start turn")]).ignoreResult();
+		session.translateLiveLine(`{"type":"system","subtype":"background_tasks_changed","tasks":[`
+			~ `{"task_id":"a","description":"first"},{"task_id":"b","description":"second"}]}`);
 
-		this() { super("true"); }
+		session.end(mode);
+		session.end(EndMode.cancelTurn);
+		assert(endings.length == 1);
+		socketManager.loop();
+		assert(exits == [0] && endings.length == 1);
 
-		override void killAfterTimeout(Duration timeout)
+		auto sent = readText(transcript).splitLines();
+		ClaudeControlRequest.Req[] expected;
+		if (mode == EndMode.cancelTurn)
+			expected ~= ClaudeControlRequest.Req("interrupt", null);
+		expected ~= [ClaudeControlRequest.Req("stop_task", "a"),
+			ClaudeControlRequest.Req("stop_task", "b")];
+		assert(sent.length == 2 + expected.length);
+		foreach (i, line; sent[2 .. $])
 		{
-			stopTimeouts ~= timeout;
+			auto request = jsonParse!ClaudeControlRequest(line);
+			assert(request.type == "control_request" && request.request_id.length > 0);
+			assert(request.request == expected[i]);
 		}
 	}
+}
 
-	auto session = new StartupTestSession;
-	scope(exit) stopAndAwaitExit(session);
-	string[] nativeSessions;
-	session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
-	session.translateLiveLine(`{"type":"system","subtype":"init","session_id":"claude-native-id",`
-		~ `"mcp_servers":[{"name":"cydo","status":"failed","source":"dynamic"}]}`);
+@("Claude reports MCP startup failure and cancels by control request and EOF")
+unittest
+{
+	import ae.net.asockets : onNextTick, socketManager;
+	import ae.sys.timing : setTimeout;
+	import core.sys.posix.signal : SIGKILL;
+	import std.file : exists, mkdir, readText, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.uuid : randomUUID;
 
-	assert(session.startupFailure == "Claude reported that the CyDo MCP server failed to connect.");
-	assert(session.stopTimeouts == [0.seconds]);
-	assert(nativeSessions.length == 0);
+	enum failure = "Claude reported that the CyDo MCP server failed to connect.";
+	auto root = buildPath(tempDir(), "cydo-claude-startup-failure-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	foreach (afterEOF; [false, true])
+	{
+		auto transcript = buildPath(root, afterEOF ? "after-eof.jsonl" : "writable.jsonl");
+		auto termMarker = transcript ~ ".term";
+		auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c", q"SH
+trap 'touch "$2"; exit 42' TERM
+IFS= read -r initialize || exit 1
+IFS= read -r user || exit 2
+printf '%s\n' \
+  '{"type":"system","subtype":"init","session_id":"claude-native-id","mcp_servers":[{"name":"cydo","status":"failed","source":"dynamic"}]}'
+if test "$3" = after-eof; then cat > "$1"; fi
+printf '%s\n' \
+  '{"type":"control_request","request_id":"late-permission","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"late-tool","input":{}}}' \
+  '{"type":"control_request","request_id":"late-hook","request":{"subtype":"hook_callback","callback_id":"cydo-permission-policy"}}'
+if test "$3" = writable; then
+	IFS= read -r denial || exit 3
+	IFS= read -r hook || exit 4
+	printf '%s\n' "$denial" "$hook" > "$1"
+fi
+echo requests-handled
+if test "$3" = writable; then cat >> "$1"; fi
+SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writable"]);
+
+		auto readLine = session.process.onStdoutLine;
+		bool handledRequests;
+		session.process.onStdoutLine = (string line) {
+			if (line != "requests-handled")
+			{
+				readLine(line);
+				return;
+			}
+			handledRequests = true;
+			assert(session.inputClosed == afterEOF);
+			if (!afterEOF)
+				session.end(EndMode.cancelTurn);
+		};
+
+		auto watchdog = setTimeout({ session.process.sendSignal(SIGKILL); }, 5.seconds);
+		int[] exits;
+		string[] endings;
+		string[] nativeSessions;
+		int startupFailures;
+		int prompts;
+		string[] withdrawn;
+		session.onToolPermissionRequest = (PermissionPrompt, PermissionEscalation) {
+			++prompts;
+			return resolve("{}");
+		};
+		session.onToolPermissionRequestWithdrawn = (string id) { withdrawn ~= id; };
+		session.onOutput = (TranslatedEvent event) {
+			@JSONPartial struct EventType { string type; }
+			if (jsonParse!EventType(event.translated).type == "item/permission")
+				assert(false, "the late permission request created an interactive item");
+		};
+		session.onExit = (int status) {
+			if (watchdog.isWaiting)
+				watchdog.cancel();
+			exits ~= status;
+		};
+		session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
+		session.onEnding = (EndingCause cause, string reason) {
+			assert(cause == EndingCause.startupFailed && !session.inputClosed);
+			endings ~= reason;
+			++startupFailures;
+			assert(session.startupFailure == failure);
+			if (afterEOF)
+				onNextTick(socketManager, { session.end(EndMode.cancelTurn); });
+		};
+		session.sendMessage([ContentBlock("text", "start turn")]).ignoreResult();
+		socketManager.loop();
+
+		assert(startupFailures == 1 && nativeSessions.length == 0);
+		assert(endings == [failure] && session.inputClosed);
+		assert(exits == [0] && !exists(termMarker));
+		auto sent = readText(transcript).splitLines();
+		assert(prompts == 0 && withdrawn.length == 0);
+		assert(handledRequests);
+		assert(sent.length == (afterEOF ? 1 : 3));
+		if (!afterEOF)
+		{
+			auto denial = jsonParse!ClaudeControlResponse(sent[0]);
+			assert(denial.response.request_id == "late-permission" && denial.response.subtype == "success");
+			import cydo.protocol : PermissionDeny;
+			assert(jsonParse!PermissionDeny(denial.response.response.json)
+				== PermissionDeny("deny", "Claude session is ending"));
+			auto hook = jsonParse!ClaudeControlResponse(sent[1]);
+			assert(hook.response.request_id == "late-hook" && hook.response.subtype == "error");
+			assert(hook.response.error == "Claude session is ending");
+		}
+		auto request = jsonParse!ClaudeControlRequest(sent[$ - 1]);
+		assert(request.type == "control_request" && request.request_id.length > 0);
+		assert(request.request == ClaudeControlRequest.Req("interrupt", null));
+	}
+}
+
+@("Claude keeps the first EOF or reap cause through exit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setTimeout;
+	import std.file : mkdir, readText, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-claude-ending-order-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	foreach (reapFirst; [false, true])
+	{
+		auto transcript = buildPath(root, "input");
+		auto script = reapFirst
+			? `IFS= read -r init; IFS= read -r user; printf '%s\n' "$init" "$user" > "$1"; sleep 1 & exit 23`
+			: `IFS= read -r init; IFS= read -r user; exec 1>&-; while ! test -f "$1"; do sleep 0.05; done; exit 23`;
+		auto session = new ClaudeCodeSession("claude",
+			wrapperPrefix: ["sh", "-c", script, "ending-order", transcript]);
+		auto watchdog = setTimeout({ session.stop(); }, 5.seconds);
+		EndingCause[] endings;
+		int[] exits;
+		session.onEnding = (EndingCause cause, string reason) {
+			assert(session.alive && session.inputClosed);
+			assert(cause == (reapFirst ? EndingCause.exited : EndingCause.lost));
+			assert(reason == (reapFirst ? "Claude exited" : "lost contact with Claude"));
+			endings ~= cause;
+			session.onEnding = (EndingCause, string) { assert(false, "duplicate ending"); };
+			session.end(EndMode.cancelTurn);
+			if (!reapFirst)
+			{
+				import std.file : write;
+				write(transcript, "");
+			}
+		};
+		session.onExit = (int status) {
+			assert(endings.length == 1);
+			watchdog.cancel();
+			exits ~= status;
+		};
+		session.sendMessage([ContentBlock("text", "start")]).ignoreResult();
+		socketManager.loop();
+		assert(exits == [23]);
+		if (reapFirst)
+			assert(readText(transcript).splitLines().length == 2);
+	}
 }
 
 private bool claudeMcpStartupFailed(JSONFragment[] servers)
