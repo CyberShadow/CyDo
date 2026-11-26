@@ -49,6 +49,7 @@ import { MessageBox } from "./MessageBox";
 import closeIcon from "../icons/close.svg?raw";
 
 interface Props {
+  userBeforeWindow?: boolean;
   taskTid: number;
   messages: DisplayMessage[];
   replacementEvents: Map<number, AgnosticEvent>;
@@ -1044,6 +1045,7 @@ export function MessageList({
   taskTid,
   messages,
   replacementEvents,
+  userBeforeWindow,
   historyOperations,
   blocks,
   bandStatus,
@@ -1275,15 +1277,17 @@ export function MessageList({
       };
     }, [composedMessages, blocks]);
 
-  const firstUserMessage = topLevelMessages.find(
-    (msg) =>
-      msg.type === "user" &&
-      !msg.isMeta &&
-      !msg.isSynthetic &&
-      !msg.isSidechain &&
-      !msg.pending &&
-      !msg.parentToolUseId,
-  );
+  const firstUserMessage = userBeforeWindow
+    ? undefined
+    : topLevelMessages.find(
+        (msg) =>
+          msg.type === "user" &&
+          !msg.isMeta &&
+          !msg.isSynthetic &&
+          !msg.isSidechain &&
+          !msg.pending &&
+          !msg.parentToolUseId,
+      );
 
   return (
     <ReplacementEventsContext.Provider value={replacementEvents}>

@@ -41,8 +41,9 @@ export function replayInitialState(driver: Driver): TaskState {
 export function* replayStream(
   driver: Driver,
   seed: number,
+  { windowed = false } = {},
 ): Generator<ReplayOperation> {
-  let seq = 0;
+  let seq = windowed ? -1 : 0;
   function* emit(event: BoundaryEvent): Generator<ReplayOperation> {
     const eventSeq = ++seq;
     yield {
@@ -140,20 +141,79 @@ export function* replayStream(
   });
   yield* emit({ type: "session/cost", total_cost_usd: 0.02 });
 
+  const backgroundTool = "background-tool";
+  const backgroundTask = "background-task";
+  const backgroundThinking = "background-thinking";
+  let firstUser: Extract<ReplayOperation, { kind: "boundary" }> | undefined;
   for (let turn = 0; ; turn++) {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
     const prefix = `turn-${turn}`;
     const item = `${prefix}-item`;
     const task = `${prefix}-task`;
     const text = `Generated text ${seed}`;
-    yield* emit({
+    const user = {
       type: "item/started",
       item_type: "user_message",
       item_id: `${prefix}-user`,
       uuid: `${prefix}-user`,
       content: [{ type: "text", text }],
       history_boundary: { kind: "user", anchor: `${prefix}-user` },
-    });
+    } satisfies BoundaryEvent;
+    yield* emit(user);
+    const userSeq = seq;
+    if (windowed && turn === 0) {
+      firstUser = {
+        kind: "boundary",
+        event: user,
+        seq: userSeq,
+      };
+    }
+    if (windowed && turn === 2) {
+      yield* emit({
+        type: "task/updated",
+        task_id: backgroundTask,
+        status: "waiting",
+      });
+      for (const boundary of [
+        firstUser!,
+        { kind: "boundary" as const, event: user, seq: userSeq },
+      ]) {
+        yield {
+          ...boundary,
+          event: {
+            ...boundary.event,
+            history_boundary: {
+              kind: "user",
+              anchor: `${boundary.event.history_boundary!.anchor}-replaced`,
+            },
+          },
+        };
+      }
+      yield* emit({
+        type: "item/delta",
+        item_id: backgroundTool,
+        delta_type: "output_delta",
+        content: "late output",
+      });
+      yield* emit({ type: "item/completed", item_id: backgroundTool });
+      yield* emit({
+        type: "item/result",
+        item_id: backgroundTool,
+        content: "late result",
+      });
+      yield* emit({ type: "item/abandoned", item_id: backgroundThinking });
+      yield* emit({
+        type: "cydo/item_enriched",
+        item_id: backgroundTask,
+        target_tid: 100,
+      });
+      yield* emit({
+        type: "task/notification",
+        task_id: backgroundTask,
+        status: "completed",
+        summary: "Background work finished",
+      });
+    }
     yield* emit({
       type: "item/started",
       item_type: "thinking",
@@ -174,6 +234,47 @@ export function* replayStream(
       content: " delta",
     });
     yield* emit({ type: "item/completed", item_id: item });
+    if (windowed && turn === 0) {
+      for (const [item_id, name] of [
+        [backgroundTool, "Bash"],
+        [backgroundTask, "Task"],
+      ] as const) {
+        yield* emit({
+          type: "item/started",
+          item_type: "tool_use",
+          item_id,
+          name,
+        });
+      }
+      yield* emit({
+        type: "task/started",
+        task_id: backgroundTask,
+        tool_use_id: backgroundTask,
+      });
+      yield* emit({
+        type: "item/started",
+        item_type: "thinking",
+        item_id: backgroundThinking,
+        text: "later abandoned",
+      });
+    }
+    if (windowed && turn <= 2) {
+      yield* emit({
+        type: "item/started",
+        item_type: "text",
+        item_id: `background-child-${turn}`,
+        text,
+        parent_tool_use_id: backgroundTask,
+        is_sidechain: true,
+      });
+      if (turn === 2) {
+        yield* emit({
+          type: "turn/stop",
+          parent_tool_use_id: backgroundTask,
+          is_sidechain: true,
+        });
+      }
+    }
     yield* emit({
       type: "item/started",
       item_type: "tool_use",

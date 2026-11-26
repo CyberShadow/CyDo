@@ -6,7 +6,8 @@ import {
 } from "./sessionReducer";
 import { makeTaskState, TaskState } from "./types";
 import { deriveBandStatus } from "./components/StatusBand";
-import { reduceTaskEvent } from "./taskFrames";
+import { applyTaskControl, reduceTaskEvent } from "./taskFrames";
+import { beginTaskHistoryReplay } from "./historyReplayReset";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
 import type {
@@ -3025,6 +3026,59 @@ describe("live Claude merged sends", () => {
     merged_uuids: [member],
   };
 
+  it("rejects a merge with no canonical row in full history", () => {
+    expect(() => reduceMessage(makeState(), merge)).toThrow(
+      `Missing canonical user message for merge ${canonical}`,
+    );
+  });
+
+  it("removes visible members when a live merge names a pre-window canonical row", () => {
+    const start = 10;
+    const window = beginTaskHistoryReplay(
+      { ...makeState(), driver: "claude" },
+      {
+        type: "task_history_start",
+        tid: 1,
+        total: 2,
+        window_start: start,
+        history_length: start + 2,
+        user_before_window: true,
+      },
+    );
+    const withUnrelated = reduceMessage(
+      window,
+      echo("unrelated", "keep me"),
+      start,
+    );
+    const withEcho = reduceMessage(withUnrelated, memberEcho, start + 1);
+    const loaded = applyTaskControl(withEcho, {
+      type: "task_history_end",
+      tid: 1,
+    });
+    expect(loaded.messages.map((row) => row.nativeId)).toEqual([
+      "unrelated",
+      member,
+    ]);
+    const optimisticNonce = "optimistic-member";
+    const optimistic = {
+      id: optimisticNonce,
+      type: "user" as const,
+      nonce: optimisticNonce,
+      content: [{ type: "text" as const, text: "pending member" }],
+      pending: true,
+      isProvisional: true,
+      ackState: 4 as const,
+    };
+    const merged = reduceMessage(
+      { ...loaded, messages: [...loaded.messages, optimistic] },
+      { ...merge, merged_uuids: [member, optimisticNonce] },
+      start + 2,
+    );
+    expect(merged.messages).toEqual(withUnrelated.messages);
+    // A later member echo can only be suppressed by a visible canonical row.
+    // The recorded Claude ordering puts member echoes before the canonical echo.
+  });
+
   const context = {
     type: "agent/context",
     uuid: "00000000-0000-4000-8000-000000000003",
@@ -3034,29 +3088,23 @@ describe("live Claude merged sends", () => {
     owner: { kind: "message", id: canonical },
   } satisfies AgentContextEvent;
 
-  it.each([
-    ["after the merge", [memberEcho, canonicalEcho, merge, context]],
-    ["before the canonical echo", [memberEcho, context, canonicalEcho, merge]],
-  ] as const)(
-    "shows canonical context on the sole merged bubble %s",
-    (_, events) => {
-      let state: TaskState = { ...makeState(), driver: "claude" };
-      for (const event of events) {
-        state = reduceMessage(state, event);
-      }
+  it("shows canonical context on the sole merged bubble", () => {
+    let state: TaskState = { ...makeState(), driver: "claude" };
+    for (const event of [memberEcho, canonicalEcho, merge, context]) {
+      state = reduceMessage(state, event);
+    }
 
-      expect(state.messages).toEqual([
-        expect.objectContaining({
-          type: "user",
-          nativeId: canonical,
-          content: canonicalEcho.content,
-          mergedUuids: [member],
-          rawSource: [canonicalEcho, context],
-          contextRecords: [context],
-        }),
-      ]);
-    },
-  );
+    expect(state.messages).toEqual([
+      expect.objectContaining({
+        type: "user",
+        nativeId: canonical,
+        content: canonicalEcho.content,
+        mergedUuids: [member],
+        rawSource: [canonicalEcho, context],
+        contextRecords: [context],
+      }),
+    ]);
+  });
 
   it.each([
     ["after both echoes", [memberEcho, canonicalEcho, merge]],
@@ -3339,84 +3387,26 @@ describe("agent context ownership", () => {
     owner: { kind: "message", id: prompt.uuid },
   } satisfies AgentContextEvent;
 
-  function replay(events: readonly AgnosticEvent[]) {
-    return events.reduce(
-      (state, event, seq) => reduceMessage(state, event, seq),
-      makeTaskState(1),
-    );
+  function replay(events: readonly AgnosticEvent[], start = 0) {
+    return events
+      .slice(start)
+      .reduce(
+        (state, event, index) => reduceMessage(state, event, start + index),
+        { ...makeTaskState(1), historyWindowStart: start },
+      );
   }
 
-  it("holds user-owned source until the native echo and preserves its sequence", () => {
-    const record = { ...reminder, setup_anchor: prompt.uuid };
-    const initial = replay([boundary]);
-    const held = reduceMessage(initial, record, 2);
-    expect(held.messages).toBe(initial.messages);
-    expect(held.pendingContext.size).toBe(1);
-
-    const flushed = reduceMessage(held, prompt, 1);
-    const immediate = reduceMessage(
-      reduceMessage(initial, prompt, 1),
-      record,
-      2,
-    );
-    expect(flushed.messages).toEqual(immediate.messages);
-    expect(flushed.messages[1]).toMatchObject({
-      rawSource: [prompt, record],
-      seq: [1, 2],
-      setupContext: [record],
-    });
-    expect(flushed.pendingContext.size).toBe(0);
-  });
-
-  it("waits for the native echo to displace a provisional user placeholder", () => {
-    const placeholder = {
-      id: "queued-user",
-      type: "user" as const,
-      content: prompt.content,
-      expectedNativeUuid: prompt.uuid,
-      isProvisional: true,
-      pending: true,
-    };
-    const initial = { ...makeTaskState(1), messages: [placeholder] };
-    const held = reduceMessage(initial, reminder, 0);
-    expect(held.messages[0]).toBe(placeholder);
-    expect(held.pendingContext.size).toBe(1);
-
-    const flushed = reduceMessage(held, { ...prompt, is_replay: true }, 1);
-    expect(flushed.messages).toEqual([
-      expect.objectContaining({
-        nativeId: prompt.uuid,
-        rawSource: [{ ...prompt, is_replay: true }, reminder],
-        contextRecords: [reminder],
-      }),
-    ]);
-    expect(flushed.messages[0]?.isProvisional).toBeUndefined();
-    expect(flushed.pendingContext.size).toBe(0);
-  });
-
-  it("flushes assistant records at turn stop in arrival order", () => {
-    const stop = {
-      type: "turn/stop",
-      uuid: "assistant",
-    } satisfies AgnosticEvent;
-    const owner = { kind: "message", id: stop.uuid } as const;
-    const first = { ...reminder, uuid: "first", owner };
-    const second = { ...first, uuid: "second", setup_anchor: user.uuid };
-    const third = { ...first, uuid: "third" };
-    const held = replay([user, reply, first, second, third]);
-    expect(held.messages[1]?.rawSource).toBe(reply);
-    expect(held.pendingContext.size).toBe(1);
-
-    const flushed = reduceMessage(held, stop, 5);
-    expect(flushed.messages[1]).toMatchObject({
-      nativeId: stop.uuid,
-      rawSource: [reply, stop, first, second, third],
-      seq: [1, 5, 2, 3, 4],
-      contextRecords: [first, third],
-    });
-    expect(flushed.messages[0]?.setupContext).toEqual([second]);
-    expect(flushed.pendingContext.size).toBe(0);
-  });
+  const stop = {
+    type: "turn/stop",
+    uuid: "assistant",
+  } satisfies AgnosticEvent;
+  const notice = {
+    type: "agent/notice",
+    uuid: "notice",
+    severity: "info",
+    subject: "Claude",
+    body: "Informational notice",
+  } satisfies AgnosticEvent;
 
   const tool = {
     type: "item/started",
@@ -3430,227 +3420,97 @@ describe("agent context ownership", () => {
     owner: { kind: "tool", id: tool.item_id },
   } satisfies AgentContextEvent;
 
-  const routingCases = (["provisional", "native", "tool"] as const).flatMap(
-    (owner) =>
-      (["immediate", "held"] as const).flatMap((arrival) =>
-        (["unanchored", "anchored"] as const).flatMap((placement) =>
-          (["displayed", "bookkeeping", "queued_command"] as const).map(
-            (category) => ({ owner, arrival, placement, category }),
-          ),
-        ),
-      ),
-  );
-
-  it.each(routingCases)(
-    "routes $owner $arrival $placement $category context",
-    ({ owner, arrival, placement, category }) => {
-      const isTool = owner === "tool";
-      const anchored = placement === "anchored";
-      const displayed = category === "displayed";
-      const placeholder = {
-        id: "queued-user",
-        type: "user" as const,
-        content: prompt.content,
-        expectedNativeUuid: prompt.uuid,
-        isProvisional: true,
-        pending: true,
-      };
-      const initial = makeTaskState(1);
-      if (owner === "provisional") initial.messages = [placeholder];
-
-      const ownerEvent = isTool
-        ? tool
-        : { ...prompt, is_replay: owner === "provisional" };
-      const record = {
-        ...(isTool ? toolRecord : reminder),
-        category: displayed ? reminder.category : category,
-        kind: category === "bookkeeping" ? "bookkeeping" : "model_context",
-        model_text:
-          category === "bookkeeping" ? undefined : reminder.model_text,
-        setup_anchor: anchored ? boundary.uuid : undefined,
-      } satisfies AgentContextEvent;
-
-      const registrations: AgnosticEvent[] = anchored
-        ? [boundary, ownerEvent]
-        : [ownerEvent];
-      const register = (state: ReturnType<typeof makeTaskState>) =>
-        registrations.reduce(
-          (next, event) => reduceMessage(next, event),
-          state,
-        );
-      const beforeRecord = arrival === "held" ? initial : register(initial);
-      const received = reduceMessage(beforeRecord, record);
-      if (arrival === "held") {
-        expect(received.messages).toBe(beforeRecord.messages);
-        expect([...received.pendingContext.keys()]).toEqual(
-          displayed && anchored
-            ? [
-                `${record.owner.kind}:${record.owner.id}`,
-                `message:${boundary.uuid}`,
-              ]
-            : [`${record.owner.kind}:${record.owner.id}`],
-        );
-      }
-      const state = arrival === "held" ? register(received) : received;
-
-      const blockKey = state.itemIdMap.get(tool.item_id);
-      const message = state.messages.find((candidate) =>
-        isTool
-          ? candidate.blockIds?.includes(blockKey!)
-          : candidate.nativeId === prompt.uuid,
-      )!;
-      const lineOrFooter = displayed && !anchored ? [record] : undefined;
-      expect(message.rawSource).toEqual([ownerEvent, record]);
-      expect(message.contextRecords).toEqual(isTool ? undefined : lineOrFooter);
-      expect(message.setupContext).toBeUndefined();
-      if (isTool) {
-        const block = state.blocks.get(blockKey!);
-        expect(block?.type).toBe("tool_use");
-        expect(block?.type === "tool_use" && block.contextRecords).toEqual(
-          lineOrFooter,
-        );
-      }
-      const anchor = state.messages.find(
-        (candidate) => candidate.nativeId === boundary.uuid,
-      );
-      expect(anchor?.setupContext).toEqual(
-        displayed && anchored ? [record] : undefined,
-      );
-      if (anchored) {
-        expect(anchor?.rawSource).toBe(boundary);
-        expect(anchor?.contextRecords).toBeUndefined();
-      }
-      expect(placeholder).not.toHaveProperty("rawSource");
-      expect(placeholder).not.toHaveProperty("setupContext");
-      expect(placeholder).not.toHaveProperty("contextRecords");
-      expect(state.messages.some((candidate) => candidate.isProvisional)).toBe(
-        false,
-      );
-      expect(state.pendingContext.size).toBe(0);
-    },
-  );
-
-  it.each(["before", "after"] as const)(
-    "attaches context arriving %s a standalone notice",
-    (arrival) => {
-      const notice = {
-        type: "agent/notice",
-        uuid: "notice",
-        severity: "info",
-        subject: "Claude",
-        body: "Informational notice",
-      } satisfies AgnosticEvent;
+  it.each([
+    { target: "user echo", events: [prompt], id: prompt.uuid },
+    { target: "assistant stop", events: [reply, stop], id: stop.uuid },
+    { target: "standalone notice", events: [notice], id: notice.uuid },
+    { target: "folded notice", events: [reply, notice, stop], id: notice.uuid },
+    { target: "compact boundary", events: [boundary], id: boundary.uuid },
+    { target: "command output", events: [stdout], id: stdout.uuid },
+    { target: "tool call", events: [tool, stop], id: tool.item_id },
+  ])(
+    "routes $target context in full replay and drops it past its owner",
+    ({ events, id }) => {
       const record = {
         ...reminder,
-        owner: { kind: "message", id: notice.uuid },
+        owner: { kind: id === tool.item_id ? "tool" : "message", id },
       } satisfies AgentContextEvent;
-      const events = arrival === "before" ? [record, notice] : [notice, record];
-      const state = replay(events);
-
-      expect(state.messages).toHaveLength(1);
-      expect(state.messages[0]).toMatchObject({
-        type: "diagnostic",
-        nativeId: notice.uuid,
-        rawSource: [notice, record],
-        seq: [events.indexOf(notice), events.indexOf(record)],
-        contextRecords: [record],
+      const history = [...events, user, record];
+      const full = replay(history);
+      expect(full.messages[0]).toMatchObject({
+        rawSource: [...events, record],
+        seq: [...events.map((_, index) => index), events.length + 1],
       });
-      expect(state.pendingContext.size).toBe(0);
-    },
-  );
-
-  it.each(["before", "after"] as const)(
-    "attaches context arriving %s a notice folded into the assistant",
-    (arrival) => {
-      const notice = {
-        type: "agent/notice",
-        uuid: "notice",
-        severity: "info",
-        subject: "Claude",
-        body: "Informational notice",
-      } satisfies AgnosticEvent;
-      const noticeRecord = {
-        ...reminder,
-        uuid: "notice-context",
-        owner: { kind: "message", id: notice.uuid },
-      } satisfies AgentContextEvent;
-      const stop = {
-        type: "turn/stop",
-        uuid: "assistant",
-      } satisfies AgnosticEvent;
-      const replyRecord = {
-        ...reminder,
-        uuid: "reply-context",
-        owner: { kind: "message", id: stop.uuid },
-      } satisfies AgentContextEvent;
-
-      const pair =
-        arrival === "before" ? [noticeRecord, notice] : [notice, noticeRecord];
-      const streaming = replay([user, reply, ...pair, replyRecord]);
-      expect(streaming.messages).toHaveLength(2);
-      expect(streaming.messages[1]).toMatchObject({
-        rawSource: [reply, notice, noticeRecord],
-        contextRecords: [noticeRecord],
-      });
-
-      const stopped = reduceMessage(streaming, stop, 5);
-      expect(stopped.messages[1]).toMatchObject({
-        nativeId: stop.uuid,
-        rawSource: [reply, notice, noticeRecord, stop, replyRecord],
-        contextRecords: [noticeRecord, replyRecord],
-      });
-      expect(stopped.pendingContext.size).toBe(0);
-
-      const lateRecord = { ...noticeRecord, uuid: "late-notice-context" };
-      const completed = reduceMessage(stopped, lateRecord, 6);
-      expect(completed.messages[1]).toMatchObject({
-        nativeId: stop.uuid,
-        rawSource: [reply, notice, noticeRecord, stop, replyRecord, lateRecord],
-        contextRecords: [noticeRecord, replyRecord, lateRecord],
-      });
-      expect(completed.pendingContext.size).toBe(0);
-    },
-  );
-
-  it.each([true, false])(
-    "keeps folded notice and assistant context in arrival order (assistant first: %s)",
-    (assistantFirst) => {
-      const notice = {
-        type: "agent/notice",
-        uuid: "folded-notice",
-        severity: "info",
-        subject: "Claude",
-        body: "Informational notice",
-      } satisfies AgnosticEvent;
-      const stop = {
-        type: "turn/stop",
-        uuid: "assistant",
-      } satisfies AgnosticEvent;
-      const assistantRecord = {
-        ...reminder,
-        uuid: "assistant-record",
-        owner: { kind: "message", id: stop.uuid },
-      } satisfies AgentContextEvent;
-      const noticeRecord = {
-        ...reminder,
-        uuid: "notice-record",
-        owner: { kind: "message", id: notice.uuid },
-      } satisfies AgentContextEvent;
-      const ordered = assistantFirst
-        ? [assistantRecord, noticeRecord]
-        : [noticeRecord, assistantRecord];
-      const events: AgnosticEvent[] = [user, reply, notice, ...ordered, stop];
-      const state = replay(events);
-      const message = state.messages[1]!;
-      expect(message.contextRecords).toEqual(ordered);
-      const raw = message.rawSource as AgnosticEvent[];
-      expect(raw.filter((event) => event.type === "agent/context")).toEqual(
-        ordered,
+      if (record.owner.kind === "tool") {
+        expect(full.blocks.get(full.itemIdMap.get(id)!)).toMatchObject({
+          type: "tool_use",
+          contextRecords: [record],
+        });
+        expect(full.messages[0]?.contextRecords).toBeUndefined();
+      } else {
+        expect(full.messages[0]?.contextRecords).toEqual([record]);
+      }
+      expect(replay(history, events.length).messages).toEqual(
+        replay([...events, user], events.length).messages,
       );
-      expect(raw.map((event) => events.indexOf(event))).toEqual(message.seq);
-      expect(state.pendingContext.size).toBe(0);
+      expect(() => replay([user, record])).toThrow(
+        `Missing context target ${record.owner.kind}:${id}`,
+      );
     },
   );
+
+  it("attaches context to the native echo that replaces a provisional user message", () => {
+    const placeholder = {
+      id: "queued-user",
+      type: "user" as const,
+      content: prompt.content,
+      expectedNativeUuid: prompt.uuid,
+      isProvisional: true,
+      pending: true,
+    };
+    const initial = { ...makeTaskState(1), messages: [placeholder] };
+    expect(() => reduceMessage(initial, reminder, 1)).toThrow(
+      `Missing context target message:${prompt.uuid}`,
+    );
+
+    const echo = { ...prompt, is_replay: true };
+    const state = reduceMessage(reduceMessage(initial, echo, 0), reminder, 1);
+    expect(state.messages).toEqual([
+      expect.objectContaining({
+        nativeId: prompt.uuid,
+        rawSource: [echo, reminder],
+        seq: [0, 1],
+        contextRecords: [reminder],
+      }),
+    ]);
+    expect(state.messages[0]?.isProvisional).toBeUndefined();
+  });
+
+  it("keeps context for a folded notice and its assistant in stream order", () => {
+    const noticeRecord = {
+      ...reminder,
+      owner: { kind: "message", id: notice.uuid },
+    } satisfies AgentContextEvent;
+    const assistantRecord = {
+      ...reminder,
+      uuid: "assistant-record",
+      owner: { kind: "message", id: stop.uuid },
+    } satisfies AgentContextEvent;
+    const state = replay([
+      user,
+      reply,
+      notice,
+      stop,
+      assistantRecord,
+      noticeRecord,
+    ]);
+    expect(state.messages[1]).toMatchObject({
+      nativeId: stop.uuid,
+      rawSource: [reply, notice, stop, assistantRecord, noticeRecord],
+      seq: [1, 2, 3, 4, 5],
+      contextRecords: [assistantRecord, noticeRecord],
+    });
+  });
 
   it("puts tool context on the tool block and in its assistant message's source", () => {
     const record = toolRecord;
@@ -3665,65 +3525,16 @@ describe("agent context ownership", () => {
     });
   });
 
-  it("holds context for a tool that has yet to start", () => {
-    const before = replay([user]);
-    const held = reduceMessage(before, toolRecord, 1);
-    expect(held.messages).toBe(before.messages);
-    expect(held.blocks).toBe(before.blocks);
-    expect(held.pendingContext.has(`tool:${tool.item_id}`)).toBe(true);
-
-    const flushed = reduceMessage(held, tool, 2);
-    expect(flushed.messages[1]).toMatchObject({
-      rawSource: [tool, toolRecord],
-      seq: [2, 1],
-    });
-    expect(
-      flushed.blocks.get(flushed.itemIdMap.get(tool.item_id)!),
-    ).toMatchObject({
-      type: "tool_use",
-      contextRecords: [toolRecord],
-    });
-    expect(flushed.pendingContext.size).toBe(0);
-  });
-
-  it.each(["before", "after"] as const)(
-    "rejects a tool owner when the record arrives %s the text block",
-    (order) => {
-      const record = {
-        ...reminder,
-        owner: { kind: "tool", id: reply.item_id },
-      } satisfies AgentContextEvent;
-      const [first, second] =
-        order === "before" ? [record, reply] : [reply, record];
-      const state = replay([first]);
-      expect(() => reduceMessage(state, second, 1)).toThrow(
-        `Context owner ${reply.item_id} is not a tool call`,
-      );
-    },
-  );
-
-  it("rejects the invalid tool owner independently of a setup anchor with the same ID", () => {
+  it("rejects a text block as a tool owner even with a matching setup anchor", () => {
     const anchor = { ...boundary, uuid: reply.item_id };
     const record = {
       ...toolRecord,
       owner: { kind: "tool", id: reply.item_id },
       setup_anchor: anchor.uuid,
     } satisfies AgentContextEvent;
-    const held = replay([record]);
-    expect([...held.pendingContext.keys()]).toEqual([
-      `tool:${reply.item_id}`,
-      `message:${reply.item_id}`,
-    ]);
-    const anchored = reduceMessage(held, anchor, 1);
-    expect(anchored.messages[0]?.setupContext).toEqual([record]);
-    expect([...anchored.pendingContext.keys()]).toEqual([
-      `tool:${reply.item_id}`,
-    ]);
-    for (const state of [held, anchored]) {
-      expect(() => reduceMessage(state, reply, 2)).toThrow(
-        `Context owner ${reply.item_id} is not a tool call`,
-      );
-    }
+    expect(() => replay([anchor, reply, record])).toThrow(
+      `Context owner ${reply.item_id} is not a tool call`,
+    );
   });
 
   it.each([
@@ -3753,21 +3564,20 @@ describe("agent context ownership", () => {
     },
   );
 
-  it("flushes source and setup operations when their native compact banner appears", () => {
+  it("attaches raw source and setup to a shared owner and anchor", () => {
     const record = {
       ...setup,
       owner: { kind: "message", id: boundary.uuid },
     } satisfies AgentContextEvent;
-    const state = replay([record, boundary]);
-    expect(state.messages).toEqual([
+    expect(replay([boundary, record]).messages).toEqual([
       expect.objectContaining({
         type: "compact_boundary",
         nativeId: boundary.uuid,
         rawSource: [boundary, record],
+        seq: [0, 1],
         setupContext: [record],
       }),
     ]);
-    expect(state.pendingContext.size).toBe(0);
   });
 
   it.each(["codex", "copilot"] as const)(
@@ -3777,44 +3587,30 @@ describe("agent context ownership", () => {
         type: "session/compacted",
         compact_metadata: boundary.compact_metadata,
       } satisfies AgnosticEvent;
-      const before = reduceMessage({ ...makeTaskState(1), driver }, setup, 0);
-      const after = reduceMessage(before, event, 1);
+      const after = reduceMessage({ ...makeTaskState(1), driver }, event, 0);
       expect(after.messages).toEqual([
         expect.objectContaining({
           type: "compact_boundary",
           content: [],
           compactMetadata: { trigger: "manual", preTokens: 15 },
           rawSource: event,
-          seq: 1,
+          seq: 0,
         }),
       ]);
       expect(after.messages[0]?.nativeId).toBeUndefined();
       expect(after.messages[0]?.setupContext).toBeUndefined();
-      expect(after.pendingContext).toEqual(before.pendingContext);
     },
   );
 
-  it.each([
-    { order: "anchor → owner → record", events: [boundary, stdout, setup] },
-    { order: "record → owner → anchor", events: [setup, stdout, boundary] },
-    { order: "owner → record → anchor", events: [stdout, setup, boundary] },
-  ])("routes setup once in order $order", ({ events }) => {
-    const state = replay(events);
-    const anchor = state.messages.find(
-      (message) => message.type === "compact_boundary",
-    );
-    const owner = state.messages.find(
-      (message) => message.type === "assistant",
-    );
-    expect(owner?.rawSource).toEqual([stdout, setup]);
-    expect(owner?.contextRecords).toBeUndefined();
-    expect(anchor?.rawSource).toEqual(boundary);
-    expect(anchor?.setupContext).toEqual([setup]);
-    expect(state.pendingContext.size).toBe(0);
-  });
-
+  const summary = {
+    ...user,
+    uuid: "8741fd6c-a8cb-4126-b067-6d8231274d7c",
+    isCompactSummary: true,
+    content: [{ type: "text", text: "Summary of the previous conversation" }],
+  } satisfies AgnosticEvent;
   const capturedLog = [
     boundary,
+    summary,
     stdout,
     setup,
     prompt,
@@ -3823,17 +3619,83 @@ describe("agent context ownership", () => {
     toolRecord,
   ];
 
+  it("retains compact command source when the window starts at the compact summary", () => {
+    const state = replay(capturedLog, 1);
+    expect(state.messages).toMatchObject([
+      { isCompactSummary: true, rawSource: summary, seq: 1 },
+      { rawSource: [stdout, setup], seq: [2, 3] },
+      { rawSource: [prompt, reminder], seq: [4, 5] },
+      { rawSource: [tool, toolRecord], seq: [6, 7] },
+    ]);
+    expect(
+      state.messages.every((message) => message.setupContext === undefined),
+    ).toBe(true);
+  });
+
+  it("retains compact setup and command source when a window starts before the compaction", () => {
+    const state = replay([tool, stop, user, ...capturedLog], 2);
+    const anchor = state.messages.find(
+      (message) => message.nativeId === boundary.uuid,
+    );
+    const owner = state.messages.find(
+      (message) => message.nativeId === stdout.uuid,
+    );
+    expect(anchor).toMatchObject({
+      rawSource: boundary,
+      seq: 3,
+      setupContext: [setup],
+    });
+    expect(owner).toMatchObject({ rawSource: [stdout, setup], seq: [5, 6] });
+    expect(owner?.contextRecords).toBeUndefined();
+  });
+
+  it("omits compact setup when the window starts at the next prompt", () => {
+    const state = replay(capturedLog, 4);
+    expect(state.messages).toMatchObject([
+      { rawSource: [prompt, reminder], seq: [4, 5] },
+      { rawSource: [tool, toolRecord], seq: [6, 7] },
+    ]);
+    expect(state.messages[0]?.setupContext).toBeUndefined();
+  });
+
+  it("keeps setup display when a replay window retains the anchor but omits the owner", () => {
+    const record = { ...reminder, setup_anchor: boundary.uuid };
+    const history = [prompt, user, boundary, record];
+    expect(replay(history, 1).messages).toEqual([
+      expect.objectContaining({ rawSource: user, seq: 1 }),
+      expect.objectContaining({
+        rawSource: boundary,
+        seq: 2,
+        setupContext: [record],
+      }),
+    ]);
+    expect(() => replay([user, boundary, record])).toThrow(
+      `Missing context target message:${prompt.uuid}`,
+    );
+  });
+
+  it.each([
+    {
+      target: "command output",
+      events: [boundary, summary, setup],
+      id: stdout.uuid,
+    },
+    {
+      target: "setup anchor",
+      events: [summary, stdout, setup],
+      id: boundary.uuid,
+    },
+  ])("rejects a missing compact $target in full replay", ({ events, id }) => {
+    expect(() => replay(events)).toThrow(
+      `Missing context target message:${id}`,
+    );
+  });
+
   it("preserves messages and blocks outside the source and context fields", () => {
     const shape = (state: ReturnType<typeof replay>) => ({
       messages: state.messages.map(
-        ({
-          rawSource,
-          seq,
-          contextRecords,
-          setupContext,
-          contextSourceOrder,
-          ...message
-        }) => message,
+        ({ rawSource, seq, contextRecords, setupContext, ...message }) =>
+          message,
       ),
       blocks: [...state.blocks].map(([key, block]) => {
         if (block.type !== "tool_use") return [key, block];
@@ -3856,26 +3718,22 @@ describe("agent context ownership", () => {
     );
   });
 
-  it("reconstructs the same sources, sequences, and placements on reload", () => {
-    const first = replay(capturedLog);
-    const reloaded = replay(capturedLog);
-    expect(reloaded.messages).toEqual(first.messages);
-    expect(reloaded.blocks).toEqual(first.blocks);
-    expect(
-      reloaded.blocks.get(reloaded.itemIdMap.get(tool.item_id)!),
-    ).toMatchObject({
+  it("reconstructs compact and post-compact context in full replay", () => {
+    const state = replay(capturedLog);
+    expect(state.blocks.get(state.itemIdMap.get(tool.item_id)!)).toMatchObject({
       type: "tool_use",
       contextRecords: [toolRecord],
     });
-    expect(reloaded.messages).toMatchObject([
+    expect(state.messages).toMatchObject([
       { rawSource: boundary, seq: 0, setupContext: [setup] },
-      { rawSource: [stdout, setup], seq: [1, 2] },
+      { isCompactSummary: true, rawSource: summary, seq: 1 },
+      { rawSource: [stdout, setup], seq: [2, 3] },
       {
         rawSource: [prompt, reminder],
-        seq: [3, 4],
+        seq: [4, 5],
         contextRecords: [reminder],
       },
-      { rawSource: [tool, toolRecord], seq: [5, 6] },
+      { rawSource: [tool, toolRecord], seq: [6, 7] },
     ]);
   });
 });

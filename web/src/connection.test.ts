@@ -490,6 +490,7 @@ describe("Connection client behavior", () => {
         JSON.stringify({
           tid: 7,
           unconfirmedUserEvent: event,
+          seq: 0,
           correlation_id: correlationId,
           browser_nonce: browserNonce,
           native_uuid: nativeUuid,
@@ -502,6 +503,7 @@ describe("Connection client behavior", () => {
         browserNonce,
         nativeUuid,
         false,
+        0,
         correlationId,
       );
     },

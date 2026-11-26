@@ -144,7 +144,6 @@ export interface DisplayMessage {
   /** Owner identity for transcript context. History actions use uuid. */
   nativeId?: string;
   noticeNativeIds?: string[];
-  contextSourceOrder?: Extract<ContextOperation, { kind: "owner" }>[];
   contextRecords?: AgentContextEvent[];
   setupContext?: AgentContextEvent[];
   /** Timestamp of the first event that built this message (AbsTime stdTime units). */
@@ -352,18 +351,12 @@ export interface ItemEnrichment {
   spawnedTids?: ReadonlyMap<number, number>;
 }
 
-export type ContextOperation =
-  | { kind: "owner"; event: AgentContextEvent; seq?: number; order: number }
-  | { kind: "setup"; event: AgentContextEvent };
-
 export interface TaskState {
   usageProfile?: string;
   uuid: string;
   tid: number | null;
   status: TaskStatus;
   messages: DisplayMessage[];
-  pendingContext: Map<string, ContextOperation[]>;
-  nextContextOrder: number;
   streamingMessageCount: number;
   lastStderrRowId: string | undefined;
   mayHaveEchoPending: boolean;
@@ -394,6 +387,11 @@ export interface TaskState {
   historyTotal?: number;
   /** Number of history events received so far during loading. */
   historyReceived?: number;
+  historyWindowStart: number;
+  historyLength: number;
+  historyUserBeforeWindow: boolean;
+  historyWindowRequest?: number;
+  historyExpanding: boolean;
   /** User message candidates captured at the start of an in-flight reconciliation
    *  cycle. Set on the first task_reload that opens a cycle; cleared at the
    *  closing task_history_end. Untouched by intermediate reloads. */
@@ -493,8 +491,6 @@ export function makeTaskState(
     tid,
     status,
     messages: [],
-    pendingContext: new Map(),
-    nextContextOrder: 0,
     streamingMessageCount: 0,
     lastStderrRowId: undefined,
     mayHaveEchoPending: false,
@@ -514,6 +510,10 @@ export function makeTaskState(
     resumable,
     msgIdCounter: 0,
     pendingHistoryReplies: 0,
+    historyWindowStart: 0,
+    historyLength: 0,
+    historyUserBeforeWindow: false,
+    historyExpanding: false,
     title,
     historyLoaded,
     workspace,

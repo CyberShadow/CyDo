@@ -1631,6 +1631,7 @@ export function useTaskManager(
       nonce?: string,
       nativeUuid?: string,
       agentAcked = false,
+      seq?: number,
       correlationId?: string,
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
@@ -1665,9 +1666,10 @@ export function useTaskManager(
         nonce,
         nativeUuid,
         agentAcked,
+        seq,
         correlationId,
       );
-      commitTask(uuid, updated);
+      if (updated !== prev) commitTask(uuid, updated);
       executeDraftEffectsRef.current(effects);
     },
     [applyDraftEvent, commitTask],
@@ -2626,6 +2628,7 @@ export function useTaskManager(
           browserNonce?: string;
           nativeUuid?: string;
           agentAcked?: boolean;
+          seq?: number;
           correlationId?: string;
         }
       | {
@@ -2667,6 +2670,7 @@ export function useTaskManager(
             item.browserNonce,
             item.nativeUuid,
             item.agentAcked,
+            item.seq,
             item.correlationId,
           );
         else if (item.kind === "historyBoundary") {
@@ -2677,6 +2681,7 @@ export function useTaskManager(
           const task = liveStates.get(uuid);
           if (task === undefined)
             throw new Error(`Replacement for unknown task ${item.tid}`);
+          if (item.seq < task.historyWindowStart) continue;
           const hasTarget = task.messages.some(
             (message) =>
               message.seq === item.seq ||
@@ -2932,6 +2937,7 @@ export function useTaskManager(
       browserNonce,
       nativeUuid,
       agentAcked,
+      seq,
       correlationId,
     ) => {
       // Settle delivery immediately while keeping history replay batched.
@@ -2944,6 +2950,7 @@ export function useTaskManager(
         browserNonce,
         nativeUuid,
         agentAcked,
+        seq,
         correlationId,
       });
     };

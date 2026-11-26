@@ -92,6 +92,7 @@ const MockConnection = vi.hoisted(
       readonly sendPermissionPromptResponse =
         vi.fn<Connection["sendPermissionPromptResponse"]>();
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>();
+      readonly requestHistory = vi.fn<Connection["requestHistory"]>();
 
       connect() {
         this.onStatusChange("connected");
@@ -479,6 +480,70 @@ describe("task event batches", () => {
   function endHistory() {
     connection.onControlMessage({ type: "task_history_end", tid });
   }
+
+  it("discards a pre-window replacement before the next replay can reuse its sequence", async () => {
+    const olderUser = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "older-user",
+      uuid: "older-user",
+      content: [{ type: "text", text: "Older prompt" }],
+      history_boundary: { kind: "user", anchor: "older-user" },
+    } satisfies ReplayEvent["event"];
+    const laterUser = {
+      ...olderUser,
+      item_id: "later-user",
+      uuid: "later-user",
+      history_boundary: { kind: "user", anchor: "later-user" },
+    } satisfies ReplayEvent["event"];
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_start",
+        tid,
+        total: 1,
+        window_start: 2,
+        history_length: 3,
+        user_before_window: true,
+      });
+      connection.onTaskMessage(tid, laterUser, 2);
+      endHistory();
+    });
+
+    const before = currentTask();
+    await flush(() => {
+      connection.onHistoryBoundaryReplaced(
+        tid,
+        {
+          ...olderUser,
+          history_boundary: { kind: "user", anchor: "stale-anchor" },
+        },
+        1,
+      );
+    });
+    expect(currentTask()).toBe(before);
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_start",
+        tid,
+        total: 2,
+        window_start: 0,
+        history_length: 3,
+        user_before_window: false,
+      });
+      connection.onTaskMessage(tid, olderUser, 1);
+      connection.onTaskMessage(tid, laterUser, 2);
+      endHistory();
+    });
+    expect(currentTask()).toMatchObject({
+      historyLoaded: true,
+      messages: [{ uuid: "older-user" }, { uuid: "later-user" }],
+    });
+    expect(currentTask().replacementEvents.get(1)).toMatchObject({
+      history_boundary: { anchor: "older-user" },
+    });
+  });
 
   function completedHistory(task: TaskState): TaskState {
     return {

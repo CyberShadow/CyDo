@@ -46,7 +46,6 @@ describe("useExportedTaskManager", () => {
       setup_anchor: "boundary",
     } satisfies AgentContextEvent;
     const events: AgnosticEvent[] = [
-      record,
       {
         type: "item/started",
         item_type: "user_message",
@@ -68,6 +67,7 @@ describe("useExportedTaskManager", () => {
       },
       { type: "turn/stop" },
       { type: "session/compacted", uuid: "boundary" },
+      record,
     ];
     const expected = events.reduce(
       (state, event, index) => reduceMessage(state, event, index, undefined),
@@ -109,14 +109,13 @@ describe("useExportedTaskManager", () => {
       roots.render(h(Probe, {}), roots.create());
       const actual = manager?.getByTid(tid);
       expect(actual?.messages[0]).toMatchObject({
-        rawSource: [events[1], record],
-        seq: [1, 0],
+        rawSource: [events[0], record],
+        seq: [0, 5],
       });
       expect(actual?.messages.at(-1)).toMatchObject({
         type: "compact_boundary",
         setupContext: [record],
       });
-      expect(actual?.pendingContext.size).toBe(0);
       // Each reconstruction generates a fresh task UUID.
       expect(actual).toEqual({
         ...expected,

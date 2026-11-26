@@ -841,15 +841,19 @@ describe("MessageList parse-error rendering", () => {
         },
       ],
     ]);
-    const render = (historyOperations: {
-      fork: { first_user?: "jsonl" };
-      undo: { first_user?: "jsonl" };
-    }) =>
+    const render = (
+      historyOperations: {
+        fork: { first_user?: "jsonl"; user?: "jsonl" };
+        undo: { first_user?: "jsonl"; user?: "jsonl" };
+      },
+      userBeforeWindow?: boolean,
+    ) =>
       renderToString(
         <MessageListWithTaskLinks
           taskTid={1}
           messages={[message]}
           replacementEvents={replacementEvents}
+          userBeforeWindow={userBeforeWindow}
           historyOperations={historyOperations}
           blocks={new Map()}
           isProcessing={false}
@@ -870,6 +874,16 @@ describe("MessageList parse-error rendering", () => {
     expect(render({ fork: {}, undo: { first_user: "jsonl" } })).not.toContain(
       "fork-btn",
     );
+    const operations = {
+      fork: { first_user: "jsonl" },
+      undo: { user: "jsonl" },
+    } as const;
+    const full = render(operations, false);
+    expect(full).toContain("fork-btn");
+    expect(full).not.toContain("undo-btn");
+    const windowed = render(operations, true);
+    expect(windowed).toContain("undo-btn");
+    expect(windowed).not.toContain("fork-btn");
   });
 
   it.each([

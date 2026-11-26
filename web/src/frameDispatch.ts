@@ -48,6 +48,7 @@ interface FrameHandlers {
         browserNonce?: string,
         nativeUuid?: string,
         agentAcked?: boolean,
+        seq?: number,
         correlationId?: string,
       ) => void)
     | null;
@@ -151,6 +152,13 @@ export function dispatchServerFrame(
     handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if ("tid" in raw && typeof raw.tid === "number") {
     if ("unconfirmedUserEvent" in raw) {
+      if (typeof raw.seq !== "number") {
+        handlers.reportClientError(
+          "Unconfirmed user event is missing its sequence",
+          raw,
+        );
+        return;
+      }
       const browserNonce =
         typeof raw.browser_nonce === "string" ? raw.browser_nonce : undefined;
       handlers.onUnconfirmedUserMessage?.(
@@ -159,6 +167,7 @@ export function dispatchServerFrame(
         browserNonce,
         typeof raw.native_uuid === "string" ? raw.native_uuid : undefined,
         raw.agent_acked === true,
+        raw.seq,
         typeof raw.correlation_id === "string" ? raw.correlation_id : undefined,
       );
     } else if ("event" in raw) {

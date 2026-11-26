@@ -1,4 +1,4 @@
-import type { TaskReloadMessage } from "./protocol";
+import type { TaskHistoryStartMessage, TaskReloadMessage } from "./protocol";
 import { historyBoundaryOf } from "./historyBoundary";
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
 import {
@@ -86,7 +86,12 @@ export function snapshotUserDrafts(
           historyBoundaryOf(message, task.replacementEvents)?.anchor === anchor,
       )
     : -1;
-  if (anchor && anchorIndex < 0 && task.historyLoaded)
+  if (
+    anchor &&
+    anchorIndex < 0 &&
+    task.historyLoaded &&
+    task.historyWindowStart === 0
+  )
     throw new Error(`Missing undo anchor ${anchor} in full history`);
 
   const removed: DisplayMessage[] = [];
@@ -186,8 +191,6 @@ function resetTaskTimeline(
   return {
     ...task,
     messages: task.messages.filter(isOutboxOwnedUserInput),
-    pendingContext: new Map(),
-    nextContextOrder: 0,
     streamingMessageCount: 0,
     lastStderrRowId: undefined,
     replacementEvents: new Map(),
@@ -277,6 +280,7 @@ export function resetTaskForReload(
         ? task.inputDraft
         : undefined,
     preReloadDrafts,
+    historyExpanding: false,
   };
 }
 
@@ -287,15 +291,21 @@ export function resetTaskForReload(
  */
 export function beginTaskHistoryReplay(
   task: TaskState,
-  total: number,
+  message: TaskHistoryStartMessage,
 ): TaskState {
-  if (task.pendingHistoryReplies === 0)
-    return resetTaskForHistoryReplay(task, total);
-
+  const replay =
+    task.pendingHistoryReplies === 0
+      ? resetTaskForHistoryReplay(task, message.total)
+      : {
+          ...task,
+          historyLoaded: false,
+          historyTotal: message.total,
+          historyReceived: 0,
+        };
   return {
-    ...task,
-    historyLoaded: false,
-    historyTotal: total,
-    historyReceived: 0,
+    ...replay,
+    historyWindowStart: message.window_start,
+    historyLength: message.history_length,
+    historyUserBeforeWindow: message.user_before_window,
   };
 }

@@ -268,7 +268,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "permission_draft_updated":
       return applyPromptDraftUpdate(task, msg);
     case "task_history_start":
-      return beginTaskHistoryReplay(task, msg.total);
+      return beginTaskHistoryReplay(task, msg);
     case "task_history_end": {
       const pendingHistoryReplies = Math.max(0, task.pendingHistoryReplies - 1);
       if (pendingHistoryReplies > 0)
@@ -309,6 +309,12 @@ export function isReplaying(task: TaskState): boolean {
   return !task.historyLoaded && task.historyTotal !== undefined;
 }
 
+function isLiveBeforeHistoryWindow(task: TaskState, seq: number | undefined) {
+  return (
+    seq !== undefined && !isReplaying(task) && seq < task.historyWindowStart
+  );
+}
+
 export function reduceTaskEventIn(
   batch: WriteBatch,
   task: TaskState,
@@ -316,6 +322,7 @@ export function reduceTaskEventIn(
   seq?: number,
   ts?: number,
 ): TaskState {
+  if (isLiveBeforeHistoryWindow(task, seq)) return task;
   let updated = reduceMessageIn(batch, task, msg, seq, ts);
   if (hasHistoryBoundary(msg) && seq !== undefined)
     updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
@@ -407,16 +414,12 @@ export function reduceUnconfirmedUserMessage(
   browserNonce?: string,
   nativeUuid?: string,
   agentAcked = false,
+  seq?: number,
   correlationId?: string,
 ): TaskState {
   // An identity-less receipt has no provisional row for its echo to settle.
   if (!browserNonce && !nativeUuid) return prev;
   const ackState = agentAcked ? 2 : 3;
-  const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
-  const content = ((msg as Record<string, unknown>).content as
-    | AssistantContentBlock[]
-    | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
-
   const next = { ...prev, lastStderrRowId: undefined };
   const messages = prev.messages;
   if (browserNonce) {
@@ -442,6 +445,13 @@ export function reduceUnconfirmedUserMessage(
     )
   )
     return next;
+
+  if (isLiveBeforeHistoryWindow(prev, seq)) return prev;
+
+  const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
+  const content = ((msg as Record<string, unknown>).content as
+    | AssistantContentBlock[]
+    | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
 
   const msgIdCounter = prev.msgIdCounter + 1;
   return {

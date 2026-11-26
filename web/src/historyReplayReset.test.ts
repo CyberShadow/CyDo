@@ -589,7 +589,14 @@ describe("history replay reset", () => {
       ],
     };
 
-    const started = beginTaskHistoryReplay(reloaded, 4);
+    const started = beginTaskHistoryReplay(reloaded, {
+      type: "task_history_start",
+      tid: 1,
+      total: 4,
+      window_start: 0,
+      history_length: 4,
+      user_before_window: false,
+    });
 
     expect(started.messages).toEqual(reloaded.messages);
     expect(started.historyLoaded).toBe(false);
@@ -907,22 +914,7 @@ describe("history replay reset", () => {
   );
 });
 
-it("discards held context so it cannot attach to an echo after timeline reset", () => {
-  const record = {
-    type: "agent/context",
-    uuid: "record",
-    category: "hook_additional_context",
-    kind: "model_context",
-    model_text: ["Hook output"],
-    owner: { kind: "message", id: "user" },
-    setup_anchor: "user",
-  } satisfies Parameters<typeof reduceMessage>[1];
-  const before = reduceMessage(makeTaskState(1), record, 0);
-  expect(before.pendingContext.size).toBe(1);
-
-  const reset = resetTaskForHistoryReplay(before, 1);
-  expect(reset.pendingContext.size).toBe(0);
-
+it("restores context when a suffix replay expands to include its owner", () => {
   const echo = {
     type: "item/started",
     item_type: "user_message",
@@ -930,9 +922,55 @@ it("discards held context so it cannot attach to an echo after timeline reset", 
     uuid: "user",
     content: [],
   } satisfies Parameters<typeof reduceMessage>[1];
-  const replayed = reduceMessage(reset, echo, 0);
-  expect(replayed.messages[0]?.rawSource).toEqual(echo);
-  expect(replayed.messages[0]?.setupContext).toBeUndefined();
+  const next = { ...echo, item_id: "next", uuid: "next" };
+  const record = {
+    type: "agent/context",
+    uuid: "record",
+    category: "hook_additional_context",
+    kind: "model_context",
+    model_text: ["Hook output"],
+    owner: { kind: "message", id: echo.uuid },
+    setup_anchor: next.uuid,
+  } satisfies Parameters<typeof reduceMessage>[1];
+  const header = {
+    type: "task_history_start",
+    tid: 1,
+    total: 2,
+    window_start: 1,
+    history_length: 3,
+    user_before_window: true,
+  } as const;
+
+  const suffix = [next, record].reduce(
+    (state, event, index) => reduceMessage(state, event, index + 1),
+    beginTaskHistoryReplay(makeTaskState(1), header),
+  );
+  expect(suffix.messages).toEqual([
+    expect.objectContaining({
+      rawSource: next,
+      seq: 1,
+      setupContext: [record],
+    }),
+  ]);
+
+  const expanded = beginTaskHistoryReplay(suffix, {
+    ...header,
+    window_start: 0,
+    total: 3,
+    user_before_window: false,
+  });
+  const replayed = [echo, next, record].reduce(
+    (state, event, seq) => reduceMessage(state, event, seq),
+    expanded,
+  );
+  expect(replayed.messages).toEqual([
+    expect.objectContaining({ rawSource: [echo, record], seq: [0, 2] }),
+    expect.objectContaining({
+      rawSource: next,
+      seq: 1,
+      setupContext: [record],
+    }),
+  ]);
 });
 
 it("snapshots only unconfirmed rows when history is unavailable", () => {
@@ -962,9 +1000,17 @@ it("snapshots only unconfirmed rows when history is unavailable", () => {
     "history_lineage",
   ] as const) {
     const preReloadDrafts = snapshotUserDrafts(task, { reason });
-    expect(
-      reconcileInputDraft({ ...task, messages: [], preReloadDrafts }),
-    ).toBe("p1\n\np2");
+    for (const historyWindowStart of [0, 10]) {
+      expect(
+        reconcileInputDraft({
+          ...task,
+          messages: [],
+          preReloadDrafts,
+          historyWindowStart,
+          historyUserBeforeWindow: historyWindowStart > 0,
+        }),
+      ).toBe("p1\n\np2");
+    }
   }
   expect(snapshotUserDrafts(task, { reason: "edit" })).toBeUndefined();
 });
@@ -1011,6 +1057,12 @@ it("snapshots the suffix from the undo boundary", () => {
   expect(snapshot("after")).toEqual(["u3", "p1"]);
   expect(snapshot()).toEqual(["p1"]);
   expect(() => snapshot("missing")).toThrow("Missing undo anchor");
+  expect(
+    snapshotUserDrafts(
+      { ...task, historyWindowStart: 10 },
+      { reason: "undo", undo_anchor: "before-window" },
+    )?.map((draft) => draft.text),
+  ).toEqual(["u1", "u2", "u3", "p1"]);
 });
 
 it.each([

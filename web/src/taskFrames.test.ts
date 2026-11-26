@@ -424,3 +424,21 @@ it("maps and clears a held End in task snapshots", () => {
     false,
   );
 });
+
+it("ignores live stored rows before the loaded window", () => {
+  const task = {
+    ...makeTaskState(7),
+    historyWindowStart: 10,
+    historyLoaded: true,
+  };
+  const event = {
+    type: "item/started",
+    item_type: "user_message",
+    item_id: "older-prompt",
+    content: [{ type: "text", text: "older prompt" }],
+  } satisfies ItemStartedEvent;
+  expect(reduceTaskEvent(task, event, 9)).toBe(task);
+  expect(
+    reduceUnconfirmedUserMessage(task, event, "nonce", undefined, true, 9),
+  ).toBe(task);
+});

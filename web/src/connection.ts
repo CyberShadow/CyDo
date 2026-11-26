@@ -61,6 +61,7 @@ export class Connection {
         browserNonce?: string,
         nativeUuid?: string,
         agentAcked?: boolean,
+        seq?: number,
         correlationId?: string,
       ) => void)
     | null = null;

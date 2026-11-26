@@ -705,6 +705,7 @@ function SessionViewInner({
           taskTid={tid}
           messages={task.messages}
           replacementEvents={task.replacementEvents}
+          userBeforeWindow={task.historyUserBeforeWindow}
           historyOperations={task.historyOperations}
           blocks={task.blocks}
           isProcessing={task.isProcessing}

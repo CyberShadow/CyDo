@@ -16,7 +16,6 @@ import type {
   Block,
   CydoMeta,
   ItemEnrichment,
-  ContextOperation,
 } from "./types";
 import type { HistoryBoundary } from "./types";
 import { itemBlockKey } from "./types";
@@ -488,15 +487,23 @@ function reduceTaskLifecycle(
       t.blocks.set(key, updated);
       return t;
     }
+    // A bounded replay may omit the launcher but receive its start later.
+    if (block === undefined && s.historyWindowStart > 0) return s;
   }
+  let state = s;
   if (msg.type === "task/notification") {
     const next = withNativeTaskState(b, s, msg, {
       status: msg.status,
       summary: msg.summary,
     });
     if (next !== undefined) return next;
+    const lifecycle = withTaskState(b, s, msg, { status: msg.status });
+    // A window can omit both the launching tool and the run's start row.
+    // Drop that update until more history supplies its pre-window base.
+    if (lifecycle === undefined && s.historyWindowStart > 0) return s;
+    state = lifecycle ?? s;
   }
-  const t = b.object(s);
+  const t = b.object(state);
   const id = `task-${++t.msgIdCounter}`;
   let text: string;
   if (msg.type === "task/started") {
@@ -505,9 +512,6 @@ function reduceTaskLifecycle(
     text = `Task started: ${desc}${typeLabel}`;
   } else {
     text = `Task ${msg.status}: ${msg.summary || msg.task_id}`;
-  }
-  if (msg.type === "task/notification") {
-    withTaskState(b, t, msg, { status: msg.status });
   }
   t.messages = b.array(t.messages);
   t.messages.push(
@@ -543,7 +547,11 @@ function reduceTaskUpdated(
     withNativeTaskState(b, s, msg, {
       ...change,
       ...(msg.is_backgrounded && { foreground: false }),
-    }) ?? (hasStateChange || hasExtras ? withTaskState(b, s, msg, change) : s)
+    }) ??
+    (hasStateChange || hasExtras
+      ? withTaskState(b, s, msg, change)
+      : undefined) ??
+    s
   );
 }
 
@@ -552,15 +560,15 @@ function withTaskState(
   s: SessionState,
   event: SystemTaskNotificationMessage | TaskUpdatedEvent,
   change: { status?: string; error?: string },
-): SessionState {
+): SessionState | undefined {
   const index = s.messages.findIndex(
     (m) =>
       m.taskState !== undefined &&
       (m.rawSource as SystemTaskStartedMessage).task_id === event.task_id &&
       (m.rawSource as SystemTaskStartedMessage).run_id === event.run_id,
   );
-  // The start may predate the loaded history.
-  if (index < 0) return s;
+  // A resumed continuation can receive updates for the previous session’s command.
+  if (index < 0) return undefined;
   const started = s.messages[index]!;
   const t = b.object(s);
   t.messages = b.array(t.messages);
@@ -1260,7 +1268,8 @@ function reduceUserMessageMerged(
       !message.isSidechain &&
       submissionIdentities(message).includes(event.uuid),
   );
-  if (!canonical) {
+  // The canonical echo is stored before its merge, so a window that omits it starts after it.
+  if (!canonical && s.historyWindowStart === 0) {
     throw new Error(`Missing canonical user message for merge ${event.uuid}`);
   }
 
@@ -1309,6 +1318,7 @@ function reduceUserMessageConsumed(
       ((event.uuid && m.uuid === event.uuid) ||
         (event.correlation_id && m.nonce === event.correlation_id)),
   );
+  // A withdrawal confirmation can outlive its bubble across a reload.
   if (idx < 0) return s;
 
   const target = s.messages[idx]!;
@@ -1515,6 +1525,7 @@ function reduceItemDelta(
 ): SessionState {
   const blockKey = s.itemIdMap.get(event.item_id) ?? event.item_id;
   const block = s.blocks.get(blockKey);
+  // Output can arrive after the item that started it falls outside the window.
   if (!block) return s;
 
   const t = b.object(s);
@@ -1542,7 +1553,7 @@ function reduceItemCompleted(
   const block = s.blocks.get(blockKey);
 
   if (!block) {
-    // Item not found anywhere — just update edit status
+    // The item may predate the window. Preserve any tracked edit status.
     return updateEditStatusByToolUseId(
       b,
       s,
@@ -1596,6 +1607,7 @@ function reduceItemAbandoned(
 ): SessionState {
   const blockKey = s.itemIdMap.get(event.item_id);
   if (blockKey === undefined) {
+    if (s.historyWindowStart > 0) return s;
     throw new Error(`Cannot abandon unknown item ${event.item_id}`);
   }
   const t = b.object(s);
@@ -1628,6 +1640,7 @@ function reduceItemDenied(
 ): SessionState {
   const blockKey = s.itemIdMap.get(event.item_id) ?? event.item_id;
   const block = s.blocks.get(blockKey);
+  // The denied item may have started before the window.
   if (!block) return s;
   const t = b.object(s);
   t.blocks = b.map(t.blocks);
@@ -1644,6 +1657,7 @@ function reduceItemPermission(
 ): SessionState {
   const blockKey = s.itemIdMap.get(event.item_id) ?? event.item_id;
   const block = s.blocks.get(blockKey);
+  // A sub-agent PreToolUse hook can answer before the tool item starts.
   if (!block) return s;
   const t = b.object(s);
   t.blocks = b.map(t.blocks);
@@ -1690,79 +1704,14 @@ function isDisplayedContext(event: AgentContextEvent): boolean {
   return event.kind === "model_context" && event.category !== "queued_command";
 }
 
-function applyContextOperation(
-  b: WriteBatch,
+function contextTargetIndex(
   s: SessionState,
-  i: number,
-  op: ContextOperation,
-): void {
-  const { event } = op;
-  s.messages = b.array(s.messages);
-  const msg = b.object(s.messages[i]!);
-  s.messages[i] = msg;
-  if (op.kind === "setup") {
-    msg.setupContext = b.array(msg.setupContext ?? []);
-    msg.setupContext.push(event);
-    return;
-  }
-
-  const source = b.array(msg.contextSourceOrder ?? []);
-  msg.contextSourceOrder = source;
-  let index = source.length;
-  while (index > 0 && source[index - 1]!.order > op.order) index--;
-  if (index === source.length) {
-    appendRawSource(b, msg, event, op.seq);
-  } else {
-    // A pending owner became known after a later record already reached this message.
-    const raw = b.array(msg.rawSource as unknown[]);
-    raw.splice(raw.indexOf(source[index]!.event), 0, event);
-    msg.rawSource = raw;
-    if (op.seq != null) {
-      const seqs = b.array(
-        Array.isArray(msg.seq) ? msg.seq : msg.seq == null ? [] : [msg.seq],
-      );
-      const nextSeq = source
-        .slice(index)
-        .find((entry) => entry.seq != null)?.seq;
-      seqs.splice(
-        nextSeq == null ? seqs.length : seqs.indexOf(nextSeq),
-        0,
-        op.seq,
-      );
-      msg.seq = seqs;
-    }
-  }
-  source.splice(index, 0, op);
-  if (!isDisplayedContext(event) || event.setup_anchor) return;
-
-  if (event.owner.kind === "tool") {
-    const blockKey = s.itemIdMap.get(event.owner.id)!;
-    s.blocks = b.map(s.blocks);
-    const ownerBlock = s.blocks.get(blockKey);
-    if (ownerBlock?.type !== "tool_use")
-      throw new Error(`Context owner ${event.owner.id} is not a tool call`);
-    const block = b.object(ownerBlock);
-    s.blocks.set(blockKey, block);
-    block.contextRecords = b.array(block.contextRecords ?? []);
-    block.contextRecords.push(event);
-  } else {
-    msg.contextRecords = b.array(msg.contextRecords ?? []);
-    const next = source
-      .slice(index + 1)
-      .find(
-        ({ event: later }) =>
-          later.owner.kind === "message" &&
-          isDisplayedContext(later) &&
-          !later.setup_anchor,
-      );
-    if (next)
-      msg.contextRecords.splice(
-        msg.contextRecords.indexOf(next.event),
-        0,
-        event,
-      );
-    else msg.contextRecords.push(event);
-  }
+  target: AgentContextEvent["owner"],
+): number {
+  const index = findContextOwnerIndex(s, target);
+  if (index < 0 && s.historyWindowStart === 0)
+    throw new Error(`Missing context target ${target.kind}:${target.id}`);
+  return index;
 }
 
 function reduceAgentContext(
@@ -1771,34 +1720,41 @@ function reduceAgentContext(
   event: AgentContextEvent,
   seq?: number,
 ): SessionState {
+  const ownerIndex = contextTargetIndex(s, event.owner);
+  const setupIndex =
+    event.setup_anchor && isDisplayedContext(event)
+      ? contextTargetIndex(s, { kind: "message", id: event.setup_anchor })
+      : -1;
+  if (ownerIndex < 0 && setupIndex < 0) return s;
   const t = b.object(s);
-  const applyOrHold = (
-    owner: AgentContextEvent["owner"],
-    op: ContextOperation,
-  ) => {
-    const i = findContextOwnerIndex(t, owner);
-    if (i >= 0) {
-      applyContextOperation(b, t, i, op);
-      return;
+  t.messages = b.array(t.messages);
+  if (ownerIndex >= 0) {
+    const message = b.object(t.messages[ownerIndex]!);
+    t.messages[ownerIndex] = message;
+    appendRawSource(b, message, event, seq);
+    if (isDisplayedContext(event) && !event.setup_anchor) {
+      if (event.owner.kind === "tool") {
+        const blockKey = t.itemIdMap.get(event.owner.id)!;
+        const ownerBlock = t.blocks.get(blockKey) as Extract<
+          Block,
+          { type: "tool_use" }
+        >;
+        const block = b.object(ownerBlock);
+        t.blocks = b.map(t.blocks);
+        t.blocks.set(blockKey, block);
+        block.contextRecords = b.array(block.contextRecords ?? []);
+        block.contextRecords.push(event);
+      } else {
+        message.contextRecords = b.array(message.contextRecords ?? []);
+        message.contextRecords.push(event);
+      }
     }
-    const key = `${owner.kind}:${owner.id}`;
-    t.pendingContext = b.map(t.pendingContext);
-    const pending = b.array(t.pendingContext.get(key) ?? []);
-    pending.push(op);
-    t.pendingContext.set(key, pending);
-  };
-
-  applyOrHold(event.owner, {
-    kind: "owner",
-    event,
-    seq,
-    order: t.nextContextOrder++,
-  });
-  if (event.setup_anchor && isDisplayedContext(event)) {
-    applyOrHold(
-      { kind: "message", id: event.setup_anchor },
-      { kind: "setup", event },
-    );
+  }
+  if (setupIndex >= 0) {
+    const message = b.object(t.messages[setupIndex]!);
+    t.messages[setupIndex] = message;
+    message.setupContext = b.array(message.setupContext ?? []);
+    message.setupContext.push(event);
   }
   return t;
 }
@@ -1811,6 +1767,7 @@ function reduceItemResult(
 ): SessionState {
   const blockKey = s.itemIdMap.get(event.item_id) ?? event.item_id;
   const block = s.blocks.get(blockKey);
+  // A background result may arrive for an item that started before the window.
   if (!block) return s;
 
   const t = b.object(s);
@@ -1853,6 +1810,7 @@ function reduceTurnDelta(
   seq?: number,
 ): SessionState {
   const i = findStreamingMessage(s, event.parent_tool_use_id);
+  // An empty or pre-window turn may have no streaming row.
   if (i < 0) return s;
   const t = b.object(s);
   t.messages = b.array(t.messages);
@@ -1881,6 +1839,7 @@ function reduceTurnStop(
   seq?: number,
 ): SessionState {
   const i = findStreamingMessage(s, event.parent_tool_use_id);
+  // Claude may abandon every block or end an empty retry.
   if (i < 0) return s;
   const t = b.object(s);
   t.messages = b.array(t.messages);
@@ -2104,7 +2063,7 @@ export function reduceMessageIn(
   seq?: number,
   ts?: number,
 ): SessionState {
-  const next = resolveEventContext(b, reduceEvent(b, s, msg, seq, ts), msg);
+  const next = reduceEvent(b, s, msg, seq, ts);
   if (
     msg.type === "process/stderr" ||
     // Session status is live-only. It has no position in stored history.
@@ -2118,42 +2077,6 @@ export function reduceMessageIn(
   // A root stream event breaks adjacency even if it leaves no row.
   const updated = b.object(next);
   updated.lastStderrRowId = undefined;
-  return updated;
-}
-
-function resolveEventContext(
-  b: WriteBatch,
-  t: SessionState,
-  msg: AgnosticEvent,
-): SessionState {
-  if (t.pendingContext.size === 0) return t;
-
-  let established: AgentContextEvent["owner"] | undefined;
-  switch (msg.type) {
-    case "item/started":
-      if (msg.item_type === "user_message") {
-        if (msg.uuid) established = { kind: "message", id: msg.uuid };
-      } else {
-        established = { kind: "tool", id: msg.item_id };
-      }
-      break;
-    case "turn/stop":
-    case "session/compacted":
-    case "agent/notice":
-    case "agent/command_output":
-      if (msg.uuid) established = { kind: "message", id: msg.uuid };
-      break;
-  }
-  if (!established) return t;
-  const key = `${established.kind}:${established.id}`;
-  const pending = t.pendingContext.get(key);
-  if (!pending) return t;
-  const i = findContextOwnerIndex(t, established);
-  if (i < 0) return t;
-  const updated = b.object(t);
-  updated.pendingContext = b.map(updated.pendingContext);
-  updated.pendingContext.delete(key);
-  for (const op of pending) applyContextOperation(b, updated, i, op);
   return updated;
 }
 
@@ -2375,6 +2298,7 @@ function reduceItemEnriched(
 ): SessionState {
   const { item_id, target_tid, spawned_child } = event;
   const blockKey = s.itemIdMap.get(item_id);
+  if (blockKey === undefined && s.historyWindowStart > 0) return s;
   if (blockKey === undefined || s.blocks.get(blockKey)?.type !== "tool_use") {
     throw new Error(`Cannot enrich unknown or non-tool item ${item_id}`);
   }

@@ -118,6 +118,7 @@ export class HarnessClient {
               browserNonce,
               nativeUuid,
               agentAcked,
+              seq,
               correlationId,
             ) => {
               this.model.applyUnconfirmed(
@@ -126,6 +127,7 @@ export class HarnessClient {
                 browserNonce,
                 nativeUuid,
                 agentAcked,
+                seq,
                 correlationId,
               );
             },

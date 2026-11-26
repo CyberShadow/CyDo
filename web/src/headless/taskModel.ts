@@ -58,6 +58,7 @@ export class TaskModel {
     browserNonce?: string,
     nativeUuid?: string,
     agentAcked?: boolean,
+    seq?: number,
     correlationId?: string,
   ) {
     const task = this.tasks.get(tid);
@@ -70,6 +71,7 @@ export class TaskModel {
           browserNonce,
           nativeUuid,
           agentAcked,
+          seq,
           correlationId,
         ),
       );
