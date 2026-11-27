@@ -63,6 +63,7 @@ interface AgentSession
 	/// Claude after input serialization and enqueue to a live local stdin
 	/// connection; Codex after the matching non-error turn/start or turn/steer
 	/// response; Copilot after the matching non-error session.send response.
+	/// Codex and Copilot also fulfill if the session is lost after a native echo.
 	/// This does not promise a flush, model-context entry, user echo, or turn
 	/// completion. Rejects when the session lifecycle is lost before that boundary.
 	/// correlationId is the nonce from the originating UI send (may be null).

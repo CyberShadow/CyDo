@@ -13,6 +13,7 @@ import ae.utils.time.types : AbsTime;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, resolve;
 import ae.net.asockets : onNextTick, socketManager;
+import cydo.agent.session_output : SessionOutput;
 
 version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 	IConnection;
@@ -1187,9 +1188,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		bool isContextBootstrap;
 		Promise!AgentSubmissionReceipt promise;
 		bool settled;
-		bool accepted;
-		TranslatedEvent gatedUserEcho;
-		bool hasGatedUserEcho;
+		bool nativeEchoSeen;
+		SessionOutput.Barrier echoBarrier;
 
 		this(const(ContentBlock)[] content, string text, string correlationId,
 			bool isContextBootstrap)
@@ -1199,6 +1199,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			this.correlationId = correlationId;
 			this.isContextBootstrap = isContextBootstrap;
 			this.promise = new Promise!AgentSubmissionReceipt;
+			this.echoBarrier = new SessionOutput.Barrier;
 		}
 	}
 	private PendingMessage[] pendingMessages;
@@ -1206,7 +1207,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		string content;
 		PendingMessage submission;
-		bool nativeEchoSeen;
 
 		this(PendingMessage submission)
 		{
@@ -1217,7 +1217,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private ExpectedUserMessage[] expectedUserMessages;
 
 	// Callbacks
-	package void delegate(TranslatedEvent) outputHandler_;
+	private SessionOutput output_;
 	package void delegate(string line) stderrHandler_;
 	private void delegate(int status) exitHandler_;
 	private void delegate() toolCallsAbandonedHandler_;
@@ -1233,6 +1233,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		this.cmdPrefix_ = cmdPrefix;
 		this.toolDispatch_ = toolDispatch;
 		this.alive_ = true;
+		this.output_ = new SessionOutput;
 		this.agentName_ = agentName;
 	}
 
@@ -1272,6 +1273,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void rejectSubmission(PendingMessage submission, Exception error)
 	{
+		assert(!submission.nativeEchoSeen, "Copilot cannot reject an echoed submission");
 		if (submission.settled)
 			return;
 		submission.settled = true;
@@ -1290,28 +1292,15 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		assert(false, "Copilot submission response has no expected user echo");
 	}
 
-	private void emitAcceptedUserEcho(PendingMessage submission,
-		TranslatedEvent event)
+	private void fulfillSubmission(PendingMessage submission, bool expectedCleared = false)
 	{
-		assert(submission.accepted,
-			"Copilot user.message emitted before session.send acceptance");
-		auto output = outputHandler_;
-		// Queue after fulfillment so App commits acceptance before translating it.
-		onNextTick(socketManager, {
-			if (output)
-				output(event);
-		});
-	}
-
-	private void releaseGatedUserEcho(PendingMessage submission)
-	{
-		if (!submission.hasGatedUserEcho)
-			return;
-		auto event = submission.gatedUserEcho;
-		submission.gatedUserEcho = TranslatedEvent.init;
-		submission.hasGatedUserEcho = false;
-		removeExpectedUserMessage(submission);
-		emitAcceptedUserEcho(submission, event);
+		assert(!submission.settled,
+			"Copilot submission settled more than once");
+		submission.settled = true;
+		submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
+		if (submission.nativeEchoSeen && !expectedCleared)
+			removeExpectedUserMessage(submission);
+		output_.commit(submission.echoBarrier);
 	}
 
 	private void rejectUnsettledMessages(Exception error)
@@ -1324,7 +1313,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		auto expected = expectedUserMessages;
 		expectedUserMessages = null;
 		foreach (message; expected)
-			rejectSubmission(message.submission, error);
+			if (message.submission.nativeEchoSeen)
+				fulfillSubmission(message.submission, true);
+			else
+				rejectSubmission(message.submission, error);
 	}
 
 	private void resetRejectedSubmission()
@@ -1368,6 +1360,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		{
 			server.sendRequest("session.send", toJson(params))
 				.then((JsonRpcResponse response) {
+					if (response.isError && submission.nativeEchoSeen)
+						assert(false, "Copilot rejected a submission it already echoed");
 					if (submission.settled)
 						return;
 					if (response.isError)
@@ -1379,14 +1373,15 @@ class CopilotSession : AgentSession, SdkSessionHandler
 						drainPendingMessages();
 						return;
 					}
-					submission.accepted = true;
-					submission.settled = true;
-					submission.promise.fulfill(
-						AgentSubmissionReceipt.appServerAccepted);
-					releaseGatedUserEcho(submission);
+					fulfillSubmission(submission);
 				}, (Exception e) {
 					if (submission.settled)
 						return;
+					if (submission.nativeEchoSeen)
+					{
+						fulfillSubmission(submission);
+						return;
+					}
 					removeExpectedUserMessage(submission);
 					resetRejectedSubmission();
 					rejectSubmission(submission, e);
@@ -1395,6 +1390,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		}
 		catch (Exception e)
 		{
+			assert(!submission.nativeEchoSeen,
+				"Copilot synchronous send failure followed a native echo");
 			removeExpectedUserMessage(submission);
 			resetRejectedSubmission();
 			rejectSubmission(submission, e);
@@ -1436,6 +1433,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		if (!alive)
 			return;
+		// An in-flight submission with a native echo settles as accepted.
+		// Undo then removes it like any other later message.
 		rejectUnsettledMessages(new SubmissionHistoryCancelled(
 			"Copilot message submission was invalidated"));
 	}
@@ -1515,7 +1514,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			nativeSessionStartedHandler_(sessionId);
 	}
 
-	@property void onOutput(void delegate(TranslatedEvent) dg) { outputHandler_ = dg; }
+	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property string startupFailure() { return startupFailure_; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
@@ -1848,15 +1847,14 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		auto cb = exitHandler_;
 		exitHandler_ = null;
 		int code = gracefulShutdown_ ? 0 : (forcedStop_ ? 1 : status);
-		cb(code);
+		output_.afterHeld(() { cb(code); });
 	}
 
 	// ----- Event handlers -----
 
 	private void emitEvent(string translated, string rawJson = null)
 	{
-		if (outputHandler_)
-			outputHandler_(TranslatedEvent(translated, rawJson.length > 0 ? rawJson : null, currentEventTs_));
+		output_.publish(TranslatedEvent(translated, rawJson.length > 0 ? rawJson : null, currentEventTs_));
 	}
 
 	private void handleTurnStart(string eventId, JSONFragment data)
@@ -2046,9 +2044,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			"Copilot user.message has no queued originating send");
 		auto message = jsonParse!UserMessage(data.json);
 		auto expected = expectedUserMessages[0];
+		auto submission = expected.submission;
 		assert(message.content == expected.content,
 			"Copilot user.message content differs from its originating send");
-		assert(!expected.nativeEchoSeen,
+		assert(!submission.nativeEchoSeen,
 			"Copilot submission received multiple native user echoes");
 		ContentBlock content;
 		content.type = "text";
@@ -2058,20 +2057,13 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		userEv.item_type = "user_message";
 		userEv.content = [content];
 		userEv.uuid = eventId;
-		userEv.correlation_id = expected.submission.correlationId;
+		userEv.correlation_id = submission.correlationId;
 		auto translated = TranslatedEvent(toJson(userEv), currentRawJson_,
-			currentEventTs_, 0, expected.submission.isContextBootstrap);
-		if (expected.submission.accepted)
-		{
+			currentEventTs_, 0, submission.isContextBootstrap);
+		submission.nativeEchoSeen = true;
+		if (submission.settled)
 			expectedUserMessages = expectedUserMessages[1 .. $];
-			emitAcceptedUserEcho(expected.submission, translated);
-		}
-		else
-		{
-			expected.nativeEchoSeen = true;
-			expected.submission.gatedUserEcho = translated;
-			expected.submission.hasGatedUserEcho = true;
-		}
+		output_.publishEcho(submission.echoBarrier, translated);
 	}
 
 	private void handleSessionStart(JSONFragment data)
@@ -3062,10 +3054,18 @@ unittest
 	server.registerSession("pre-echo-order", session);
 	session.onSessionStarted("test-model", "/test/workdir");
 
+	import std.array : join;
+
 	TranslatedEvent[] userEchoes;
+	string[] observedOrder;
 	session.onOutput = (TranslatedEvent event) {
 		if (event.translated.canFind(`"item_type":"user_message"`))
+		{
 			userEchoes ~= event;
+			observedOrder ~= "user_message";
+		}
+		if (event.translated.canFind(`"name":"Answer"`))
+			observedOrder ~= "Answer";
 	};
 	bool systemAccepted;
 	bool userAccepted;
@@ -3103,8 +3103,12 @@ unittest
 	assert(systemEcho.content.length == 1
 		&& systemEcho.content[0].text == "[SYSTEM: internal reminder]");
 
+	// The native user echo and tool start can arrive in one read.
+	observedOrder = null;
 	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"pre-echo-order","event":{"id":"native-user","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"ordinary prompt"}}}}`);
+	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"pre-echo-order","event":{"id":"native-answer","timestamp":"2026-07-24T00:00:01Z","type":"tool.execution_start","data":{"toolCallId":"answer","toolName":"cydo-Answer","arguments":{"qid":1,"message":"follow-up-answered"}}}}}`);
 	drainNextTicksAndDueTimers();
+	assert(observedOrder == ["user_message", "Answer"], join(observedOrder, ", "));
 	assert(userEchoes.length == 2);
 	auto userEcho = jsonParse!ItemStartedEvent(userEchoes[1].translated);
 	assert(userEcho.correlation_id == "user-nonce");
@@ -3185,6 +3189,192 @@ unittest
 		&& session.expectedUserMessages.length == 0);
 }
 
+version (unittest) private final class TestCopilotEchoOrder
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import std.algorithm.searching : canFind;
+
+	TestCopilotConnection connection;
+	SdkProcess server;
+	CopilotSession session;
+	JsonRpcRequest request;
+	string[] order;
+	string[] rejections;
+
+	this(bool registerOutput = true)
+	{
+		connection = new TestCopilotConnection;
+		server = makeTestSdkProcess(connection, false, false);
+		session = new CopilotSession(server, 1, "echo-order", "model", "/work");
+		server.registerSession("echo-order", session);
+		session.onSessionStarted("model", "/work");
+		if (registerOutput)
+			session.onOutput = (TranslatedEvent event) {
+				if (event.translated.canFind(`"item_type":"user_message"`))
+				{
+					assert(event.translated.canFind(`"correlation_id":"nonce"`));
+					order ~= "user_message";
+				}
+				if (event.translated.canFind(`"name":"Answer"`))
+					order ~= "Answer";
+			};
+		session.onExit = (int status) { order ~= "exit"; };
+		session.sendMessage([ContentBlock("text", "prompt")], "nonce")
+			.then((AgentSubmissionReceipt receipt) {
+				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+				order ~= "accepted";
+			}, (Exception error) { rejections ~= error.msg; }).ignoreResult();
+		request = connection.takeRequest("session.send");
+	}
+
+	void echo()
+	{
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"native","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
+	}
+
+	void tool()
+	{
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"native-answer","timestamp":"2026-07-24T00:00:01Z","type":"tool.execution_start","data":{"toolCallId":"answer","toolName":"cydo-Answer","arguments":{"qid":1,"message":"done"}}}}}`);
+	}
+
+	static JsonRpcResponse success()
+	{
+		JsonRpcResponse response;
+		response.result = jsonParse!(typeof(response.result))("{}");
+		return response;
+	}
+
+	void reject()
+	{
+		JsonRpcResponse response;
+		response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest,
+			"submission rejected");
+		connection.respond(request, response);
+	}
+}
+
+// An echo and following tool start in one batch retain their native order
+// whether the acceptance response is committed, queued, or still outstanding.
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum ResponseTiming { committed, received, pending }
+	foreach (timing; [ResponseTiming.committed, ResponseTiming.received, ResponseTiming.pending])
+	{
+		auto test = new TestCopilotEchoOrder;
+		if (timing != ResponseTiming.pending)
+			test.connection.respond(test.request, test.success());
+		if (timing == ResponseTiming.committed)
+			drainNextTicks();
+
+		test.echo();
+		if (timing == ResponseTiming.committed)
+			assert(test.order == ["accepted", "user_message"], toJson(test.order));
+		test.tool();
+		if (timing != ResponseTiming.committed)
+		{
+			assert(test.order.length == 0, toJson(test.order));
+			if (timing == ResponseTiming.pending)
+				test.connection.respond(test.request, test.success());
+			drainNextTicks();
+		}
+		assert(test.order == ["accepted", "user_message", "Answer"], toJson(test.order));
+		assert(test.rejections.length == 0);
+	}
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	foreach (closeBeforeDrain; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder;
+		test.echo();
+		test.reject();
+		if (closeBeforeDrain)
+			test.session.closeStdin();
+		assertThrown!AssertError(drainNextTicks());
+		drainNextTicks();
+	}
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder;
+	test.reject();
+	drainNextTicks();
+	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
+	test.tool();
+	assert(test.order == ["Answer"], toJson(test.order));
+}
+
+unittest // A sink installed before release receives the entire held batch.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCopilotEchoOrder(false);
+	test.echo();
+	test.tool();
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+			test.order ~= "echo";
+		if (event.translated.canFind(`"name":"Answer"`))
+			test.order ~= "Answer";
+	};
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "echo", "Answer"], toJson(test.order));
+}
+
+// Test confirmed exit with a pending RPC independently of connection loss.
+// With EOF first, the RPC continuation can settle before the owner exits.
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	foreach (transport; [true, false])
+	foreach (echoed; [false, true])
+	{
+		auto test = new TestCopilotEchoOrder;
+		if (echoed)
+		{
+			test.echo();
+			test.tool();
+			assert(test.order.length == 0, toJson(test.order));
+		}
+		enum accepted = ["accepted", "user_message", "Answer"];
+		if (transport)
+		{
+			test.connection.disconnect("submission EOF", DisconnectType.graceful);
+			drainNextTicks();
+			assert(test.order == (echoed ? accepted : null), toJson(test.order));
+			if (!echoed)
+				assert(test.rejections == ["JSON-RPC connection closed: submission EOF"],
+					toJson(test.rejections));
+		}
+		test.server.confirmedExit(42);
+		drainNextTicksAndDueTimers();
+		if (echoed)
+		{
+			assert(test.order == accepted ~ "exit", toJson(test.order));
+			assert(test.rejections.length == 0);
+		}
+		else
+		{
+			assert(test.order == ["exit"], toJson(test.order));
+			assert(test.rejections.length == 1 && test.rejections[0].length > 0,
+				toJson(test.rejections));
+		}
+	}
+}
+
 unittest
 {
 	assert(!copilotVersionUsesApproveOnce("1.0.9"));
@@ -3216,13 +3406,15 @@ unittest
 
 	auto session = new CopilotSession(null, 1, "session-123", "", ".");
 	string[] output;
-	session.outputHandler_ = (event) { output ~= event.translated; };
+	session.onOutput = (event) { output ~= event.translated; };
 	auto internalSubmission = new CopilotSession.PendingMessage(
 		[ContentBlock("text", "[SYSTEM: internal]")], "[SYSTEM: internal]", null, false);
 	auto ordinarySubmission = new CopilotSession.PendingMessage(
 		[ContentBlock("text", "ordinary")], "ordinary", "nonce-1", false);
-	internalSubmission.accepted = true;
-	ordinarySubmission.accepted = true;
+	internalSubmission.promise.ignoreResult();
+	session.fulfillSubmission(internalSubmission);
+	ordinarySubmission.promise.ignoreResult();
+	session.fulfillSubmission(ordinarySubmission);
 	session.expectedUserMessages = [
 		new CopilotSession.ExpectedUserMessage(internalSubmission),
 		new CopilotSession.ExpectedUserMessage(ordinarySubmission),

@@ -9,6 +9,7 @@ import cydo.protocol : TranslatedEvent;
 /// ae drains all next ticks before polling I/O, so later echoes pass through.
 /// An event reaching the head without a sink is discarded. Held events use the
 /// sink installed when they are released.
+/// Session exit notifications also follow any held output.
 package(cydo.agent) final class SessionOutput
 {
 	static final class Barrier
@@ -20,6 +21,7 @@ package(cydo.agent) final class SessionOutput
 	{
 		TranslatedEvent event;
 		Barrier barrier;
+		void delegate() action;
 	}
 
 	private void delegate(TranslatedEvent) sink_;
@@ -35,9 +37,18 @@ package(cydo.agent) final class SessionOutput
 		publishEcho(null, event);
 	}
 
-	void publishEcho(Barrier barrier, TranslatedEvent event)
+	/// Queue diagnostics and their echo before the sink can re-enter.
+	void publishEcho(Barrier barrier, TranslatedEvent event, TranslatedEvent[] diagnostics = null)
 	{
+		foreach (diagnostic; diagnostics)
+			held ~= Entry(diagnostic, null);
 		held ~= Entry(event, barrier);
+		flush();
+	}
+
+	void afterHeld(void delegate() action)
+	{
+		held ~= Entry(TranslatedEvent.init, null, action);
 		flush();
 	}
 
@@ -59,7 +70,9 @@ package(cydo.agent) final class SessionOutput
 			if (entry.barrier && !entry.barrier.committed)
 				return;
 			held = held[1 .. $];
-			if (sink_)
+			if (entry.action)
+				entry.action();
+			else if (sink_)
 				sink_(entry.event);
 		}
 	}
@@ -171,4 +184,47 @@ unittest // A reentrant publish follows the entries already waiting.
 	output.commit(barrier);
 	drainNextTicks();
 	assert(observed == ["echo", "queued tail", "reentrant"]);
+}
+
+unittest // An exit notification passes through when no output is held.
+{
+	auto output = new SessionOutput;
+	bool exited;
+	output.afterHeld(() { exited = true; });
+	assert(exited);
+}
+
+unittest // An exit notification waits for every earlier barrier and event.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (barrierCount; [1, 2])
+	{
+		auto output = new SessionOutput;
+		auto first = new SessionOutput.Barrier;
+		string[] observed;
+		output.sink = (event) { observed ~= event.translated; };
+		output.publishEcho(first, TranslatedEvent("first echo", null));
+		output.publish(TranslatedEvent("tail", null));
+		auto expected = ["first echo", "tail"];
+		SessionOutput.Barrier second;
+		if (barrierCount == 2)
+		{
+			second = new SessionOutput.Barrier;
+			output.publishEcho(second, TranslatedEvent("second echo", null));
+		}
+		output.afterHeld(() { observed ~= "exit"; });
+		assert(observed.length == 0);
+
+		output.commit(first);
+		drainNextTicks();
+		if (second)
+		{
+			assert(observed == expected);
+			output.commit(second);
+			drainNextTicks();
+			expected ~= "second echo";
+		}
+		assert(observed == expected ~ "exit");
+	}
 }

@@ -19,6 +19,7 @@ import ae.utils.serialization.store : SerializedObject;
 private alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, resolve;
 import ae.net.asockets : onNextTick, socketManager;
+import cydo.agent.session_output : SessionOutput;
 
 version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 	IConnection;
@@ -2100,9 +2101,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		SubmissionOperation operation;
 		Promise!AgentSubmissionReceipt promise;
 		bool settled;
-		bool accepted;
-		TranslatedEvent gatedUserEcho;
-		bool hasGatedUserEcho;
+		bool nativeEchoSeen;
+		SessionOutput.Barrier echoBarrier;
 
 		this(const(ContentBlock)[] content, string text, string correlationId,
 			bool isContextBootstrap)
@@ -2113,19 +2113,19 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			this.isContextBootstrap = isContextBootstrap;
 			this.operation = SubmissionOperation.queued;
 			this.promise = new Promise!AgentSubmissionReceipt;
+			this.echoBarrier = new SessionOutput.Barrier;
 		}
 	}
 
 	// Records pending thread readiness or a request response.
 	private PendingMessage[] pendingMessages_;
 	private PendingMessage[] inFlightMessages_;
-	// Sent records stay in native echo order until either their response and
-	// echo have both arrived or their request is rejected.
+	// Track sent submissions in the order their native echoes are expected.
 	private PendingMessage[] expectedEchoMessages_;
 	private bool startInFlight_;
 
 	// Callbacks
-	package void delegate(TranslatedEvent) outputHandler_;
+	private SessionOutput output_;
 	package void delegate(string line) stderrHandler_;
 	private void delegate(int status) exitHandler_;
 	private void delegate() toolCallsAbandonedHandler_;
@@ -2136,6 +2136,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		this.server = server;
 		this.tid = tid;
 		this.alive_ = true;
+		this.output_ = new SessionOutput;
 		this.agentName_ = config.agentName;
 		this.systemKeyword_ = systemKeyword;
 	}
@@ -2180,8 +2181,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 					stderrHandler_(line);
 			},
 			(TranslatedEvent ev) {
-				if (outputHandler_)
-					outputHandler_(ev);
+				output_.publish(ev);
 			},
 		);
 	}
@@ -2245,12 +2245,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		auto loadedThreadId = result.thread.id.length > 0 ? result.thread.id : resumeId;
 		if (loadedThreadId.length == 0)
 		{
-			if (outputHandler_)
-			{
-				ProcessStderrEvent ev;
-				ev.text = "Failed to start Codex thread";
-				outputHandler_(TranslatedEvent(toJson(ev), null));
-			}
+			ProcessStderrEvent ev;
+			ev.text = "Failed to start Codex thread";
+			output_.publish(TranslatedEvent(toJson(ev), null));
 			onThreadStartFailed(new Exception("Failed to start Codex thread"));
 			return;
 		}
@@ -2276,15 +2273,12 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 		// On resume the JSONL-derived session_meta line provides a canonical
 		// session/init; a second synthetic one here would duplicate it.
-		if (outputHandler_ && resumeId.length == 0)
-			outputHandler_(TranslatedEvent(toJson(initEv), rawResultJson.length > 0 ? rawResultJson : null));
+		if (resumeId.length == 0)
+			output_.publish(TranslatedEvent(toJson(initEv), rawResultJson.length > 0 ? rawResultJson : null));
 
-		if (outputHandler_)
-		{
-			SessionMetadataEvent metadataEv;
-			metadataEv.model = model;
-			outputHandler_(TranslatedEvent(toJson(metadataEv), null));
-		}
+		SessionMetadataEvent metadataEv;
+		metadataEv.model = model;
+		output_.publish(TranslatedEvent(toJson(metadataEv), null));
 
 		// Drain queued messages now that the thread is ready.
 		deliverPendingCorrection();
@@ -2347,44 +2341,22 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	private void rejectSubmission(PendingMessage submission, Exception error)
 	{
+		assert(!submission.nativeEchoSeen, "Codex cannot reject an echoed submission");
 		if (submission.settled)
 			return;
 		submission.settled = true;
 		submission.promise.reject(error);
 	}
 
-	private void emitAcceptedUserEcho(PendingMessage submission,
-		TranslatedEvent event)
-	{
-		assert(submission.accepted,
-			"Codex user echo emitted before request acceptance");
-		auto output = outputHandler_;
-		// Queue after fulfillment so App commits acceptance before translating it.
-		onNextTick(socketManager, {
-			if (output)
-				output(event);
-		});
-	}
-
-	private void releaseGatedUserEcho(PendingMessage submission)
-	{
-		if (!submission.hasGatedUserEcho)
-			return;
-		auto event = submission.gatedUserEcho;
-		submission.gatedUserEcho = TranslatedEvent.init;
-		submission.hasGatedUserEcho = false;
-		removeExpectedEchoMessage(submission);
-		emitAcceptedUserEcho(submission, event);
-	}
-
-	private void fulfillSubmission(PendingMessage submission)
+	private void fulfillSubmission(PendingMessage submission, bool expectedCleared = false)
 	{
 		assert(!submission.settled,
 			"Codex submission settled more than once");
-		submission.accepted = true;
 		submission.settled = true;
 		submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
-		releaseGatedUserEcho(submission);
+		if (submission.nativeEchoSeen && !expectedCleared)
+			removeExpectedEchoMessage(submission);
+		output_.commit(submission.echoBarrier);
 	}
 
 	private void rejectUnsettledMessages(Exception error)
@@ -2397,12 +2369,14 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		auto wasAvailable = canRevertThread;
 		auto inFlight = inFlightMessages_;
 		inFlightMessages_ = null;
-		notifyRevertAvailability(wasAvailable);
-		foreach (submission; inFlight)
-			rejectSubmission(submission, error);
-
 		expectedEchoMessages_ = null;
 		startInFlight_ = false;
+		notifyRevertAvailability(wasAvailable);
+		foreach (submission; inFlight)
+			if (submission.nativeEchoSeen)
+				fulfillSubmission(submission, true);
+			else
+				rejectSubmission(submission, error);
 	}
 
 	private void resetRejectedStart()
@@ -2433,6 +2407,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			steerParams.expectedTurnId = activeTurnId_;
 			sendCodexRequest("turn/steer", toJson(steerParams))
 				.then((JsonRpcResponse response) {
+					if (response.isError && submission.nativeEchoSeen)
+						assert(false, "Codex rejected a submission it already echoed");
 					if (submission.settled)
 						return;
 					removeInFlightMessage(submission);
@@ -2448,12 +2424,19 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 					if (submission.settled)
 						return;
 					removeInFlightMessage(submission);
+					if (submission.nativeEchoSeen)
+					{
+						fulfillSubmission(submission);
+						return;
+					}
 					removeExpectedEchoMessage(submission);
 					rejectSubmission(submission, e);
 				}).ignoreResult();
 		}
 		catch (Exception e)
 		{
+			assert(!submission.nativeEchoSeen,
+				"Codex synchronous send failure followed a native echo");
 			removeInFlightMessage(submission);
 			removeExpectedEchoMessage(submission);
 			rejectSubmission(submission, e);
@@ -2612,30 +2595,46 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			startParams.sandboxPolicy = SandboxPolicy("externalSandbox", "enabled");
 			sendCodexRequest("turn/start", toJson(startParams))
 				.then((JsonRpcResponse response) {
-					if (submission.settled)
+					if (response.isError && submission.nativeEchoSeen)
+						assert(false, "Codex rejected a submission it already echoed");
+					if (submission.settled && !submission.nativeEchoSeen)
 						return;
-					removeInFlightMessage(submission);
+
+					TurnStartResult result;
 					try
 					{
-						auto result = response.getResult!TurnStartResult();
+						result = response.getResult!TurnStartResult();
 						if (result.turn.id.length == 0)
 							throw new Exception("turn/start returned an empty turn id");
-						noteLiveTurn(result.turn.id);
-						startInFlight_ = false;
-						fulfillSubmission(submission);
-						drainPendingMessages();
 					}
 					catch (Exception e)
 					{
+						if (submission.nativeEchoSeen)
+							assert(false, "Codex returned an unusable turn/start reply for a submission it already echoed: " ~ e.msg);
+						removeInFlightMessage(submission);
 						removeExpectedEchoMessage(submission);
 						resetRejectedStart();
 						rejectSubmission(submission, e);
 						drainPendingMessages();
+						return;
 					}
+					if (submission.settled)
+						return;
+					removeInFlightMessage(submission);
+					noteLiveTurn(result.turn.id);
+					startInFlight_ = false;
+					fulfillSubmission(submission);
+					drainPendingMessages();
 				}, (Exception e) {
 					if (submission.settled)
 						return;
 					removeInFlightMessage(submission);
+					if (submission.nativeEchoSeen)
+					{
+						// The connection closed. Teardown will reset the turn state.
+						fulfillSubmission(submission);
+						return;
+					}
 					removeExpectedEchoMessage(submission);
 					resetRejectedStart();
 					rejectSubmission(submission, e);
@@ -2644,6 +2643,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		}
 		catch (Exception e)
 		{
+			assert(!submission.nativeEchoSeen,
+				"Codex synchronous send failure followed a native echo");
 			removeInFlightMessage(submission);
 			removeExpectedEchoMessage(submission);
 			resetRejectedStart();
@@ -2707,7 +2708,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		auto cb = exitHandler_;
 		exitHandler_ = null;
 		if (cb)
-			cb(status);
+			output_.afterHeld(() { cb(status); });
 	}
 
 	// ----- AgentSession interface -----
@@ -2745,6 +2746,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	{
 		if (!alive)
 			return;
+		// An in-flight submission with a native echo settles as accepted.
+		// Undo then removes it like any other later message.
 		rejectUnsettledMessages(new SubmissionHistoryCancelled(
 			"Codex message submission was invalidated"));
 	}
@@ -2827,7 +2830,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		auto cb = exitHandler_;
 		exitHandler_ = null;
 		if (cb)
-			cb(status);
+			output_.afterHeld(() { cb(status); });
 	}
 
 	void killAfterTimeout(Duration timeout) {} // app-server lifetime is shared
@@ -2861,7 +2864,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		return threadStartError_ is null ? null : threadStartError_.msg;
 	}
 
-	@property void onOutput(void delegate(TranslatedEvent) dg) { outputHandler_ = dg; }
+	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
@@ -2881,12 +2884,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (item.type == "userMessage")
 		{
 			// Echo of a submitted message: emitted once the submission is accepted.
-			if (outputHandler_ is null)
-				return;
 			string[] unrecognized;
 			auto ev = userMessageEvent(item, unrecognized);
-			foreach (event; unrecognized)
-				outputHandler_(TranslatedEvent(event, rawNotification));
 			assert(expectedEchoMessages_.length > 0,
 				"Codex native user echo has no expected submission");
 			auto submission = expectedEchoMessages_[0];
@@ -2901,18 +2900,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 				|| isCodexPermissionsInstructionsText(submission.text), turnHasUserOpener_);
 			auto translated = TranslatedEvent(toJson(ev), rawNotification,
 				AbsTime.init, 0, submission.isContextBootstrap);
-			if (submission.accepted)
-			{
+			assert(!submission.nativeEchoSeen,
+				"Codex submission received multiple native user echoes");
+			submission.nativeEchoSeen = true;
+			if (submission.settled)
 				expectedEchoMessages_ = expectedEchoMessages_[1 .. $];
-				emitAcceptedUserEcho(submission, translated);
-			}
-			else
-			{
-				assert(!submission.hasGatedUserEcho,
-					"Codex submission received multiple native user echoes");
-				submission.gatedUserEcho = translated;
-				submission.hasGatedUserEcho = true;
-			}
+			TranslatedEvent[] diagnostics;
+			foreach (event; unrecognized)
+				diagnostics ~= TranslatedEvent(event, rawNotification);
+			output_.publishEcho(submission.echoBarrier, translated, diagnostics);
 			return;
 		}
 
@@ -2926,8 +2922,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			import cydo.protocol : SessionStatusEvent;
 			SessionStatusEvent statusEv;
 			statusEv.status = "Compacting context...";
-			if (outputHandler_)
-				outputHandler_(TranslatedEvent(toJson(statusEv), rawNotification));
+			output_.publish(TranslatedEvent(toJson(statusEv), rawNotification));
 			return;
 		}
 
@@ -2939,15 +2934,12 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			lastResultText_ = item.text;
 		hadItemsSinceLastStop_ = true;
 
-		if (outputHandler_)
-			outputHandler_(TranslatedEvent(toJson(ev), rawNotification));
+		output_.publish(TranslatedEvent(toJson(ev), rawNotification));
 	}
 
 	/// Handle any delta notification (text, thinking, or command output).
 	package void handleDelta(DeltaParams params, string deltaType, string rawNotification)
 	{
-		if (outputHandler_ is null)
-			return;
 		auto itemId = params.itemId.length > 0 ? params.itemId : activeItemId_;
 		if (itemId.length == 0)
 			return;
@@ -2965,21 +2957,18 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		ev.item_id = itemId;
 		ev.delta_type = deltaType;
 		ev.content = params.delta;
-		outputHandler_(TranslatedEvent(toJson(ev), rawNotification));
+		output_.publish(TranslatedEvent(toJson(ev), rawNotification));
 	}
 
 	/// Handle terminal interaction notification (stdin written to a running process).
 	package void handleTerminalInteraction(TerminalInteractionParams params, string rawNotification)
 	{
-		if (outputHandler_ is null)
-			return;
-
 		import cydo.protocol : ItemDeltaEvent;
 		ItemDeltaEvent ev;
 		ev.item_id = params.itemId.length > 0 ? params.itemId : activeItemId_;
 		ev.delta_type = "stdin_delta";
 		ev.content = params.stdin;
-		outputHandler_(TranslatedEvent(toJson(ev), rawNotification));
+		output_.publish(TranslatedEvent(toJson(ev), rawNotification));
 	}
 
 	package void handleItemCompleted(ItemCompletedParams params, string rawNotification)
@@ -2991,20 +2980,17 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (pType is null)
 			return;
 
-		if (outputHandler_)
+		if (*pType == "contextCompaction")
 		{
-			if (*pType == "contextCompaction")
-			{
-				// Clear the transient status before the durable compact boundary.
-				import cydo.protocol : SessionStatusEvent;
-				outputHandler_(TranslatedEvent(toJson(SessionStatusEvent()), rawNotification));
-				foreach (event; compactionEvents(item))
-					outputHandler_(TranslatedEvent(event, rawNotification));
-			}
-			else
-				foreach (event; itemCompletedEvents(item))
-					outputHandler_(TranslatedEvent(event, rawNotification));
+			// Clear the transient status before the durable compact boundary.
+			import cydo.protocol : SessionStatusEvent;
+			output_.publish(TranslatedEvent(toJson(SessionStatusEvent()), rawNotification));
+			foreach (event; compactionEvents(item))
+				output_.publish(TranslatedEvent(event, rawNotification));
 		}
+		else
+			foreach (event; itemCompletedEvents(item))
+				output_.publish(TranslatedEvent(event, rawNotification));
 
 		// Remove from tracking.
 		activeItemTypes_.remove(item.id);
@@ -3025,25 +3011,22 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		// may still complete after the turn ends.
 
 		// 1. turn/stop — only if items were emitted since the last intermediate stop
-		if (hadItemsSinceLastStop_ && outputHandler_)
+		if (hadItemsSinceLastStop_)
 		{
 			import cydo.protocol : TurnStopEvent, UsageInfo;
 			TurnStopEvent tsev;
 			tsev.model = model;
 			tsev.usage = UsageInfo(0, 0);
-			outputHandler_(TranslatedEvent(toJson(tsev), rawNotification));
+			output_.publish(TranslatedEvent(toJson(tsev), rawNotification));
 		}
 		hadItemsSinceLastStop_ = false;
 
 		// 2. turn/result — always emitted
-		if (outputHandler_)
-		{
-			auto result = TranslatedEvent(
-				toJson(turnResultEvent(params.turn, lastResultText_)), rawNotification);
-			result.turnBoundary = HistoryBoundary("through:" ~ params.turn.id,
-				HistoryBoundaryKind.agent_turn);
-			outputHandler_(result);
-		}
+		auto result = TranslatedEvent(
+			toJson(turnResultEvent(params.turn, lastResultText_)), rawNotification);
+		result.turnBoundary = HistoryBoundary("through:" ~ params.turn.id,
+			HistoryBoundaryKind.agent_turn);
+		output_.publish(result);
 		lastResultText_ = null;
 		notifyRevertAvailability(wasAvailable);
 		drainPendingMessages();
@@ -3056,19 +3039,16 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 		hadItemsSinceLastStop_ = false;
 
-		if (outputHandler_)
-		{
-			import cydo.protocol : TurnStopEvent, UsageInfo;
-			TurnStopEvent tsev;
-			tsev.model = model;
-			if (params.tokenUsage != TokenUsagePayload.init
-				&& params.tokenUsage.last != TokenUsageBreakdown.init)
-				tsev.usage = UsageInfo(params.tokenUsage.last.inputTokens,
-					params.tokenUsage.last.outputTokens);
-			else
-				tsev.usage = UsageInfo(0, 0);
-			outputHandler_(TranslatedEvent(toJson(tsev), rawNotification));
-		}
+		import cydo.protocol : TurnStopEvent, UsageInfo;
+		TurnStopEvent tsev;
+		tsev.model = model;
+		if (params.tokenUsage != TokenUsagePayload.init
+			&& params.tokenUsage.last != TokenUsageBreakdown.init)
+			tsev.usage = UsageInfo(params.tokenUsage.last.inputTokens,
+				params.tokenUsage.last.outputTokens);
+		else
+			tsev.usage = UsageInfo(0, 0);
+		output_.publish(TranslatedEvent(toJson(tsev), rawNotification));
 	}
 }
 
@@ -3490,10 +3470,10 @@ unittest
 		[ContentBlock("text", "ignored")], "ignored", null, true);
 	auto ordinarySubmission = new CodexSession.PendingMessage(
 		[ContentBlock("text", "ordinary")], "ordinary", "ordinary-nonce", false);
-	bootstrapSubmission.accepted = true;
-	bootstrapSubmission.settled = true;
-	ordinarySubmission.accepted = true;
-	ordinarySubmission.settled = true;
+	bootstrapSubmission.promise.ignoreResult();
+	session.fulfillSubmission(bootstrapSubmission);
+	ordinarySubmission.promise.ignoreResult();
+	session.fulfillSubmission(ordinarySubmission);
 	session.expectedEchoMessages_ ~= bootstrapSubmission;
 	session.expectedEchoMessages_ ~= ordinarySubmission;
 	auto bootstrap = jsonParse!StartedNotification(
@@ -3518,8 +3498,8 @@ unittest
 	{
 		auto submission = new CodexSession.PendingMessage(
 			[ContentBlock("text", text)], text, text ~ "-nonce", false);
-		submission.accepted = true;
-		submission.settled = true;
+		submission.promise.ignoreResult();
+		session.fulfillSubmission(submission);
 		session.expectedEchoMessages_ ~= submission;
 		session.handleItemStarted(jsonParse!StartedNotification(`{"params":{"turnId":"`
 			~ turnId ~ `","item":{"id":` ~ toJson(text) ~ `,"type":"userMessage","content":`
@@ -3593,8 +3573,6 @@ unittest
 			[ContentBlock("text", "first")], "first", "first-nonce", false);
 		auto second = new CodexSession.PendingMessage(
 			[ContentBlock("text", "second")], "second", "second-nonce", false);
-		first.accepted = true;
-		second.accepted = true;
 		session.expectedEchoMessages_ = [first, second];
 		auto outOfOrder = jsonParse!StartedNotification(
 			`{"params":{"turnId":"turn-1","item":{"id":"native-second","type":"userMessage","content":[{"type":"text","text":"second"}]}}}`);
@@ -3615,7 +3593,7 @@ unittest
 		auto echo = jsonParse!StartedNotification(
 			`{"params":{"turnId":"turn-1","item":{"id":"native-once","type":"userMessage","content":[{"type":"text","text":"once"}]}}}`);
 		session.handleItemStarted(echo.params, "first-echo");
-		assert(submission.hasGatedUserEcho);
+		assert(submission.nativeEchoSeen);
 		assertThrown!AssertError(session.handleItemStarted(echo.params,
 			"duplicate-echo"));
 	}
@@ -4096,6 +4074,272 @@ unittest
 	auto events = CodexAgent.translateLegacyRolloutLine(line, evidence, seenTaskStarted);
 	assert(events.length == 1);
 	assert(events[0].ts.stdTime == SysTime.fromISOExtString("2026-03-30T14:29:14.993Z").stdTime);
+}
+
+version (unittest) private final class TestCodexEchoOrder
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import std.algorithm.searching : canFind;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	TestCodexConnection connection;
+	AppServerProcess server;
+	CodexSession session;
+	JsonRpcRequest request;
+	string[] order;
+	string[] rejections;
+
+	this(string method = "turn/start", bool registerOutput = true)
+	{
+		connection = new TestCodexConnection;
+		server = makeTestAppServerProcess(connection);
+		auto agent = new CodexAgent;
+		agent.setSystemKeyword("SYSTEM");
+		session = agent.makeSession(server, 1, SessionConfig.init,
+			RouteOwnerKind.task);
+		ThreadStartResult started;
+		started.thread.id = "echo-order";
+		session.onThreadStarted(started, null, "model", "/work", "");
+		if (method == "turn/steer")
+		{
+			session.onOutput = (TranslatedEvent) {};
+			session.sendMessage([ContentBlock("text", "first prompt")], "first").ignoreResult();
+			connection.respond(connection.takeRequest("turn/start"), success("turn"));
+			drainNextTicks();
+			receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"first","type":"userMessage","content":[{"type":"text","text":"first prompt"}]}}`);
+		}
+		if (registerOutput)
+			session.onOutput = (TranslatedEvent event) {
+				if (event.translated.canFind(`"item_type":"user_message"`))
+				{
+					assert(event.translated.canFind(`"correlation_id":"nonce"`));
+					order ~= "user_message";
+				}
+				if (event.translated.canFind(`"name":"Answer"`))
+					order ~= "Answer";
+			};
+		session.onExit = (int status) { order ~= "exit"; };
+		session.sendMessage([ContentBlock("text", "prompt")], "nonce")
+			.then((AgentSubmissionReceipt receipt) {
+				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+				order ~= "accepted";
+			}, (Exception error) { rejections ~= error.msg; }).ignoreResult();
+		request = connection.takeRequest(method);
+	}
+
+	void receiveItem(string raw)
+	{
+		session.handleItemStarted(jsonParse!ItemStartedParams(raw), raw);
+	}
+
+	void echo()
+	{
+		receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"native","type":"userMessage","content":[{"type":"text","text":"prompt"}]}}`);
+	}
+
+	void tool()
+	{
+		receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"answer","type":"mcpToolCall","server":"cydo","tool":"Answer","arguments":{"qid":1,"message":"done"}}}`);
+	}
+
+	static JsonRpcResponse success(string turnId = "turn")
+	{
+		JsonRpcResponse response;
+		response.result = SO.from(TurnStartResult(TurnRef(turnId)));
+		return response;
+	}
+
+	void reject()
+	{
+		JsonRpcResponse response;
+		response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest,
+			"submission rejected");
+		connection.respond(request, response);
+	}
+}
+
+// An echo and following tool start in one batch retain their native order
+// whether the acceptance response is committed, queued, or still outstanding.
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum ResponseTiming { committed, received, pending }
+	foreach (timing; [ResponseTiming.committed, ResponseTiming.received, ResponseTiming.pending])
+	{
+		auto test = new TestCodexEchoOrder;
+		if (timing != ResponseTiming.pending)
+			test.connection.respond(test.request, test.success());
+		if (timing == ResponseTiming.committed)
+			drainNextTicks();
+
+		test.echo();
+		if (timing == ResponseTiming.committed)
+			assert(test.order == ["accepted", "user_message"], toJson(test.order));
+		test.tool();
+		if (timing != ResponseTiming.committed)
+		{
+			assert(test.order.length == 0, toJson(test.order));
+			if (timing == ResponseTiming.pending)
+				test.connection.respond(test.request, test.success());
+			drainNextTicks();
+		}
+		assert(test.order == ["accepted", "user_message", "Answer"], toJson(test.order));
+		assert(test.rejections.length == 0);
+	}
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	foreach (closeBeforeDrain; [false, true])
+	{
+		foreach (method; ["turn/start", "turn/steer"])
+		{
+			auto test = new TestCodexEchoOrder(method);
+			test.echo();
+			test.reject();
+			if (closeBeforeDrain)
+				test.session.closeStdin();
+			assertThrown!AssertError(drainNextTicks());
+			drainNextTicks();
+		}
+
+		auto invalidStart = new TestCodexEchoOrder;
+		invalidStart.echo();
+		invalidStart.connection.respond(invalidStart.request, invalidStart.success(""));
+		if (closeBeforeDrain)
+			invalidStart.session.closeStdin();
+		assertThrown!AssertError(drainNextTicks());
+		drainNextTicks();
+	}
+}
+
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.reject();
+	drainNextTicks();
+	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
+	test.tool();
+	assert(test.order == ["Answer"], toJson(test.order));
+}
+
+unittest // A sink installed before release receives the entire held batch.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCodexEchoOrder("turn/start", false);
+	test.echo();
+	test.tool();
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+			test.order ~= "echo";
+		if (event.translated.canFind(`"name":"Answer"`))
+			test.order ~= "Answer";
+	};
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "echo", "Answer"], toJson(test.order));
+}
+
+unittest // The diagnostic callback can re-enter after the echo match.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCodexEchoOrder("turn/start", false);
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind("unknown Codex user input type"))
+		{
+			test.order ~= "diagnostic";
+			test.tool();
+			test.session.closeStdin();
+		}
+		if (event.translated.canFind(`"item_type":"user_message"`))
+			test.order ~= "echo";
+		if (event.translated.canFind(`"name":"Answer"`))
+			test.order ~= "Answer";
+	};
+
+	test.receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"native","type":"userMessage","content":[{"type":"text","text":"prompt"},{"type":"unknown"}]}}`);
+	assert(test.order == ["diagnostic"], toJson(test.order));
+	drainNextTicks();
+	assert(test.rejections.length == 0);
+	assert(test.order == ["diagnostic", "accepted", "echo", "Answer", "exit"],
+		toJson(test.order));
+}
+
+unittest // Native echo settlement does not require an output sink.
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	auto lostTransport = new TestCodexEchoOrder("turn/start", false);
+	lostTransport.echo();
+	lostTransport.connection.disconnect("submission EOF", DisconnectType.graceful);
+	drainNextTicks();
+	assert(lostTransport.order == ["accepted"], toJson(lostTransport.order));
+	assert(lostTransport.rejections.length == 0);
+	lostTransport.server.confirmedExit(42);
+	drainNextTicksAndDueTimers();
+	assert(lostTransport.order == ["accepted", "exit"], toJson(lostTransport.order));
+
+	auto rejected = new TestCodexEchoOrder("turn/start", false);
+	rejected.echo();
+	rejected.reject();
+	assertThrown!AssertError(drainNextTicks());
+}
+
+// Test confirmed exit with a pending RPC independently of connection loss.
+// With EOF first, the RPC continuation can settle before the owner exits.
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	foreach (transport; [true, false])
+	foreach (method; ["turn/start", "turn/steer"])
+	foreach (echoed; [false, true])
+	{
+		auto test = new TestCodexEchoOrder(method);
+		if (echoed)
+		{
+			test.echo();
+			test.tool();
+			assert(test.order.length == 0, toJson(test.order));
+		}
+		enum accepted = ["accepted", "user_message", "Answer"];
+		if (transport)
+		{
+			test.connection.disconnect("submission EOF", DisconnectType.graceful);
+			drainNextTicks();
+			assert(test.order == (echoed ? accepted : null), toJson(test.order));
+			if (!echoed)
+				assert(test.rejections == ["JSON-RPC connection closed: submission EOF"],
+					toJson(test.rejections));
+		}
+		test.server.confirmedExit(42);
+		drainNextTicksAndDueTimers();
+		if (echoed)
+		{
+			assert(test.order == accepted ~ "exit", toJson(test.order));
+			assert(test.rejections.length == 0);
+		}
+		else
+		{
+			assert(test.order == ["exit"], toJson(test.order));
+			assert(test.rejections.length == 1 && test.rejections[0].length > 0,
+				toJson(test.rejections));
+		}
+	}
 }
 
 unittest
@@ -4773,8 +5017,9 @@ unittest
 						bootstrapStarted.item = bootstrap.item;
 						auto context = new CodexSession.PendingMessage(
 							[ContentBlock("text", bootstrapText)], bootstrapText, null, true);
-						context.accepted = true;
-						context.settled = true;
+						context.promise.ignoreResult();
+						session.fulfillSubmission(context);
+						drainNextTicks();
 						session.expectedEchoMessages_ ~= context;
 						session.handleItemStarted(bootstrapStarted, toJson(bootstrapStarted));
 						drainNextTicks();
@@ -4785,8 +5030,9 @@ unittest
 					auto text = userMessageText(started.item);
 					auto submission = new CodexSession.PendingMessage(
 						[ContentBlock("text", text)], text, null, false);
-					submission.accepted = true;
-					submission.settled = true;
+					submission.promise.ignoreResult();
+					session.fulfillSubmission(submission);
+					drainNextTicks();
 					session.expectedEchoMessages_ ~= submission;
 				}
 				session.handleItemStarted(started, line);
