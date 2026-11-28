@@ -273,7 +273,7 @@ function ManagerProbe() {
     theme: "dark",
     onToggleTheme: () => {},
     onToggleSidebar: () => {},
-    hasGlobalAttention: false,
+    globalAttention: null,
   });
 }
 

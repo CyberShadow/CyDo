@@ -1,3 +1,4 @@
+import type { GlobalAttention } from "./Sidebar";
 import { normalizeFilePath } from "../lib/localFileLinks";
 import { isInteractiveTarget } from "../utils";
 import { LocalFileContext } from "./LocalFileContext";
@@ -78,7 +79,7 @@ interface Props {
   theme: Theme;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
-  hasGlobalAttention?: boolean;
+  globalAttention?: GlobalAttention;
   onSetTaskTitle?: (tid: number, title: string) => void;
   onSetArchived?: (tid: number, archived: boolean) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
@@ -117,7 +118,7 @@ function SessionViewInner({
   theme,
   onToggleTheme,
   onToggleSidebar,
-  hasGlobalAttention,
+  globalAttention,
   onSetTaskTitle,
   onSetArchived,
   onEditMessage,
@@ -443,7 +444,7 @@ function SessionViewInner({
         }
         taskType={task.taskType}
         onToggleSidebar={onToggleSidebar}
-        hasGlobalAttention={hasGlobalAttention}
+        globalAttention={globalAttention}
         archived={task.archived}
         archiving={task.archiving}
         onSetArchived={onSetArchived ? handleSetArchived : undefined}
@@ -629,7 +630,7 @@ interface DraftSessionViewProps {
   theme: Theme;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
-  hasGlobalAttention?: boolean;
+  globalAttention?: GlobalAttention;
   imageStore?: ControlledImageStore;
   createdByTid?: number;
 }
@@ -647,7 +648,7 @@ export function DraftSessionView({
   theme,
   onToggleTheme,
   onToggleSidebar,
-  hasGlobalAttention,
+  globalAttention,
   imageStore,
   createdByTid,
 }: DraftSessionViewProps) {
@@ -749,7 +750,7 @@ export function DraftSessionView({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onToggleSidebar={onToggleSidebar}
-        hasGlobalAttention={hasGlobalAttention}
+        globalAttention={globalAttention}
       />
       <div class="welcome-prompt">
         <div class="session-empty-inner">

@@ -12,6 +12,7 @@ vi.hoisted(() => {
 
 import {
   buildTree,
+  computeGlobalAttention,
   computeStatusClass,
   flatTaskOrder,
   flattenTree,
@@ -19,6 +20,71 @@ import {
   shouldHandleSidebarAltArchive,
   type SidebarTask,
 } from "./Sidebar";
+
+describe("computeGlobalAttention", () => {
+  const completed = {
+    projectPath: "/other",
+    hasPendingQuestion: false,
+    needsAttention: true,
+  };
+  const asking = {
+    projectPath: "/current",
+    hasPendingQuestion: true,
+    needsAttention: false,
+  };
+
+  it("prioritizes questions over completed turns across projects", () => {
+    const tasks = new Set([completed, asking]);
+
+    expect(computeGlobalAttention(tasks)).toBe("question");
+    expect(computeGlobalAttention(tasks, "/unrelated")).toBe("question");
+  });
+
+  it("excludes signals from the specified project", () => {
+    expect(computeGlobalAttention([completed, asking], "/current")).toBe(
+      "attention",
+    );
+    expect(computeGlobalAttention([completed], "/other")).toBeNull();
+  });
+
+  it("includes a question from a task without a project in the global result", () => {
+    expect(
+      computeGlobalAttention([{ ...asking, projectPath: undefined }]),
+    ).toBe("question");
+  });
+});
+
+describe("Sidebar Home button", () => {
+  const roots = ownedRoots();
+
+  it("indicates that a session needs an answer", () => {
+    const root = roots.create();
+    roots.render(
+      h(Sidebar, {
+        tasks: [],
+        tasksLoading: false,
+        activeTaskId: null,
+        attention: new Set<number>(),
+        onSelectTask: vi.fn(),
+        getTaskHref: (id) => `/task/${id}`,
+        taskTypes: [],
+        showBackButton: true,
+        onBack: vi.fn(),
+        backHref: "/",
+        globalAttention: "question",
+      }),
+      root,
+    );
+
+    const home = root.querySelector(".sidebar-back-btn.has-question")!;
+    expect(home.getAttribute("title")).toBe(
+      "Home — sessions need an answer (Ctrl+Shift+H)",
+    );
+    expect(
+      home.querySelector(".task-type-icon.task-type-icon-question.asking"),
+    ).not.toBeNull();
+  });
+});
 
 describe("computeStatusClass", () => {
   const live = { isProcessing: false, alive: true, resumable: false };

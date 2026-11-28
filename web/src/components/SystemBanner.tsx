@@ -1,3 +1,4 @@
+import type { GlobalAttention } from "./Sidebar";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
@@ -5,6 +6,7 @@ import filesIcon from "../icons/copy.svg?raw";
 import hamburgerIcon from "../icons/hamburger.svg?raw";
 import { TaskId, TaskPanel } from "./TaskPanel";
 import { ThemeToggle } from "./ThemeToggle";
+import { ensureIconStyles } from "./TaskTypeIcon";
 
 interface Props {
   sessionInfo?: SessionInfo | null;
@@ -32,7 +34,7 @@ interface Props {
   onCloseStdin?: () => void;
   taskType?: string;
   onToggleSidebar?: () => void;
-  hasGlobalAttention?: boolean;
+  globalAttention?: GlobalAttention;
   archived?: boolean;
   archiving?: boolean;
   onSetArchived?: () => void;
@@ -78,7 +80,7 @@ export function SystemBanner({
   onCloseStdin,
   taskType,
   onToggleSidebar,
-  hasGlobalAttention,
+  globalAttention,
   archived,
   archiving,
   onSetArchived,
@@ -86,6 +88,7 @@ export function SystemBanner({
   onResume,
   exportMode,
 }: Props) {
+  if (onToggleSidebar && globalAttention) ensureIconStyles();
   const [panelOpen, setPanelOpen] = useState(false);
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const editingTitle = titleDraft !== null;
@@ -182,15 +185,19 @@ export function SystemBanner({
     <div class="task-bar" data-connection={connection}>
       {onToggleSidebar && (
         <button
-          class={`hamburger-btn${hasGlobalAttention ? " has-attention" : ""}`}
+          class={`hamburger-btn${globalAttention ? ` has-${globalAttention}` : ""}`}
           onClick={onToggleSidebar}
           title={
-            hasGlobalAttention
-              ? "Toggle sidebar — sessions need attention"
-              : "Toggle sidebar"
+            globalAttention === "question"
+              ? "Toggle sidebar — sessions need an answer"
+              : globalAttention === "attention"
+                ? "Toggle sidebar — sessions need attention"
+                : "Toggle sidebar"
           }
         >
-          {hasGlobalAttention ? (
+          {globalAttention === "question" ? (
+            <span class="task-type-icon task-type-icon-question asking" />
+          ) : globalAttention === "attention" ? (
             <span class="task-type-icon task-type-icon-check alive" />
           ) : (
             <span

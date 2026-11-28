@@ -1,3 +1,4 @@
+import type { TaskState } from "../types";
 import type { AgentUsageMessage, SidebarUiConfig, UiConfig } from "../protocol";
 import { AccountUsage } from "./AccountUsage";
 import { memo } from "preact/compat";
@@ -387,6 +388,27 @@ interface LoadingFlatItem {
 
 export type FlatItem = OrdinaryFlatItem | LoadingFlatItem;
 
+export type GlobalAttention = "question" | "attention" | null;
+
+export function computeGlobalAttention(
+  tasks: Iterable<
+    Pick<TaskState, "projectPath" | "hasPendingQuestion" | "needsAttention">
+  >,
+  excludedProjectPath?: string,
+): GlobalAttention {
+  let result: GlobalAttention = null;
+  for (const task of tasks) {
+    if (
+      excludedProjectPath !== undefined &&
+      task.projectPath === excludedProjectPath
+    )
+      continue;
+    if (task.hasPendingQuestion) return "question";
+    if (task.needsAttention) result = "attention";
+  }
+  return result;
+}
+
 export function computeStatusClass(t: {
   isProcessing: boolean;
   alive: boolean;
@@ -724,7 +746,7 @@ interface Props {
   visible?: boolean;
   onOpenSearch?: () => void;
   onArchive?: (tid: number) => void;
-  hasGlobalAttention?: boolean;
+  globalAttention?: GlobalAttention;
   claudeUsage?: AgentUsageMessage;
   ui?: UiConfig;
 }
@@ -747,7 +769,7 @@ export const Sidebar = memo(function Sidebar({
   visible,
   onOpenSearch,
   onArchive,
-  hasGlobalAttention,
+  globalAttention,
   claudeUsage,
   ui,
 }: Props) {
@@ -891,14 +913,18 @@ export const Sidebar = memo(function Sidebar({
           {showBackButton && onBack && backHref && (
             <a
               href={backHref}
-              class={`sidebar-back-btn${hasGlobalAttention ? " has-attention" : ""}`}
+              class={`sidebar-back-btn${globalAttention ? ` has-${globalAttention}` : ""}`}
               title={
-                hasGlobalAttention
-                  ? "Home — sessions need attention (Ctrl+Shift+H)"
-                  : "Home (Ctrl+Shift+H)"
+                globalAttention === "question"
+                  ? "Home — sessions need an answer (Ctrl+Shift+H)"
+                  : globalAttention === "attention"
+                    ? "Home — sessions need attention (Ctrl+Shift+H)"
+                    : "Home (Ctrl+Shift+H)"
               }
             >
-              {hasGlobalAttention ? (
+              {globalAttention === "question" ? (
+                <span class="task-type-icon task-type-icon-question asking" />
+              ) : globalAttention === "attention" ? (
                 <span class="task-type-icon task-type-icon-check alive" />
               ) : (
                 <span

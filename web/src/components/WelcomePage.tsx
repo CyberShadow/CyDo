@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
-import { TaskIcon } from "./TaskTypeIcon";
+import { TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
 import { computeStatusClass } from "./Sidebar";
 import { isInteractiveTarget, isPlainLeftClick, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
@@ -118,7 +118,6 @@ function writeWelcomeFilterHistoryValue(filter: string): void {
 function ActiveSessions({
   tasks,
   filter,
-  attention,
   taskTypes,
   workspaces,
   getTaskHref,
@@ -128,7 +127,6 @@ function ActiveSessions({
 }: {
   tasks: Map<string, TaskState>;
   filter: string;
-  attention: Set<number>;
   taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
   getTaskHref: (id: string) => string;
@@ -160,14 +158,14 @@ function ActiveSessions({
       }
       result.push(t);
     }
-    result.sort((a, b) => {
-      const aAtt = a.tid !== null && attention.has(a.tid) ? 1 : 0;
-      const bAtt = b.tid !== null && attention.has(b.tid) ? 1 : 0;
-      if (bAtt !== aAtt) return bAtt - aAtt;
-      return (b.lastActive ?? 0) - (a.lastActive ?? 0);
-    });
+    const priority = (task: TaskState) =>
+      task.hasPendingQuestion ? 2 : task.needsAttention ? 1 : 0;
+    result.sort(
+      (a, b) =>
+        priority(b) - priority(a) || (b.lastActive ?? 0) - (a.lastActive ?? 0),
+    );
     return result;
-  }, [tasks, filterLower, attention]);
+  }, [tasks, filterLower]);
 
   if (activeTasks.length === 0) return null;
 
@@ -192,7 +190,11 @@ function ActiveSessions({
               <div
                 key={t.uuid}
                 class={`active-sessions-row${
-                  t.tid !== null && attention.has(t.tid) ? " attention" : ""
+                  t.hasPendingQuestion
+                    ? " asking"
+                    : t.needsAttention
+                      ? " attention"
+                      : ""
                 }`}
                 onClick={(e: MouseEvent) => {
                   if (!isPlainLeftClick(e)) return;
@@ -206,7 +208,9 @@ function ActiveSessions({
                 }}
               >
                 <span class="active-sessions-icon">
-                  {t.tid !== null && attention.has(t.tid) ? (
+                  {t.hasPendingQuestion ? (
+                    <span class="task-type-icon task-type-icon-question asking" />
+                  ) : t.needsAttention ? (
                     <span class="task-type-icon task-type-icon-check alive" />
                   ) : (
                     <TaskIcon
@@ -253,6 +257,7 @@ export function WelcomePage({
   onRefreshWorkspaces,
   scanState,
 }: Props) {
+  ensureIconStyles();
   const [filter, setFilter] = useState(() =>
     typeof window === "undefined"
       ? ""
@@ -480,7 +485,6 @@ export function WelcomePage({
       <ActiveSessions
         tasks={tasks}
         filter={filter}
-        attention={attention}
         taskTypes={taskTypes}
         workspaces={workspaces}
         getTaskHref={getTaskHref}

@@ -132,7 +132,7 @@ describe("sortFilteredWorkspaceGroups", () => {
   });
 });
 
-describe("WelcomePage task loading", () => {
+describe("WelcomePage", () => {
   const roots = ownedRoots();
   let container: HTMLDivElement;
   const workspace: WorkspaceInfo = {
@@ -140,13 +140,17 @@ describe("WelcomePage task loading", () => {
     projects: [{ name: "Project", path: "/project" }],
   };
 
-  const mount = (tasks: Map<string, TaskState>, tasksLoaded: boolean) => {
+  const mount = (
+    tasks: Map<string, TaskState>,
+    tasksLoaded: boolean,
+    attention = new Set<number>(),
+  ) => {
     roots.render(
       h(WelcomePage, {
         workspaces: [workspace],
         tasks,
         tasksLoaded,
-        attention: new Set<number>(),
+        attention,
         onSelectTask: () => {},
         onNavigateToProject: () => {},
         getProjectHref: () => "/workspace/project",
@@ -198,5 +202,61 @@ describe("WelcomePage task loading", () => {
     expect(taskLink?.textContent).toContain("Known partial task");
     expect(taskLink?.getAttribute("href")).toBe("/workspace/project/task/7");
     expect(container.querySelector(".project-card-empty")).toBeNull();
+  });
+
+  it("orders active sessions by question, attention, and recency", () => {
+    const tasks = [
+      {
+        ...makeTaskState(1),
+        lastActive: 10,
+        hasPendingQuestion: true,
+        needsAttention: true,
+      },
+      {
+        ...makeTaskState(2),
+        lastActive: 20,
+        hasPendingQuestion: true,
+        needsAttention: false,
+      },
+      { ...makeTaskState(3), lastActive: 30, needsAttention: true },
+      { ...makeTaskState(4), lastActive: 40, needsAttention: true },
+      { ...makeTaskState(5), lastActive: 50, alive: true },
+      { ...makeTaskState(6), lastActive: 60, alive: true },
+    ];
+    mount(
+      new Map(tasks.map((task) => [task.uuid, task])),
+      true,
+      new Set([1, 3, 4]),
+    );
+
+    const titles = container.querySelectorAll(".active-sessions-title");
+    expect(Array.from(titles, (title) => title.textContent)).toEqual([
+      "Task 2",
+      "Task 1",
+      "Task 4",
+      "Task 3",
+      "Task 6",
+      "Task 5",
+    ]);
+  });
+
+  it("shows the question highlight and icon for a session that also needs attention", () => {
+    const task = {
+      ...makeTaskState(7),
+      hasPendingQuestion: true,
+      needsAttention: true,
+    };
+    mount(new Map([[task.uuid, task]]), true, new Set([7]));
+
+    const row = container.querySelector(".active-sessions-row.asking")!;
+    expect(row.classList.contains("attention")).toBe(false);
+    expect(
+      row.querySelector(".task-type-icon.task-type-icon-question.asking"),
+    ).not.toBeNull();
+    expect(row.querySelector(".task-type-icon-check")).toBeNull();
+    expect(
+      getComputedStyle(row.querySelector(".task-type-icon-question.asking")!)
+        .maskImage,
+    ).toContain("data:image/svg+xml");
   });
 });

@@ -21,7 +21,10 @@
   background-color: #c47a10; /* darker amber - visible on light bg */
 }
 
-[data-theme="light"] .sidebar-item.asking {
+[data-theme="light"] .sidebar-item.asking,
+[data-theme="light"] .active-sessions-row.asking,
+[data-theme="light"] .sidebar-back-btn.has-question,
+[data-theme="light"] .hamburger-btn.has-question {
   background: rgba(180, 120, 0, 0.12);
 }
 
@@ -3921,6 +3924,10 @@ pre.extra-field-value {
   background: rgba(76, 175, 80, 0.1);
 }
 
+.active-sessions-row.asking {
+  background: rgba(255, 152, 0, 0.12);
+}
+
 .active-sessions-row + .active-sessions-row {
   border-top: 1px solid var(--border);
 }
@@ -3994,6 +4001,11 @@ pre.extra-field-value {
 .sidebar-back-btn.has-attention {
   background: rgba(76, 175, 80, 0.1);
   border-color: var(--success);
+}
+
+.sidebar-back-btn.has-question {
+  background: rgba(255, 152, 0, 0.12);
+  border-color: #f0a030;
 }
 
 .sidebar-header-left,
@@ -4229,6 +4241,11 @@ pre.extra-field-value {
 .hamburger-btn.has-attention {
   background: rgba(76, 175, 80, 0.1);
   border-color: var(--success);
+}
+
+.hamburger-btn.has-question {
+  background: rgba(255, 152, 0, 0.12);
+  border-color: #f0a030;
 }
 
 .hamburger-btn .action-icon {

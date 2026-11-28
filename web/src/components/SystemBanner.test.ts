@@ -41,6 +41,26 @@ describe("task bar", () => {
   const bar = (props: Partial<Parameters<typeof SystemBanner>[0]> = {}) =>
     h(SystemBanner, { ...defaults, ...props });
 
+  it("indicates on the sidebar toggle that a session needs an answer", () => {
+    const root = roots.create();
+    roots.render(
+      bar({ onToggleSidebar: vi.fn(), globalAttention: "question" }),
+      root,
+    );
+
+    const toggle = root.querySelector(".hamburger-btn.has-question")!;
+    expect(toggle.getAttribute("title")).toBe(
+      "Toggle sidebar — sessions need an answer",
+    );
+    expect(
+      toggle.querySelector(".task-type-icon.task-type-icon-question.asking"),
+    ).not.toBeNull();
+    expect(
+      getComputedStyle(toggle.querySelector(".task-type-icon-question.asking")!)
+        .maskImage,
+    ).toContain("data:image/svg+xml");
+  });
+
   it.each([
     [false, true, "disconnected", "Disconnected"],
     [true, true, "loading", "Loading…"],

@@ -39,12 +39,12 @@ test("sidebar re-renders are bounded during agent streaming", { tag: "@claude-on
           const type = vnode?.type;
           // Match the inner Sidebar render (not the memo wrapper).
           // Prop names are preserved by JSX; _forwarded is set on the memo wrapper.
-          // "onArchive" + "hasGlobalAttention" + "tasks" uniquely identifies Sidebar.
+          // "onArchive" + "globalAttention" + "tasks" uniquely identifies Sidebar.
           if (
             props &&
             "tasks" in props &&
             "onArchive" in props &&
-            "hasGlobalAttention" in props &&
+            "globalAttention" in props &&
             !type?._forwarded
           ) {
             tracker.sidebarRenders++;
@@ -122,7 +122,7 @@ test("sidebar re-renders are bounded during agent streaming", { tag: "@claude-on
   expect(
     result.renders,
     "Filter matched no Sidebar renders during the workload — the test's " +
-      "prop-shape filter (tasks/onArchive/hasGlobalAttention) or " +
+      "prop-shape filter (tasks/onArchive/globalAttention) or " +
       "memo-wrapper detection is stale.",
   ).toBeGreaterThan(0);
 

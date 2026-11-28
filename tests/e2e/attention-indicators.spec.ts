@@ -40,7 +40,7 @@ test("tab title shows attention count scoped to current project", { tag: "@no-co
   });
 });
 
-test("home button does not show attention for same-project sessions", { tag: "@no-codex" }, async ({
+test("home button stays neutral for a same-project question", { tag: "@no-codex" }, async ({
   page,
   agentType,
 }) => {
@@ -58,13 +58,14 @@ test("home button does not show attention for same-project sessions", { tag: "@n
     timeout: responseTimeout(agentType),
   });
 
-  // The home button should NOT have the attention class — it only lights up
-  // for other-project attention, and the tab title covers current-project.
+  await expect(page.locator(".sidebar-item.asking")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
   const homeBtn = page.locator(".sidebar-back-btn");
-  await expect(homeBtn).not.toHaveClass(/has-attention/);
+  await expect(homeBtn).not.toHaveClass(/has-(attention|question)/);
 });
 
-test("hamburger button shows attention for any session on mobile", { tag: "@no-codex" }, async ({
+test("hamburger button shows a same-project question on mobile", { tag: "@no-codex" }, async ({
   page,
   agentType,
 }) => {
@@ -93,15 +94,15 @@ test("hamburger button shows attention for any session on mobile", { tag: "@no-c
   // Now shrink to mobile viewport — hamburger appears, sidebar hides.
   await page.setViewportSize({ width: 375, height: 667 });
 
-  // The hamburger button should show attention (session 1 still needs it)
+  // Session 1 still has an unanswered question.
   const hamburger = page.locator(".hamburger-btn");
-  await expect(hamburger).toHaveClass(/has-attention/, {
+  await expect(hamburger).toHaveClass(/has-question/, {
     timeout: responseTimeout(agentType),
   });
-  await expect(hamburger.locator(".task-type-icon-check")).toBeVisible();
+  await expect(hamburger.locator(".task-type-icon-question.asking")).toBeVisible();
 });
 
-test("active sessions sort attention-needing tasks first with attention styling", { tag: "@no-codex" }, async ({
+test("active sessions show pending questions first with question styling", { tag: "@no-codex" }, async ({
   page,
   agentType,
 }) => {
@@ -124,13 +125,10 @@ test("active sessions sort attention-needing tasks first with attention styling"
   await page.goto("/");
   await expect(page.locator(".active-sessions-table")).toBeVisible();
 
-  // The first row in active sessions should be the attention-needing task.
-  // Attention rows are sorted first by the welcome page reducer.
   const firstRow = page.locator(".active-sessions-row").first();
-  await expect(firstRow).toHaveClass(/attention/, {
+  await expect(firstRow).toHaveClass(/\basking\b/, {
     timeout: responseTimeout(agentType),
   });
 
-  // The attention row should have the checkmark icon
-  await expect(firstRow.locator(".task-type-icon-check")).toBeVisible();
+  await expect(firstRow.locator(".task-type-icon-question.asking")).toBeVisible();
 });

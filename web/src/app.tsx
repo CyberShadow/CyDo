@@ -16,7 +16,11 @@ import { useToast } from "./useToast";
 import { useErrorCapture } from "./useErrorOverlay";
 import { useTheme, ThemeContext } from "./useTheme";
 import { DevModeContext } from "./devMode";
-import { Sidebar, flatTaskOrder } from "./components/Sidebar";
+import {
+  Sidebar,
+  computeGlobalAttention,
+  flatTaskOrder,
+} from "./components/Sidebar";
 import { DraftSessionView, SessionView } from "./components/SessionView";
 import { SystemBanner } from "./components/SystemBanner";
 import { WelcomePage } from "./components/WelcomePage";
@@ -182,14 +186,17 @@ function AppContent() {
     return ws?.projects.find((p) => p.name === activeProject)?.path ?? null;
   }, [activeProject, activeWorkspace, workspaces]);
 
-  // Attention outside the current project (for Home button)
-  const hasOtherProjectAttention = useMemo(() => {
-    if (!activeProjectPath) return false;
-    for (const t of tasks.values()) {
-      if (t.needsAttention && t.projectPath !== activeProjectPath) return true;
-    }
-    return false;
-  }, [tasks, activeProjectPath, attention]);
+  const globalAttention = useMemo(
+    () => computeGlobalAttention(tasks.values()),
+    [tasks],
+  );
+  const otherProjectAttention = useMemo(
+    () =>
+      activeProjectPath
+        ? computeGlobalAttention(tasks.values(), activeProjectPath)
+        : null,
+    [tasks, activeProjectPath],
+  );
 
   useEffect(() => {
     let count: number;
@@ -480,7 +487,7 @@ function AppContent() {
       theme={theme}
       onToggleTheme={toggleTheme}
       onToggleSidebar={toggleSidebar}
-      hasGlobalAttention={attention.size > 0}
+      globalAttention={globalAttention}
     />
   );
 
@@ -519,7 +526,7 @@ function AppContent() {
               visible={sidebarOpen}
               onOpenSearch={connected ? handleOpenSearch : undefined}
               onArchive={handleSidebarArchive}
-              hasGlobalAttention={hasOtherProjectAttention}
+              globalAttention={otherProjectAttention}
               claudeUsage={
                 active?.usageProfile
                   ? agentUsage[active.usageProfile]
@@ -550,7 +557,7 @@ function AppContent() {
                       theme={theme}
                       onToggleTheme={toggleTheme}
                       onToggleSidebar={toggleSidebar}
-                      hasGlobalAttention={attention.size > 0}
+                      globalAttention={globalAttention}
                       imageStore={controlledImageStore}
                     />
                   </div>
@@ -632,7 +639,7 @@ function AppContent() {
                           theme={theme}
                           onToggleTheme={toggleTheme}
                           onToggleSidebar={toggleSidebar}
-                          hasGlobalAttention={attention.size > 0}
+                          globalAttention={globalAttention}
                           onSetTaskTitle={setTaskTitle}
                           onSetArchived={setArchived}
                           onAskUserResponse={sendAskUserResponse}
