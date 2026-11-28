@@ -40,7 +40,7 @@ The CLI tests run the binary at `CYDO_TEST_CYDO_BIN` and fail fast if it is unse
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `typecheck`, `lint`, `lint-css`, `format`, `protocol-types-fresh`,
-`tool-descriptions`, `sandbox-init`, `image-jail`, `npm-smoke`,
+`tool-descriptions`, `sandbox-init`, `image-jail`, `release-smoke`,
 `release-build` and `vm-memory-limits`. Run the VM check with
 `nix build -L .#checks.x86_64-linux.vm-memory-limits`.
 Each e2e test is its own check, named `e2e-<project>-<spec>-L<line>`

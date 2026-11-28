@@ -354,8 +354,8 @@ EOF
             inherit pkgs backendCommon;
           };
 
-          npmTarballs = import ./packaging/npm {
-            inherit pkgs nodejs backendStaticMusl frontend;
+          releaseTarball = import ./packaging/release {
+            inherit pkgs backendStaticMusl frontend;
             inherit releaseVersion;
             defs = ./defs;
           };
@@ -701,7 +701,7 @@ EOF
           inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli cydo cydoDebug cydoTest fake-bwrap screenshots;
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
-          inherit backendStaticMusl npmTarballs;
+          inherit backendStaticMusl releaseTarball;
         });
 
       checks = forAllSystems (system:
@@ -1332,20 +1332,22 @@ EOF
             '';
           };
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          npm-smoke = pkgs.runCommand "cydo-npm-smoke" {
+          release-smoke = pkgs.runCommand "cydo-release-smoke" {
             nativeBuildInputs = [ pkgs.nodejs_22 pkgs.bubblewrap pkgs.python3 pkgs.binutils ];
           } ''
-            # npm and npx execute the portable launcher through /usr/bin/env.
-            # The Nix sandbox supplies /bin/sh but has no /usr/bin/env.
-            cydo=$(bwrap --die-with-parent --tmpfs / \
-              --ro-bind /nix/store /nix/store --ro-bind /bin/sh /bin/sh \
-              --ro-bind ${pkgs.coreutils}/bin/env /usr/bin/env \
-              --bind "$PWD" "$PWD" --proc /proc --dev /dev --tmpfs /tmp \
-              --chdir "$PWD" "$(command -v node)" \
-              ${./packaging/npm}/smoke.mjs --jail ${self.packages.${system}.npmTarballs})
+            release=${self.packages.${system}.releaseTarball}
+            (cd "$release" && sha256sum -c cydo-linux-x64.tar.gz.sha256)
+            tar -xzf "$release/cydo-linux-x64.tar.gz"
+            ${if releaseVersion == null then ''
+              test ! -e cydo/cydo-version.txt
+            '' else ''
+              test "$(cat cydo/cydo-version.txt)" = ${releaseVersion}
+            ''}
+            node ${./packaging/release/smoke.mjs} cydo
+            cydo="$PWD/cydo/cydo"
             readelf -lW "$cydo" > program-headers
             if grep -q INTERP program-headers; then
-              echo "Installed CyDo has an ELF interpreter" >&2
+              echo "Release binary has an ELF interpreter" >&2
               exit 1
             fi
             readelf -dW "$cydo" | grep -F 'There is no dynamic section'

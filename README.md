@@ -190,29 +190,6 @@ Task type definitions are customizable and extensible with per-project or global
 
 ## Running
 
-### Via npm
-
-On Linux x86-64, use Node.js 22.15 or later to launch the native CyDo binary
-from the automatically installed `cydo-linux-x64` package:
-
-```bash
-npx cydo init
-npx cydo
-```
-
-For a global install, run `npm i -g cydo`, then `cydo init` and `cydo`.
-
-Install the runtime tools for the features you use and make them available on
-the server's `PATH`. The npm packages do not bundle these tools.
-
-- `bwrap` (Bubblewrap) for sandboxed agents. On Ubuntu 24.04 and later, use the distro's system `bwrap`
-  with an active AppArmor profile that permits unprivileged user namespaces.
-- `git` for Git operations.
-- `claude`, `codex`, or `copilot` for the corresponding agent.
-- `heif-dec` and `jpegtran` for optional [HEIC conversion](#heic-attachments).
-
-Without a tool, the feature that needs it is unavailable.
-
 ### Via Nix
 
 1. Install Nix, e.g. using the [Determinate Nix Installer](https://determinate.systems/nix-installer/).
