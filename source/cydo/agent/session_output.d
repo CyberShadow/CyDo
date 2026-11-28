@@ -9,7 +9,8 @@ import cydo.protocol : TranslatedEvent;
 /// ae drains all next ticks before polling I/O, so later echoes pass through.
 /// An event reaching the head without a sink is discarded. Held events use the
 /// sink installed when they are released.
-/// Session exit notifications also follow any held output.
+/// Events use publish or publishEcho. Positional effects use afterHeld, and
+/// effects that read driver state use whenIdle. Delivery is non-reentrant.
 package(cydo.agent) final class SessionOutput
 {
 	static final class Barrier
@@ -26,6 +27,8 @@ package(cydo.agent) final class SessionOutput
 
 	private void delegate(TranslatedEvent) sink_;
 	private Entry[] held;
+	private bool flushing_;
+	private void delegate() idleAction_;
 
 	@property void sink(void delegate(TranslatedEvent) handler)
 	{
@@ -52,6 +55,17 @@ package(cydo.agent) final class SessionOutput
 		flush();
 	}
 
+	/// Run once everything published has been delivered and the App has
+	/// returned from its handlers. Multiple requests for the same action coalesce.
+	void whenIdle(void delegate() action)
+	{
+		if (!flushing_ && held.length == 0)
+			return action();
+		assert(idleAction_ is null || idleAction_ == action,
+			"SessionOutput coalesces a single idle action");
+		idleAction_ = action;
+	}
+
 	void commit(Barrier barrier)
 	{
 		// Fulfillment has queued the App's acceptance continuation first.
@@ -64,16 +78,28 @@ package(cydo.agent) final class SessionOutput
 
 	private void flush()
 	{
-		while (held.length > 0)
+		if (flushing_)
+			return;
 		{
-			auto entry = held[0];
-			if (entry.barrier && !entry.barrier.committed)
-				return;
-			held = held[1 .. $];
-			if (entry.action)
-				entry.action();
-			else if (sink_)
-				sink_(entry.event);
+			flushing_ = true;
+			scope (exit) flushing_ = false;
+			while (held.length > 0)
+			{
+				auto entry = held[0];
+				if (entry.barrier && !entry.barrier.committed)
+					return;
+				held = held[1 .. $];
+				if (entry.action)
+					entry.action();
+				else if (sink_)
+					sink_(entry.event);
+			}
+		}
+		if (held.length == 0 && idleAction_ !is null)
+		{
+			auto action = idleAction_;
+			idleAction_ = null;
+			action();
 		}
 	}
 }
@@ -227,4 +253,115 @@ unittest // An exit notification waits for every earlier barrier and event.
 		}
 		assert(observed == expected ~ "exit");
 	}
+}
+
+unittest // Output and actions enqueued by a held action follow the queued tail.
+{
+	import ae.utils.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto output = new SessionOutput;
+	auto barrier = new SessionOutput.Barrier;
+	string[] order;
+	output.sink = (event) { order ~= event.translated; };
+	output.publishEcho(barrier, TranslatedEvent("echo", null));
+	output.afterHeld(() {
+		order ~= "action";
+		output.publish(TranslatedEvent("nested event", null));
+		output.afterHeld(() { order ~= "nested action"; });
+	});
+	output.publish(TranslatedEvent("tail event", null));
+	output.afterHeld(() { order ~= "tail action"; });
+	assert(order.length == 0, toJson(order));
+
+	output.commit(barrier);
+	drainNextTicks();
+	assert(order == ["echo", "action", "tail event", "tail action",
+		"nested event", "nested action"], toJson(order));
+}
+
+unittest // A nested publish waits for the action to return.
+{
+	import ae.utils.json : toJson;
+
+	auto output = new SessionOutput;
+	string[] order;
+	output.sink = (event) { order ~= event.translated; };
+
+	output.afterHeld(() {
+		order ~= "action";
+		output.publish(TranslatedEvent("nested", null));
+		order ~= "after";
+	});
+	assert(order == ["action", "after", "nested"], toJson(order));
+}
+
+unittest // An idle action runs before whenIdle returns.
+{
+	auto output = new SessionOutput;
+	bool ran;
+
+	output.whenIdle(() { ran = true; });
+	assert(ran);
+}
+
+unittest // Output queued after an idle request still runs before it.
+{
+	import ae.utils.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto output = new SessionOutput;
+	auto barrier = new SessionOutput.Barrier;
+	string[] order;
+	output.sink = (event) { order ~= event.translated; };
+
+	output.publishEcho(barrier, TranslatedEvent("echo", null));
+	output.whenIdle(() { order ~= "idle"; });
+	output.publish(TranslatedEvent("later", null));
+	assert(order.length == 0, toJson(order));
+
+	output.commit(barrier);
+	drainNextTicks();
+	assert(order == ["echo", "later", "idle"], toJson(order));
+}
+
+unittest // Repeated requests run once after both barriers commit.
+{
+	import ae.utils.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto output = new SessionOutput;
+	auto first = new SessionOutput.Barrier;
+	auto second = new SessionOutput.Barrier;
+	string[] order;
+	output.sink = (event) { order ~= event.translated; };
+	void delegate() idle = () { order ~= "idle"; };
+
+	output.publishEcho(first, TranslatedEvent("first", null));
+	output.whenIdle(idle);
+	output.publishEcho(second, TranslatedEvent("second", null));
+	output.whenIdle(idle);
+
+	output.commit(second);
+	drainNextTicks();
+	assert(order.length == 0, toJson(order));
+
+	output.commit(first);
+	drainNextTicks();
+	assert(order == ["first", "second", "idle"], toJson(order));
+}
+
+unittest // A sink requesting an idle action returns before the action runs.
+{
+	import ae.utils.json : toJson;
+
+	auto output = new SessionOutput;
+	string[] order;
+	output.sink = (event) {
+		output.whenIdle(() { order ~= "idle"; });
+		order ~= "sink-end";
+	};
+
+	output.publish(TranslatedEvent("event", null));
+	assert(order == ["sink-end", "idle"], toJson(order));
 }

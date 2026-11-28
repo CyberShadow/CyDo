@@ -66,6 +66,8 @@ interface AgentSession
 	/// Codex and Copilot also fulfill if the session is lost after a native echo.
 	/// This does not promise a flush, model-context entry, user echo, or turn
 	/// completion. Rejects when the session lifecycle is lost before that boundary.
+	/// Codex and Copilot send queued messages in submission order, after any
+	/// preceding native output has reached the App.
 	/// correlationId is the nonce from the originating UI send (may be null).
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
@@ -112,6 +114,7 @@ interface AgentSession
 	@property void onExit(void delegate(int status) dg);
 
 	/// The agent no longer awaits any CyDo tool call it has in flight.
+	/// Codex and Copilot deliver this callback in order with translated output.
 	@property void onToolCallsAbandoned(void delegate() dg);
 
 	/// Whether the session is still alive (process running, pipes open).

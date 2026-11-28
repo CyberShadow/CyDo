@@ -2298,6 +2298,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	private void drainPendingMessages()
 	{
+		output_.whenIdle(&drainReady);
+	}
+
+	private void drainReady()
+	{
 		if (!alive)
 			return;
 		while (pendingMessages_.length > 0)
@@ -2622,6 +2627,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 					removeInFlightMessage(submission);
 					noteLiveTurn(result.turn.id);
 					startInFlight_ = false;
+					// Fulfillment commits the barrier. Drain only after the
+					// released output has been delivered.
 					fulfillSubmission(submission);
 					drainPendingMessages();
 				}, (Exception e) {
@@ -2733,11 +2740,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			return submission.promise;
 		}
 
-		if (threadId.length == 0 || startInFlight_ || threadRequest_ !is null
-			|| (turnInProgress && activeTurnId_.length == 0))
-			pendingMessages_ ~= submission;
-		else
-			submitMessage(submission);
+		pendingMessages_ ~= submission;
+		drainPendingMessages();
 		return submission.promise;
 	}
 
@@ -2755,8 +2759,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	private void notifyRevertAvailability(bool wasAvailable)
 	{
-		if (revertAvailabilityChangedHandler_ && canRevertThread != wasAvailable)
-			revertAvailabilityChangedHandler_();
+		auto callback = revertAvailabilityChangedHandler_;
+		if (callback && canRevertThread != wasAvailable)
+			output_.afterHeld(callback);
 	}
 
 	/// Whether the live thread can accept an idle-only operation changed.
@@ -3003,8 +3008,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		turnInProgress = false;
 		activeTurnId_ = null;
 		turnHasUserOpener_ = false;
-		if (toolCallsAbandonedHandler_)
-			toolCallsAbandonedHandler_();
+		if (auto callback = toolCallsAbandonedHandler_)
+			output_.afterHeld(callback);
 
 		// Do NOT clear activeItemId_ or activeItemTypes_ here — background items
 		// may still complete after the turn ends.
@@ -4125,11 +4130,50 @@ version (unittest) private final class TestCodexEchoOrder
 		receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"answer","type":"mcpToolCall","server":"cydo","tool":"Answer","arguments":{"qid":1,"message":"done"}}}`);
 	}
 
+	void complete()
+	{
+		enum raw = `{"threadId":"echo-order","turn":{"id":"turn","status":"completed"}}`;
+		session.handleTurnCompleted(jsonParse!TurnCompletedParams(raw), raw);
+	}
+
+	// The completion notification runs after the response continuation and
+	// before the barrier commit tick scheduled by that continuation.
+	void respondThenComplete()
+	{
+		connection.respond(request, success());
+		onNextTick(socketManager, &complete);
+	}
+
 	static JsonRpcResponse success(string turnId = "turn")
 	{
 		JsonRpcResponse response;
 		response.result = SO.from(TurnStartResult(TurnRef(turnId)));
 		return response;
+	}
+
+	void submit(string prompt)
+	{
+		session.sendMessage([ContentBlock("text", prompt)], prompt)
+			.then((AgentSubmissionReceipt) { order ~= "accepted " ~ prompt; },
+				(Exception error) { rejections ~= error.msg; }).ignoreResult();
+	}
+
+	void observeTurn(void delegate() onResult = null)
+	{
+		session.onOutput = (TranslatedEvent event) {
+			if (event.translated.canFind(`"item_type":"user_message"`))
+				order ~= "user_message";
+			if (event.translated.canFind(`"item_type":"tool_use"`))
+				order ~= "tool_start";
+			if (event.translated.canFind(`"type":"turn/stop"`))
+				order ~= "turn_stop";
+			if (event.translated.canFind(`"type":"turn/result"`))
+			{
+				order ~= "result";
+				if (onResult)
+					onResult();
+			}
+		};
 	}
 
 	void reject()
@@ -4211,6 +4255,144 @@ unittest
 	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
 	test.tool();
 	assert(test.order == ["Answer"], toJson(test.order));
+}
+
+version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)
+{
+	import std.algorithm : canFind;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.observeTurn(&test.session.closeStdin);
+	test.submit("B");
+	assert(test.connection.sentMessages.length == 0);
+	test.echo();
+	if (responseFirst)
+		test.respondThenComplete();
+	else
+	{
+		test.complete();
+		test.connection.respond(test.request, test.success());
+	}
+	drainNextTicks();
+	assert(!test.connection.sentMessages.canFind!(message =>
+		message.canFind(`"method":"turn/start"`) || message.canFind(`"method":"turn/steer"`)),
+		"Codex sent a queued submission before close: " ~ toJson(test.connection.sentMessages));
+	assert(test.rejections.length == 1 && test.rejections[0].length > 0,
+		toJson(test.rejections));
+	assert(test.order == ["accepted", "user_message", "result", "exit"], toJson(test.order));
+}
+
+unittest // Closing on the held result beats the turn/completed drain.
+{
+	checkCodexCloseOnHeldResult(true);
+}
+
+unittest // Closing on the held result beats the turn/start continuation drain.
+{
+	checkCodexCloseOnHeldResult(false);
+}
+
+unittest // An idle send with no held output reaches the wire synchronously.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder; // The fixture takes A's request inline.
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.echo();
+	test.complete();
+	test.submit("C");
+	auto third = test.connection.takeRequest("turn/start");
+	assert(jsonParse!TurnStartParams(third.params.toJson()).clientUserMessageId == "C");
+}
+
+unittest // An unheld completion leaves queued work ready for the start reply.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.submit("B");
+	test.complete();
+	assert(test.connection.sentMessages.length == 0); // A's start is still pending.
+	test.connection.respond(test.request, test.success());
+	onNextTick(socketManager, {
+		auto next = test.connection.takeRequest("turn/start");
+		assert(jsonParse!TurnStartParams(next.params.toJson()).clientUserMessageId == "B");
+	});
+	drainNextTicks();
+}
+
+unittest // Submissions after a held result follow the already queued submission.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.observeTurn(() {
+		assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
+	});
+	test.submit("B");
+	test.echo();
+	test.complete();
+	test.submit("C");
+	assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
+	auto second = test.connection.takeRequest("turn/start");
+	assert(jsonParse!TurnStartParams(second.params.toJson()).clientUserMessageId == "B");
+	test.connection.respond(second, test.success("turn-b"));
+	drainNextTicks();
+	auto third = test.connection.takeRequest("turn/steer");
+	assert(jsonParse!TurnSteerParams(third.params.toJson()).clientUserMessageId == "C");
+}
+
+unittest // Abandonment follows held tool start and precedes turn stop.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.observeTurn();
+	test.session.onToolCallsAbandoned = () { test.order ~= "abandoned"; };
+	test.echo();
+	test.tool();
+	test.complete();
+	assert(test.order.length == 0, toJson(test.order));
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "tool_start", "abandoned",
+		"turn_stop", "result"], toJson(test.order));
+}
+
+unittest // Revert availability follows the held result and is inline without a hold.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (held; [false, true])
+	{
+		auto test = new TestCodexEchoOrder;
+		test.observeTurn();
+		test.session.onRevertAvailabilityChanged = () {
+			assert(test.session.canRevertThread);
+			test.order ~= "revert available";
+		};
+		if (held)
+		{
+			test.echo();
+			test.complete();
+			test.connection.respond(test.request, test.success());
+			drainNextTicks();
+		}
+		else
+		{
+			test.connection.respond(test.request, test.success());
+			drainNextTicks();
+			test.echo();
+			test.complete();
+		}
+		assert(test.order == ["accepted", "user_message", "result", "revert available"],
+			toJson(test.order));
+	}
 }
 
 unittest // Two outstanding steers can both echo before either RPC continuation.
@@ -6339,4 +6521,98 @@ unittest
 			assert(submission.acceptedCount == 0 && submission.rejectedCount == 1);
 		assert(connection.sentMessages.length == 0);
 	}
+}
+
+version (unittest) private void checkPooledCodexCloseOnHeldResult(string method, bool responseFirst)
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCodexEchoOrder(method);
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto sibling = agent.makeSession(test.server, 2, SessionConfig.init, RouteOwnerKind.task);
+	ThreadStartResult started;
+	started.thread.id = "echo-order-sibling";
+	sibling.onThreadStarted(started, null, "model", "/work", "");
+	test.observeTurn(&test.session.closeStdin);
+	test.echo();
+	test.submit("B");
+	assert(test.connection.sentMessages.length == 0);
+	drainNextTicks(); // The browser request and completion can be in separate reads.
+	assert(test.connection.sentMessages.length == 0);
+	if (responseFirst)
+		test.respondThenComplete();
+	else
+	{
+		test.complete();
+		test.connection.respond(test.request, test.success());
+	}
+	drainNextTicks();
+	assert(!test.server.dead);
+	assert(!test.connection.sentMessages.canFind!(msg => msg.canFind(`"method":"turn/start"`) || msg.canFind(`"method":"turn/steer"`)),
+		"Follow-up escaped before result sink closed the session: " ~ toJson(test.connection.sentMessages));
+	assert(test.rejections.length == 1, toJson(test.rejections));
+	assert(test.order == ["accepted", "user_message", "result", "exit"], toJson(test.order));
+}
+
+unittest // Closing on a held result rejects a follow-up in a pooled start.
+{
+	checkPooledCodexCloseOnHeldResult("turn/start", false);
+}
+
+unittest // A start reply before completion still leaves the held result ahead of the follow-up.
+{
+	checkPooledCodexCloseOnHeldResult("turn/start", true);
+}
+
+unittest // Closing on a held result rejects a follow-up submitted during a steer.
+{
+	checkPooledCodexCloseOnHeldResult("turn/steer", false);
+}
+
+unittest // A follow-up steers the running turn after the earlier echo is delivered.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCodexEchoOrder("turn/steer");
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+		{
+			assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
+			test.order ~= "user_message";
+		}
+	};
+	test.echo();
+	test.submit("B");
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+
+	assert(test.order == ["accepted", "user_message"], toJson(test.order));
+	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
+	auto followUp = test.connection.takeRequest!TurnSteerParams("turn/steer", "B");
+	assert(jsonParse!TurnSteerParams(followUp.params.toJson()).expectedTurnId == "turn");
+}
+
+unittest // A completed turn delivers its result before the follow-up starts a new turn.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCodexEchoOrder("turn/steer");
+	test.observeTurn(() {
+		assert(!test.connection.sentMessages.canFind!(msg =>
+			msg.canFind(`"method":"turn/start"`) || msg.canFind(`"method":"turn/steer"`)),
+			toJson(test.connection.sentMessages));
+	});
+	test.echo();
+	test.submit("B");
+	test.complete();
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+
+	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
+	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
+	test.connection.takeRequest!TurnStartParams("turn/start", "B");
 }

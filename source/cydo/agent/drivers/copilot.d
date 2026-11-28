@@ -1135,6 +1135,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private bool replayMode; // true during session.resume replay
 	private bool gracefulShutdown_; // true after closeStdin() — handleExit reports 0
 	private bool forcedStop_;       // true after stop() — handleExit always reports 1
+	// Tool dispatch is unordered by contract, like the MCP side channel.
 	private ToolDispatchFn toolDispatch_;
 	private void delegate(string, McpResult) onToolResultDelivered_;
 	private void delegate(string, McpResult) onToolResultDeliveryFailed_;
@@ -1335,6 +1336,11 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void drainPendingMessages()
 	{
+		output_.whenIdle(&drainReady);
+	}
+
+	private void drainReady()
+	{
 		if (!alive || !sessionReady_ || turnInProgress
 			|| pendingMessages.length == 0)
 			return;
@@ -1427,10 +1433,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			return submission.promise;
 		}
 
-		if (!sessionReady_ || turnInProgress)
-			pendingMessages ~= submission;
-		else
-			submitMessage(submission);
+		pendingMessages ~= submission;
+		drainPendingMessages();
 		return submission.promise;
 	}
 
@@ -1639,13 +1643,19 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			result.fulfill(SdkToolCallResult(SdkToolResult(
 				reply.text, reply.isError ? "failure" : "success")));
 			onNextTick(socketManager, {
-				if ((!alive_ || server.dead) && reply.settleDelivery !is null)
-				{
-					reply.settleDelivery(false);
-					reply.settleDelivery = null;
-				}
-				if (onToolResultDelivered_ !is null)
-					onToolResultDelivered_(to!string(tid), reply);
+				// Snapshot liveness on the post-reply tick, before later exit I/O.
+				const failed = !alive_ || server.dead;
+				auto callback = onToolResultDelivered_;
+				auto callerTid = to!string(tid);
+				output_.afterHeld(() {
+					if (failed && reply.settleDelivery !is null)
+					{
+						reply.settleDelivery(false);
+						reply.settleDelivery = null;
+					}
+					if (callback)
+						callback(callerTid, reply);
+				});
 			});
 		}
 		enforce(params.toolCallId.length, "Copilot tool.call is missing toolCallId");
@@ -1655,6 +1665,16 @@ class CopilotSession : AgentSession, SdkSessionHandler
 				onNextTick(socketManager, () { throw e; });
 			}).ignoreResult();
 		return result;
+	}
+
+	private void notifyDelivered(bool ok, McpResult reply)
+	{
+		auto callback = ok ? onToolResultDelivered_ : onToolResultDeliveryFailed_;
+		if (callback)
+		{
+			auto callerTid = to!string(tid);
+			output_.afterHeld(() { callback(callerTid, reply); });
+		}
 	}
 
 	/// Handle external_tool.requested session event (protocol v3).
@@ -1717,8 +1737,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 			if (!alive_ || server.dead)
 			{
-				if (onToolResultDeliveryFailed_ !is null)
-					onToolResultDeliveryFailed_(to!string(tid), mcpResult);
+				notifyDelivered(false, mcpResult);
 				return;
 			}
 			HandlePendingToolCallParams tcp;
@@ -1727,16 +1746,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			tcp.result    = ToolCallResultInner(mcpResult.text, mcpResult.isError ? "failure" : "success");
 			server.sendRequest("session.tools.handlePendingToolCall", toJson(tcp))
 				.then((JsonRpcResponse response) {
-					if (response.isError)
-					{
-						if (onToolResultDeliveryFailed_ !is null)
-							onToolResultDeliveryFailed_(to!string(tid), mcpResult);
-					}
-					else if (onToolResultDelivered_ !is null)
-						onToolResultDelivered_(to!string(tid), mcpResult);
+					notifyDelivered(!response.isError, mcpResult);
 				}, (Exception) {
-					if (onToolResultDeliveryFailed_ !is null)
-						onToolResultDeliveryFailed_(to!string(tid), mcpResult);
+					notifyDelivered(false, mcpResult);
 				}).except((Exception e) {
 					onNextTick(socketManager, () { throw e; });
 				}).ignoreResult();
@@ -1744,8 +1756,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			auto reply = McpResult(e.msg, true);
 			if (!alive_ || server.dead)
 			{
-				if (onToolResultDeliveryFailed_ !is null)
-					onToolResultDeliveryFailed_(to!string(tid), reply);
+				notifyDelivered(false, reply);
 				return;
 			}
 			HandlePendingToolCallError tcpe;
@@ -1754,16 +1765,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			tcpe.error     = reply.text;
 			server.sendRequest("session.tools.handlePendingToolCall", toJson(tcpe))
 				.then((JsonRpcResponse response) {
-					if (response.isError)
-					{
-						if (onToolResultDeliveryFailed_ !is null)
-							onToolResultDeliveryFailed_(to!string(tid), reply);
-					}
-					else if (onToolResultDelivered_ !is null)
-						onToolResultDelivered_(to!string(tid), reply);
+					notifyDelivered(!response.isError, reply);
 				}, (Exception) {
-					if (onToolResultDeliveryFailed_ !is null)
-						onToolResultDeliveryFailed_(to!string(tid), reply);
+					notifyDelivered(false, reply);
 				}).except((Exception e) {
 					onNextTick(socketManager, () { throw e; });
 				}).ignoreResult();
@@ -2130,8 +2134,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	private void handleSessionIdle()
 	{
-		if (toolCallsAbandonedHandler_)
-			toolCallsAbandonedHandler_();
+		if (auto callback = toolCallsAbandonedHandler_)
+			output_.afterHeld(callback);
 		if (currentAssistantMessageId_.length > 0)
 		{
 			finalizeTurnItemsAndEmitStop(currentAssistantMessageId_);
@@ -3205,11 +3209,11 @@ version (unittest) private final class TestCopilotEchoOrder
 	string[] order;
 	string[] rejections;
 
-	this(bool registerOutput = true)
+	this(bool registerOutput = true, ToolDispatchFn dispatch = null)
 	{
 		connection = new TestCopilotConnection;
 		server = makeTestSdkProcess(connection, false, false);
-		session = new CopilotSession(server, 1, "echo-order", "model", "/work");
+		session = new CopilotSession(server, 1, "echo-order", "model", "/work", null, dispatch);
 		server.registerSession("echo-order", session);
 		session.onSessionStarted("model", "/work");
 		if (registerOutput)
@@ -3241,11 +3245,47 @@ version (unittest) private final class TestCopilotEchoOrder
 		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"native-answer","timestamp":"2026-07-24T00:00:01Z","type":"tool.execution_start","data":{"toolCallId":"answer","toolName":"cydo-Answer","arguments":{"qid":1,"message":"done"}}}}}`);
 	}
 
+	void event(string type, string id, string data = "{}")
+	{
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"timestamp":"2026-07-24T00:00:01Z","id":`
+			~ toJson(id) ~ `,"type":` ~ toJson(type) ~ `,"data":` ~ data ~ `}}}`);
+	}
+
+	void idle()
+	{
+		event("session.idle", "idle");
+	}
+
 	static JsonRpcResponse success()
 	{
 		JsonRpcResponse response;
 		response.result = jsonParse!(typeof(response.result))("{}");
 		return response;
+	}
+
+	void submit(string prompt)
+	{
+		session.sendMessage([ContentBlock("text", prompt)], prompt)
+			.then((AgentSubmissionReceipt) { order ~= "accepted " ~ prompt; },
+				(Exception error) { rejections ~= error.msg; }).ignoreResult();
+	}
+
+	void observeTurn(void delegate() onResult = null)
+	{
+		session.onOutput = (TranslatedEvent event) {
+			if (event.translated.canFind(`"item_type":"user_message"`))
+				order ~= "user_message";
+			if (event.translated.canFind(`"item_type":"tool_use"`))
+				order ~= "tool_start";
+			if (event.translated.canFind(`"type":"turn/stop"`))
+				order ~= "turn_stop";
+			if (event.translated.canFind(`"type":"turn/result"`))
+			{
+				order ~= "result";
+				if (onResult)
+					onResult();
+			}
+		};
 	}
 
 	void reject()
@@ -3318,7 +3358,216 @@ unittest
 	assert(test.order == ["Answer"], toJson(test.order));
 }
 
-unittest // SDK idle may advance the queue while an earlier echo is held.
+unittest // Closing on the held result beats the session.idle drain.
+{
+	import std.algorithm : canFind;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder;
+	test.observeTurn(&test.session.closeStdin);
+	test.submit("B");
+	assert(test.connection.sentMessages.length == 0);
+	test.echo();
+	test.idle();
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.server.confirmedExit(42);
+	drainNextTicksAndDueTimers();
+
+	assert(!test.connection.sentMessages.canFind!(message =>
+		message.canFind(`"method":"session.send"`)),
+		"Copilot sent a queued submission before close: " ~ toJson(test.connection.sentMessages));
+	assert(test.rejections.length == 1 && test.rejections[0].length > 0,
+		toJson(test.rejections));
+	assert(test.order == ["accepted", "user_message", "result", "exit"], toJson(test.order));
+}
+
+unittest // With no held output, idle send and idle notification send synchronously.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder; // The fixture takes A's request inline.
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.echo();
+	test.submit("B");
+	assert(test.connection.sentMessages.length == 0);
+	test.idle();
+	auto second = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(second.params.toJson()).prompt == "B");
+}
+
+unittest // Submissions after a held result follow the already queued submission.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder;
+	test.observeTurn(() {
+		assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
+	});
+	test.submit("B");
+	test.echo();
+	test.idle();
+	test.submit("C");
+	assert(test.connection.sentMessages.length == 0, toJson(test.connection.sentMessages));
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
+	auto second = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(second.params.toJson()).prompt == "B");
+	test.event("session.idle", "idle-b");
+	auto third = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(third.params.toJson()).prompt == "C");
+}
+
+unittest // Abandonment follows held tool start and precedes turn stop.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder;
+	test.observeTurn();
+	test.session.onToolCallsAbandoned = () { test.order ~= "abandoned"; };
+	test.echo();
+	test.tool();
+	test.event("assistant.message", "assistant");
+	test.idle();
+	assert(test.order.length == 0, toJson(test.order));
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "tool_start", "abandoned",
+		"turn_stop", "result"], toJson(test.order));
+}
+
+version (unittest) private void checkCopilotHeldToolDelivery(bool legacy, bool failed)
+{
+	import std.algorithm : canFind;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto dispatch = new Promise!McpResult;
+	auto test = new TestCopilotEchoOrder(false, (string tool, string tid, string itemId,
+		JSONFragment args, ToolCallCancellation cancellation) {
+		assert(tool == "Answer" && itemId == "answer");
+		return dispatch;
+	});
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+			test.order ~= "user_message";
+		if (event.translated.canFind(`"item_type":"tool_use"`))
+			test.order ~= "tool_start";
+		if (event.translated.canFind(`"type":"item/completed"`))
+			test.order ~= "tool_completed";
+		if (event.translated.canFind(`"type":"item/result"`))
+			test.order ~= "tool_result";
+	};
+	test.session.onToolResultDelivered_ = (string tid, McpResult result) {
+		assert(result.text == "done");
+		test.order ~= "delivered";
+	};
+	test.session.onToolResultDeliveryFailed_ = (string tid, McpResult result) {
+		assert(result.text == "done");
+		test.order ~= "delivery failed";
+	};
+	test.echo();
+	test.tool();
+	if (legacy)
+	{
+		test.connection.receive(`{"jsonrpc":"2.0","id":123,"method":"tool.call","params":{"sessionId":"echo-order","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}}`);
+		test.event("tool.execution_complete", "answer-complete",
+			`{"toolCallId":"answer","success":true,"result":"done"}`);
+	}
+	else
+		test.event("external_tool.requested", "answer-requested",
+			`{"requestId":"request-answer","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}`);
+	dispatch.fulfill(McpResult("done"));
+	drainNextTicks();
+	if (legacy)
+	{
+		assert(test.connection.sentMessages.length == 1);
+		assert(test.connection.sentMessages[0].canFind(`"textResultForLlm":"done"`));
+	}
+	else
+	{
+		auto delivery = test.connection.takeRequest("session.tools.handlePendingToolCall");
+		auto reply = failed
+			? JsonRpcResponse.failure(delivery.id, JsonRpcErrorCode.invalidRequest, "delivery refused")
+			: test.success();
+		test.connection.respond(delivery, reply);
+		drainNextTicks();
+	}
+	assert(test.order.length == 0, toJson(test.order));
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "tool_start", "tool_completed",
+		"tool_result", failed ? "delivery failed" : "delivered"], toJson(test.order));
+}
+
+unittest // External tool delivery follows the held tool output.
+{
+	checkCopilotHeldToolDelivery(false, false);
+}
+
+unittest // External tool delivery failure follows the held tool output.
+{
+	checkCopilotHeldToolDelivery(false, true);
+}
+
+unittest // Legacy tool.call replies on the wire before notifying the App.
+{
+	checkCopilotHeldToolDelivery(true, false);
+}
+
+unittest // SDK exit cannot undo a legacy tool reply sent before the echo was released.
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import std.algorithm : canFind;
+
+	auto dispatch = new Promise!McpResult;
+	auto test = new TestCopilotEchoOrder(true, (string tool, string tid, string itemId,
+		JSONFragment args, ToolCallCancellation cancellation) {
+		assert(tool == "Answer" && itemId == "answer");
+		return dispatch;
+	});
+	bool[] settlements;
+	int failures, redeliveries;
+	test.session.onToolResultDelivered_ = (string tid, McpResult reply) {
+		if (reply.settleDelivery !is null)
+			reply.settleDelivery(true);
+	};
+	test.session.onToolResultDeliveryFailed_ = (string tid, McpResult reply) {
+		failures++;
+		if (reply.settleDelivery !is null)
+			reply.settleDelivery(false);
+	};
+
+	test.echo();
+	test.tool();
+	test.connection.receive(`{"jsonrpc":"2.0","id":123,"method":"tool.call","params":{"sessionId":"echo-order","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}}`);
+	test.event("tool.execution_complete", "answer-complete",
+		`{"toolCallId":"answer","success":true,"result":"done"}`);
+	dispatch.fulfill(McpResult("done", false, JSONFragment.init, (bool delivered) {
+		settlements ~= delivered;
+		// A failed delivery puts a still-deliverable event back in the mailbox.
+		if (!delivered)
+			redeliveries++;
+	}));
+	drainNextTicks();
+
+	assert(!test.server.dead && test.order.length == 0, toJson(test.order));
+	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
+	auto reply = test.connection.sentMessages[0];
+	assert(reply.canFind(`"id":123`) && reply.canFind(`"textResultForLlm":"done"`)
+		&& reply.canFind(`"resultType":"success"`), reply);
+
+	test.server.confirmedExit(42);
+	drainNextTicksAndDueTimers();
+	assert(test.order.canFind("exit") && test.rejections.length == 0, toJson(test.order));
+	assert(settlements == [true] && failures == 0 && redeliveries == 0,
+		"Legacy tool reply settlement: " ~ toJson(settlements)
+		~ ", failures: " ~ toJson(failures) ~ ", redeliveries: " ~ toJson(redeliveries));
+}
+
+unittest // Two sends can overlap while their acceptance replies are pending.
 {
 	import cydo.foundation.testing : drainNextTicks;
 	import std.algorithm : canFind;
@@ -3333,10 +3582,9 @@ unittest // SDK idle may advance the queue while an earlier echo is held.
 			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 			test.order ~= "accepted second";
 		}).ignoreResult();
-	test.echo();
-	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"idle","timestamp":"2026-07-24T00:00:01Z","type":"session.idle","data":{}}}}`);
-	drainNextTicks(); // SDK cannot echo the second send in the idle read.
+	test.idle();
 	auto second = test.connection.takeRequest("session.send");
+	test.echo();
 	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"second","timestamp":"2026-07-24T00:00:02Z","type":"user.message","data":{"content":"second prompt"}}}}`);
 	assert(test.order.length == 0);
 	test.connection.respond(test.request, test.success());
@@ -3371,14 +3619,12 @@ unittest // A replay cannot consume an identical second send.
 			test.order ~= "accepted second";
 		}).ignoreResult();
 	test.echo();
-	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"idle","timestamp":"2026-07-24T00:00:01Z","type":"session.idle","data":{}}}}`);
+	test.idle();
+	test.connection.respond(test.request, test.success());
 	drainNextTicks();
 	auto second = test.connection.takeRequest("session.send");
 	assertThrown!AssertError(test.echo());
 	test.echo("native-second");
-
-	test.connection.respond(test.request, test.success());
-	drainNextTicks();
 	assert(test.order == ["accepted", "native:nonce"], toJson(test.order));
 	test.connection.respond(second, test.success());
 	drainNextTicks();
@@ -4430,4 +4676,65 @@ unittest
 		assert(sdk.dead && connection.sentMessages.length == 0);
 		assert("one-shot" !in __traits(getMember, sdk, "sessions"));
 	}
+}
+
+version (unittest) private void checkCopilotCloseAfterEcho(bool responseFirst)
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import std.algorithm : canFind;
+
+	auto test = new TestCopilotEchoOrder;
+	test.observeTurn(&test.session.closeStdin);
+	test.echo();
+	test.submit("B");
+	assert(test.connection.sentMessages.length == 0);
+	if (responseFirst)
+	{
+		test.connection.respond(test.request, test.success());
+		onNextTick(socketManager, &test.idle);
+	}
+	else
+	{
+		test.idle();
+		test.connection.respond(test.request, test.success());
+	}
+	drainNextTicks();
+	assert(!test.connection.sentMessages.canFind!(msg => msg.canFind(`"method":"session.send"`)),
+		"Follow-up escaped before result sink closed the session: " ~ toJson(test.connection.sentMessages));
+	assert(test.rejections.length == 1, toJson(test.rejections));
+	test.server.confirmedExit(42);
+	drainNextTicksAndDueTimers();
+	assert(test.order == ["accepted", "user_message", "result", "exit"], toJson(test.order));
+}
+
+unittest // Closing on the held result rejects a follow-up queued after the echo.
+{
+	checkCopilotCloseAfterEcho(false);
+}
+
+unittest // An idle notification before the commit tick still precedes the follow-up.
+{
+	checkCopilotCloseAfterEcho(true);
+}
+
+unittest // An open session sends the follow-up after delivering the held result.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCopilotEchoOrder;
+	test.observeTurn(() {
+		assert(!test.connection.sentMessages.canFind!(msg => msg.canFind(`"method":"session.send"`)),
+			"Follow-up reached the wire before the result: " ~ toJson(test.connection.sentMessages));
+	});
+	test.echo();
+	test.submit("B");
+	test.idle();
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+
+	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
+	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
+	auto followUp = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(followUp.params.toJson()).prompt == "B");
 }
