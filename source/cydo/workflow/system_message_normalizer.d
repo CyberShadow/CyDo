@@ -2,7 +2,7 @@ module cydo.workflow.system_message_normalizer;
 
 import std.logger : warningf;
 
-import ae.utils.json : JSONOptional, toJson;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, toJson;
 
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName;
 import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
@@ -10,7 +10,9 @@ import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
 	tryMatchTemplate, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	KnownSystemMessageMatch, systemMessageSubject, tryKnownSystemMessageMatch;
-import cydo.workflow.history.abbrev : extractMessageText;
+import cydo.protocol : translatedEventAs;
+version (unittest) import cydo.protocol : translatedEventHead, translatedEventParses;
+import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 
 package(cydo):
 
@@ -69,16 +71,20 @@ public:
 
 	string normalizeKnownSystemMessageMeta(string translated, int tid = -1)
 	{
-		import std.algorithm : canFind;
-
-		if (translated.length == 0
-			|| translated.canFind(`"meta":`)
-			|| !translated.canFind(`"type":"item/started"`)
-			|| !translated.canFind(`"item_type":"user_message"`))
+		@JSONPartial static struct NormalizerProbe
+		{
+			string type;
+			@JSONOptional string item_type;
+			@JSONOptional JSONFragment meta;
+			mixin MessageTextFields;
+		}
+		auto head = translatedEventAs!NormalizerProbe(translated);
+		if (head.meta.json !is null || head.type != "item/started"
+			|| head.item_type != "user_message")
 			return translated;
 
 		string subject;
-		auto text = extractMessageText(translated);
+		auto text = messageText(head);
 		if (!tryExtractSystemMessageSubject(text, subject))
 			return translated;
 
@@ -244,4 +250,35 @@ private:
 		return buildCydoMeta(match.label, bodyVars, bodyVar,
 			bodyMarkdownForKind(match.kind));
 	}
+}
+
+@("system message normalization uses outer event fields and metadata")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.foundation.system.known_messages : wrapKnownSystemMessage;
+
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM"));
+	enum kind = KnownSystemMessageKind.postCompactionTaskModeReminder;
+	auto text = toJson(wrapKnownSystemMessage("SYSTEM", kind, "Task instructions"));
+	auto body = `{"pending":false,"text":` ~ text;
+
+	auto tool = body ~ `,"item_type":"tool_use","input":{"type":"item/started","item_type":"user_message"},`
+		~ `"type":"item/started"}`;
+	auto before = translatedEventParses;
+	assert(normalizer.normalizeKnownSystemMessageMeta(tool) == tool);
+	assert(translatedEventParses == before + 1);
+
+	foreach (type; [`"item/started"`, `"item\/started"`])
+	{
+		auto user = body ~ `,"item_type":"user_message","input":{"meta":{"label":"decoy"}},"type":` ~ type ~ "}";
+		auto normalized = normalizer.normalizeKnownSystemMessageMeta(user);
+		assert(translatedEventHead(normalized).meta.json == normalizer.buildKnownSystemMessageMeta(kind));
+	}
+
+	auto withMeta = body ~ `,"item_type":"user_message","meta":{"label":"existing"},"type":"item/started"}`;
+	assert(normalizer.normalizeKnownSystemMessageMeta(withMeta) == withMeta);
+	assertThrown!AssertError(normalizer.normalizeKnownSystemMessageMeta(withMeta[0 .. $ - 1]));
 }

@@ -1282,13 +1282,13 @@ package(cydo) bool isQueueOperationType(string type)
 }
 
 /// Check the top-level event type without looking inside message content.
-bool isQueueOperation(string line)
+bool parseQueueOperation(string line, out QueueOperationProbe probe)
 {
-	import ae.utils.json : JSONPartial, jsonParse;
-	@JSONPartial static struct TypeProbe { string type; }
+	import ae.utils.json : jsonParse;
 	try
 	{
-		return isQueueOperationType(jsonParse!TypeProbe(line).type);
+		probe = jsonParse!QueueOperationProbe(line);
+		return isQueueOperationType(probe.type);
 	}
 	catch (Exception) return false;
 }
@@ -1296,13 +1296,27 @@ bool isQueueOperation(string line)
 @("queue operation classification accepts both spellings and JSON layout variations")
 unittest
 {
+	QueueOperationProbe probe;
 	foreach (row; [
 		`{"type":"queue-operation","operation":"enqueue"}`,
 		`{"type":"queue/operation","operation":"enqueue"}`,
 		`{"operation":"enqueue","type":"queue-operation"}`,
 		`{ "operation" : "enqueue", "type" : "queue-operation" }`,
 	])
-		assert(isQueueOperation(row), row);
+		assert(parseQueueOperation(row, probe), row);
+}
+
+@("queue operation parsing uses the outer type and fields")
+unittest
+{
+	QueueOperationProbe probe;
+	assert(!parseQueueOperation(
+		`{"item_type":"tool_use","input":{"type":"queue/operation","operation":"dequeue"},"type":"item/started"}`,
+		probe));
+	assert(parseQueueOperation(
+		`{"input":{"type":"item/started","operation":"dequeue","content":"decoy"},`
+		~ `"operation":"enqueue","content":"queued prompt","type":"queue\/operation"}`, probe));
+	assert(probe.operation == "enqueue" && probe.content == "queued prompt");
 }
 
 /// Parsed queue-operation fields.
@@ -2130,7 +2144,8 @@ unittest
 unittest
 {
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue"}`;
-	assert(isQueueOperation(enqueue));
+	QueueOperationProbe probe;
+	assert(parseQueueOperation(enqueue, probe));
 	foreach (line; ["", `"queue-operation"`, enqueue ~ " garbage"])
-		assert(!isQueueOperation(line), line);
+		assert(!parseQueueOperation(line, probe), line);
 }

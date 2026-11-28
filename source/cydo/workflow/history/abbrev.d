@@ -2,7 +2,81 @@ module cydo.workflow.history.abbrev;
 
 import std.logger : tracef;
 
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+
 import cydo.domain.tasks.model : extractEventFromEnvelope;
+
+/// Fields used to extract message text after the site's outer parse.
+package(cydo) mixin template MessageTextFields()
+{
+	@JSONOptional JSONFragment text, result, content, message, params;
+	@JSONOptional bool pending;
+	@JSONOptional string delta_type;
+}
+
+/// Read the first available message text from the already-parsed event.
+package(cydo) string messageText(P)(const ref P event)
+{
+	static string stringText(JSONFragment value)
+	{
+		return value.json.length && value.json[0] == '"' ? jsonParse!string(value.json) : null;
+	}
+	static string blockText(JSONFragment value)
+	{
+		@JSONPartial static struct Block { string type, text; }
+		string text;
+		foreach (ref block; jsonParse!(Block[])(value.json))
+			if (block.type == "text")
+				text ~= block.text;
+		return text;
+	}
+
+	string text;
+	if (!event.pending && (text = stringText(event.text)).length)
+		return text;
+	if ((text = stringText(event.result)).length)
+		return text;
+	if (event.delta_type == "text_delta" && (text = stringText(event.content)).length)
+		return text;
+
+	JSONFragment wrappedContent;
+	if (event.message.json.length && event.message.json[0] == '{')
+	{
+		@JSONPartial static struct Message { JSONFragment content; }
+		wrappedContent = jsonParse!Message(event.message.json).content;
+		if (!event.pending && (text = stringText(wrappedContent)).length)
+			return text;
+	}
+
+	if (event.params.json.length && event.params.json[0] == '{')
+	{
+		@JSONPartial static struct Params { JSONFragment item; }
+		auto item = jsonParse!Params(event.params.json).item;
+		if (item.json.length && item.json[0] == '{')
+		{
+			@JSONPartial static struct Item { JSONFragment text; }
+			if ((text = stringText(jsonParse!Item(item.json).text)).length)
+				return text;
+		}
+	}
+
+	if (event.content.json.length && event.content.json[0] == '[')
+	{
+		try
+		{
+			if ((text = blockText(event.content)).length)
+				return text;
+		}
+		catch (Exception) {}
+	}
+	if (wrappedContent.json.length && wrappedContent.json[0] == '[')
+	{
+		try return blockText(wrappedContent);
+		catch (Exception e)
+			tracef("messageText: wrapped block parse error: %s", e.msg);
+	}
+	return "";
+}
 
 /// Extract text content from a translated protocol event. Handles agnostic
 /// protocol (item/started user_message, item/completed) and legacy formats.
@@ -368,4 +442,30 @@ unittest
 	assert(abbreviated.canFind(" [...] "));
 	assert(abbreviated.length == 257);
 	assert(!abbreviated.canFind("\n"));
+}
+
+@("Message text decodes fields in priority order and preserves legacy fallbacks")
+unittest
+{
+	@JSONPartial static struct Probe
+	{
+		mixin MessageTextFields;
+	}
+	foreach (event, expected; [
+		`{"text":"top","result":"later"}`: "top",
+		`{"text":"","result":"result"}`: "result",
+		`{"content":"delta","delta_type":"text_delta"}`: "delta",
+		`{"message":{"content":"wrapped"}}`: "wrapped",
+		`{"params":{"item":{"text":"item"}}}`: "item",
+		`{"content":[{"type":"text","text":"flat"}]}`: "flat",
+		`{"message":{"content":[{"type":"text","text":"wrapped blocks"}]}}`: "wrapped blocks",
+		`{}`: "",
+		`{"pending":true,"text":"ignore","content":[{"type":"text","text":"blocks"}]}`: "blocks",
+		`{"content":"thought","delta_type":"thinking_delta"}`: "",
+		`{"content":[[],{"type":"text","text":"ignore"}],"message":{"content":[{"type":"text","text":"fallback"}]}}`: "fallback",
+	])
+	{
+		auto probe = jsonParse!Probe(event);
+		assert(messageText(probe) == expected, event);
+	}
 }

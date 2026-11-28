@@ -58,7 +58,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	LiveHistoryWatchTarget, ResolvedNativeHistoryContext,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind, resolveNativeHistoryContext;
-import cydo.workflow.history.abbrev : extractMessageText;
+import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 import cydo.workflow.history.operations : HistoryOperations, NativeSessionState,
 	selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
 import cydo.runtime.logging : installRobustLogger;
@@ -90,7 +90,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
-	extractContentText;
+	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SubmissionHistoryCancelled, SubmissionOutcome;
@@ -2472,10 +2472,21 @@ class App
 			warningf("Error generating suggestions on subscribe: %s", e.msg);
 	}
 
+	@JSONPartial private static struct HistoryBroadcastProbe
+	{
+		string type;
+		@JSONOptional string item_type;
+		@JSONOptional bool is_replay;
+		@JSONOptional bool is_meta;
+		mixin MessageTextFields;
+		@JSONOptional string correlation_id;
+		@JSONOptional string uuid;
+		@JSONOptional string status;
+		@JSONOptional string body;
+	}
+
 	private HistoryBroadcastPlan planHistoryBroadcast(int tid, TranslatedEvent ev)
 	{
-		import std.algorithm : canFind, startsWith;
-
 		HistoryBroadcastPlan plan;
 		plan.currentEvent = ev;
 
@@ -2483,73 +2494,54 @@ class App
 		if (td is null)
 			return plan;
 
-		if (isCompactionReminderEchoEvent(plan.currentEvent.translated))
+		auto probe = translatedEventAs!HistoryBroadcastProbe(ev.translated);
+		if (isCompactionReminderEchoEvent(probe))
 			td.compactionReminderInFlight = true;
 		auto shouldSendCompactionReminder =
-			isCompactionReminderTriggerRaw(plan.currentEvent.raw)
-			|| isCompactionReminderTriggerEvent(plan.currentEvent.translated);
+			isCompactionReminderTriggerRaw(ev.raw)
+			|| isCompactionReminderTriggerEvent(probe);
 		if (shouldSendCompactionReminder)
 			maybeSendCompactionReminderSteering(tid);
 
 		// Queue-operation records live in the session file, not the agent's
 		// stdout; any that appear in a translated event stream (pre-2.1.2xx
 		// CLIs) are simply consumed.
-		if (isQueueOperation(plan.currentEvent.translated))
+		if (isQueueOperationType(probe.type))
 		{
 			plan.consumeCurrent = true;
 			return plan;
 		}
 
-		if (isCompactionReminderSteerFailureEvent(plan.currentEvent.translated))
+		if (isCompactionReminderSteerFailureEvent(probe))
 			td.compactionReminderInFlight = false;
 
-		if (plan.currentEvent.translated.canFind(`"type":"item/started"`)
-			&& plan.currentEvent.translated.canFind(`"item_type":"user_message"`))
+		if (probe.type == "item/started" && probe.item_type == "user_message"
+			&& !probe.is_meta && !probe.pending)
 		{
-			@JSONPartial static struct UserMsgTagProbe
-			{
-				string type;
-				string item_type;
-				@JSONOptional bool is_replay;
-				@JSONOptional bool is_meta;
-				@JSONOptional bool pending;
-				@JSONOptional string correlation_id;
-				@JSONOptional string uuid;
-			}
-			UserMsgTagProbe probe;
+			NativeSubmissionObservation local;
 			try
-				probe = jsonParse!UserMsgTagProbe(plan.currentEvent.translated);
-			catch (Exception)
-				return plan;
-			if (probe.type == "item/started"
-				&& probe.item_type == "user_message"
-				&& !probe.is_meta && !probe.pending)
+				local = td.observeNativeStdout(probe.uuid, td.history.generation);
+			catch (SendOrderingViolation e)
 			{
-				NativeSubmissionObservation local;
-				try
-					local = td.observeNativeStdout(probe.uuid, td.history.generation);
-				catch (SendOrderingViolation e)
-				{
-					local = e.observation;
-					reportSendOrderingViolation(tid, e);
-				}
-				if (local.found)
-				{
-					plan.localUserProvenance = LocalUserProvenance.registeredLocal;
-					if (local.correlationId.length > 0)
-						plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
-							~ `,"correlation_id":` ~ toJson(local.correlationId) ~ `}`;
-				}
-				string browserNonce;
-				if (local.browserOriginated)
-					browserNonce = local.correlationId;
-				if (!probe.is_replay && probe.correlation_id.length > 0
-					&& td.consumeAppServerAcceptedCorrelation(probe.correlation_id, td.history.generation))
-					browserNonce = probe.correlation_id;
-				if (browserNonce.length > 0)
-					plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
-						~ `,"browser_nonce":` ~ toJson(browserNonce) ~ `}`;
+				local = e.observation;
+				reportSendOrderingViolation(tid, e);
 			}
+			if (local.found)
+			{
+				plan.localUserProvenance = LocalUserProvenance.registeredLocal;
+				if (local.correlationId.length > 0)
+					plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
+						~ `,"correlation_id":` ~ toJson(local.correlationId) ~ `}`;
+			}
+			string browserNonce;
+			if (local.browserOriginated)
+				browserNonce = local.correlationId;
+			if (!probe.is_replay && probe.correlation_id.length > 0
+				&& td.consumeAppServerAcceptedCorrelation(probe.correlation_id, td.history.generation))
+				browserNonce = probe.correlation_id;
+			if (browserNonce.length > 0)
+				plan.currentEvent.translated = plan.currentEvent.translated[0 .. $ - 1]
+					~ `,"browser_nonce":` ~ toJson(browserNonce) ~ `}`;
 		}
 
 		return plan;
@@ -3025,7 +3017,8 @@ class App
 
 	private void handleSetArchivedMsg(WebSocketAdapter ws, WsMessage json)
 	{
-		bool archived = json.content.json == `"true"`;
+		auto content = json.content.json;
+		bool archived = content.length && content[0] == '"' && jsonParse!string(content) == "true";
 		archiveManager.handleSetArchived(ws, json.tid, archived);
 	}
 
@@ -3427,25 +3420,13 @@ class App
 	/// didn't have per-task agent name (history replay paths).
 	private string injectAgentNameIntoSessionInit(string translated, string agentName)
 	{
-		import std.algorithm : canFind;
-		import cydo.protocol : SessionInitEvent;
-
-		if (translated.length == 0
-			|| agentName.length == 0
-			|| !translated.canFind(`"type":"session/init"`))
+		if (agentName.length == 0)
 			return translated;
-
-		SessionInitEvent ev;
-		try
-			ev = jsonParse!SessionInitEvent(translated);
-		catch (Exception)
+		@JSONPartial static struct InitHead { string type; @JSONOptional string agent_name; }
+		auto head = translatedEventAs!InitHead(translated);
+		if (head.type != "session/init" || head.agent_name.length > 0)
 			return translated;
-
-		if (ev.agent_name.length > 0)
-			return translated;
-
-		ev.agent_name = agentName;
-		return toJson(ev);
+		return translated[0 .. $ - 1] ~ `,"agent_name":` ~ toJson(agentName) ~ `}`;
 	}
 
 
@@ -3461,53 +3442,38 @@ class App
 			KnownSystemMessageKind.postCompactionTaskModeReminder, body);
 	}
 
-	private static bool isCompactionReminderTriggerEvent(string translated)
+	private static bool isCompactionReminderTriggerEvent(const ref HistoryBroadcastProbe probe)
 	{
 		import std.algorithm : canFind;
 
-		if (translated.length == 0)
-			return false;
-		if (translated.canFind(`"type":"session/compacted"`))
-			return true;
-		if (!translated.canFind(`"type":"session/status"`))
-			return false;
-
-		@JSONPartial static struct SessionStatusProbe
-		{
-			string type;
-			@JSONOptional string status;
-		}
-		try
-		{
-			auto probe = jsonParse!SessionStatusProbe(translated);
-			if (probe.type == "session/status" && probe.status.length > 0
-				&& probe.status.canFind("Compacting context"))
-				return true;
-		}
-		catch (Exception)
-		{
-			// Fall back to a substring match if the payload shape changes.
-		}
-		return translated.canFind("Compacting context");
+		return probe.type == "session/compacted"
+			|| (probe.type == "session/status" && probe.status.canFind("Compacting context"));
 	}
 
 	private static bool isCompactionReminderTriggerRaw(string raw)
 	{
-		import std.algorithm : canFind;
+		@JSONPartial static struct Item { string type; }
+		@JSONPartial static struct Params { Item item; }
+		@JSONPartial static struct RpcProbe { string method; Params params; }
 
-		return raw.length > 0
-			&& raw.canFind(`"method":"item/started"`)
-			&& raw.canFind(`"type":"contextCompaction"`);
+		if (raw is null)
+			return false;
+		try
+		{
+			auto probe = jsonParse!RpcProbe(raw);
+			return probe.method == "item/started" && probe.params.item.type == "contextCompaction";
+		}
+		catch (Exception)
+			return false;
 	}
 
-	private bool isCompactionReminderEchoEvent(string translated)
+	private bool isCompactionReminderEchoEvent(const ref HistoryBroadcastProbe probe)
 	{
-		import std.algorithm : canFind, startsWith;
+		import std.algorithm : startsWith;
 
-		if (!translated.canFind(`"type":"item/started"`)
-			|| !translated.canFind(`"item_type":"user_message"`))
+		if (probe.type != "item/started" || probe.item_type != "user_message")
 			return false;
-		auto text = extractMessageText(translated);
+		auto text = messageText(probe);
 		return text.startsWith(systemMessagePrefix(config.system_keyword,
 			KnownSystemMessageKind.postCompactionTaskModeReminder));
 	}
@@ -3520,29 +3486,12 @@ class App
 			: translated;
 	}
 
-	private static bool isCompactionReminderSteerFailureEvent(string translated)
+	private static bool isCompactionReminderSteerFailureEvent(const ref HistoryBroadcastProbe probe)
 	{
 		import std.algorithm : canFind;
 
-		if (translated.length == 0 || !translated.canFind(`"type":"cydo/task_diagnostic"`))
-			return false;
-
-		@JSONPartial static struct TaskDiagnosticProbe
-		{
-			string type;
-			@JSONOptional string body;
-		}
-		try
-		{
-			auto probe = jsonParse!TaskDiagnosticProbe(translated);
-			return probe.type == "cydo/task_diagnostic" && probe.body.length > 0
-				&& probe.body.canFind("no active turn to steer");
-		}
-		catch (Exception)
-		{
-			// Fall back to substring matching if payload shape changes.
-			return translated.canFind("no active turn to steer");
-		}
+		return probe.type == "cydo/task_diagnostic"
+			&& probe.body.canFind("no active turn to steer");
 	}
 
 	/// Send post-compaction reminder as an in-flight steering message when possible.
@@ -5396,16 +5345,146 @@ class App
 
 }
 
+@("compaction triggers use the translated event type and status")
 unittest
 {
-	assert(App.isCompactionReminderSteerFailureEvent(
-		`{"type":"cydo/task_diagnostic","severity":"error","subject":"Agent error","body":"no active turn to steer"}`));
-	assert(!App.isCompactionReminderSteerFailureEvent(
-		`{"type":"cydo/task_diagnostic","severity":"error","subject":"Agent error","body":"ordinary diagnostic"}`));
-	assert(!App.isCompactionReminderSteerFailureEvent(
-		`{"type":"cydo/task_diagnostic","severity":"error","subject":"no active turn to steer","body":"ordinary diagnostic"}`));
-	assert(App.isCompactionReminderSteerFailureEvent(
-		`{"type":"cydo/task_diagnostic","body":"no active turn to steer"`));
+	bool triggers(string event)
+	{
+		auto probe = translatedEventAs!(App.HistoryBroadcastProbe)(event);
+		return App.isCompactionReminderTriggerEvent(probe);
+	}
+
+	enum tool = `{"item_type":"tool_use","type":"item/started","input":`;
+	assert(!triggers(tool ~ `{"type":"session/compacted"}}`));
+	assert(!triggers(
+		`{"item_type":"tool_use","status":"Compacting context","input":{"type":"session/status"},"type":"item/started"}`));
+	assert(!triggers(`{"status":"Ready","input":{"status":"Compacting context"},"type":"session/status"}`));
+	assert(triggers(`{"input":{"type":"item/started"},"type":"session\/compacted"}`));
+	assert(triggers(`{"status":"Compacting context","type":"session\/status"}`));
+}
+
+@("raw compaction triggers require the exact notification method and item type")
+unittest
+{
+	assert(App.isCompactionReminderTriggerRaw(
+		`{"params":{"item":{"type":"contextCompaction"}},"method":"item\/started"}`));
+	assert(!App.isCompactionReminderTriggerRaw(
+		`{"method":"item/started","params":{"item":{"type":"commandExecution","input":{"type":"contextCompaction"}}}}`));
+	assert(!App.isCompactionReminderTriggerRaw(
+		`{"method":"item/completed","params":{"item":{"type":"contextCompaction","input":{"method":"item/started"}}}}`));
+	assert(!App.isCompactionReminderTriggerRaw(
+		`{"method":"item/started","params":{"item":{"type":"contextCompaction"}}`));
+}
+
+@("history broadcast consumes only outer queue operations")
+unittest
+{
+	enum tid = 1;
+	auto app = new App();
+	app.tasks[tid] = TaskData(tid, "local", "/tmp");
+
+	assert(!app.planHistoryBroadcast(tid, TranslatedEvent(
+		`{"item_type":"tool_use","input":{"type":"queue/operation"},"type":"item/started"}`, null)).consumeCurrent);
+	assert(app.planHistoryBroadcast(tid, TranslatedEvent(
+		`{"operation":"enqueue","type":"queue\/operation"}`, null)).consumeCurrent);
+}
+
+@("history broadcast recognizes only outer user message echoes")
+unittest
+{
+	enum tid = 1;
+	auto app = new App();
+	app.config.system_keyword = "SYSTEM";
+	app.tasks[tid] = TaskData(tid, "local", "/tmp");
+	auto td = &app.tasks[tid];
+	td.history.reset(Watermark.none());
+	auto reminder = wrapKnownSystemMessage("SYSTEM",
+		KnownSystemMessageKind.postCompactionTaskModeReminder, "Task instructions");
+	td.reserveNativeSubmission("native-user", true, td.history.generation, "browser-user");
+	td.publishNativeSubmissionReceipt("native-user", td.history.generation);
+
+	auto body = `{"uuid":"native-user","pending":false,"text":` ~ toJson(reminder);
+	auto tool = TranslatedEvent(body
+		~ `,"item_type":"tool_use","input":{"type":"item/started","item_type":"user_message"},`
+		~ `"type":"item/started"}`, null);
+	auto toolPlan = app.planHistoryBroadcast(tid, tool);
+	assert(toolPlan.currentEvent.translated == tool.translated);
+	assert(!td.compactionReminderInFlight);
+
+	import cydo.protocol : translatedEventParses;
+	auto before = translatedEventParses;
+	auto userPlan = app.planHistoryBroadcast(tid, TranslatedEvent(body
+		~ `,"item_type":"user_message","type":"item\/started"}`, null));
+	assert(translatedEventParses == before + 1);
+	assert(userPlan.localUserProvenance == LocalUserProvenance.registeredLocal);
+	assert(translatedEventAs!(App.HistoryBroadcastProbe)(userPlan.currentEvent.translated)
+		.correlation_id == "browser-user");
+	assert(td.compactionReminderInFlight);
+}
+
+@("agent name injection uses the outer session init type")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.protocol : SessionInitEvent;
+
+	import cydo.protocol : translatedEventParses;
+	import std.algorithm : canFind;
+
+	auto app = new App();
+	enum tool = `{"item_type":"tool_use","input":{"type":"session/init"},"type":"item/started"}`;
+	auto before = translatedEventParses;
+	assert(app.injectAgentNameIntoSessionInit(tool, "configured-agent") is tool);
+	assert(translatedEventParses == before + 1);
+	before = translatedEventParses;
+	assert(app.injectAgentNameIntoSessionInit(tool, "") is tool);
+	assert(translatedEventParses == before);
+	assertThrown!AssertError(app.injectAgentNameIntoSessionInit(
+		`{"type":"session/init","session_id":"session-id"`, "configured-agent"));
+
+	auto init = SessionInitEvent.init;
+	auto original = toJson(init);
+	assert(!original.canFind(`"agent_name"`));
+	before = translatedEventParses;
+	auto translated = app.injectAgentNameIntoSessionInit(original, "configured-agent");
+	assert(translatedEventParses == before + 1);
+	init.agent_name = "configured-agent";
+	assert(translatedEventAs!SessionInitEvent(translated) == init);
+	assert(app.injectAgentNameIntoSessionInit(translated, "other-agent") is translated);
+}
+
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	enum tid = 1;
+	auto app = new App();
+	app.tasks[tid] = TaskData(tid, "local", "/tmp");
+	app.tasks[tid].history.reset(Watermark.none());
+
+	void checkSteeringFailure(string event, bool failure)
+	{
+		app.tasks[tid].compactionReminderInFlight = true;
+		app.planHistoryBroadcast(tid, TranslatedEvent(event, null));
+		assert(app.tasks[tid].compactionReminderInFlight == !failure);
+	}
+
+	checkSteeringFailure(
+		`{"severity":"error","subject":"Agent error","body":"no active turn to steer","type":"cydo\/task_diagnostic"}`,
+		true);
+	checkSteeringFailure(
+		`{"type":"cydo/task_diagnostic","severity":"error","subject":"Agent error","body":"ordinary diagnostic"}`,
+		false);
+	checkSteeringFailure(
+		`{"type":"cydo/task_diagnostic","severity":"error","subject":"no active turn to steer","body":"ordinary diagnostic"}`,
+		false);
+	checkSteeringFailure(
+		`{"item_type":"tool_use","body":"no active turn to steer","input":{"type":"cydo/task_diagnostic","body":"no active turn to steer"},"type":"item/started"}`,
+		false);
+	assertThrown!AssertError(app.planHistoryBroadcast(tid, TranslatedEvent(
+		`{"type":"cydo/task_diagnostic","body":"no active turn to steer"`, null)));
 }
 
 unittest

@@ -897,7 +897,14 @@ class ClaudeCodeAgent : Agent
 	{
 		import cydo.foundation.text.jsonl : jsonlRows;
 		import cydo.agent.drivers.claude_branches : claudeRewoundLines;
-		import cydo.domain.tasks.model : isQueueOperation;
+		import cydo.domain.tasks.model : isQueueOperationType;
+
+		@JSONPartial static struct TypeProbe { string type; }
+		bool isQueueRow(string line)
+		{
+			try return isQueueOperationType(jsonParse!TypeProbe(line).type);
+			catch (Exception) return false;
+		}
 
 		auto rewound = claudeRewoundLines(content);
 		if (rewound is null)
@@ -910,7 +917,7 @@ class ClaudeCodeAgent : Agent
 		foreach (line; content.jsonlRows)
 		{
 			lineNum++;
-			if (lineNum in rewound && !isQueueOperation(line))
+			if (lineNum in rewound && !isQueueRow(line))
 				inactive[lineNum] = true;
 		}
 		return inactive;
@@ -4479,6 +4486,33 @@ unittest
 	}
 }
 
+@("Claude native rewind rejects non-string queue bookkeeping fields")
+unittest
+{
+	import std.array : join;
+	import std.exception : assertThrown;
+	import cydo.agent.drivers.claude_queue : ClaudeQueueHistoryError;
+
+	auto agent = new ClaudeCodeAgent();
+	bool[int] inactiveWithQueueRow(string queueRow)
+	{
+		return agent.inactiveHistoryLines([
+			`{"type":"assistant","uuid":"root"}`,
+			queueRow,
+			`{"type":"assistant","uuid":"child","parentUuid":"root"}`,
+			`{"type":"last-prompt","leafUuid":"root","rewound":true}`,
+		].join("\n"));
+	}
+
+	auto inactive = inactiveWithQueueRow(
+		`{"type":"queue-operation","operation":"dequeue","content":""}`);
+	assert(inactive == [3: true, 4: true]);
+	assertThrown!ClaudeQueueHistoryError(inactiveWithQueueRow(
+		`{"type":"queue-operation","operation":"dequeue","content":[]}`));
+	assertThrown!ClaudeQueueHistoryError(inactiveWithQueueRow(
+		`{"type":"queue-operation","operation":[],"content":""}`));
+}
+
 @("Claude stdout serializes a canonical queue operation")
 unittest
 {
@@ -4516,7 +4550,7 @@ unittest
 @("Claude translates Grep input containing queue-operation as a tool call")
 unittest
 {
-	import cydo.domain.tasks.model : isQueueOperation;
+	import cydo.domain.tasks.model : parseQueueOperation, QueueOperationProbe;
 	import cydo.protocol : ItemStartedEvent;
 
 	foreach (input; [`{"pattern":"queue-operation"}`, `{"type":"queue-operation"}`])
@@ -4529,7 +4563,8 @@ unittest
 		auto tool = test.expect("item/started", "item/completed", "turn/delta");
 		auto start = jsonParse!ItemStartedEvent(tool[0].translated);
 		assert(start.item_type == "tool_use" && start.name == "Grep");
-		assert(!isQueueOperation(tool[0].translated));
+		QueueOperationProbe op;
+		assert(!parseQueueOperation(tool[0].translated, op));
 	}
 }
 

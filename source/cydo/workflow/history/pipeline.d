@@ -28,7 +28,7 @@ import cydo.runtime.config : AgentDriver;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.domain.tasks.model : PendingSubmission, QueueOperationProbe, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent, extractEventFromEnvelope,
-	extractTsFromEnvelope, isQueueOperation, watermarkFromPath;
+	extractTsFromEnvelope, parseQueueOperation, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind;
@@ -391,17 +391,16 @@ class HistoryEventPipeline
 					return [];
 				auto confirmations = queueConfirmations(queueClassification.outcomes,
 					queueOutcomeTargets, lineNum);
-				if (isQueueOperation(line))
+				QueueOperationProbe op;
+				if (parseQueueOperation(line, op))
 				{
 					TranslatedEvent[] closed;
 					try closed = replay.translateHistoryLine(line, lineNum);
 					catch (Exception error)
 						throw new ClaudeQueueHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
 							lineNum, "timestamp");
-					@JSONPartial static struct OperationProbe { string operation; }
-					if (jsonParse!OperationProbe(line).operation == "enqueue")
+					if (op.operation == "enqueue")
 					{
-						auto op = jsonParse!QueueOperationProbe(line);
 						hasQueueOps = true;
 						auto enqueueUuid = format!"enqueue-%d"(lineNum);
 						auto synEv = buildSyntheticUserEvent(op.content, false, true);
