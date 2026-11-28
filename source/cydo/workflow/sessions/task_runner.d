@@ -1417,24 +1417,13 @@ public:
 			host_.failPendingAskUserQuestionOnExit(tid);
 			host_.cancelExitBackgroundWork(tid);
 
-			bool missingExecutableLaunchFailure = !failedStartup && exitCode != 0
-				&& !current.hadTurnResult
-				&& isMissingExecutableMessage(current.error);
 			// A Codex revert settles and reloads its own history, even
 			// if the app-server exits before the request callback runs.
 			bool revertOwnsHistory = cast(CodexSession) session !is null
 				&& (current.undoStopInProgress || current.nativeUndoState == NativeUndoState.inFlight);
 			bool reloadEmitted;
-			if (failedStartup || missingExecutableLaunchFailure)
-			{
+			if (failedStartup)
 				reloadEmitted = host_.resetHistoryWatermarkOnly(tid);
-				if (missingExecutableLaunchFailure)
-				{
-					publishLaunchFailure(tid, "Failed to resume session",
-						buildLaunchFailureBody(tid, current.error));
-					host_.unsubscribeTaskHistorySubscribers(tid);
-				}
-			}
 			else if (revertOwnsHistory)
 				reloadEmitted = true;
 			else
@@ -1450,7 +1439,7 @@ public:
 			current.clearSubmissionCorrelationState();
 
 			auto ta = host_.tryAgentForTask(tid);
-			bool intentionalExit = !failedStartup && !missingExecutableLaunchFailure
+			bool intentionalExit = !failedStartup
 				&& (current.killPromise !is null
 					|| current.processQueue.goalState != ProcessState.Alive
 					|| (ta !is null && ta.driver == AgentDriver.codex && exitCode == 143));
@@ -1496,7 +1485,7 @@ public:
 					current.error = "Process exited unexpectedly";
 				current.resultText = current.error;
 				host_.persistResultText(tid, current.resultText);
-				if (!reloadEmitted && !revertOwnsHistory && !missingExecutableLaunchFailure)
+				if (!reloadEmitted && !revertOwnsHistory)
 					host_.emitTaskReload(tid);
 				host_.transitionTaskFrom(tid,
 					[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
@@ -1649,7 +1638,7 @@ public:
 			catch (Exception e)
 			{
 				finalizeLaunchFailure(tid, e.msg,
-					"Failed to resume session", buildLaunchFailureBody(tid, e));
+					"Failed to resume session", buildLaunchFailureBody(e));
 				return reject!ProcessState(e);
 			}
 			return resolve(ProcessState.Alive);
@@ -1896,59 +1885,10 @@ private:
 		host_.broadcastAppendedTaskEvent(tid, event);
 	}
 
-	bool isMissingExecutableMessage(string message)
+	private static string buildLaunchFailureBody(Exception e)
 	{
-		import std.algorithm : canFind;
-
-		return message.canFind("No such file") || message.canFind("not found");
-	}
-
-	string buildLaunchFailureBody(int tid, string message)
-	{
-		import std.conv : to;
-		import std.string : toUpper;
-
-		auto td = requireTask(tid, "Task must exist while rendering launch failure");
-		if (isMissingExecutableMessage(message))
-		{
-			auto ta = host_.tryAgentForTask(tid);
-			string binEnvVar;
-			string installHint;
-			if (ta is null)
-			{
-				binEnvVar = "CYDO_" ~ td.agentName.toUpper ~ "_BIN";
-				installHint = "the appropriate package for your agent";
-			}
-			else
-			{
-				binEnvVar = "CYDO_" ~ to!string(ta.driver).toUpper ~ "_BIN";
-				final switch (ta.driver)
-				{
-				case AgentDriver.claude:
-					installHint = "`npm install -g @anthropic-ai/claude-code`";
-					break;
-				case AgentDriver.codex:
-					installHint = "`npm install -g @openai/codex`";
-					break;
-				case AgentDriver.copilot:
-					installHint = "the appropriate package for your agent";
-					break;
-				}
-			}
-			return "The **`" ~ td.agentName ~ "`** CLI was not found on `PATH`.\n\n"
-				~ "Install it (e.g. via " ~ installHint ~ ") or set the `"
-				~ binEnvVar ~ "` environment variable to its absolute path, "
-				~ "then click **Resume** again.";
-		}
-
 		return "Failed to resume session.\n\n```\n"
-			~ message ~ "\n```";
-	}
-
-	string buildLaunchFailureBody(int tid, Exception e)
-	{
-		return buildLaunchFailureBody(tid,
-			e.classinfo.name ~ ": " ~ e.msg);
+			~ e.classinfo.name ~ ": " ~ e.msg ~ "\n```";
 	}
 }
 
@@ -4756,9 +4696,11 @@ version (unittest) private final class DeferredExitTestAgent : ClaudeCodeAgent
 }
 
 version (unittest) private void testStartupFailureAtExit(string resumeId, TaskStatus initialStatus,
-	bool failDuringCreate = false)
+	bool failDuringCreate = false, bool missingCredential = false)
 {
-	import std.algorithm : canFind;
+	import std.algorithm : canFind, startsWith;
+	import std.file : rmdirRecurse;
+	import std.uuid : randomUUID;
 
 	import ae.utils.statequeue : StateQueue;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
@@ -4767,138 +4709,152 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
-	enum failure = "The CyDo MCP server failed to connect.";
-	withGitMetadataLaunchFixture("cydo-startup-failure-at-exit",
-		(GitMetadataLaunchFixture fixture) {
-			auto catalog = gitMetadataTaskCatalog(fixture,
-				"task_types:\n  runner:\n    model_class: large\n");
-			TaskData[int] tasks;
-			tasks[1] = TaskData(1, "local", "");
-			auto task = &tasks[1];
-			task.taskType = "runner";
-			task.agentName = "claude";
-			task.agentSessionId = resumeId;
-			task.status = initialStatus;
-			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
-			scope (exit) runner.cleanupTaskLaunch(task);
+	auto root = buildPath("/tmp", "cydo-startup-failure-" ~ randomUUID().toString());
+	auto workspace = buildPath(root, "workspace");
+	mkdirRecurse(workspace);
+	scope (exit) rmdirRecurse(root);
+	auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: workspace);
+	auto catalog = gitMetadataTaskCatalog(fixture,
+		"task_types:\n  runner:\n    model_class: large\n");
+	TaskData[int] tasks;
+	tasks[1] = TaskData(1, "local", "");
+	auto task = &tasks[1];
+	task.taskType = "runner";
+	task.agentName = "claude";
+	task.agentSessionId = resumeId;
+	task.status = initialStatus;
+	auto sandbox = unrestrictedLaunchTestSandbox();
+	sandbox.env["PATH"] = "/usr/bin:/bin";
+	auto credentialPath = buildPath(fixture.root, "missing-credential");
+	if (missingCredential)
+		sandbox.env["ANTHROPIC_API_KEY"] = `{{ read_file("` ~ credentialPath ~ `") }}`;
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		sandbox, "", fixture.workspaceRoot);
+	string failure = "The CyDo MCP server failed to connect.";
+	scope (exit) runner.cleanupTaskLaunch(task);
 
-			auto agent = new DeferredExitTestAgent;
-			if (failDuringCreate)
-				agent.createFailure = failure;
-			string[] publications;
-			auto lifecycle = TaskLifecycle(
-				getTask: runner.host_.getTask,
-				persistStatus: (int tid, string status) {
-					publications ~= "status:" ~ status;
-				},
-				publishSnapshot: (int tid) {
-					publications ~= "snapshot:" ~ cast(string) task.status
-						~ ":" ~ task.error ~ ":" ~ task.resultText;
-				},
-			);
-			TaskStatus[] terminalOutcomes;
-			string[] liveDiagnostics;
+	auto agent = new DeferredExitTestAgent;
+	if (failDuringCreate)
+		agent.createFailure = failure;
+	string[] publications;
+	auto lifecycle = TaskLifecycle(
+		getTask: runner.host_.getTask,
+		persistStatus: (int tid, string status) {
+			publications ~= "status:" ~ status;
+		},
+		publishSnapshot: (int tid) {
+			publications ~= "snapshot:" ~ cast(string) task.status
+				~ ":" ~ task.error ~ ":" ~ task.resultText;
+		},
+	);
+	TaskStatus[] terminalOutcomes;
+	string[] liveDiagnostics;
+	task.history.reset(Watermark.init);
+	auto generation = task.history.generation;
+	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: runner.host_.getTask,
+		makeTaskDiagnosticEventJson: (string subject, string body) =>
+			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
+				TaskDiagnosticSeverity.error, subject, body)),
+	));
+	with (runner.host_)
+	{
+		agentForTask = (int tid) => agent;
+		tryAgentForTask = agentForTask;
+		shuttingDown = () => false;
+		publishTaskSnapshot = lifecycle.publishSnapshot;
+		broadcastTask = (int tid, TranslatedEvent event) {};
+		hasPendingChildQuestion = (int tid) => false;
+		touchAndPersistLastActive = (int tid) {};
+		ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
+		finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
+		ingestTranscriptRows = (int tid, const(string)[] rows) {};
+		stopJsonlWatch = (int tid) {};
+		failPendingAskUserQuestionOnExit = (int tid) {};
+		failPendingPermissionPromptOnExit = (int tid) {};
+		cancelExitBackgroundWork = (int tid) {};
+		resetHistoryWatermarkOnly = (int tid) {
 			task.history.reset(Watermark.init);
-			auto generation = task.history.generation;
-			auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-				getTask: runner.host_.getTask,
-				makeTaskDiagnosticEventJson: (string subject, string body) =>
-					toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
-						TaskDiagnosticSeverity.error, subject, body)),
-			));
-			with (runner.host_)
-			{
-				agentForTask = (int tid) => agent;
-				tryAgentForTask = agentForTask;
-				shuttingDown = () => false;
-				publishTaskSnapshot = lifecycle.publishSnapshot;
-				broadcastTask = (int tid, TranslatedEvent event) {};
-				hasPendingChildQuestion = (int tid) => false;
-				touchAndPersistLastActive = (int tid) {};
-				ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
-				finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
-				ingestTranscriptRows = (int tid, const(string)[] rows) {};
-				stopJsonlWatch = (int tid) {};
-				failPendingAskUserQuestionOnExit = (int tid) {};
-				failPendingPermissionPromptOnExit = (int tid) {};
-				cancelExitBackgroundWork = (int tid) {};
-				resetHistoryWatermarkOnly = (int tid) {
-					task.history.reset(Watermark.init);
-					return false;
-				};
-				resetHistoryWatermarkAfterExit = resetHistoryWatermarkOnly;
-				persistResultText = (int tid, string result) { publications ~= "result:" ~ result; };
-				transitionTask = &lifecycle.transitionTask;
-				transitionTaskFrom = &lifecycle.transitionTask;
-				appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
-				broadcastAppendedTaskEvent = (int tid, string event) { liveDiagnostics ~= event; };
-				unsubscribeTaskHistorySubscribers = (int tid) {};
-				recordChildTerminal = (int tid) {
-					terminalOutcomes ~= task.status;
-					return true;
-				};
-				emitTaskReload = (int tid) {};
-			}
+			return false;
+		};
+		resetHistoryWatermarkAfterExit = resetHistoryWatermarkOnly;
+		persistResultText = (int tid, string result) { publications ~= "result:" ~ result; };
+		transitionTask = &lifecycle.transitionTask;
+		transitionTaskFrom = &lifecycle.transitionTask;
+		appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
+		broadcastAppendedTaskEvent = (int tid, string event) { liveDiagnostics ~= event; };
+		unsubscribeTaskHistorySubscribers = (int tid) {};
+		recordChildTerminal = (int tid) {
+			terminalOutcomes ~= task.status;
+			return true;
+		};
+		emitTaskReload = (int tid) {};
+	}
 
-			task.processQueue = new StateQueue!ProcessState(runner.makeProcessQueueSF(1),
-				ProcessState.Dead);
-			if (failDuringCreate)
-			{
-				string rejected;
-				runner.processTransition(1, ProcessState.Alive)
-					.then((ProcessState) { assert(false, "launch unexpectedly succeeded"); },
-						(Exception e) { rejected = e.msg; }).ignoreResult();
-				drainNextTicks();
-				assert(rejected == failure);
-				assert(agent.sessions.length == 0);
-			}
-			else
-			{
-				task.processQueue.setGoal(ProcessState.Alive).ignoreResult();
-				drainNextTicks();
-				assert(agent.sessions.length == 1 && agent.resumeId == resumeId);
-				assert(task.status == (initialStatus == TaskStatus.pending
-					? TaskStatus.active : initialStatus));
-				publications.length = 0;
-				auto session = agent.sessions[0];
-				session.failureAtExit = failure;
-				session.closeStdin();
-				session.exit(1);
-				drainNextTicks();
-				assert(task.history.generation > generation);
-			}
+	task.processQueue = new StateQueue!ProcessState(runner.makeProcessQueueSF(1),
+		ProcessState.Dead);
+	if (failDuringCreate || missingCredential)
+	{
+		string rejected;
+		runner.processTransition(1, ProcessState.Alive)
+			.then((ProcessState) { assert(false, "launch unexpectedly succeeded"); },
+				(Exception e) { rejected = e.msg; }).ignoreResult();
+		drainNextTicks();
+		if (missingCredential)
+		{
+			assert(rejected.startsWith("sandbox.env.ANTHROPIC_API_KEY: "), rejected);
+			assert(rejected.canFind(credentialPath), rejected);
+			failure = rejected;
+		}
+		else
+			assert(rejected == failure);
+		assert(agent.sessions.length == 0);
+	}
+	else
+	{
+		task.processQueue.setGoal(ProcessState.Alive).ignoreResult();
+		drainNextTicks();
+		assert(agent.sessions.length == 1 && agent.resumeId == resumeId);
+		assert(task.status == (initialStatus == TaskStatus.pending
+			? TaskStatus.active : initialStatus));
+		publications.length = 0;
+		auto session = agent.sessions[0];
+		session.failureAtExit = failure;
+		session.closeStdin();
+		session.exit(1);
+		drainNextTicks();
+		assert(task.history.generation > generation);
+	}
 
-			assert(task.status == TaskStatus.failed);
-			assert(task.error == failure && task.resultText == failure);
-			string[] expectedPublications = ["result:" ~ failure];
-			if (initialStatus != TaskStatus.failed)
-				expectedPublications ~= "status:failed";
-			expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure;
-			assert(publications == expectedPublications);
-			assert(terminalOutcomes == [TaskStatus.failed]);
-			assert(liveDiagnostics.length == 1);
-			assert(task.history.length == 1);
-			auto replayEvent = extractEventFromEnvelope(cast(string) task.history[0].toGC());
-			assert(replayEvent == liveDiagnostics[0]);
-			static struct Diagnostic
-			{
-				string type;
-				string severity;
-				string subject;
-				string body;
-			}
-			auto diagnostic = jsonParse!Diagnostic(replayEvent);
-			assert(diagnostic.type == "cydo/task_diagnostic");
-			assert(diagnostic.severity == TaskDiagnosticSeverity.error);
-			if (failDuringCreate)
-			{
-				assert(diagnostic.subject == "Failed to resume session");
-				assert(diagnostic.body.canFind(failure));
-			}
-			else
-				assert(diagnostic.subject == "Agent startup failed" && diagnostic.body == failure);
-		});
+	assert(task.status == TaskStatus.failed);
+	assert(task.error == failure && task.resultText == failure);
+	string[] expectedPublications = ["result:" ~ failure];
+	if (initialStatus != TaskStatus.failed)
+		expectedPublications ~= "status:failed";
+	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure;
+	assert(publications == expectedPublications);
+	assert(terminalOutcomes == [TaskStatus.failed]);
+	assert(liveDiagnostics.length == 1);
+	assert(task.history.length == 1);
+	auto replayEvent = extractEventFromEnvelope(cast(string) task.history[0].toGC());
+	assert(replayEvent == liveDiagnostics[0]);
+	static struct Diagnostic
+	{
+		string type;
+		string severity;
+		string subject;
+		string body;
+	}
+	auto diagnostic = jsonParse!Diagnostic(replayEvent);
+	assert(diagnostic.type == "cydo/task_diagnostic");
+	assert(diagnostic.severity == TaskDiagnosticSeverity.error);
+	if (failDuringCreate || missingCredential)
+	{
+		assert(diagnostic.subject == "Failed to resume session");
+		assert(diagnostic.body.canFind(failure));
+	}
+	else
+		assert(diagnostic.subject == "Agent startup failed" && diagnostic.body == failure);
 }
 
 @("Runner persists a typed startup failure from a fresh session")
@@ -4913,6 +4869,13 @@ unittest
 	foreach (status; [TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
 		TaskStatus.completed, TaskStatus.failed])
 		testStartupFailureAtExit("existing-session", status);
+}
+
+@("Runner reports a missing sandbox credential as a launch failure")
+unittest
+{
+	testStartupFailureAtExit("existing-session", TaskStatus.failed,
+		false, true);
 }
 
 @("Runner publishes synchronous session creation failures")

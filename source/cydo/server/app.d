@@ -8942,8 +8942,7 @@ unittest
 	// resetHistoryWatermarkAfterExit — the default onExit branch.
 	checkNeverLoaded((App app, int tid) => app.resetHistoryWatermarkAfterExit(tid), "after-exit");
 	checkAlreadyLoaded((App app, int tid) => app.resetHistoryWatermarkAfterExit(tid), "after-exit");
-	// resetHistoryWatermarkOnly — shared by the missingExecutableLaunchFailure
-	// and undoStopInProgress onExit branches.
+	// resetHistoryWatermarkOnly — used on startup failure and during undo.
 	checkNeverLoaded((App app, int tid) => app.resetHistoryWatermarkOnly(tid), "only");
 	checkAlreadyLoaded((App app, int tid) => app.resetHistoryWatermarkOnly(tid), "only");
 }

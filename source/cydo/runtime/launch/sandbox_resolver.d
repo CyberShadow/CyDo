@@ -449,7 +449,14 @@ void renderResolvedEnv(ref string[string] env)
 	auto home = environment.get("HOME", "");
 	string[string] expandedEnv;
 	foreach (k, v; env)
-		expandedEnv[k] = expandAllTildes(renderSandboxEnvValue(v, hostEnv), home);
+	{
+		string rendered;
+		try
+			rendered = renderSandboxEnvValue(v, hostEnv);
+		catch (Exception e)
+			throw new Exception("sandbox.env." ~ k ~ ": " ~ e.msg, __FILE__, __LINE__, e);
+		expandedEnv[k] = expandAllTildes(rendered, home);
+	}
 	env = expandedEnv;
 }
 
