@@ -4,10 +4,11 @@
 /// and LAN exposure. The loopback lists are deliberately non-configurable.
 module cydo.web.request_policy;
 
-import std.algorithm : canFind;
+import std.algorithm : all, canFind, countUntil;
+import std.ascii : isASCII;
 import std.conv : ConvOverflowException, to;
 import std.format : format;
-import std.string : indexOf, toLower;
+import std.string : indexOf, representation, toLower;
 import std.typecons : Nullable;
 
 import ae.net.http.common : HttpStatusCode;
@@ -53,17 +54,21 @@ enum unsafeOriginText = "Request refused: the Origin header is missing or does n
 /// Parse a Host header, keeping brackets around an IPv6 literal.
 Nullable!Authority parseHostHeader(string value)
 {
+	auto bytes = value.representation;
+	if (!bytes.all!(c => c != 0 && isASCII(c)))
+		return Nullable!Authority.init;
+
 	size_t hostEnd;
 	if (value.length > 0 && value[0] == '[')
 	{
-		auto closeBracket = value.indexOf(']');
+		auto closeBracket = bytes.countUntil(cast(ubyte) ']');
 		if (closeBracket <= 1)
 			return Nullable!Authority.init;
 		hostEnd = closeBracket + 1;
 	}
 	else
 	{
-		auto colon = value.indexOf(':');
+		auto colon = bytes.countUntil(cast(ubyte) ':');
 		hostEnd = colon < 0 ? value.length : colon;
 		if (hostEnd == 0)
 			return Nullable!Authority.init;

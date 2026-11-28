@@ -1,12 +1,13 @@
 module cydo.web.transport;
 
+import core.time : MonoTime;
 import std.conv : ConvException, to;
 import core.stdc.limits : NAME_MAX, PATH_MAX;
 import std.algorithm : any, canFind, splitter;
 import std.file : attrIsDir, attrIsFile, exists, remove;
 import std.logger : infof, warningf;
 import std.path : buildPath;
-import std.string : startsWith;
+import std.string : representation, startsWith;
 import std.typecons : Nullable;
 
 import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextTick, socketManager;
@@ -24,7 +25,8 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.runtime.launch.sandbox : runtimeDir;
 import cydo.web.auth_http : AuthGate;
-import cydo.web.request_policy : OriginRule, checkRequestPolicy;
+import cydo.web.content;
+import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
 version (unittest) import cydo.domain.storage.persistence : Persistence;
@@ -92,6 +94,22 @@ struct McpCallbacks
 
 alias RawSourceReady = void delegate(RawSourceLookupResult);
 alias LiveFileReady = void delegate(LiveFileLookupResult);
+struct ContentFileResult
+{
+	bool ok;
+	immutable(ubyte)[] bytes;
+	string reason;
+}
+
+alias ContentFileReady = void delegate(ContentFileResult);
+
+struct ContentRoutes
+{
+	string host;
+	string delegate(int tid) taskUnavailable;
+	void delegate(int tid, string root, string relative, ContentFileReady ready) lookup;
+	MonoTime delegate() clock;
+}
 
 private final class McpConnection : ConnectionAdapter
 {
@@ -137,6 +155,8 @@ class TransportAdapter
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
 	private void delegate(int tid, string path, LiveFileReady ready) liveFileLookup_;
 	private McpCallbacks mcpCallbacks_;
+	private ContentRoutes content_;
+	private ContentGrants grants_;
 
 	this(
 		string webDistDir,
@@ -145,6 +165,7 @@ class TransportAdapter
 		void delegate(int tid, string path, LiveFileReady ready) liveFileLookup,
 		McpCallbacks mcpCallbacks,
 		AuthGate auth,
+		ContentRoutes content = ContentRoutes.init,
 	)
 	{
 		webDistDir_ = webDistDir;
@@ -153,6 +174,10 @@ class TransportAdapter
 		liveFileLookup_ = liveFileLookup;
 		mcpCallbacks_ = mcpCallbacks;
 		auth_ = auth;
+		content_ = content;
+		if (content_.clock is null)
+			content_.clock = () => MonoTime.currTime;
+		auth_.onSessionsEnded = &grants_.revoke;
 	}
 
 	void startHttpServer(string sslCert, string sslKey)
@@ -230,12 +255,29 @@ class TransportAdapter
 
 	private void handleRequest(HttpRequest request, HttpServerConnection conn)
 	{
+		auto hosts = request.headers.getAll("Host");
+		auto host = hosts.length == 1 ? parseHostHeader(hosts[0]) : Nullable!Authority.init;
+		if (!host.isNull && (host.get.host == loopbackContentHost || host.get.host == content_.host))
+		{
+			handleContentRequest(request, conn);
+			return;
+		}
+
+		const preview = request.path == "/preview";
+		if (preview && (host.isNull || !validPreviewHost(host.get.host)))
+		{
+			auto response = new HttpResponseEx();
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText("Invalid preview Host"));
+			return;
+		}
+
 		auto originRule = OriginRule.none;
 		if (request.method == "GET" && request.path == webSocketResource)
 			originRule = OriginRule.matchIfPresent;
 		else if (request.method != "GET" && request.method != "HEAD")
 			originRule = OriginRule.required;
-		auto rejection = checkRequestPolicy(request.headers.getAll("Host"),
+		auto rejection = checkRequestPolicy(hosts,
 			request.headers.getAll("Origin"), originRule,
 			auth_.enabled, request.resource, request.method);
 		if (!rejection.isNull)
@@ -248,7 +290,9 @@ class TransportAdapter
 		}
 
 		auto resource = request.path.length > 1 ? request.path[1 .. $] : "";
-		if (resource.canFind('\\') || resource.splitter('/').canFind(".."))
+		auto resourceBytes = resource.representation;
+		if (resourceBytes.canFind(cast(ubyte) '\\') || resourceBytes.canFind(cast(ubyte) 0)
+			|| resourceBytes.splitter(cast(ubyte) '/').canFind("..".representation))
 		{
 			auto response = new HttpResponseEx();
 			response.setStatus(HttpStatusCode.Forbidden);
@@ -280,7 +324,7 @@ class TransportAdapter
 		const webSocket = request.path == webSocketResource;
 		const rawSource = request.path == "/api/raw-source";
 		const liveFile = request.path == "/api/live-file";
-		const staticFile = !webSocket && !rawSource && !liveFile && isStaticFile(resource);
+		const staticFile = !webSocket && !rawSource && !liveFile && !preview && isStaticFile(resource);
 		auto response = webSocket ? null : new HttpResponseEx();
 		Nullable!string session;
 		if (auth_.enabled)
@@ -316,6 +360,12 @@ class TransportAdapter
 			return;
 		}
 
+		if (preview)
+		{
+			handlePreviewRequest(request, conn, response, host.get, session);
+			return;
+		}
+
 		if (staticFile)
 			response.serveFile(resource, webDistDir_);
 		else if (resource != "index.html" && isStaticFile("index.html"))
@@ -338,7 +388,7 @@ class TransportAdapter
 
 	private bool isStaticFile(string path)
 	{
-		auto remaining = path.splitter('/');
+		auto remaining = path.representation.splitter(cast(ubyte) '/');
 		// Long route names can miss the filesystem and still resolve in the SPA.
 		if (webDistDir_.length + path.length >= PATH_MAX
 			|| remaining.any!(component => component.length == 0 || component.length > NAME_MAX))
@@ -348,7 +398,7 @@ class TransportAdapter
 		auto prefix = webDistDir_;
 		while (!remaining.empty)
 		{
-			prefix ~= remaining.front;
+			prefix ~= cast(string) remaining.front;
 			remaining.popFront();
 			auto attributes = existingPathAttributes(prefix, false);
 			if (remaining.empty)
@@ -448,9 +498,131 @@ class TransportAdapter
 		});
 	}
 
+	private static string singleHeader(HttpRequest request, string name)
+	{
+		auto values = request.headers.getAll(name);
+		return values.length == 1 ? values[0] : null;
+	}
+
+	private void handleContentRequest(HttpRequest request, HttpServerConnection conn)
+	{
+		import std.array : join;
+
+		auto response = new HttpResponseEx();
+		void notFound()
+		{
+			foreach (name, value; contentHeaders(null))
+				response.headers[name] = value;
+			response.setStatus(HttpStatusCode.NotFound);
+			conn.sendResponse(response);
+		}
+
+		auto path = request.method == "GET" ? parseContentPath(request.path) : Nullable!ContentPath.init;
+		if (path.isNull)
+		{
+			notFound();
+			return;
+		}
+		auto parsed = path.get;
+		auto type = contentType(parsed.segments[$ - 1]);
+		auto grant = grants_.lookup(parsed.token, content_.clock());
+		if (!type.mediaType.length || grant.isNull)
+		{
+			notFound();
+			return;
+		}
+
+		auto granted = grant.get;
+		conn.conn.handleReadData = null;
+		content_.lookup(granted.tid, granted.root, parsed.segments.join("/"),
+			(ContentFileResult result) {
+				if (!conn.connected)
+					return;
+				if (!result.ok)
+				{
+					infof("Content read for task %s failed: %s", granted.tid, result.reason);
+					notFound();
+					return;
+				}
+				if (grants_.use(parsed.token, content_.clock()).isNull)
+				{
+					notFound();
+					return;
+				}
+				foreach (name, value; contentHeaders(granted.mainAuthority))
+					response.headers[name] = value;
+				auto disposition = contentDisposition(type, singleHeader(request, "Sec-Fetch-Dest"));
+				if (disposition.length)
+					response.headers["Content-Disposition"] = disposition;
+				if (type.font)
+					response.headers["Access-Control-Allow-Origin"] = "*";
+				conn.sendResponse(response.serveData(Data(result.bytes), type.mediaType));
+			});
+	}
+
+	private void handlePreviewRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response,
+		Authority host, Nullable!string session)
+	{
+		import std.exception : enforce;
+		import std.path : dirName;
+		import std.utf : validate;
+
+		void reply(string authority, string html)
+		{
+			foreach (name, value; wrapperHeaders(authority))
+				response.headers[name] = value;
+			conn.sendResponse(response.serveData(html));
+		}
+
+		auto site = singleHeader(request, "Sec-Fetch-Site");
+		auto dest = singleHeader(request, "Sec-Fetch-Dest");
+		if (request.method != "GET" || (site != "same-origin" && site != "none")
+			|| (dest != "iframe" && dest != "document"))
+		{
+			response.setStatus(HttpStatusCode.Forbidden);
+			conn.sendResponse(response.serveText("Preview requires a same-origin browser navigation.\n"));
+			return;
+		}
+
+		int tid;
+		string path;
+		try
+		{
+			auto params = request.urlParameters;
+			tid = params.get("tid", "").to!int;
+			path = params.get("path", "");
+			validate(path);
+			enforce!ConvException(validPreviewPath(path) && contentType(path).document,
+				"Expected an absolute, normalized HTML or SVG path");
+		}
+		catch (Exception e)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText(e.msg));
+			return;
+		}
+
+		auto authority = contentAuthority(host, content_.host);
+		if (authority.isNull)
+		{
+			reply(null, renderWrapperDisabled(tid, path));
+			return;
+		}
+		auto reason = content_.taskUnavailable(tid);
+		if (reason.length)
+		{
+			reply(null, renderWrapperUnavailable(tid, path, reason));
+			return;
+		}
+
+		auto token = grants_.mint(ContentScope(tid, path.dirName, formatAuthority(host), session.isNull ? null : session.get),
+			content_.clock());
+		auto contentHost = formatAuthority(authority.get);
+		reply(contentHost, renderWrapper(contentHost, token, path));
+	}
+
 	private void handleLiveFileRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
 	{
-		import std.algorithm.searching : canFind;
 		import std.exception : enforce;
 		import std.path : isAbsolute;
 		int tid;
@@ -463,7 +635,7 @@ class TransportAdapter
 			enforce!ConvException(tidStr.length && path.length, "Missing tid or path");
 			tid = tidStr.to!int;
 			enforce!ConvException(isAbsolute(path), "The file path must be absolute");
-			enforce!ConvException(!path.canFind('\0'), "The file path contains a NUL character");
+			enforce!ConvException(!path.representation.canFind(cast(ubyte) 0), "The file path contains a NUL character");
 		}
 		catch (ConvException e)
 		{
@@ -1856,4 +2028,220 @@ unittest // The sessions endpoints require authentication and can revoke only an
 	assert(auth.get("/auth/status", other).status == HttpStatusCode.Unauthorized);
 	assert(auth.get("/auth/status", current).status == HttpStatusCode.NoContent);
 	assert(parseJSON(responseBody(auth.get("/auth/sessions", current))).array == sessions[0 .. 1]);
+}
+
+unittest // The content host routes only scoped files and never enters the app router.
+{
+	import core.time : minutes;
+	import std.string : indexOf;
+
+	enum mainHost = "localhost:3940";
+	enum contentHost = "cydo-content.localhost:3940";
+	enum preview = "/preview?tid=7&path=/w/a%20b/index.html";
+	enum wrapperCsp = "default-src 'none'; style-src 'unsafe-inline'; frame-src cydo-content.localhost:3940; "
+		~ "base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+	enum contentCsp = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+		~ "font-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors ";
+	enum marker = "<p>file bytes</p>";
+	enum frameStart = "src=\"//" ~ contentHost ~ "/";
+	auto socketPath = mcpTransportTestSocketPath("content");
+	if (exists(socketPath))
+		remove(socketPath);
+
+	foreach (authEnabled; [false, true])
+	{
+		auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+		auto gate = authEnabled ? auth.gate : new AuthGate(false, null, Nullable!PasswordCredential.init);
+		auto cookie = authEnabled ? sessionCookie(auth.post("/auth/login", "password=correct")) : null;
+		auto start = MonoTime.currTime;
+		auto now = start;
+		bool archived;
+		string[] lookups;
+
+		auto adapter = new TransportAdapter("", WebSocketCallbacks.init, null,
+			(int, string, LiveFileReady) { assert(0, "The app live-file lookup was called"); },
+			McpCallbacks.init, gate, ContentRoutes(
+				taskUnavailable: (int tid) => tid != 7 ? "Task not found" : archived ? "The task is archived" : null,
+				lookup: (int tid, string root, string relative, ContentFileReady ready) {
+					assert(tid == 7 && root == "/w/a b", root);
+					lookups ~= relative;
+					ready(archived ? ContentFileResult(reason: "The task is archived")
+						: ContentFileResult(true, cast(immutable(ubyte)[]) marker));
+				},
+				clock: () => now));
+
+		HttpResponse exchange(string resource, string host, string method = "GET",
+			string[string] fields = null, bool loggedIn = false, string secondHost = null)
+		{
+			adapter.startHttpServer(null, null);
+			auto server = adapter.server;
+			server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
+				cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
+			scope (exit)
+				if (exists(socketPath))
+					remove(socketPath);
+
+			auto req = new HttpRequest();
+			req.resource = resource;
+			req.method = method;
+			if (host !is null)
+				req.headers["Host"] = host;
+			if (secondHost !is null)
+				req.headers.add("Host", secondHost);
+			foreach (name, value; fields)
+				req.headers[name] = value;
+			if (loggedIn && cookie !is null)
+				req.headers["Cookie"] = cookie;
+			auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
+			HttpResponse observed;
+			client.handleResponse = (HttpResponse response, string reason) {
+				observed = response;
+				adapter.stopAuthSweep();
+				server.close();
+				assert(response !is null, reason);
+			};
+			client.request(req);
+			socketManager.loop();
+			return observed;
+		}
+
+		auto navigation = ["Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"];
+		HttpResponse wrapper(string resource, string host = mainHost)
+		{
+			return exchange(resource, host, "GET", navigation, true);
+		}
+		HttpResponse content(string resource, string destination = null)
+		{
+			return exchange(resource, contentHost, "GET",
+				destination is null ? null : ["Sec-Fetch-Dest": destination]);
+		}
+		void assertNotFound(HttpResponse response)
+		{
+			assert(response.status == HttpStatusCode.NotFound, response.status.to!string);
+			assert(responseBody(response).length == 0);
+			assert(response.headers.getAll("Set-Cookie").length == 0);
+			foreach (name, value; ["Content-Security-Policy": contentCsp ~ "'none'",
+				"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+				"X-DNS-Prefetch-Control": "off", "Cache-Control": "no-store"])
+				assert(response.headers.get(name, "") == value, name);
+		}
+		string documentToken(string html)
+		{
+			auto offset = html.indexOf(frameStart);
+			assert(offset >= 0, html);
+			auto begin = offset + frameStart.length;
+			assert(html[begin + 43 .. $].startsWith("/index.html\""), html);
+			return html[begin .. begin + 43];
+		}
+
+		if (authEnabled)
+		{
+			auto redirect = exchange(preview, mainHost, "GET", navigation);
+			assert(redirect.status == HttpStatusCode.SeeOther);
+			assert(redirect.headers.get("Location", "").startsWith("/auth/login?next=%2Fpreview%3F"));
+			// The HTTP client derives its port after the final colon.
+			foreach (badHost; ["a;script-src *", "a b", "a\"b", null, "[bad]", "a.\xFFexample", "[::1\0junk]:3940"])
+				assert(wrapper(preview, badHost).status == HttpStatusCode.BadRequest, badHost);
+			assert(exchange(preview, mainHost, "GET", navigation, true, "other.example")
+				.status == HttpStatusCode.BadRequest);
+
+			foreach (host; ["cydo.example", "[::1]:3940"])
+			{
+				auto disabled = wrapper(preview, host);
+				auto disabledBody = responseBody(disabled);
+				assert(disabled.status == HttpStatusCode.OK);
+				assert(disabledBody.canFind("CYDO_CONTENT_HOST") && disabledBody.canFind("/api/live-file?"));
+				assert(!disabledBody.canFind("<iframe"));
+				assert(!disabled.headers.get("Content-Security-Policy", "").canFind("frame-src"));
+			}
+		}
+		assert(exchange(preview, mainHost, "GET", null, true).status == HttpStatusCode.Forbidden);
+		assert(exchange(preview, mainHost, "GET", ["Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"], true)
+			.status == HttpStatusCode.Forbidden);
+		foreach (path; ["relative.html", "/w/../a.html", "/w/a.html/", "/w/a.txt", "/w//a.html", "/w/a%00.html"])
+			assert(wrapper("/preview?tid=7&path=" ~ path).status == HttpStatusCode.BadRequest, path);
+		auto unavailable = responseBody(wrapper("/preview?tid=8&path=/w/a.html"));
+		assert(unavailable.canFind("Unavailable: Task not found") && !unavailable.canFind("<iframe"));
+
+		auto page = wrapper(preview, "LOCALHOST:3940");
+		assert(page.status == HttpStatusCode.OK);
+		foreach (name, value; ["Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": wrapperCsp,
+			"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"])
+			assert(page.headers.get(name, "") == value, name);
+		auto html = responseBody(page);
+		assert(html.canFind("sandbox=\"\" referrerpolicy=\"no-referrer\" title=\"/w/a b/index.html\""), html);
+		auto token = documentToken(html);
+		assert(responseBody(wrapper(preview)) == html);
+		auto escaped = responseBody(wrapper("/preview?tid=7&path=/w/a%20b/%3C%22%26%27.html"));
+		assert(escaped.canFind("<title>&lt;&quot;&amp;&apos;.html · CyDo</title>"), escaped);
+		assert(escaped.canFind("title=\"/w/a b/&lt;&quot;&amp;&apos;.html\""), escaped);
+
+		auto prefix = "/" ~ token ~ "/";
+		auto file = prefix ~ "index.html";
+		foreach (resource; ["/", "/index.html", "/ws", "/api/live-file?tid=1&path=/x",
+			"/auth/login", "/manifest.json", "/assets/x.js"])
+			assertNotFound(content(resource));
+		assertNotFound(exchange("/ws", contentHost, "GET", [
+			"Upgrade": "websocket", "Connection": "Upgrade",
+			"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13",
+		]));
+		assertNotFound(exchange(file, contentHost, "POST"));
+		foreach (resource; [prefix, "/" ~ token, prefix ~ "/a", prefix ~ "%2e%2e/a", prefix ~ "./a",
+			prefix ~ "a%2Fb", prefix ~ "a%00", prefix ~ "%ff", prefix ~ "x.js", prefix ~ "x.xhtml",
+			prefix ~ "x.pdf", prefix ~ "file", "/unknown/a.html"])
+			assertNotFound(content(resource));
+		auto forged = (token[0] == 'A' ? "B" : "A") ~ token[1 .. $];
+		assertNotFound(content("/" ~ forged ~ "/index.html", "iframe"));
+		assertNotFound(content("/\xFF" ~ token[1 .. $] ~ "/index.html", "iframe"));
+		assertNotFound(content(prefix ~ "\xFF.png"));
+		assert(lookups.length == 0);
+
+		auto inlineDoc = content(file ~ "?ignored", "iframe");
+		assert(inlineDoc.status == HttpStatusCode.OK && responseBody(inlineDoc) == marker);
+		assert(lookups == ["index.html"]);
+		foreach (name, value; ["Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": contentCsp ~ mainHost,
+			"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+			"X-DNS-Prefetch-Control": "off", "Cache-Control": "no-store"])
+			assert(inlineDoc.headers.get(name, "") == value, name);
+		foreach (name; ["Content-Disposition", "Cross-Origin-Resource-Policy", "Set-Cookie"])
+			assert(inlineDoc.headers.getAll(name).length == 0, name);
+		foreach (dest; ["document", null])
+			assert(content(file, dest).headers.get("Content-Disposition", "") == "attachment");
+		auto svg = content(prefix ~ "a.svg", "image");
+		assert(svg.status == HttpStatusCode.OK);
+		assert(svg.headers.get("Content-Type", "") == "image/svg+xml");
+		assert(svg.headers.getAll("Content-Disposition").length == 0);
+		assert(content(prefix ~ "a.svg", "document").headers.get("Content-Disposition", "") == "attachment");
+		assert(content(prefix ~ "a.woff2", "font").headers.get("Access-Control-Allow-Origin", "") == "*");
+		foreach (asset, expectedType; ["sub/b%20c.png": "image/png", "a.css": "text/css"])
+		{
+			auto response = content(prefix ~ asset);
+			assert(response.status == HttpStatusCode.OK);
+			assert(response.headers.get("Content-Type", "") == expectedType);
+			assert(response.headers.getAll("Access-Control-Allow-Origin").length == 0);
+		}
+		assert(lookups.canFind("sub/b c.png"));
+
+		now = start + 29.minutes;
+		assert(content(file, "iframe").status == HttpStatusCode.OK);
+		now = start + 58.minutes;
+		assert(content(file, "iframe").status == HttpStatusCode.OK);
+		archived = true;
+		assertNotFound(content(file, "iframe"));
+		assert(responseBody(wrapper(preview)).canFind("Unavailable: The task is archived"));
+		archived = false;
+		now = start + 88.minutes;
+		assertNotFound(content(file, "iframe"));
+
+		if (authEnabled)
+		{
+			auto renewedFile = "/" ~ documentToken(responseBody(wrapper(preview))) ~ "/index.html";
+			assert(renewedFile != file && content(renewedFile, "iframe").status == HttpStatusCode.OK);
+			auto logout = exchange("/auth/logout", mainHost, "POST", ["Origin": "http://" ~ mainHost], true);
+			assert(logout.status == HttpStatusCode.SeeOther);
+			auto previousLookups = lookups.length;
+			assertNotFound(content(renewedFile, "iframe"));
+			assert(lookups.length == previousLookups);
+		}
+	}
 }

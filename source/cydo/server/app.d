@@ -74,7 +74,8 @@ import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
-import cydo.web.transport : LiveFileLookupResult, LiveFileLookupStatus, LiveFileReady,
+import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
+	LiveFileLookupResult, LiveFileLookupStatus, LiveFileReady,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
 	RawSourceReady, TransportAdapter, WebSocketCallbacks;
 import cydo.workflow.usage.service : ClaudeUsageService;
@@ -295,6 +296,7 @@ class App
 
 		import cydo.auth.credential : loadCredential, PasswordCredential;
 		import cydo.web.auth_http : AuthGate;
+		import cydo.web.content : parseContentHost;
 
 		if (serverEnv.legacyAuthVariablesSet)
 			fatalf("CYDO_AUTH_USER/CYDO_AUTH_PASS are no longer supported: CyDo now uses a "
@@ -303,6 +305,13 @@ class App
 		if (serverEnv.authMode !is null && serverEnv.authMode != "disabled")
 			fatalf("Invalid CYDO_AUTH value '%s'. Use CYDO_AUTH=disabled or unset CYDO_AUTH.", serverEnv.authMode);
 		authEnabled = serverEnv.authMode is null;
+		if (serverEnv.contentHost !is null)
+		{
+			if (!parseContentHost(serverEnv.contentHost))
+				fatalf("Invalid CYDO_CONTENT_HOST. Use a lowercase DNS hostname without a port.");
+			if (!authEnabled)
+				fatalf("CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled.");
+		}
 
 		auto listenAddrEnv = serverEnv.listenAddress is null ? "localhost" : serverEnv.listenAddress;
 		if (!authEnabled && serverEnv.listenSocket is null && !isLoopbackListenAddress(listenAddrEnv))
@@ -406,6 +415,7 @@ class App
 				},
 			),
 			auth,
+			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &lookupContentFile),
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			tryGetTask: &tryGetArchiveTask,
@@ -1246,25 +1256,56 @@ class App
 				recovered, scanned, sw.peek.total!"msecs");
 	}
 
+	private string unavailableShownTaskReason(int tid)
+	{
+		auto task = tid in tasks;
+		if (task is null)
+			return "Task not found";
+		if (task.status == TaskStatus.importable)
+			return "The task is importable";
+		if (task.archived || isArchiveTransitioning(tid))
+			return "The task is archived";
+		return null;
+	}
+
+	private void lookupContentFile(int tid, string root, string relative, ContentFileReady ready)
+	{
+		import cydo.workflow.show : readContentFileInSandbox;
+
+		auto reason = unavailableShownTaskReason(tid);
+		if (reason.length)
+		{
+			ready(ContentFileResult(reason: reason));
+			return;
+		}
+
+		void unavailable(Exception e)
+		{
+			ready(ContentFileResult(reason: e.msg));
+		}
+		Promise!(immutable(ubyte)[]) read;
+		try
+			read = readContentFileInSandbox(&taskSessionRunner.runInTaskSandbox, tid, root, relative);
+		catch (Exception e)
+		{
+			unavailable(e);
+			return;
+		}
+		read.then((immutable(ubyte)[] bytes) {
+			ready(ContentFileResult(true, bytes));
+		}, &unavailable).ignoreResult();
+	}
+
 	private void lookupLiveFile(int tid, string path, LiveFileReady ready)
 	{
 		import cydo.workflow.show : readShownFile, ShownFile;
 
 		alias Status = LiveFileLookupStatus;
-		auto task = tid in tasks;
-		if (task is null)
+		auto reason = unavailableShownTaskReason(tid);
+		if (reason.length)
 		{
-			ready(LiveFileLookupResult(Status.taskNotFound));
-			return;
-		}
-		if (task.status == TaskStatus.importable)
-		{
-			ready(LiveFileLookupResult(status: Status.unavailable, reason: "The task is importable"));
-			return;
-		}
-		if (task.archived || isArchiveTransitioning(tid))
-		{
-			ready(LiveFileLookupResult(status: Status.unavailable, reason: "The task is archived"));
+			ready(LiveFileLookupResult(status: tid in tasks ? Status.unavailable : Status.taskNotFound,
+				reason: reason));
 			return;
 		}
 		void unavailable(Exception e)

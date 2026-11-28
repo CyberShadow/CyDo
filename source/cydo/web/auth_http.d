@@ -42,6 +42,7 @@ final class AuthGate
 	alias Verifier = bool delegate(string, PasswordCredential);
 
 	const bool enabled;
+	void delegate(string[] sessionHashes) onSessionsEnded;
 	private SessionStore sessions;
 	private long delegate() lifetime;
 	private LoginRateLimiter limiter;
@@ -199,6 +200,8 @@ final class AuthGate
 	{
 		import std.algorithm : canFind;
 
+		if (hashes.length && onSessionsEnded)
+			onSessionsEnded(hashes);
 		foreach (ws; sockets.keys)
 			if (hashes.canFind(sockets[ws]))
 				ws.disconnect("session ended");

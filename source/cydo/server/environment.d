@@ -23,6 +23,7 @@ struct ServerEnvironment
 	string listenSocket;
 	string listenAddress;
 	string listenPort;
+	string contentHost;
 }
 
 /// Read the server-level settings from the process environment and unset
@@ -46,6 +47,7 @@ ServerEnvironment consumeServerEnvironment()
 		listenSocket: take("CYDO_LISTEN_SOCKET"),
 		listenAddress: take("CYDO_LISTEN_ADDRESS"),
 		listenPort: take("CYDO_LISTEN_PORT"),
+		contentHost: take("CYDO_CONTENT_HOST"),
 	);
 }
 
@@ -57,6 +59,7 @@ unittest
 	environment["CYDO_AUTH_PASS"] = "";
 	environment["CYDO_AUTH"] = "disabled";
 	environment["CYDO_LISTEN_PORT"] = "4000";
+	environment["CYDO_CONTENT_HOST"] = "content.example.net";
 	environment.remove("CYDO_TLS_CERT");
 	environment.remove("CYDO_TLS_KEY");
 	environment.remove("CYDO_LISTEN_SOCKET");
@@ -66,13 +69,14 @@ unittest
 	assert(serverEnv.legacyAuthVariablesSet);
 	assert(serverEnv.authMode == "disabled");
 	assert(serverEnv.listenPort == "4000");
+	assert(serverEnv.contentHost == "content.example.net");
 	assert(serverEnv.tlsCert is null);
 	assert(serverEnv.tlsKey is null);
 	assert(serverEnv.listenSocket is null);
 	assert(serverEnv.listenAddress is null);
 
 	// Nothing consumed remains visible to the backend or to its children.
-	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_AUTH", "CYDO_LISTEN_PORT"])
+	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_AUTH", "CYDO_LISTEN_PORT", "CYDO_CONTENT_HOST"])
 	{
 		assert(name !in environment, name);
 		assert(execute(["sh", "-c", "printf %s \"${" ~ name ~ "+set}\""]).output == "", name);

@@ -277,3 +277,10 @@ unittest
 	auto rootFailure = collectException(readContentFileInSandbox(run, 1, "relative", "file"));
 	assert(rootFailure !is null && rootFailure.msg == "The content root must be absolute");
 }
+
+unittest // Only the passive allow-list is served from the main host.
+{
+	foreach (path; ["a.html", "a.htm", "a.svg", "a.xhtml", "a.xml"])
+		assert(classifyShownFile(path, cast(immutable(ubyte)[]) "<doc/>").mediaType
+			== "text/plain; charset=utf-8", path);
+}

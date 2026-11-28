@@ -90,7 +90,7 @@ private string[string] startupEnvironment()
 {
 	auto env = environment.toAA();
 	foreach (name; ["CYDO_AUTH", "CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_LISTEN_SOCKET",
-		"CYDO_LISTEN_ADDRESS", "CYDO_LISTEN_PORT", "CYDO_TLS_CERT", "CYDO_TLS_KEY"])
+		"CYDO_LISTEN_ADDRESS", "CYDO_LISTEN_PORT", "CYDO_TLS_CERT", "CYDO_TLS_KEY", "CYDO_CONTENT_HOST"])
 		env.remove(name);
 	return env;
 }
@@ -165,6 +165,31 @@ unittest // The server refuses unauthenticated non-loopback TCP binds before ope
 			assert(!exists(buildPath(root, "data-home", "cydo", "cydo.db")), result.output);
 		});
 	}
+}
+
+unittest
+{
+	withInitCliFixture("cydo-main-content-host", (string root)
+	{
+		auto env = startupEnvironment();
+		foreach (host; ["content.example:443", "content.\xFFexample"])
+		{
+			env["CYDO_CONTENT_HOST"] = host;
+			auto invalid = runCydoServer(env);
+			assert(invalid.status != 0 && invalid.status != 124, invalid.output);
+			assert(invalid.output.canFind("Invalid CYDO_CONTENT_HOST. Use a lowercase DNS hostname without a port."),
+				invalid.output);
+			assert(!exists(buildPath(root, "data-home", "cydo", "cydo.db")), invalid.output);
+		}
+
+		env["CYDO_AUTH"] = "disabled";
+		env["CYDO_CONTENT_HOST"] = "content.example";
+		auto unauthenticated = runCydoServer(env);
+		assert(unauthenticated.status != 0 && unauthenticated.status != 124, unauthenticated.output);
+		assert(unauthenticated.output.canFind("CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled"),
+			unauthenticated.output);
+		assert(!exists(buildPath(root, "data-home", "cydo", "cydo.db")), unauthenticated.output);
+	});
 }
 
 private void assertServerRejectsConfig(string diagnostic)
