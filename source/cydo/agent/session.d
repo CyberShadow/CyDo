@@ -1,9 +1,11 @@
 module cydo.agent.session;
 
 import core.time : Duration;
+import std.typecons : Nullable;
 
 import ae.utils.promise : Promise;
 
+import cydo.agent.process : ExecFailure;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 
 /// The earliest submission boundary a concrete agent driver can prove.
@@ -109,6 +111,9 @@ interface AgentSession
 
 	/// Startup failure message, available when the session exits.
 	@property string startupFailure();
+
+	/// Exec failure, available when the session exits.
+	@property Nullable!ExecFailure execFailure();
 
 	/// Callback: called when the agent process exits.
 	@property void onExit(void delegate(int status) dg);

@@ -24,7 +24,7 @@ import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseClaudeUsageReport;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
-import cydo.agent.process : AgentProcess, FramingMode;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork, MessageSource;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -116,7 +116,7 @@ class ClaudeCodeAgent : Agent
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 		auto profile = launch.nativeHistoryProfile;
-		return new ClaudeCodeSession(claudeBin, resumeSessionId, launch.cmdPrefix,
+		return new ClaudeCodeSession(claudeBin, resumeSessionId, launch.wrapperPrefix,
 			lastMcpConfigPath_, config,
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
@@ -1667,7 +1667,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	private string agentName_;
 
 	private static string[] buildSessionArgs(string executablePath, string resumeSessionId,
-		string[] cmdPrefix, string mcpConfigPath, SessionConfig config)
+		string mcpConfigPath, SessionConfig config)
 	{
 		string[] claudeArgs = [
 			executablePath.length > 0 ? executablePath : "claude",
@@ -1739,14 +1739,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			config.allowScheduledWakeups);
 		claudeArgs ~= ["--disallowedTools", disallowed.join(",")];
 
-		// When sandboxed, cmdPrefix handles workDir via --chdir (bwrap) or -C (env)
-		string[] args;
-		if (cmdPrefix !is null)
-			args = cmdPrefix ~ claudeArgs;
-		else
-			args = claudeArgs;
-
-		return args;
+		return claudeArgs;
 	}
 
 	unittest
@@ -1754,7 +1747,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		import std.algorithm : canFind, countUntil;
 
 		SessionConfig config; // .init: no model, no effort, no cmdPrefix
-		auto args = buildSessionArgs("claude", null, null, null, config);
+		auto args = buildSessionArgs("claude", null, null, config);
 		assert(args.canFind("--session-mirror"));
 		assert(!args.canFind("--model"));
 		assert(!args.canFind("--effort"));
@@ -1762,15 +1755,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		auto withBoth = config;
 		withBoth.model = "opus";
 		withBoth.effort = "xhigh";
-		auto bothArgs = buildSessionArgs("claude", null, null, null, withBoth);
+		auto bothArgs = buildSessionArgs("claude", null, null, withBoth);
 		auto modelIdx = bothArgs.countUntil("--model");
 		assert(modelIdx >= 0 && bothArgs[modelIdx + 1] == "opus");
 		auto effortIdx = bothArgs.countUntil("--effort");
 		assert(effortIdx >= 0 && bothArgs[effortIdx + 1] == "xhigh");
 
-		// pinning the Step 1 extraction's ordering: cmdPrefix comes first
-		auto withPrefix = buildSessionArgs("claude", null, ["prefix"], null, config);
-		assert(withPrefix[0] == "prefix");
+		assert(args[0] == "claude");
 	}
 
 	unittest
@@ -1788,15 +1779,15 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		SessionConfig config;
 		config.tasksDir = buildPath(root, "project", ".cydo", "tasks");
-		auto args = buildSessionArgs("claude", null, null, null, config);
+		auto args = buildSessionArgs("claude", null, null, config);
 		assert(args.canFind(["--add-dir", config.tasksDir]));
 		assert(args.canFind(["--add-dir", physical]));
 
-		assert(!buildSessionArgs("claude", null, null, null, SessionConfig.init)
+		assert(!buildSessionArgs("claude", null, null, SessionConfig.init)
 			.canFind("--add-dir"));
 	}
 
-	this(string executablePath, string resumeSessionId = null, string[] cmdPrefix = null,
+	this(string executablePath, string resumeSessionId = null, string[] wrapperPrefix = null,
 		string mcpConfigPath = null, SessionConfig config = SessionConfig.init,
 		void delegate(string sessionId, string cwd) historyPathRegistrar = null)
 	{
@@ -1805,9 +1796,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		historyPathRegistrar_ = historyPathRegistrar;
 		resumeSessionId_ = resumeSessionId;
 
-		auto args = buildSessionArgs(executablePath, resumeSessionId, cmdPrefix,
-			mcpConfigPath, config);
-		process = new AgentProcess(args, logName: "claude");
+		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
+		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args), logName: "claude");
 
 		process.onStdoutLine = (string line) {
 			translateLiveLine(line);
@@ -2021,6 +2011,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private string startupFailure_;
 	@property string startupFailure() { return startupFailure_; }
+	@property Nullable!ExecFailure execFailure() { return process.execFailure; }
 
 	@property void onStderr(void delegate(string line) dg)
 	{
@@ -3962,7 +3953,7 @@ unittest
 	scope(exit) rmdirRecurse(root);
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
-		cmdPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
 	scope(exit) stopAndAwaitExit(session);
 	auto initializeId = pendingUsageTestRequestId(session);
 	auto usage = session.requestUsage();
@@ -4052,7 +4043,7 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 
-	auto session = new ClaudeCodeSession("cat", cmdPrefix: ["sh", "-c", "exec cat >/dev/null"]);
+	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
 	scope(exit) stopAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
@@ -4079,7 +4070,7 @@ unittest
 	scope(exit) rmdirRecurse(root);
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
-		cmdPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
 	scope(exit) stopAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
@@ -4136,7 +4127,7 @@ unittest
 	scope(exit) rmdirRecurse(root);
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
-		cmdPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
 	scope(exit) session.stop();
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
@@ -8244,4 +8235,23 @@ unittest
 			mismatches ~= queueType ~ ": parent-linked enqueue must extract as enqueue-3";
 	}
 	assert(mismatches.length == 0, mismatches.join("\n"));
+}
+
+version (linux) unittest
+{
+	import core.stdc.errno : ENOENT;
+	import ae.net.asockets : socketManager;
+
+	enum executable = "/nonexistent/claude";
+	AgentSession session = new ClaudeCodeSession(executable, wrapperPrefix: []);
+	int[] exits;
+	Nullable!ExecFailure failureAtExit;
+	session.onExit = (int status) {
+		exits ~= status;
+		failureAtExit = session.execFailure;
+	};
+	socketManager.loop();
+
+	assert(exits == [127]);
+	assert(!failureAtExit.isNull && failureAtExit.get == ExecFailure(executable, ENOENT));
 }

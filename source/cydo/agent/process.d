@@ -1,13 +1,14 @@
 module cydo.agent.process;
 
 import core.sys.posix.signal : SIGINT, SIGKILL, SIGTERM;
-import core.sys.posix.unistd : dup;
+import core.sys.posix.unistd : close, dup;
 import core.time : Duration, seconds;
 
 import std.exception : enforce;
 import std.logger : tracef, warningf;
 import std.process : Pid, Pipe, Redirect, Config, spawnProcess, pipe, kill;
 import std.stdio : File;
+import std.typecons : Nullable;
 
 import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType,
     disconnectable, Duplex, FileConnection, IConnection, LineBufferedAdapter,
@@ -21,6 +22,26 @@ import ae.utils.promise : Promise;
 
 import ae.net.jsonrpc.codec : JsonRpcCodec;
 import ae.net.jsonrpc.contentlength : ContentLengthAdapter;
+
+/// A command launched through wrappers and sandbox-init.
+struct SandboxInitLaunch
+{
+	string[] wrapper;
+	string[] command;
+}
+
+/// The command executable as requested, and the errno reported by sandbox-init.
+struct ExecFailure
+{
+	string executable;
+	int errorNumber;
+}
+
+version (linux)
+{
+	private extern (C) int pipe2(ref int[2], int) nothrow @nogc;
+	private extern (C) long syscall(long, ...) nothrow @nogc;
+}
 
 /// Selects the framing mode for stdout of an AgentProcess.
 enum FramingMode { ndjson, contentLength, raw }
@@ -202,6 +223,8 @@ class AgentProcess
 	private TimerTask killForcedTimer;
 	private TimerTask killStdoutDrainTimer;
 	private bool waitForPipeDrain;
+	private bool execStatusSettled = true;
+	private Nullable!ExecFailure execFailure_;
 
 	void delegate(string line) onStdoutLine;
 	void delegate(string line) onStderrLine;
@@ -227,6 +250,52 @@ class AgentProcess
 		bool waitForPipeDrain = true, ProcessResourceLimits resourceLimits = ProcessResourceLimits.init,
 		bool independentPipes = false)
 	{
+		initialize(args, Config.none, env, workDir, noStdin, mode, logName, waitForPipeDrain,
+			resourceLimits, independentPipes);
+	}
+
+	this(SandboxInitLaunch launch, string[string] env = null, string workDir = null,
+		bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
+		bool waitForPipeDrain = true, ProcessResourceLimits resourceLimits = ProcessResourceLimits.init,
+		bool independentPipes = false)
+	{
+		version (linux)
+		{
+			import core.sys.linux.fcntl : O_CLOEXEC;
+			import core.sys.posix.fcntl : F_SETFD, fcntl;
+			import std.exception : errnoEnforce;
+			import cydo.runtime.launch.sandbox_renderer : sandboxInitArgs;
+
+			int[2] fds;
+			errnoEnforce(pipe2(fds, O_CLOEXEC) == 0, "Create exec status pipe");
+			auto writer = fds[1];
+			scope (exit) close(writer);
+			scope (failure) close(fds[0]);
+
+			enum SYS_close_range = 436;
+			enum CLOSE_RANGE_CLOEXEC = 4;
+			auto config = Config.inheritFDs;
+			config.preExecDelegate = delegate() nothrow @nogc @trusted {
+				return syscall(SYS_close_range, 3u, uint.max, CLOSE_RANGE_CLOEXEC) == 0
+					&& fcntl(writer, F_SETFD, 0) == 0;
+			};
+			auto args = launch.wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
+			initialize(args, config, env, workDir, noStdin, mode, logName, waitForPipeDrain,
+				resourceLimits, independentPipes, fds[0], launch.command[0]);
+		}
+		else
+		{
+			// A native Windows port could report CreateProcess's ERROR_FILE_NOT_FOUND.
+			initialize(launch.wrapper ~ launch.command, Config.none, env, workDir, noStdin,
+				mode, logName, waitForPipeDrain, resourceLimits, independentPipes);
+		}
+	}
+
+	private void initialize(string[] args, Config config, string[string] env, string workDir,
+		bool noStdin, FramingMode mode, string logName, bool waitForPipeDrain,
+		ProcessResourceLimits resourceLimits, bool independentPipes,
+		int execStatusFd = -1, string executable = null)
+	{
 		enforce(!(noStdin && independentPipes), "Independent pipes require stdin");
 		this.independentPipes = independentPipes;
 		this.waitForPipeDrain = waitForPipeDrain;
@@ -238,10 +307,11 @@ class AgentProcess
 
 		tracef("Spawning agent process: %s", args);
 		tracef("Environment: %s", env);
-		auto config = Config.none;
 		version (Posix)
 		{
 			if (resourceLimits != ProcessResourceLimits.init)
+			{
+				auto preExec = config.preExecDelegate;
 				config.preExecDelegate = delegate() nothrow @nogc @trusted {
 					import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
 						rlimit, setrlimit;
@@ -254,10 +324,12 @@ class AgentProcess
 						return setrlimit(resource, &limit) == 0;
 					}
 
-					return apply(RLIMIT_AS, resourceLimits.addressSpace)
+					return (preExec is null || preExec())
+						&& apply(RLIMIT_AS, resourceLimits.addressSpace)
 						&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
 						&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
 				};
+			}
 		}
 		pid = spawnProcess(
 			args,
@@ -361,6 +433,9 @@ class AgentProcess
 			tryFireExit();
 		};
 
+		if (execStatusFd >= 0)
+			readExecStatus(execStatusFd, executable);
+
 		// Async process exit notification via SIGCHLD.
 		// The process may have exited but stdout pipe data can still be
 		// buffered in the kernel.  Defer onExit until both the process
@@ -370,6 +445,34 @@ class AgentProcess
 			exitStatus = status;
 			tryFireExit();
 		});
+	}
+
+	private void readExecStatus(int fd, string executable)
+	{
+		execStatusSettled = false;
+		int errorNumber;
+		size_t received;
+		auto connection = new FileConnection(fd);
+		connection.handleReadData = (Data data) {
+			auto bytes = data.toGC();
+			enforce(bytes.length <= int.sizeof - received, "Invalid exec status size");
+			errorNumber.asBytes[received .. received + bytes.length] = bytes[];
+			received += bytes.length;
+		};
+		connection.handleDisconnect = (string, DisconnectType) {
+			enforce(received == 0 || received == int.sizeof, "Invalid exec status size");
+			if (received != 0)
+				execFailure_ = ExecFailure(executable, errorNumber);
+			execStatusSettled = true;
+			tryFireExit();
+		};
+	}
+
+	/// Available in and after the exit callback.
+	@property Nullable!ExecFailure execFailure()
+	{
+		enforce(exitFired, "Exec failure is only available after exit");
+		return execFailure_;
 	}
 
 	/// Run a line handler, keeping any fault out of the socket event loop.
@@ -386,7 +489,7 @@ class AgentProcess
 	{
 		import core.time : msecs;
 
-		if (exitFired)
+		if (exitFired || !execStatusSettled)
 			return;
 		if (exited && (!waitForPipeDrain || (stdoutEOF && stderrEOF)))
 			fireExit();
@@ -698,4 +801,111 @@ unittest
 	assert(disconnects == 1);
 	assert(statuses == [42]);
 	assert(!exists(marker));
+}
+
+version (linux)
+{
+	version (unittest) private void checkSandboxInitExit(string[] command, int expectedStatus,
+		Nullable!ExecFailure expectedFailure)
+	{
+		import std.exception : assertThrown;
+
+		auto connectionCount = socketManager.size();
+		auto child = new AgentProcess(SandboxInitLaunch([], command), waitForPipeDrain: false);
+		assertThrown!Exception(child.execFailure);
+
+		int[] statuses;
+		Nullable!ExecFailure failureAtExit;
+		child.onExit = (int status) {
+			statuses ~= status;
+			failureAtExit = child.execFailure;
+		};
+		socketManager.loop();
+
+		assert(statuses == [expectedStatus], "Expected exactly one exit callback");
+		assert(failureAtExit == expectedFailure);
+		assert(child.execFailure == expectedFailure);
+		assert(socketManager.size() == connectionCount, "Agent launch leaked a connection");
+	}
+
+	unittest
+	{
+		import core.stdc.errno : ENOENT;
+
+		enum executable = "/nonexistent/cydo-agent";
+		checkSandboxInitExit([executable], 127, Nullable!ExecFailure(ExecFailure(executable, ENOENT)));
+	}
+
+	unittest
+	{
+		import core.stdc.errno : EACCES;
+		import core.sys.posix.stdlib : mkstemp;
+		import std.exception : errnoEnforce;
+		import std.file : remove, tempDir;
+		import std.path : buildPath;
+
+		// mkstemp creates the file without execute permissions.
+		char[] template_;
+		template_ ~= buildPath(tempDir(), "cydo-noexec-XXXXXX");
+		template_ ~= '\0';
+		auto fd = mkstemp(template_.ptr);
+		errnoEnforce(fd >= 0, "Create non-executable agent fixture");
+		auto executable = template_[0 .. $ - 1].idup;
+		scope (exit) remove(executable);
+		close(fd);
+
+		checkSandboxInitExit([executable], 127, Nullable!ExecFailure(ExecFailure(executable, EACCES)));
+	}
+
+	unittest
+	{
+		checkSandboxInitExit(["/bin/sh", "-c", "exit 0"], 0, Nullable!ExecFailure.init);
+	}
+
+	unittest
+	{
+		checkSandboxInitExit(["/bin/sh", "-c", "exit 127"], 127, Nullable!ExecFailure.init);
+	}
+
+	unittest
+	{
+		import core.sys.posix.unistd : hostPipe = pipe;
+		import std.algorithm : sort;
+		import std.conv : to;
+		import std.exception : errnoEnforce;
+		import std.file : dirEntries, SpanMode;
+		import std.path : baseName;
+
+		int[2] unrelated;
+		errnoEnforce(hostPipe(unrelated) == 0, "Create unrelated inheritable pipe");
+		scope (exit)
+		{
+			close(unrelated[0]);
+			close(unrelated[1]);
+		}
+
+		// Stay alive with the descriptors intact until the parent inspects them.
+		auto connectionCount = socketManager.size();
+		auto child = new AgentProcess(SandboxInitLaunch([],
+			["/bin/sh", "-c", `echo "$$"; read -r release`]));
+		child.killAfterTimeout(5.seconds);
+		auto pid = child.processId.processID.to!string;
+		string[] reportedPids;
+		string[] descriptors;
+		child.onStdoutLine = (string line) {
+			scope (exit) child.sendMessage("release");
+			reportedPids ~= line;
+			foreach (entry; dirEntries("/proc/" ~ pid ~ "/fd", SpanMode.shallow))
+				descriptors ~= entry.name.baseName;
+		};
+		int[] statuses;
+		child.onExit = (int status) { statuses ~= status; };
+		socketManager.loop();
+
+		assert(statuses == [0]);
+		assert(reportedPids == [pid], "sandbox-init must exec in place");
+		sort(descriptors);
+		assert(descriptors == ["0", "1", "2"], "The agent inherited extra file descriptors");
+		assert(socketManager.size() == connectionCount, "Agent launch leaked a connection");
+	}
 }

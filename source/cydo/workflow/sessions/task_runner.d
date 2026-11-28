@@ -14,7 +14,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, SessionConfig;
-import cydo.agent.process : AgentProcess, FramingMode;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource;
@@ -3767,6 +3767,7 @@ version (unittest) private class YieldGateTestSession : AgentSession
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
 	@property string startupFailure() { return null; }
+	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 	@property void onStderr(void delegate(string) callback) {}
 	@property void onExit(void delegate(int) callback) { exitCallback = callback; }
 	@property void onToolCallsAbandoned(void delegate() dg) {}
@@ -4666,7 +4667,9 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 	void killAfterTimeout(Duration timeout) {}
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
+	Nullable!ExecFailure execFailureAtExit;
 	@property string startupFailure() { return failureAtExit; }
+	@property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
 	@property void onStderr(void delegate(string) callback) {}
 	@property void onExit(void delegate(int) callback) { exit = callback; }
 	@property void onToolCallsAbandoned(void delegate() callback) {}

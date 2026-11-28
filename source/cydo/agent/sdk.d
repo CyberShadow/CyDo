@@ -1,5 +1,6 @@
 module cydo.agent.sdk;
 
+import std.typecons : Nullable;
 import std.exception : enforce;
 
 import ae.net.asockets : DisconnectType, socketManager;
@@ -13,7 +14,8 @@ import ae.utils.serialization.store : SerializedObject;
 private alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.process : AgentProcess, AgentRpcCodec, FramingMode, ReadinessQueue, RpcRetirement, scheduleOwnerExit;
+import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ReadinessQueue,
+	RpcRetirement, SandboxInitLaunch, scheduleOwnerExit;
 
 // ---------------------------------------------------------------------------
 // Param/result structs for SDK server-initiated methods.
@@ -127,8 +129,7 @@ package(cydo.agent) interface SdkSessionHandler
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params);
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params);
 	void handleStderr(string line);
-	void handleStartupFailure(Exception error);
-	void handleExit(int status);
+	void handleServerExit(int status, Exception startupError);
 }
 
 // ---------------------------------------------------------------------------
@@ -212,9 +213,9 @@ class SdkProcess
 
 	version (unittest) private bool exitOnRetireForTest;
 
-	this(string[] args, string[string] env, string workDir, string logName)
+	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName)
 	{
-		process = new AgentProcess(args, env, workDir, false, FramingMode.contentLength, logName: logName);
+		process = new AgentProcess(launch, env, workDir, false, FramingMode.contentLength, logName: logName);
 
 		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
 		auto router = new SdkServerRouter(this);
@@ -255,6 +256,14 @@ class SdkProcess
 			state_ = State.ready;
 			readiness_.open();
 		}
+	}
+
+	@property Nullable!ExecFailure execFailure()
+	{
+		version (unittest)
+			if (process is null)
+				return Nullable!ExecFailure.init;
+		return process.execFailure;
 	}
 
 	@property State state() { return state_; }
@@ -308,10 +317,7 @@ class SdkProcess
 		state_ = State.dead;
 		readiness_.close(startupError_ is null ? new Exception("Copilot SDK exited") : startupError_);
 		foreach (session; sessions.values)
-			if (startupError_ !is null)
-				session.handleStartupFailure(startupError_);
-			else
-				session.handleExit(retirement_ == Retirement.shutdown ? 1 : status);
+			session.handleServerExit(retirement_ == Retirement.shutdown ? 1 : status, startupError_);
 	}
 
 	/// Send a JSON-RPC request, returning a promise for the response.
@@ -416,8 +422,13 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest) { assert(false); }
 	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest) { assert(false); }
 	void handleStderr(string line) { assert(false, line); }
-	void handleStartupFailure(Exception error) { startupErrors ~= error.msg; }
-	void handleExit(int status) { exits ~= status; }
+	void handleServerExit(int status, Exception startupError)
+	{
+		if (startupError is null)
+			exits ~= status;
+		else
+			startupErrors ~= startupError.msg;
+	}
 }
 
 unittest
@@ -437,8 +448,8 @@ unittest
 			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":1}}'
 			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 SH" : "exec 1>&-\n";
-		auto server = new SdkProcess(["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
-			~ action ~ rpcChildSurvivalProbe, "test", marker], null, null, "test-sdk");
+		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
+			~ action ~ rpcChildSurvivalProbe, "test", marker]), null, null, "test-sdk");
 		auto route = new TestSdkExitHandler;
 		server.registerSession("starting", route);
 		string[] errors;

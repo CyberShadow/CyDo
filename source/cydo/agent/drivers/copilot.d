@@ -21,6 +21,7 @@ version (unittest) import ae.sys.data : Data;
 version (unittest) import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode,
 	JsonRpcRequest;
 
+import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
 	SdkPermissionRequest, SdkPermissionResult,
 	SdkToolCallRequest, SdkToolCallResult, SdkToolResult,
@@ -208,17 +209,11 @@ class CopilotAgent : Agent
 		if (mcpConfigPath !is null)
 			copilotArgs ~= ["--additional-mcp-config", "@" ~ mcpConfigPath];
 
-		string[] args;
-		if (launch.cmdPrefix !is null)
-			args = launch.cmdPrefix ~ copilotArgs;
-		else
-			args = copilotArgs;
-
 		// Session ID is client-generated for new sessions; for resume use the resume ID.
 		import std.uuid : randomUUID;
 		auto sessionId = resumeSessionId.length > 0 ? resumeSessionId : randomUUID().toString();
 
-		auto server = new SdkProcess(args, null, null, "copilot");
+		auto server = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs), null, null, "copilot");
 		sharedSdkServer_ = server;
 		sharedWorkDir_ = workDir;
 		return attachSession(server, tid, sessionId, resumeSessionId, model,
@@ -866,10 +861,9 @@ class CopilotAgent : Agent
 				? launch.executablePath
 				: executableName(launch.sandbox.env);
 			string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
-			string[] args = launch.cmdPrefix !is null ? launch.cmdPrefix ~ copilotArgs : copilotArgs;
 			SdkProcess srv;
 			try
-				srv = new SdkProcess(args, null, null, "copilot");
+				srv = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs), null, null, "copilot");
 			catch (Exception e)
 				return session.handleStartupFailure(e);
 
@@ -1212,6 +1206,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private SessionOutput output_;
 	package void delegate(string line) stderrHandler_;
 	private void delegate(int status) exitHandler_;
+	private Nullable!ExecFailure execFailure_;
 	private void delegate() toolCallsAbandonedHandler_;
 
 	this(SdkProcess server, int tid, string sessionId, string model, string workDir,
@@ -1525,6 +1520,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property string startupFailure() { return startupFailure_; }
+	@property Nullable!ExecFailure execFailure() { return execFailure_; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
@@ -1844,6 +1840,15 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		recordStartupFailure(error);
 		handleExit(1);
 		server.shutdown();
+	}
+
+	void handleServerExit(int status, Exception startupError)
+	{
+		if (exitHandler_ !is null)
+			execFailure_ = server.execFailure;
+		if (startupError !is null)
+			recordStartupFailure(startupError);
+		handleExit(startupError is null ? status : 1);
 	}
 
 	void handleExit(int status)
@@ -2316,8 +2321,10 @@ private final class OneShotCopilotSession : SdkSessionHandler
 
 	void handleStartupFailure(Exception error) { settle(error); }
 
-	void handleExit(int status)
+	void handleServerExit(int status, Exception startupError)
 	{
+		if (startupError !is null)
+			return handleStartupFailure(startupError);
 		settle(requestError_ is null
 			? new Exception("completeOneShot: process exited with status " ~ to!string(status))
 			: requestError_);
@@ -4529,9 +4536,10 @@ unittest
 	sdk.onReady({ ++ready; }, (Exception) { ++failed; });
 	respondToTestSdkPing(connection, ping);
 	drainNextTicks();
+	socketManager.loop();
 
 	assert(rejected == 1 && ready == 1 && failed == 0 && sdk.state == SdkProcess.State.ready,
-		"queued one-shot spawn failure must settle without failing the shared SDK");
+		"queued one-shot launch failure must settle without failing the shared SDK");
 	assert(waiterErrors == ["readiness action failed"]);
 }
 
@@ -4738,4 +4746,50 @@ unittest // An open session sends the follow-up after delivering the held result
 	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
 	auto followUp = test.connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(followUp.params.toJson()).prompt == "B");
+}
+
+version (linux) unittest
+{
+	import core.stdc.errno : ENOENT;
+
+	enum executable = "/nonexistent/copilot";
+	enum sessionId = "missing-executable";
+	auto server = new SdkProcess(SandboxInitLaunch([], [executable]), null, null, "copilot");
+	auto session = new CopilotSession(server, 1, sessionId, "model", "/work");
+	server.registerSession(sessionId, session);
+	AgentSession agentSession = session;
+	int exits;
+	Nullable!ExecFailure failureAtExit;
+	agentSession.onExit = (int) {
+		++exits;
+		failureAtExit = agentSession.execFailure;
+	};
+	socketManager.loop();
+
+	assert(exits == 1);
+	assert(!failureAtExit.isNull && failureAtExit.get == ExecFailure(executable, ENOENT));
+}
+
+version (linux) unittest
+{
+	enum sessionId = "local-startup-failure";
+	auto server = new SdkProcess(SandboxInitLaunch([], ["/bin/cat"]), null, null, "copilot");
+	auto failing = new CopilotSession(server, 1, sessionId, "model", "/work");
+	server.registerSession(sessionId, failing);
+
+	AgentSession session = failing;
+	int[] exits;
+	session.onExit = (int status) {
+		exits ~= status;
+		assert(!server.dead);
+		assert(session.execFailure.isNull);
+	};
+	scope (exit)
+	{
+		server.shutdown();
+		socketManager.loop();
+	}
+	server.unregisterSession(sessionId);
+	failing.handleStartupFailure(new Exception("session setup failed"));
+	assert(exits == [1]);
 }

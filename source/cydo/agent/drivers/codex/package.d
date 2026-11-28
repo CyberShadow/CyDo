@@ -30,7 +30,7 @@ import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHist
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, OneShotHandle, RewindResult, SessionConfig,
 	SessionMeta;
-import cydo.agent.process : AgentProcess, FramingMode;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 import cydo.agent.drivers.codex.history : readThreadHistory;
 public import cydo.agent.drivers.codex.process : AppServerProcess;
@@ -533,14 +533,8 @@ class CodexAgent : DriverServedHistoryAgent
 		// sending goal snapshots (thread/goal/cleared) on resume.
 		string[] codexArgs = [codexBin, "-c", "features.goals=false",
 			"app-server", "--listen", "stdio://"];
-		string[] args;
-		if (launch.cmdPrefix !is null)
-			args = launch.cmdPrefix ~ codexArgs;
-		else
-			args = codexArgs;
-
 		auto codexHome = launch.nativeHistoryProfile.root;
-		auto server = new AppServerProcess(args);
+		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs));
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -2129,6 +2123,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private SessionOutput output_;
 	package void delegate(string line) stderrHandler_;
 	private void delegate(int status) exitHandler_;
+	private Nullable!ExecFailure execFailure_;
 	private void delegate() toolCallsAbandonedHandler_;
 	private void delegate() revertAvailabilityChangedHandler_;
 
@@ -2708,6 +2703,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		abandonPendingCorrection();
 		if (!alive_)
 			return;
+		execFailure_ = server.execFailure;
 		auto wasAvailable = canRevertThread;
 		alive_ = false;
 		notifyRevertAvailability(wasAvailable);
@@ -2862,6 +2858,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (routeReady_ && routeReadyHandler_)
 			routeReadyHandler_();
 	}
+
+	@property Nullable!ExecFailure execFailure() { return execFailure_; }
 
 	@property string startupFailure()
 	{
@@ -3656,7 +3654,7 @@ unittest
 
 		this()
 		{
-			super(new AppServerProcess([]), 1, SessionConfig.init, "SYSTEM");
+			super(new AppServerProcess(SandboxInitLaunch.init), 1, SessionConfig.init, "SYSTEM");
 		}
 
 		override protected Promise!JsonRpcResponse sendCodexRequest(string method,
@@ -6377,8 +6375,8 @@ unittest
 			return ++startup.spawnAttempts == 1 ? startup.connection : replacementConnection;
 		};
 		scope (exit) AppServerProcess.spawnForTest = null;
-		auto first = new AppServerProcess([startup.workingExecutable]);
-		auto replacement = new AppServerProcess([startup.workingExecutable]);
+		auto first = new AppServerProcess(SandboxInitLaunch(null, [startup.workingExecutable]));
+		auto replacement = new AppServerProcess(SandboxInitLaunch(null, [startup.workingExecutable]));
 		auto request = startup.agent.queueAppServerStartup(startup.profile.root, first);
 		startup.connection.takeRequest("initialize");
 		if (retiring)
@@ -6615,4 +6613,51 @@ unittest // A completed turn delivers its result before the follow-up starts a n
 	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
 	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
 	test.connection.takeRequest!TurnStartParams("turn/start", "B");
+}
+
+version (linux) unittest
+{
+	import core.stdc.errno : ENOENT;
+
+	enum executable = "/nonexistent/codex";
+	auto server = new AppServerProcess(SandboxInitLaunch([], [executable]));
+	auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+	server.registerSessionByTid(1, session.asRouteTarget());
+	AgentSession agentSession = session;
+	int exits;
+	Nullable!ExecFailure failureAtExit;
+	agentSession.onExit = (int) {
+		++exits;
+		failureAtExit = agentSession.execFailure;
+	};
+	server.startProcess(null);
+	socketManager.loop();
+
+	assert(exits == 1);
+	assert(!failureAtExit.isNull && failureAtExit.get == ExecFailure(executable, ENOENT));
+}
+
+version (linux) unittest
+{
+	auto server = new AppServerProcess(SandboxInitLaunch([], ["/bin/cat"]));
+	auto closing = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+	auto remaining = new CodexSession(server, 2, SessionConfig.init, "SYSTEM");
+	server.registerSessionByTid(1, closing.asRouteTarget());
+	server.registerSessionByTid(2, remaining.asRouteTarget());
+	server.startProcess(null);
+
+	AgentSession session = closing;
+	int[] exits;
+	session.onExit = (int status) {
+		exits ~= status;
+		assert(!server.dead);
+		assert(session.execFailure.isNull);
+	};
+	scope (exit)
+	{
+		server.shutdown();
+		socketManager.loop();
+	}
+	session.closeStdin();
+	assert(exits == [0]);
 }

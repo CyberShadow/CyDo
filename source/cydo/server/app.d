@@ -89,6 +89,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
 	TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText;
+import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SubmissionHistoryCancelled;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
@@ -5013,6 +5014,7 @@ version (unittest) private final class GatedSubmissionSession : AgentSession
 	}
 	@property void onOutput(void delegate(TranslatedEvent) dg) { outputHandler_ = dg; }
 	@property string startupFailure() { return null; }
+	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 	@property void onStderr(void delegate(string line) dg) {}
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) {}

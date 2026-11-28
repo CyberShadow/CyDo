@@ -2,6 +2,7 @@ module cydo.agent.drivers.codex.process;
 
 import std.exception : enforce;
 import std.logger : warningf;
+import std.typecons : Nullable;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
@@ -14,7 +15,8 @@ version (unittest) import ae.net.asockets : IConnection;
 import cydo.foundation.version_info : cydoVersion;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
-import cydo.agent.process : AgentProcess, AgentRpcCodec, ReadinessQueue, RpcRetirement, scheduleOwnerExit;
+import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ReadinessQueue, RpcRetirement,
+	SandboxInitLaunch, scheduleOwnerExit;
 import cydo.protocol : TranslatedEvent;
 
 // ---------------------------------------------------------------------------
@@ -27,7 +29,7 @@ import cydo.protocol : TranslatedEvent;
 /// deferred behind codec continuations, closes readiness and notifies routes.
 class AppServerProcess
 {
-	private string[] args;
+	private SandboxInitLaunch launch;
 	private AgentProcess process;
 	private AgentRpcCodec codec;
 	private JsonRpcDispatcher!ICodexServer serverDispatcher;
@@ -53,9 +55,9 @@ class AppServerProcess
 	private ReadinessQueue readiness_;
 	private Exception readinessError_;
 
-	this(string[] args)
+	this(SandboxInitLaunch launch)
 	{
-		this.args = args;
+		this.launch = launch;
 	}
 
 	version (unittest) package static IConnection delegate(string[]) spawnForTest;
@@ -76,13 +78,12 @@ class AppServerProcess
 		version (unittest)
 			if (spawnForTest !is null)
 			{
-				auto connection = spawnForTest(args);
+				auto connection = spawnForTest(launch.wrapper ~ launch.command);
 				makeTestAppServerProcess(connection, true, this);
 				return;
 			}
 
-		// Environment and current directory are handled by bwrap (included in args).
-		process = new AgentProcess(args, logName: "codex");
+		process = new AgentProcess(launch, logName: "codex");
 
 		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
 
@@ -155,6 +156,12 @@ class AppServerProcess
 			return;
 		exitQueued_ = true;
 		scheduleOwnerExit({ fanout(status); });
+	}
+
+	@property Nullable!ExecFailure execFailure()
+	{
+		// A synchronous spawn failure or the test transport leaves process null.
+		return process is null ? Nullable!ExecFailure.init : process.execFailure;
 	}
 
 	@property State state() { return state_; }
@@ -462,7 +469,7 @@ version (unittest) package AppServerProcess makeTestAppServerProcess(
 	IConnection connection, bool startHandshake = false, AppServerProcess server = null)
 {
 	if (server is null)
-		server = new AppServerProcess(null);
+		server = new AppServerProcess(SandboxInitLaunch.init);
 	server.codec = new AgentRpcCodec(connection, &server.onTransportDisconnect);
 	if (startHandshake)
 		server.sendInitialize();
@@ -505,9 +512,9 @@ unittest
 
 	auto marker = buildPath(tempDir, "cydo-codex-startup-eof-" ~ thisProcessID.to!string);
 	scope (exit) if (exists(marker)) remove(marker);
-	auto server = new AppServerProcess(["sh", "-c",
+	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c",
 		`trap 'exit 42' TERM; read -r request; exec 1>&-;` ~ rpcChildSurvivalProbe,
-		"test", marker]);
+		"test", marker]));
 	string[] order;
 	string[] errors;
 	auto pid = 0;
@@ -551,13 +558,13 @@ unittest
 
 	auto marker = buildPath(tempDir, "cydo-codex-ready-eof-" ~ thisProcessID.to!string);
 	scope (exit) if (exists(marker)) remove(marker);
-	auto server = new AppServerProcess(["sh", "-c", q"SH
+	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
 		trap 'exit 42' TERM
 		read -r initialize
 		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
 		read -r ready
 		exec 1>&-
-SH" ~ rpcChildSurvivalProbe, "test", marker]);
+SH" ~ rpcChildSurvivalProbe, "test", marker]));
 	int ready;
 	int[] statuses;
 	CodexSessionRouteTarget route;
