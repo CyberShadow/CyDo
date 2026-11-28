@@ -8951,30 +8951,16 @@ unittest
 @("Every top-level Claude stdout field parsed by a full translator is classified")
 unittest
 {
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 	import std.algorithm.searching : countUntil, startsWith;
 	import std.algorithm.sorting : sort;
-	import std.file : exists;
 	import std.mmfile : MmFile;
-	import std.path : buildPath;
-	import std.process : environment;
 	import std.regex : matchAll, matchFirst, regex;
 	import std.string : join, split;
 
-	string claudeBinary()
-	{
-		auto configured = environment.get("CYDO_TEST_CLAUDE_BIN", "");
-		if (configured.length > 0)
-			return configured;
-		foreach (dir; environment.get("PATH", "").split(':'))
-			if (dir.length > 0 && exists(buildPath(dir, "claude")))
-				return buildPath(dir, "claude");
-		return null;
-	}
-
-	auto binary = claudeBinary();
-	assert(binary !is null && exists(binary),
-		"the pinned Claude binary is required to verify event coverage;"
-		~ " set CYDO_TEST_CLAUDE_BIN or put claude on PATH");
+	if (!externalTestsEnabled("Claude event-coverage canary"))
+		return;
+	auto binary = requiredPin("CYDO_TEST_CLAUDE_BIN");
 	scope mapped = new MmFile(binary);
 	auto image = cast(const(ubyte)[]) mapped[];
 

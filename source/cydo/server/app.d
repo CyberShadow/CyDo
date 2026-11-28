@@ -16564,14 +16564,13 @@ unittest
 
 unittest // Live-file lookup reads through the task's existing launch.
 {
-	import std.path : isAbsolute;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 	import std.uuid : randomUUID;
 	import cydo.protocol : DirectoryEntry, DirectoryEntryKind, DirectoryListing;
 
-	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
-	assert(isAbsolute(cli) && exists(cli),
-		"CYDO_TEST_CYDO_BIN must name an existing absolute path. "
-		~ "Run nix develop -ic dub build and set CYDO_TEST_CYDO_BIN=$PWD/build/cydo.");
+	if (!externalTestsEnabled("live-file lookup through the task launch"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 
 	auto tmp = buildPath(tempDir(), "cydo-live-file-" ~ randomUUID().toString());
 	mkdirRecurse(tmp);
@@ -16701,14 +16700,13 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 {
 	import core.sys.posix.sys.stat : chmod;
 	import std.conv : octal;
-	import std.path : dirName, isAbsolute;
+	import std.path : dirName;
 	import cydo.protocol : GitCommitView, GitFileDiff, GitFileDiffKind, GitDiffHunk;
 	import cydo.workflow.git_view : GitViewTestRepo;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 
-	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
-	assert(isAbsolute(cli) && exists(cli),
-		"CYDO_TEST_CYDO_BIN must name an existing absolute path. "
-		~ "Run nix develop -ic dub build and set CYDO_TEST_CYDO_BIN=$PWD/build/cydo.");
+	if (!externalTestsEnabled("internal CLI Git lookups")) return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto fixture = GitViewTestRepo("sha1");
 	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
@@ -18651,14 +18649,13 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 {
 	import core.sys.posix.sys.stat : chmod;
 	import std.conv : octal;
-	import std.path : dirName, isAbsolute;
+	import std.path : dirName;
 	import cydo.protocol : GitCommitReference, GitCommitSubject, GitCommitSubjects, GitReferenceStatus;
 	import cydo.workflow.git_view : GitViewTestRepo;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 
-	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
-	assert(isAbsolute(cli) && exists(cli),
-		"CYDO_TEST_CYDO_BIN must name an existing absolute path. "
-		~ "Run nix develop -ic dub build and set CYDO_TEST_CYDO_BIN=$PWD/build/cydo.");
+	if (!externalTestsEnabled("real CLI Git subject batches")) return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto fixture = GitViewTestRepo("sha1");
 	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");

@@ -1236,9 +1236,25 @@ unittest
 	assert(executableMountPaths(binPath).canFind(binDir));
 }
 
-unittest
+version (unittest)
+private string resolveTestExecutable(string name)
 {
-	import std.file : readText, remove, rmdirRecurse, write;
+	auto executable = resolveExecutablePath(name, null);
+	assert(executable.length, name ~ " is required by the renderer test");
+	return executable;
+}
+
+version (unittest)
+private void registerTestExecutable(ref ResolvedSandbox sandbox, string executable, SandboxPathOrigin origin)
+{
+	foreach (path; executableMountPaths(executable))
+		sandbox.paths.requireReadVisible(path, origin);
+}
+
+version (unittest)
+private void checkTaskTmpdirRoundTrip(bool isolated, string[] command, string[] executables = null)
+{
+	import std.file : readText, rmdirRecurse, write;
 	import std.process : execute, environment;
 	import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath,
 		taskTmpHostPath;
@@ -1265,30 +1281,44 @@ unittest
 	}
 	environment["TMPDIR"] = buildPath(root, "inherited");
 
-	foreach (isolated; [false, true])
-	{
-		// Only the sandboxed Nix unit-test derivation opts out of real bwrap.
-		if (isolated && environment.get("CYDO_TEST_SKIP_BWRAP", "") != "")
-			continue;
-		if (isolated)
-			assert(resolveExecutablePath("bwrap", null).length > 0,
-				"bwrap is required for the isolated renderer test; run under nix develop "
-				~ "or set CYDO_TEST_SKIP_BWRAP");
-		ResolvedSandbox sandbox;
-		sandbox.isolate_filesystem = isolated;
-		sandbox.isolate_processes = false;
-		sandbox.isolate_environment = false;
-		sandbox.sharedTmpPath = sharedTmp;
-		sandbox.env["TMPDIR"] = taskTmpAgentPath(sharedTmp, 7, isolated);
-		auto prefix = buildCommandPrefix(sandbox, "");
-		auto result = execute(prefix ~ ["/bin/sh", "-c",
-			"cat \"$TMPDIR/input\" && printf '%s' \"$TMPDIR\" > \"$TMPDIR/output\""]);
-		assert(result.status == 0, result.output);
-		assert(result.output == "from-host\n");
-		assert(readText(buildPath(hostTmp, "output")) == sandbox.env["TMPDIR"]);
-		foreach (tempFile; sandbox.tempFiles)
-			remove(tempFile);
-	}
+	ResolvedSandbox sandbox;
+	sandbox.isolate_filesystem = isolated;
+	sandbox.isolate_processes = false;
+	sandbox.isolate_environment = false;
+	sandbox.sharedTmpPath = sharedTmp;
+	sandbox.env["TMPDIR"] = taskTmpAgentPath(sharedTmp, 7, isolated);
+	auto origin = SandboxPathOrigin(SandboxPathOriginKind.agentRequirement,
+		"renderer task TMPDIR fixture", "command");
+	foreach (executable; executables)
+		registerTestExecutable(sandbox, executable, origin);
+	auto prefix = buildCommandPrefix(sandbox, "");
+	scope (exit) cleanup(sandbox);
+	auto result = execute(prefix ~ command);
+	assert(result.status == 0, result.output);
+	assert(result.output == "from-host\n");
+	assert(readText(buildPath(hostTmp, "output")) == sandbox.env["TMPDIR"]);
+}
+
+unittest // Unsandboxed task TMPDIR round trip.
+{
+	checkTaskTmpdirRoundTrip(false, ["/bin/sh", "-c",
+		"cat \"$TMPDIR/input\" && printf '%s' \"$TMPDIR\" > \"$TMPDIR/output\""]);
+}
+
+unittest // Isolated task TMPDIR round trip.
+{
+	import cydo.foundation.testing : externalTestsEnabled;
+	import std.stdio : writeln;
+
+	if (!externalTestsEnabled("real bwrap TMPDIR round trip"))
+		return;
+	findBwrap();
+	auto shell = resolveTestExecutable("bash");
+	auto cat = resolveTestExecutable("cat");
+	checkTaskTmpdirRoundTrip(true, [shell, "-c",
+		"\"$1\" \"$TMPDIR/input\" && printf '%s' \"$TMPDIR\" > \"$TMPDIR/output\"", shell, cat],
+		[shell, cat, cydoBinaryPath]);
+	writeln("Real bwrap TMPDIR round trip passed");
 }
 
 // An executable reached through a symlink with a relative target (npm's
@@ -1706,12 +1736,19 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 
 unittest // An empty_dir can contain child binds while its own filesystem is read-only.
 {
+	import cydo.foundation.testing : externalTestsEnabled;
+	import std.stdio : writeln;
 	import std.file : rmdirRecurse, symlink, tempDir, write;
 	import std.process : execute;
 	import std.uuid : randomUUID;
 
-	if (environment.get("CYDO_TEST_SKIP_BWRAP", "") != "")
+	if (!externalTestsEnabled("real bwrap empty_dir read-only bind"))
 		return;
+	findBwrap();
+	auto shell = resolveTestExecutable("bash");
+	string[] tools;
+	foreach (name; ["ls", "sort", "readlink", "cat", "grep", "node"])
+		tools ~= resolveTestExecutable(name);
 	auto root = buildPath(tempDir(), "cydo-empty-" ~ randomUUID().toString());
 	mkdirRecurse(root);
 	scope (exit) rmdirRecurse(root);
@@ -1736,20 +1773,29 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, root, "empty_dir test");
 	sandbox.paths.set(root, PathMode.empty_dir, origin);
 	sandbox.paths.require(link, PathAccess.ro, origin);
+	registerTestExecutable(sandbox, cydoBinaryPath, origin);
+	registerTestExecutable(sandbox, shell, origin);
+	foreach (tool; tools)
+		registerTestExecutable(sandbox, tool, origin);
 	auto args = buildCommandPrefix(sandbox, "");
 	scope (exit) cleanup(sandbox);
-	auto result = execute(args ~ ["/bin/sh", "-ec",
-		`test "$(ls -A "$1" | sort)" = "$(printf '.config\nchild\nlinked')" &&
-		test "$(readlink "$1/linked")" = child &&
-		test "$(cat "$1/linked")" = "child contents" &&
-		grep -q 'name = Empty directory test' "$1/.config/git/config" &&
-		! touch "$1/new"`,
-		"empty-dir-probe", root]);
+	auto result = execute(args ~ [shell, "-ec",
+		`test "$("$2" -A "$1" | "$3")" = "$(printf '.config\nchild\nlinked')" &&
+		test "$("$4" "$1/linked")" = child &&
+		test "$("$5" "$1/linked")" = "child contents" &&
+		"$6" -q 'name = Empty directory test' "$1/.config/git/config" &&
+		"$7" -e 'const assert = require("node:assert/strict");
+			const fs = require("node:fs");
+			assert.throws(() => fs.writeFileSync(process.argv[1], ""), { code: "EROFS" });' "$1/new"`,
+		"empty-dir-probe", root] ~ tools);
 	assert(result.status == 0, result.output);
+	writeln("Real bwrap empty_dir read-only bind passed");
 }
 
 unittest // Bubblewrap hides the control socket even when its parent is mounted.
 {
+	import cydo.foundation.testing : externalTestsEnabled;
+	import std.stdio : writeln;
 	import core.sys.posix.sys.stat : S_IRWXU;
 	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 	import std.exception : collectException;
@@ -1758,6 +1804,14 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
 	import std.typecons : tuple;
 	import std.uuid : randomUUID;
+
+	auto external = externalTestsEnabled("real bwrap socket-mask probe");
+	string node;
+	if (external)
+	{
+		findBwrap();
+		node = resolveTestExecutable("node");
+	}
 
 	// Keep the fixture below the Unix socket path length limit regardless of TMPDIR.
 	auto root = buildPath("/tmp", "c6-" ~ randomUUID().toString()[0 .. 8]);
@@ -1783,8 +1837,7 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	auto controlPath = buildPath(control, "control.sock");
 
 	auto oldPath = environment.get("PATH", "");
-	auto skipBwrap = environment.get("CYDO_TEST_SKIP_BWRAP", "") != "";
-	if (skipBwrap)
+	if (!external)
 	{
 		write(buildPath(root, "bwrap"), "");
 		environment["PATH"] = root ~ ":" ~ oldPath;
@@ -1840,8 +1893,10 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 				mcp.close();
 				remove(mcpPath);
 			}
-		if (!skipBwrap)
+		if (external)
 		{
+			registerTestExecutable(sandbox, cydoBinaryPath, origin);
+			registerTestExecutable(sandbox, node, origin);
 			mcp = new Socket(AddressFamily.UNIX, SocketType.STREAM);
 			mcp.bind(new UnixAddress(mcpPath));
 			mcp.listen(1);
@@ -1854,7 +1909,7 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 		assert(args.canFind(["--remount-ro", mask]) == masked, profile[0]);
 		if (sharedTmp)
 			assert(!args.canFind(["--tmpfs", control]));
-		if (skipBwrap)
+		if (!external)
 			continue;
 
 		auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
@@ -1885,14 +1940,18 @@ net.createConnection(mcp).on("connect", function () {
         .on("error", error => assert.equal(error.code, "ENOENT"));
 });
 `;
-		auto result = execute(args ~ [realPath(resolveExecutablePath("node", null)), "-e",
+		auto result = execute(args ~ [node, "-e",
 			probe, agentMcp, agentControl, masked ? "true" : "false", sharedTmp ? runtime : ""]);
 		assert(result.status == 0, profile[0] ~ ": " ~ result.output);
 	}
+	if (external)
+		writeln("Real bwrap socket-mask probe passed");
 }
 
 unittest // Helper jails hide the control socket with and without a runtime bind.
 {
+	import cydo.foundation.testing : externalTestsEnabled;
+	import std.stdio : writeln;
 	import cydo.runtime.launch.helper_jail : HelperJail, buildHelperJailCommand;
 	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 	import std.file : rmdirRecurse, write;
@@ -1900,8 +1959,10 @@ unittest // Helper jails hide the control socket with and without a runtime bind
 	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
 	import std.uuid : randomUUID;
 
-	if (environment.get("CYDO_TEST_SKIP_BWRAP", "") != "")
+	if (!externalTestsEnabled("real bwrap helper jail socket launch"))
 		return;
+	auto bwrap = findBwrap();
+	auto node = realPath(resolveTestExecutable("node"));
 
 	// The helper mounts its own /tmp, so put the host fixture outside it.
 	auto root = buildPath("/dev/shm", "cydo-helper-" ~ randomUUID().toString());
@@ -1931,9 +1992,6 @@ unittest // Helper jails hide the control socket with and without a runtime bind
 	client.connect(address);
 	listener.accept().close();
 
-	auto node = resolveExecutablePath("node", null);
-	assert(node.length, "node is required for the helper jail probe");
-	node = realPath(node);
 	enum probe = `const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const net = require("node:net");
@@ -1964,8 +2022,9 @@ net.createConnection(path.join(control, "control.sock"))
 			jail.paths.require(bindRoot, PathAccess.ro, origin);
 		jail.paths.require("/nix", PathAccess.ro, origin);
 		auto args = buildHelperJailCommand(jail,
-			[node, "-e", probe, runtime, bindRoot.length == 0 ? "false" : "true"], findBwrap());
+			[node, "-e", probe, runtime, bindRoot.length == 0 ? "false" : "true"], bwrap);
 		auto result = execute(args);
 		assert(result.status == 0, bindRoot ~ ": " ~ result.output);
 	}
+	writeln("Real bwrap helper jail socket launch passed");
 }

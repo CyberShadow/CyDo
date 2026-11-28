@@ -127,9 +127,10 @@ private Nullable!long parseClosureSize(string output, string target)
 		throw new Exception("Invalid nix path-info response for " ~ target ~ ": " ~ e.msg);
 }
 
-NixClosureReport reportNixClosures(DiskSymlink[] links, string executable = null,
+NixClosureReport reportNixClosures(DiskSymlink[] links, string storePrefix, string executable = null,
 	int timeoutMs = 30_000)
 {
+	auto storePathPrefix = storePrefix ~ "/";
 	NixClosureReport report;
 	string[][string] targets;
 	string[] orderedTargets;
@@ -145,11 +146,10 @@ NixClosureReport reportNixClosures(DiskSymlink[] links, string executable = null
 			errnoEnforce(false, "realpath");
 		}
 		scope (exit) free(resolved);
-		enum storePrefix = "/nix/store/";
 		auto resolvedPath = resolved.fromStringz;
-		if (!resolvedPath.startsWith(storePrefix)) continue;
-		auto slash = resolvedPath[storePrefix.length .. $].indexOf('/');
-		auto target = resolvedPath[0 .. slash < 0 ? $ : storePrefix.length + slash].idup;
+		if (!resolvedPath.startsWith(storePathPrefix)) continue;
+		auto slash = resolvedPath[storePathPrefix.length .. $].indexOf('/');
+		auto target = resolvedPath[0 .. slash < 0 ? $ : storePathPrefix.length + slash].idup;
 		if (target !in targets) orderedTargets ~= target;
 		targets[target] ~= link.linkPath;
 	}

@@ -7,27 +7,25 @@ import std.algorithm : canFind, sort;
 import std.conv : to;
 import std.file : SpanMode, chdir, dirEntries, exists, getcwd, mkdirRecurse,
 	read, rmdirRecurse, tempDir;
-import std.path : buildPath, isAbsolute, relativePath;
+import std.path : buildPath, relativePath;
 import std.process : Config, environment, execute;
 
-private string cydoCli()
-{
-	auto executable = environment.get("CYDO_TEST_CYDO_BIN", "");
-	assert(isAbsolute(executable) && exists(executable),
-		"CYDO_TEST_CYDO_BIN must name an existing absolute path. "
-		~ "Run nix develop -ic dub build and set CYDO_TEST_CYDO_BIN=$PWD/build/cydo.");
-	return executable;
-}
+version (unittest):
 
-private typeof(execute(["true"])) runCydo(string[] arguments)
+import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+
+private typeof(execute(["true"])) runCydo(string cli, string[] arguments)
 {
-	auto command = ["bash", "-c", "exec \"$1\" \"${@:2}\" 2>&1", "cydo", cydoCli()];
+	auto command = ["bash", "-c", "exec \"$1\" \"${@:2}\" 2>&1", "cydo", cli];
 	command ~= arguments;
 	return execute(command);
 }
 
 unittest // MCP reports an unknown version when only the working directory supplies one.
 {
+	if (!externalTestsEnabled("MCP reports an unknown version when only the working directory supplies one"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import core.sys.posix.signal : SIGKILL;
 	import core.sys.posix.stdlib : mkdtemp;
 	import core.thread : Thread;
@@ -49,7 +47,7 @@ unittest // MCP reports an unknown version when only the working directory suppl
 	mkdir(executableDir);
 	mkdir(cwd);
 	auto executable = buildPath(executableDir, "cydo");
-	copy(cydoCli(), executable, Yes.preserveAttributes);
+	copy(cli, executable, Yes.preserveAttributes);
 	write(buildPath(cwd, "cydo-version.txt"), "0.0.987");
 
 	enum initialize = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":`
@@ -95,9 +93,9 @@ private string[string] startupEnvironment()
 	return env;
 }
 
-private typeof(execute(["true"])) runCydoServer(string[string] env)
+private typeof(execute(["true"])) runCydoServer(string cli, string[string] env)
 {
-	return execute(["timeout", "30", "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cydoCli()],
+	return execute(["timeout", "30", "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cli],
 		env, Config.newEnv);
 }
 
@@ -151,6 +149,9 @@ private void assertFixtureContents(string root, string[] expected)
 
 unittest // The server refuses unauthenticated non-loopback TCP binds before opening the database.
 {
+	if (!externalTestsEnabled("The server refuses unauthenticated non-loopback TCP binds before opening the database"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	foreach (address; ["*", "0.0.0.0"])
 	{
 		withInitCliFixture("cydo-main-unauthenticated-bind", (string root)
@@ -158,7 +159,7 @@ unittest // The server refuses unauthenticated non-loopback TCP binds before ope
 			auto env = startupEnvironment();
 			env["CYDO_AUTH"] = "disabled";
 			env["CYDO_LISTEN_ADDRESS"] = address;
-			auto result = runCydoServer(env);
+			auto result = runCydoServer(cli, env);
 			assert(result.status != 0 && result.status != 124, result.output);
 			assert(result.output.canFind("CYDO_LISTEN_ADDRESS is '" ~ address ~ "'")
 				&& result.output.canFind("CYDO_AUTH=disabled") && result.output.canFind("cydo passwd"), result.output);
@@ -167,15 +168,18 @@ unittest // The server refuses unauthenticated non-loopback TCP binds before ope
 	}
 }
 
-unittest
+unittest // Startup rejects an invalid or unauthenticated content host.
 {
+	if (!externalTestsEnabled("Startup rejects an invalid or unauthenticated content host")) return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+
 	withInitCliFixture("cydo-main-content-host", (string root)
 	{
 		auto env = startupEnvironment();
 		foreach (host; ["content.example:443", "content.\xFFexample"])
 		{
 			env["CYDO_CONTENT_HOST"] = host;
-			auto invalid = runCydoServer(env);
+			auto invalid = runCydoServer(cli, env);
 			assert(invalid.status != 0 && invalid.status != 124, invalid.output);
 			assert(invalid.output.canFind("Invalid CYDO_CONTENT_HOST. Use a lowercase DNS hostname without a port."),
 				invalid.output);
@@ -184,7 +188,7 @@ unittest
 
 		env["CYDO_AUTH"] = "disabled";
 		env["CYDO_CONTENT_HOST"] = "content.example";
-		auto unauthenticated = runCydoServer(env);
+		auto unauthenticated = runCydoServer(cli, env);
 		assert(unauthenticated.status != 0 && unauthenticated.status != 124, unauthenticated.output);
 		assert(unauthenticated.output.canFind("CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled"),
 			unauthenticated.output);
@@ -192,9 +196,9 @@ unittest
 	});
 }
 
-private void assertServerRejectsConfig(string diagnostic)
+private void assertServerRejectsConfig(string cli, string diagnostic)
 {
-	auto result = runCydoServer(startupEnvironment());
+	auto result = runCydoServer(cli, startupEnvironment());
 	assert(result.status != 0 && result.status != 124 && result.status != 137, result.output);
 	assert(result.output.canFind(configPath() ~ ": " ~ diagnostic ~ ":"), result.output);
 	assert(!exists(buildPath(environment["XDG_DATA_HOME"], "cydo", "cydo.db")));
@@ -204,6 +208,9 @@ private void assertServerRejectsConfig(string diagnostic)
 
 unittest // Malformed YAML aborts startup before creating server state.
 {
+	if (!externalTestsEnabled("Malformed YAML aborts startup before creating server state"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import std.file : write;
 	import std.path : dirName;
 
@@ -212,12 +219,15 @@ unittest // Malformed YAML aborts startup before creating server state.
 		auto path = configPath();
 		mkdirRecurse(dirName(path));
 		write(path, "x: ]\n");
-		assertServerRejectsConfig("syntax error");
+		assertServerRejectsConfig(cli, "syntax error");
 	});
 }
 
 unittest // A config that exists without read permission also aborts startup.
 {
+	if (!externalTestsEnabled("A config that exists without read permission also aborts startup"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import core.sys.posix.sys.stat : chmod;
 	import core.sys.posix.unistd : geteuid;
 	import std.file : write;
@@ -233,18 +243,21 @@ unittest // A config that exists without read permission also aborts startup.
 		mkdirRecurse(dirName(path));
 		write(path, "workspaces: {}\n");
 		assert(chmod(path.toStringz(), 0) == 0);
-		assertServerRejectsConfig("cannot be read");
+		assertServerRejectsConfig(cli, "cannot be read");
 	});
 }
 
 unittest // Startup rejects legacy auth variables, including empty values.
 {
+	if (!externalTestsEnabled("Startup rejects legacy auth variables, including empty values"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS"])
 		foreach (value; ["", "x"])
 			withInitCliFixture("cydo-main-legacy-auth", (string root) {
 				auto env = startupEnvironment();
 				env[name] = value;
-				auto result = runCydoServer(env);
+				auto result = runCydoServer(cli, env);
 				assert(result.status != 0 && result.status != 124, result.output);
 				assert(result.output.canFind(name) && result.output.canFind("cydo passwd")
 					&& result.output.canFind("CYDO_AUTH=disabled"), result.output);
@@ -254,10 +267,13 @@ unittest // Startup rejects legacy auth variables, including empty values.
 
 unittest // Only the documented authentication opt-out is accepted.
 {
+	if (!externalTestsEnabled("Only the documented authentication opt-out is accepted"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-invalid-auth", (string root) {
 		auto env = startupEnvironment();
 		env["CYDO_AUTH"] = "yes";
-		auto result = runCydoServer(env);
+		auto result = runCydoServer(cli, env);
 		assert(result.status != 0 && result.status != 124, result.output);
 		assert(result.output.canFind("Invalid CYDO_AUTH value 'yes'"), result.output);
 	});
@@ -265,6 +281,9 @@ unittest // Only the documented authentication opt-out is accepted.
 
 unittest // A Unix listener starts without any extra authentication settings.
 {
+	if (!externalTestsEnabled("A Unix listener starts without any extra authentication settings"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import std.file : symlink;
 	import std.path : absolutePath;
 
@@ -294,7 +313,7 @@ unittest // A Unix listener starts without any extra authentication settings.
 				"$1" open 2>&1
 				test "$?" -eq 1
 			`;
-			auto result = execute(["timeout", "30", "bash", "-c", waitForSocket, "cydo", cydoCli(), socketPath],
+			auto result = execute(["timeout", "30", "bash", "-c", waitForSocket, "cydo", cli, socketPath],
 				env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert(result.output.canFind("No password is set") == !disabled, result.output);
@@ -311,9 +330,12 @@ unittest // A Unix listener starts without any extra authentication settings.
 
 unittest // Actual Program/FunOpt root help documents init.
 {
+	if (!externalTestsEnabled("Actual Program/FunOpt root help documents init"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-init-cli-root-help", (string root)
 	{
-		auto result = runCydo(["--help"]);
+		auto result = runCydo(cli, ["--help"]);
 		assert(result.status == 0, result.output);
 		assert(result.output.canFind("init") && result.output.canFind("Install documented"));
 		assertFixtureContents(root, ["cwd"]);
@@ -322,9 +344,12 @@ unittest // Actual Program/FunOpt root help documents init.
 
 unittest // Actual init dispatch writes its canonical pair.
 {
+	if (!externalTestsEnabled("Actual init dispatch writes its canonical pair"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-init-cli-success", (string root)
 	{
-		auto result = runCydo(["init"]);
+		auto result = runCydo(cli, ["init"]);
 		assert(result.status == 0, result.output);
 		assertFixtureContents(root, [".config", ".config/cydo", ".config/cydo/config.yaml",
 			".config/cydo/task-types.yaml", "cwd"]);
@@ -335,19 +360,22 @@ unittest // Actual init dispatch writes its canonical pair.
 
 unittest // Action help and rejected arguments leave the fixture untouched.
 {
+	if (!externalTestsEnabled("Action help and rejected arguments leave the fixture untouched"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-init-cli-no-side-effects", (string root)
 	{
-		auto help = runCydo(["init", "--help"]);
+		auto help = runCydo(cli, ["init", "--help"]);
 		assert(help.status == 0, help.output);
 		assert(help.output.canFind("Usage: cydo init")
 			&& help.output.canFind("Install documented user configuration templates."), help.output);
 		assertFixtureContents(root, ["cwd"]);
 
-		auto option = runCydo(["init", "--unknown"]);
+		auto option = runCydo(cli, ["init", "--unknown"]);
 		assert(option.status != 0 && option.output.canFind("Unrecognized option"), option.output);
 		assertFixtureContents(root, ["cwd"]);
 
-		auto positional = runCydo(["init", "unexpected"]);
+		auto positional = runCydo(cli, ["init", "unexpected"]);
 		assert(positional.status != 0 && positional.output.canFind("Extra parameters"), positional.output);
 		assertFixtureContents(root, ["cwd"]);
 	});
@@ -355,17 +383,20 @@ unittest // Action help and rejected arguments leave the fixture untouched.
 
 unittest // Init rejects invalid native history profile overrides before writing.
 {
+	if (!externalTestsEnabled("Init rejects invalid native history profile overrides before writing"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-init-cli-invalid-profiles", (string root)
 	{
 		foreach (name; ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"])
 		{
 			environment[name] = "";
-			auto empty = runCydo(["init"]);
+			auto empty = runCydo(cli, ["init"]);
 			assert(empty.status != 0 && empty.output.canFind(name ~ " must not be empty"), empty.output);
 			assertFixtureContents(root, ["cwd"]);
 
 			environment[name] = "relative";
-			auto relative = runCydo(["init"]);
+			auto relative = runCydo(cli, ["init"]);
 			assert(relative.status != 0 && relative.output.canFind(name ~ " must be an absolute path"),
 				relative.output);
 			assertFixtureContents(root, ["cwd"]);
@@ -376,22 +407,25 @@ unittest // Init rejects invalid native history profile overrides before writing
 
 unittest // Init requires an existing absolute HOME before writing.
 {
+	if (!externalTestsEnabled("Init requires an existing absolute HOME before writing"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-init-cli-invalid-home", (string root)
 	{
 		environment.remove("HOME");
-		auto missing = runCydo(["init"]);
+		auto missing = runCydo(cli, ["init"]);
 		assert(missing.status != 0 && missing.output.canFind("requires a nonempty effective HOME"),
 			missing.output);
 		assertFixtureContents(root, ["cwd"]);
 
 		environment["HOME"] = "relative";
-		auto relative = runCydo(["init"]);
+		auto relative = runCydo(cli, ["init"]);
 		assert(relative.status != 0 && relative.output.canFind("requires an absolute effective HOME"),
 			relative.output);
 		assertFixtureContents(root, ["cwd"]);
 
 		environment["HOME"] = buildPath(root, "missing-home");
-		auto nonexistent = runCydo(["init"]);
+		auto nonexistent = runCydo(cli, ["init"]);
 		assert(nonexistent.status != 0 && nonexistent.output.canFind("project path must be an existing directory"),
 			nonexistent.output);
 		assertFixtureContents(root, ["cwd"]);
@@ -416,6 +450,9 @@ version (unittest) private string makeStaleControlSocket(string root)
 
 unittest // Open reports a stopped server for both missing and stale control sockets.
 {
+	if (!externalTestsEnabled("Open reports a stopped server for both missing and stale control sockets"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import cydo.runtime.config.paths : configDir;
 	import std.file : write;
 	import std.string : strip;
@@ -426,7 +463,7 @@ unittest // Open reports a stopped server for both missing and stale control soc
 			write(configPath(), "workspaces: {}\n");
 			auto path = stale ? makeStaleControlSocket(root)
 				: buildPath(root, "runtime", "cydo", "control", "control.sock");
-			auto result = runCydo(["open"]);
+			auto result = runCydo(cli, ["open"]);
 			assert(result.status == 1 && result.output.strip()
 				== "CyDo server is not running (no control socket at " ~ path ~ ")", result.output);
 		});
@@ -434,6 +471,9 @@ unittest // Open reports a stopped server for both missing and stale control soc
 
 unittest // Open creates a missing XDG runtime directory and its CyDo child with mode 0700.
 {
+	if (!externalTestsEnabled("Open creates a missing XDG runtime directory and its CyDo child with mode 0700"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, write;
@@ -448,7 +488,7 @@ unittest // Open creates a missing XDG runtime directory and its CyDo child with
 			auto socketPath = buildPath(runtime, "control", "control.sock");
 			assert(!exists(xdg));
 			auto result = execute(["bash", "-c", "umask \"$2\" && exec \"$1\" open 2>&1",
-				"cydo", cydoCli(), mask]);
+				"cydo", cli, mask]);
 			assert(result.status == 1 && result.output.strip()
 				== "CyDo server is not running (no control socket at " ~ socketPath ~ ")", result.output);
 			assert((getAttributes(xdg) & octal!7777) == octal!700);
@@ -458,6 +498,9 @@ unittest // Open creates a missing XDG runtime directory and its CyDo child with
 
 unittest // A missing XDG runtime parent is a CLI error and no ancestors are created.
 {
+	if (!externalTestsEnabled("A missing XDG runtime parent is a CLI error and no ancestors are created"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import cydo.runtime.config.paths : configDir;
 	import std.file : write;
 	import std.string : strip;
@@ -470,9 +513,9 @@ unittest // A missing XDG runtime parent is a CLI error and no ancestors are cre
 		environment["XDG_RUNTIME_DIR"] = xdg;
 		auto expected = "XDG_RUNTIME_DIR requires an existing parent directory: "
 			~ parent ~ " (for " ~ xdg ~ ")";
-		auto opened = runCydo(["open"]);
+		auto opened = runCydo(cli, ["open"]);
 		assert(opened.status == 1 && opened.output.strip() == expected, opened.output);
-		auto saved = execute(["bash", "-c", "exec \"$1\" passwd <<< 'test password' 2>&1", "cydo", cydoCli()]);
+		auto saved = execute(["bash", "-c", "exec \"$1\" passwd <<< 'test password' 2>&1", "cydo", cli]);
 		assert(saved.status == 1 && saved.output.strip() == expected, saved.output);
 		assert(!exists(parent));
 	});
@@ -480,6 +523,9 @@ unittest // A missing XDG runtime parent is a CLI error and no ancestors are cre
 
 unittest // Passwd stores a verifier from stdin even with a missing or stale control socket.
 {
+	if (!externalTestsEnabled("Passwd stores a verifier from stdin even with a missing or stale control socket"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import cydo.auth.credential : loadCredential, verifyPassword;
 
 	foreach (stale; [false, true])
@@ -488,7 +534,7 @@ unittest // Passwd stores a verifier from stdin even with a missing or stale con
 				makeStaleControlSocket(root);
 			enum password = "test password from stdin";
 			auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< \"$2\" 2>&1",
-				"cydo", cydoCli(), password]);
+				"cydo", cli, password]);
 			assert(result.status == 0, result.output);
 			assert(result.output.canFind("Password saved. Start the server to apply it."),
 				result.output);
@@ -502,6 +548,9 @@ unittest // Passwd stores a verifier from stdin even with a missing or stale con
 
 unittest // First startup uses private directories under a user-private-group umask.
 {
+	if (!externalTestsEnabled("First startup uses private directories under a user-private-group umask"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, symlink, write;
@@ -533,7 +582,7 @@ unittest // First startup uses private directories under a user-private-group um
 				XDG_DATA_HOME="$3" "$1" passwd <<< 'different data dir'
 				"$1" passwd <<< 'test password'
 			`;
-			auto result = execute(["timeout", "30", "bash", "-c", launch, "cydo", cydoCli(),
+			auto result = execute(["timeout", "30", "bash", "-c", launch, "cydo", cli,
 				buildPath(control, "control.sock"), buildPath(root, "other-data")], env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert((getAttributes(runtime) & octal!7777) == octal!700);
@@ -557,6 +606,9 @@ unittest // First startup uses private directories under a user-private-group um
 
 unittest // Open and passwd report unsafe pre-existing directories without a stack trace.
 {
+	if (!externalTestsEnabled("Open and passwd report unsafe pre-existing directories without a stack trace"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import core.sys.posix.sys.stat : chmod;
 	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
@@ -576,9 +628,9 @@ unittest // Open and passwd report unsafe pre-existing directories without a sta
 				? "CyDo runtime directory must be owned by the current user and not writable by group or others: "
 					~ runtime
 				: "CyDo control directory must be owned by the current user and have mode 0700: " ~ control;
-			auto opened = runCydo(["open"]);
+			auto opened = runCydo(cli, ["open"]);
 			assert(opened.status == 1 && opened.output.strip() == expected, opened.output);
-			auto saved = execute(["bash", "-c", "exec \"$1\" passwd <<< 'test password' 2>&1", "cydo", cydoCli()]);
+			auto saved = execute(["bash", "-c", "exec \"$1\" passwd <<< 'test password' 2>&1", "cydo", cli]);
 			assert(saved.status == 1 && saved.output.strip() == expected, saved.output);
 			assert((getAttributes(runtime) & octal!7777) == (unsafeRuntime ? octal!770 : octal!700));
 			assert((getAttributes(control) & octal!7777) == octal!750);
@@ -587,10 +639,13 @@ unittest // Open and passwd report unsafe pre-existing directories without a sta
 
 unittest // Passwd rejects an empty input line without creating a credential.
 {
+	if (!externalTestsEnabled("Passwd rejects an empty input line without creating a credential"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	withInitCliFixture("cydo-main-passwd-cli-empty", (string root)
 	{
 		auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< '' 2>&1",
-			"cydo", cydoCli()]);
+			"cydo", cli]);
 		assert(result.status != 0 && result.output.canFind("Password must not be empty."),
 			result.output);
 		assert(!exists(buildPath(root, "data-home", "cydo", "password.json")));
@@ -599,6 +654,9 @@ unittest // Passwd rejects an empty input line without creating a credential.
 
 unittest // Interrupting passwd at either prompt restores terminal echo.
 {
+	if (!externalTestsEnabled("Interrupting passwd at either prompt restores terminal echo"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	import core.sys.posix.fcntl : O_CLOEXEC, O_NOCTTY, O_RDWR, open;
 	import core.sys.posix.poll : POLLIN, poll, pollfd;
 	import core.sys.posix.signal : SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM;
@@ -630,7 +688,7 @@ unittest // Interrupting passwd at either prompt restores terminal echo.
 			errnoEnforce(tcgetattr(terminal.fileno, &settings) == 0, "Read initial PTY settings");
 			assert(settings.c_lflag & ECHO);
 
-			auto child = spawnProcess([cydoCli(), "passwd"], terminal, terminal, terminal, null,
+			auto child = spawnProcess([cli, "passwd"], terminal, terminal, terminal, null,
 				Config.retainStdin | Config.retainStdout | Config.retainStderr);
 			bool reaped;
 			scope (exit)

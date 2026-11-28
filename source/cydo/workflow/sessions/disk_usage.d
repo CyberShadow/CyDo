@@ -42,7 +42,7 @@ DiskScanInput buildDiskScanInput(int tid, DiskUsageHost host)
 Promise!DiskEvaluation measureDiskUsageAsync(DiskScanInput input)
 {
 	return measureDiskUsageAsync(input, (string dir) => listDirectory(dir),
-		(links) => reportNixClosures(links));
+		(links) => reportNixClosures(links, "/nix/store"));
 }
 
 Promise!DiskEvaluation measureDiskUsageAsync(DiskScanInput input,

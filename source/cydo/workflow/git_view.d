@@ -2937,7 +2937,9 @@ unittest // Textconv diagnostics are drained and stay out of successful CLI outp
 	import std.conv : octal;
 	import std.file : write;
 	import std.path : buildPath;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 
+	if (!externalTestsEnabled("real CLI textconv diagnostics")) return;
 	auto fixture = GitViewTestRepo("sha1");
 	scope (exit) fixture.cleanup();
 	fixture.put(".gitattributes", "file diff=x\n");
@@ -2951,8 +2953,7 @@ unittest // Textconv diagnostics are drained and stay out of successful CLI outp
 	write(helper, flood ~ "printf 'converted\\n'\n");
 	assert(chmod((helper ~ "\0").ptr, octal!755) == 0);
 	fixture.git("config", "diff.x.textconv", helper);
-	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
-	assert(cli.length);
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto argv = [cli, "read-git-diff", "--", query.repository, hash, query.path,
 		query.oldMode, query.newMode, query.oldOid, query.newOid];
 	auto success = execute(argv);
@@ -3775,7 +3776,9 @@ unittest // The internal CLI survives a Git reader that closes stdin before the 
 	import std.file : write;
 	import std.path : buildPath;
 	import cydo.protocol : GitCommitReference;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 
+	if (!externalTestsEnabled("real CLI Git reader SIGPIPE")) return;
 	auto first = GitViewTestRepo("sha1");
 	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
@@ -3796,8 +3799,7 @@ unittest // The internal CLI survives a Git reader that closes stdin before the 
 		~ "    IFS= read -r oid || exit 1\n    exec 0<&-\n    printf '%s commit 10\\n' \"$oid\"\n    exit 128\n  fi\n"
 		~ "  previous=$arg\ndone\nexec '" ~ first.gitPath ~ "' \"$@\"\n");
 	assert(chmod((wrapper ~ "\0").ptr, octal!755) == 0);
-	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
-	assert(cli.length);
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto request = buildSubjectsCommand(GitCommitSubjectsRequest([
 		GitCommitReference(oid, [first.repo]), GitCommitReference(next, [first.repo, second.repo]),
 	]));

@@ -220,11 +220,11 @@
       # Outer ns: --map-root-user to gain CAP_SYS_ADMIN for mounting.
       # Inner ns: --map-user=1000 because some agent CLIs refuse to run
       # as root.
-      runInTmpfsNs = pkgs: body: ''
+      runInTmpfsNs = pkgs: { mapGroup ? false }: body: ''
         ${pkgs.util-linux}/bin/unshare --user --map-root-user --mount bash <<'OUTER_NS'
         ${pkgs.util-linux}/bin/mount -t tmpfs tmpfs /tmp || { echo "FATAL: tmpfs mount failed" >&2; exit 1; }
         chmod 1777 /tmp
-        ${pkgs.util-linux}/bin/unshare --user --map-user=1000 bash <<'INNER_NS'
+        ${pkgs.util-linux}/bin/unshare --user --map-user=1000${pkgs.lib.optionalString mapGroup " --map-group=1000"} bash <<'INNER_NS'
         ${body}
         INNER_NS
         OUTER_NS
@@ -625,7 +625,7 @@ EOF
                 fi
                 exec "$@"
               '';
-            in runInTmpfsNs pkgs ''
+            in runInTmpfsNs pkgs {} ''
               mkdir -p /tmp/playwright-home
 
               # ── Claude CLI config ──────────────────────────────────────
@@ -983,7 +983,7 @@ EOF
             # Fixed port env vars — fixtures inherit these
             CYDO_LISTEN_PORT = "3940";
 
-            buildPhase = runInTmpfsNs pkgs ''
+            buildPhase = runInTmpfsNs pkgs {} ''
               CELL_START=$EPOCHREALTIME
               ${lib.optionalString profile ''
               ${pkgs.python3}/bin/python3 ${./docs/tools/e2e-cell-memory.py} "$NIX_BUILD_TOP/memory.jsonl" &
@@ -1518,7 +1518,10 @@ EOF
             touch "$out"
           '';
 
-          unittests = pkgs.buildDubPackage {
+          unittests = let
+            nixForUnitTests = pkgs.nixVersions.latest;
+            nixFixtureClosure = pkgs.closureInfo { rootPaths = [ pkgs.hello ]; };
+          in pkgs.buildDubPackage {
             pname = "cydo-unittests";
             inherit version;
             src = backendSrc;
@@ -1529,7 +1532,7 @@ EOF
 
             dubLock = ./dub-lock.json;
 
-            nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
+            nativeBuildInputs = [ pkgs.git pkgs.pkg-config pkgs.bubblewrap nixForUnitTests pkgs.nodejs_22 ];
             buildInputs = [ pkgs.sqlite pkgs.openssl pkgs.zlib ];
 
             CI = "1";
@@ -1537,17 +1540,12 @@ EOF
             CYDO_TEST_CYDO_BIN = "${backendDebug}/bin/cydo";
             CYDO_TEST_GIT_BIN = "${pkgs.git}/bin/git";
 
-            # The Codex driver's exact-shape grammar transcribes the model
-            # catalog compiled into this binary; a unit test reads the catalog
-            # back out of it and fails when a version bump changes it.
-            CYDO_TEST_CODEX_BIN = "${codex}/bin/codex";
+            CYDO_TEST_EXTERNAL = "1";
             CYDO_TEST_CLAUDE_BIN = "${pkgs.claude-code}/bin/claude";
+            CYDO_TEST_NIX_BIN = "${nixForUnitTests}/bin/nix";
+            CYDO_TEST_NIX_STORE_FIXTURE = "${pkgs.hello}";
             # Unit tests read the shipped gate templates from this directory.
             CYDO_TEST_DEFS = "${./defs}";
-            # Real bwrap cannot create namespaces inside the Nix build sandbox.
-            CYDO_TEST_SKIP_BWRAP = "1";
-            # The build sandbox has no Nix store database or daemon socket.
-            CYDO_TEST_SKIP_NIX_STORE = "1";
 
             CYDO_TEST_PACKAGED_TASK_TYPES = "${./defs}/task-types.yaml";
             CYDO_TEST_TASK_TYPE_ICON_SOURCE = "${./web/src/components/TaskTypeIcon.tsx}";
@@ -1561,7 +1559,12 @@ EOF
 
             buildPhase = ''
               runHook preBuild
-            '' + runInTmpfsNs pkgs ''
+            '' + runInTmpfsNs pkgs { mapGroup = true; } ''
+              export CYDO_TEST_NIX_STATE_DIR="$TMPDIR/nix-state"
+              NIX_REMOTE=local NIX_STATE_DIR="$CYDO_TEST_NIX_STATE_DIR" \
+                NIX_LOG_DIR="$CYDO_TEST_NIX_STATE_DIR/logs" \
+                ${nixForUnitTests}/bin/nix-store --load-db < ${nixFixtureClosure}/registration || exit 1
+
               # The builder inherits SIG_IGN for SIGPIPE, which would mask a missing runner initialization.
               env --default-signal=PIPE dub test --skip-registry=all
             '' + ''
@@ -1822,12 +1825,6 @@ EOF
               # Host live-store tests need path-info --json-format 1 in the dev shell.
               nixVersions.latest
             ];
-
-            # The Codex driver's exact-shape grammar transcribes the model
-            # catalog compiled into this binary; a unit test reads the catalog
-            # back out of it, so `nix develop -ic dub test` needs it too.
-            CYDO_TEST_CODEX_BIN = "${self.packages.${system}.codex-cli}/bin/codex";
-            CYDO_TEST_CLAUDE_BIN = "${pkgs.claude-code}/bin/claude";
           };
         });
     };

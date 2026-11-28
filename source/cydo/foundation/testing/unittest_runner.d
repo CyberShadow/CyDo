@@ -8,6 +8,7 @@ import core.runtime : Runtime, UnitTestResult;
 import core.stdc.stdio : fprintf, printf, stderr;
 import std.process : environment;
 
+import cydo.foundation.testing : externalTestsSkipped, runExternalTests;
 import cydo.foundation.platform.signals : initializeProcessSignals;
 
 private extern (C) void _d_print_throwable(Throwable throwable);
@@ -39,6 +40,12 @@ private UnitTestResult runUnitTests()
 			environment.remove("TMPDIR");
 		else
 			environment["TMPDIR"] = originalTmpDir;
+	}
+
+	if ("CYDO_TEST_EXTERNAL" in environment)
+	{
+		assert(environment["CYDO_TEST_EXTERNAL"] == "1", "CYDO_TEST_EXTERNAL must be unset or 1");
+		runExternalTests = true;
 	}
 
 	// The server sets this disposition, and Nix builder inheritance can hide its absence.
@@ -83,6 +90,7 @@ private UnitTestResult runUnitTests()
 		if (passed)
 			++result.passed;
 	}
+	printf("%llu external tests skipped\n", cast(ulong) externalTestsSkipped);
 	return result;
 }
 
