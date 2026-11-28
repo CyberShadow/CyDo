@@ -12,7 +12,7 @@ import { useCurrentTheme } from "../useTheme";
 import { CopyButton, CodePre } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
 import { LocalFileContext } from "./LocalFileContext";
-import { LiveFilePreview } from "./file-preview/LiveFilePreview";
+import { LiveFilePreview, liveFileUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
   type FileLinkNode,
@@ -366,7 +366,7 @@ function useLinkHost(
               {path}
             </figcaption>
             <div class="local-file-expansion-body">
-              <LiveFilePreview path={path} />
+              <LiveFilePreview path={path} linkImage />
             </div>
           </figure>,
         );
@@ -454,11 +454,55 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     );
   }
   const { path, expanded, toggle } = link;
+  const title = node.title ?? path;
+  const nestedControls =
+    !insideAnchor && node.type === "link"
+      ? collectHostedLinks(node.children, access.baseDir).map(
+          ({ node: child }, index) => {
+            const nested = host.links.get(child)!;
+            return nested.kind === "local" ? (
+              <LocalFileControls
+                key={index}
+                path={nested.path}
+                expanded={nested.expanded}
+                toggle={nested.toggle}
+              />
+            ) : null;
+          },
+        )
+      : null;
   return (
     <span class="local-file-link">
-      <span class="local-file-link-label" title={node.title ?? path}>
-        {label}
-      </span>
+      {insideAnchor ? (
+        <span class="local-file-link-label" title={title}>
+          {label}
+        </span>
+      ) : (
+        <a
+          class="local-file-link-label"
+          href={liveFileUrl(access.tid, path)}
+          title={title}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(event) => {
+            if (
+              event.button !== 0 ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              event.altKey
+            )
+              return;
+            event.preventDefault();
+            toggle();
+          }}
+        >
+          <InsideAnchorContext.Provider value={true}>
+            {label}
+          </InsideAnchorContext.Provider>
+        </a>
+      )}
+      {nestedControls}
       {!insideAnchor && (
         <LocalFileControls path={path} expanded={expanded} toggle={toggle} />
       )}

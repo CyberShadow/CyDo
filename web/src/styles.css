@@ -1815,7 +1815,7 @@ button.task-bar-title {
   text-decoration: underline;
 }
 
-.local-file-link-label {
+.markdown .local-file-link-label {
   color: var(--filepath);
 }
 
@@ -1878,6 +1878,13 @@ button.task-bar-title {
 .local-file-expansion-body .tool-result-images,
 .local-file-expansion-body .tool-result-image {
   margin-bottom: 0;
+}
+
+.live-file-image-link {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  cursor: zoom-in;
 }
 
 .markdown table {

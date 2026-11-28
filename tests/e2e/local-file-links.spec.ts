@@ -23,7 +23,7 @@ test(
     await enterSession(page);
     await sendMessage(
       page,
-      `reply with "- ![shot](${screenshotPath})\n- [notes](linked.md)"`,
+      `reply with "- ![shot](${screenshotPath})\n- See [notes](linked.md) for details."`,
     );
 
     const reply = assistantText(page, "notes");
@@ -49,7 +49,21 @@ test(
     });
     await expect(expandNotes).toHaveAttribute("aria-expanded", "false");
     await expect(notesPanel).toHaveCount(0);
-    await expandNotes.click();
+    const label = notes.getByRole("link", { name: "notes", exact: true });
+    await label.scrollIntoViewIfNeeded();
+    const labelBox = (await label.boundingBox())!;
+    const midline = labelBox.y + labelBox.height / 2;
+    await page.mouse.move(labelBox.x - 5, midline);
+    await page.mouse.down();
+    await page.mouse.move(labelBox.x + labelBox.width - 1, midline, {
+      steps: 12,
+    });
+    await page.mouse.up();
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toContain(
+      "note",
+    );
+    await expect(notesPanel).toHaveCount(0);
+    await label.click();
     await notesPanel.scrollIntoViewIfNeeded();
     const firstHeading = { name: "First heading", level: 1, exact: true };
     await expect(notesPanel.getByRole("heading", firstHeading)).toBeVisible();

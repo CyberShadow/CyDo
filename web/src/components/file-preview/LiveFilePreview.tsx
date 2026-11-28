@@ -13,7 +13,7 @@ type LiveFileState =
 
 const loading: LiveFileState = { kind: "loading" };
 
-function liveFileUrl(tid: number, path: string): string {
+export function liveFileUrl(tid: number, path: string): string {
   return `/api/live-file?tid=${tid}&path=${encodeURIComponent(path)}`;
 }
 
@@ -76,12 +76,28 @@ function useLiveFile(tid: number, path: string) {
   return { placeholder, state };
 }
 
-export function LiveFilePreview({ path }: { path: string }) {
+export function LiveFilePreview({
+  path,
+  linkImage = false,
+}: {
+  path: string;
+  linkImage?: boolean;
+}) {
   const access = useLiveFileAccess(path);
-  return access ? <LiveFileContent tid={access.tid} path={path} /> : null;
+  return access ? (
+    <LiveFileContent tid={access.tid} path={path} linkImage={linkImage} />
+  ) : null;
 }
 
-function LiveFileContent({ tid, path }: { tid: number; path: string }) {
+function LiveFileContent({
+  tid,
+  path,
+  linkImage,
+}: {
+  tid: number;
+  path: string;
+  linkImage: boolean;
+}) {
   const { placeholder, state } = useLiveFile(tid, path);
 
   return (
@@ -90,7 +106,19 @@ function LiveFileContent({ tid, path }: { tid: number; path: string }) {
       {state.kind === "unavailable" && (
         <div class="source-loading">Unavailable: {state.reason}</div>
       )}
-      {state.kind === "image" && <ResultImages srcs={[state.dataUrl]} />}
+      {state.kind === "image" &&
+        (linkImage ? (
+          <a
+            class="live-file-image-link"
+            href={liveFileUrl(tid, path)}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ResultImages srcs={[state.dataUrl]} />
+          </a>
+        ) : (
+          <ResultImages srcs={[state.dataUrl]} />
+        ))}
       {state.kind === "text" &&
         (isPatchPath(path) ? (
           <DiffResult content={state.text} />

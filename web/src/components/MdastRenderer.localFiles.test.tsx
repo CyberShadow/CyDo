@@ -118,7 +118,7 @@ describe("Markdown local file layout", () => {
     const link = buttons[0]!;
     const embed = buttons[1]!;
 
-    expect(paragraph.querySelector("a, figure")).toBeNull();
+    expect(paragraph.querySelector("figure")).toBeNull();
     expect(link.getAttribute("aria-expanded")).toBe("false");
     expect(embed.getAttribute("aria-expanded")).toBe("true");
     expect(caption(paragraph.nextElementSibling!)).toBe("/x/embed.txt");
@@ -133,6 +133,86 @@ describe("Markdown local file layout", () => {
     await click(embed);
     expect(embed.getAttribute("aria-expanded")).toBe("false");
     expect(caption(paragraph.nextElementSibling!)).toBe("/x/link.png");
+  });
+
+  it("gives a local file label a new-tab destination", async () => {
+    const root = await mount("[Report](<docs/my report.txt>)");
+    const label = root.querySelector<HTMLAnchorElement>("p a");
+
+    expect(label?.textContent).toBe("Report");
+    expect(label?.getAttribute("href")).toBe(
+      "/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fmy%20report.txt",
+    );
+    expect(label?.target).toBe("_blank");
+    expect(label?.relList.contains("noopener")).toBe(true);
+    expect(label?.relList.contains("noreferrer")).toBe(true);
+  });
+
+  it("prevents navigation and toggles the preview on a plain label click", async () => {
+    const root = await mount("[Report](/w/report.txt)");
+    const label = root.querySelector("p a")!;
+    expect(captions(root)).toEqual([]);
+
+    for (const expected of [["/w/report.txt"], []]) {
+      const event = new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(() => {
+        label.dispatchEvent(event);
+      });
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(captions(root)).toEqual(expected);
+    }
+  });
+
+  it.each([
+    ["Ctrl-click", "click", { ctrlKey: true }],
+    ["middle click", "auxclick", { button: 1 }],
+  ] as const)(
+    "leaves %s on the label to the browser",
+    async (_name, type, init) => {
+      const root = await mount("[Report](/w/report.txt)");
+      const label = root.querySelector("p a")!;
+      const event = new MouseEvent(type, {
+        ...init,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(() => {
+        label.dispatchEvent(event);
+      });
+
+      expect(event.defaultPrevented).toBe(false);
+      expect(captions(root)).toEqual([]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("wraps the preview image in a new-tab link to the file", async () => {
+    const response = new Response(null, {
+      headers: { "Content-Type": "image/png" },
+    });
+    vi.spyOn(response, "blob").mockResolvedValue(
+      new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], {
+        type: "image/png",
+      }),
+    );
+    fetchMock.mockResolvedValue(response);
+    const root = await mount("![Screenshot](/w/shot.png)");
+    await actPoll({
+      description: "the preview image",
+      ready: () => root.querySelector("figure img") !== null,
+    });
+
+    const link = root.querySelector("figure img")!.closest("a");
+    expect(link?.getAttribute("href")).toBe(
+      "/api/live-file?tid=7&path=%2Fw%2Fshot.png",
+    );
+    expect(link?.target).toBe("_blank");
+    expect(link?.relList.contains("noopener")).toBe(true);
+    expect(link?.relList.contains("noreferrer")).toBe(true);
   });
 
   it("places each consecutive embed panel immediately after its source line", async () => {
@@ -346,6 +426,7 @@ describe("Markdown local file layout", () => {
     expect(
       controls(root).map((button) => button.getAttribute("aria-label")),
     ).toEqual(["Expand /w/shot.png", "Expand /w/report.md"]);
+    expect(root.querySelector("a button")).toBeNull();
     expect(captions(root)).toEqual([]);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fw%2Fshot.png",
@@ -455,6 +536,7 @@ describe("Markdown file previews", () => {
     expect(root.querySelector(".local-file-link-inert")?.textContent).toBe(
       "notes",
     );
+    expect(root.querySelector("a")).toBeNull();
     expect(controls(root)).toHaveLength(0);
     expect(captions(root)).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
