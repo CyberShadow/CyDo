@@ -1,3 +1,4 @@
+import { taskStateFromEntry } from "./taskFrames";
 // Driver identity for tasks whose transcript comes from a history replay.
 //
 // On a page reload the frontend learns about a task from `tasks_list` /
@@ -19,10 +20,7 @@ import { reduceMessage } from "./sessionReducer";
 import { qualifiedToolKey } from "./toolIdentity";
 import { type TaskState } from "./types";
 import bashEditDiff from "./testFixtures/claude-bash-edit-diff.json";
-import {
-  taskStateFromEntry,
-  type TaskSnapshotEntry,
-} from "./useSessionManager";
+import { type TaskSnapshotEntry } from "./useSessionManager";
 
 function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
   return event as Parameters<typeof reduceMessage>[1];

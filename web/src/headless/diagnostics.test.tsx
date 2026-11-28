@@ -84,8 +84,8 @@ describe("unknownAgentData", () => {
 
   it("reports an unrecognized event outside a turn", () => {
     const model = new TaskModel();
-    model.create(1, undefined);
-    model.create(2, 1);
+    model.applyControl({ type: "task_created", tid: 1 });
+    model.applyControl({ type: "task_created", tid: 2, parent_tid: 1 });
     model.applyEvent(2, unrecognized);
 
     expect(model.unknownAgentData()).toEqual([
@@ -202,13 +202,16 @@ describe("unknownAgentData", () => {
 
   function completedBash() {
     const model = new TaskModel();
-    model.snapshot({
-      tid: 2,
-      child_count: 0,
-      alive: true,
-      resumable: true,
-      isProcessing: true,
-      driver: "claude",
+    model.applyControl({
+      type: "task_updated",
+      task: {
+        tid: 2,
+        child_count: 0,
+        alive: true,
+        resumable: true,
+        isProcessing: true,
+        driver: "claude",
+      },
     });
     model.applyEvent(2, toolStart);
     model.applyEvent(2, toolComplete);

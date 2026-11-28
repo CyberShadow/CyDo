@@ -1,11 +1,23 @@
 import { eventFindings } from "./diagnostics";
-import { beginTaskHistoryReplay } from "../historyReplayReset";
-import type { AgnosticEvent, TaskListEntry } from "../protocol";
-import { reduceMessage, replaceHistoryBoundary } from "../sessionReducer";
+import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
+import type { AgnosticEvent, ControlMessage, TaskListEntry } from "../protocol";
+import { replaceHistoryBoundary } from "../sessionReducer";
+import {
+  applyTaskControl,
+  assertNever,
+  reduceAgentAck,
+  reduceTaskEvent,
+  reduceUnconfirmedUserMessage,
+  requestHistoryReply,
+  taskStateFromCreated,
+  taskStateFromEntry,
+} from "../taskFrames";
 import { makeTaskState, type TaskState } from "../types";
 
 export class TaskModel {
   readonly tasks = new Map<number, TaskState>();
+  readonly draftStore = createOrdinaryDraftStore();
+  devMode: boolean | undefined;
   private readonly findings = new Set<string>();
 
   childTids(parentTid: number, relationType: string) {
@@ -33,14 +45,7 @@ export class TaskModel {
 
   applyEvent(tid: number, event: AgnosticEvent, seq?: number, ts?: number) {
     this.classify(tid, event);
-    this.update(tid, (state) => {
-      const next = reduceMessage(state, event, seq, ts);
-      return seq !== undefined &&
-        (event.type === "item/started" || event.type === "turn/stop") &&
-        event.history_boundary !== undefined
-        ? replaceHistoryBoundary(next, event, seq)
-        : next;
-    });
+    this.update(tid, (state) => reduceTaskEvent(state, event, seq, ts));
   }
 
   replaceBoundary(tid: number, event: AgnosticEvent, seq: number) {
@@ -48,47 +53,103 @@ export class TaskModel {
     this.update(tid, (state) => replaceHistoryBoundary(state, event, seq));
   }
 
-  snapshot(task: TaskListEntry) {
-    this.update(task.tid, (state) => ({
-      ...state,
-      parentTid: task.parent_tid,
-      archived: task.archived,
-      relationType: task.relation_type,
-      driver: task.driver,
-      childCount: task.child_count,
-      alive: task.alive,
-      canStop: task.canStop ?? false,
-      stdinClosed: task.stdinClosed ?? false,
-      resumable: task.resumable,
-      isProcessing: task.isProcessing,
-      status: task.status ?? state.status,
-      title: task.title,
-    }));
-  }
-
-  create(
+  applyUnconfirmed(
     tid: number,
-    parentTid: TaskState["parentTid"],
-    relationType?: TaskState["relationType"],
+    event: AgnosticEvent,
+    correlationId?: string,
+    nativeUuid?: string,
   ) {
-    this.update(tid, (state) => ({ ...state, parentTid, relationType }));
+    const task = this.tasks.get(tid);
+    if (task)
+      this.tasks.set(
+        tid,
+        reduceUnconfirmedUserMessage(task, event, correlationId, nativeUuid),
+      );
   }
 
-  setTitle(tid: number, title: string) {
-    this.update(tid, (state) => ({ ...state, title }));
+  applyAgentAck(tid: number, nonce: string) {
+    const task = this.tasks.get(tid);
+    if (task) this.tasks.set(tid, reduceAgentAck(task, nonce));
   }
 
-  startHistory(tid: number, total: number) {
-    this.update(tid, (state) => beginTaskHistoryReplay(state, total));
+  requestHistory(tid: number) {
+    const task = this.tasks.get(tid);
+    if (!task)
+      throw new Error(`Cannot request history for unknown task ${tid}`);
+    this.tasks.set(tid, requestHistoryReply(task));
   }
 
-  endHistory(tid: number) {
-    this.update(tid, (state) => ({
-      ...state,
-      historyLoaded: true,
-      everLoaded: true,
-      historyTotal: undefined,
-      historyReceived: undefined,
-    }));
+  private snapshot(entry: TaskListEntry) {
+    const previous = this.tasks.get(entry.tid);
+    this.tasks.set(
+      entry.tid,
+      taskStateFromEntry(entry, previous, previous?.uuid),
+    );
+  }
+
+  applyControl(msg: ControlMessage) {
+    switch (msg.type) {
+      case "tasks_list":
+        msg.tasks.forEach((entry) => {
+          this.snapshot(entry);
+        });
+        break;
+      case "task_updated":
+        this.snapshot(msg.task);
+        break;
+      case "task_created":
+        this.tasks.set(msg.tid, taskStateFromCreated(msg));
+        break;
+      case "task_deleted": {
+        const task = this.tasks.get(msg.tid);
+        if (task) this.draftStore.retire(task.uuid);
+        this.tasks.delete(msg.tid);
+        break;
+      }
+      case "cydo/submission_rejected": {
+        if (msg.tid === undefined) break;
+        const task = this.tasks.get(msg.tid);
+        if (task) this.tasks.set(msg.tid, applyTaskControl(task, msg));
+        break;
+      }
+      case "title_update":
+      case "task_reload":
+      case "task_history_start":
+      case "task_history_end":
+      case "suggestions_update":
+      case "history_operations":
+      case "undo_preview":
+      case "undo_result":
+      case "ask_user_question":
+      case "permission_prompt": {
+        const task = this.tasks.get(msg.tid);
+        if (task) this.tasks.set(msg.tid, applyTaskControl(task, msg));
+        break;
+      }
+      case "draft_updated": {
+        const task = this.tasks.get(msg.tid);
+        if (task) {
+          this.tasks.set(msg.tid, applyTaskControl(task, msg));
+          this.draftStore.applyRemote(task.uuid, msg);
+        }
+        break;
+      }
+      case "server_status":
+        this.devMode = msg.dev_mode;
+        break;
+      case "focus_hint":
+      case "workspaces_list":
+      case "scan_status":
+      case "task_types_list":
+      case "project_task_types_list":
+      case "agents_list":
+      case "notices_list":
+      case "agent_usage":
+        break;
+      case "error":
+        throw new Error(JSON.stringify(msg));
+      default:
+        assertNever(msg);
+    }
   }
 }

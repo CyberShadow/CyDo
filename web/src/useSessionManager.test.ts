@@ -1,3 +1,4 @@
+import { taskStateFromEntry } from "./taskFrames";
 import { describe, expect, it, vi } from "vitest";
 import { makeTaskState } from "./types";
 
@@ -8,7 +9,6 @@ vi.hoisted(() => {
 import {
   projectDraftTask,
   taskObservationFromEntry,
-  taskStateFromEntry,
   type TaskSnapshotEntry,
 } from "./useSessionManager";
 

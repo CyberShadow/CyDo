@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ItemStartedEvent } from "../generated/protocol";
+import type { ControlMessage, TaskListEntry } from "../protocol";
+import type { TaskState } from "../types";
 import { TaskModel } from "./taskModel";
 
 function userMessage(text: string): ItemStartedEvent {
@@ -14,10 +16,25 @@ function userMessage(text: string): ItemStartedEvent {
 describe("TaskModel", () => {
   it("finds child IDs by both parent and relation", () => {
     const model = new TaskModel();
-    model.create(1, undefined);
-    model.create(2, 1, "subtask");
-    model.create(3, 1, "continuation");
-    model.create(4, 2, "subtask");
+    model.applyControl({ type: "task_created", tid: 1 });
+    model.applyControl({
+      type: "task_created",
+      tid: 2,
+      parent_tid: 1,
+      relation_type: "subtask",
+    });
+    model.applyControl({
+      type: "task_created",
+      tid: 3,
+      parent_tid: 1,
+      relation_type: "continuation",
+    });
+    model.applyControl({
+      type: "task_created",
+      tid: 4,
+      parent_tid: 2,
+      relation_type: "subtask",
+    });
 
     expect(model.childTids(1, "subtask")).toEqual([2]);
     expect(model.childTids(1, "continuation")).toEqual([3]);
@@ -40,15 +57,18 @@ describe("TaskModel", () => {
 
   it("rebuilds the transcript on replay while preserving task metadata", () => {
     const model = new TaskModel();
-    model.snapshot({
-      tid: 2,
-      parent_tid: 1,
-      child_count: 0,
-      alive: false,
-      resumable: true,
-      isProcessing: false,
-      driver: "claude",
-      title: "Child task",
+    model.applyControl({
+      type: "task_updated",
+      task: {
+        tid: 2,
+        parent_tid: 1,
+        child_count: 0,
+        alive: false,
+        resumable: true,
+        isProcessing: false,
+        driver: "claude",
+        title: "Child task",
+      },
     });
     model.applyEvent(2, {
       type: "item/started",
@@ -57,14 +77,14 @@ describe("TaskModel", () => {
       text: "Removed output",
     });
 
-    model.startHistory(2, 1);
+    model.applyControl({ type: "task_history_start", tid: 2, total: 1 });
     expect(model.tasks.get(2)).toMatchObject({
       historyLoaded: false,
       historyTotal: 1,
       historyReceived: 0,
     });
     model.applyEvent(2, userMessage("Stored prompt"), 1);
-    model.endHistory(2);
+    model.applyControl({ type: "task_history_end", tid: 2 });
 
     const task = model.tasks.get(2)!;
     expect(task).toMatchObject({
@@ -109,9 +129,9 @@ describe("TaskModel", () => {
       reason: "Unsupported event: vendor/live-only",
     });
 
-    model.startHistory(1, 1);
+    model.applyControl({ type: "task_history_start", tid: 1, total: 1 });
     model.applyEvent(1, userMessage("Stored prompt"), 1);
-    model.endHistory(1);
+    model.applyControl({ type: "task_history_end", tid: 1 });
 
     expect(model.unknownAgentData()).toEqual([
       'Task 1: Unrecognized agent data: "Unsupported event: vendor/live-only"',
@@ -125,9 +145,9 @@ describe("TaskModel", () => {
       extras: { vendorReplay: "same metadata" },
     };
     model.applyEvent(1, message, 1);
-    model.startHistory(1, 1);
+    model.applyControl({ type: "task_history_start", tid: 1, total: 1 });
     model.applyEvent(1, message, 1);
-    model.endHistory(1);
+    model.applyControl({ type: "task_history_end", tid: 1 });
 
     expect(model.unknownAgentData()).toEqual([
       'Task 1: Unknown extra fields: {"vendorReplay":"same metadata"}',
@@ -140,10 +160,238 @@ describe("TaskModel", () => {
       ...userMessage("Stored prompt"),
       history_boundary: { anchor: "line:12", kind: "user" },
     };
-    model.startHistory(1, 1);
+    model.applyControl({ type: "task_history_start", tid: 1, total: 1 });
     model.applyEvent(1, message, 4);
-    model.endHistory(1);
+    model.applyControl({ type: "task_history_end", tid: 1 });
 
     expect(model.tasks.get(1)?.replacementEvents.get(4)).toEqual(message);
   });
+});
+
+it("tracks permission and Ask User forms until their control frames clear them", () => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  const ask = {
+    type: "ask_user_question",
+    tid: 1,
+    tool_use_id: "ask",
+    questions: [],
+  } as const;
+  const permission = {
+    type: "permission_prompt",
+    tid: 1,
+    tool_use_id: "permission",
+    tool_name: "Bash",
+    name: "Bash",
+    input: { command: "pwd" },
+    reason: "Requires approval",
+  } as const;
+  model.applyControl({ ...ask, questions: [] });
+  model.applyControl(permission);
+  expect(model.tasks.get(1)?.pendingAskUser?.toolUseId).toBe("ask");
+  expect(model.tasks.get(1)?.pendingPermission?.reason).toBe(
+    "Requires approval",
+  );
+  model.applyControl({ ...permission, tool_use_id: "" });
+  expect(model.tasks.get(1)?.pendingPermission).toBeNull();
+  expect(model.tasks.get(1)?.pendingAskUser?.toolUseId).toBe("ask");
+  model.applyControl({ ...ask, tool_use_id: "", questions: [] });
+  expect(model.tasks.get(1)?.pendingAskUser).toBeNull();
+});
+
+it("loads a task list and merges a later snapshot into the same task", () => {
+  const model = new TaskModel();
+  const entry: TaskListEntry = {
+    tid: 1,
+    title: "Initial title",
+    child_count: 0,
+    alive: false,
+    resumable: true,
+    isProcessing: false,
+  };
+  model.applyControl({ type: "tasks_list", complete: true, tasks: [entry] });
+  expect(model.tasks.get(1)).toMatchObject({
+    title: "Initial title",
+    resumable: true,
+  });
+  const uuid = model.tasks.get(1)!.uuid;
+  model.applyControl({
+    type: "task_updated",
+    task: { ...entry, title: "Updated title", isProcessing: true },
+  });
+  expect(model.tasks.get(1)).toMatchObject({
+    uuid,
+    title: "Updated title",
+    isProcessing: true,
+  });
+});
+
+it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
+  {
+    frame: { type: "title_update", tid: 1, title: "Renamed" },
+    expected: { title: "Renamed" },
+  },
+  {
+    frame: { type: "suggestions_update", tid: 1, suggestions: ["Review"] },
+    expected: { suggestions: { items: ["Review"] } },
+  },
+  {
+    frame: {
+      type: "history_operations",
+      tid: 1,
+      history_operations: { fork: { user: "jsonl" }, undo: {} },
+    },
+    expected: { historyOperations: { fork: { user: "jsonl" }, undo: {} } },
+  },
+  {
+    frame: {
+      type: "undo_preview",
+      tid: 1,
+      correlation_id: "undo-request",
+      can_revert_files: false,
+      messages_removed: 2,
+      count_unit: "history_entries",
+    },
+    expected: {
+      undoPending: {
+        anchor: "",
+        kind: "history_entries",
+        messagesRemoved: 2,
+        canRevertFiles: false,
+        retainsPrompt: false,
+      },
+    },
+  },
+  {
+    frame: { type: "undo_result", tid: 1, output: "Undo complete" },
+    expected: { undoResult: "Undo complete" },
+  },
+])("routes $frame.type to the addressed task", ({ frame, expected }) => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyControl({ type: "task_created", tid: 2 });
+  const otherTask = model.tasks.get(2);
+  if (frame.type === "undo_preview") {
+    const task = model.tasks.get(1)!;
+    model.tasks.set(1, {
+      ...task,
+      undoPending: {
+        kind: "requesting",
+        anchor: "",
+        retainsPrompt: false,
+        requestId: frame.correlation_id,
+      },
+    });
+  }
+  model.applyControl(frame);
+  expect(model.tasks.get(1)).toMatchObject(expected);
+  expect(model.tasks.get(2)).toEqual(otherTask);
+});
+
+it("resets the old transcript on reload and reconciles the draft when the reply ends", () => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyEvent(1, userMessage("Omitted prompt"), 1);
+  model.applyControl({ type: "task_reload", tid: 1 });
+  expect(model.tasks.get(1)?.messages).toEqual([]);
+
+  model.requestHistory(1);
+  model.applyControl({ type: "task_history_start", tid: 1, total: 0 });
+  expect(model.tasks.get(1)).toMatchObject({
+    pendingHistoryReplies: 1,
+    historyTotal: 0,
+  });
+  model.applyControl({ type: "task_history_end", tid: 1 });
+  expect(model.tasks.get(1)).toMatchObject({
+    pendingHistoryReplies: 0,
+    historyLoaded: true,
+    inputDraft: "Omitted prompt",
+  });
+});
+
+it("applies remote draft updates to the ordinary composer store", () => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  const uuid = model.tasks.get(1)!.uuid;
+  model.draftStore.ensure(uuid, "Before");
+  model.applyControl({
+    type: "draft_updated",
+    tid: 1,
+    old_draft: "Before",
+    new_draft: "After",
+  });
+  expect(model.tasks.get(1)?.serverDraft).toBe("After");
+  expect(model.draftStore.read(uuid)).toBe("After");
+});
+
+it("removes the deleted task and retires its draft", () => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyControl({ type: "task_created", tid: 2 });
+  const uuid = model.tasks.get(1)!.uuid;
+  model.draftStore.ensure(uuid, "Draft");
+  model.applyControl({ type: "task_deleted", tid: 1 });
+  expect([...model.tasks.keys()]).toEqual([2]);
+  expect(model.draftStore.read(uuid)).toBeUndefined();
+});
+
+it("learns dev mode from server status", () => {
+  const model = new TaskModel();
+  expect(model.devMode).toBeUndefined();
+  model.applyControl({
+    type: "server_status",
+    build_id: "test",
+    ui: {
+      usage: { coloring: "pace", remaining: false },
+      sidebar: { order: "oldest_first", sort: "creation" },
+    },
+    heic_conversion: { available: false },
+    auth_enabled: false,
+    dev_mode: true,
+  });
+  expect(model.devMode).toBe(true);
+  model.applyControl({
+    type: "server_status",
+    build_id: "test",
+    ui: {
+      usage: { coloring: "pace", remaining: false },
+      sidebar: { order: "oldest_first", sort: "creation" },
+    },
+    heic_conversion: { available: false },
+    auth_enabled: false,
+    dev_mode: false,
+  });
+  expect(model.devMode).toBe(false);
+});
+
+it("throws on a server error with its task and message", () => {
+  const model = new TaskModel();
+  const frame = { type: "error", tid: 1, message: "Undo failed" } as const;
+  expect(() => {
+    model.applyControl(frame);
+  }).toThrow(JSON.stringify(frame));
+});
+
+it("routes unconfirmed messages and acknowledgments into the task transcript", () => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyUnconfirmed(1, userMessage("Pending prompt"), "nonce-1");
+  expect(model.tasks.get(1)?.messages).toMatchObject([
+    {
+      type: "user",
+      nonce: "nonce-1",
+      ackState: 3,
+      content: [{ text: "Pending prompt" }],
+    },
+  ]);
+  model.applyAgentAck(1, "nonce-1");
+  expect(model.tasks.get(1)?.messages).toMatchObject([{ ackState: 2 }]);
+});
+
+it("rejects history bookkeeping for an unknown task without creating it", () => {
+  const model = new TaskModel();
+  expect(() => {
+    model.requestHistory(5);
+  }).toThrow("Cannot request history for unknown task 5");
+  expect(model.tasks.has(5)).toBe(false);
 });

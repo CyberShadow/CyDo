@@ -263,6 +263,16 @@ it("returns the replay state even when a live message arrives before the next po
     content: [{ type: "text", text: "Live prompt" }],
     meta: { label: "Live-only label" },
   } as const;
+  socket.receive({
+    type: "task_updated",
+    task: {
+      tid: 1,
+      alive: false,
+      resumable: true,
+      isProcessing: false,
+      child_count: 0,
+    },
+  });
   const replayed = client.reloadHistory(1);
   socket.receive({ type: "task_history_start", tid: 1, total: 0 });
   socket.receive({ type: "task_history_end", tid: 1 });
@@ -272,4 +282,173 @@ it("returns the replay state even when a live message arrives before the next po
   expect(client.tasks.get(1)?.messages).toMatchObject([
     { cydoMeta: { label: "Live-only label" } },
   ]);
+});
+
+it("balances pending replies after a server-initiated task reload", () => {
+  const client = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
+  socket.receive({ type: "task_history_end", tid: 1 });
+  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(0);
+
+  socket.receive({ type: "task_reload", tid: 1 });
+  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(1);
+  expect(client.tasks.get(1)?.historyLoaded).toBe(false);
+  socket.receive({ type: "task_history_start", tid: 1, total: 0 });
+  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(1);
+  socket.receive({ type: "task_history_end", tid: 1 });
+  expect(client.tasks.get(1)).toMatchObject({
+    pendingHistoryReplies: 0,
+    historyLoaded: true,
+  });
+});
+
+function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
+  socket.receive({ type: "task_history_start", tid, total: rows.length });
+  rows.forEach((text, seq) => {
+    socket.receive({
+      tid,
+      seq,
+      event: {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: text,
+        content: [{ type: "text", text }],
+      },
+    });
+  });
+  socket.receive({ type: "task_history_end", tid });
+}
+
+it("rejects ambiguous attribution before either distinct bundle arrives", async () => {
+  const client = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({ type: "task_created", tid: 1 });
+  const explicit = client.reloadHistory(1);
+  expect(socket.sentFrames()).toEqual([{ type: "request_history", tid: 1 }]);
+  historyReply(socket, 1, "initial");
+  await vi.advanceTimersByTimeAsync(25);
+  expect(socket.sentFrames()).toEqual([
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+  ]);
+
+  const rejected = expect(explicit).rejects.toThrow(
+    "Ambiguous history reply for tid 1",
+  );
+  socket.receive({ type: "task_reload", tid: 1 });
+  historyReply(socket, 1, "new-generation bundle");
+  historyReply(socket, 1, "old-generation bundle");
+  await vi.advanceTimersByTimeAsync(25);
+  await rejected;
+});
+
+it("applies overlapping background history bundles without duplicating the final user row", () => {
+  const client = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({ type: "task_reload", tid: 1 });
+  expect(socket.sentFrames()).toHaveLength(2);
+
+  historyReply(socket, 1, "retained");
+  historyReply(socket, 1, "retained");
+  client.assertHealthy();
+  expect(client.tasks.get(1)?.messages).toMatchObject([
+    { type: "user", content: [{ text: "retained" }] },
+  ]);
+  expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(0);
+});
+
+it("drains pending history and rejects an explicit reload when the task is deleted", async () => {
+  const client = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({ type: "task_created", tid: 1 });
+  historyReply(socket, 1);
+  await client.waitForHistory();
+
+  const reload = client.reloadHistory(1, 100);
+  expect(socket.sentFrames()).toEqual([
+    { type: "request_history", tid: 1 },
+    { type: "request_history", tid: 1 },
+  ]);
+  const drained = vi.fn();
+  void client.waitForHistory().then(drained);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(drained).not.toHaveBeenCalled();
+
+  socket.receive({ type: "task_deleted", tid: 1 });
+  await Promise.all([
+    expect.soft(reload).rejects.toThrow(/task .*deleted/i),
+    vi.advanceTimersByTimeAsync(100),
+  ]);
+  expect(drained).toHaveBeenCalledOnce();
+});
+
+it("does not request history when an observed root task reloads", () => {
+  const observer = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({
+    type: "tasks_list",
+    tasks: [
+      {
+        tid: 1,
+        parent_tid: 0,
+        alive: true,
+        resumable: true,
+        isProcessing: false,
+        child_count: 0,
+      },
+    ],
+    complete: true,
+  });
+  expect(observer.tasks.has(1)).toBe(true);
+  socket.receive({
+    type: "task_updated",
+    task: {
+      tid: 1,
+      parent_tid: 0,
+      alive: false,
+      resumable: true,
+      isProcessing: false,
+      child_count: 0,
+    },
+  });
+  socket.receive({ type: "task_reload", tid: 1 });
+
+  observer.assertHealthy();
+  expect(socket.sentFrames()).toEqual([]);
+});
+
+it("resets known inactive tasks without requesting history", () => {
+  const client = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({
+    type: "task_updated",
+    task: {
+      tid: 1,
+      alive: true,
+      resumable: false,
+      isProcessing: true,
+      child_count: 0,
+    },
+  });
+  socket.receive({ type: "task_reload", tid: 1 });
+  expect(socket.sentFrames()).toEqual([]);
+  expect(client.tasks.get(1)).toMatchObject({
+    alive: false,
+    isProcessing: false,
+  });
+});
+
+it("ignores a reload for an unknown task and rejects explicit requests for it", async () => {
+  const client = new HarnessClient();
+  const socket = sockets[0]!;
+  socket.receive({ type: "task_reload", tid: 5 });
+  client.assertHealthy();
+  await expect(client.reloadHistory(5)).rejects.toThrow(
+    "Cannot request history for unknown task 5",
+  );
+  expect(socket.sentFrames()).toEqual([]);
+  expect(client.tasks.has(5)).toBe(false);
 });

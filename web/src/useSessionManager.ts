@@ -24,7 +24,6 @@ import type {
   ControlMessage,
   ContentBlock,
   DraftUpdatedMessage,
-  HistoryBoundary,
   Notice,
   TaskListEntry,
   UiConfig,
@@ -39,14 +38,20 @@ import {
   createOrdinaryDraftStore,
   type OrdinaryDraftStore,
 } from "./ordinaryDraftStore";
-import type { CydoMeta, TaskState, UndoPending } from "./types";
+import type { TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
+import { reduceAgentAckIn, replaceHistoryBoundaryIn } from "./sessionReducer";
 import {
-  reduceAgentAckIn,
-  reduceMessageIn,
-  rejectOrdinarySubmission,
-  replaceHistoryBoundaryIn,
-} from "./sessionReducer";
+  applyTaskControl,
+  hasHistoryBoundary,
+  isReplaying,
+  reduceTaskEventIn,
+  reduceUnconfirmedUserMessage,
+  requestHistoryReply,
+  taskStateFromCreated,
+  taskStateFromEntry,
+  type HistoryBoundaryEvent,
+} from "./taskFrames";
 import { deepFreeze } from "./testing/deepFreeze";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { WriteBatch } from "./writeBatch";
@@ -56,13 +61,6 @@ import {
   canonicalUserTextFromDisplayMessage,
   submissionIdentities,
 } from "./userText";
-import {
-  beginTaskHistoryReplay,
-  excludeReloadDraftUuid,
-  reconcileInputDraft,
-  resetTaskForReload,
-  snapshotUserDrafts,
-} from "./historyReplayReset";
 import {
   assertResolvedDraftForm,
   createDraftState,
@@ -94,23 +92,6 @@ import {
 } from "./routing";
 
 export type { ImageAttachment } from "./draftReconciler";
-
-type HistoryBoundaryEvent =
-  | (Extract<AgnosticEvent, { type: "item/started" }> & {
-      history_boundary: HistoryBoundary;
-    })
-  | (Extract<AgnosticEvent, { type: "turn/stop" }> & {
-      history_boundary: HistoryBoundary;
-    });
-
-function hasHistoryBoundary(
-  event: AgnosticEvent,
-): event is HistoryBoundaryEvent {
-  return (
-    (event.type === "item/started" || event.type === "turn/stop") &&
-    event.history_boundary !== undefined
-  );
-}
 
 function buildContentBlocks(
   text: string,
@@ -382,93 +363,6 @@ function makeDraftViewSnapshot(
 /** Snapshot entry shape shared by tasks_list and task_updated messages. */
 export type TaskSnapshotEntry = TaskListEntry;
 
-/** Build (or merge) the TaskState a tasks_list/task_updated snapshot entry seeds. */
-export function taskStateFromEntry(
-  entry: TaskSnapshotEntry,
-  existing: TaskState | undefined,
-  existingUuid: string | undefined,
-): TaskState {
-  const workspace = entry.workspace || "";
-  const projectPath = entry.project_path || "";
-  const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
-  const usageProfile = entry.usage_profile || undefined;
-  if (!existing || !existingUuid) {
-    const base = makeTaskState(
-      entry.tid,
-      entry.alive,
-      entry.resumable,
-      entry.title,
-      false,
-      workspace,
-      projectPath,
-      entry.parent_tid || undefined,
-      entry.relation_type || undefined,
-      entry.status || "pending",
-      entry.isProcessing || false,
-      entry.stdinClosed || false,
-      entry.needsAttention || false,
-      entry.hasPendingQuestion || false,
-      entry.task_type || undefined,
-      entry.archived || false,
-      entry.created_at || undefined,
-      entry.last_active || undefined,
-      entry.agent_name || undefined,
-      entry.entry_point || undefined,
-      entry.archiving || false,
-      entry.canStop ?? entry.alive,
-      entry.driver || undefined,
-    );
-    return {
-      ...base,
-      usageProfile,
-      uuid: existingUuid ?? base.uuid,
-      childCount: entry.child_count,
-      creatorTid: entry.creator_tid || undefined,
-      serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
-      error: entry.error || undefined,
-    };
-  }
-  // If a task becomes resumable but has no messages loaded,
-  // reset historyLoaded so JSONL history gets requested
-  // (e.g. forked tasks with pre-existing JSONL).
-  const needsHistory =
-    entry.resumable && existing.messages.length === 0 && existing.historyLoaded;
-  return {
-    ...existing,
-    alive: entry.alive,
-    resumable: entry.resumable,
-    isProcessing: entry.isProcessing || false,
-    stdinClosed: entry.stdinClosed || false,
-    canStop: entry.canStop ?? entry.alive,
-    needsAttention: entry.needsAttention || false,
-    hasPendingQuestion: entry.hasPendingQuestion || false,
-    historyLoaded: needsHistory ? false : existing.historyLoaded,
-    title: entry.title || existing.title,
-    workspace: workspace || existing.workspace,
-    projectPath: projectPath || existing.projectPath,
-    parentTid: entry.parent_tid || existing.parentTid,
-    childCount: entry.child_count,
-    relationType: entry.relation_type || existing.relationType,
-    creatorTid: entry.creator_tid || existing.creatorTid,
-    status: entry.status || existing.status,
-    taskType: entry.task_type || existing.taskType,
-    entryPoint: entry.entry_point || existing.entryPoint,
-    agentName: entry.agent_name || existing.agentName,
-    driver: entry.driver || existing.driver,
-    usageProfile,
-    suggestions:
-      entry.isProcessing && !existing.isProcessing
-        ? undefined
-        : existing.suggestions,
-    archived: entry.archived || false,
-    archiving: entry.archiving || false,
-    error: entry.error || undefined,
-    createdAt: entry.created_at || existing.createdAt,
-    lastActive: entry.last_active || existing.lastActive,
-    serverDraft: hasDraft ? entry.draft || undefined : existing.serverDraft,
-  };
-}
-
 export function taskObservationFromEntry(
   entry: TaskSnapshotEntry,
   hasKnownMessages: boolean,
@@ -538,13 +432,6 @@ function projectedTitle(text: string): string | undefined {
   return text.trim().split("\n")[0]?.slice(0, 100) || undefined;
 }
 
-/// Extract text content from a user message event (for unconfirmed display).
-function extractTextContent(msg: AgnosticEvent): string {
-  if (msg.type !== "item/started" || msg.item_type !== "user_message")
-    return "";
-  return msg.text ?? "";
-}
-
 // Mutable mirror of task states, keyed by uuid. Updated synchronously outside
 // Preact's render cycle so reducers and notification checks run immediately
 // when WebSocket messages arrive, even when Preact defers state updates in
@@ -582,10 +469,6 @@ function findByTid(tid: number): TaskState | undefined {
 
 export const getLiveTaskForTest =
   import.meta.env.MODE === "test" ? findByTid : undefined;
-
-function isReplaying(task: TaskState): boolean {
-  return !task.historyLoaded && task.historyTotal !== undefined;
-}
 
 function useTaskPublication() {
   const [tasks, setTasks] = useState(new Map<string, TaskState>());
@@ -1535,65 +1418,13 @@ export function useTaskManager(
         ...makeTaskState(tid, true),
         uuid,
       };
-      const meta = (msg as Record<string, unknown>).meta as
-        | CydoMeta
-        | undefined;
-      const content = ((msg as Record<string, unknown>).content as
-        | import("./protocol").AssistantContentBlock[]
-        | undefined) ?? [
-        { type: "text" as const, text: extractTextContent(msg) },
-      ];
-
-      const messages = prev.messages;
-      const index = messages.findIndex((message) => {
-        if (message.type !== "user") return false;
-        const identities = submissionIdentities(message);
-        return (
-          (nativeUuid !== undefined && identities.includes(nativeUuid)) ||
-          (nonce !== undefined && identities.includes(nonce))
-        );
-      });
-      if (index >= 0) {
-        const message = messages[index]!;
-        if (
-          nonce !== undefined &&
-          message.nonce === nonce &&
-          message.ackState === 4
-        ) {
-          const updated = messages.slice();
-          updated[index] = {
-            ...message,
-            ackState: 3,
-            pending: true,
-            nativeSubmissionUuid: nativeUuid,
-            isProvisional: true,
-          };
-          commitTask(uuid, { ...prev, messages: updated });
-        }
-        executeDraftEffectsRef.current(effects);
-        return;
-      }
-
-      const msgIdCounter = prev.msgIdCounter + 1;
-      const updated = {
-        ...prev,
-        msgIdCounter,
-        messages: [
-          ...messages,
-          {
-            id: `pending-${msgIdCounter}`,
-            type: "user" as const,
-            content,
-            ackState: 3 as const,
-            pending: true,
-            nonce,
-            nativeSubmissionUuid: nativeUuid,
-            cydoMeta: meta,
-            isProvisional: true,
-          },
-        ],
-      };
-      commitTask(uuid, updated);
+      const updated = reduceUnconfirmedUserMessage(
+        prev,
+        msg,
+        nonce,
+        nativeUuid,
+      );
+      if (updated !== prev) commitTask(uuid, updated);
       executeDraftEffectsRef.current(effects);
     },
     [applyDraftEvent, commitTask],
@@ -1625,10 +1456,7 @@ export function useTaskManager(
         ...makeTaskState(tid, true),
         uuid,
       };
-      const batch = batchFor(uuid);
-      let updated = reduceMessageIn(batch, prev, msg, seq, ts);
-      if (hasHistoryBoundary(msg) && seq !== undefined)
-        updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
+      const updated = reduceTaskEventIn(batchFor(uuid), prev, msg, seq, ts);
       let recoveredDraft: string | undefined;
       if (
         msg.type === "user_message/consumed" &&
@@ -1638,10 +1466,6 @@ export function useTaskManager(
         recoveredDraft = unsendRequestsRef.current.get(msg.correlation_id);
         if (recoveredDraft !== undefined)
           unsendRequestsRef.current.delete(msg.correlation_id);
-      }
-      if (isReplaying(updated)) {
-        updated = batch.object(updated);
-        updated.historyReceived = (updated.historyReceived ?? 0) + 1;
       }
       if (recoveredDraft !== undefined)
         commitTask(uuid, { ...updated, inputDraft: recoveredDraft });
@@ -1671,10 +1495,7 @@ export function useTaskManager(
         : null;
       const task = findByTid(tid);
       if (task) {
-        const updated = {
-          ...task,
-          serverDraft: new_draft || undefined,
-        };
+        const updated = applyTaskControl(task, msg);
         commitTask(task.uuid, updated, "if-present");
         if (receipt.kind === "ordinary" && !ownerAtDrain)
           ordinaryDraftStore.applyRemote(task.uuid, {
@@ -1903,18 +1724,7 @@ export function useTaskManager(
 
           // Non-draft task_created (unicast to this client for a task created
           // without a matching draft — e.g. from another code path).
-          const t = makeTaskState(
-            tid,
-            false,
-            false,
-            undefined,
-            false,
-            workspace,
-            projectPath,
-            parentTid,
-            relationType,
-            "pending",
-          );
+          const t = taskStateFromCreated(msg);
           bindTaskUuid(tid, t.uuid);
           commitTask(t.uuid, t);
           break;
@@ -2049,7 +1859,7 @@ export function useTaskManager(
           const task = findByTid(tid);
           let recovered = false;
           if (task) {
-            const updated = rejectOrdinarySubmission(task, correlation_id);
+            const updated = applyTaskControl(task, msg);
             if (updated !== task) commitTask(task.uuid, updated);
 
             if (kind !== "task_unavailable") {
@@ -2127,29 +1937,7 @@ export function useTaskManager(
           outbox.removeForTask(tid, true);
           requestedHistoryRef.current.delete(t.uuid);
 
-          const isEdit = msg.reason === "edit";
-          const excludedNativeUuid =
-            msg.reason === "continuation" ? msg.excluded_user_uuid : undefined;
-          // opensCycle: first reload of a new reconciliation cycle
-          const opensCycle = t.pendingHistoryReplies === 0;
-
-          let nextDrafts: TaskState["preReloadDrafts"];
-          if (opensCycle) {
-            if (isEdit) {
-              nextDrafts = undefined;
-            } else {
-              nextDrafts = snapshotUserDrafts(t, excludedNativeUuid);
-            }
-          } else {
-            // Intermediate reload within an open cycle — preserve the snapshot
-            // captured at cycle start so the final diff still has it.
-            nextDrafts = excludeReloadDraftUuid(
-              t.preReloadDrafts,
-              excludedNativeUuid,
-            );
-          }
-
-          const reset = resetTaskForReload(t, nextDrafts);
+          const reset = applyTaskControl(t, msg);
 
           // Re-request history if this is the active task — the useEffect
           // won't re-fire because activeTaskId hasn't changed.
@@ -2161,10 +1949,7 @@ export function useTaskManager(
                 : "";
             if (connRef.current?.requestHistory(tid, workspace)) {
               requestedHistoryRef.current.set(t.uuid, workspace);
-              final = {
-                ...reset,
-                pendingHistoryReplies: reset.pendingHistoryReplies + 1,
-              };
+              final = requestHistoryReply(reset);
             }
           }
 
@@ -2172,11 +1957,11 @@ export function useTaskManager(
           break;
         }
         case "task_history_start": {
-          const { tid, total } = msg;
+          const { tid } = msg;
           if (tombstoneTidToEditorRef.current.has(tid)) break;
           const t0 = findByTid(tid);
           if (!t0) break;
-          const t = beginTaskHistoryReplay(t0, total);
+          const t = applyTaskControl(t0, msg);
           commitTask(t0.uuid, t, "if-present");
           break;
         }
@@ -2186,54 +1971,23 @@ export function useTaskManager(
           const t0 = findByTid(tid);
           if (!t0) break;
 
-          const nextPending = Math.max(0, t0.pendingHistoryReplies - 1);
-
-          if (nextPending > 0) {
-            // Not yet the final reply of this cycle — just decrement and wait.
-            const t = {
-              ...t0,
-              historyTotal: undefined,
-              historyReceived: undefined,
-              pendingHistoryReplies: nextPending,
-            };
-            commitTask(t0.uuid, t, "if-present");
-            break;
-          }
-
-          // Reconcile the saved drafts against the completed transcript
-          // before publishing the loaded history.
-          const inputDraft = reconcileInputDraft(t0);
-
-          const t = {
-            ...t0,
-            historyLoaded: true,
-            everLoaded: true,
-            historyTotal: undefined,
-            historyReceived: undefined,
-            preReloadDrafts: undefined,
-            pendingHistoryReplies: 0,
-            inputDraft,
-            sessionStatus: t0.isProcessing ? t0.sessionStatus : null,
-          };
+          const t = applyTaskControl(t0, msg);
           commitTask(t0.uuid, t, "if-present");
           break;
         }
         case "title_update": {
-          const { tid, title } = msg;
+          const { tid } = msg;
           const t = findByTid(tid);
           if (!t) break;
-          const updated = { ...t, title };
+          const updated = applyTaskControl(t, msg);
           commitTask(t.uuid, updated, "if-present");
           break;
         }
         case "suggestions_update": {
-          const { tid, suggestions, trace_id } = msg;
+          const { tid } = msg;
           const t = findByTid(tid);
           if (!t) break;
-          const updated = {
-            ...t,
-            suggestions: { items: suggestions, traceId: trace_id },
-          };
+          const updated = applyTaskControl(t, msg);
           commitTask(t.uuid, updated, "if-present");
           break;
         }
@@ -2259,45 +2013,18 @@ export function useTaskManager(
           break;
         }
         case "history_operations": {
-          const { tid, history_operations } = msg;
+          const { tid } = msg;
           const t = findByTid(tid);
           if (!t) break;
-          const updated = { ...t, historyOperations: history_operations };
+          const updated = applyTaskControl(t, msg);
           commitTask(t.uuid, updated, "if-present");
           break;
         }
         case "undo_preview": {
-          const {
-            tid,
-            correlation_id,
-            messages_removed,
-            count_unit,
-            can_revert_files,
-            file_changes,
-          } = msg;
-          const t = findByTid(tid);
-          if (
-            t?.undoPending?.kind !== "requesting" ||
-            t.undoPending.requestId !== correlation_id
-          )
-            break;
-          const undoPending: UndoPending = {
-            anchor: t.undoPending.anchor,
-            kind: count_unit,
-            messagesRemoved: messages_removed,
-            canRevertFiles: can_revert_files,
-            retainsPrompt: t.undoPending.retainsPrompt,
-            fileChanges: file_changes && {
-              files: file_changes.files_changed,
-              insertions: file_changes.insertions,
-              deletions: file_changes.deletions,
-            },
-          };
-          const updated = {
-            ...t,
-            undoPending,
-          };
-          commitTask(t.uuid, updated, "if-present");
+          const t = findByTid(msg.tid);
+          if (!t) break;
+          const updated = applyTaskControl(t, msg);
+          if (updated !== t) commitTask(t.uuid, updated, "if-present");
           break;
         }
         case "undo_result": {
@@ -2305,7 +2032,7 @@ export function useTaskManager(
           const t = findByTid(tid);
           if (!t) break;
           if (output) {
-            const updated = { ...t, undoResult: output };
+            const updated = applyTaskControl(t, msg);
             commitTask(t.uuid, updated);
             const { uuid } = t;
             setTimeout(() => {
@@ -2317,42 +2044,11 @@ export function useTaskManager(
           }
           break;
         }
-        case "ask_user_question": {
-          const { tid, tool_use_id, questions } = msg;
-          const t = findByTid(tid);
-          if (!t) break;
-          // Empty tool_use_id signals that the question was answered (clear the form)
-          const pendingAskUser = tool_use_id
-            ? { toolUseId: tool_use_id, questions }
-            : null;
-          const updated = { ...t, pendingAskUser };
-          commitTask(t.uuid, updated);
-          break;
-        }
+        case "ask_user_question":
         case "permission_prompt": {
-          const {
-            tid,
-            tool_use_id,
-            name,
-            tool_server,
-            input,
-            reason,
-            expires_at,
-          } = msg;
-          const t = findByTid(tid);
+          const t = findByTid(msg.tid);
           if (!t) break;
-          // Empty tool_use_id signals clear (prompt resolved)
-          const pendingPermission = tool_use_id
-            ? {
-                toolUseId: tool_use_id,
-                toolName: name,
-                tool_server,
-                input,
-                reason,
-                expiresAt: expires_at,
-              }
-            : null;
-          const updated = { ...t, pendingPermission };
+          const updated = applyTaskControl(t, msg);
           commitTask(t.uuid, updated);
           break;
         }

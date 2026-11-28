@@ -1,41 +1,39 @@
 interface HistoryRequest {
-  requested: number;
-  sent: number;
-  completed: number;
+  outstanding: number;
   started: boolean;
-  callbacks: { revision: number; complete: () => void }[];
+  capture?: () => void;
 }
 
 export class HistoryRequests {
   private readonly requests = new Map<number, HistoryRequest>();
 
-  constructor(private readonly send: (tid: number) => void) {}
+  constructor(
+    private readonly send: (tid: number, serverReload: boolean) => void,
+  ) {}
 
   subscribe(tid: number) {
-    if (!this.requests.has(tid)) this.reload(tid);
+    if (!this.requests.has(tid)) this.sendRequest(tid, false);
   }
 
-  reload(tid: number, complete?: () => void) {
-    let request = this.requests.get(tid);
-    if (!request) {
-      request = {
-        requested: 0,
-        sent: 0,
-        completed: 0,
-        started: false,
-        callbacks: [],
-      };
-      this.requests.set(tid, request);
-    }
-    const revision = ++request.requested;
-    if (complete) request.callbacks.push({ revision, complete });
-    this.sendNext(tid, request);
-    return () => request.completed >= revision;
+  reloadSubscribed(tid: number) {
+    const request = this.requests.get(tid);
+    if (!request) return;
+    if (request.capture)
+      throw new Error(
+        `Ambiguous history reply for tid ${tid}: task_reload arrived during explicit reloadHistory`,
+      );
+    this.sendRequest(tid, true);
+  }
+
+  tryExplicitReload(tid: number, capture: () => void): boolean {
+    if (this.requests.get(tid)?.outstanding) return false;
+    this.sendRequest(tid, false).capture = capture;
+    return true;
   }
 
   start(tid: number) {
     const request = this.requests.get(tid);
-    if (!request || request.completed === request.sent || request.started)
+    if (!request || request.outstanding === 0 || request.started)
       throw new Error(`Unexpected history start for tid ${tid}`);
     request.started = true;
   }
@@ -45,29 +43,30 @@ export class HistoryRequests {
     if (!request?.started)
       throw new Error(`Unexpected history end for tid ${tid}`);
     finishReplay();
-    request.completed = request.sent;
+    --request.outstanding;
     request.started = false;
-    request.callbacks = request.callbacks.filter(({ revision, complete }) => {
-      if (revision > request.completed) return true;
-      complete();
-      return false;
-    });
-    this.sendNext(tid, request);
+    request.capture?.();
+    request.capture = undefined;
+  }
+
+  removeTask(tid: number) {
+    this.requests.delete(tid);
   }
 
   pendingTids() {
     return [...this.requests]
-      .filter(([, request]) => request.completed < request.requested)
+      .filter(([, request]) => request.outstanding > 0)
       .map(([tid]) => tid);
   }
 
-  private sendNext(tid: number, request: HistoryRequest) {
-    if (
-      request.completed === request.sent &&
-      request.sent < request.requested
-    ) {
-      this.send(tid);
-      request.sent = request.requested;
-    }
+  private sendRequest(tid: number, serverReload: boolean) {
+    const request: HistoryRequest = this.requests.get(tid) ?? {
+      outstanding: 0,
+      started: false,
+    };
+    this.send(tid, serverReload);
+    ++request.outstanding;
+    this.requests.set(tid, request);
+    return request;
   }
 }

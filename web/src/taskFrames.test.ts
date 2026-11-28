@@ -1,0 +1,352 @@
+import { expect, it } from "vitest";
+import type {
+  ControlMessage,
+  ItemStartedEvent,
+  TaskListEntry,
+} from "./protocol";
+import {
+  applyTaskControl,
+  reduceAgentAck,
+  reduceTaskEvent,
+  reduceUnconfirmedUserMessage,
+  requestHistoryReply,
+  taskStateFromCreated,
+  taskStateFromEntry,
+} from "./taskFrames";
+import { makeTaskState, type TaskState } from "./types";
+
+const tid = 1;
+const entry: TaskListEntry = {
+  tid,
+  alive: true,
+  resumable: true,
+  isProcessing: false,
+  child_count: 2,
+  title: "Investigate replay",
+  workspace: "/workspace",
+  project_path: "/workspace/project",
+  task_type: "review",
+  agent_name: "reviewer",
+  entry_point: "example",
+  archiving: true,
+  needsAttention: true,
+  hasPendingQuestion: true,
+  canStop: false,
+  draft: "Server draft",
+};
+
+const userEvent: ItemStartedEvent = {
+  type: "item/started",
+  item_type: "user_message",
+  item_id: "user-1",
+  content: [{ type: "text", text: "Check replay" }],
+};
+
+it("initializes task state from a snapshot entry", () => {
+  expect(taskStateFromEntry(entry, undefined, undefined)).toMatchObject({
+    tid,
+    title: entry.title,
+    alive: true,
+    resumable: true,
+    childCount: 2,
+    workspace: entry.workspace,
+    projectPath: entry.project_path,
+    taskType: entry.task_type,
+    agentName: entry.agent_name,
+    entryPoint: entry.entry_point,
+    archiving: true,
+    needsAttention: true,
+    hasPendingQuestion: true,
+    canStop: false,
+    serverDraft: entry.draft,
+  });
+});
+
+it("invalidates empty loaded history when a task becomes resumable and clears suggestions when processing starts", () => {
+  const previous = {
+    ...makeTaskState(tid),
+    historyLoaded: true,
+    suggestions: { items: ["Continue"] },
+  };
+  expect(
+    taskStateFromEntry(
+      { ...entry, isProcessing: true },
+      previous,
+      previous.uuid,
+    ),
+  ).toMatchObject({
+    uuid: previous.uuid,
+    title: entry.title,
+    resumable: true,
+    historyLoaded: false,
+    isProcessing: true,
+    suggestions: undefined,
+  });
+});
+
+it("initializes a created task with its workspace and parent relation", () => {
+  expect(
+    taskStateFromCreated({
+      type: "task_created",
+      tid,
+      workspace: "/workspace",
+      project_path: "/workspace/project",
+      parent_tid: 2,
+      relation_type: "subtask",
+    }),
+  ).toMatchObject({
+    tid,
+    workspace: "/workspace",
+    projectPath: "/workspace/project",
+    parentTid: 2,
+    relationType: "subtask",
+    status: "pending",
+    alive: false,
+    resumable: false,
+    historyLoaded: false,
+  });
+});
+
+type TaskFrame = Parameters<typeof applyTaskControl>[1];
+
+it.each<{ frame: TaskFrame; expected: Partial<TaskState> }>([
+  {
+    frame: { type: "title_update", tid, title: "New title" },
+    expected: { title: "New title" },
+  },
+  {
+    frame: { type: "suggestions_update", tid, suggestions: ["Continue"] },
+    expected: { suggestions: { items: ["Continue"] } },
+  },
+  {
+    frame: {
+      type: "history_operations",
+      tid,
+      history_operations: {
+        fork: { user: "jsonl" },
+        undo: { agent_turn: "codex_native" },
+      },
+    },
+    expected: {
+      historyOperations: {
+        fork: { user: "jsonl" },
+        undo: { agent_turn: "codex_native" },
+      },
+    },
+  },
+  {
+    frame: { type: "undo_result", tid, output: "Reverted one turn" },
+    expected: { undoResult: "Reverted one turn" },
+  },
+])("applies $frame.type", ({ frame, expected }) => {
+  expect(applyTaskControl(makeTaskState(tid), frame)).toMatchObject(expected);
+});
+
+it("sets and clears the server draft", () => {
+  const frame = {
+    type: "draft_updated",
+    tid,
+    old_draft: "",
+    new_draft: "Review",
+  } as const;
+  const task = applyTaskControl(makeTaskState(tid), frame);
+  expect(task.serverDraft).toBe("Review");
+  expect(
+    applyTaskControl(task, { ...frame, old_draft: "Review", new_draft: "" })
+      .serverDraft,
+  ).toBeUndefined();
+});
+
+it("updates undo counts while retaining the selected target and file options", () => {
+  const undoPending = {
+    anchor: "line:12",
+    kind: "requesting",
+    requestId: "undo-request",
+    retainsPrompt: true,
+  } as const;
+  const task = applyTaskControl(
+    { ...makeTaskState(tid), undoPending },
+    {
+      type: "undo_preview",
+      tid,
+      correlation_id: "undo-request",
+      can_revert_files: true,
+      messages_removed: 3,
+      count_unit: "codex_turns",
+    },
+  );
+  expect(task.undoPending).toEqual({
+    anchor: undoPending.anchor,
+    retainsPrompt: true,
+    canRevertFiles: true,
+    fileChanges: undefined,
+    kind: "codex_turns",
+    messagesRemoved: 3,
+  });
+});
+
+it.each<{
+  frame: Extract<
+    ControlMessage,
+    { type: "ask_user_question" | "permission_prompt" }
+  >;
+  field: "pendingAskUser" | "pendingPermission";
+  expected: object;
+}>([
+  {
+    frame: {
+      type: "ask_user_question",
+      tid,
+      tool_use_id: "ask",
+      questions: [
+        {
+          header: "Scope",
+          question: "Which files?",
+          options: [{ label: "All", description: "Review every file" }],
+        },
+      ],
+    },
+    field: "pendingAskUser",
+    expected: {
+      toolUseId: "ask",
+      questions: [
+        {
+          header: "Scope",
+          question: "Which files?",
+          options: [{ label: "All", description: "Review every file" }],
+        },
+      ],
+    },
+  },
+  {
+    frame: {
+      type: "permission_prompt",
+      tid,
+      tool_use_id: "permission",
+      tool_name: "Bash",
+      name: "Bash",
+      input: { command: "pwd" },
+      reason: "Requires approval",
+    },
+    field: "pendingPermission",
+    expected: {
+      toolUseId: "permission",
+      toolName: "Bash",
+      input: { command: "pwd" },
+      reason: "Requires approval",
+    },
+  },
+])("sets and clears $frame.type", ({ frame, field, expected }) => {
+  const task = applyTaskControl(makeTaskState(tid), frame);
+  expect(task[field]).toMatchObject(expected);
+  expect(
+    applyTaskControl(task, { ...frame, tool_use_id: "" })[field],
+  ).toBeNull();
+});
+
+it("starts replay with an empty transcript and counts events carrying history boundaries", () => {
+  const task = reduceTaskEvent(makeTaskState(tid), userEvent, 1);
+  const replay = applyTaskControl(task, {
+    type: "task_history_start",
+    tid,
+    total: 2,
+  });
+  expect(replay).toMatchObject({
+    historyLoaded: false,
+    historyTotal: 2,
+    historyReceived: 0,
+    messages: [],
+  });
+  const event = {
+    ...userEvent,
+    history_boundary: { anchor: "line:12", kind: "user" },
+  } as const;
+  const received = reduceTaskEvent(replay, event, 1, 1234);
+  expect(received.historyReceived).toBe(1);
+  expect(received.messages).toMatchObject([{ type: "user", seq: 1, ts: 1234 }]);
+  expect(received.replacementEvents.get(1)).toEqual(event);
+});
+
+it("resets the transcript on reload and restores omitted prompts after the final history reply", () => {
+  const previous = reduceTaskEvent(
+    {
+      ...makeTaskState(tid),
+      alive: true,
+      isProcessing: true,
+      historyLoaded: true,
+    },
+    userEvent,
+  );
+  const reload = applyTaskControl(previous, { type: "task_reload", tid });
+  expect(reload).toMatchObject({
+    alive: false,
+    isProcessing: false,
+    historyLoaded: false,
+    messages: [],
+    preReloadDrafts: [{ text: "Check replay" }],
+  });
+
+  const pending = requestHistoryReply(requestHistoryReply(reload));
+  const end = { type: "task_history_end", tid } as const;
+  const first = applyTaskControl(
+    {
+      ...pending,
+      historyTotal: 0,
+      historyReceived: 0,
+      sessionStatus: "requesting",
+    },
+    end,
+  );
+  expect(first).toMatchObject({
+    pendingHistoryReplies: 1,
+    historyLoaded: false,
+    historyTotal: undefined,
+    historyReceived: undefined,
+    sessionStatus: "requesting",
+    inputDraft: undefined,
+  });
+  expect(applyTaskControl(first, end)).toMatchObject({
+    pendingHistoryReplies: 0,
+    historyLoaded: true,
+    everLoaded: true,
+    sessionStatus: null,
+    preReloadDrafts: undefined,
+    inputDraft: "Check replay",
+  });
+});
+
+it("keeps the processing status when history finishes during a turn", () => {
+  const task = {
+    ...makeTaskState(tid),
+    isProcessing: true,
+    sessionStatus: "requesting",
+  };
+  expect(
+    applyTaskControl(task, { type: "task_history_end", tid }).sessionStatus,
+  ).toBe("requesting");
+});
+
+it("inserts an unconfirmed user message once and acknowledges it by nonce", () => {
+  const pending = reduceUnconfirmedUserMessage(
+    makeTaskState(tid),
+    userEvent,
+    "nonce-1",
+  );
+  expect(pending.messages).toMatchObject([
+    {
+      type: "user",
+      content: [{ type: "text", text: "Check replay" }],
+      nonce: "nonce-1",
+      ackState: 3,
+      pending: true,
+    },
+  ]);
+  const repeated = reduceUnconfirmedUserMessage(pending, userEvent, "nonce-1");
+  expect(repeated.messages).toEqual(pending.messages);
+  expect(reduceAgentAck(repeated, "different-nonce").messages).toEqual(
+    pending.messages,
+  );
+  expect(reduceAgentAck(repeated, "nonce-1").messages).toMatchObject([
+    { nonce: "nonce-1", ackState: 2 },
+  ]);
+});

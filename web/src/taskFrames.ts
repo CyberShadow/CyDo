@@ -1,0 +1,389 @@
+import type {
+  AgnosticEvent,
+  AssistantContentBlock,
+  ControlMessage,
+  HistoryBoundary,
+  TaskCreatedMessage,
+  TaskListEntry,
+} from "./protocol";
+import {
+  beginTaskHistoryReplay,
+  excludeReloadDraftUuid,
+  reconcileInputDraft,
+  resetTaskForReload,
+  snapshotUserDrafts,
+} from "./historyReplayReset";
+import { applyPromptControl } from "./promptControls";
+import {
+  reduceMessageIn,
+  rejectOrdinarySubmission,
+  replaceHistoryBoundaryIn,
+} from "./sessionReducer";
+import { WriteBatch } from "./writeBatch";
+import { submissionIdentities } from "./userText";
+import {
+  makeTaskState,
+  type CydoMeta,
+  type TaskState,
+  type UndoPending,
+} from "./types";
+
+export { reduceAgentAck } from "./sessionReducer";
+
+export const controlDisposition = {
+  tasks_list: "task",
+  task_created: "task",
+  task_updated: "task",
+  title_update: "task",
+  task_reload: "task",
+  task_history_start: "task",
+  task_history_end: "task",
+  suggestions_update: "task",
+  draft_updated: "task",
+  history_operations: "task",
+  undo_preview: "task",
+  undo_result: "task",
+  ask_user_question: "task",
+  permission_prompt: "task",
+  task_deleted: "task",
+  "cydo/submission_rejected": "task",
+  server_status: "global", // Sets dev mode and checks the frontend build ID.
+  focus_hint: "navigation", // Changes the active browser route.
+  workspaces_list: "global", // Populates the workspace picker.
+  scan_status: "global", // Displays discovery progress.
+  task_types_list: "global", // Populates task type metadata.
+  project_task_types_list: "global", // Populates project-specific task type metadata.
+  agents_list: "global", // Populates the agent picker.
+  notices_list: "global", // Updates notices and toasts.
+  agent_usage: "global", // Updates the usage display.
+  error: "fail", // The browser displays the error; the harness fails the test.
+} satisfies Record<
+  ControlMessage["type"],
+  "task" | "global" | "navigation" | "fail"
+>;
+
+export function assertNever(message: never): never {
+  throw new Error(`Unhandled frame: ${JSON.stringify(message)}`);
+}
+
+type TaskControlType = {
+  [Type in keyof typeof controlDisposition]: (typeof controlDisposition)[Type] extends "task"
+    ? Type
+    : never;
+}[keyof typeof controlDisposition];
+type TaskControl = Extract<
+  ControlMessage,
+  {
+    type: Exclude<
+      TaskControlType,
+      "tasks_list" | "task_created" | "task_updated" | "task_deleted"
+    >;
+  }
+>;
+
+export type HistoryBoundaryEvent =
+  | (Extract<AgnosticEvent, { type: "item/started" }> & {
+      history_boundary: HistoryBoundary;
+    })
+  | (Extract<AgnosticEvent, { type: "turn/stop" }> & {
+      history_boundary: HistoryBoundary;
+    });
+
+export function hasHistoryBoundary(
+  event: AgnosticEvent,
+): event is HistoryBoundaryEvent {
+  return (
+    (event.type === "item/started" || event.type === "turn/stop") &&
+    event.history_boundary !== undefined
+  );
+}
+
+export function normalizeParentTid(parentTid: number | undefined) {
+  return parentTid || undefined;
+}
+
+/** Build (or merge) the TaskState a tasks_list/task_updated snapshot entry seeds. */
+export function taskStateFromEntry(
+  entry: TaskListEntry,
+  existing: TaskState | undefined,
+  existingUuid: string | undefined,
+): TaskState {
+  const workspace = entry.workspace || "";
+  const projectPath = entry.project_path || "";
+  const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
+  const usageProfile = entry.usage_profile || undefined;
+  if (!existing || !existingUuid) {
+    const base = makeTaskState(
+      entry.tid,
+      entry.alive,
+      entry.resumable,
+      entry.title,
+      false,
+      workspace,
+      projectPath,
+      entry.parent_tid || undefined,
+      entry.relation_type || undefined,
+      entry.status || "pending",
+      entry.isProcessing || false,
+      entry.stdinClosed || false,
+      entry.needsAttention || false,
+      entry.hasPendingQuestion || false,
+      entry.task_type || undefined,
+      entry.archived || false,
+      entry.created_at || undefined,
+      entry.last_active || undefined,
+      entry.agent_name || undefined,
+      entry.entry_point || undefined,
+      entry.archiving || false,
+      entry.canStop ?? entry.alive,
+      entry.driver || undefined,
+    );
+    return {
+      ...base,
+      usageProfile,
+      uuid: existingUuid ?? base.uuid,
+      childCount: entry.child_count,
+      creatorTid: entry.creator_tid || undefined,
+      serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
+      error: entry.error || undefined,
+    };
+  }
+  // If a task becomes resumable but has no messages loaded,
+  // reset historyLoaded so JSONL history gets requested
+  // (e.g. forked tasks with pre-existing JSONL).
+  const needsHistory =
+    entry.resumable && existing.messages.length === 0 && existing.historyLoaded;
+  return {
+    ...existing,
+    alive: entry.alive,
+    resumable: entry.resumable,
+    isProcessing: entry.isProcessing || false,
+    stdinClosed: entry.stdinClosed || false,
+    canStop: entry.canStop ?? entry.alive,
+    needsAttention: entry.needsAttention || false,
+    hasPendingQuestion: entry.hasPendingQuestion || false,
+    historyLoaded: needsHistory ? false : existing.historyLoaded,
+    title: entry.title || existing.title,
+    workspace: workspace || existing.workspace,
+    projectPath: projectPath || existing.projectPath,
+    parentTid: entry.parent_tid || existing.parentTid,
+    childCount: entry.child_count,
+    relationType: entry.relation_type || existing.relationType,
+    creatorTid: entry.creator_tid || existing.creatorTid,
+    status: entry.status || existing.status,
+    taskType: entry.task_type || existing.taskType,
+    entryPoint: entry.entry_point || existing.entryPoint,
+    agentName: entry.agent_name || existing.agentName,
+    driver: entry.driver || existing.driver,
+    usageProfile,
+    suggestions:
+      entry.isProcessing && !existing.isProcessing
+        ? undefined
+        : existing.suggestions,
+    archived: entry.archived || false,
+    archiving: entry.archiving || false,
+    error: entry.error || undefined,
+    createdAt: entry.created_at || existing.createdAt,
+    lastActive: entry.last_active || existing.lastActive,
+    serverDraft: hasDraft ? entry.draft || undefined : existing.serverDraft,
+  };
+}
+
+export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
+  return makeTaskState(
+    msg.tid,
+    false,
+    false,
+    undefined,
+    false,
+    msg.workspace || "",
+    msg.project_path || "",
+    normalizeParentTid(msg.parent_tid),
+    msg.relation_type || undefined,
+    "pending",
+  );
+}
+
+export function requestHistoryReply(task: TaskState): TaskState {
+  return { ...task, pendingHistoryReplies: task.pendingHistoryReplies + 1 };
+}
+
+export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
+  switch (msg.type) {
+    case "title_update":
+      return { ...task, title: msg.title };
+    case "suggestions_update":
+      return {
+        ...task,
+        suggestions: { items: msg.suggestions, traceId: msg.trace_id },
+      };
+    case "draft_updated":
+      return { ...task, serverDraft: msg.new_draft || undefined };
+    case "history_operations":
+      return { ...task, historyOperations: msg.history_operations };
+    case "cydo/submission_rejected":
+      return rejectOrdinarySubmission(task, msg.correlation_id);
+    case "undo_preview": {
+      if (
+        task.undoPending?.kind !== "requesting" ||
+        task.undoPending.requestId !== msg.correlation_id
+      )
+        return task;
+      const undoPending: UndoPending = {
+        anchor: task.undoPending.anchor,
+        kind: msg.count_unit,
+        messagesRemoved: msg.messages_removed,
+        canRevertFiles: msg.can_revert_files,
+        retainsPrompt: task.undoPending.retainsPrompt,
+        fileChanges: msg.file_changes && {
+          files: msg.file_changes.files_changed,
+          insertions: msg.file_changes.insertions,
+          deletions: msg.file_changes.deletions,
+        },
+      };
+      return { ...task, undoPending };
+    }
+    case "undo_result":
+      return msg.output ? { ...task, undoResult: msg.output } : task;
+    case "ask_user_question":
+    case "permission_prompt":
+      return applyPromptControl(task, msg);
+    case "task_history_start":
+      return beginTaskHistoryReplay(task, msg.total);
+    case "task_history_end": {
+      const pendingHistoryReplies = Math.max(0, task.pendingHistoryReplies - 1);
+      if (pendingHistoryReplies > 0)
+        return {
+          ...task,
+          historyTotal: undefined,
+          historyReceived: undefined,
+          pendingHistoryReplies,
+        };
+      return {
+        ...task,
+        historyLoaded: true,
+        everLoaded: true,
+        historyTotal: undefined,
+        historyReceived: undefined,
+        preReloadDrafts: undefined,
+        pendingHistoryReplies: 0,
+        inputDraft: reconcileInputDraft(task),
+        sessionStatus: task.isProcessing ? task.sessionStatus : null,
+      };
+    }
+    case "task_reload": {
+      const excluded =
+        msg.reason === "continuation" ? msg.excluded_user_uuid : undefined;
+      const drafts =
+        task.pendingHistoryReplies > 0
+          ? excludeReloadDraftUuid(task.preReloadDrafts, excluded)
+          : msg.reason === "edit"
+            ? undefined
+            : snapshotUserDrafts(task, excluded);
+      return resetTaskForReload(task, drafts);
+    }
+    default:
+      return assertNever(msg);
+  }
+}
+
+export function isReplaying(task: TaskState): boolean {
+  return !task.historyLoaded && task.historyTotal !== undefined;
+}
+
+export function reduceTaskEventIn(
+  batch: WriteBatch,
+  task: TaskState,
+  msg: AgnosticEvent,
+  seq?: number,
+  ts?: number,
+): TaskState {
+  let updated = reduceMessageIn(batch, task, msg, seq, ts);
+  if (hasHistoryBoundary(msg) && seq !== undefined)
+    updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
+  if (isReplaying(updated)) {
+    updated = batch.object(updated);
+    updated.historyReceived = (updated.historyReceived ?? 0) + 1;
+  }
+  return updated;
+}
+
+export function reduceTaskEvent(
+  task: TaskState,
+  msg: AgnosticEvent,
+  seq?: number,
+  ts?: number,
+): TaskState {
+  const batch = new WriteBatch();
+  const updated = reduceTaskEventIn(batch, task, msg, seq, ts);
+  batch.close();
+  return updated;
+}
+
+/// Extract text content from a user message event (for unconfirmed display).
+function extractTextContent(msg: AgnosticEvent): string {
+  if (msg.type !== "item/started" || msg.item_type !== "user_message")
+    return "";
+  return msg.text ?? "";
+}
+
+export function reduceUnconfirmedUserMessage(
+  prev: TaskState,
+  msg: AgnosticEvent,
+  correlationId?: string,
+  nativeUuid?: string,
+): TaskState {
+  const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
+  const content = ((msg as Record<string, unknown>).content as
+    | AssistantContentBlock[]
+    | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
+
+  const messages = prev.messages;
+  const index = messages.findIndex((message) => {
+    if (message.type !== "user") return false;
+    const identities = submissionIdentities(message);
+    return (
+      (nativeUuid !== undefined && identities.includes(nativeUuid)) ||
+      (correlationId !== undefined && identities.includes(correlationId))
+    );
+  });
+  if (index >= 0) {
+    const message = messages[index]!;
+    if (
+      correlationId !== undefined &&
+      message.nonce === correlationId &&
+      message.ackState === 4
+    ) {
+      const updated = messages.slice();
+      updated[index] = {
+        ...message,
+        ackState: 3,
+        pending: true,
+        nativeSubmissionUuid: nativeUuid,
+        isProvisional: true,
+      };
+      return { ...prev, messages: updated };
+    }
+    return prev;
+  }
+
+  const msgIdCounter = prev.msgIdCounter + 1;
+  return {
+    ...prev,
+    msgIdCounter,
+    messages: [
+      ...messages,
+      {
+        id: `pending-${msgIdCounter}`,
+        type: "user" as const,
+        content,
+        ackState: 3 as const,
+        pending: true,
+        nonce: correlationId,
+        nativeSubmissionUuid: nativeUuid,
+        cydoMeta: meta,
+        isProvisional: true,
+      },
+    ],
+  };
+}

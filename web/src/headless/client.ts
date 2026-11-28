@@ -2,6 +2,7 @@ import { dispatchServerFrame } from "../frameDispatch";
 import type { AgnosticEvent, ControlMessage } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { DisplayMessage, TaskState } from "../types";
+import { normalizeParentTid } from "../taskFrames";
 import { toolIs } from "../toolIdentity";
 import { HistoryRequests } from "./historyRequests";
 import { TaskModel } from "./taskModel";
@@ -11,6 +12,18 @@ type ReceivedFrame = { tid: number; event: AgnosticEvent } | ControlMessage;
 export class HarnessClient {
   private model = new TaskModel();
   private readonly priorDiagnostics = new Set<string>();
+
+  get connected() {
+    return this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  get devMode() {
+    return this.model.devMode;
+  }
+
+  get draftStore() {
+    return this.model.draftStore;
+  }
 
   get tasks() {
     return this.model.tasks;
@@ -28,8 +41,9 @@ export class HarnessClient {
   }
 
   private createHistoryRequests() {
-    return new HistoryRequests((tid) => {
+    return new HistoryRequests((tid, serverReload) => {
       this.send({ type: "request_history", tid });
+      if (serverReload) this.model.requestHistory(tid);
     });
   }
 
@@ -60,8 +74,12 @@ export class HarnessClient {
           onHistoryBoundaryReplaced: (tid, event, seq) => {
             this.model.replaceBoundary(tid, event, seq);
           },
-          onUnconfirmedUserMessage: null,
-          onAgentAck: null,
+          onUnconfirmedUserMessage: (tid, event, correlationId, nativeUuid) => {
+            this.model.applyUnconfirmed(tid, event, correlationId, nativeUuid);
+          },
+          onAgentAck: (tid, nonce) => {
+            this.model.applyAgentAck(tid, nonce);
+          },
           reportClientError: (message) => {
             throw new Error(message);
           },
@@ -74,42 +92,34 @@ export class HarnessClient {
   }
 
   private control(msg: ControlMessage) {
+    if (msg.type === "task_history_end") {
+      this.historyRequests.complete(msg.tid, () => {
+        this.model.applyControl(msg);
+      });
+      return;
+    }
+    if (msg.type === "task_history_start") this.historyRequests.start(msg.tid);
+    this.model.applyControl(msg);
     switch (msg.type) {
       case "tasks_list":
-        msg.tasks.forEach((task) => {
-          this.model.snapshot(task);
-        });
         this.ready ||= msg.complete;
         break;
       case "task_created":
-        this.model.create(msg.tid, msg.parent_tid, msg.relation_type);
         if (msg.correlation_id)
           this.createdTasks.set(msg.correlation_id, msg.tid);
         this.historyRequests.subscribe(msg.tid);
         break;
-      case "task_updated": {
-        this.model.snapshot(msg.task);
-        if (msg.task.parent_tid !== undefined)
+      case "task_updated":
+        if (normalizeParentTid(msg.task.parent_tid) !== undefined)
           this.historyRequests.subscribe(msg.task.tid);
         break;
-      }
-      case "title_update":
-        this.model.setTitle(msg.tid, msg.title);
+      case "task_deleted":
+        this.historyRequests.removeTask(msg.tid);
         break;
       case "task_reload":
-        this.historyRequests.reload(msg.tid);
+        if (this.tasks.has(msg.tid))
+          this.historyRequests.reloadSubscribed(msg.tid);
         break;
-      case "task_history_start":
-        this.historyRequests.start(msg.tid);
-        this.model.startHistory(msg.tid, msg.total);
-        break;
-      case "task_history_end":
-        this.historyRequests.complete(msg.tid, () => {
-          this.model.endHistory(msg.tid);
-        });
-        break;
-      case "error":
-        throw new Error(JSON.stringify(msg));
     }
   }
 
@@ -293,14 +303,24 @@ export class HarnessClient {
     });
   }
 
-  reloadHistory(tid: number, timeoutMs?: number) {
+  async reloadHistory(tid: number, timeoutMs?: number) {
+    const task = this.tasks.get(tid);
+    if (!task)
+      throw new Error(`Cannot request history for unknown task ${tid}`);
     let snapshot: TaskState | undefined;
-    this.historyRequests.reload(tid, () => {
-      snapshot = structuredClone(this.tasks.get(tid)!);
-    });
+    let sent = false;
     return this.waitFor(
       `history reload for tid ${tid}`,
-      () => snapshot,
+      () => {
+        if (this.tasks.get(tid)?.uuid !== task.uuid)
+          throw new Error(`Cannot reload history: task ${tid} was deleted`);
+        if (!sent) {
+          sent = this.historyRequests.tryExplicitReload(tid, () => {
+            snapshot = structuredClone(this.tasks.get(tid)!);
+          });
+        }
+        return snapshot;
+      },
       timeoutMs,
     );
   }

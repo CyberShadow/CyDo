@@ -423,7 +423,11 @@ harnessTest(
     const restored = await restart(client, backend, parent, child);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
     const restoredModel = new TaskModel();
-    for (const task of restored.values()) restoredModel.snapshot(task);
+    restoredModel.applyControl({
+      type: "tasks_list",
+      tasks: [...restored.values()],
+      complete: true,
+    });
     const rows = sidebarRowIds(restoredModel.tasks, parent);
     assert.ok(rows.includes(String(parent)) && rows.includes(String(child)));
 

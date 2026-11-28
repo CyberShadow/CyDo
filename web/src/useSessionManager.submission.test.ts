@@ -1,3 +1,4 @@
+import { taskStateFromEntry } from "./taskFrames";
 /** @vitest-environment jsdom */
 
 import { OverlayProvider } from "./overlay";
@@ -233,7 +234,6 @@ vi.mock("./outbox", () => ({ outbox: testState.outbox }));
 import {
   getLiveTaskForTest,
   projectDraftTask,
-  taskStateFromEntry,
   useTaskManager,
 } from "./useSessionManager";
 
