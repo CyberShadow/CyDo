@@ -232,6 +232,23 @@ it.each([
   },
 );
 
+it("renders a saved verdict above the gate-off baseline as disabled", () => {
+  const { label } = mount({
+    defaults: { ...defaults, unsandboxed_command_execution: "ask" },
+    overrides: { unsandboxed_command_execution: "yes" },
+  });
+  const select = label("Unsandboxed commands")!.querySelector("select")!;
+  expect(
+    [...select.options].map(({ value, disabled }) => [value, disabled]),
+  ).toEqual([
+    ["default", false],
+    ["no", false],
+    ["ask", false],
+    ["yes", true],
+  ]);
+  expect(select.value).toBe("yes");
+});
+
 it("hides the isolation switches when loosening is disallowed", () => {
   const { label } = mount();
   for (const field of isolation) expect(label(field)).toBeUndefined();
@@ -265,10 +282,14 @@ it("shows the rendered first message and system prompt on their respective tabs"
     },
   });
   expect(root.querySelector("pre")?.textContent).toBe("Rendered first message");
+  expect(button("First message")?.getAttribute("aria-pressed")).toBe("true");
+  expect(button("System prompt")?.getAttribute("aria-pressed")).toBe("false");
   await act(() => {
     button("System prompt")!.click();
   });
   expect(root.querySelector("pre")?.textContent).toBe("Rendered system prompt");
+  expect(button("First message")?.getAttribute("aria-pressed")).toBe("false");
+  expect(button("System prompt")?.getAttribute("aria-pressed")).toBe("true");
 });
 
 it("keeps preview and resets a stored template while editing is gated", async () => {
@@ -289,10 +310,24 @@ it("keeps preview and resets a stored template while editing is gated", async ()
   expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
 });
 
+it("marks Preview and Edit template as selected in turn", async () => {
+  const { button } = mount({ defaults: taskDefaults(true) });
+  expect(button("Preview")?.getAttribute("aria-pressed")).toBe("true");
+  expect(button("Edit template")?.getAttribute("aria-pressed")).toBe("false");
+  await act(() => {
+    button("Edit template")!.click();
+  });
+  expect(button("Preview")?.getAttribute("aria-pressed")).toBe("false");
+  expect(button("Edit template")?.getAttribute("aria-pressed")).toBe("true");
+});
+
 it("exposes editing with the privileged gate enabled and renders all errors", () => {
   const { button, root } = mount({
     defaults: taskDefaults(true),
-    errors: ["Title was refused", "Overrides were refused"],
+    errors: [
+      { message: "Title was refused" },
+      { message: "Overrides were refused" },
+    ],
   });
   expect(button("Edit template")).toBeDefined();
   expect(
@@ -314,4 +349,31 @@ it("shows and resets carried isolation while the gate is off", async () => {
     reset.click();
   });
   expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
+});
+
+it("attributes the shared worktree refusal to Read-only", () => {
+  const { root, input } = mount({
+    defaults: taskDefaults(true),
+    errors: [
+      {
+        field: "read_only",
+        message: "A shared worktree cannot be made writable.",
+      },
+    ],
+  });
+  const alert = root.querySelector('[role="alert"]');
+  expect(alert?.parentElement?.contains(input("Read-only"))).toBe(true);
+  expect(alert?.textContent).toBe("A shared worktree cannot be made writable.");
+});
+
+it("preserves the server diagnostic payload beside the attributed field", () => {
+  const message =
+    "First message template: Unknown template variable: read_only";
+  const { root } = mount({
+    defaults: taskDefaults(true),
+    errors: [{ field: "prompt_template", message }],
+  });
+  const alert = root.querySelector('[role="alert"]');
+  expect(alert?.parentElement?.querySelector("textarea")).toBeTruthy();
+  expect(alert?.textContent).toBe(message);
 });

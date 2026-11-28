@@ -81,7 +81,7 @@ import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
 import cydo.workflow.usage.service : ClaudeUsageService;
 
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError,
+	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
 import cydo.protocol : RequestHistory, TaskWriteResultMessage;
@@ -128,10 +128,17 @@ import cydo.workflow.workspace.worktree;
 
 private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 	const TaskTypeDef inherited, const TaskOverrides replacement, bool alive, bool interactive,
-	AgentDriver driver, void delegate(string field) validateTemplate)
+	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
 {
-	import std.algorithm : canFind;
+	import std.algorithm : canFind, map;
 	import std.traits : FieldNameTuple;
+
+	string reject(string field, string reason)
+	{
+		if (errorField !is null)
+			*errorField = field;
+		return reason;
+	}
 
 	string[] changed;
 	foreach (field; FieldNameTuple!TaskOverrides)
@@ -140,7 +147,8 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 	if (changed.length == 0)
 		return null;
 	if (alive)
-		return "End the task to change " ~ changed.join(", ");
+		return reject(changed.length == 1 ? changed[0] : null,
+			"End the task to change " ~ changed.map!taskOverrideLabel.join(", "));
 
 	TaskOverrides privilegedChanges;
 	TaskOverrides sandboxChanges;
@@ -152,20 +160,20 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 		{
 			static if (field == "prompt_template")
 				if (td.firstSubmissionAccepted)
-					return "Cannot change " ~ field ~ " after the first message";
+					return reject(field, "The first message template cannot change after the first message");
 			__traits(getMember, privilegedChanges, field) = __traits(getMember, replacement, field);
 		}
 		else static if (field == "allow_native_subagents")
 		{
 			if (!replacement.allow_native_subagents.isNull && replacement.allow_native_subagents.get
 				&& inherited.creatable_tasks.length > 0)
-				return "allow_native_subagents=true requires a type without creatable_tasks";
+				return reject(field, "Native subagents require a task type that cannot create tasks");
 		}
 		else static if (field == "effort")
 		{
 			if (!replacement.effort.isNull && replacement.effort.get.length > 0
 				&& !driverSupportsEffort(driver))
-				return "The configured agent does not support effort";
+				return reject(field, "The configured agent does not support effort");
 		}
 		else static if (field != "model_class")
 		{
@@ -179,21 +187,21 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 		try
 		{
 			auto policy = resolveTaskSandboxPolicy(config, td.agentName, td.workspace,
-				inherited, sandboxChanges, interactive);
+				inherited, sandboxChanges, interactive, errorField);
 			loosenedFields = policy.loosenedFields;
 		}
 		catch (Exception e)
-			return changed.join(", ") ~ ": " ~ e.msg;
+			return e.msg;
 	}
 	auto error = privilegedTaskOverrideError(privilegedChanges, td.agentName, td.workspace,
-		resolveAllowPrivilegedTaskOverrides(config, td.agentName, td.workspace), loosenedFields);
+		resolveAllowPrivilegedTaskOverrides(config, td.agentName, td.workspace), loosenedFields, errorField: errorField);
 	if (error !is null)
 		return error;
 
 	try
 		validateTaskReadOnly(inherited.read_only, sandboxChanges.read_only, td.hasWorktree, td.ownsWorktree());
 	catch (Exception e)
-		return changed.join(", ") ~ ": " ~ e.msg;
+		return reject("read_only", e.msg);
 
 	static foreach (field; ["prompt_template", "system_prompt_template"])
 		if (!__traits(getMember, privilegedChanges, field).isNull)
@@ -201,7 +209,7 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 			try
 				validateTemplate(field);
 			catch (Exception e)
-				return field ~ ": " ~ e.msg;
+				return reject(field, e.msg);
 		}
 	return null;
 }
@@ -1724,7 +1732,7 @@ class App
 	/// Send a terminal submission disposition to its originating browser.
 	private void sendBrowserSubmissionRejected(WebSocketAdapter ws,
 		string correlationId, int tid, BrowserSubmissionRejectionKind kind,
-		string reason, int attachment = -1)
+		string reason, int attachment = -1, string errorField = null)
 	{
 		if (kind == BrowserSubmissionRejectionKind.native_undo_refused)
 			clientHub.sendToSubscribed(tid,
@@ -1739,6 +1747,7 @@ class App
 		event.kind = kind;
 		event.reason = reason;
 		event.attachment = attachment;
+		event.error_field = errorField;
 		clientHub.sendTo(ws, Data(toJson(event).representation));
 	}
 
@@ -1787,6 +1796,7 @@ class App
 	{
 		auto td = json.tid in tasks;
 		string error;
+		string errorField;
 		if (td is null)
 			error = "Task does not exist";
 		else if (td.overrides == json.overrides)
@@ -1794,12 +1804,12 @@ class App
 		else
 		{
 			try
-				error = validateOverridesForTask(td, json.overrides, taskAlive(json.tid), td.draft);
+				error = validateOverridesForTask(td, json.overrides, taskAlive(json.tid), td.draft, &errorField);
 			catch (Exception e)
 				error = e.msg;
 		}
 		if (error.length > 0)
-			return finishTaskWrite(ws, json, error);
+			return finishTaskWrite(ws, json, error, errorField);
 		td.overrides = json.overrides;
 		persistence.setOverrides(json.tid, toJson(td.overrides));
 		broadcastTaskUpdate(json.tid);
@@ -1814,7 +1824,7 @@ class App
 	}
 
 	private string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
-		bool alive, string description)
+		bool alive, string description, string* errorField)
 	{
 		validateSettingsWorkspace(td.workspace);
 		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
@@ -1840,7 +1850,7 @@ class App
 					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs, output,
 						singletons: singletons, sourceOverride: replacement.system_prompt_template);
 				}
-			});
+			}, errorField);
 	}
 
 	private TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
@@ -1988,11 +1998,11 @@ class App
 		ws.send(Data(toJson(result).representation));
 	}
 
-	private void finishTaskWrite(WebSocketAdapter ws, WsMessage json, string error = null)
+	private void finishTaskWrite(WebSocketAdapter ws, WsMessage json, string error = null, string errorField = null)
 	{
 		if (json.correlation_id.length)
 			clientHub.sendTo(ws, Data(toJson(TaskWriteResultMessage(
-				"task_write_result", json.tid, json.correlation_id, error)).representation));
+				"task_write_result", json.tid, json.correlation_id, error, errorField)).representation));
 	}
 
 	private void handleSetEntryPointMsg(WebSocketAdapter ws, WsMessage json)
@@ -2046,13 +2056,13 @@ class App
 	}
 
 	// Correlated browser creates report validation through the submission receipt.
-	private void rejectBrowserTaskCreation(WebSocketAdapter ws, string correlationId, string reason)
+	private void rejectBrowserTaskCreation(WebSocketAdapter ws, string correlationId, string reason, string errorField = null)
 	{
 		if (correlationId.length == 0)
 			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", reason)).representation));
 		else
 			sendBrowserSubmissionRejected(ws, correlationId, -1,
-				BrowserSubmissionRejectionKind.validation, reason);
+				BrowserSubmissionRejectionKind.validation, reason, errorField: errorField);
 	}
 
 	private void handleCreateTaskMsg(WebSocketAdapter ws, WsMessage json)
@@ -2127,6 +2137,7 @@ class App
 		string agentName;
 		string title;
 		auto error = validateUserTitle(json.title, true, title);
+		string errorField = error.length ? "title" : null;
 		if (error.length == 0)
 		{
 			try
@@ -2141,7 +2152,7 @@ class App
 					proposed.agentName = agentName;
 					proposed.entryPoint = ep.name;
 					proposed.taskType = ep.resolvedType;
-					error = validateOverridesForTask(&proposed, json.overrides, false, extractContentText(blocks));
+					error = validateOverridesForTask(&proposed, json.overrides, false, extractContentText(blocks), &errorField);
 				}
 			}
 			catch (Exception e)
@@ -2149,7 +2160,7 @@ class App
 		}
 		if (error.length > 0)
 		{
-			rejectBrowserTaskCreation(ws, json.correlation_id, error);
+			rejectBrowserTaskCreation(ws, json.correlation_id, error, errorField);
 			return;
 		}
 
@@ -3048,7 +3059,7 @@ class App
 		const isDraft = td.status == TaskStatus.pending;
 		string title;
 		if (auto error = validateUserTitle(json.title, isDraft, title))
-			return finishTaskWrite(ws, json, error);
+			return finishTaskWrite(ws, json, error, "title");
 
 		if (title == td.title)
 			return finishTaskWrite(ws, json);
@@ -6650,7 +6661,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 		assert(app.taskSessionRunner.sessionForTask(f.deleted) is null);
 		assert(child.overrides.system_prompt_template.get == "Saved role");
 		assert(diagnostic.canFind("sandbox.allow_privileged_task_overrides"));
-		assert(f.deliveries.length == 1 && f.deliveries[0].canFind("system_prompt_template")
+		assert(f.deliveries.length == 1 && f.deliveries[0].canFind("System prompt template")
 			&& f.deliveries[0].canFind("sandbox.allow_privileged_task_overrides"));
 		f.assertBatchCleared();
 	}
@@ -8288,7 +8299,7 @@ unittest
 			&& createRejection["correlation_id"].str == draft.correlation_id
 			&& createRejection["kind"].str == "validation");
 		auto reason = createRejection["reason"].str;
-		assert(reason.canFind(field) && reason.canFind(gateKey), reason);
+		assert(createRejection["error_field"].str == field && reason.canFind(taskOverrideLabel(field)) && reason.canFind(gateKey), reason);
 
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
@@ -8340,7 +8351,7 @@ unittest
 		assert(fixture.socket.sent.length == 1);
 		auto setError = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
 		assert(setError.type == "task_write_result" && setError.tid == tid);
-		assert(setError.error.canFind(field) && setError.error.canFind(gateKey), setError.error);
+		assert(setError.error_field == field && setError.error.canFind(taskOverrideLabel(field)) && setError.error.canFind(gateKey), setError.error);
 		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == TaskOverrides.init);
 
 		*gate = SetInfo!bool(true);
@@ -8362,8 +8373,7 @@ unittest
 		&& rejection["correlation_id"].str == invalidTemplate.correlation_id
 		&& rejection["kind"].str == "validation" && "tid" !in rejection);
 	auto rejectionReason = rejection["reason"].str;
-	import std.algorithm : startsWith;
-	assert(rejectionReason.startsWith("prompt_template: ") && rejectionReason.canFind("unknown_variable"),
+	assert(rejection["error_field"].str == "prompt_template" && rejectionReason.canFind("First message template") && rejectionReason.canFind("unknown_variable"),
 		rejectionReason);
 
 	auto preset = createMessage("review with a preset", "10000000-0000-4000-8000-000000000204");
@@ -8474,7 +8484,7 @@ unittest
 		assert(fixture.socket.sent.length == 1);
 		auto validation = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
 		assert(validation.type == "task_write_result" && validation.tid == draftTid);
-		assert(validation.error.canFind("prompt_template") && validation.error.canFind(case_[1]));
+		assert(validation.error_field == "prompt_template" && validation.error.canFind("First message template") && validation.error.canFind(case_[1]));
 		assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == TaskOverrides.init);
 	}
 	setOverrides.overrides.prompt_template.nullify();
@@ -8485,7 +8495,7 @@ unittest
 	assert(fixture.socket.sent.length == 1);
 	auto roleError = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
 	assert(roleError.type == "task_write_result" && roleError.tid == draftTid);
-	assert(roleError.error.canFind("system_prompt_template")
+	assert(roleError.error_field == "system_prompt_template" && roleError.error.canFind("System prompt template")
 		&& roleError.error.canFind("hidden_role_function"));
 	assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == TaskOverrides.init);
 	setOverrides.overrides.system_prompt_template.nullify();
@@ -8674,7 +8684,7 @@ unittest
 	assert(affected.length > 0);
 	assert(affected[0].model_classes["copilot"] == "small" && affected[0].model_class == "small");
 	auto issue = affected[0].settings_defaults["copilot"].error;
-	assert(issue.canFind("unsandboxed_command_execution") && issue.canFind("invalid-verdict"));
+	assert(issue.canFind("unsandboxed commands") && issue.canFind("invalid-verdict"));
 	assert(affected[0].settings_defaults["claude"].error.length == 0);
 	auto unaffected = partial.entry_points.find!(ep => ep.name == "blank");
 	assert(unaffected.length > 0 && unaffected[0].settings_defaults["copilot"].error.length == 0);
@@ -9207,11 +9217,11 @@ unittest
 			assert(task.worktreeTid == 0 && rowFor(tid).worktreeTid == 0 && queuedLaunches == 0);
 			assert(task.processQueue.goalState == ProcessState.Dead && rowFor(tid).overrides == toJson(overrides));
 			if (launchPath == LaunchPath.resume)
-				assert(task.history.lastEventContents().canFind(field) && task.history.lastEventContents().canFind(gateKey));
+				assert(task.history.lastEventContents().canFind(taskOverrideLabel(field)) && task.history.lastEventContents().canFind(gateKey));
 			else
 			{
 				assert(submissionRejectionCount(socket.sent) == 1);
-				assert(socket.sent[$ - 1].canFind(field) && socket.sent[$ - 1].canFind(gateKey));
+				assert(socket.sent[$ - 1].canFind(taskOverrideLabel(field)) && socket.sent[$ - 1].canFind(gateKey));
 			}
 		}
 		*gate = SetInfo!bool(true);
@@ -11400,13 +11410,13 @@ unittest
 		));
 		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto refusal = workflow.handleSwitchMode(tid.to!string, "review");
-		assert(refusal.isError && refusal.text.canFind("system_prompt_template")
+		assert(refusal.isError && refusal.text.canFind("System prompt template")
 			&& refusal.text.canFind("sandbox.allow_privileged_task_overrides"));
 		assert(task.pendingContinuation is null && task.status == TaskStatus.active
 			&& task.taskType == "parent" && task.overrides == original && diagnostic is null);
 		task.overrides = TaskOverrides(isolate_environment: Nullable!bool(false));
 		refusal = workflow.handleSwitchMode(tid.to!string, "review");
-		assert(refusal.isError && refusal.text.canFind("isolate_environment"));
+		assert(refusal.isError && refusal.text.canFind("Environment isolation"));
 		assert(task.pendingContinuation is null && task.status == TaskStatus.active && task.taskType == "parent");
 		task.overrides = original;
 		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
@@ -11414,7 +11424,7 @@ unittest
 		workflow.spawnContinuation(tid);
 		auto saved = store.loadTasks()[0];
 		assert(task.status == TaskStatus.failed);
-		assert(diagnostic.canFind("system_prompt_template") && diagnostic.canFind("knowledge_base"), diagnostic);
+		assert(diagnostic.canFind("System prompt template") && diagnostic.canFind("knowledge_base"), diagnostic);
 		assert(task.taskType == "parent" && saved.taskType == "parent");
 		assert(task.overrides == original && saved.overrides == toJson(original));
 	}
@@ -14245,7 +14255,7 @@ unittest // The sandbox gate rejects each loosening field and accepts tightening
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto error = validateTaskOverrides(config, &td, inherited, replacement,
 			false, false, AgentDriver.claude, null);
-		assert(error.canFind(field) && error.canFind("sandbox.allow_privileged_task_overrides"), error);
+		assert(error.canFind(taskOverrideLabel(field)) && error.canFind("sandbox.allow_privileged_task_overrides"), error);
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		assert(validateTaskOverrides(config, &td, inherited, replacement,
@@ -14272,12 +14282,19 @@ unittest // Opting into loosening cannot make a shared worktree writable.
 	auto replacement = jsonParse!TaskOverrides(`{"read_only":false}`);
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
 		false, false, AgentDriver.claude, null);
-	assert(error.canFind("read_only") && error.canFind("sandbox.allow_privileged_task_overrides"), error);
+	assert(error.canFind("Read-only") && error.canFind("sandbox.allow_privileged_task_overrides"), error);
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	string errorField;
 	error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null);
-	assert(error.canFind("read_only") && error.canFind("shared worktree"), error);
+		false, false, AgentDriver.claude, null, &errorField);
+	assert(errorField == "read_only" && error == "A shared worktree cannot be made writable. "
+		~ "Reset the override or use a task with its own worktree.", error);
+	replacement.model_class = "large";
+	string compoundErrorField;
+	assert(validateTaskOverrides(config, &td, inherited, replacement,
+		false, false, AgentDriver.claude, null, &compoundErrorField) == error);
+	assert(compoundErrorField == "read_only");
 
 	td.worktreeTid = td.tid;
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
@@ -14299,7 +14316,7 @@ unittest // An alive task rejects changes, including clearing an existing overri
 		true, false, AgentDriver.claude, null) is null);
 	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
 		true, false, AgentDriver.claude, null);
-	assert(error.canFind("model_class"), error);
+	assert(error.canFind("Model"), error);
 }
 
 unittest // A first message freezes its template. A stopped task can change its role template.
@@ -14319,14 +14336,14 @@ unittest // A first message freezes its template. A stopped task can change its 
 
 	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
 		false, false, AgentDriver.claude, null);
-	assert(error.canFind("prompt_template"), error);
+	assert(error == "The first message template cannot change after the first message", error);
 
 	auto replacement = td.overrides;
 	replacement.system_prompt_template.nullify();
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
 		false, false, AgentDriver.claude, null) is null);
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		true, false, AgentDriver.claude, null).canFind("system_prompt_template"));
+		true, false, AgentDriver.claude, null).canFind("System prompt template"));
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	replacement.system_prompt_template = "Updated role";
@@ -14391,13 +14408,14 @@ unittest // A template validation error names both the field and the unknown var
 	auto td = TaskData(1, "", "");
 	auto inherited = TaskTypeDef(name: "worker");
 	auto replacement = jsonParse!TaskOverrides(
-		`{"prompt_template":"{{ missing_variable }}"}`);
+		`{"prompt_template":"{{ read_only }}"}`);
+	string errorField;
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
 		false, false, AgentDriver.claude, (string field) {
 			assert(field == "prompt_template");
-			throw new Exception("Unknown variable missing_variable");
-		});
-	assert(error.canFind("prompt_template") && error.canFind("missing_variable"), error);
+			throw new Exception("Unknown variable read_only");
+		}, &errorField);
+	assert(errorField == "prompt_template" && error == "Unknown variable read_only", error);
 }
 
 unittest // Native subagents conflict with a type that can create CyDo tasks.
@@ -14417,7 +14435,7 @@ unittest // Native subagents conflict with a type that can create CyDo tasks.
 	auto replacement = jsonParse!TaskOverrides(`{"allow_native_subagents":true}`);
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
 		false, false, AgentDriver.claude, null);
-	assert(error.canFind("allow_native_subagents"), error);
+	assert(error.canFind("Native subagents"), error);
 
 	replacement.allow_native_subagents = false;
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
@@ -14459,5 +14477,5 @@ unittest // The sandbox verdict override accepts literal verdicts only.
 		`{"unsandboxed_command_execution":"{{ default }}"}`);
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
 		false, false, AgentDriver.claude, null);
-	assert(error.canFind("unsandboxed_command_execution"), error);
+	assert(error.canFind("unsandboxed commands"), error);
 }

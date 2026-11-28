@@ -51,6 +51,7 @@ struct TaskWriteResultMessage
 	int tid;
 	string correlation_id;
 	@JSONOptional string error;
+	@JSONOptional string error_field;
 }
 
 enum TaskPromptOutcome { none, rendered, refused, diagnostic }
@@ -602,6 +603,7 @@ struct BrowserSubmissionRejectedEvent
 	BrowserSubmissionRejectionKind kind;
 	string reason;
 	@JSONOptional int attachment = -1;
+	@JSONOptional string error_field;
 }
 
 /// item/started — a new content item begins streaming.

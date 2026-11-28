@@ -720,6 +720,19 @@ button.task-bar-title {
   flex-shrink: 0;
 }
 
+.task-bar-panel-toggle[data-modified] {
+  position: relative;
+}
+
+.task-bar-panel-toggle[data-modified]::after {
+  content: "";
+  position: absolute;
+  inset: 4px 4px auto auto;
+  width: 4px;
+  height: 4px;
+  background: var(--accent);
+}
+
 .task-bar-files,
 .task-bar-id {
   padding: 0 6px;
@@ -3653,7 +3666,8 @@ button.task-bar-title {
 .ask-option-btn:hover {
   border-color: var(--accent);
 }
-.ask-option-btn.selected {
+.ask-option-btn.selected,
+.task-settings-actions .btn[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
@@ -4783,6 +4797,11 @@ pre.extra-field-value {
   color: var(--text);
 }
 
+.search-option:has(.checkbox:disabled) {
+  color: var(--text-dim);
+  cursor: default;
+}
+
 .search-option-key {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -5459,7 +5478,8 @@ a.task-link:hover .task-link-title {
   margin-top: 4px;
   color: var(--warn);
 }
-.permission-prompt-input {
+.permission-prompt-input,
+.task-settings-prompt pre {
   margin: 8px 0 12px;
   max-height: 30vh;
   overflow-y: auto;
@@ -5521,15 +5541,12 @@ a.task-link:hover .task-link-title {
   animation: spin 0.8s linear infinite;
 }
 
-.task-settings {
-  min-width: 0;
-}
-
 .task-settings-form {
   min-width: 0;
-  margin: 0;
+  margin: 12px 0 0;
   padding: 0;
   border: 0;
+  text-align: start;
 }
 
 .task-settings-fields,
@@ -5545,9 +5562,28 @@ a.task-link:hover .task-link-title {
   min-width: 0;
 }
 
+.task-settings-field label {
+  justify-self: start;
+}
+
+.task-settings-field label:has(.text-input) {
+  justify-self: stretch;
+}
+
 .task-settings-field .text-input,
 .task-settings-prompt textarea {
   width: 100%;
+}
+
+.task-settings-isolation,
+.task-settings-prompt,
+.task-settings-prompt textarea {
+  margin-top: 8px;
+}
+
+.task-settings-prompt textarea {
+  min-height: 10rem;
+  resize: vertical;
 }
 
 .task-settings-actions {
@@ -5556,14 +5592,14 @@ a.task-link:hover .task-link-title {
   gap: 0.25rem;
 }
 
-.task-settings-prompt pre {
-  max-height: 14rem;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 @media (width <= 768px) {
+  .system-user-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    line-height: 1.25;
+  }
+
   .task-settings-fields,
   .task-settings-isolation {
     grid-template-columns: minmax(0, 1fr);

@@ -99,9 +99,14 @@ export interface SaveSchedule {
 
 type DraftSync = { [K in keyof EditableForm]: FieldSync<EditableForm[K]> };
 
+export interface TaskSettingsError {
+  message: string;
+  field?: string;
+}
+
 type OverrideEdit = { value: TaskOverrides } & (
   | { kind: "unsent" | "pending" }
-  | { kind: "rejected"; error: string }
+  | { kind: "rejected"; error: TaskSettingsError }
 );
 
 function syncForm(form: EditableForm): DraftSync {
@@ -114,7 +119,7 @@ function syncForm(form: EditableForm): DraftSync {
 }
 
 export interface EditorState {
-  notice: string | null;
+  notice: TaskSettingsError | null;
   settingsErrorVersion: number;
   sync: DraftSync;
   overrideEdit?: OverrideEdit;
@@ -314,6 +319,7 @@ export type DraftEvent =
       editorId: EditorId;
       tid?: number;
       reason?: string;
+      errorField?: string;
     }
   | { type: "task-deleted"; editorId: EditorId; tid: number }
   | {
@@ -327,7 +333,13 @@ export type DraftEvent =
       project: ProjectIdentity;
       snapshot: PersistedSnapshot;
     }
-  | { type: "write-result"; editorId: EditorId; id: string; error?: string }
+  | {
+      type: "write-result";
+      editorId: EditorId;
+      id: string;
+      error?: string;
+      errorField?: string;
+    }
   | { type: "connection-reset" };
 
 export interface DraftResult {
@@ -735,7 +747,7 @@ export function editorOverrides(
   return editor.overrideEdit?.value ?? editor.observed.overrides;
 }
 
-function overrideError(editor: EditorState): string | null {
+function overrideError(editor: EditorState): TaskSettingsError | null {
   return editor.overrideEdit?.kind === "rejected"
     ? editor.overrideEdit.error
     : null;
@@ -746,9 +758,13 @@ export function editorSettingsView(editor: EditorState) {
   const editing = desired.kind === "editing";
   const errors =
     editing && !desired.recovered
-      ? [sync.title.rejected, overrideError(editor), notice].filter(
-          (error): error is string => error !== null,
-        )
+      ? [
+          sync.title.rejected === null
+            ? null
+            : { field: "title", message: sync.title.rejected },
+          overrideError(editor),
+          notice,
+        ].filter((error): error is TaskSettingsError => error !== null)
       : [];
   return {
     settingsLocked:
@@ -1032,7 +1048,8 @@ function submit(
   const { remote } = current;
   if (remote.kind === "deleting")
     throw new Error("Cannot submit a deleting draft");
-  const blocked = current.sync.title.rejected ?? overrideError(current);
+  const blocked =
+    current.sync.title.rejected ?? overrideError(current)?.message ?? null;
   if (blocked !== null)
     return {
       state,
@@ -1121,6 +1138,7 @@ function rejectSubmission(
     editorId,
     tid,
     reason,
+    errorField,
   }: Extract<DraftEvent, { type: "submission-rejected" }>,
 ): DraftResult {
   const current = getEditor(state, editorId);
@@ -1135,7 +1153,8 @@ function rejectSubmission(
         ...absent,
         sync: syncAbsentPickers(absent, form),
         overrideEdit: absentOverrideEdit(state, absent, form.agent),
-        notice: reason ?? null,
+        notice:
+          reason === undefined ? null : { message: reason, field: errorField },
         settingsErrorVersion: current.settingsErrorVersion + 1,
         desired: { kind: "editing", ...form },
       }),
@@ -1621,7 +1640,12 @@ function maybeSendFirstMessage(
 
 function writeResult(
   state: DraftState,
-  { editorId, id, error }: Extract<DraftEvent, { type: "write-result" }>,
+  {
+    editorId,
+    id,
+    error,
+    errorField,
+  }: Extract<DraftEvent, { type: "write-result" }>,
 ): DraftResult {
   const current = state.editors[editorId];
   if (!current) return { state, effects: [] };
@@ -1643,7 +1667,11 @@ function writeResult(
       next.overrideEdit =
         error === undefined
           ? undefined
-          : { kind: "rejected", value: edit.value, error };
+          : {
+              kind: "rejected",
+              value: edit.value,
+              error: { message: error, field: errorField },
+            };
     }
   } else {
     const settled = settleField(sync[field], id, error);
@@ -1691,7 +1719,9 @@ function writeResult(
         next = {
           ...next,
           defaults: { ...next.defaults, [field]: value },
-          notice: desired.recovered ? null : error,
+          notice: desired.recovered
+            ? null
+            : { message: error, field: errorField },
         };
       }
     }

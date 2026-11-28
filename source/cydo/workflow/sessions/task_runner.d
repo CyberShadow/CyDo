@@ -94,7 +94,7 @@ void validateTaskReadOnly(bool inheritedReadOnly, const Nullable!bool readOnlyOv
 {
 	if (inheritedReadOnly && !readOnlyOverride.isNull && !readOnlyOverride.get
 		&& !canLoosenTaskReadOnly(hasWorktree, ownsWorktree))
-		throw new Exception("Task override read_only=false cannot make a shared worktree writable. "
+		throw new Exception("A shared worktree cannot be made writable. "
 			~ "Reset the override or use a task with its own worktree.");
 }
 
@@ -120,7 +120,7 @@ private TaskMountPolicy taskMountPolicy(const TaskTypeDef inherited, const TaskO
 
 TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentName,
 	string workspaceName, const TaskTypeDef inherited, const TaskOverrides overrides,
-	bool interactive)
+	bool interactive, string* errorField = null)
 {
 	TaskSandboxPolicy result;
 	result.mount = taskMountPolicy(inherited, overrides);
@@ -133,8 +133,16 @@ TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentNa
 			inherited.name, interactive, to!string(result.verdict));
 	if (!overrides.unsandboxed_command_execution.isNull)
 	{
-		auto requested = parseUnsandboxedCommandExecution(
-			overrides.unsandboxed_command_execution.get, "task override");
+		UnsandboxedCommandExecution requested;
+		try
+			requested = parseUnsandboxedCommandExecution(
+				overrides.unsandboxed_command_execution.get, "Task override");
+		catch (Exception e)
+		{
+			if (errorField !is null)
+				*errorField = "unsandboxed_command_execution";
+			throw e;
+		}
 		bool loosensVerdict = restrictivenessRank(requested) > restrictivenessRank(result.verdict);
 		if (loosensVerdict)
 			result.loosenedFields ~= "unsandboxed_command_execution";
@@ -1056,7 +1064,7 @@ public:
 		if (patched.allow_native_subagents)
 		{
 			enforce(patched.creatable_tasks.length == 0,
-				"Task override allow_native_subagents=true requires a type without creatable_tasks");
+				"Native subagents require a task type that cannot create tasks");
 			sessionConfig.allowNativeSubagents = true;
 		}
 		auto singletons = singletonsOfferedTo(taskTypes, entryPoints,
@@ -7204,7 +7212,7 @@ unittest // Only launches that render developer prompts check the stored role te
 		runner.host_.shuttingDown = () => false;
 		import std.exception : collectException;
 		auto refusal = collectException!PrivilegedTaskOverrideRefusal(runner.preflightRetryableTaskLaunch(1));
-		assert(refusal && refusal.msg.canFind("system_prompt_template")
+		assert(refusal && refusal.msg.canFind("System prompt template")
 			&& refusal.msg.canFind("sandbox.allow_privileged_task_overrides"));
 		assert(td.status == TaskStatus.pending && td.overrides.system_prompt_template.get == "Role override");
 
@@ -7254,7 +7262,7 @@ unittest
 		tasks[1].agentSessionId = "previous-session";
 		tasks[1].overrides.isolate_environment = false;
 		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, type));
-		assert(failure && failure.msg == "Task override isolate_environment requires "
+		assert(failure && failure.msg == "Environment isolation requires "
 			~ "sandbox.allow_privileged_task_overrides for agent 'claude' / workspace 'local'. "
 			~ "Reset the override or enable the setting.");
 		assert(!tasks[1].overrides.isolate_environment.get);
@@ -7297,7 +7305,7 @@ unittest
 		tasks[1].overrides.read_only = false;
 		tasks[1].worktreeTid = 2;
 		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, types.byName("reader")));
-		assert(failure && failure.msg.canFind("read_only=false") && failure.msg.canFind("shared worktree"));
+		assert(failure && failure.msg.canFind("shared worktree"));
 		auto operationFailure = collectException(
 			runner.prepareOperationSessionLaunch(1, agent, types.byName("reader")));
 		assert(operationFailure && operationFailure.msg == failure.msg);

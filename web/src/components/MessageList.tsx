@@ -1,6 +1,5 @@
 import { Fragment } from "preact";
 import { TaskLink } from "./TaskLink";
-import { TaskOrigin } from "./TaskOrigin";
 import { partitionTimeline } from "../lib/timeline";
 import { ExtraFields } from "./ExtraFields";
 import { memo } from "preact/compat";
@@ -46,7 +45,6 @@ import errorIcon from "../icons/error.svg?raw";
 import closeIcon from "../icons/close.svg?raw";
 
 interface Props {
-  createdByTid?: number;
   taskTid: number;
   messages: DisplayMessage[];
   replacementEvents: Map<number, import("../protocol").AgnosticEvent>;
@@ -1010,7 +1008,6 @@ function historyBoundaryOf(
 }
 
 export function MessageList({
-  createdByTid,
   taskTid,
   messages,
   replacementEvents,
@@ -1262,9 +1259,6 @@ export function MessageList({
       <div class="message-list" ref={containerRef}>
         <StatusBand status={bandStatus} />
         <div class="message-list-inner">
-          {createdByTid !== undefined && (
-            <TaskOrigin creatorTid={createdByTid} />
-          )}
           {topLevelMessages.map((msg) => {
             const resolvedBlocks =
               msg.type === "assistant"

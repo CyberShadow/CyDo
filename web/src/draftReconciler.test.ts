@@ -1892,7 +1892,7 @@ it("ignores a superseded picker refusal and clears Send on the final refusal", (
   const current = getEditor(trace.state, editorId);
   expect(current.desired).toMatchObject({ kind: "editing", agent: "agent" });
   expect(current.desired).not.toHaveProperty("send", expect.anything());
-  expect(current.notice).toBe("second refused");
+  expect(current.notice).toEqual({ message: "second refused" });
   expect(current.sync.agent).toEqual({
     base: "agent",
     pending: [],
@@ -2327,13 +2327,13 @@ describe("per-task settings", () => {
     draft.result(writes(draft.title("bad title"))[0]!.id, "Title refused");
     draft.result(writes(draft.overrides(model))[0]!.id, "Override refused");
     expect(editorSettingsView(draft.editor()).errors).toEqual([
-      "Title refused",
-      "Override refused",
+      { message: "Title refused", field: "title" },
+      { message: "Override refused" },
     ]);
     expect(draft.submit()).toEqual([]);
     expect(writes(draft.overrides({}))).toEqual([]);
     expect(editorSettingsView(draft.editor()).errors).toEqual([
-      "Title refused",
+      { message: "Title refused", field: "title" },
     ]);
     expect(draft.submit()).toEqual([]);
   });
@@ -2345,7 +2345,7 @@ describe("per-task settings", () => {
     draft.observe({ agent: "codex", overrides: {} });
     expect(draft.form()).toMatchObject({ overrides: model });
     expect(editorSettingsView(draft.editor()).errors).toEqual([
-      "Override refused",
+      { message: "Override refused" },
     ]);
     expect(draft.submit()).toEqual([]);
   });
@@ -2384,7 +2384,7 @@ describe("per-task settings", () => {
     draft.result(picker.id, "Picker refused");
     expect(draft.form().overrides).toEqual(template);
     expect(editorSettingsView(draft.editor()).errors).toEqual([
-      "Picker refused",
+      { message: "Picker refused" },
     ]);
     expect(draft.submit()).toContainEqual(
       expect.objectContaining({ type: "send-first-message" }),
@@ -2401,7 +2401,7 @@ describe("per-task settings", () => {
     expect.soft(draft.form()).toMatchObject({ entryPoint: "entry" });
     expect
       .soft(editorSettingsView(draft.editor()).errors)
-      .toContain("Override refused");
+      .toContainEqual({ message: "Override refused" });
     expect.soft(draft.form()).toMatchObject({ overrides: model });
     expect.soft(draft.submit()).toEqual([]);
   });
@@ -2643,7 +2643,9 @@ describe("per-task settings", () => {
     const draft = settingsTrace(a);
     draft.overrides(template);
     expect(draft.reject()).toEqual([]);
-    expect(editorSettingsView(draft.editor()).errors).toEqual(["rejected"]);
+    expect(editorSettingsView(draft.editor()).errors).toEqual([
+      { message: "rejected" },
+    ]);
     draft.trace.dispatch({
       ...metadata,
       metadata: {
@@ -2695,7 +2697,7 @@ describe("per-task settings", () => {
     );
     draft.reject();
     const first = editorSettingsView(draft.editor());
-    expect(first.errors).toEqual(["rejected"]);
+    expect(first.errors).toEqual([{ message: "rejected" }]);
     expect(draft.submit()).toContainEqual(
       expect.objectContaining({ type: "create-task" }),
     );

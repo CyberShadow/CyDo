@@ -34,7 +34,7 @@ UnsandboxedCommandExecution evaluateUnsandboxedCommandExecution(string expressio
 		try
 			expression = (new Render(loadTemplate(expression))).render(UniNode(context)).strip();
 		catch (Exception e)
-			throw new Exception(source ~ ": unsandboxed_command_execution: " ~ e.msg, e);
+			throw new Exception(source ~ ": unsandboxed commands: " ~ e.msg, e);
 	}
 	return parseUnsandboxedCommandExecution(expression, source);
 }

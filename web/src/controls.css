@@ -83,7 +83,7 @@ body,
     background 0.15s;
 }
 
-label:hover .checkbox {
+label:hover .checkbox:not(:disabled) {
   border-color: var(--text);
 }
 
@@ -102,6 +102,16 @@ label:hover .checkbox {
   border: solid var(--bg);
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
+}
+
+.checkbox:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.checkbox:disabled:checked {
+  background: var(--text-dim);
+  border-color: var(--text-dim);
 }
 
 .checkbox:focus-visible {

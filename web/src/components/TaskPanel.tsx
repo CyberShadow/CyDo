@@ -1,4 +1,5 @@
 import { useOverlay } from "../overlay";
+import { TaskOrigin } from "./TaskOrigin";
 import type { ComponentChildren, Ref } from "preact";
 import editIcon from "../icons/edit.svg?raw";
 import type { SessionInfo } from "../types";
@@ -20,7 +21,9 @@ export function TaskId({ tid }: { tid: number }) {
 }
 
 interface Props {
-  tid: number;
+  tid?: number;
+  createdByTid?: number;
+  settings?: ComponentChildren;
   panelRef: Ref<HTMLElement>;
   title: string;
   /** The unsaved title while the title is being edited, null otherwise. */
@@ -43,6 +46,8 @@ interface Props {
 
 export function TaskPanel({
   tid,
+  createdByTid,
+  settings,
   panelRef,
   title,
   titleDraft,
@@ -65,7 +70,13 @@ export function TaskPanel({
   return (
     <section ref={panelRef} class="task-panel" aria-label="Task details">
       <header ref={overlayRef}>
-        Task <TaskId tid={tid} />
+        {tid === undefined ? (
+          "Draft"
+        ) : (
+          <>
+            Task <TaskId tid={tid} />
+          </>
+        )}
         <button type="button" onClick={onClose} aria-label="Close task details">
           ×
         </button>
@@ -124,6 +135,7 @@ export function TaskPanel({
             </button>
           </form>
         ))}
+      {settings}
       <dl class="task-panel-info">
         {agentName && (
           <div>
@@ -177,6 +189,7 @@ export function TaskPanel({
           </div>
         )}
       </dl>
+      {createdByTid !== undefined && <TaskOrigin creatorTid={createdByTid} />}
       <div class="task-panel-mobile-action">{mobileAction}</div>
       {sessionInfo && (
         <details>

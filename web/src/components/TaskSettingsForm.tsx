@@ -1,5 +1,5 @@
-import { hasDraftTitle } from "../draftReconciler";
-import { useId, useState } from "preact/hooks";
+import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
+import { useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
   AgentInfo,
   TaskOverrides,
@@ -17,7 +17,8 @@ interface TaskSettingsFormProps {
   disabled?: boolean;
   awaitingDraft?: boolean;
   prompts?: TaskPromptsMessage;
-  errors: readonly string[];
+  errors: readonly TaskSettingsError[];
+  blockedSendAttempt?: number;
   overridesLocked?: boolean;
   onTitleChange: (title: string) => void;
   onOverridesChange: (overrides: TaskOverrides) => void;
@@ -26,10 +27,23 @@ interface TaskSettingsFormProps {
 const efforts = ["low", "medium", "high", "xhigh", "max"];
 const verdicts = ["no", "ask", "yes"];
 const isolationFields = [
-  ["isolate_filesystem", "Filesystem"],
-  ["isolate_processes", "Processes"],
-  ["isolate_environment", "Environment"],
+  "isolate_filesystem",
+  "isolate_processes",
+  "isolate_environment",
 ] as const;
+
+const fieldLabels = {
+  model_class: "Model",
+  effort: "Effort",
+  read_only: "Read-only",
+  allow_native_subagents: "Native subagents",
+  unsandboxed_command_execution: "Unsandboxed commands",
+  isolate_filesystem: "Filesystem",
+  isolate_processes: "Processes",
+  isolate_environment: "Environment",
+  prompt_template: "First message template",
+  system_prompt_template: "System prompt template",
+} satisfies Record<keyof TaskOverrides, string>;
 
 function gateOn(defaults: TaskSettingsDefaults): boolean {
   return defaults.allow_privileged_overrides;
@@ -46,14 +60,52 @@ export function TaskSettingsForm({
   awaitingDraft,
   prompts,
   errors,
+  blockedSendAttempt,
   overridesLocked = false,
   onTitleChange,
   onOverridesChange,
 }: TaskSettingsFormProps) {
+  const rejectedTemplate = errors.find(
+    ({ field }) =>
+      field === "prompt_template" || field === "system_prompt_template",
+  )?.field;
+  const rejectedPrompt =
+    rejectedTemplate === undefined
+      ? undefined
+      : rejectedTemplate === "prompt_template"
+        ? "first"
+        : "system";
   const [prompt, setPrompt] = useState<"first" | "system">(
-    mode === "draft" ? "first" : "system",
+    rejectedPrompt ?? (mode === "draft" ? "first" : "system"),
   );
-  const [templateEditSelected, setEditingTemplate] = useState(false);
+  const [templateEditSelected, setEditingTemplate] = useState(
+    rejectedPrompt !== undefined,
+  );
+  const firstError = errors[0]?.message ?? defaults.error;
+  const formRef = useRef<HTMLFieldSetElement>(null);
+  useLayoutEffect(() => {
+    if (firstError === undefined) return;
+    if (rejectedPrompt !== undefined) {
+      setPrompt(rejectedPrompt);
+      setEditingTemplate(true);
+    }
+    const frame = requestAnimationFrame(() => {
+      const form = formRef.current!;
+      const alert = form.querySelector('[role="alert"]');
+      const panel = form.closest<HTMLElement>(".task-panel");
+      if (panel && alert) {
+        const bounds = panel.getBoundingClientRect();
+        const error = alert.getBoundingClientRect();
+        if (error.top < bounds.top)
+          panel.scrollTop += error.top - bounds.top - 16;
+        else if (error.bottom > bounds.bottom)
+          panel.scrollTop += error.bottom - bounds.bottom + 16;
+      }
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+    };
+  }, [firstError, rejectedPrompt, blockedSendAttempt]);
   const gate = gateOn(defaults);
   const editingTemplate = gate && templateEditSelected;
   const [choosingCustomModel, setChoosingCustomModel] = useState(false);
@@ -139,18 +191,26 @@ export function TaskSettingsForm({
         </button>
       </span>
     );
+  const showErrors = (field?: keyof TaskOverrides | "title") =>
+    errors
+      .filter((item) => item.field === field)
+      .map(({ message }) => (
+        <p key={message} role="alert">
+          {message}
+        </p>
+      ));
   const checkbox = (
     key:
       | "read_only"
       | "allow_native_subagents"
-      | (typeof isolationFields)[number][0],
-    label: string,
+      | (typeof isolationFields)[number],
     unavailable: boolean,
     resetLocked = locked,
   ) => (
     <div class="task-settings-field" key={key}>
-      <label>
+      <label class="search-option">
         <input
+          class="checkbox"
           type="checkbox"
           checked={overrides[key] ?? defaults[key]}
           disabled={unavailable}
@@ -158,24 +218,22 @@ export function TaskSettingsForm({
             change(key, event.currentTarget.checked);
           }}
         />
-        {label}
+        {fieldLabels[key]}
       </label>
-      {marker(key, label, defaults[key] ? "on" : "off", resetLocked)}
+      {marker(key, fieldLabels[key], defaults[key] ? "on" : "off", resetLocked)}
+      {showErrors(key)}
     </div>
   );
 
   return (
     <fieldset
+      ref={formRef}
       class="task-settings-form"
       disabled={disabled}
       aria-label="Task settings"
     >
       {defaults.error && <p role="alert">{defaults.error}</p>}
-      {errors.map((error) => (
-        <p key={error} role="alert">
-          {error}
-        </p>
-      ))}
+      {showErrors()}
       <div class="task-settings-fields">
         <div class="task-settings-field">
           <label>
@@ -206,6 +264,7 @@ export function TaskSettingsForm({
           ) : (
             <small>Default (auto-generate)</small>
           )}
+          {showErrors("title")}
         </div>
         <div class="task-settings-field">
           <label>
@@ -251,6 +310,7 @@ export function TaskSettingsForm({
             />
           )}
           {marker("model_class", "Model", defaults.model_class, locked)}
+          {showErrors("model_class")}
         </div>
         {(agent.supports_effort || overrides.effort !== undefined) && (
           <div class="task-settings-field">
@@ -271,17 +331,18 @@ export function TaskSettingsForm({
                 <option key={effort} value={effort} />
               ))}
             </datalist>
-            {marker("effort", "Effort", defaults.effort, locked)}
+            {marker(
+              "effort",
+              "Effort",
+              defaults.effort || "agent default",
+              locked,
+            )}
+            {showErrors("effort")}
           </div>
         )}
-        {checkbox(
-          "read_only",
-          "Read-only",
-          locked || (!gate && defaults.read_only),
-        )}
+        {checkbox("read_only", locked || (!gate && defaults.read_only))}
         {checkbox(
           "allow_native_subagents",
-          "Native subagents",
           locked || !defaults.native_subagents_permitted,
         )}
         <div class="task-settings-field">
@@ -318,21 +379,20 @@ export function TaskSettingsForm({
             defaults.unsandboxed_command_execution,
             locked,
           )}
+          {showErrors("unsandboxed_command_execution")}
         </div>
       </div>
       {mode === "existing" && alive && (
         <small>End the task to change settings</small>
       )}
-      {(gate || isolationFields.some(([key]) => overrides[key] != null)) && (
+      {(gate || isolationFields.some((key) => overrides[key] != null)) && (
         <div class="task-settings-isolation">
           {isolationFields
-            .filter(([key]) => gate || overrides[key] != null)
-            .map(([key, label]) =>
-              checkbox(key, label, !gate || locked, locked),
-            )}
+            .filter((key) => gate || overrides[key] != null)
+            .map((key) => checkbox(key, !gate || locked, locked))}
           {gate &&
             isolationFields.every(
-              ([key]) => !(overrides[key] ?? defaults[key]),
+              (key) => !(overrides[key] ?? defaults[key]),
             ) && <p>Sandbox disabled</p>}
         </div>
       )}
@@ -399,6 +459,7 @@ export function TaskSettingsForm({
         ) : (
           renderPreview()
         )}
+        {showErrors(template)}
       </div>
     </fieldset>
   );

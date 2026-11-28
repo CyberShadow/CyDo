@@ -47,7 +47,7 @@ UnsandboxedCommandExecution parseUnsandboxedCommandExecution(string value, strin
 		case "ask": return UnsandboxedCommandExecution.ask;
 		default:
 			throw new Exception(format(
-				"%s: unsandboxed_command_execution received %s; expected no, yes or ask",
+				"%s: unsandboxed commands received %s; expected no, yes or ask",
 				source, value));
 	}
 }
@@ -333,7 +333,7 @@ private void validateSandbox(const ref SandboxConfig sandbox, string source)
 	try
 		loadTemplate(value);
 	catch (Exception e)
-		throw new Exception(source ~ ": unsandboxed_command_execution: " ~ e.msg, e);
+		throw new Exception(source ~ ": unsandboxed commands: " ~ e.msg, e);
 }
 
 CydoConfig loadConfig(scope void delegate(string) onCustomCssPath = null)
@@ -1071,7 +1071,7 @@ unittest
 			auto error = collectException(parseYamlConfigString!CydoConfig(
 				format(layer[0], invalid), "config.yaml"));
 			assert(error && error.toString().canFind(layer[1])
-				&& error.toString().canFind("unsandboxed_command_execution"));
+				&& error.toString().canFind("unsandboxed commands"));
 		}
 	}
 

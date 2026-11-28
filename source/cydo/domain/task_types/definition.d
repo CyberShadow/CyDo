@@ -2095,14 +2095,14 @@ TaskTemplateSource resolvePromptSource(ref TaskTypeDef def, string[] typesDirs,
 	string edgeTemplate = "", Nullable!string sourceOverride = Nullable!string.init)
 {
 	auto name = edgeTemplate.length > 0 ? edgeTemplate : def.prompt_template;
-	return resolveTemplateSource(typesDirs, name, sourceOverride, def.name ~ ".prompt_template");
+	return resolveTemplateSource(typesDirs, name, sourceOverride, "First message template for task type '" ~ def.name ~ "'");
 }
 
 TaskTemplateSource resolveSystemPromptSource(ref TaskTypeDef def, string[] typesDirs,
 	Nullable!string sourceOverride = Nullable!string.init)
 {
 	return resolveTemplateSource(typesDirs, def.system_prompt_template, sourceOverride,
-		def.name ~ ".system_prompt_template");
+		"System prompt template for task type '" ~ def.name ~ "'");
 }
 
 private TaskTemplateSource resolveTemplateSource(string[] typesDirs, string name,
@@ -3229,7 +3229,7 @@ unittest
 {
 	auto def = TaskTypeDef(name: "worker", unsandboxed_command_execution: "maybe");
 	auto errors = validateTaskTypes([def], [], [], &isKnownTestAgent);
-	assert(errors.canFind!(e => e.canFind("task type 'worker': unsandboxed_command_execution")));
+	assert(errors.canFind!(e => e.canFind("task type 'worker': unsandboxed commands")));
 }
 
 unittest
@@ -3469,15 +3469,15 @@ unittest // Override variables are checked even along branches the render skips.
 	auto noDefault = Nullable!string("{% if task_description %}{{ default }}{% endif %}");
 	auto firstError = collectException!ConfigFileException(resolvePromptSource(type, null, "", noDefault));
 	auto roleError = collectException!ConfigFileException(resolveSystemPromptSource(type, null, noDefault));
-	assert(firstError !is null && firstError.msg.canFind("prompt_template"));
-	assert(roleError !is null && roleError.msg.canFind("system_prompt_template"));
+	assert(firstError !is null && firstError.msg.canFind("First message template"));
+	assert(roleError !is null && roleError.msg.canFind("System prompt template"));
 
 	auto role = resolveSystemPromptSource(type, null, Nullable!string(
 		"{% if generated_guidance %}{{ hidden_role_variable }}{% endif %}"));
 	auto unknownRole = collectException!ConfigFileException(renderSystemPromptSource(
 		type, null, role, "", ["generated_guidance": ""]));
 	assert(unknownRole !is null && unknownRole.msg.canFind("hidden_role_variable")
-		&& unknownRole.msg.canFind("system_prompt_template"));
+		&& unknownRole.msg.canFind("System prompt template"));
 
 	enum locals = `{% set title = "local" %}{{ title }}`
 		~ `{% for item in [" loop"] %}{{ item }}{% endfor %}`

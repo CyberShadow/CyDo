@@ -167,6 +167,7 @@ export interface TaskWriteResultMessage {
   tid: number;
   correlation_id: string;
   error?: string;
+  error_field?: string;
 }
 
 export interface TaskPromptNone {
@@ -367,6 +368,7 @@ export interface BrowserSubmissionRejectedEvent {
   kind: BrowserSubmissionRejectionKind;
   reason: string;
   attachment?: number;
+  error_field?: string;
 }
 
 export interface ItemStartedEvent {

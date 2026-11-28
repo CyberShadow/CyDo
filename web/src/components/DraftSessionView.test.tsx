@@ -6,6 +6,7 @@ import { OverlayProvider } from "../overlay";
 import type { ConnectionStatus } from "../connection";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { actStep, ownedRoots } from "../test-support/preactAct";
+import { withTaskLinks } from "../test-support/taskLinks";
 import { waitFor } from "../test-support/waitFor";
 import { act } from "preact/test-utils";
 import type {
@@ -141,24 +142,28 @@ describe("DraftSessionView draft availability", () => {
       connectionStatus: "connected",
       tasksLoading: false,
     },
+    createdByTid?: number,
   ) => {
     roots.render(
-      <OverlayProvider>
-        <DraftSessionView
-          heicConversion={{ available: false }}
-          getHeicConversion={() => ({ available: false })}
-          key={draftView.viewKey}
-          draftView={draftView}
-          imageStore={imageStore}
-          {...connection}
-          entryPoints={entryPoints}
-          agents={agents}
-          defaultAgent="codex"
-          theme="dark"
-          onToggleTheme={() => {}}
-          onToggleSidebar={() => {}}
-        />
-      </OverlayProvider>,
+      withTaskLinks(
+        <OverlayProvider>
+          <DraftSessionView
+            heicConversion={{ available: false }}
+            getHeicConversion={() => ({ available: false })}
+            key={draftView.viewKey}
+            draftView={draftView}
+            imageStore={imageStore}
+            createdByTid={createdByTid}
+            {...connection}
+            entryPoints={entryPoints}
+            agents={agents}
+            defaultAgent="codex"
+            theme="dark"
+            onToggleTheme={() => {}}
+            onToggleSidebar={() => {}}
+          />
+        </OverlayProvider>,
+      ),
       container,
     );
   };
@@ -510,83 +515,129 @@ describe("DraftSessionView draft availability", () => {
     onSubmit: vi.fn(),
   });
 
-  it("keeps validation feedback visible while Send is blocked", async () => {
-    const view = settingsDraft();
-    mount({ ...view, errors: ["Title must be under 200 characters"] });
-    const details =
-      container.querySelector<HTMLDetailsElement>(".task-settings")!;
-    expect(details.open).toBe(true);
-    expect(controls().send.disabled).toBe(false);
-    await act(() => {
-      details.open = false;
-      details.dispatchEvent(new Event("toggle"));
+  const detailsToggle = () =>
+    container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Task details"]',
+    )!;
+  const panel = () =>
+    container.querySelector<HTMLElement>('section[aria-label="Task details"]');
+  const form = () => panel()?.querySelector('[aria-label="Task settings"]');
+  const toggleDetails = () =>
+    act(() => {
+      detailsToggle().click();
     });
-    expect(details.open).toBe(false);
+
+  it("places editable draft settings in the task bar panel", async () => {
+    const view = { ...settingsDraft(), remoteTid: null };
+    mount(view);
+    expect(panel()).toBeNull();
+    await toggleDetails();
+
+    expect(
+      container.querySelector(".welcome-prompt")?.textContent,
+    ).not.toContain("Settings");
+    expect(form()?.querySelector("select")?.disabled).toBe(false);
+    expect(
+      [...form()!.querySelectorAll("button")].some(
+        (button) => button.textContent === "First message",
+      ),
+    ).toBe(true);
+    const title = [...panel()!.querySelectorAll("label")]
+      .find((label) => label.textContent.trim() === "Title")!
+      .querySelector("input")!;
+    expect(title.disabled).toBe(false);
+    await act(() => {
+      title.value = "Preset title";
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(view.onTitleChange).toHaveBeenCalledWith("Preset title");
+  });
+
+  it.each([undefined, 12])(
+    "shows the draft creator only in task details when supplied (%j)",
+    async (creator) => {
+      mount(settingsDraft(), undefined, undefined, creator);
+      expect(container.querySelector('a[href="/task/12"]')).toBeNull();
+      await toggleDetails();
+      expect(
+        container.querySelector(".welcome-prompt")?.textContent,
+      ).not.toContain("Created by");
+      const link = panel()!.querySelector('a[href="/task/12"]');
+      if (creator) {
+        expect(link?.textContent).toContain("Task #12");
+      } else {
+        expect(panel()!.textContent).not.toContain("Created by");
+      }
+    },
+  );
+
+  it("marks the draft toggle for a preset title or a stored override", () => {
+    const view = { ...settingsDraft(), overrides: {} };
+    mount(view);
+    expect(detailsToggle().hasAttribute("data-modified")).toBe(false);
+    mount({ ...view, title: "Preset title" });
+    expect(detailsToggle().hasAttribute("data-modified")).toBe(true);
+    mount({
+      ...view,
+      serverSettings: {
+        ...view.serverSettings,
+        overrides: { read_only: false },
+      },
+    });
+    expect(detailsToggle().hasAttribute("data-modified")).toBe(true);
+    mount(view);
+    expect(detailsToggle().hasAttribute("data-modified")).toBe(false);
+  });
+
+  it("opens task details and shows the title error when Send is blocked", async () => {
+    const view = settingsDraft();
+    mount({
+      ...view,
+      errors: [
+        { field: "title", message: "Title must be under 200 characters" },
+      ],
+    });
+    expect(panel()?.querySelector('[role="alert"]')?.textContent).toBe(
+      "Title must be under 200 characters",
+    );
+    await toggleDetails();
+    expect(panel()).toBeNull();
+
+    expect(controls().send.disabled).toBe(false);
     await act(() => {
       controls().send.click();
     });
     expect(view.onSubmit).toHaveBeenCalledOnce();
-    expect(details.open).toBe(true);
-    const alert = container.querySelector('[role="alert"]')!;
-    expect(alert.textContent).toBe("Title must be under 200 characters");
-    expect(alert.closest("details:not([open])")).toBeNull();
-  });
-
-  it("marks a collapsed settings summary while an error is active", async () => {
-    const view = { ...settingsDraft(), overrides: {} };
-    mount({ ...view, errors: ["Invalid title"] });
-    const details =
-      container.querySelector<HTMLDetailsElement>(".task-settings")!;
-    const summary = details.querySelector("summary")!;
-    await act(() => {
-      details.open = false;
-      details.dispatchEvent(new Event("toggle"));
-    });
-    expect(summary.textContent.trim()).toBe("Settings · error");
-    expect(summary.querySelector(".session-failed-label")?.textContent).toBe(
-      " · error",
+    expect(panel()?.querySelector('[role="alert"]')?.textContent).toBe(
+      "Title must be under 200 characters",
     );
-    await act(() => {
-      mount(view);
-    });
-    expect(summary.textContent.trim()).toBe("Settings");
   });
 
-  it("reopens settings on a repeated rejection with the same reason", async () => {
-    const view = { ...settingsDraft(), errors: ["Entry point unavailable"] };
+  it("reopens task details on a repeated rejection with the same reason", async () => {
+    const view = {
+      ...settingsDraft(),
+      errors: [{ message: "Entry point unavailable" }],
+    };
     mount({ ...view, settingsErrorVersion: 1 });
-    const details =
-      container.querySelector<HTMLDetailsElement>(".task-settings")!;
-    await act(() => {
-      details.open = false;
-      details.dispatchEvent(new Event("toggle"));
-    });
-    expect(details.open).toBe(false);
-    await act(() => {
-      mount({ ...view, settingsErrorVersion: 2 });
-    });
-    expect(details.open).toBe(true);
-    expect(details.querySelector('[role="alert"]')?.textContent).toBe(
-      view.errors[0],
+    expect(panel()).not.toBeNull();
+    await toggleDetails();
+    expect(panel()).toBeNull();
+
+    mount({ ...view, settingsErrorVersion: 2 });
+    expect(panel()?.querySelector('[role="alert"]')?.textContent).toBe(
+      view.errors[0]?.message,
     );
   });
 
   it("keeps printable key events in settings controls", async () => {
     mount(settingsDraft());
-    await act(() => {
-      const details =
-        container.querySelector<HTMLDetailsElement>(".task-settings")!;
-      details.open = true;
-      details.dispatchEvent(new Event("toggle"));
-    });
+    await toggleDetails();
     for (const [selector, key] of [
       ["select", "m"],
       ["button", " "],
       ["input", "a"],
     ] as const) {
-      const control = container.querySelector<HTMLElement>(
-        `.task-settings ${selector}`,
-      )!;
+      const control = form()!.querySelector<HTMLElement>(selector)!;
       control.focus();
       control.dispatchEvent(
         new KeyboardEvent("keydown", { bubbles: true, key }),
@@ -599,16 +650,9 @@ describe("DraftSessionView draft availability", () => {
     const view = settingsDraft();
     const { requestPrompts, overrides } = view;
     mount(view);
-    await act(() => {
-      const details =
-        container.querySelector<HTMLDetailsElement>(".task-settings")!;
-      details.open = true;
-      details.dispatchEvent(new Event("toggle"));
-    });
+    await toggleDetails();
     expect(requestPrompts).toHaveBeenCalledTimes(1);
-    await act(() => {
-      mount({ ...view, serverSettings: { ...view.serverSettings, overrides } });
-    });
+    mount({ ...view, serverSettings: { ...view.serverSettings, overrides } });
     expect(requestPrompts).toHaveBeenCalledTimes(2);
   });
 

@@ -54,6 +54,7 @@ function session(
   onBackgroundToolCall?: ComponentProps<
     typeof SessionView
   >["onBackgroundToolCall"],
+  createdByTid?: number,
 ) {
   return withTaskLinks(
     <OverlayProvider>
@@ -61,6 +62,7 @@ function session(
         heicConversion={{ available: false }}
         getHeicConversion={() => ({ available: false })}
         task={{ ...makeTaskState(7), ...state }}
+        createdByTid={createdByTid}
         connectionStatus="connected"
         tasksLoading={false}
         isActive={true}
@@ -877,5 +879,64 @@ describe("SessionView Markdown copy shortcut", () => {
       Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
       vi.stubGlobal("matchMedia", previousMatchMedia);
     }
+  });
+});
+
+describe("existing task details", () => {
+  it.each([undefined, 12])(
+    "shows the creator only in the task details panel when supplied (%j)",
+    async (createdByTid) => {
+      const root = roots.create();
+      roots.render(
+        session(
+          {
+            historyLoaded: true,
+            messages: [{ id: "prompt", type: "user", content: [] }],
+          },
+          false,
+          undefined,
+          undefined,
+          createdByTid,
+        ),
+        root,
+      );
+      expect(root.querySelector('a[href="/task/12"]')).toBeNull();
+
+      const toggle = root.querySelector<HTMLButtonElement>(
+        'button[aria-label="Task details"]',
+      )!;
+      await act(() => {
+        toggle.click();
+      });
+      const panel = root.querySelector('section[aria-label="Task details"]')!;
+      expect(panel).not.toBeNull();
+      expect(root.querySelector(".message-list")?.textContent).not.toContain(
+        "Created by",
+      );
+      expect(panel.querySelector('[aria-label="Task settings"]')).toBeNull();
+      if (createdByTid !== undefined) {
+        expect(
+          panel.querySelector('a[href="/task/12"]')?.textContent,
+        ).toContain("Task #12");
+      } else {
+        expect(panel.textContent).not.toContain("Created by");
+      }
+    },
+  );
+
+  it("marks the toggle for an override but clears it when only a title remains", () => {
+    const root = roots.create();
+    const state = { title: "An existing title" };
+    const modified = () =>
+      root
+        .querySelector('button[aria-label="Task details"]')!
+        .hasAttribute("data-modified");
+
+    roots.render(session(state), root);
+    expect(modified()).toBe(false);
+    roots.render(session({ ...state, overrides: { read_only: false } }), root);
+    expect(modified()).toBe(true);
+    roots.render(session({ ...state, overrides: {} }), root);
+    expect(modified()).toBe(false);
   });
 });

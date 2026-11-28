@@ -1,5 +1,6 @@
 import { canKillTask, canResumeTask } from "../taskStatus";
 import type { GlobalAttention } from "./Sidebar";
+import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
 import type { SessionInfo } from "../types";
@@ -14,6 +15,13 @@ interface Props {
   isActive?: boolean;
   sessionInfo?: SessionInfo | null;
   tid?: number;
+  createdByTid?: number;
+  modified?: boolean;
+  draftPanel?: {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    settings: ComponentChildren;
+  };
   title?: string;
   titleSavePending?: boolean;
   onSetTitle?: (title: string, onResult: (success: boolean) => void) => void;
@@ -62,6 +70,9 @@ export function SystemBanner({
   isActive = true,
   sessionInfo,
   tid,
+  createdByTid,
+  modified,
+  draftPanel,
   title,
   titleSavePending = false,
   onSetTitle,
@@ -95,7 +106,10 @@ export function SystemBanner({
   exportMode,
 }: Props) {
   if (onToggleSidebar && globalAttention) ensureIconStyles();
-  const [panelOpen, setPanelOpen] = useState(false);
+  const [taskPanelOpen, setTaskPanelOpen] = useState(false);
+  const panelOpen = draftPanel?.open ?? taskPanelOpen;
+  const setPanelOpen = draftPanel?.onOpenChange ?? setTaskPanelOpen;
+  const hasPanel = tid !== undefined || draftPanel !== undefined;
   const panelVisible = isActive && panelOpen;
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const titleEditReceipt = useRef<{ edited: boolean } | null>(null);
@@ -235,7 +249,7 @@ export function SystemBanner({
       {sessionInfo?.model && (
         <span class="banner-model">{sessionInfo.model}</span>
       )}
-      {tid !== undefined && (
+      {tid !== undefined && !draftPanel && (
         <span class="task-bar-desktop">
           <TaskId tid={tid} />
         </span>
@@ -303,13 +317,14 @@ export function SystemBanner({
           )}
         </>
       )}
-      {tid !== undefined && (
+      {hasPanel && (
         <button
           type="button"
           ref={panelToggleRef}
           class="task-bar-panel-toggle"
           aria-label="Task details"
           aria-expanded={panelVisible}
+          data-modified={modified ? "" : undefined}
           onClick={() => {
             if (panelOpen) closePanel();
             else setPanelOpen(true);
@@ -318,9 +333,11 @@ export function SystemBanner({
           ▾
         </button>
       )}
-      {panelVisible && tid !== undefined && (
+      {panelVisible && hasPanel && (
         <TaskPanel
           tid={tid}
+          createdByTid={createdByTid}
+          settings={draftPanel?.settings}
           panelRef={panelRef}
           title={title ?? ""}
           titleDraft={titleDraft}

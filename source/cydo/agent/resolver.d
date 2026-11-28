@@ -137,9 +137,27 @@ final class PrivilegedTaskOverrideRefusal : Exception
 	this(string message) { super(message); }
 }
 
+string taskOverrideLabel(string field) pure
+{
+	switch (field)
+	{
+		case "model_class": return "Model";
+		case "effort": return "Effort";
+		case "read_only": return "Read-only";
+		case "allow_native_subagents": return "Native subagents";
+		case "unsandboxed_command_execution": return "Unsandboxed commands";
+		case "isolate_filesystem": return "Filesystem isolation";
+		case "isolate_processes": return "Process isolation";
+		case "isolate_environment": return "Environment isolation";
+		case "prompt_template": return "First message template";
+		case "system_prompt_template": return "System prompt template";
+		default: assert(false, "Unknown override field: " ~ field);
+	}
+}
+
 string privilegedTaskOverrideError(const TaskOverrides overrides, string agentName,
 	string workspaceName, lazy bool allowed, string[] loosenedFields = null,
-	bool usesPromptTemplate = true)
+	bool usesPromptTemplate = true, string* errorField = null)
 {
 	string[] fields = loosenedFields;
 	if (usesPromptTemplate && !overrides.prompt_template.isNull)
@@ -148,7 +166,11 @@ string privilegedTaskOverrideError(const TaskOverrides overrides, string agentNa
 		fields ~= "system_prompt_template";
 	if (fields.length == 0 || allowed)
 		return null;
-	return "Task override " ~ fields.join(", ") ~ " requires sandbox.allow_privileged_task_overrides for agent '"
+	if (errorField !is null && fields.length == 1)
+		*errorField = fields[0];
+	import std.algorithm : map;
+	return fields.map!taskOverrideLabel.join(", ") ~ (fields.length == 1 ? " requires " : " require ")
+		~ "sandbox.allow_privileged_task_overrides for agent '"
 		~ agentName ~ "' / workspace '" ~ workspaceName ~ "'. Reset the override or enable the setting.";
 }
 

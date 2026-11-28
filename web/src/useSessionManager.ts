@@ -78,6 +78,7 @@ import {
   type DraftEffect,
   type DraftFlushTrigger,
   type DraftEvent,
+  type TaskSettingsError,
   type EditorState,
   type DraftState,
   type CompositionId,
@@ -174,7 +175,7 @@ export interface DraftViewSnapshot extends DraftViewBase {
   title: string;
   overrides: TaskOverrides;
   settingsLocked: boolean;
-  errors: readonly string[];
+  errors: readonly TaskSettingsError[];
   settingsErrorVersion?: number;
   prompts?: TaskPromptsMessage;
   serverSettings: Pick<
@@ -1663,13 +1664,22 @@ export function useTaskManager(
   );
 
   const recoverSubmission = useCallback(
-    (editorId: EditorId, tid?: number, reason?: string) => {
+    (
+      editorId: EditorId,
+      tid?: number,
+      reason?: string,
+      errorField?: string,
+    ) => {
       const { desired, remote } = getEditor(draftStateRef.current, editorId);
       if (desired.kind !== "submitting") {
         if (remote.kind === "creating" && tid === undefined)
           executeDraftEffects(
-            applyDraftEvent({ type: "submission-rejected", editorId, reason })
-              .effects,
+            applyDraftEvent({
+              type: "submission-rejected",
+              editorId,
+              reason,
+              errorField,
+            }).effects,
           );
         return;
       }
@@ -1686,6 +1696,7 @@ export function useTaskManager(
           editorId,
           tid,
           reason,
+          errorField,
         }).effects,
       );
     },
@@ -1730,6 +1741,7 @@ export function useTaskManager(
                     editorId: owner.editorId,
                     id: msg.correlation_id,
                     error: msg.error,
+                    errorField: msg.error_field,
                   }).effects,
                 );
               break;
@@ -1984,6 +1996,7 @@ export function useTaskManager(
               editorId,
               tid,
               kind === "native_undo_refused" ? undefined : display,
+              msg.error_field,
             );
             break;
           }

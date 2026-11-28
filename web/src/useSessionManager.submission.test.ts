@@ -4796,7 +4796,7 @@ describe("submission acknowledgement routing", () => {
       const result = await renderManager();
       expect(result.draftView).toMatchObject({
         text: "editing create before acknowledgement",
-        errors: [reason],
+        errors: [{ message: reason }],
         disabled: false,
       });
       expect(result.serverError).toBeNull();
@@ -4884,7 +4884,7 @@ describe("submission acknowledgement routing", () => {
     });
     expect((await renderManager()).draftView).toMatchObject({
       title: "Invalid title",
-      errors: ["Title refused"],
+      errors: [{ message: "Title refused", field: "title" }],
     });
   });
 

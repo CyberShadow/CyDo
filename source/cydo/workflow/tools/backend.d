@@ -3427,7 +3427,7 @@ unittest // Failed destination rendering preserves type and overrides.
 unittest // An exit-driven keep-context refusal settles the child and releases its parent.
 {
 	import configy.attributes : SetInfo;
-	import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError;
+	import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel;
 	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, WorkspaceConfig;
 	import cydo.workflow.sessions.task_runner : resolveCheckedTaskSandboxPolicy;
 
@@ -3470,7 +3470,7 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 
 		assert(child.status == TaskStatus.failed && child.taskType == "child");
 		assert(child.overrides == original && f.persistence.loadTasks()[1].overrides.jsonParse!TaskOverrides == original);
-		assert(outcome.isError && outcome.text.canFind(field)
+		assert(outcome.isError && outcome.text.canFind(taskOverrideLabel(field))
 			&& outcome.text.canFind("sandbox.allow_privileged_task_overrides"), outcome.text);
 		assert(f.diagnosticSubjects == ["Continuation failed"]);
 		assert(f.sendCalls == 0 && f.wakeCalls == 0);
