@@ -1509,6 +1509,7 @@ class App
 			case "resume":            handleResumeMsg(json); break;
 			case "interrupt":         handleInterruptMsg(json); break;
 			case "unsend_message":    handleUnsendMessage(ws, json); break;
+			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
 			case "sigint":            handleSigintMsg(json); break;
 			case "close_stdin":       handleCloseStdinMsg(json); break;
 			case "stop":              handleStopMsg(json); break;
@@ -2395,6 +2396,27 @@ class App
 			if (auto current = tid in tasks)
 				if (current.history.generation == generation)
 					refuse("Un-send failed: " ~ e.msg);
+		}).ignoreResult();
+	}
+
+	private void handleBackgroundToolCallMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		enforce(json.tool_use_id.length > 0, "background_tool_call requires tool_use_id");
+		auto tid = json.tid;
+		if (tid !in tasks)
+			return;
+		void refuse(string message)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+		}
+		auto claude = cast(ClaudeCodeSession) sessionForTask(tid);
+		if (claude is null)
+			return refuse("Only tool calls in a running Claude session can be moved to the background");
+		claude.backgroundToolCall(json.tool_use_id).then((bool backgrounded) {
+			if (!backgrounded)
+				refuse("The tool call is no longer running in the foreground");
+		}, (Exception e) {
+			refuse("Could not move the tool call to the background: " ~ e.msg);
 		}).ignoreResult();
 	}
 
@@ -9833,7 +9855,7 @@ unittest
 	auto socket = fixture.base.socket;
 	auto message = WsMessage(tid: fixture.tid, workspace: "local");
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
-		"sigint", "close_stdin", "stop", "dismiss_attention", "fork_task", "undo_task",
+		"background_tool_call", "sigint", "close_stdin", "stop", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
 		"ask_user_response", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",

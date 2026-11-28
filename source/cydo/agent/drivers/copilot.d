@@ -2662,6 +2662,7 @@ unittest
 			&& session.expectedUserMessages.length == 1);
 		assert(emitted.length == 1
 			&& emitted[0].canFind(`"type":"session/init"`));
+		assert(!emitted[0].canFind(`"supports_tool_call_backgrounding"`));
 		emitted = null;
 
 		auto sendRequest = connection.takeRequest("session.send");

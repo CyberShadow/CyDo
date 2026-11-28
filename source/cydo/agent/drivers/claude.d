@@ -2267,6 +2267,18 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			.then((JSONFragment response) => jsonParse!Response(response.json).cancelled);
 	}
 
+	/// Move the foreground task the tool_use block `toolUseId` started (a Bash command or
+	/// sub-agent) to the background (`background_tasks`). The call returns at once with a
+	/// "running in the background" result and the turn continues. Resolves to whether a
+	/// running foreground task matched; false once it settled or was already backgrounded.
+	Promise!bool backgroundToolCall(string toolUseId)
+	{
+		static struct Request { string subtype; string tool_use_id; }
+		@JSONPartial static struct Response { bool backgrounded; }
+		return sendControlRequest(Request("background_tasks", toolUseId))
+			.then((JSONFragment r) => jsonParse!Response(r.json).backgrounded);
+	}
+
 	/// Callback: `canRewindConversation` changed (the capability probe
 	/// answered, or the CLI started or settled a command).
 	@property void onRewindAvailabilityChanged(void delegate() dg)
@@ -4052,6 +4064,65 @@ unittest
 	assertUsageTestRejection(usage, "Claude exited before answering");
 }
 
+@("Claude backgrounds a foreground tool call by tool use ID")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.conv : to;
+	import std.file : mkdir, readText, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-claude-background-tool-call-" ~ randomUUID().toString());
+	mkdir(root);
+	scope(exit) rmdirRecurse(root);
+	auto transcript = buildPath(root, "stdin.jsonl");
+	auto session = new ClaudeCodeSession("cat",
+		cmdPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+	scope(exit) stopAndAwaitExit(session);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+
+	string[] requestIds;
+	auto requestBackgrounding()
+	{
+		auto result = session.backgroundToolCall("toolu_x");
+		requestIds ~= pendingUsageTestRequestId(session);
+		return result;
+	}
+
+	foreach (expected; [true, false])
+	{
+		Nullable!bool result;
+		requestBackgrounding().then((bool backgrounded) {
+			result = backgrounded;
+		}).ignoreResult();
+		answerUsageTestRequest(session,
+			`"subtype":"success","response":{"backgrounded":` ~ expected.to!string ~ `}`);
+		assert(!result.isNull && result.get == expected);
+	}
+
+	string rejection;
+	requestBackgrounding().then((bool) {
+		assert(false, "Background request should have rejected");
+	}, (Exception error) {
+		rejection = error.msg;
+	}).ignoreResult();
+	answerUsageTestRequest(session,
+		`"subtype":"error","error":"Background tasks are disabled in this session."`);
+	assert(rejection == "Claude refused the control request: Background tasks are disabled in this session.",
+		rejection);
+
+	session.closeStdin();
+	socketManager.loop();
+	auto sent = readText(transcript).splitLines();
+	assert(sent.length == 1 + requestIds.length);
+	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
+	foreach (i, requestId; requestIds)
+		assert(parseJSON(sent[i + 1]) == parseJSON(`{"type":"control_request","request_id":"`
+			~ requestId ~ `","request":{"subtype":"background_tasks","tool_use_id":"toolu_x"}}`));
+}
+
 unittest
 {
 	import ae.net.asockets : socketManager;
@@ -5697,8 +5768,18 @@ private string translateSessionInit(string rawLine, string agentName)
 	ev.agents        = raw.agents;
 	ev.plugins       = raw.plugins;
 	ev.supports_file_revert = true;
+	ev.supports_tool_call_backgrounding = true;
 	ev.extras = extrasToFragment(collectAllExtras(raw));
 	return toJson(ev);
+}
+
+@("Claude session init advertises tool call backgrounding")
+unittest
+{
+	auto translated = parseJSON(translateClaudeEventInner(
+		`{"type":"system","subtype":"init","session_id":"s","claude_code_version":"fixture"}`, "claude"));
+	assert(translated["type"].str == "session/init");
+	assert(translated["supports_tool_call_backgrounding"].boolean);
 }
 
 /// Normalize a Claude result event to the agnostic TurnResultEvent format.

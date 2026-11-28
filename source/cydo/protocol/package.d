@@ -88,6 +88,7 @@ struct SessionInitEvent
 	@JSONOptional JSONFragment[] agents;
 	@JSONOptional JSONFragment[] plugins;
 	bool supports_file_revert;
+	@JSONOptional bool supports_tool_call_backgrounding;
 	@JSONOptional JSONFragment extras;
 }
 

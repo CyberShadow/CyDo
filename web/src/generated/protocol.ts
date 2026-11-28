@@ -88,6 +88,7 @@ export interface SessionInitEvent {
   agents?: unknown[];
   plugins?: unknown[];
   supports_file_revert: boolean;
+  supports_tool_call_backgrounding?: boolean;
   extras?: Record<string, unknown>;
 }
 
