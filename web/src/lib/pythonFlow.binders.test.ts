@@ -286,7 +286,7 @@ function makeCase(
   };
 }
 
-export const binderCases = [
+const negativeCases = [
   ...binders.flatMap(({ name, render }) =>
     joins.flatMap((join) =>
       Object.entries(contexts).flatMap(([contextName, context]) =>
@@ -327,11 +327,38 @@ async function markerLanguages(script: string, marker: string) {
   });
 }
 
-it.each(binderCases)(
+// The skipped starred handlers become precise in C3.
+const positiveCases = joins
+  .filter(
+    ({ name }) =>
+      name !== "skipped except*" && name !== "skipped except* alias",
+  )
+  .flatMap((join) =>
+    Object.entries(contexts).flatMap(([name, context]) =>
+      polarities.map((polarity) =>
+        makeCase("local", join.name, name, polarity, (fixture) =>
+          context(
+            `def write():\n    p = ${fixture.actual}\n${indent(pathJoin({ ...fixture, wrong: fixture.actual }, join))}\nwrite()`,
+          ),
+        ),
+      ),
+    ),
+  );
+
+export const binderCases = [...negativeCases, ...positiveCases];
+
+it.each(negativeCases)(
   "$name preserves the marker's language",
   async ({ script, marker, actualLanguage }) => {
     for (const language of await markerLanguages(script, marker)) {
       expect(["text", actualLanguage]).toContain(language);
     }
+  },
+);
+
+it.each(positiveCases)(
+  "$name renders the marker in its actual language",
+  async ({ script, marker, actualLanguage }) => {
+    expect(await markerLanguages(script, marker)).toEqual([actualLanguage]);
   },
 );

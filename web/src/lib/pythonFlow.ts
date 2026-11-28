@@ -782,13 +782,14 @@ class PythonAnalysis {
         defining !== null;
         defining = defining.classExecution
       ) {
-        if (defining.scope === owner) return this.loadName(defining, name);
+        if (defining.scope === owner) return this.read(defining, name);
       }
       return unknown;
     }
     const globals = state.classGlobals;
     if (globals === null) return this.canonicalName(name);
     const count = globals.scope.counts.get(name) ?? 0;
+    // A deferred class body reads globals at call time.
     if (state.deferred && count > 1) return unknown;
     const binding = globals.get(name);
     if (
@@ -798,11 +799,11 @@ class PythonAnalysis {
       (!state.deferred || count === 0)
     )
       return undefined;
-    return this.loadName(globals, name, true);
+    return this.read(globals, name, true);
   }
 
   private load(node: Node, state: State): Value {
-    return this.loadName(state, this.name(node, state));
+    return this.read(state, this.name(node, state));
   }
 
   private canonicalName(name: string, moduleOnly = false): Value {
@@ -810,22 +811,6 @@ class PythonAnalysis {
       ? this.census.builtin(name)
       : this.census.canonical(name, moduleOnly);
     return known === null ? unknown : this.canonical(known);
-  }
-
-  private loadName(state: State, name: string, moduleOnly = false): Value {
-    const binding = state.get(name);
-    const found = this.read(state, name, moduleOnly, binding);
-    if (
-      binding === undefined ||
-      binding === unbound ||
-      state.scope.counts.get(name) === 1
-    )
-      return found;
-    return found.kind === "text"
-      ? { ...found, constant: null }
-      : found.kind === "path"
-        ? unknown
-        : found;
   }
 
   private read(

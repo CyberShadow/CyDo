@@ -387,6 +387,25 @@ bindingWitnessCases.push(
   })),
 );
 
+const builtinScript = [
+  's = "WITNESS"',
+  output('"actual.py"', "s"),
+  'p = "unused.md"',
+  'p = "claimed.md"',
+  "if False: Path(p).write_text(s)",
+].join("\n");
+
+bindingWitnessCases.push(
+  row(
+    "read / later aliases do not replace the module builtin fallback",
+    "from pathlib import Path\n" + builtinScript + "\nfrom os.path import join as open",
+  ),
+  row(
+    "read / later aliases do not replace the free function builtin fallback",
+    "from pathlib import Path\ndef save():\n" + indent(builtinScript) + "\nsave()\nfrom os.path import join as open",
+  ),
+);
+
 function findPython() {
   const python =
     process.env.CYDO_TEST_PYTHON ??

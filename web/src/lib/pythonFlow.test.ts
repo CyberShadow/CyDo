@@ -337,6 +337,11 @@ const roundOne: readonly FlowCase[] = [
 ];
 
 const roundTwo: readonly FlowCase[] = [
+  {
+    name: "resolves the path after augmented path binding",
+    script: 'p = "a.md"\np += ".rs"\nopen(p,"w").write("fragment")',
+    sources: [{ raw: "fragment", path: "a.md.rs", language: "rust" }],
+  },
   ...(
     [
       [
@@ -374,10 +379,6 @@ const roundTwo: readonly FlowCase[] = [
       [
         "deleted and star-unpacked path",
         'p = "a.md"\ndel p\n*p, = ["x.rs"]\nopen(p[0],"w").write("fragment")',
-      ],
-      [
-        "augmented path binding",
-        'p = "a.md"\np += ".rs"\nopen(p,"w").write("fragment")',
       ],
       [
         "re-import after shadowing",
@@ -452,16 +453,19 @@ const roundTwo: readonly FlowCase[] = [
 ];
 
 const roundThree: readonly FlowCase[] = [
+  {
+    name: "resolves the path after class-private path rebinding",
+    script:
+      'class C:\n    __p = "wrong.md"\n    _C__p = "actual.py"\n    open(__p,"w").write("payload")',
+    sources: [{ raw: "payload", path: "actual.py", language: "python" }],
+  },
+  {
+    name: "resolves the path after NFKC path rebinding",
+    script: 'p = "wrong.md"\nｐ = "actual.py"\nopen(p,"w").write("payload")',
+    sources: [{ raw: "payload", path: "actual.py", language: "python" }],
+  },
   ...(
     [
-      [
-        "NFKC path rebinding",
-        'p = "wrong.md"\nｐ = "actual.py"\nopen(p,"w").write("payload")',
-      ],
-      [
-        "class-private path rebinding",
-        'class C:\n    __p = "wrong.md"\n    _C__p = "actual.py"\n    open(__p,"w").write("payload")',
-      ],
       ...["ｅｘｅｃ", "ｅxec"].map(
         (name) =>
           [
@@ -696,6 +700,182 @@ const contract: readonly FlowCase[] = [
   })),
 ];
 
+const reachingDefinitions: readonly FlowCase[] = [
+  {
+    name: "keeps a bound parameter on the untaken conditional path",
+    script: `def save(p):
+    if False: p = "wrong.md"
+    open(p, "w").write("WITNESS")
+save("actual.py")`,
+    sources: [],
+  },
+  {
+    name: "keeps a bound parameter on the ordinary exception edge path",
+    script: `def save(p):
+    try:
+        raise ValueError()
+        p = "wrong.md"
+    except ValueError:
+        open(p, "w").write("WITNESS")
+save("actual.py")`,
+    sources: [],
+  },
+  {
+    name: "keeps a bound parameter on the zero-iteration loop path",
+    script: `def save(p):
+    for item in []: p = "wrong.md"
+    open(p, "w").write("WITNESS")
+save("actual.py")`,
+    sources: [],
+  },
+  {
+    name: "keeps a bound parameter on the suppressed exception path",
+    script: `from contextlib import suppress
+def save(p):
+    with suppress(ValueError):
+        raise ValueError()
+        p = "wrong.md"
+    open(p, "w").write("WITNESS")
+save("actual.py")`,
+    sources: [],
+  },
+  {
+    name: "joins a class deletion with a local path at exception entry",
+    script: `p = "actual.py"
+class Example:
+    p = "wrong.md"
+    try:
+        p = "wrong.md"
+        del p
+        raise ValueError()
+    except ValueError:
+        open(p, "w").write("print(42)")`,
+    sources: [],
+  },
+  {
+    name: "joins a class deletion when a try else raises into finally",
+    script: `p = "actual.py"
+try:
+    class Example:
+        p = "wrong.md"
+        try:
+            pass
+        except TypeError:
+            pass
+        else:
+            del p
+            raise ValueError()
+            p = "wrong.md"
+        finally:
+            open(p, "w").write("print(42)")
+except ValueError:
+    pass`,
+    sources: [],
+  },
+  {
+    name: "joins a deletion-only class history at the loop else entry",
+    script: `p = "actual.py"
+class Example:
+    p = "wrong.md"
+    p = "wrong.md"
+    for i in [0]:
+        del p
+    else:
+        open(p, "w").write("print(42)")`,
+    sources: [],
+  },
+  {
+    name: "joins the earlier path when a with body may exit by suppression",
+    script: `from contextlib import suppress
+with suppress(ValueError):
+    p = "actual.py"
+    raise ValueError()
+    p = "wrong.md"
+open(p, "w").write("print(42)")`,
+    sources: [],
+  },
+  {
+    name: "joins the earlier path when a later manager fails to enter",
+    script: `from contextlib import suppress
+p = "actual.py"
+with suppress(FileNotFoundError), open("missing"):
+    p = "wrong.md"
+open(p, "w").write("print(42)")`,
+    sources: [],
+  },
+
+  {
+    name: "resolves equal paths from both branches",
+    script: `if condition:
+    p = "a.md"
+else:
+    p = "a.md"
+open(p, "w").write("fragment")`,
+    sources: [{ raw: "fragment", path: "a.md" }],
+  },
+  {
+    name: "omits sources for different paths with the same extension",
+    script: `if condition:
+    p = "a.md"
+else:
+    p = "b.md"
+open(p, "w").write("fragment")`,
+    sources: [],
+  },
+  {
+    name: "omits sources for a path rebound on a previous loop iteration",
+    script: `p = "a.md"
+for _ in [0, 1]:
+    open(p, "w").write("fragment")
+    p = "b.rs"`,
+    sources: [],
+  },
+  {
+    name: "omits sources when a handler can see paths from before and after a rebind",
+    script: `p = "a.md"
+try:
+    check()
+    p = "b.rs"
+    check()
+except ValueError:
+    open(p, "w").write("fragment")`,
+    sources: [],
+  },
+  {
+    name: "resolves a path rebound after deletion in the same scope",
+    script: `p = "b.rs"
+del p
+p = "a.md"
+open(p, "w").write("fragment")`,
+    sources: [{ raw: "fragment", path: "a.md" }],
+  },
+  {
+    name: "omits sources for a path rebound through global",
+    script: `p = "a.md"
+def save():
+    global p
+    p = "b.rs"
+    open(p, "w").write("fragment")`,
+    sources: [],
+  },
+  {
+    name: "omits sources for a deferred class reading a rebound module path",
+    script: `p = "a.md"
+p = "b.rs"
+def save():
+    class C:
+        open(p, "w").write("fragment")`,
+    sources: [],
+  },
+  {
+    name: "omits sources for a twice-imported os alias",
+    script: `import os as filesystem
+import os as filesystem
+open(filesystem.path.join("a.md"), "w").write("fragment")`,
+    sources: [],
+  },
+];
+
 const bindingModelCases: readonly FlowCase[] = [
   {
     name: "seeds even a module dunder outside the builtin-name set",
@@ -801,6 +981,7 @@ outer()`,
 
 export const pythonFlowCases: readonly FlowCase[] = [
   ...bindingModelCases,
+  ...reachingDefinitions,
   {
     name: "evaluates all subjects before entering a match arm",
     script: [
@@ -1248,11 +1429,11 @@ open =`,
     sources: [],
   },
   {
-    name: "omits sources for a path assigned twice",
+    name: "resolves the write with a path assigned twice",
     script: `p = "b.md"
 p = "a.md"
 open(p, "w").write("# Heading")`,
-    sources: [],
+    sources: [{ raw: "# Heading", path: "a.md" }],
   },
   {
     name: "traces a write to a path assigned inside an if",
@@ -1294,11 +1475,11 @@ open(p, "w").write("# Heading")`,
     sources: [],
   },
   {
-    name: "omits sources for a mode assigned twice",
+    name: "resolves the write with a mode assigned twice",
     script: `mode = "a"
 mode = "w"
 open("a.md", mode).write("# Heading")`,
-    sources: [],
+    sources: [{ raw: "# Heading", path: "a.md" }],
   },
   {
     name: "omits sources for bytes written in binary mode",
@@ -1497,7 +1678,7 @@ open("d.md", "w").write("\\n".join([text, "footer"]))`,
     sources: [],
   },
   {
-    name: "traces replacement and trim payloads while excluding ineligible writes",
+    name: "traces replacement and trim payloads and a write to a rebound path",
     script: `s = "abc"
 open("x.py", "w").write(s.replace("absent", "This replacement does not occur."))
 open("x.py", "w").write(s.rstrip("Only the receiver contributes content."))
@@ -1512,6 +1693,7 @@ open(p, 'w').write('content')`,
         path: "x.py",
         language: "python",
       },
+      { raw: "content", path: "b.md", quote: "'" },
     ],
   },
   {

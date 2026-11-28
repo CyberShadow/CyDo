@@ -2,7 +2,7 @@ import grammar from "../../node_modules/tree-sitter-python/src/node-types.json";
 import { beforeAll, expect, it, vi } from "vitest";
 import type { Node } from "web-tree-sitter";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
-import { buildFlowSourceTree } from "./contentFlow";
+import { buildFlowSourceTree, resolveFlowLanguage } from "./contentFlow";
 import { analyzePythonScript, pythonNodeTreatment } from "./pythonFlow";
 import {
   classifyPythonShape,
@@ -228,7 +228,11 @@ export const flowThroughCases = [
     "non-handle context manager",
     `from contextlib import nullcontext\nwith nullcontext(s) as t:\n    ${secondWrite}(t)`,
   ],
-  ["multiply-assigned path", 'p = "a.md"\np = "b.py"\nopen(p, "w").write(s)'],
+  [
+    "multiply-assigned path",
+    'p = "a.md"\np = "b.py"\nopen(p, "w").write(s)',
+    "text",
+  ],
   ["unknown write receiver", 'files = [open("b.py", "w")]\nfiles[0].write(s)'],
   [
     "sys.stdout.write",
@@ -261,8 +265,9 @@ export const flowThroughCases = [
     "depth-65 expression",
     `${secondWrite}(${"(".repeat(65)}s${")".repeat(65)})`,
   ],
-].map(([name, operation]) => ({
+].map(([name, operation, expectedLanguage]) => ({
   name,
+  expectedLanguage,
   script: [setup, unaffected, operation].join("\n"),
 }));
 
@@ -308,7 +313,7 @@ it("exercises operand-carrying expression kinds in the flow-through cases", asyn
 
 it.each(flowThroughCases)(
   "does not lose provenance through $name",
-  async ({ script }) => {
+  async ({ script, expectedLanguage }) => {
     const flow = await analyze(script);
     expect(
       flow.sources.find((source) => source.value.text === "control")?.sinks,
@@ -316,6 +321,11 @@ it.each(flowThroughCases)(
     const payload = flow.sources.find(
       (source) => source.value.text === "payload",
     );
+    if (expectedLanguage !== undefined) {
+      expect(payload && resolveFlowLanguage(payload.sinks).language).toBe(
+        expectedLanguage,
+      );
+    }
     if (payload) {
       expect(payload.sinks).toEqual(
         expect.arrayContaining([
@@ -482,6 +492,17 @@ it.each(
       ]),
     );
   }
+});
+
+it("resolves equal reaching definitions", async () => {
+  const flow = await analyzeValid(`if condition:
+    p = "a.md"
+else:
+    p = "a.md"
+open(p, "w").write("payload")`);
+  expect(flow.sources.map(({ value, sinks }) => [value.text, sinks])).toEqual([
+    ["payload", [{ kind: "file-fragment", path: "a.md" }]],
+  ]);
 });
 
 it.each([

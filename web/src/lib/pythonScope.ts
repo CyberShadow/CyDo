@@ -758,6 +758,7 @@ export function buildCensus(root: Node): Census {
         : null;
     },
     canonical(name, moduleOnly) {
+      // Deferred reads need builtin and import names that are stable across the script.
       const count = (moduleOnly ? module.counts : globalCounts).get(name) ?? 0;
       return count === 1 ? (imports.get(name) ?? null) : null;
     },
