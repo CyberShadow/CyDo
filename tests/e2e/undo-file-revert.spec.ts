@@ -21,20 +21,11 @@ async function undoMenuState(message: Locator) {
     };
     const actions = wrapper.querySelector(".undo-btn")!.parentElement!;
     const menu = actions.querySelector(".undo-menu");
-    const item = menu?.querySelector('[aria-label="Undo conversation"]');
-    const itemRect = item?.getBoundingClientRect();
-    const hit = itemRect
-      ? document.elementFromPoint(
-          itemRect.x + itemRect.width / 2,
-          itemRect.y + itemRect.height / 2,
-        )
-      : null;
     return {
       top: Math.max(0, listTop),
       bottom: Math.min(innerHeight, listTop + list.clientHeight),
       row: bounds(actions),
       menu: menu ? bounds(menu) : null,
-      hitTestable: !!hit && !!item?.contains(hit),
     };
   });
 }
@@ -85,7 +76,7 @@ async function wheelPastUndoRow(page: Page, message: Locator, step: 8 | -8) {
 test(
   "undo file revert uses the selected checkpoint",
   { tag: "@claude-only" },
-  async ({ page, backend, agentType }) => {
+  async ({ page, backend, agentType, request }) => {
     const testFile = `${backend.wsDir}/undo-revert-test.txt`;
     const firstContent = "first checkpoint state";
     const secondContent = "selected checkpoint state";
@@ -126,14 +117,29 @@ test(
       .last();
     const earlyUndo = earlyCheckpointUser.locator(".undo-btn");
     const earlyMenu = await openUndoMenu(earlyCheckpointUser);
+    const secondTurnSuggestion = page.getByRole("button", {
+      name: "[Session: 2 user messages, 2 tool uses]",
+      exact: true,
+    });
+    await expect(secondTurnSuggestion).toHaveCount(0);
     await expect(earlyMenu.locator(".undo-menu-files")).toContainText(
       "Restores 1 file",
     );
+    await expect
+      .poll(async () =>
+        (
+          await request.post(
+            "http://127.0.0.1:9000/api/release-undo-suggestion",
+          )
+        ).status(),
+      )
+      .toBe(204);
+    await expect(secondTurnSuggestion).toBeVisible();
     await expectMenuInvariant(earlyCheckpointUser, "Initial undo menu");
     await expect(earlyMenu).toHaveCount(1);
-    await expect
-      .poll(async () => (await undoMenuState(earlyCheckpointUser)).hitTestable)
-      .toBe(true);
+    await earlyMenu
+      .getByRole("menuitem", { name: "Undo conversation", exact: true })
+      .click({ trial: true });
 
     await wheelPastUndoRow(page, earlyCheckpointUser, 8);
     await expect(earlyMenu).toHaveCount(0);
