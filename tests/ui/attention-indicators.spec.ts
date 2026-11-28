@@ -38,3 +38,93 @@ test("tab title shows attention count scoped to current project", async ({
     timeout: responseTimeout(agentType),
   });
 });
+
+test("home button stays neutral for a same-project question", async ({
+  page,
+  agentType,
+}) => {
+
+  // Enter session and trigger attention. Override hasFocus to prevent the
+  // auto-dismiss race with navigation.
+  await enterSession(page);
+  await disableFocusForAttentionChecks(page);
+  await sendMessage(page, "call askuserquestion Do you agree?");
+  await page.goto("/local/cydo-test-workspace");
+
+  // Wait for the page to settle and attention to be received
+  await expect(page).toHaveTitle(/^\(1\) /, {
+    timeout: responseTimeout(agentType),
+  });
+
+  await expect(page.locator(".sidebar-item.asking")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  const homeBtn = page.locator(".sidebar-back-btn");
+  await expect(homeBtn).not.toHaveClass(/has-(attention|question)/);
+});
+
+test("hamburger button shows a same-project question on mobile", async ({
+  page,
+  agentType,
+}) => {
+
+  // Create session 1 and trigger attention. Override hasFocus to prevent the
+  // auto-dismiss race with navigation.
+  await enterSession(page);
+  await disableFocusForAttentionChecks(page);
+  await sendMessage(page, "call askuserquestion Do you agree?");
+  await page.goto("/local/cydo-test-workspace");
+
+  // Wait for session 1's attention to appear in the tab title (confirms the
+  // backend set needsAttention and the frontend received it).
+  await expect(page).toHaveTitle(/^\(1\) /, {
+    timeout: responseTimeout(agentType),
+  });
+
+  // Create session 2 so we have a SessionView with a hamburger.
+  await enterSession(page);
+  await sendMessage(page, 'reply with "second"');
+  await expect(assistantText(page, "second")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+
+  // Now shrink to mobile viewport — hamburger appears, sidebar hides.
+  await page.setViewportSize({ width: 375, height: 667 });
+
+  // Session 1 still has an unanswered question.
+  const hamburger = page.locator(".hamburger-btn");
+  await expect(hamburger).toHaveClass(/has-question/, {
+    timeout: responseTimeout(agentType),
+  });
+  await expect(hamburger.locator(".task-type-icon-question.asking")).toBeVisible();
+});
+
+test("active sessions show pending questions first with question styling", async ({
+  page,
+  agentType,
+}) => {
+
+  // Create first session - let it complete so it stays in active sessions without attention
+  await enterSession(page);
+  await sendMessage(page, 'reply with "first-task"');
+  await expect(assistantText(page, "first-task")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+
+  // Create second session. Override document.hasFocus to prevent auto-dismiss
+  // from firing (it gates on hasFocus()). This eliminates the race between
+  // the AskUserQuestion response arriving and page.goto navigating away.
+  await enterSession(page);
+  await disableFocusForAttentionChecks(page);
+  await sendMessage(page, "call askuserquestion Do you agree?");
+  await page.goto("/local/cydo-test-workspace");
+  await page.goto("/");
+  await expect(page.locator(".active-sessions-table")).toBeVisible();
+
+  const firstRow = page.locator(".active-sessions-row").first();
+  await expect(firstRow).toHaveClass(/\basking\b/, {
+    timeout: responseTimeout(agentType),
+  });
+
+  await expect(firstRow.locator(".task-type-icon-question.asking")).toBeVisible();
+});
