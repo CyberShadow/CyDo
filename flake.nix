@@ -1178,7 +1178,7 @@ EOF
           sandbox-init = pkgs.runCommand "cydo-sandbox-init-test" {
             nativeBuildInputs = [ pkgs.bubblewrap pkgs.python3 ];
           } ''
-            python3 ${./tests/sandbox-init.py} ${cydoDebug}/bin/cydo
+            python3 ${./tests/sandbox-init.py} ${backendDebug}/bin/cydo
             touch "$out"
           '';
           image-jail = let

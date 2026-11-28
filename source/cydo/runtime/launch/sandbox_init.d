@@ -2,21 +2,32 @@ module cydo.runtime.launch.sandbox_init;
 
 version (linux):
 
-import core.stdc.errno : EINTR, errno;
+import core.stdc.errno : EACCES, EINTR, ENAMETOOLONG, ENOENT, ENOTDIR, errno;
+import core.stdc.limits : NAME_MAX, PATH_MAX;
 import core.stdc.stdio : perror;
+import core.stdc.stdlib : getenv;
+import core.stdc.string : strchr;
+import core.sys.posix.fcntl : FD_CLOEXEC, F_SETFD, fcntl;
 import core.sys.posix.signal;
+import core.sys.posix.string : strnlen;
 import core.sys.posix.sys.wait : WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG,
 	WTERMSIG, waitpid;
-import core.sys.posix.unistd : _exit, execvp, fork;
+import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid, write;
 import std.exception : enforce;
 import std.string : toStringz;
 
-void runSandboxInit(immutable(string)[] command)
+void runSandboxInit(int execStatusFd, immutable(string)[] command)
 {
+	enforce(execStatusFd >= -1, "Invalid exec status fd");
+	if (execStatusFd >= 0 && fcntl(execStatusFd, F_SETFD, FD_CLOEXEC) < 0)
+		fail("sandbox-init: exec-status-fd", 1);
 	enforce(command.length > 0, "Usage: cydo sandbox-init -- <command> [args…]");
 	auto argv = new const(char)*[command.length + 1];
 	foreach (i, arg; command)
 		argv[i] = arg.toStringz;
+
+	if (getpid() != 1)
+		execCommand(argv, execStatusFd);
 
 	sigset_t watched;
 	sigemptyset(&watched);
@@ -45,9 +56,10 @@ void runSandboxInit(immutable(string)[] command)
 			fail("sandbox-init: sigaction", 1);
 		if (sigprocmask(SIG_SETMASK, &inheritedMask, null) < 0)
 			fail("sandbox-init: sigprocmask", 1);
-		execvp(argv[0], argv.ptr);
-		fail(argv[0], 127);
+		execCommand(argv, execStatusFd);
 	}
+	if (execStatusFd >= 0)
+		close(execStatusFd);
 
 	while (true)
 	{
@@ -86,6 +98,77 @@ void runSandboxInit(immutable(string)[] command)
 			}
 		}
 	}
+}
+
+private void execCommand(const(char)*[] argv, int execStatusFd)
+{
+	auto saved = execWithPath(argv);
+	if (execStatusFd >= 0)
+		write(execStatusFd, &saved, int.sizeof);
+	errno = saved;
+	fail(argv[0], 127);
+}
+
+// Translated from musl's __execvpe (src/process/execvp.c), which reports
+// ENOEXEC without a shell retry. For unset PATH, use confstr(_CS_PATH)
+// in place of musl's literal default.
+private int execWithPath(const(char)*[] argv)
+{
+	auto file = argv[0];
+	if (*file == '\0')
+		return ENOENT;
+	if (strchr(file, '/') !is null)
+	{
+		execv(file, argv.ptr);
+		return errno;
+	}
+
+	const(char)* path = getenv("PATH");
+	if (path is null)
+	{
+		auto defaultPath = new char[confstr(_CS_PATH, null, 0)];
+		confstr(_CS_PATH, defaultPath.ptr, defaultPath.length);
+		path = defaultPath.ptr;
+	}
+
+	auto k = strnlen(file, NAME_MAX + 1);
+	if (k > NAME_MAX)
+		return ENAMETOOLONG;
+	auto l = strnlen(path, PATH_MAX - 1) + 1;
+
+	bool seenEacces;
+	int errorNumber = ENOENT;
+	char[PATH_MAX + NAME_MAX + 1] candidate;
+	const(char)* z;
+	for (auto p = path; ; p = z + 1)
+	{
+		z = p;
+		while (*z != '\0' && *z != ':')
+			++z;
+		auto length = cast(size_t)(z - p);
+		if (length < l)
+		{
+			candidate[0 .. length] = p[0 .. length];
+			candidate[length] = '/';
+			auto fileStart = length + (z > p);
+			candidate[fileStart .. fileStart + k + 1] = file[0 .. k + 1];
+			execv(candidate.ptr, argv.ptr);
+			errorNumber = errno;
+			switch (errorNumber)
+			{
+			case EACCES:
+				seenEacces = true;
+				break;
+			case ENOENT, ENOTDIR:
+				break;
+			default:
+				return errorNumber;
+			}
+		}
+		if (*z == '\0')
+			break;
+	}
+	return seenEacces ? EACCES : errorNumber;
 }
 
 private void fail(const(char)* message, int status)

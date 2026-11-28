@@ -1,10 +1,13 @@
-"""Exercise the CyDo binary as PID 1 in a real Bubblewrap namespace."""
+"""Exercise sandbox-init directly and through real launch wrappers."""
 
+import errno
 import os
 import select
 import signal
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import contextmanager
@@ -12,6 +15,16 @@ from pathlib import Path
 
 
 TIMEOUT = 5
+PID_NAMESPACE = (
+    "bwrap", "--unshare-pid", "--as-pid-1", "--die-with-parent",
+    "--ro-bind", "/", "/", "--proc", "/proc", "--",
+)
+LAUNCH_FORMS = {
+    "direct": (),
+    "env": ("env", "-i", f"PATH={os.environ['PATH']}"),
+    "bwrap fs-only": ("bwrap", "--dev-bind", "/", "/", "--"),
+    "bwrap PID 1": PID_NAMESPACE,
+}
 
 
 def reap_orphan():
@@ -70,29 +83,44 @@ def forward_term():
         signal.pause()
 
 
+@contextmanager
+def launch(*args, pass_fds=()):
+    with subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        pass_fds=pass_fds,
+    ) as process:
+        try:
+            yield process
+        finally:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=TIMEOUT)
+
+
+def report_pid_and_check_status_fd():
+    fd = int(sys.argv[3])
+    try:
+        os.fstat(fd)
+    except OSError as error:
+        if error.errno != errno.EBADF:
+            raise
+    else:
+        raise AssertionError(f"exec status fd {fd} is still open")
+    print(os.getpid(), flush=True)
+    if sys.stdin.buffer.read(1) != b"x":
+        raise AssertionError("test driver closed stdin before releasing the agent")
+
+
 class SandboxInitTests(unittest.TestCase):
-    @contextmanager
     def sandbox(self, *command, init_launcher=()):
-        with subprocess.Popen(
-            [
-                "bwrap", "--unshare-pid", "--as-pid-1", "--die-with-parent",
-                "--ro-bind", "/", "/", "--proc", "/proc", "--",
-                *init_launcher, CYDO, "sandbox-init", "--", *command,
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        ) as process:
-            try:
-                yield process
-            finally:
-                if process.returncode is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait(timeout=TIMEOUT)
+        return launch(*PID_NAMESPACE, *init_launcher, CYDO, "sandbox-init", "--", *command)
 
     def agent(self, function):
         return self.sandbox(sys.executable, __file__, "--agent", function.__name__)
@@ -172,6 +200,157 @@ class SandboxInitTests(unittest.TestCase):
             _, stderr = process.communicate(timeout=TIMEOUT)
             self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
             self.assertIn(command.encode(), stderr)
+
+
+class ExecStatusTests(unittest.TestCase):
+    @contextmanager
+    def launch_with_status(self, wrapper, *command, pass_status_fd_to_command=False):
+        read_fd, write_fd = os.pipe()
+        if pass_status_fd_to_command:
+            command = (*command, str(write_fd))
+        with os.fdopen(read_fd, "rb", buffering=0) as status_pipe:
+            with os.fdopen(write_fd, "wb") as writer:
+                with launch(
+                    *wrapper, CYDO, "sandbox-init", "--exec-status-fd", str(write_fd),
+                    "--", *command, pass_fds=(write_fd,),
+                ) as process:
+                    writer.close()
+                    yield process, status_pipe
+
+    def assert_status(self, pipe, expected):
+        status = b""
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            readable, _, _ = select.select([pipe], [], [], max(0, deadline - time.monotonic()))
+            self.assertTrue(readable, "exec status pipe did not reach EOF")
+            chunk = pipe.read(len(expected) + 1 - len(status))
+            if not chunk:
+                break
+            status += chunk
+            self.assertLessEqual(len(status), len(expected), f"unexpected status bytes: {status!r}")
+        self.assertEqual(status, expected)
+
+    def test_missing_command_reports_enoent(self):
+        command = "/cydo-test-nonexistent-command"
+        for form, wrapper in LAUNCH_FORMS.items():
+            with self.subTest(form=form), self.launch_with_status(wrapper, command) as (
+                process, pipe,
+            ):
+                self.assert_status(pipe, struct.pack("i", errno.ENOENT))
+                _, stderr = process.communicate(timeout=TIMEOUT)
+                self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
+                self.assertIn(command.encode(), stderr)
+
+    def test_unset_and_empty_path_search_different_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bare_name = "cydo-path-test-agent"
+            command = Path(directory) / bare_name
+            command.write_text("#!/bin/sh\nexit 42\n")
+            command.chmod(0o755)
+            clean_env = ("env", "-i", "-C", directory)
+            for arguments, name, expected_status, expected_errno in (
+                (clean_env, "sh", 0, None),
+                (clean_env, bare_name, 127, errno.ENOENT),
+                ((*clean_env, "PATH="), bare_name, 42, None),
+                ((*clean_env, "PATH="), "true", 127, errno.ENOENT),
+            ):
+                with self.subTest(arguments=arguments, command=name), self.launch_with_status(
+                    arguments, name,
+                ) as (process, pipe):
+                    expected = b"" if expected_errno is None else struct.pack("i", expected_errno)
+                    self.assert_status(pipe, expected)
+                    _, stderr = process.communicate(timeout=TIMEOUT)
+                    self.assertEqual(process.returncode, expected_status, stderr.decode(errors="replace"))
+
+    def test_path_search_continues_after_permission_denied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blocked = root / "blocked"
+            blocked.mkdir()
+            bare_name = "cydo-path-test-agent"
+            (blocked / bare_name).write_text("#!/bin/sh\nexit 1\n")
+            (blocked / bare_name).chmod(0o644)
+            command = root / bare_name
+            command.write_text("#!/bin/sh\nexit 42\n")
+            command.chmod(0o755)
+
+            # The empty component at the end searches the working directory.
+            wrapper = ("env", "-i", "-C", directory, f"PATH={blocked}:")
+            with self.launch_with_status(wrapper, bare_name) as (process, pipe):
+                self.assert_status(pipe, b"")
+                _, stderr = process.communicate(timeout=TIMEOUT)
+                self.assertEqual(process.returncode, 42, stderr.decode(errors="replace"))
+
+    def test_path_search_skips_oversized_component(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = Path(directory) / "later-only"
+            command.write_text("#!/bin/sh\nexit 42\n")
+            command.chmod(0o755)
+            oversized = "/" * 4096
+            wrapper = ("env", "-i", f"PATH={oversized}:{directory}")
+            with self.launch_with_status(wrapper, command.name) as (process, pipe):
+                self.assert_status(pipe, b"")
+                _, stderr = process.communicate(timeout=TIMEOUT)
+                self.assertEqual(process.returncode, 42, stderr.decode(errors="replace"))
+
+    def test_non_executable_file_reports_eacces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = Path(directory) / "agent"
+            command.write_text("#!/bin/sh\nexit 0\n")
+            command.chmod(0o644)
+            for form, wrapper in LAUNCH_FORMS.items():
+                with self.subTest(form=form), self.launch_with_status(wrapper, command) as (
+                    process, pipe,
+                ):
+                    self.assert_status(pipe, struct.pack("i", errno.EACCES))
+                    _, stderr = process.communicate(timeout=TIMEOUT)
+                    self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
+
+    def test_executable_without_shebang_reports_enoexec(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = Path(directory) / "agent"
+            command.write_text("exit 42\n")
+            command.chmod(0o755)
+            for form, wrapper in LAUNCH_FORMS.items():
+                with self.subTest(form=form), self.launch_with_status(wrapper, command) as (
+                    process, pipe,
+                ):
+                    self.assert_status(pipe, struct.pack("i", errno.ENOEXEC))
+                    _, stderr = process.communicate(timeout=TIMEOUT)
+                    self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
+
+    def test_success_closes_status_fd_while_agent_is_running(self):
+        for form, wrapper in LAUNCH_FORMS.items():
+            with self.subTest(form=form), self.launch_with_status(
+                wrapper, sys.executable, __file__, "--agent", "report_pid_and_check_status_fd",
+                pass_status_fd_to_command=True,
+            ) as (process, pipe):
+                self.assert_status(pipe, b"")
+                stdout, stderr = process.communicate(b"x", timeout=TIMEOUT)
+                self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+                pid = int(stdout)
+                if form in ("direct", "env"):
+                    self.assertEqual(pid, process.pid)
+
+    def test_exit_127_after_successful_exec_has_no_errno(self):
+        for form, wrapper in LAUNCH_FORMS.items():
+            with self.subTest(form=form), self.launch_with_status(
+                wrapper, sys.executable, "-c", "raise SystemExit(127)",
+            ) as (process, pipe):
+                self.assert_status(pipe, b"")
+                _, stderr = process.communicate(timeout=TIMEOUT)
+                self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
+
+    def test_closed_status_fd_rejects_launch(self):
+        # Popen closes extra descriptors when pass_fds is empty.
+        with launch(
+            CYDO, "sandbox-init", "--exec-status-fd", "99", "--",
+            sys.executable, "-c", "print('agent ran')",
+        ) as process:
+            stdout, stderr = process.communicate(timeout=TIMEOUT)
+            self.assertEqual(process.returncode, 1, stderr.decode(errors="replace"))
+            self.assertIn(b"sandbox-init: exec-status-fd", stderr)
+            self.assertEqual(stdout, b"")
 
 
 if __name__ == "__main__":

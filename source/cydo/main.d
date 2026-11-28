@@ -313,11 +313,13 @@ static:
 
 	version (linux)
 	{
-		@(`Run a command as the main child of the sandbox init.`)
-		void sandboxInit(immutable(string)[] command)
+		@(`Execute a command, acting as sandbox init when running as PID 1.`)
+		void sandboxInit(
+			Option!(int, "File descriptor for reporting exec errors.", "FD") execStatusFd = -1,
+			immutable(string)[] command = null)
 		{
 			import cydo.runtime.launch.sandbox_init : runSandboxInit;
-			runSandboxInit(command);
+			runSandboxInit(execStatusFd, command);
 		}
 
 		@(`Convert a HEIC/HEIF still image from stdin to JPEG on stdout.`)
