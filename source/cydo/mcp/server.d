@@ -65,12 +65,32 @@ final class McpStdioConnection : ConnectionAdapter
 
 	override void onReadData(Data data)
 	{
-		import std.algorithm.searching : canFind;
+		import ae.utils.array : as;
+		import ae.utils.serialization.json : JsonParser;
+		import ae.utils.serialization.serialization : isProtocolArray;
 
-		size_t start;
-		while (start < data.length && " \t\r\n".canFind(cast(char) data[start]))
-			start++;
-		if (start < data.length && data[start] == '[')
+		static struct RootKind
+		{
+			bool isArray;
+			void handle(V)(V value) { isArray = isProtocolArray!V; }
+		}
+
+		bool batch;
+		data.enter((scope const(ubyte)[] bytes) {
+			auto parser = JsonParser!(const char)(bytes.as!(const(char)[]), 0);
+			RootKind root;
+			try
+			{
+				parser.read(&root);
+				parser.skipWhitespace();
+				batch = parser.eof && root.isArray;
+			}
+			catch (Exception)
+			{
+				// Let the codec handle malformed messages.
+			}
+		});
+		if (batch)
 		{
 			auto error = JsonRpcResponse.failure(SO(null), JsonRpcErrorCode.invalidRequest,
 				"JSON-RPC batches are not supported");
@@ -362,6 +382,8 @@ private final class ProgressKeepalive
 
 unittest
 {
+	import std.algorithm.searching : startsWith;
+
 	import ae.net.asockets : ConnectionState;
 	import ae.sys.dataset : joinData;
 
@@ -369,6 +391,7 @@ unittest
 	{
 		ReadDataHandler receive;
 		string[] sent;
+		string[] disconnectReasons;
 
 		@property ConnectionState state() { return ConnectionState.connected; }
 
@@ -381,7 +404,7 @@ unittest
 		void disconnect(string reason = defaultDisconnectReason,
 			DisconnectType type = DisconnectType.requested)
 		{
-			assert(false, reason);
+			disconnectReasons ~= reason;
 		}
 		@property void handleConnect(ConnectHandler value) {}
 		@property void handleReadData(ReadDataHandler value) { receive = value; }
@@ -412,6 +435,22 @@ unittest
 	auto response = connection.sent[1].jsonParse!JsonRpcResponse;
 	assert(!response.isError && response.id.toJson() == "2");
 	assert(response.result.toJson() == `"pong"`);
+
+	assert(connection.disconnectReasons.length == 0);
+
+	foreach (line; [" \t[", `[] {}`])
+	{
+		auto malformedConnection = new TestConnection;
+		auto malformedCodec = new JsonRpcCodec(new McpStdioConnection(malformedConnection));
+		malformedCodec.handleRequest = codec.handleRequest;
+
+		malformedConnection.receive(Data(line.asBytes));
+		socketManager.loop();
+		assert(malformedConnection.disconnectReasons.length == 1, line);
+		assert(malformedConnection.disconnectReasons[0].startsWith("Malformed message: "), line);
+		assert(malformedConnection.sent.length == 0, line);
+		assert(dispatched == ["ping"], line);
+	}
 }
 
 unittest
