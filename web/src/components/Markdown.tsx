@@ -33,27 +33,20 @@ export const Markdown: FunctionComponent<Props> = memo(
     const prevTextRef = useRef("");
     const revision = useRef(0);
 
+    // Incremark slices its input using offsets that Marked computes after
+    // normalizing carriage returns.
+    const source = text.replace(/\r\n?/g, "\n");
     const ast = useMemo(() => {
       const parser = parserRef.current!;
-      if (text.startsWith(prevTextRef.current)) {
-        // Incremental append — only parse the new delta
-        const delta = text.slice(prevTextRef.current.length);
-        if (delta) {
-          const update = parser.append(delta);
-          prevTextRef.current = text;
-          return update.ast;
-        }
-        // No new content — return cached AST
-        return parser.getAst();
-      } else {
-        // Full re-render (text changed non-incrementally)
+      if (!source.startsWith(prevTextRef.current)) {
         parser.reset();
+        prevTextRef.current = "";
         revision.current++;
-        const update = parser.append(text);
-        prevTextRef.current = text;
-        return update.ast;
       }
-    }, [text]);
+      const update = parser.append(source.slice(prevTextRef.current.length));
+      prevTextRef.current = source;
+      return update.ast;
+    }, [source]);
     const tokens = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
 
