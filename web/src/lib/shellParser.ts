@@ -218,29 +218,11 @@ export type ParsedShellUnit =
       reason: "unsupported_construct" | "control_body";
     }>;
 
-type ParsedShellDiagnostic =
-  | Readonly<{
-      kind: "unsupported_control";
-      span: ParsedShellSpan;
-      operator: "||" | "|&" | "&" | ";;";
-    }>
-  | Readonly<{
-      kind: "unsupported_construct";
-      span: ParsedShellSpan;
-      nodeType: string;
-    }>
-  | Readonly<{
-      kind: "unsupported_heredoc_header";
-      span: ParsedShellSpan;
-      issue: "arguments" | "right" | "pipe_stderr";
-    }>;
-
 export type ParsedShellDocument = Readonly<{
   source: string;
   program: Extract<ParsedShellUnit, { kind: "program" }>;
   commands: readonly ParsedShellCommand[];
   redirects: readonly ParsedShellRedirect[];
-  diagnostics: readonly ParsedShellDiagnostic[];
 }>;
 
 export type ParseResult =
@@ -1226,7 +1208,6 @@ type NormalizationState = {
   commandByNativeId: Map<number, CommandTemp>;
   redirects: RedirectTemp[];
   redirectByNativeId: Map<number, RedirectTemp>;
-  diagnostics: ParsedShellDiagnostic[];
 };
 
 function normalizedCommandSpan(
@@ -1364,47 +1345,6 @@ function redirectOperator(node: Node): Node {
 
 function heredocPipeline(node: Node): Node | undefined {
   return node.namedChildren.find((child) => child.type === "pipeline");
-}
-
-function* statementOperators(node: Node): Generator<ParsedShellOperator> {
-  for (const child of walkNodes(node, (unit) => {
-    switch (unit.type) {
-      case "list":
-      case "pipeline":
-      case "redirected_statement":
-        return unit.children;
-      case "heredoc_redirect": {
-        // The right field can itself be a pipeline. Its leading && or ||
-        // belongs to the statement just as much as the operators inside it.
-        const operator = unit.childForFieldName("operator");
-        if (operator !== null)
-          return [operator, unit.childForFieldName("right")!];
-        const pipeline = heredocPipeline(unit);
-        return pipeline === undefined ? [] : [pipeline];
-      }
-      default:
-        return [];
-    }
-  })) {
-    const operator = operatorFromNode(child);
-    if (operator !== null) yield operator;
-  }
-}
-
-function inspectHeaderContinuation(
-  continuation: Node,
-  state: NormalizationState,
-  publish: boolean,
-): void {
-  if (!publish) return;
-  for (const operator of statementOperators(continuation)) {
-    if (operator.kind === "pipe_stderr")
-      state.diagnostics.push({
-        kind: "unsupported_heredoc_header",
-        span: operator.span,
-        issue: "pipe_stderr",
-      });
-  }
 }
 
 function adjacentLiteralWords(
@@ -1646,16 +1586,8 @@ function ensureRedirect(
       operator,
       unit: headerUnit(rightNode, state),
     };
-    if (publish)
-      state.diagnostics.push({
-        kind: "unsupported_heredoc_header",
-        span: nodeSpan(rightNode),
-        issue: "right",
-      });
-    inspectHeaderContinuation(rightNode, state, publish);
   } else if (pipelineNode !== undefined) {
     continuation = { kind: "pipeline", unit: headerUnit(pipelineNode, state) };
-    inspectHeaderContinuation(pipelineNode, state, publish);
   }
   const nestedRedirectNodes = node.childrenForFieldName("redirect");
   const nestedTrailing = nestedRedirectNodes.flatMap((child) =>
@@ -1669,17 +1601,6 @@ function ensureRedirect(
   const headerArguments = [...args, ...nestedTrailing].sort(
     (a, b) => a.word.rawSpan.start - b.word.rawSpan.start,
   );
-  if (publish && headerArguments.length > 0) {
-    state.diagnostics.push({
-      kind: "unsupported_heredoc_header",
-      span: sourceSpan(
-        state.source,
-        headerArguments[0]!.word.rawSpan.start,
-        headerArguments[headerArguments.length - 1]!.word.rawSpan.end,
-      ),
-      issue: "arguments",
-    });
-  }
   const nestedNativeIds = nestedRedirectNodes.map((child) =>
     ensureRedirect(child, ownerNativeId, headerStart, state, publish),
   );
@@ -1773,15 +1694,6 @@ function normalizeUnitFromChildren(
     const boundaries: ParsedShellBoundary[] = node.children
       .map((child) => boundaryFromNode(child))
       .filter((boundary): boundary is ParsedShellBoundary => boundary !== null);
-    for (const boundary of boundaries) {
-      if (boundary.kind === "background" || boundary.kind === "case") {
-        state.diagnostics.push({
-          kind: "unsupported_control",
-          span: boundary.span,
-          operator: boundary.kind === "background" ? "&" : ";;",
-        });
-      }
-    }
     for (let i = 0; i + 1 < children.length; i++) {
       const previous = children[i]!.span.end;
       const next = children[i + 1]!.span.start;
@@ -1809,26 +1721,12 @@ function normalizeUnitFromChildren(
   if (node.type === "list" || node.type === "pipeline") {
     if (compound === undefined) throw new Error("compound parts invariant");
     const { operators } = compound;
-    for (const operator of operators) {
-      if (operator.kind === "or" || operator.kind === "pipe_stderr") {
-        state.diagnostics.push({
-          kind: "unsupported_control",
-          span: operator.span,
-          operator: operator.text as "||" | "|&",
-        });
-      }
-    }
     return { kind: node.type, span: nodeSpan(node), children, operators };
   }
   if (node.type === "redirected_statement") {
     const redirectedSpan = nodeSpan(node);
     const bodyUnit = children[0];
     if (bodyUnit === undefined) {
-      state.diagnostics.push({
-        kind: "unsupported_construct",
-        span: redirectedSpan,
-        nodeType: node.type,
-      });
       return {
         kind: "opaque",
         span: redirectedSpan,
@@ -1865,11 +1763,6 @@ function normalizeUnitFromChildren(
   const reason = isControlNode(node.type)
     ? "control_body"
     : "unsupported_construct";
-  state.diagnostics.push({
-    kind: "unsupported_construct",
-    span: nodeSpan(node),
-    nodeType: node.type,
-  });
   return { kind: "opaque", span: nodeSpan(node), nodeType: node.type, reason };
 }
 
@@ -1995,7 +1888,6 @@ const PARSED_SHELL_DOCUMENT_INVARIANT = "parsed shell document invariant:";
 type ParsedUnitProvenance = {
   commandUnitIds: number[];
   commandUnits: Map<number, Extract<ParsedShellUnit, { kind: "command" }>>;
-  opaqueUnits: Array<Extract<ParsedShellUnit, { kind: "opaque" }>>;
   nestedRedirectIds: Set<number>;
   redirectedUnits: Map<
     number,
@@ -2036,7 +1928,6 @@ function assertParsedShellDocument(document: ParsedShellDocument): void {
   const unitProvenance: ParsedUnitProvenance = {
     commandUnitIds: [],
     commandUnits: new Map(),
-    opaqueUnits: [],
     nestedRedirectIds: new Set(
       document.redirects.flatMap((redirect) =>
         redirect.kind === "heredoc" ? redirect.nestedRedirectIds : [],
@@ -2061,8 +1952,6 @@ function assertParsedShellDocument(document: ParsedShellDocument): void {
     document,
     parsedRedirectUnitEnvelopes(document, unitStarts),
   );
-  assertParsedDiagnostics(document);
-  assertParsedOpaqueDiagnosticProvenance(document, unitProvenance.opaqueUnits);
 }
 
 function assertParsedSpan(
@@ -2877,7 +2766,6 @@ function assertParsedUnitNode(
       unit.nodeType.length === 0
     )
       parsedShellDocumentInvariant(field + " opaque");
-    provenance.opaqueUnits.push(unit);
     return;
   }
   if (unit.kind === "redirected_statement") {
@@ -3228,95 +3116,6 @@ function assertParsedSyntheticStdinArgument(
     parsedShellDocumentInvariant("heredoc stdin argument");
 }
 
-function assertParsedDiagnostics(document: ParsedShellDocument): void {
-  if (!isParsedArray(document.diagnostics))
-    parsedShellDocumentInvariant("diagnostics");
-  const sorted = sortDiagnostics(document.diagnostics);
-  if (
-    sorted.some(
-      (diagnostic, index) => diagnostic !== document.diagnostics[index],
-    )
-  )
-    parsedShellDocumentInvariant("diagnostic order");
-  for (const diagnostic of document.diagnostics) {
-    assertParsedSpan(document.source, diagnostic.span, "diagnostic span");
-    switch (diagnostic.kind) {
-      case "unsupported_control": {
-        const operator: unknown = diagnostic.operator;
-        if (
-          operator !== "||" &&
-          operator !== "|&" &&
-          operator !== "&" &&
-          operator !== ";;"
-        )
-          parsedShellDocumentInvariant("diagnostic operator");
-        assertParsedSourceText(
-          document.source,
-          diagnostic.span,
-          diagnostic.operator,
-          "diagnostic operator",
-        );
-        break;
-      }
-      case "unsupported_construct":
-        if (
-          typeof diagnostic.nodeType !== "string" ||
-          diagnostic.nodeType.length === 0
-        )
-          parsedShellDocumentInvariant("diagnostic construct");
-        break;
-      case "unsupported_heredoc_header": {
-        const issue: unknown = diagnostic.issue;
-        if (
-          issue !== "arguments" &&
-          issue !== "right" &&
-          issue !== "pipe_stderr"
-        )
-          parsedShellDocumentInvariant("diagnostic heredoc header");
-        break;
-      }
-      default:
-        parsedShellDocumentInvariant("diagnostic kind");
-    }
-  }
-}
-
-function assertParsedOpaqueDiagnosticProvenance(
-  document: ParsedShellDocument,
-  opaqueUnits: readonly Extract<ParsedShellUnit, { kind: "opaque" }>[],
-): void {
-  const key = (nodeType: string, span: ParsedShellSpan) =>
-    `${span.start}:${span.end}:${nodeType}`;
-  const unmatched = new Map<string, number>();
-  for (const diagnostic of document.diagnostics) {
-    if (diagnostic.kind !== "unsupported_construct") continue;
-    const id = key(diagnostic.nodeType, diagnostic.span);
-    unmatched.set(id, (unmatched.get(id) ?? 0) + 1);
-  }
-  for (const unit of opaqueUnits) {
-    const id = key(unit.nodeType, unit.span);
-    const count = unmatched.get(id);
-    if (count === undefined)
-      parsedShellDocumentInvariant("opaque diagnostic provenance");
-    if (count === 1) unmatched.delete(id);
-    else unmatched.set(id, count - 1);
-  }
-  if (unmatched.size !== 0)
-    parsedShellDocumentInvariant("opaque diagnostic provenance");
-}
-
-function sortDiagnostics(
-  diagnostics: readonly ParsedShellDiagnostic[],
-): ParsedShellDiagnostic[] {
-  return [...diagnostics].sort((a, b) => {
-    const sourceOrder = a.span.start - b.span.start || a.span.end - b.span.end;
-    if (sourceOrder !== 0) return sourceOrder;
-    const aKey = JSON.stringify(a);
-    const bKey = JSON.stringify(b);
-    return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
-  });
-}
-
 function finalizeDocument(
   source: string,
   root: Node,
@@ -3353,7 +3152,6 @@ function finalizeDocument(
     commandByNativeId: new Map(),
     redirects: [],
     redirectByNativeId: new Map(),
-    diagnostics: [],
   };
   commandNodes.forEach((node, id) => {
     const nameNode = commandNameNode(node);
@@ -3447,7 +3245,6 @@ function finalizeDocument(
         program: mappedProgram,
         commands,
         redirects: redirectResult.redirects,
-        diagnostics: sortDiagnostics(state.diagnostics),
       },
     };
   } catch (error: unknown) {

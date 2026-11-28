@@ -1077,7 +1077,7 @@ describe("sourceTree projection parser", () => {
     },
   );
 
-  it("throws when an opaque unit no longer matches its construct diagnostic", async () => {
+  it("fails fast on a malformed opaque unit", async () => {
     const source = "if true; then echo x; fi";
     const loaded = await loadParsedShellDocument(source);
     expect(loaded.ok, source).toBe(true);
@@ -1085,19 +1085,18 @@ describe("sourceTree projection parser", () => {
     const opaque = loaded.document.program.children[0];
     if (
       loaded.document.program.children.length !== 1 ||
-      loaded.document.diagnostics.length !== 1 ||
       opaque?.kind !== "opaque" ||
       opaque.nodeType !== "if_statement"
     )
       throw new Error("test opaque if document is incomplete");
 
     for (const [label, unit] of [
-      ["node type", { ...opaque, nodeType: "for_statement" }],
+      ["empty node type", { ...opaque, nodeType: "" }],
       [
-        "span start",
+        "span outside the source",
         {
           ...opaque,
-          span: { ...opaque.span, start: opaque.span.start + 1 },
+          span: { ...opaque.span, end: loaded.document.source.length + 1 },
         },
       ],
     ] as const)

@@ -1831,7 +1831,7 @@ describe("plain-context heredoc flow", () => {
   // These toy headers mirror the flow harness. Setup chains and wrappers
   // are covered separately because they have their own semantic policy.
   // Omit cat-late-file-operand, cat-fd0-replaced, cat-dup-stdin, and
-  // tee-late-operand because their headers fail parsing or tree diagnostics.
+  // tee-late-operand because their headers fail parsing or source tree construction.
   it.each([
     ["cat >note.md <<'EOF'", "markdown", true],
     ["X=1 cat >note.md <<'EOF'", "markdown", true],
@@ -3749,16 +3749,15 @@ describe("Unit 2 public shell semantic contracts", () => {
     }
   });
 
-  it("retains normalized parser diagnostics for unsupported control", async () => {
+  it("retains the OR list operator and its source span", async () => {
     const command = "cat a || cat b";
     const parsed = await loadParsedShellDocument(command);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.document.diagnostics).toEqual([
+    expect(parsed.document.program.children).toMatchObject([
       {
-        kind: "unsupported_control",
-        span: { start: 6, end: 8 },
-        operator: "||",
+        kind: "list",
+        operators: [{ kind: "or", text: "||", span: { start: 6, end: 8 } }],
       },
     ]);
   });
@@ -4058,7 +4057,7 @@ describe("Unit 2 public shell semantic contracts", () => {
     }
   });
 
-  it("fails fast when a loader returns an opaque unit that no longer matches its construct diagnostic", async () => {
+  it("fails fast on a malformed opaque unit", async () => {
     const command = "if true; then echo x; fi";
     const loaded = await loadParsedShellDocument(command);
     expect(loaded.ok, command).toBe(true);
@@ -4066,19 +4065,18 @@ describe("Unit 2 public shell semantic contracts", () => {
     const opaque = loaded.document.program.children[0];
     if (
       loaded.document.program.children.length !== 1 ||
-      loaded.document.diagnostics.length !== 1 ||
       opaque?.kind !== "opaque" ||
       opaque.nodeType !== "if_statement"
     )
       throw new Error("test opaque if document is incomplete");
 
     for (const [label, unit] of [
-      ["node type", { ...opaque, nodeType: "for_statement" }],
+      ["empty node type", { ...opaque, nodeType: "" }],
       [
-        "span start",
+        "span outside the source",
         {
           ...opaque,
-          span: { ...opaque.span, start: opaque.span.start + 1 },
+          span: { ...opaque.span, end: loaded.document.source.length + 1 },
         },
       ],
     ] as const) {

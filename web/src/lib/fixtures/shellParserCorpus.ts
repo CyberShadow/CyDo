@@ -11,7 +11,6 @@ type ParsedShellRedirectDescriptor = NonNullable<
 type ParsedShellUnit =
   | ParsedShellDocument["program"]
   | ParsedShellDocument["program"]["children"][number];
-type ParsedShellDiagnostic = ParsedShellDocument["diagnostics"][number];
 type ParsedShellWordSyntax = Extract<
   ParsedShellWord,
   { kind: "literal" }
@@ -122,20 +121,11 @@ export type ShellParserCorpusDescriptor = Readonly<{
   nameSpan?: ShellParserCorpusSpan;
 }> | null;
 
-export type ShellParserCorpusDiagnostic = Readonly<{
-  kind: ParsedShellDiagnostic["kind"];
-  span: ShellParserCorpusSpan;
-  operator?: "||" | "|&" | "&" | ";;";
-  nodeType?: string;
-  issue?: string;
-}>;
-
 export type ShellParserCorpusDocument = Readonly<{
   source: string;
   program: ShellParserCorpusUnit;
   commands: readonly ShellParserCorpusCommand[];
   redirects: readonly ShellParserCorpusRedirect[];
-  diagnostics: readonly ShellParserCorpusDiagnostic[];
 }>;
 
 export type ShellParserCorpusCase = Readonly<{
@@ -415,13 +405,11 @@ const document = (
   programUnit: ShellParserCorpusUnit,
   commands: readonly ShellParserCorpusCommand[],
   redirects: readonly ShellParserCorpusRedirect[] = [],
-  diagnostics: readonly ShellParserCorpusDiagnostic[] = [],
 ): ShellParserCorpusDocument => ({
   source,
   program: programUnit,
   commands,
   redirects,
-  diagnostics,
 });
 
 const canonicalSource =
@@ -739,13 +727,6 @@ const heredocArgsDocument = document(
       ],
     ),
   ],
-  [
-    {
-      kind: "unsupported_heredoc_header",
-      span: span(10, 18, "echo a b"),
-      issue: "arguments",
-    },
-  ],
 );
 
 const heredocRightSource = "cat <<EOF && echo done\nbody\nEOF";
@@ -790,13 +771,6 @@ const heredocRightDocument = document(
       operator("and", "&&", 10, 12),
     ),
   ],
-  [
-    {
-      kind: "unsupported_heredoc_header",
-      span: span(13, 22, "echo done"),
-      issue: "right",
-    },
-  ],
 );
 
 const controlsSource = "echo a || echo b\na |& b";
@@ -831,11 +805,6 @@ const controlsDocument = document(
     ]),
     command(2, 17, 18, "a", literal(17, 18, "a", "a")),
     command(3, 22, 23, "b", literal(22, 23, "b", "b")),
-  ],
-  [],
-  [
-    { kind: "unsupported_control", span: span(7, 9, "||"), operator: "||" },
-    { kind: "unsupported_control", span: span(19, 21, "|&"), operator: "|&" },
   ],
 );
 

@@ -74,7 +74,6 @@ function successfulParse(source: string): ParseResult {
       },
       commands: [],
       redirects: [],
-      diagnostics: [],
     },
   };
 }

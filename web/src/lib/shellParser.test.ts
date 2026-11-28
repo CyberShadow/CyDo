@@ -28,7 +28,6 @@ import type {
   ShellParserCorpusArgument,
   ShellParserCorpusCase,
   ShellParserCorpusCommand,
-  ShellParserCorpusDiagnostic,
   ShellParserCorpusDocument,
   ShellParserCorpusProjection,
   ShellParserCorpusRedirect,
@@ -412,30 +411,6 @@ function expectRedirect(
   }
 }
 
-function expectDiagnostic(
-  source: string,
-  actual: ParsedShellDocument["diagnostics"][number],
-  expected: ShellParserCorpusDiagnostic,
-): void {
-  expect(actual.kind).toBe(expected.kind);
-  expectSpan(source, actual.span, expected.span);
-  if (expected.operator !== undefined) {
-    expect(actual.kind).toBe("unsupported_control");
-    if (actual.kind === "unsupported_control")
-      expect(actual.operator).toBe(expected.operator);
-  }
-  if (expected.nodeType !== undefined) {
-    expect(actual.kind).toBe("unsupported_construct");
-    if (actual.kind === "unsupported_construct")
-      expect(actual.nodeType).toBe(expected.nodeType);
-  }
-  if (expected.issue !== undefined) {
-    if (!("issue" in actual))
-      throw new Error("diagnostic fixture expects an issue");
-    expect(actual.issue).toBe(expected.issue);
-  }
-}
-
 function expectDocument(
   actual: ParsedShellDocument,
   expected: ShellParserCorpusDocument,
@@ -449,14 +424,6 @@ function expectDocument(
   expect(actual.redirects).toHaveLength(expected.redirects.length);
   for (let i = 0; i < expected.redirects.length; i++) {
     expectRedirect(actual.source, actual.redirects[i]!, expected.redirects[i]!);
-  }
-  expect(actual.diagnostics).toHaveLength(expected.diagnostics.length);
-  for (let i = 0; i < expected.diagnostics.length; i++) {
-    expectDiagnostic(
-      actual.source,
-      actual.diagnostics[i]!,
-      expected.diagnostics[i]!,
-    );
   }
 }
 
@@ -2108,7 +2075,6 @@ describe.sequential("shell parser service", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.document.diagnostics).toEqual([]);
     const word = result.document.commands[0]?.arguments[1]?.word;
     expect(word?.kind).toBe("literal");
     if (word?.kind !== "literal") return;
@@ -2142,21 +2108,21 @@ describe.sequential("shell parser service", () => {
       boundary: ";;" as const,
       source: 'bash -c "echo left" ;; bash -c "echo right"',
     },
-  ])("records unsupported $boundary boundary", async ({ boundary, source }) => {
+  ])("records the $boundary boundary", async ({ boundary, source }) => {
     const service = await freshRealByteService();
     const result = await service.loadParsedShellDocument(source);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.document.commands).toHaveLength(2);
-    expect(result.document.diagnostics).toEqual([
+    expect(result.document.program.boundaries).toEqual([
       {
-        kind: "unsupported_control",
+        kind: boundary === "&" ? "background" : "case",
         span: {
           start: source.indexOf(boundary),
           end: source.indexOf(boundary) + boundary.length,
         },
-        operator: boundary,
+        text: boundary,
       },
     ]);
   });
@@ -2195,22 +2161,10 @@ describe.sequential("shell parser service", () => {
     const heredoc = result.document.redirects[0];
     expect(heredoc?.kind).toBe("heredoc");
     if (heredoc?.kind !== "heredoc") return;
-    expect(
-      heredoc.header.arguments.map((argument) => argument.word),
-    ).toMatchObject([
-      { kind: "literal", value: "echo" },
-      { kind: "literal", value: "a" },
-      { kind: "literal", value: "b" },
-    ]);
-    expect(result.document.diagnostics).toEqual([
-      {
-        kind: "unsupported_heredoc_header",
-        span: {
-          start: source.indexOf("echo"),
-          end: source.indexOf("\n"),
-        },
-        issue: "arguments",
-      },
+    expect(heredoc.header.arguments.map(({ word }) => word)).toMatchObject([
+      { kind: "literal", value: "echo", rawSpan: { start: 14, end: 18 } },
+      { kind: "literal", value: "a", rawSpan: { start: 19, end: 20 } },
+      { kind: "literal", value: "b", rawSpan: { start: 21, end: 22 } },
     ]);
   });
 
@@ -2281,42 +2235,36 @@ describe.sequential("shell parser service", () => {
     });
   });
 
-  it("diagnoses pipe-stderr in nested heredoc header pipelines", async () => {
+  it("retains both pipes in a heredoc header continuation", async () => {
     const service = await freshRealByteService();
     const source = "cat <<EOF | sed x |& cat\nbody\nEOF";
-    const result = await service.loadParsedShellDocument(source);
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.document.diagnostics).toEqual([
-      {
-        kind: "unsupported_heredoc_header",
-        span: {
-          start: source.indexOf("|&"),
-          end: source.indexOf("|&") + 2,
+    const document = await loadRealDocument(service, source);
+    expect(document.redirects[0]).toMatchObject({
+      kind: "heredoc",
+      header: {
+        continuation: {
+          kind: "pipeline",
+          unit: {
+            kind: "pipeline",
+            operators: [
+              { kind: "pipe", text: "|", span: { start: 10, end: 11 } },
+            ],
+            children: [
+              {
+                kind: "pipeline",
+                operators: [
+                  {
+                    kind: "pipe_stderr",
+                    text: "|&",
+                    span: { start: 18, end: 20 },
+                  },
+                ],
+              },
+            ],
+          },
         },
-        issue: "pipe_stderr",
       },
-    ]);
-  });
-
-  it("diagnoses the exact pipe-stderr heredoc header span", async () => {
-    const service = await freshRealByteService();
-    const source = "cat <<EOF | a |& b >out\nx\nEOF";
-    const result = await service.loadParsedShellDocument(source);
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.document.diagnostics).toEqual([
-      {
-        kind: "unsupported_heredoc_header",
-        span: {
-          start: source.indexOf("|&"),
-          end: source.indexOf("|&") + 2,
-        },
-        issue: "pipe_stderr",
-      },
-    ]);
+    });
   });
 
   it("inventories multiple and invalid heredocs inside opaque controls", async () => {
@@ -2441,25 +2389,20 @@ describe.sequential("shell parser service", () => {
     },
   );
 
-  it("orders diagnostics by their source spans", async () => {
+  it("retains pipeline and list operators in source order", async () => {
     const service = await freshRealByteService();
     const source = "echo x |& cat\necho a || echo b";
-    const result = await service.loadParsedShellDocument(source);
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    const pipeStart = source.indexOf("|&");
-    const controlStart = source.indexOf("||");
-    expect(result.document.diagnostics).toEqual([
+    const document = await loadRealDocument(service, source);
+    expect(document.program.children).toMatchObject([
       {
-        kind: "unsupported_control",
-        span: { start: pipeStart, end: pipeStart + 2 },
-        operator: "|&",
+        kind: "pipeline",
+        operators: [
+          { kind: "pipe_stderr", text: "|&", span: { start: 7, end: 9 } },
+        ],
       },
       {
-        kind: "unsupported_control",
-        span: { start: controlStart, end: controlStart + 2 },
-        operator: "||",
+        kind: "list",
+        operators: [{ kind: "or", text: "||", span: { start: 21, end: 23 } }],
       },
     ]);
   });
@@ -2498,32 +2441,10 @@ describe.sequential("shell parser service", () => {
       );
       expect(result.document.commands).toEqual([]);
       expect(result.document.redirects).toEqual([]);
-      expect(result.document.diagnostics).toEqual(
+      expect(result.document.program.boundaries).toEqual(
         source === ">out"
-          ? [
-              {
-                kind: "unsupported_construct",
-                span: { start: 0, end: source.length },
-                nodeType: "redirected_statement",
-              },
-            ]
-          : [
-              {
-                kind: "unsupported_construct",
-                span: { start: 0, end: 4 },
-                nodeType: "redirected_statement",
-              },
-              {
-                kind: "unsupported_control",
-                span: { start: 5, end: 6 },
-                operator: "&",
-              },
-              {
-                kind: "unsupported_construct",
-                span: { start: 7, end: source.length },
-                nodeType: "redirected_statement",
-              },
-            ],
+          ? []
+          : [{ kind: "background", text: "&", span: { start: 5, end: 6 } }],
       );
     }
   });
@@ -2551,7 +2472,6 @@ describe.sequential("shell parser service", () => {
       if (!result.ok) continue;
       expect(result.document.commands).toHaveLength(1);
       expect(result.document.redirects).toHaveLength(1);
-      expect(result.document.diagnostics).toEqual([]);
 
       const redirect = result.document.redirects[0];
       expect(redirect?.kind).toBe("heredoc");
@@ -2592,7 +2512,6 @@ describe.sequential("shell parser service", () => {
         });
         expect(result.document.program.children).toHaveLength(1);
         expect(result.document.program.children[0]?.kind).toBe("command");
-        expect(result.document.diagnostics).toEqual([]);
         return;
       }
 
@@ -2603,13 +2522,6 @@ describe.sequential("shell parser service", () => {
           span: { start: 0, end: source.length },
           nodeType,
           reason: "control_body",
-        },
-      ]);
-      expect(result.document.diagnostics).toEqual([
-        {
-          kind: "unsupported_construct",
-          span: { start: 0, end: source.length },
-          nodeType,
         },
       ]);
     },
@@ -2927,13 +2839,6 @@ describe.sequential("shell parser service", () => {
     ]);
     expect(result.document.commands).toEqual([]);
     expect(result.document.redirects).toEqual([]);
-    expect(result.document.diagnostics).toEqual([
-      {
-        kind: "unsupported_construct",
-        span: { start: 0, end: source.length },
-        nodeType: "variable_assignment",
-      },
-    ]);
   });
 
   it("preserves the canonical list node span separately from its heredoc header", async () => {
@@ -3167,56 +3072,66 @@ describe.sequential("shell parser service", () => {
     );
 
     it.each([
-      ["if list", "if true; then echo x; fi && cat <<EOF\nbody\nEOF"],
-      ["for list", "for x in x; do echo x; done && cat <<EOF\nbody\nEOF"],
-      ["while list", "while true; do echo x; done && cat <<EOF\nbody\nEOF"],
-      ["subshell list", "(echo x) && cat <<EOF\nbody\nEOF"],
-      ["if pipeline", "if true; then echo x; fi | cat <<EOF\nbody\nEOF"],
-      ["for pipeline", "for x in x; do echo x; done | cat <<EOF\nbody\nEOF"],
-      ["while pipeline", "while true; do echo x; done | cat <<EOF\nbody\nEOF"],
-      ["subshell pipeline", "(echo x) | cat <<EOF\nbody\nEOF"],
+      [
+        "if list",
+        "if_statement",
+        "if true; then echo x; fi && cat <<EOF\nbody\nEOF",
+      ],
+      [
+        "for list",
+        "for_statement",
+        "for x in x; do echo x; done && cat <<EOF\nbody\nEOF",
+      ],
+      [
+        "while list",
+        "while_statement",
+        "while true; do echo x; done && cat <<EOF\nbody\nEOF",
+      ],
+      ["subshell list", "subshell", "(echo x) && cat <<EOF\nbody\nEOF"],
+      [
+        "if pipeline",
+        "if_statement",
+        "if true; then echo x; fi | cat <<EOF\nbody\nEOF",
+      ],
+      [
+        "for pipeline",
+        "for_statement",
+        "for x in x; do echo x; done | cat <<EOF\nbody\nEOF",
+      ],
+      [
+        "while pipeline",
+        "while_statement",
+        "while true; do echo x; done | cat <<EOF\nbody\nEOF",
+      ],
+      ["subshell pipeline", "subshell", "(echo x) | cat <<EOF\nbody\nEOF"],
     ] as const)(
       "accepts a leading opaque %s before a heredoc-bearing command",
-      async (_label, source) => {
+      async (_label, nodeType, source) => {
         const service = await freshRealByteService();
         const document = await loadRealDocument(service, source);
-        const opaque = opaqueUnits(document.program);
-        const constructDiagnostics = document.diagnostics.filter(
-          (
-            diagnostic,
-          ): diagnostic is Extract<
-            ParsedShellDocument["diagnostics"][number],
-            { kind: "unsupported_construct" }
-          > => diagnostic.kind === "unsupported_construct",
-        );
-
-        expect(opaque).toHaveLength(1);
-        expect(
-          opaque.map(({ span, nodeType }) => ({ span, nodeType })),
-        ).toEqual(
-          constructDiagnostics.map(({ span, nodeType }) => ({
-            span,
+        expect(opaqueUnits(document.program)).toEqual([
+          {
+            kind: "opaque",
             nodeType,
-          })),
-        );
+            reason: "control_body",
+            span: { start: 0, end: source.search(/ (?:&&|\|) cat/) },
+          },
+        ]);
         expect(() => {
           service.assertValidParsedShellDocument(document);
         }, source).not.toThrow();
       },
     );
 
-    it("requires opaque units and unsupported-construct diagnostics to match exactly", async () => {
+    it("rejects malformed opaque units", async () => {
       const service = await freshRealByteService();
       const source = "if true; then echo x; fi";
       const document = await loadRealDocument(service, source);
       const opaque = document.program.children[0];
-      const diagnostic = document.diagnostics[0];
       if (
         document.program.children.length !== 1 ||
-        document.diagnostics.length !== 1 ||
         opaque?.kind !== "opaque" ||
-        opaque.nodeType !== "if_statement" ||
-        diagnostic?.kind !== "unsupported_construct"
+        opaque.nodeType !== "if_statement"
       )
         throw new Error("test opaque if document is incomplete");
 
@@ -3225,78 +3140,25 @@ describe.sequential("shell parser service", () => {
         document: ParsedShellDocument;
       }>[] = [
         {
-          label: "opaque node type",
+          label: "empty opaque node type",
           document: {
             ...document,
             program: {
               ...document.program,
-              children: [{ ...opaque, nodeType: "for_statement" }],
+              children: [{ ...opaque, nodeType: "" }],
             },
           },
         },
         {
-          label: "opaque span start",
+          label: "opaque span outside the source",
           document: {
             ...document,
             program: {
               ...document.program,
               children: [
-                {
-                  ...opaque,
-                  span: { ...opaque.span, start: opaque.span.start + 1 },
-                },
+                { ...opaque, span: { ...opaque.span, end: source.length + 1 } },
               ],
             },
-          },
-        },
-        {
-          label: "missing construct diagnostic",
-          document: { ...document, diagnostics: [] },
-        },
-        {
-          label: "duplicate construct diagnostic",
-          document: {
-            ...document,
-            diagnostics: [diagnostic, diagnostic],
-          },
-        },
-        {
-          label: "extra construct diagnostic",
-          document: {
-            ...document,
-            diagnostics: [
-              diagnostic,
-              {
-                kind: "unsupported_construct",
-                span: {
-                  start: source.indexOf("true"),
-                  end: source.indexOf("true") + "true".length,
-                },
-                nodeType: "for_statement",
-              },
-            ],
-          },
-        },
-        {
-          label: "construct diagnostic node type",
-          document: {
-            ...document,
-            diagnostics: [{ ...diagnostic, nodeType: "for_statement" }],
-          },
-        },
-        {
-          label: "construct diagnostic span",
-          document: {
-            ...document,
-            diagnostics: [
-              {
-                ...diagnostic,
-                span: {
-                  ...diagnostic.span,
-                  start: diagnostic.span.start + 1,
-                },
-              },
-            ],
           },
         },
       ];
