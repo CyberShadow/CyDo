@@ -208,6 +208,8 @@ struct TaskUpdatedEvent
 	/// pending, running, completed, failed, killed or paused
 	@JSONOptional string status;
 	@JSONOptional string error;
+	/// Set when the CLI moved the task to the background.
+	@JSONOptional bool is_backgrounded;
 	@JSONOptional JSONFragment extras;
 }
 

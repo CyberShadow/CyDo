@@ -505,13 +505,17 @@ function reduceTaskUpdated(
   s: SessionState,
   msg: TaskUpdatedEvent,
 ): SessionState {
-  if (msg.status === undefined && msg.error === undefined) return s;
+  const hasStateChange = msg.status !== undefined || msg.error !== undefined;
+  if (!hasStateChange && !msg.is_backgrounded) return s;
   const change = {
     ...(msg.status !== undefined && { status: msg.status }),
     ...(msg.error !== undefined && { error: msg.error }),
   };
   return (
-    withNativeTaskState(b, s, msg, change) ?? withTaskState(b, s, msg, change)
+    withNativeTaskState(b, s, msg, {
+      ...change,
+      ...(msg.is_backgrounded && { foreground: false }),
+    }) ?? (hasStateChange ? withTaskState(b, s, msg, change) : s)
   );
 }
 

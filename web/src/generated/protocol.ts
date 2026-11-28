@@ -159,6 +159,7 @@ export interface TaskUpdatedEvent {
   run_id?: string;
   status?: string;
   error?: string;
+  is_backgrounded?: boolean;
   extras?: Record<string, unknown>;
 }
 

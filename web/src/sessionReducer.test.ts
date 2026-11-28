@@ -2123,6 +2123,12 @@ describe("task state reducer", () => {
     status: "completed",
     summary: "Agent finished",
   } as const;
+  const backgrounded = {
+    type: "task/updated",
+    task_id: start.task_id,
+    run_id: start.run_id,
+    is_backgrounded: true,
+  } as const;
 
   function issueTool() {
     return reduceMessage(makeState(), {
@@ -2159,6 +2165,30 @@ describe("task state reducer", () => {
       summary: "Agent finished",
     });
     expect(s.messages.map((m) => m.type)).toEqual(["assistant"]);
+  });
+
+  it("tracks a foreground tool call through backgrounding and completion", () => {
+    let s = reduceMessage(issueTool(), { ...start, is_backgrounded: false });
+    expect(toolBlock(s)?.nativeTask?.foreground).toBe(true);
+
+    s = reduceMessage(s, backgrounded);
+    expect(toolBlock(s)?.nativeTask).toMatchObject({
+      foreground: false,
+      status: "running",
+    });
+
+    s = reduceMessage(s, completed);
+    expect(toolBlock(s)?.nativeTask).toMatchObject({
+      foreground: false,
+      status: "completed",
+    });
+  });
+
+  it("keeps the same state when a backgrounding update has no matching tool block", () => {
+    const s = reduceMessage(makeState(), start, 1);
+    expect(startedRow(s)?.taskState).toEqual({ status: "running" });
+
+    expect(reduceMessage(s, backgrounded, 2)).toBe(s);
   });
 
   it("returns a completed agent to running when it resumes under a new run ID", () => {

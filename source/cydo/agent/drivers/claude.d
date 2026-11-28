@@ -6411,11 +6411,11 @@ private string normalizeTaskUpdated(string rawLine)
 	{
 		@JSONOptional string status;
 		@JSONOptional string error;
+		@JSONOptional bool is_backgrounded;
 		// TODO: not used yet
 		@JSONOptional string description;
 		@JSONOptional JSONFragment end_time;
 		@JSONOptional JSONFragment total_paused_ms;
-		@JSONOptional bool is_backgrounded;
 		JSONExtras _extras;
 	}
 	static struct ClaudeTaskUpdated
@@ -6441,6 +6441,7 @@ private string normalizeTaskUpdated(string rawLine)
 	ev.run_id  = raw.run_id;
 	ev.status  = raw.patch.status;
 	ev.error   = raw.patch.error;
+	ev.is_backgrounded = raw.patch.is_backgrounded;
 	ev.extras = extrasToFragment(collectAllExtras(raw));
 	return toJson(ev);
 }
@@ -6450,6 +6451,13 @@ unittest
 	assert(translateClaudeEventInner(`{"type":"system","subtype":"task_updated","task_id":"a2",`
 		~ `"run_id":"r","patch":{"status":"killed","end_time":1794341131907},"uuid":"u","session_id":"s"}`, "claude")
 		== `{"type":"task/updated","task_id":"a2","run_id":"r","status":"killed"}`);
+}
+
+unittest
+{
+	assert(translateClaudeEventInner(`{"type":"system","subtype":"task_updated","task_id":"bk78f0ami",`
+		~ `"run_id":"0mx0fwvjv-91590736","patch":{"is_backgrounded":true},"uuid":"u","session_id":"s"}`, "claude")
+		== `{"type":"task/updated","task_id":"bk78f0ami","run_id":"0mx0fwvjv-91590736","is_backgrounded":true}`);
 }
 
 /// Normalize a Claude task_notification system event to the agnostic TaskNotificationEvent format.
