@@ -222,6 +222,12 @@ string generateAll() pure
 	static foreach (S; DepStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
+	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort))
+		out_ ~= generateEnum!E() ~ "\n";
+	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerUi,
+		HeicConversionStatus, ServerStatusMessage))
+		out_ ~= generateStruct!S() ~ "\n";
+
 	out_ ~= generateStruct!RequestHistory() ~ "\n";
 
 	// Event structs

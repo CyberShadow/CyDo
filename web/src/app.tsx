@@ -94,6 +94,7 @@ function AppContent() {
     devMode,
     authEnabled,
     ui,
+    customCss,
     heicConversion,
     getHeicConversion,
     navigateHome,
@@ -104,6 +105,22 @@ function AppContent() {
     refreshWorkspaces,
     scanState,
   } = useTaskManager(addToast, controlledImageStore);
+  useLayoutEffect(() => {
+    if (customCss === undefined) return;
+    const style = document.createElement("style");
+    style.textContent = customCss;
+    const head = document.head;
+    head.append(style);
+    const observer = new MutationObserver(() => {
+      if (head.lastElementChild !== style) head.append(style);
+    });
+    observer.observe(head, { childList: true });
+    return () => {
+      observer.disconnect();
+      style.remove();
+    };
+  }, [customCss]);
+
   const taskLinks = useMemo(
     () => ({ tasks, getTask: getByTid, getTaskHref, taskTypes: typeInfo }),
     [tasks, getByTid, getTaskHref, typeInfo],

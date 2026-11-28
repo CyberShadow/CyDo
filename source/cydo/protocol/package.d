@@ -14,6 +14,47 @@ JSONFragment extrasToFragment(JSONExtras extras)
 
 // ── Agnostic protocol struct definitions ───────────────────────────────────
 
+enum UsageColoring : string { pace = "pace", percent = "percent" }
+
+enum SidebarOrder : string { oldest_first = "oldest_first", newest_first = "newest_first" }
+
+enum SidebarSort : string { creation = "creation", activity = "activity" }
+
+struct ServerUsageUi
+{
+	UsageColoring coloring;
+	bool remaining;
+}
+
+struct ServerSidebarUi
+{
+	SidebarOrder order;
+	SidebarSort sort;
+}
+
+struct ServerUi
+{
+	ServerUsageUi usage;
+	ServerSidebarUi sidebar;
+}
+
+struct HeicConversionStatus
+{
+	bool available;
+	@JSONOptional string reason;
+}
+
+struct ServerStatusMessage
+{
+	string type = "server_status";
+	bool auth_enabled;
+	bool dev_mode;
+	string build_id;
+	ServerUi ui;
+	HeicConversionStatus heic_conversion;
+	@JSONOptional string custom_css;
+}
+
 // ── Content types ──────────────────────────────────────────────
 
 /// Content block in a message (assistant or user).

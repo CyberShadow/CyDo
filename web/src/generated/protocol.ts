@@ -65,6 +65,42 @@ export interface ItemEnrichmentSpawnedChild {
   child_tid: number;
 }
 
+export type UsageColoring = "pace" | "percent";
+
+export type SidebarOrder = "oldest_first" | "newest_first";
+
+export type SidebarSort = "creation" | "activity";
+
+export interface ServerUsageUi {
+  coloring: UsageColoring;
+  remaining: boolean;
+}
+
+export interface ServerSidebarUi {
+  order: SidebarOrder;
+  sort: SidebarSort;
+}
+
+export interface ServerUi {
+  usage: ServerUsageUi;
+  sidebar: ServerSidebarUi;
+}
+
+export interface HeicConversionStatus {
+  available: boolean;
+  reason?: string;
+}
+
+export interface ServerStatusMessage {
+  type: "server_status";
+  auth_enabled: boolean;
+  dev_mode: boolean;
+  build_id: string;
+  ui: ServerUi;
+  heic_conversion: HeicConversionStatus;
+  custom_css?: string;
+}
+
 export interface RequestHistory {
   type: "request_history";
   tid: number;

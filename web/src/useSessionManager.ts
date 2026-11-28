@@ -270,6 +270,7 @@ export interface TaskManager {
   devMode: boolean;
   authEnabled?: boolean;
   ui: UiConfig;
+  customCss: string | undefined;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
   exportLoadError?: string | null;
@@ -770,6 +771,7 @@ export function useTaskManager(
   const [authEnabled, setAuthEnabled] = useState(false);
   const [devMode, setDevMode] = useState(false);
   const [ui, setUi] = useState<UiConfig>({});
+  const [customCss, setCustomCss] = useState<string>();
   const [heicConversion, setHeicConversion] = useState<HeicConversionStatus>({
     available: false,
     reason: "waiting for server status",
@@ -2331,11 +2333,12 @@ export function useTaskManager(
         }
         case "server_status": {
           setAuthEnabled(msg.auth_enabled);
-          setDevMode(msg.dev_mode ?? false);
+          setDevMode(msg.dev_mode);
           setUi(msg.ui);
+          setCustomCss(msg.custom_css);
           heicConversionRef.current = msg.heic_conversion;
           setHeicConversion(msg.heic_conversion);
-          const serverBuildId = msg.build_id ?? "";
+          const serverBuildId = msg.build_id;
           if (
             serverBuildId.length > 0 &&
             localBuildId.length > 0 &&
@@ -3552,6 +3555,7 @@ export function useTaskManager(
     devMode,
     authEnabled,
     ui,
+    customCss,
     heicConversion,
     getHeicConversion,
     exportLoadError: null,

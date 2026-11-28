@@ -270,6 +270,7 @@ export function useExportedTaskManager(): TaskManager {
     dismissServerError: noop,
     devMode: false,
     ui: {},
+    customCss: undefined,
     heicConversion: { available: false, reason: "exported view" },
     getHeicConversion: () => ({ available: false, reason: "exported view" }),
     exportLoadError,

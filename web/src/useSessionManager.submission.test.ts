@@ -3482,7 +3482,12 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "server_status",
-        ui: {},
+        dev_mode: false,
+        build_id: "",
+        ui: {
+          usage: { coloring: "pace", remaining: false },
+          sidebar: { order: "oldest_first", sort: "creation" },
+        },
         heic_conversion: { available: true },
         auth_enabled: false,
       });

@@ -209,7 +209,12 @@ describe("task event batches", () => {
       flush(() => {
         connection.onControlMessage({
           type: "server_status",
-          ui: { sidebar: { sort } },
+          dev_mode: false,
+          build_id: "",
+          ui: {
+            usage: { coloring: "pace", remaining: false },
+            sidebar: { order: "oldest_first", sort },
+          },
           heic_conversion: { available: false },
           auth_enabled: false,
         });

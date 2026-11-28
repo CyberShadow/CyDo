@@ -8,6 +8,8 @@
 // ---------------------------------------------------------------------------
 
 export type {
+  HeicConversionStatus,
+  ServerStatusMessage,
   BrowserSubmissionRejectionKind,
   BrowserSubmissionRejectedEvent,
   ContentBlock,
@@ -54,6 +56,9 @@ export type {
 } from "./generated/protocol";
 
 import type {
+  ServerSidebarUi,
+  ServerStatusMessage,
+  ServerUsageUi,
   BrowserSubmissionRejectedEvent,
   UsageInfo,
   SessionInitEvent,
@@ -413,34 +418,14 @@ export interface DraftUpdatedMessage {
   new_draft: string;
   correlation_id?: string;
 }
-export interface UsageUiConfig {
-  coloring: "pace" | "percent";
-  remaining: boolean;
-}
-
-export interface SidebarUiConfig {
-  sort?: "creation" | "activity";
-  order?: "oldest_first" | "newest_first";
-}
+export type UsageUiConfig = ServerUsageUi;
+export type SidebarUiConfig = Partial<ServerSidebarUi>;
 
 export interface UiConfig {
   sidebar?: SidebarUiConfig;
   usage?: UsageUiConfig;
 }
 
-export interface HeicConversionStatus {
-  available: boolean;
-  reason?: string;
-}
-
-export interface ServerStatusMessage {
-  type: "server_status";
-  ui: UiConfig;
-  heic_conversion: HeicConversionStatus;
-  auth_enabled: boolean;
-  dev_mode?: boolean;
-  build_id?: string;
-}
 export interface TaskDeletedMessage {
   type: "task_deleted";
   tid: number;

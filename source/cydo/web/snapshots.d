@@ -10,14 +10,13 @@ import ae.utils.json : toJson;
 
 import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage, EntryPointEntry,
 	NoticesListMessage, Notice, ProjectTaskTypesListMessage,
-	ServerStatusMessage, TaskListEntry, TaskTypesListMessage,
-	TasksListMessage, TaskData, TypeInfoEntry, WorkspaceInfo,
+	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, TypeInfoEntry, WorkspaceInfo,
 	WorkspacesListMessage, stdTimeToUnixMillis;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass;
 
 import cydo.runtime.config : UiConfig;
-import cydo.runtime.image.converter : HeicConversionStatus;
+import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	bool canStop, string driver, string usageProfile)
@@ -214,8 +213,10 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 		authEnabled,
 		devMode,
 		readBuildId(webDistDir),
-		ui,
+		ServerUi(ServerUsageUi(ui.usage.coloring, ui.usage.remaining),
+			ServerSidebarUi(ui.sidebar.order, ui.sidebar.sort)),
 		heicConversion,
+		ui.custom_css.contents,
 	));
 }
 
@@ -227,10 +228,16 @@ unittest
 		HeicConversionStatus(false, "not configured"));
 	assert(status.canFind(`"ui":{"usage":{"coloring":"pace","remaining":false},"sidebar":{"order":"oldest_first","sort":"creation"}}`), status);
 	assert(status.canFind(`"heic_conversion":{"available":false,"reason":"not configured"}`), status);
+	assert(!status.canFind(`"custom_css"`), status);
 
-	status = buildServerStatus(false, false, "/nonexistent", UiConfig.init,
+	UiConfig ui;
+	ui.custom_css.path = "/private/custom.css";
+	ui.custom_css.contents = "body { color: red; }";
+	status = buildServerStatus(false, false, "/nonexistent", ui,
 		HeicConversionStatus(true));
 	assert(status.canFind(`"heic_conversion":{"available":true}`), status);
+	assert(status.canFind(`"custom_css":"body { color: red; }"`), status);
+	assert(!status.canFind(ui.custom_css.path), status);
 }
 
 string buildNoticesList(Notice[string] activeNotices)

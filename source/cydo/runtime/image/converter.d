@@ -1,13 +1,8 @@
 module cydo.runtime.image.converter;
 
-import ae.utils.json : JSONOptional;
 import ae.utils.promise : Promise, Result, reject, resolve, toResult;
 
-struct HeicConversionStatus
-{
-	bool available;
-	@JSONOptional string reason;
-}
+public import cydo.protocol : HeicConversionStatus;
 
 interface HeicConverter
 {

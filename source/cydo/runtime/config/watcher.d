@@ -61,6 +61,7 @@ class ConfigWatcher
 	}
 
 	private ConfigWatcherHost host_;
+	private string customCssPath_;
 	private KernelINotify kernel_;
 	private Interest[int] interest_;
 	private bool[int][Scope] owned_;
@@ -79,8 +80,9 @@ class ConfigWatcher
 		graceDelay_ = graceDelay;
 	}
 
-	void start()
+	void start(string customCssPath = null)
 	{
+		customCssPath_ = customCssPath;
 		kernel_ = new KernelINotify(&onEvent, &onBatch);
 		auto cfgDir = dirName(configPath());
 		if (!exists(cfgDir))
@@ -102,6 +104,16 @@ class ConfigWatcher
 		batch_ = null;
 		projects_ = null;
 		dirty_ = null;
+	}
+
+	void watchCustomCss(string path)
+	{
+		if (path == customCssPath_)
+			return;
+		customCssPath_ = path;
+		reconcile();
+		// The current reload will read the newly registered stylesheet.
+		baseline_[Scope(Kind.config)] = owned_[Scope(Kind.config)];
 	}
 
 	void ensureProjectWatch(string projectPath)
@@ -218,6 +230,11 @@ private:
 		watchDir(cfgDir, config, baseName(cfgPath));
 		watchDir(cfgDir, user, "task-types.yaml", "packs");
 		follow(cfgPath, config);
+		if (customCssPath_ !is null)
+		{
+			watchDir(dirName(customCssPath_), config, baseName(customCssPath_));
+			follow(customCssPath_, config);
+		}
 		follow(userTaskTypesPath(), user);
 		follow(buildPath(cfgDir, "packs"), user, &packsDir);
 		foreach (project; projects_.keys)
@@ -678,6 +695,72 @@ unittest
 	setTimeout(&settle, 0.msecs);
 	socketManager.loop();
 	assert(nextStep == steps.length);
+}
+
+unittest // Creating a rejected stylesheet reloads the candidate without another YAML edit.
+{
+	import core.time : seconds;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.process : environment;
+	import std.uuid : randomUUID;
+
+	import ae.net.asockets : socketManager;
+
+	import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+	import cydo.server.config_resolution : loadRuntimeConfig;
+
+	auto root = buildPath(tempDir, "cydo-stylesheet-watcher-" ~ randomUUID().toString());
+	auto oldHome = environment.get("HOME", "");
+	auto hadHome = "HOME" in environment;
+	environment["HOME"] = root;
+	auto path = configPath();
+	auto cssDir = buildPath(root, "styles");
+	mkdirRecurse(dirName(path));
+	mkdirRecurse(cssDir);
+	scope (exit)
+	{
+		if (hadHome)
+			environment["HOME"] = oldHome;
+		else
+			environment.remove("HOME");
+		rmdirRecurse(root);
+	}
+
+	auto initialCssPath = buildPath(root, "original.css");
+	auto cssPath = buildPath(cssDir, "new.css");
+	enum initialCss = "body { color: teal; }";
+	enum css = "body { color: rebeccapurple; }";
+	write(initialCssPath, initialCss);
+	write(path, "workspaces: {}\nui: {custom_css: '~/original.css'}\n");
+	auto active = loadRuntimeConfig();
+	ConfigWatcher watcher;
+	TimerTask watchdog;
+	bool rejected, applied;
+	watcher = new ConfigWatcher(ConfigWatcherHost({
+		try
+			active = loadRuntimeConfig(&watcher.watchCustomCss);
+		catch (ConfigFileException e)
+		{
+			assert(!rejected, e.msg);
+			assert(e.kind == ConfigErrorKind.unreadable && e.path == cssPath, e.msg);
+			assert(active.ui.custom_css.path == initialCssPath);
+			assert(active.ui.custom_css.contents == initialCss);
+			rejected = true;
+			write(cssPath, css);
+			return;
+		}
+		assert(rejected);
+		assert(active.ui.custom_css.path == cssPath);
+		assert(active.ui.custom_css.contents == css);
+		applied = true;
+		watchdog.cancel();
+		watcher.stop();
+	}, null, null));
+	watcher.start(active.ui.custom_css.path);
+	watchdog = setTimeout(&watcher.stop, 5.seconds);
+	write(path, "workspaces: {}\nui: {custom_css: '~/styles/new.css'}\n");
+	socketManager.loop();
+	assert(rejected && applied, "Creating the stylesheet did not repair the rejected config");
 }
 
 unittest // Config reloads observe completed saves and settled removals.

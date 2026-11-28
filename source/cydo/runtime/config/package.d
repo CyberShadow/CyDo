@@ -3,6 +3,8 @@ module cydo.runtime.config;
 import configy.attributes : ConfigParser, Key, Optional, SetInfo;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
+import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring;
+
 import dyaml.node : NodeID;
 
 import core.time : Duration;
@@ -177,17 +179,11 @@ struct WorkspaceConfig
 	@Optional string[] worktree_links;
 }
 
-enum UsageColoring { pace, percent }
-
 struct UsageUiConfig
 {
 	@Optional UsageColoring coloring = UsageColoring.pace;
 	@Optional bool remaining;
 }
-
-enum SidebarOrder { oldest_first, newest_first }
-
-enum SidebarSort { creation, activity }
 
 struct SidebarUiConfig
 {
@@ -195,10 +191,24 @@ struct SidebarUiConfig
 	@Optional SidebarSort sort = SidebarSort.creation;
 }
 
+struct CustomStylesheet
+{
+	string path;
+	string contents;
+
+	static CustomStylesheet fromString(string path)
+	{
+		import std.exception : enforce;
+		enforce(path.length > 0, "stylesheet path must not be empty");
+		return CustomStylesheet(path);
+	}
+}
+
 struct UiConfig
 {
 	@Optional UsageUiConfig usage;
 	@Optional SidebarUiConfig sidebar;
+	@Optional CustomStylesheet custom_css;
 }
 
 struct AuthConfig
@@ -325,9 +335,11 @@ private void validateSandbox(const ref SandboxConfig sandbox, string source)
 		throw new Exception(source ~ ": unsandboxed_command_execution: " ~ e.msg, e);
 }
 
-CydoConfig loadConfig()
+CydoConfig loadConfig(scope void delegate(string) onCustomCssPath = null)
 {
+	import cydo.foundation.platform.path : absoluteExpandedPath;
 	import std.logger : infof;
+	import std.utf : UTFException, validate;
 
 	auto path = configPath();
 	CydoConfig config;
@@ -337,10 +349,29 @@ CydoConfig loadConfig()
 	else
 		infof("No config file at %s; using defaults", path);
 
+	auto css = &config.ui.custom_css;
+	try
+	{
+		if (css.path !is null)
+			css.path = absoluteExpandedPath(css.path);
+	}
+	catch (Exception e)
+		throw new ConfigFileException(ConfigErrorKind.invalid, path, e.msg);
+	if (onCustomCssPath !is null)
+		onCustomCssPath(css.path);
 	try
 		applyPostLoadFixups(config);
 	catch (Exception e)
 		throw new ConfigFileException(ConfigErrorKind.invalid, path, e.msg);
+	if (css.path !is null)
+	{
+		if (!readConfigText(css.path, css.contents))
+			throw new ConfigFileException(ConfigErrorKind.unreadable, css.path, "stylesheet file does not exist");
+		try
+			validate(css.contents);
+		catch (UTFException e)
+			throw new ConfigFileException(ConfigErrorKind.invalid, css.path, "stylesheet must be UTF-8: " ~ e.msg);
+	}
 	return config;
 }
 
@@ -412,6 +443,84 @@ version (unittest)
 			assert(config.workspaces.length == 1);
 			assert(config.workspaces[0].name == "local");
 			assert(config.workspaces[0].root == realPath(environment["HOME"]));
+		});
+	}
+
+	unittest // Omitting the stylesheet leaves both its path and contents unset.
+	{
+		withConfigFileFixture((string path)
+		{
+			write(path, "workspaces: {}\n");
+			auto css = loadConfig().ui.custom_css;
+			assert(css.path is null);
+			assert(css.contents is null);
+		});
+	}
+
+	unittest // A stylesheet path expands HOME and loads the file verbatim.
+	{
+		withConfigFileFixture((string path)
+		{
+			auto cssPath = buildPath(environment["HOME"], "custom.css");
+			enum contents = "body { color: rebeccapurple; }\n";
+			write(cssPath, contents);
+			write(path, "workspaces: {}\nui: {custom_css: '~/custom.css'}\n");
+			auto css = loadConfig().ui.custom_css;
+			assert(css.path == cssPath);
+			assert(css.contents == contents);
+		});
+	}
+
+	unittest // Missing or unreadable stylesheets identify the CSS file in the error.
+	{
+		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+		import std.exception : collectException;
+
+		withConfigFileFixture((string path)
+		{
+			mkdirRecurse(buildPath(environment["HOME"], "directory.css"));
+			foreach (name; ["missing.css", "directory.css"])
+			{
+				write(path, "workspaces: {}\nui: {custom_css: '~/" ~ name ~ "'}\n");
+				auto error = collectException!ConfigFileException(loadConfig());
+				assert(error !is null, "expected an unreadable stylesheet: " ~ name);
+				assert(error.kind == ConfigErrorKind.unreadable, error.msg);
+				assert(error.path == buildPath(environment["HOME"], name), error.msg);
+			}
+		});
+	}
+
+	unittest // A quoted YAML NUL escape is rejected before watcher registration.
+	{
+		import std.exception : collectException;
+
+		withConfigFileFixture((string path)
+		{
+			write(path, "workspaces: {}\n" ~ `ui: {custom_css: "custom.css\0ignored"}` ~ "\n");
+			auto error = collectException!ConfigFileException(loadConfig((string _) {
+				assert(false, "a stylesheet path containing NUL must never be watched");
+			}));
+			assert(error !is null);
+			assert(error.kind == ConfigErrorKind.invalid, error.msg);
+			assert(error.path == path, error.msg);
+			assert(error.msg.canFind("path contains a NUL byte"), error.msg);
+		});
+	}
+
+	unittest // Invalid UTF-8 is rejected before the stylesheet can be published.
+	{
+		import std.exception : collectException;
+
+		withConfigFileFixture((string path)
+		{
+			auto cssPath = buildPath(environment["HOME"], "custom.css");
+			write(cssPath, "\xff");
+			write(path, "workspaces: {}\nui: {custom_css: '~/custom.css'}\n");
+			auto error = collectException!ConfigFileException(loadConfig());
+			assert(error !is null);
+			assert(error.kind == ConfigErrorKind.invalid, error.msg);
+			assert(error.path == cssPath, error.msg);
+			assert(error.msg.canFind("stylesheet must be UTF-8"), error.msg);
 		});
 	}
 

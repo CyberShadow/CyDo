@@ -33,6 +33,7 @@ const state = vi.hoisted(() => ({
   entryPoints: [] as TaskManager["entryPoints"],
   agents: [] as TaskManager["agents"],
   ui: {} as TaskManager["ui"],
+  customCss: undefined as string | undefined,
   sidebarTasks: [] as TaskManager["sidebarTasks"],
   attention: new Set<number>(),
   setActiveTaskId: vi.fn(),
@@ -162,6 +163,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         dismissServerError: state.dismissServerError,
         devMode: false,
         ui: state.ui,
+        customCss: state.customCss,
         heicConversion: { available: false, reason: "not configured" },
         getHeicConversion: () => ({
           available: false,
@@ -301,6 +303,7 @@ beforeEach(() => {
   state.connected = true;
   state.tasksLoaded = true;
   state.ui = {};
+  state.customCss = undefined;
   state.sidebarTasks = [];
   state.attention = new Set();
   state.setActiveTaskId.mockClear();
@@ -369,6 +372,58 @@ function expectPlaceholderFrame(
     connection === "disconnected" ? 0 : 1,
   );
 }
+
+describe("custom CSS", () => {
+  const roots = ownedRoots();
+  const initialCss = "body { --custom-css-test: initial; }";
+  const updatedCss = "body { --custom-css-test: updated; }";
+  const customStyles = () =>
+    Array.from(document.head.querySelectorAll("style")).filter((style) =>
+      style.textContent.includes("--custom-css-test:"),
+    );
+
+  it("updates a single stylesheet and removes it when cleared", () => {
+    const root = roots.create();
+
+    state.customCss = initialCss;
+    roots.render(h(App, {}), root);
+    expect(customStyles().map((style) => style.textContent)).toEqual([
+      initialCss,
+    ]);
+
+    state.customCss = updatedCss;
+    roots.render(h(App, {}), root);
+    expect(customStyles().map((style) => style.textContent)).toEqual([
+      updatedCss,
+    ]);
+
+    state.customCss = undefined;
+    roots.render(h(App, {}), root);
+    expect(customStyles()).toHaveLength(0);
+  });
+
+  it("keeps the stylesheet last when another stylesheet is added", async () => {
+    const builtIn = document.createElement("style");
+    const addedLater = document.createElement("style");
+    document.head.append(builtIn);
+    try {
+      state.customCss = initialCss;
+      roots.render(h(App, {}), roots.create());
+      expect(document.head.lastElementChild?.textContent).toBe(initialCss);
+
+      await actStep(() => {
+        document.head.append(addedLater);
+      });
+      expect(document.head.lastElementChild?.textContent).toBe(initialCss);
+      expect(addedLater.nextElementSibling).toBe(
+        document.head.lastElementChild,
+      );
+    } finally {
+      builtIn.remove();
+      addedLater.remove();
+    }
+  });
+});
 
 describe("permission prompt responses", () => {
   const roots = ownedRoots();

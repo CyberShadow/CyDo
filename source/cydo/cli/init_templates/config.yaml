@@ -881,6 +881,21 @@ workspaces: {}
 #     order: oldest_first
 #     sort: creation
 
+## ui.custom_css
+## Purpose: Applies a CSS file to open CyDo pages. Edits reload live.
+## Paths are relative to CyDo's working directory. ~ expands to HOME.
+## UI class names and DOM structure may change between versions and break
+##   custom styles.
+# ui:
+#   custom_css: ~/.config/cydo/custom.css
+##
+## Example custom.css for a more compact mobile composer:
+##   @media (max-width: 768px) {
+##     .input-box { gap: 4px; padding: 6px 8px; }
+##     .input-textarea { padding: 5px 7px; min-height: 30px; }
+##     .input-box .btn { padding: 5px; }
+##   }
+
 ## auth.session_lifetime
 ## Purpose: Sets how long an unused sign-in remains valid. Changes apply
 ##   to existing sessions when CyDo reloads the config.
@@ -917,6 +932,7 @@ workspaces: {}
 # log_level: info
 # system_keyword: SYSTEM
 # ui:
+#   custom_css: ~/.config/cydo/custom.css
 #   usage:
 #     coloring: pace
 #     remaining: false

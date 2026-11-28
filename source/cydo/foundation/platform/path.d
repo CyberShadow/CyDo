@@ -6,10 +6,17 @@ import std.path : absolutePath, buildNormalizedPath, expandTilde;
 
 import ae.sys.file : realPath;
 
+string absoluteExpandedPath(string path)
+{
+	import std.algorithm : canFind;
+	enforce(!path.canFind('\0'), "path contains a NUL byte");
+	return buildNormalizedPath(absolutePath(expandTilde(path)));
+}
+
 string canonicalProjectPath(string path)
 {
 	enforce(path.length > 0, "project path must not be empty");
-	string absolute = buildNormalizedPath(absolutePath(expandTilde(path)));
+	auto absolute = absoluteExpandedPath(path);
 	enforce(exists(absolute) && isDir(absolute), "project path must be an existing directory");
 	return buildNormalizedPath(realPath(absolute));
 }
@@ -18,7 +25,7 @@ string bestEffortProjectPathIdentity(string path)
 {
 	if (path.length == 0)
 		return "";
-	auto absolute = buildNormalizedPath(absolutePath(expandTilde(path)));
+	auto absolute = absoluteExpandedPath(path);
 	if (exists(absolute) && isDir(absolute))
 		return canonicalProjectPath(path);
 	return absolute;

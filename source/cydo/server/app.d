@@ -952,7 +952,7 @@ class App
 		discoveryService.discoverAllWorkspaces(config);
 
 		// Watch config file for hot-reload
-		configWatcher.start();
+		configWatcher.start(config.ui.custom_css.path);
 
 		// Load persisted tasks (metadata only — history loaded on demand)
 		foreach (row; persistence.loadTasks())
@@ -4205,7 +4205,7 @@ class App
 		string newDefault;
 		try
 		{
-			candidate = loadRuntimeConfig();
+			candidate = loadRuntimeConfig(&configWatcher.watchCustomCss);
 			taskTypeCatalog.checkAgents(name => isConfiguredAgentName(candidate, name));
 			foreach (name, ref ac; candidate.agents)
 			{
@@ -8303,6 +8303,9 @@ unittest // Config reload publishes agent changes only after validation.
 	write(definitions, "task_types:\n  worker:\n    agent: work-claude\n");
 	auto app = new App;
 	app.config = loadRuntimeConfig();
+	app.configWatcher = new ConfigWatcher(ConfigWatcherHost.init);
+	app.configWatcher.start(app.config.ui.custom_css.path);
+	scope (exit) app.configWatcher.stop();
 	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions,
 		name => isConfiguredAgentName(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();

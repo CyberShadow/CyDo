@@ -57,9 +57,9 @@ void resolveConfig(ref CydoConfig config)
 				~ "' default_agent references unknown configured agent: " ~ ws.default_agent);
 }
 
-CydoConfig loadRuntimeConfig()
+CydoConfig loadRuntimeConfig(scope void delegate(string) onCustomCssPath = null)
 {
-	auto config = loadConfig();
+	auto config = loadConfig(onCustomCssPath);
 	try
 		resolveConfig(config);
 	catch (Exception e)
