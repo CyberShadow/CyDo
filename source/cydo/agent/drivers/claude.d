@@ -171,10 +171,6 @@ class ClaudeCodeAgent : Agent
 	string extractUserText(string line)
 	{
 		import ae.utils.json : jsonParse, JSONPartial;
-		import std.algorithm : canFind;
-
-		if (!line.canFind(`"type":"user"`) && !line.canFind(`"type":"message/user"`))
-			return "";
 
 		// Try parsing with string content first
 		@JSONPartial
@@ -264,6 +260,15 @@ class ClaudeCodeAgent : Agent
 		if (session.exactHistoryPath.length == 0)
 			return SessionMeta.init;
 
+		@JSONPartial static struct UserRow
+		{
+			string type;
+			@JSONOptional JSONFragment cwd;
+			@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
+			@JSONOptional Message message;
+		}
+		@JSONPartial static struct Block { string type, text; }
+
 		SessionMeta meta;
 		try
 		{
@@ -273,20 +278,38 @@ class ClaudeCodeAgent : Agent
 			{
 				if (lineCount++ > 50)
 					break;
-				string lineStr = cast(string) line.idup;
-				auto text = extractUserText(lineStr);
+				UserRow probe;
+				string text;
+				try
+				{
+					probe = jsonParse!UserRow(line);
+					if (probe.type != "user" && probe.type != "message/user")
+						continue;
+					auto content = probe.message.content.json;
+					if (content is null)
+						continue;
+					if (content[0] == '[')
+					{
+						foreach (ref block; jsonParse!(Block[])(content))
+							if (block.type == "text")
+								text ~= block.text;
+					}
+					else
+						// ae task 54416 will narrow scalar-to-string conversion.
+						text = jsonParse!string(content);
+				}
+				catch (Exception e)
+				{
+					tracef("readSessionMeta: row parse error: %s", e.msg);
+					continue;
+				}
 				if (text.length == 0)
 					continue;
 
-				@JSONPartial
-				static struct CwdProbe
-				{
-					string cwd;
-				}
-				auto probe = jsonParse!CwdProbe(lineStr);
-				enforce(probe.cwd.length > 0, "Missing cwd in Claude session " ~ session.sessionId);
+				auto cwd = probe.cwd.json is null ? null : jsonParse!string(probe.cwd.json);
+				enforce(cwd.length > 0, "Missing cwd in Claude session " ~ session.sessionId);
 				meta.title = truncateTitle(text, 80);
-				meta.projectPath = probe.cwd;
+				meta.projectPath = cwd;
 				break;
 			}
 		}
@@ -2327,7 +2350,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			{
 				@JSONPartial static struct AskInput { @JSONOptional JSONFragment tid; }
 				auto tid = jsonParse!AskInput(input.tool_input.json).tid.json;
-				if (!tid.length || tid == "null")
+				if (!tid.length || tid[0] == 'n')
 					return toJson(decide("deny",
 						"You are a Claude Code sub-agent. CyDo Ask reaches CyDo tasks. "
 						~ "Use SendMessage to contact the agent that spawned you, or return your result."));
@@ -2643,15 +2666,25 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			return;
 		import std.datetime : Clock;
 		lineReceiptTs_ = AbsTime(Clock.currStdTime);
-		@JSONPartial static struct TypeProbe { string type; string subtype; }
-		TypeProbe probe;
+		@JSONPartial static struct LiveProbe
+		{
+			string type, subtype;
+			JSONFragment event, abandoned_blocks;
+		}
+		LiveProbe probe;
 		try
-			probe = jsonParse!TypeProbe(rawLine);
+			probe = jsonParse!LiveProbe(rawLine);
 		catch (Exception)
 		{
 			import cydo.protocol : makeUnrecognizedEvent;
 			import ae.utils.json : toJson;
 			emitEvent(TranslatedEvent(makeUnrecognizedEvent("non-JSON output"), toJson(rawLine)));
+			return;
+		}
+
+		if (probe.type == "stream_event")
+		{
+			translateStreamEventLive(rawLine, probe.event, probe.abandoned_blocks);
 			return;
 		}
 
@@ -2705,9 +2738,6 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		switch (probe.type)
 		{
-			case "stream_event":
-				translateStreamEventLive(rawLine);
-				return;
 			case "assistant":
 				translateAssistantLive(rawLine);
 				return;
@@ -2732,9 +2762,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				goto default;
 			default:
 				// Stateless translation for system, result, summary, control, etc.
-				auto t = translateClaudeEvent(rawLine, agentName_);
-				if (t.translated !is null)
-					emitEvent(t);
+				auto translated = translateClaudeEventInner(rawLine, agentName_, probe.type, probe.subtype);
+				if (translated !is null)
+					emitEvent(TranslatedEvent(translated, rawLine));
 				return;
 		}
 	}
@@ -2821,25 +2851,25 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		transcriptRowsHandler_(rows);
 	}
 
-	private void translateStreamEventLive(string rawLine)
+	private void translateStreamEventLive(string rawLine, JSONFragment event, JSONFragment abandonedBlocks)
 	{
-		import std.string : indexOf;
+		if (event.json is null)
+			return;
 
-		// Extract the inner event object from {type:"stream_event", event:{...}}
-		auto eventStart = rawLine.indexOf(`"event":`);
-		if (eventStart < 0) return;
-		auto valueStart = cast(size_t)(eventStart + `"event":`.length);
-		while (valueStart < rawLine.length && rawLine[valueStart] == ' ')
-			valueStart++;
-		if (valueStart >= rawLine.length || rawLine[valueStart] != '{') return;
-		auto innerEnd = findMatchingBrace(rawLine, valueStart);
-		if (innerEnd < 0) return;
-		auto innerEvent = rawLine[valueStart .. innerEnd + 1];
+		@JSONPartial static struct StreamEvent
+		{
+			string type;
+			@JSONOptional JSONFragment index, content_block, delta, message;
+		}
 
-		@JSONPartial static struct InnerProbe { string type; }
-		InnerProbe inner;
+		static T decodeField(T)(JSONFragment field)
+		{
+			return field.json is null ? T.init : jsonParse!T(field.json);
+		}
+
+		StreamEvent inner;
 		try
-			inner = jsonParse!InnerProbe(innerEvent);
+			inner = jsonParse!StreamEvent(event.json);
 		catch (Exception e)
 		{ tracef("translateStreamEventLive: inner probe error: %s", e.msg); return; }
 
@@ -2847,23 +2877,16 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		{
 			case "content_block_start":
 			{
-				@JSONPartial
-				static struct BlockStartProbe
-				{
-					int index;
-					@JSONPartial
-					static struct BD { string type; @JSONOptional string id; @JSONOptional string name; }
-					BD content_block;
-				}
+				@JSONPartial static struct Block { string type; @JSONOptional string id, name; }
 				try
 				{
-					auto probe = jsonParse!BlockStartProbe(innerEvent);
-					auto idx = probe.index;
-					auto blockType = probe.content_block.type;
+					auto idx = decodeField!int(inner.index);
+					auto block = decodeField!Block(inner.content_block);
+					auto blockType = block.type;
 
 					// Assign item_id: use block.id for tool_use, generate for text/thinking.
-					string itemId = blockType == "tool_use" && probe.content_block.id.length > 0
-						? probe.content_block.id
+					string itemId = blockType == "tool_use" && block.id.length > 0
+						? block.id
 						: "cc-block-" ~ to!string(idx);
 
 					// Grow tracking arrays.
@@ -2877,7 +2900,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					ev.item_id = itemId;
 					ev.item_type = blockType;
 					if (blockType == "tool_use")
-						decomposeToolName(probe.content_block.name, ev.name, ev.tool_server, ev.tool_source);
+						decomposeToolName(block.name, ev.name, ev.tool_server, ev.tool_source);
 					emitEvent(TranslatedEvent(toJson(ev), rawLine));
 				}
 				catch (Exception e)
@@ -2887,25 +2910,12 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 			case "content_block_delta":
 			{
-				@JSONPartial
-				static struct BlockDeltaProbe
-				{
-					int index;
-					@JSONPartial
-					static struct DP
-					{
-						string type;
-						@JSONOptional string text;
-						@JSONOptional string partial_json;
-						@JSONOptional string thinking;
-					}
-					DP delta;
-				}
+				@JSONPartial static struct Delta { string type; @JSONOptional string text, partial_json, thinking; }
 				try
 				{
-					auto probe = jsonParse!BlockDeltaProbe(innerEvent);
-					auto idx = probe.index;
-					if (probe.delta.type == "signature_delta")
+					auto idx = decodeField!int(inner.index);
+					auto delta = decodeField!Delta(inner.delta);
+					if (delta.type == "signature_delta")
 						return; // drop
 					if (idx >= activeItemIds_.length || activeItemIds_[idx] is null)
 						return;
@@ -2913,20 +2923,20 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					import cydo.protocol : ItemDeltaEvent;
 					ItemDeltaEvent ev;
 					ev.item_id = activeItemIds_[idx];
-					if (probe.delta.type == "thinking_delta")
+					if (delta.type == "thinking_delta")
 					{
 						ev.delta_type = "thinking_delta";
-						ev.content = probe.delta.thinking;
+						ev.content = delta.thinking;
 					}
-					else if (probe.delta.type == "input_json_delta")
+					else if (delta.type == "input_json_delta")
 					{
 						ev.delta_type = "input_json_delta";
-						ev.content = probe.delta.partial_json;
+						ev.content = delta.partial_json;
 					}
 					else
 					{
 						ev.delta_type = "text_delta";
-						ev.content = probe.delta.text;
+						ev.content = delta.text;
 					}
 					emitEvent(TranslatedEvent(toJson(ev), null));
 				}
@@ -2937,11 +2947,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 			case "content_block_stop":
 			{
-				@JSONPartial static struct StopProbe { int index; }
 				try
 				{
-					auto probe = jsonParse!StopProbe(innerEvent);
-					auto idx = probe.index;
+					auto idx = decodeField!int(inner.index);
 					if (idx < activeItemIds_.length && activeItemIds_[idx] !is null)
 					{
 						import cydo.protocol : ItemCompletedEvent;
@@ -2956,7 +2964,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					}
 				}
 				catch (Exception e)
-				{ tracef("content_block_stop: parse error: %s", e.msg); }
+				{ tracef("translateStreamEventLive: block_stop error: %s", e.msg); }
 				return;
 			}
 
@@ -2970,12 +2978,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					string api_message_id;
 					int from_block_index;
 				}
-				@JSONPartial static struct StopProbe
-				{
-					@JSONOptional Nullable!Abandoned abandoned_blocks;
-				}
 				assert(currentMessageId_.length > 0, "Claude message_stop without message_start");
-				auto abandoned = jsonParse!StopProbe(rawLine).abandoned_blocks;
+				auto abandoned = decodeField!(Nullable!Abandoned)(abandonedBlocks);
 				TurnStopEvent tsev;
 				tsev.uuid = currentMessageId_;
 				tsev.api_block_count = cast(int) activeItemIds_.length;
@@ -3005,15 +3009,14 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}
 			case "message_start":
 			{
-				@JSONPartial static struct MessageProbe { string id; }
-				@JSONPartial static struct StartProbe { MessageProbe message; }
-				auto start = jsonParse!StartProbe(innerEvent);
+				@JSONPartial static struct Message { string id; }
+				auto message = decodeField!Message(inner.message);
 				if (completeMessage_.id.length > 0)
 					stopCompleteMessage();
 				assert(currentMessageId_.length == 0 && activeItemIds_.length == 0,
 					"Claude message_start while another message is open");
-				assert(start.message.id.length > 0, "Claude message_start without message.id");
-				currentMessageId_ = start.message.id;
+				assert(message.id.length > 0, "Claude message_start without message.id");
+				currentMessageId_ = message.id;
 				return;
 			}
 			case "message_delta":
@@ -5726,14 +5729,19 @@ private string translateClaudeEventInner(string rawLine, string agentName)
 		return makeUnrecognizedEvent("JSON parse error: " ~ e.msg);
 	}
 
+	return translateClaudeEventInner(rawLine, agentName, probe.type, probe.subtype);
+}
+
+private string translateClaudeEventInner(string rawLine, string agentName, string type, string subtype)
+{
 	import cydo.domain.tasks.model : isQueueOperationType;
-	if (isQueueOperationType(probe.type))
+	if (isQueueOperationType(type))
 		return null; // Queue reconstruction owns these events.
 
-	switch (probe.type)
+	switch (type)
 	{
 		case "system":
-			return translateSystemEvent(rawLine, probe.subtype, agentName);
+			return translateSystemEvent(rawLine, subtype, agentName);
 		case "attachment":
 			return translateHookAttachment(rawLine);
 		case "result":
@@ -5807,7 +5815,7 @@ private string translateClaudeEventInner(string rawLine, string agentName)
 			return null;
 		default:
 			import cydo.protocol : makeUnrecognizedEvent;
-			return makeUnrecognizedEvent("unknown event type: " ~ probe.type);
+			return makeUnrecognizedEvent("unknown event type: " ~ type);
 	}
 }
 
@@ -7265,48 +7273,6 @@ unittest
 	assert(event.extras.json == `{"vendor_usage":7}`);
 }
 
-/// Find the index of the closing brace matching the opening brace at pos.
-private int findMatchingBrace(string s, size_t pos)
-{
-	if (pos >= s.length || s[pos] != '{')
-		return -1;
-
-	int depth = 0;
-	bool inString = false;
-	bool escaped = false;
-
-	foreach (i; pos .. s.length)
-	{
-		auto c = s[i];
-		if (escaped)
-		{
-			escaped = false;
-			continue;
-		}
-		if (c == '\\' && inString)
-		{
-			escaped = true;
-			continue;
-		}
-		if (c == '"')
-		{
-			inString = !inString;
-			continue;
-		}
-		if (inString)
-			continue;
-		if (c == '{')
-			depth++;
-		else if (c == '}')
-		{
-			depth--;
-			if (depth == 0)
-				return cast(int) i;
-		}
-	}
-	return -1;
-}
-
 /// The Claude Code tools a CyDo session does not get, because each one
 /// bypasses or duplicates something CyDo provides.
 private string[] disallowedTools(bool allowNativeSubagents, bool allowScheduledWakeups)
@@ -8187,6 +8153,25 @@ unittest
 	assert(meta.hasMessages);
 }
 
+@("Claude session metadata ignores a nested user row")
+unittest
+{
+	auto meta = readTestSessionMeta(
+		`{"data":{"type":"user"},"type":"progress","cwd":"/decoy","message":{"content":"decoy"}}`,
+		metaTestHello);
+	assert(meta.title == "hello");
+	assert(meta.projectPath == "/some/project");
+}
+
+@("Claude session metadata accepts a spaced user type")
+unittest
+{
+	auto meta = readTestSessionMeta(
+		`{"type" : "user","cwd":"/some/project","message":{"role":"user","content":"hello"}}`);
+	assert(meta.title == "hello");
+	assert(meta.projectPath == "/some/project");
+}
+
 // A later working directory does not change the session's starting directory.
 unittest
 {
@@ -8824,6 +8809,34 @@ unittest
 	assertThrown!AssertError(test.stopWithAbandonedBlocks("framed", 0));
 }
 
+@("Claude translates the top-level stream event after other fields")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	auto test = new ClaudeLiveReplyTest();
+	scope(exit) stopAndAwaitExit(test.session);
+	test.session.translateLiveLine(
+		`{"type":"stream_event","note":"decoy \"event\":{}","metadata":{"event":null},"event":`
+		~ "\t " ~ `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`);
+	auto batch = test.expect("item/started");
+	assert(jsonParse!ItemStartedEvent(batch[0].translated).item_type == "text");
+}
+
+@("Claude emits nothing for a missing or non-object stream event")
+unittest
+{
+	auto test = new ClaudeLiveReplyTest();
+	scope(exit) stopAndAwaitExit(test.session);
+	enum start = `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`;
+	test.session.translateLiveLine(
+		`{"type":"stream_event","metadata":{"event":` ~ start ~ `}}`);
+	test.expect();
+	test.session.translateLiveLine(
+		`{"type":"stream_event","event":[` ~ start ~ `]}`);
+	test.expect();
+}
+
 @("Claude rejects abandoned blocks naming a different open message")
 unittest
 {
@@ -8962,4 +8975,135 @@ version (linux) unittest
 
 	assert(exits == [127]);
 	assert(!failureAtExit.isNull && failureAtExit.get == ExecFailure(executable, ENOENT));
+}
+
+@("Claude stream frames leave a complete message open without a history probe")
+unittest
+{
+	import std.algorithm : canFind;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	string[] types;
+	session.onOutput = (TranslatedEvent event) {
+		@JSONPartial static struct Head { string type; }
+		types ~= jsonParse!Head(event.translated).type;
+	};
+	session.translateLiveLine(`{"type":"assistant","message":{"id":"first","content":[{"type":"text","text":"First"}]}}`);
+	auto before = ClaudeCodeAgent.historyRowClassifications;
+	types = null;
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"decoy"}}}`);
+	assert(ClaudeCodeAgent.historyRowClassifications == before && !types.canFind("turn/stop"));
+	session.translateLiveLine(`{"type":"assistant","message":{"id":"second","content":[{"type":"text","text":"Second"}]}}`);
+	assert(ClaudeCodeAgent.historyRowClassifications == before + 1 && types.canFind("turn/stop"));
+
+	foreach (fields; ["", `,"parent_tool_use_id":"parent"`])
+	{
+		auto row = ClaudeCodeAgent.parseHistoryRow(`{"type":"stream_event"` ~ fields ~ "}");
+		assert(!ClaudeCodeAgent.endsHistoryMessage(row.kind));
+	}
+}
+
+@("Claude stream variants ignore fields belonging to other variants")
+unittest
+{
+	import cydo.protocol : ItemCompletedEvent, ItemDeltaEvent;
+
+	auto session = new ClaudeCodeSession("true");
+	scope (exit) stopAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent ev) { events ~= ev; };
+
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"extension"},"index":[]}}`);
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`);
+	assert(events.length == 1);
+	events = null;
+
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"},"index":0,"message":[]}}`);
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_stop","index":0,"delta":[]}}`);
+
+	assert(events.length == 2);
+	auto delta = jsonParse!ItemDeltaEvent(events[0].translated);
+	assert(delta.type == "item/delta" && delta.item_id == "cc-block-0" && delta.content == "x");
+	auto completed = jsonParse!ItemCompletedEvent(events[1].translated);
+	assert(completed.type == "item/completed" && completed.item_id == delta.item_id);
+}
+
+@("Claude stream variants use default values for omitted fields")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : collectException;
+
+	auto session = new ClaudeCodeSession("true");
+	scope (exit) stopAndAwaitExit(session);
+	string[] events;
+	session.onOutput = (TranslatedEvent ev) { events ~= ev.translated; };
+
+	void feed(string event)
+	{
+		session.translateLiveLine(`{"type":"stream_event","event":` ~ event ~ "}");
+	}
+
+	auto failure = collectException!AssertError(feed(`{"type":"message_start"}`));
+	assert(failure && failure.msg == "Claude message_start without message.id");
+	assert(events.length == 0);
+
+	feed(`{"type":"message_start","message":{"id":"omitted"}}`);
+	feed(`{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`);
+	events = null;
+
+	feed(`{"type":"content_block_start","content_block":{"type":"text"}}`);
+	feed(`{"type":"content_block_start","index":1}`);
+	feed(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"no index"}}`);
+	feed(`{"type":"content_block_delta","index":0}`);
+	feed(`{"type":"content_block_stop"}`);
+	assert(events == [
+		`{"type":"item/started","item_id":"cc-block-0","item_type":"text"}`,
+		`{"type":"item/started","item_id":"cc-block-1","item_type":null}`,
+		`{"type":"item/delta","item_id":"cc-block-0","delta_type":"text_delta","content":"no index"}`,
+		`{"type":"item/delta","item_id":"cc-block-0","delta_type":"text_delta","content":null}`,
+		`{"type":"item/completed","item_id":"cc-block-0"}`,
+	], toJson(events));
+}
+
+@("Claude streams decode ordered and reordered block fields the same way")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	string[] emitted;
+	session.onOutput = (TranslatedEvent event) { emitted ~= event.translated; };
+	void stream(string event)
+	{
+		session.translateLiveLine(`{"type":"stream_event","event":` ~ event ~ "}");
+	}
+	stream(`{"type":"message_start","message":{"id":"test"}}`);
+	stream(`{"type":"content_block_start","content_block":{"type":"text","input":{"type":"tool_use"}},"index":"not-a-number"}`);
+	stream(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}}`);
+	assert(emitted.length == 0);
+	stream(`{"type":"content_block_start","content_block":{"type":"text","input":{"type":"tool_use"}},"index":"0"}`);
+	stream(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"},"index":0}`);
+	stream(`{"type":"content_block_stop","index":0}`);
+	assert(emitted.length == 3);
+	@JSONPartial static struct Item { string type, item_type, item_id, content; }
+	auto started = jsonParse!Item(emitted[0]);
+	auto delta = jsonParse!Item(emitted[1]);
+	auto completed = jsonParse!Item(emitted[2]);
+	assert(started.type == "item/started" && started.item_type == "text");
+	assert(delta.type == "item/delta" && delta.content == "hello" && delta.item_id == started.item_id);
+	assert(completed.type == "item/completed" && completed.item_id == started.item_id);
+	stream(`{"type":"message_stop"}`);
+}
+
+@("Claude session metadata skips malformed rows and preserves scalar conversion and cwd validation")
+unittest
+{
+	auto meta = readTestSessionMeta(`{"type":"user",`,
+		`{"type":"user","cwd":"/project","message":{"content":[{"type":"text","text":"first "},{"type":"image"},{"type":"text","text":"second"}]}}`);
+	assert(meta.title == "first second" && meta.projectPath == "/project");
+	meta = readTestSessionMeta(`{"type":"user","cwd":"/project","message":{"content":42}}`);
+	assert(meta.title == "42" && meta.projectPath == "/project");
+	meta = readTestSessionMeta(`{"type":"user","cwd":[],"message":{"content":"bad path"}}`, metaTestHello);
+	assert(!meta.hasMessages);
 }
