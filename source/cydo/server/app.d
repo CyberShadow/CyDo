@@ -8246,7 +8246,7 @@ unittest
 	auto nonIsolatedVars = checkDiskCleanupGate(evaluation, 10,
 		"/task", "/host-tmp/task", "/host-tmp").vars;
 	auto nonIsolatedBody = app.readPromptFile("gates/disk_cleanup.md", project, nonIsolatedVars);
-	assert(nonIsolatedBody.canFind("100 /nix/store/example /task/result, /host-tmp/nested/result"));
+	assert(nonIsolatedBody.canFind("100 /nix/store/example /host-tmp/nested/result, /task/result"));
 	assert(bundledBody.canFind("Retain required outputs, shared inputs, and needed build"));
 	assert(bundledBody.canFind("sent once per task and will not be repeated"));
 	assert(bundledBody.canFind("Other independent requirements"));

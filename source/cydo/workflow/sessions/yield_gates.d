@@ -2,12 +2,15 @@ module cydo.workflow.sessions.yield_gates;
 
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
-import cydo.runtime.storage.disk_usage : DiskCategory;
+import cydo.runtime.storage.disk_usage : DiskCategory, maxDiskNixClosures,
+	maxDiskNixLinksPerClosure, maxDiskUnmeasuredPaths;
 import cydo.runtime.storage.nix_roots : nixClosureLabel;
 import cydo.workflow.workspace.worktree : WorktreeHeadStatus, worktreeBranchName;
+import std.algorithm : sort;
 import std.conv : to;
 import std.array : join;
 import std.path : buildPath;
+import std.range : take;
 
 struct YieldGateFinding
 {
@@ -79,19 +82,33 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 	string[] unmeasured;
 	foreach (path; evaluation.usage.unmeasured)
 		unmeasured ~= pathLabel(path.category, path.relativePath);
+	unmeasured.sort();
+	if (unmeasured.length > maxDiskUnmeasuredPaths)
+	{
+		auto omitted = unmeasured.length - maxDiskUnmeasuredPaths;
+		unmeasured = unmeasured[0 .. maxDiskUnmeasuredPaths] ~ ("... and " ~ to!string(omitted) ~ " more");
+	}
 	string[string] sharedLinkPaths;
 	foreach (link; evaluation.usage.symlinks)
 		if (link.sharedRelativePath.length > 0)
 			sharedLinkPaths[link.linkPath] = buildPath(sharedTmpDir, link.sharedRelativePath);
 	string[] closures;
-	foreach (entry; evaluation.nix.entries)
+	auto sortedEntries = evaluation.nix.entries.dup.sort!((a, b) =>
+		a.closureSize != b.closureSize ? a.closureSize > b.closureSize : a.storePath < b.storePath);
+	foreach (entry; sortedEntries.take(maxDiskNixClosures))
 	{
 		string[] linkPaths;
 		foreach (path; entry.linkPaths)
 			linkPaths ~= sharedLinkPaths.get(path, path);
-		closures ~= to!string(entry.closureSize) ~ " " ~ entry.storePath ~ " "
-			~ linkPaths.join(", ");
+		auto links = linkPaths.sort().take(maxDiskNixLinksPerClosure).join(", ");
+		if (entry.linkPaths.length > maxDiskNixLinksPerClosure)
+			links ~= ", and "
+				~ to!string(entry.linkPaths.length - maxDiskNixLinksPerClosure) ~ " more";
+		closures ~= to!string(entry.closureSize) ~ " " ~ entry.storePath ~ " " ~ links;
 	}
+	if (evaluation.nix.entries.length > maxDiskNixClosures)
+		closures ~= "... and "
+			~ to!string(evaluation.nix.entries.length - maxDiskNixClosures) ~ " more closures";
 	string[string] vars = [
 		"task_dir": taskDir,
 		"task_bytes": to!string(evaluation.usage.taskBytes),
@@ -240,4 +257,69 @@ unittest
 	assert(checkYieldGates(nagged, 7, &unexpected, (int tid) => branch) == branch);
 	nagged.mark(YieldGate.worktreeBranch);
 	assert(!checkYieldGates(nagged, 7, &unexpected, &unexpected).found);
+}
+
+@("disk cleanup gate bounds the rendered cleanup summary") unittest
+{
+	import cydo.runtime.storage.disk_usage : DiskUnmeasured;
+	import cydo.runtime.storage.nix_roots : NixClosureEntry;
+	import std.format : format;
+	import std.string : splitLines;
+
+	DiskEvaluation evaluation;
+	foreach (size; 1 .. 26)
+		evaluation.nix.entries ~= NixClosureEntry(
+			[format("/task/root-%02d", size)], format("/nix/store/closure-%02d", size), size);
+	evaluation.nix.entries[$ - 1].linkPaths = null;
+	foreach_reverse (index; 0 .. 1000)
+		evaluation.nix.entries[$ - 1].linkPaths ~= format("/task/result-%03d", index);
+	foreach_reverse (index; 0 .. 30)
+		evaluation.usage.unmeasured ~= DiskUnmeasured(DiskCategory.task,
+			format("unmeasured-%02d", index), "Permission denied");
+
+	auto finding = checkDiskCleanupGate(evaluation, 25, "/task", "/tmp/task", "/tmp");
+	assert(finding.found && finding.gate == YieldGate.diskCleanup);
+
+	auto closures = finding.vars["nix_closures"].splitLines;
+	assert(closures.length == 12);
+	assert(closures[0] == nixClosureLabel);
+	assert(closures[1] == "25 /nix/store/closure-25 "
+		~ "/task/result-000, /task/result-001, /task/result-002, and 997 more");
+	foreach (index; 2 .. 11)
+	{
+		auto size = 26 - index;
+		assert(closures[index] == format("%d /nix/store/closure-%02d /task/root-%02d",
+			size, size, size));
+	}
+	assert(closures[$ - 1] == "... and 15 more closures");
+
+	auto unmeasured = finding.vars["unmeasured_paths"].splitLines;
+	assert(unmeasured.length == 11);
+	foreach (index; 0 .. 10)
+		assert(unmeasured[index] == format("task unmeasured-%02d", index));
+	assert(unmeasured[$ - 1] == "... and 20 more");
+
+	size_t variableBytes;
+	foreach (key, value; finding.vars)
+		variableBytes += key.length + value.length;
+	assert(variableBytes < 10_000);
+}
+
+@("disk cleanup gate selects links by their displayed paths") unittest
+{
+	import cydo.runtime.storage.disk_usage : DiskSymlink;
+	import cydo.runtime.storage.nix_roots : NixClosureEntry;
+
+	DiskEvaluation evaluation;
+	evaluation.usage.symlinks = [
+		DiskSymlink("/host-z/shared/a", "/nix/store/example", "a"),
+		DiskSymlink("/host-z/shared/z", "/nix/store/example", "z"),
+	];
+	evaluation.nix.entries = [NixClosureEntry(
+		["/host-z/shared/a", "/host-z/shared/z", "/task/m", "/task/n"],
+		"/nix/store/example", 10)];
+
+	auto finding = checkDiskCleanupGate(evaluation, 10, "/task", "/tmp/task", "/tmp");
+	assert(finding.vars["nix_closures"] == nixClosureLabel ~ "\n"
+		~ "10 /nix/store/example /task/m, /task/n, /tmp/a, and 1 more");
 }

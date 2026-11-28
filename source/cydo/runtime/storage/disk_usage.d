@@ -16,6 +16,11 @@ import std.process : execute;
 import std.string : indexOf, fromStringz, lastIndexOf, split, toStringz;
 import std.traits : EnumMembers;
 
+enum maxDiskTopPaths = 10;
+enum maxDiskNixClosures = 10;
+enum maxDiskNixLinksPerClosure = 3;
+enum maxDiskUnmeasuredPaths = 10;
+
 enum DiskCategory { task, temporary, sharedTemporary }
 
 private struct SharedTmpEntryId
@@ -230,7 +235,7 @@ DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
 				overlaps = true;
 		if (!overlaps)
 			result.topPaths ~= candidate;
-		if (result.topPaths.length == 10) break;
+		if (result.topPaths.length == maxDiskTopPaths) break;
 	}
 	return result;
 }

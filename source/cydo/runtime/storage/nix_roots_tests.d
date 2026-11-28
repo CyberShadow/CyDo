@@ -34,11 +34,11 @@ version (unittest)
         ~this() { rmdirRecurse(root); }
     }
 
-    private string liveStorePath()
+    private string liveStorePath(string executable = "dub")
     {
         import ae.sys.file : realPath;
         import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
-        return realPath(resolveExecutablePath("dub", null));
+        return realPath(resolveExecutablePath(executable, null));
     }
 
     private bool skipStore() { return environment.get("CYDO_TEST_SKIP_NIX_STORE", "") == "1"; }
@@ -57,6 +57,7 @@ version (unittest)
 {
     auto fixture = Fixture("echo \"$target\" >> \"$0.calls\"; printf '{\"%s\":{\"closureSize\":123}}' \"$target\"");
     auto target = liveStorePath();
+    auto storeRoot = dirName(dirName(target));
     auto first = buildPath(fixture.root, "arbitrary package link");
     auto second = buildPath(fixture.root, "another-name");
     symlink(target, first);
@@ -68,11 +69,11 @@ version (unittest)
         DiskSymlink(relative, relativeTarget)];
     auto report = reportNixClosures(links, fixture.executable);
     assert(report.entries.length == 1);
-    assert(report.entries[0].storePath == target);
+    assert(report.entries[0].storePath == storeRoot);
     assert(report.entries[0].linkPaths == [first, second, relative]);
     assert(report.entries[0].closureSize == 123);
     assert(nixClosureLabel == "Nix closure references (NAR bytes; may be GC roots)");
-    assert(readText(fixture.executable ~ ".calls") == target ~ "\n");
+    assert(readText(fixture.executable ~ ".calls") == storeRoot ~ "\n");
 }
 
 @("nix roots ignore non-store targets without invoking nix") unittest
@@ -111,38 +112,41 @@ version (unittest)
         1.seconds).entries.length == 0);
 }
 
-@("nix roots merge distinct targets that share one store path") unittest
+@("nix roots query a shared store path once for distinct targets") unittest
 {
-    auto fixture = Fixture("echo \"$target\" >> \"$0.calls\"; root=$(printf '%s' \"$target\" | cut -d/ -f1-4); printf '{\"%s\":{\"closureSize\":9}}' \"$root\"");
-    auto fileTarget = liveStorePath();
-    auto directoryTarget = dirName(fileTarget);
-    auto storeRoot = dirName(directoryTarget);
+    auto fixture = Fixture("echo \"$target\" >> \"$0.calls\"; printf '{\"%s\":{\"closureSize\":9}}' \"$target\"");
+    auto fileTarget = liveStorePath("ldc2");
+    auto binDir = dirName(fileTarget);
+    auto storeRoot = dirName(binDir);
+    auto pluginTarget = buildPath(binDir, "ldc-build-plugin");
     auto fileLink = buildPath(fixture.root, "executable-link");
-    auto directoryLink = buildPath(fixture.root, "directory-link");
+    auto pluginLink = buildPath(fixture.root, "plugin-link");
+    auto rootLink = buildPath(fixture.root, "root-link");
     symlink(fileTarget, fileLink);
-    symlink(directoryTarget, directoryLink);
+    symlink(pluginTarget, pluginLink);
+    symlink(storeRoot, rootLink);
     auto report = reportNixClosures([
-        DiskSymlink(fileLink, fileTarget), DiskSymlink(directoryLink, directoryTarget)],
-        fixture.executable);
-    assert(readText(fixture.executable ~ ".calls") ==
-        fileTarget ~ "\n" ~ directoryTarget ~ "\n");
+        DiskSymlink(fileLink, fileTarget), DiskSymlink(pluginLink, pluginTarget),
+        DiskSymlink(rootLink, storeRoot)], fixture.executable);
+    assert(readText(fixture.executable ~ ".calls") == storeRoot ~ "\n");
     assert(report.entries.length == 1);
     assert(report.entries[0].storePath == storeRoot);
-    assert(report.entries[0].linkPaths == [fileLink, directoryLink]);
+    assert(report.entries[0].linkPaths == [fileLink, pluginLink, rootLink]);
     assert(report.entries[0].closureSize == 9);
 }
 
 @("nix roots reject malformed successful responses and ignore JSON null") unittest
 {
     auto target = liveStorePath();
+    auto storeRoot = dirName(dirName(target));
     auto link = DiskSymlink("/tmp/arbitrary-name", target);
     foreach (payload; ["garbage", "{}", "[]", "{\"wrong\":{\"closureSize\":1}}",
-        "{\"" ~ target ~ "\":{}}", "{\"" ~ target ~ "\":{\"closureSize\":-1}}",
-        "{\"" ~ target ~ "\":{\"closureSize\":1.5}}",
-        "{\"info\":{\"" ~ target ~ "\":{\"closureSize\":1}}}"])
+        "{\"" ~ storeRoot ~ "\":{}}", "{\"" ~ storeRoot ~ "\":{\"closureSize\":-1}}",
+        "{\"" ~ storeRoot ~ "\":{\"closureSize\":1.5}}",
+        "{\"info\":{\"" ~ storeRoot ~ "\":{\"closureSize\":1}}}"])
     {
         auto fixture = Fixture("printf '%s' '" ~ payload ~ "'");
-        assert(collectExceptionMsg(reportNixClosures([link], fixture.executable)).canFind(target));
+        assert(collectExceptionMsg(reportNixClosures([link], fixture.executable)).canFind(storeRoot ~ ":"));
     }
     auto nullFixture = Fixture("printf '{\"%s\":null}' \"$target\"");
     assert(reportNixClosures([link], nullFixture.executable).entries.length == 0);

@@ -13,7 +13,7 @@ import std.json : JSONType, parseJSON;
 import std.path : buildPath, dirName, isAbsolute;
 import std.process : pipe, spawnProcess, tryWait, wait, kill;
 import std.stdio : File;
-import std.string : fromStringz, toStringz;
+import std.string : fromStringz, indexOf, toStringz;
 import std.typecons : Nullable;
 
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
@@ -105,31 +105,23 @@ private CommandResult runNix(string executable, string target, int timeoutMs)
 	return result;
 }
 
-private struct ClosureInfo
-{
-	string storePath;
-	long size;
-}
-
-private Nullable!ClosureInfo parseClosureSize(string output, string target)
+private Nullable!long parseClosureSize(string output, string target)
 {
 	try
 	{
 		auto value = parseJSON(output);
 		if (value.type != JSONType.object || value.object.length != 1)
 			throw new Exception("missing target key");
-		string key;
-		foreach (path, _; value.object) key = path;
-		if (key != target && !target.startsWith(key ~ "/"))
+		auto item = target in value.object;
+		if (item is null)
 			throw new Exception("missing target key");
-		auto item = value.object[key];
-		if (item.type == JSONType.null_) return Nullable!ClosureInfo.init;
+		if (item.type == JSONType.null_) return Nullable!long.init;
 		if (item.type != JSONType.object || "closureSize" !in item.object)
 			throw new Exception("missing closureSize");
 		auto size = item.object["closureSize"];
 		if (size.type != JSONType.integer || size.integer < 0)
 			throw new Exception("invalid closureSize");
-		return Nullable!ClosureInfo(ClosureInfo(key, size.integer));
+		return Nullable!long(size.integer);
 	}
 	catch (Exception e)
 		throw new Exception("Invalid nix path-info response for " ~ target ~ ": " ~ e.msg);
@@ -153,29 +145,24 @@ NixClosureReport reportNixClosures(DiskSymlink[] links, string executable = null
 			errnoEnforce(false, "realpath");
 		}
 		scope (exit) free(resolved);
-		auto target = resolved.fromStringz.idup;
-		if (!target.startsWith("/nix/store/")) continue;
+		enum storePrefix = "/nix/store/";
+		auto resolvedPath = resolved.fromStringz;
+		if (!resolvedPath.startsWith(storePrefix)) continue;
+		auto slash = resolvedPath[storePrefix.length .. $].indexOf('/');
+		auto target = resolvedPath[0 .. slash < 0 ? $ : storePrefix.length + slash].idup;
 		if (target !in targets) orderedTargets ~= target;
 		targets[target] ~= link.linkPath;
 	}
 	if (orderedTargets.length == 0) return report;
 	if (executable is null) executable = resolveExecutablePath("nix", null);
 	if (executable.length == 0) return report;
-	size_t[string] entryIndex;
 	foreach (target; orderedTargets)
 	{
 		auto command = runNix(executable, target, timeoutMs);
 		if (command.timedOut || command.status != 0) continue;
 		auto size = parseClosureSize(command.output, target);
 		if (size.isNull) continue;
-		auto info = size.get;
-		if (auto index = info.storePath in entryIndex)
-			report.entries[*index].linkPaths ~= targets[target];
-		else
-		{
-			entryIndex[info.storePath] = report.entries.length;
-			report.entries ~= NixClosureEntry(targets[target], info.storePath, info.size);
-		}
+		report.entries ~= NixClosureEntry(targets[target], target, size.get);
 	}
 	return report;
 }
