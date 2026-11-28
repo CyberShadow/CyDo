@@ -32,10 +32,8 @@ it.each([
   ]);
 
   const tree = buildShellSourceTree(document);
-  expect(tree.ok).toBe(true);
-  if (!tree.ok) return;
 
-  const body = tree.value.segments.find(
+  const body = tree.segments.find(
     (segment) =>
       segment.kind === "embed" && segment.origin?.construct === "heredoc-body",
   );

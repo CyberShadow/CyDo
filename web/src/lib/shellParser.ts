@@ -1447,21 +1447,74 @@ function redirectOperator(node: Node): Node {
   return operator;
 }
 
-function addHeaderPipeStderrDiagnostics(
-  node: Node,
+function suppressCompoundOperators(
+  span: ParsedShellSpan,
+  operators: readonly ParsedShellOperator[],
+  suppressedSpans: ParsedShellSpan[],
+): void {
+  let pipelineStart = span.start;
+  let suppressPipeline = false;
+  let suppressListPrefix = false;
+  let listEnd = span.start;
+  for (const operator of operators) {
+    if (operator.kind === "and" || operator.kind === "or") {
+      if (suppressPipeline)
+        suppressedSpans.push({
+          start: pipelineStart,
+          end: operator.span.start,
+        });
+      if (suppressListPrefix) listEnd = operator.span.start;
+      pipelineStart = operator.span.end;
+      suppressPipeline = false;
+      suppressListPrefix = operator.kind === "or";
+    } else if (operator.kind === "pipe_stderr") {
+      suppressPipeline = true;
+    }
+  }
+  if (suppressPipeline)
+    suppressedSpans.push({ start: pipelineStart, end: span.end });
+  if (suppressListPrefix) listEnd = span.end;
+  if (listEnd > span.start)
+    suppressedSpans.push({ start: span.start, end: listEnd });
+}
+
+function heredocPipeline(node: Node): Node | undefined {
+  return node.namedChildren.find((child) => child.type === "pipeline");
+}
+
+function* statementOperators(node: Node): Generator<ParsedShellOperator> {
+  for (const child of walkNodes(node, (unit) => {
+    switch (unit.type) {
+      case "list":
+      case "pipeline":
+      case "redirected_statement":
+        return unit.children;
+      case "heredoc_redirect": {
+        // The right field can itself be a pipeline. Its leading && or ||
+        // belongs to the statement just as much as the operators inside it.
+        const operator = unit.childForFieldName("operator");
+        if (operator !== null)
+          return [operator, unit.childForFieldName("right")!];
+        const pipeline = heredocPipeline(unit);
+        return pipeline === undefined ? [] : [pipeline];
+      }
+      default:
+        return [];
+    }
+  })) {
+    const operator = operatorFromNode(child);
+    if (operator !== null) yield operator;
+  }
+}
+
+function inspectHeaderContinuation(
+  continuation: Node,
   state: NormalizationState,
   publish: boolean,
 ): void {
   if (!publish) return;
-  for (const child of walkNodes(node, (unit) =>
-    unit.type === "list" ||
-    unit.type === "pipeline" ||
-    unit.type === "redirected_statement"
-      ? unit.children
-      : [],
-  )) {
-    const operator = operatorFromNode(child);
-    if (operator?.kind === "pipe_stderr")
+  for (const operator of statementOperators(continuation)) {
+    if (operator.kind === "pipe_stderr")
       state.diagnostics.push({
         kind: "unsupported_heredoc_header",
         span: operator.span,
@@ -1697,16 +1750,13 @@ function ensureRedirect(
     word: decodeWordNode(child, state.source),
     synthetic: false,
   }));
-  const pipelineNode = node.children.find(
-    (child) =>
-      child.type === "pipeline" && child.startIndex >= startNode.endIndex,
-  );
+  const pipelineNode = heredocPipeline(node);
   const rightNode = node.childForFieldName("right");
   const operatorField = node.childForFieldName("operator");
   let continuation: ParsedShellHeredocContinuation | null = null;
   if (pipelineNode !== undefined) {
     continuation = { kind: "pipeline", unit: headerUnit(pipelineNode, state) };
-    addHeaderPipeStderrDiagnostics(pipelineNode, state, publish);
+    inspectHeaderContinuation(pipelineNode, state, publish);
   } else if (rightNode !== null && operatorField !== null) {
     const operator = operatorFromNode(operatorField);
     if (operator === null) throw new Error("heredoc right has no operator");
@@ -1721,7 +1771,7 @@ function ensureRedirect(
         span: nodeSpan(rightNode),
         issue: "right",
       });
-    addHeaderPipeStderrDiagnostics(rightNode, state, publish);
+    inspectHeaderContinuation(rightNode, state, publish);
   }
   const nestedRedirectNodes = node.childrenForFieldName("redirect");
   const nestedTrailing = nestedRedirectNodes.flatMap((child) =>
@@ -1836,6 +1886,18 @@ function normalizeUnitFromChildren(
   state: NormalizationState,
 ): ParsedShellUnit {
   if (node.type === "program") {
+    // Redirects and heredoc continuations can obscure Bash precedence in
+    // the native tree. Recover operator scope over each program statement.
+    for (const statement of commandUnitChildren(node)) {
+      const operators = [...statementOperators(statement)].sort(
+        (a, b) => a.span.start - b.span.start,
+      );
+      suppressCompoundOperators(
+        nodeSpan(statement),
+        operators,
+        state.suppressedSpans,
+      );
+    }
     const boundaries: ParsedShellBoundary[] = node.children
       .map((child) => boundaryFromNode(child))
       .filter((boundary): boundary is ParsedShellBoundary => boundary !== null);
@@ -1883,23 +1945,15 @@ function normalizeUnitFromChildren(
   if (node.type === "list" || node.type === "pipeline") {
     if (compound === undefined) throw new Error("compound parts invariant");
     const { operators } = compound;
-    let suppressThrough = -1;
-    for (const [index, operator] of operators.entries()) {
+    for (const operator of operators) {
       if (operator.kind === "or" || operator.kind === "pipe_stderr") {
         state.diagnostics.push({
           kind: "unsupported_control",
           span: operator.span,
           operator: operator.text as "||" | "|&",
         });
-        suppressThrough =
-          node.type === "list" ? index + 1 : children.length - 1;
       }
     }
-    if (suppressThrough >= 0)
-      state.suppressedSpans.push({
-        start: node.startIndex,
-        end: children[suppressThrough]!.span.end,
-      });
     return { kind: node.type, span: nodeSpan(node), children, operators };
   }
   if (node.type === "redirected_statement") {

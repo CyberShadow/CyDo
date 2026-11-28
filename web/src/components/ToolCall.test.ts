@@ -1583,46 +1583,50 @@ describe("ToolCall asynchronous shell source tree", () => {
     );
   });
 
-  it("keeps nested adapter failures raw without leaking valid siblings", async () => {
-    const commands = [
-      "bash -c 'zsh -lc \"cat $HOME/README.md\"'",
-      "bash -c 'zsh -lc \"cat $HOME/README.md\"' && python3 -c 'print(1)'",
-    ];
-    for (const command of commands) {
+  it.each([
+    ["alone", ""],
+    ["with a valid sibling", " && python3 -c 'print(1)'"],
+  ])(
+    "keeps a nested dynamic payload %s on mount and remount",
+    async (_label, suffix) => {
+      const payload = 'zsh -lc "cat $HOME/README.md"';
+      const command = `bash -c '${payload}'${suffix}`;
       const root = roots.create();
       const load = vi.spyOn(shellParser, "loadParsedShellDocument");
+      const expectedPieces = [["bash", payload]];
+      if (suffix) expectedPieces.push(["python", "print(1)"]);
+
+      const expectSourceTree = () => {
+        const tree = root.querySelector('[data-testid="source-tree-input"]');
+        expect(tree?.querySelector("pre.source-tree-block")?.textContent).toBe(
+          command,
+        );
+        const projected = root.querySelectorAll(
+          '[data-testid="source-projected-inline"]',
+        );
+        expect(
+          Array.from(projected, (piece) => [
+            piece.getAttribute("data-language"),
+            piece.textContent,
+          ]),
+        ).toEqual(expectedPieces);
+      };
+
       await act(async () => {
         mountedShellInput(root, command);
         await loadParsedShellDocument(command);
       });
-      expect(load).toHaveBeenCalledTimes(1);
-      expect(
-        root.querySelector('[data-testid="source-tree-input"]'),
-      ).toBeNull();
-      expect(
-        root.querySelector('[data-testid="source-projected-inline"]'),
-      ).toBeNull();
-      expect(root.querySelector(".write-content")?.textContent).toContain(
-        command,
-      );
+      expectSourceTree();
+      expect(load).toHaveBeenCalledExactlyOnceWith(command);
 
       await act(() => {
         roots.render(null, root);
         mountedShellInput(root, command);
-        expect(load).toHaveBeenCalledTimes(1);
-        expect(
-          root.querySelector('[data-testid="source-tree-input"]'),
-        ).toBeNull();
-        expect(
-          root.querySelector('[data-testid="source-projected-inline"]'),
-        ).toBeNull();
-        expect(root.querySelector(".write-content")?.textContent).toContain(
-          command,
-        );
+        expectSourceTree();
       });
-      load.mockRestore();
-    }
-  });
+      expect(load).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 function renderClaudeToolInput(

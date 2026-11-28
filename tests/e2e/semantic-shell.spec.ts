@@ -727,7 +727,7 @@ test("semantic shell: wrapped markdown heredoc with directory listing keeps stdo
   await expect(toolCall.locator(".tool-result .markdown")).toHaveCount(0);
 });
 
-test("semantic shell: dynamic wrapper payload falls back to normal command input", async ({
+test("semantic shell: dynamic wrapper payload renders as plain shell source", async ({
   page,
   agentType,
 }) => {
@@ -740,12 +740,14 @@ test("semantic shell: dynamic wrapper payload falls back to normal command input
   await expect(
     toolCall.locator('[data-testid="semantic-shell-wrapper-input"]'),
   ).not.toBeVisible();
-  await expect(
-    toolCall.locator('[data-testid="source-tree-input"]'),
-  ).not.toBeVisible();
-  await expect(toolCall.locator(".write-content")).toContainText(
+  const sourceTree = toolCall.locator('[data-testid="source-tree-input"]');
+  await expect(sourceTree).toBeVisible();
+  await expect(sourceTree.locator("pre.source-tree-block")).toHaveText(
     '/run/current-system/sw/bin/zsh -lc "cat $HOME/README.md"',
   );
+  await expect(
+    sourceTree.locator('.source-tree-rich-block, [data-testid="source-projected-inline"]'),
+  ).toHaveCount(0);
 });
 
 test("semantic shell: rg structured output keeps per-line prefixes and independent line rendering", async ({

@@ -1128,24 +1128,41 @@ it.for([
   ["a variable", "$X"],
   ["a backtick substitution", "`printf inline`"],
 ] as const)(
-  "renders the raw wrapped command when the wrapper expands %s",
+  "renders plain shell source when the wrapper expands %s",
   ([, expansion], context) =>
-    run(context, async ({ root, poll }) => {
+    run(context, async ({ root }) => {
       const command = wrappedHeredoc(
         " && ",
         markdownTee,
         `${markdownBody}\n${expansion}`,
       );
-      void act(() => {
+      await act(async () => {
         render(toolInput(command, "dark"), root);
+        await parser.loadParsedShellDocument(command);
       });
-      await poll(coloredPre(root, "pre.write-content"));
       expect(root.querySelector(".source-tree-rich-block")).toBeNull();
-      expect(root.querySelector("pre.write-content")?.textContent).toBe(
-        command,
-      );
+      expect(
+        root.querySelector(`${treeSelector} pre.source-tree-block`)
+          ?.textContent,
+      ).toBe(command);
     }),
 );
+
+it("keeps a rich sibling when a nested Bash payload fails to parse", (context) =>
+  run(context, async ({ root }) => {
+    const command = `bash -c 'echo "unterminated'; cat > g.md <<'EOF'\n# Sibling\nEOF`;
+    const heading = `${treeSelector} .source-tree-rich-block h1`;
+    await act(async () => {
+      render(toolInput(command, "dark"), root);
+      await parser.loadParsedShellDocument(command);
+    });
+    expect(root.querySelector(heading)?.textContent).toBe("Sibling");
+    expect(
+      root.querySelector(
+        `${treeSelector} [data-testid="source-projected-inline"][data-language="bash"]`,
+      )?.textContent,
+    ).toBe('echo "unterminated');
+  }));
 
 it.for(["cat >x.svg", "tee x.svg >/dev/null"])(
   "renders an SVG image preview for %s",
@@ -1164,5 +1181,130 @@ it.for(["cat >x.svg", "tee x.svg >/dev/null"])(
         description: "rendered SVG image preview",
         ready: () => root.querySelector(preview) !== null,
       });
+    }),
+);
+
+it.for(["|| true", "|& cat"])(
+  "renders an interpreter heredoc before %s as plain text",
+  (header, context) =>
+    run(context, async ({ root, poll }) => {
+      const command = `python3 - <<PY ${header}\nprint(7)\nPY`;
+      void act(() => {
+        render(toolInput(command, "dark"), root);
+      });
+      const selector = '[data-testid="source-tree-input"]';
+      await poll({
+        description: "source-tree input selector",
+        ready: () => !!root.querySelector(selector),
+      });
+      const tree = root.querySelector(selector)!;
+      expect(tree.querySelector("pre.source-tree-block")?.textContent).toBe(
+        command,
+      );
+      expect(
+        Array.from(
+          tree.querySelectorAll('[data-testid="source-projected-inline"]'),
+          (piece) => [piece.getAttribute("data-language"), piece.textContent],
+        ),
+      ).toEqual([["text", "print(7)"]]);
+      expect(tree.querySelector(".source-tree-rich-block")).toBeNull();
+      expect(
+        root.querySelector('[data-testid="semantic-shell-script"]'),
+      ).toBeNull();
+    }),
+);
+
+it.for([
+  [" && cat <<DOC || true", false],
+  [" | cat <<DOC |& cat", false],
+  ["; cat <<DOC || true", true],
+  ["\ncat <<DOC |& cat", true],
+] as const)(
+  "renders the earlier wrapper before %j with ordinary operator scope",
+  ([suffix, keepsWrapper], context) =>
+    run(context, async ({ root, poll }) => {
+      const command = `bash -c 'python3 - <<PY\nprint(7)\nPY'${suffix}\nouter\nDOC`;
+      void act(() => {
+        render(toolInput(command, "dark"), root);
+      });
+      const selector = '[data-testid="source-tree-input"]';
+      await poll({
+        description: "source tree",
+        ready: () => !!root.querySelector(selector),
+      });
+      const tree = root.querySelector(selector)!;
+      expect(
+        Array.from(
+          tree.querySelectorAll("pre.source-tree-block"),
+          (pre) => pre.textContent,
+        ).join(""),
+      ).toBe(command);
+      const bodyBlocks = Array.from(
+        tree.querySelectorAll("pre.source-tree-block"),
+      ).filter((block) => block.textContent === "print(7)");
+      expect(bodyBlocks).toHaveLength(keepsWrapper ? 1 : 0);
+      expect(
+        root.querySelector('[data-testid="semantic-shell-script"]'),
+      ).toBeNull();
+    }),
+);
+
+const scopePython = "bash -c 'python3 - <<PY\nprint(7)\nPY'";
+const scopeMarkdown = 'bash -c "cat > scope.md <<MD\n# Scope sibling\nMD"';
+const scopeCommands = [
+  [
+    "ordinary pipe-stderr before AND",
+    `${scopePython} | cat |& true && true`,
+    false,
+  ],
+  [
+    "header pipe-stderr before AND",
+    `${scopePython} | cat <<DOC |& true && true\nouter\nDOC`,
+    false,
+  ],
+  [
+    "ordinary OR after a pipeline",
+    `${scopePython} | cat | true || true && true`,
+    false,
+  ],
+  [
+    "header OR after a pipeline",
+    `${scopePython} | cat <<DOC | true || true && true\nouter\nDOC`,
+    false,
+  ],
+  ["ordinary pipe-stderr after AND", `${scopePython} && cat >x |& true`, true],
+  [
+    "header pipe-stderr after AND",
+    "python3 - <<PY && cat >x |& true\nprint(7)\nPY",
+    true,
+  ],
+  [
+    "zsh-wrapped pipe-stderr before AND",
+    `zsh -lc "${scopePython} | cat |& true && true"`,
+    false,
+  ],
+] as const;
+
+it.for(scopeCommands)(
+  "renders the sibling and applies statement operator scope for %s",
+  ([, source, keepsPython], context) =>
+    run(context, async ({ root, poll }) => {
+      const command = source + "\n" + scopeMarkdown;
+      void act(() => {
+        render(toolInput(command, "dark"), root);
+      });
+      const heading = `${treeSelector} .source-tree-rich-block h1`;
+      await poll({
+        description: "rich Markdown sibling",
+        ready: () => root.querySelector(heading) !== null,
+      });
+      expect(root.querySelector(heading)?.textContent).toBe("Scope sibling");
+      const bodyBlocks = Array.from(
+        root.querySelectorAll(`${treeSelector} > pre.source-tree-block`),
+      ).filter((block) => block.textContent === "print(7)");
+      expect(bodyBlocks).toHaveLength(keepsPython ? 1 : 0);
+      expect(
+        root.querySelector('[data-testid="semantic-shell-script"]'),
+      ).toBeNull();
     }),
 );

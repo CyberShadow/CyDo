@@ -38,23 +38,6 @@ export interface SourceProjectionPoint {
   parent: number;
 }
 
-export type SourceTreeRejectCode =
-  | "empty"
-  | "unterminated_quote"
-  | "unsafe_shell_syntax"
-  | "unsupported_command"
-  | "unsupported_option"
-  | "missing_path"
-  | "multiple_paths"
-  | "redirection_on_read"
-  | "variable_path"
-  | "invalid_range"
-  | "invalid_heredoc";
-
-export type SourceTreeParseResult =
-  | { ok: true; value: SourceNode }
-  | { ok: false; code: SourceTreeRejectCode; reason: string };
-
 function validateProjection(
   projection: SourceProjection,
 ): { ok: true; maxChild: number } | { ok: false } {

@@ -77,8 +77,7 @@ it("preserves whole-command Bash colors after a quoted shell wrapper payload", (
     const parsed = await loadParsedShellDocument(command);
     if (!parsed.ok) throw new Error(parsed.reason);
     const tree = buildShellSourceTree(parsed.document);
-    if (!tree.ok) throw new Error(tree.reason);
-    await expectContextHighlight(row, tree.value, command.indexOf(payload));
+    await expectContextHighlight(row, tree, command.indexOf(payload));
   }));
 
 it("preserves the closing backtick and following JavaScript colors after an embedded Bash template body", (context) =>

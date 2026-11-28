@@ -250,15 +250,11 @@ describe("source tree render plan", () => {
   it("classifies heredoc body as rich markdown in safe heredoc context", async () => {
     const command = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const heredoc = parsed.value.segments.find(
-      (segment) => segment.kind === "embed",
-    );
+    const heredoc = parsed.segments.find((segment) => segment.kind === "embed");
     expect(heredoc?.kind).toBe("embed");
     if (!heredoc) return;
 
-    expect(buildSourceRenderPieces(parsed.value)).toContainEqual(
+    expect(buildSourceRenderPieces(parsed)).toContainEqual(
       expect.objectContaining({
         kind: "rich",
         mode: "rich-markdown",
@@ -270,15 +266,11 @@ describe("source tree render plan", () => {
   it("keeps a quoted shell wrapper inline", async () => {
     const command = "/run/current-system/sw/bin/zsh -lc 'cat README.md'";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const wrapper = parsed.value.segments.find(
-      (segment) => segment.kind === "embed",
-    );
+    const wrapper = parsed.segments.find((segment) => segment.kind === "embed");
     expect(wrapper?.kind).toBe("embed");
     if (!wrapper) return;
 
-    expect(buildSourceRenderPieces(parsed.value)).toContainEqual(
+    expect(buildSourceRenderPieces(parsed)).toContainEqual(
       expect.objectContaining({
         kind: "inline",
         language: "bash",
@@ -290,25 +282,21 @@ describe("source tree render plan", () => {
   it("renders deeply nested wrappers as recursive inline pieces", async () => {
     const command = 'zsh -lc "bash -lc \'sh -c \\"cat README.md\\"\'"';
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const inlinePieces = pieces.filter((piece) => piece.kind === "inline");
 
     expect(inlinePieces.length).toBeGreaterThan(1);
     expect(inlinePieces.some((piece) => piece.text === command)).toBe(false);
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(command);
-    expect(parsed.value.text).toBe(command);
+    expect(parsed.text).toBe(command);
   });
 
   it("keeps escaped wrapper source while exposing decoded highlight text", async () => {
     const command = 'zsh -lc "echo \\"CYDO_SKIP_LOAD_TASKS\\""';
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const inline = pieces.filter((piece) => piece.kind === "inline");
     const escaped = inline.find((piece) =>
       piece.text.includes('\\"CYDO_SKIP_LOAD_TASKS\\"'),
@@ -327,10 +315,8 @@ describe("source tree render plan", () => {
   it("keeps single-quote close/reopen raw text with decoded apostrophe highlight", async () => {
     const command = "zsh -lc 'printf '\\''hi'\\'''";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const inline = pieces.filter((piece) => piece.kind === "inline");
     const escaped = inline.find((piece) => piece.text.includes("'\\''"));
     expect(escaped).toBeTruthy();
@@ -348,10 +334,8 @@ describe("source tree render plan", () => {
     const command =
       "zsh -lc \"cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF\necho done\"";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const richIndex = pieces.findIndex(
       (piece) => piece.kind === "rich" && piece.mode === "rich-markdown",
     );
@@ -372,10 +356,8 @@ describe("source tree render plan", () => {
     const command =
       "zsh -lc \"cat > /tmp/a/output.svg <<'EOF'\n<svg></svg>\nEOF\necho done\"";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const richIndex = pieces.findIndex(
       (piece) =>
         piece.kind === "rich" &&
@@ -399,10 +381,8 @@ describe("source tree render plan", () => {
     const command =
       'zsh -lc "cat > /tmp/a/output.svg <<\'EOF\'\n<svg a=\\"b\\"></svg>\nEOF"';
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const rich = pieces.find(
       (piece) =>
         piece.kind === "rich" &&
@@ -420,10 +400,8 @@ describe("source tree render plan", () => {
     const command =
       "zsh -lc \"cat > /tmp/a/output.md <<'EOF'\nheredoc body with \\\"quotes\\\" and \"'$literal\nEOF'";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const rich = pieces.find(
       (piece) =>
         piece.kind === "rich" &&
@@ -446,15 +424,13 @@ describe("source tree render plan", () => {
       "EOF'",
     ].join("\n");
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const wrapperIndex = parsed.value.segments.findIndex(
+    const wrapperIndex = parsed.segments.findIndex(
       (segment) => segment.kind === "embed",
     );
     expect(wrapperIndex).toBeGreaterThanOrEqual(0);
     if (wrapperIndex < 0) return;
-    const wrapper = parsed.value.segments[wrapperIndex];
+    const wrapper = parsed.segments[wrapperIndex];
     expect(wrapper?.kind).toBe("embed");
     if (!wrapper || wrapper.kind !== "embed") return;
 
@@ -467,7 +443,7 @@ describe("source tree render plan", () => {
     expect(heredoc?.kind).toBe("embed");
     if (!heredoc || heredoc.kind !== "embed") return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     const rich = pieces.find(
       (piece) =>
         piece.kind === "rich" &&
@@ -492,10 +468,8 @@ describe("source tree render plan", () => {
   it("renders python -c wrapper as projected inline pieces with python language", async () => {
     const command = 'python -c "import json,sys"';
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(command);
 
     const pythonPiece = pieces.find(
@@ -513,10 +487,8 @@ describe("source tree render plan", () => {
     const command =
       "cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF\ngit diff | cat";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(command);
 
     const rich = pieces.find(
@@ -540,8 +512,6 @@ describe("source tree render plan", () => {
   it("renders a CRLF heredoc body as rich code", async () => {
     const command = "python3 - <<EOF\r\nprint(1)\r\nEOF";
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
     const documentResult = await loadParsedShellDocument(command);
     expect(documentResult.ok).toBe(true);
     if (!documentResult.ok) return;
@@ -555,16 +525,14 @@ describe("source tree render plan", () => {
     expect(redirect.contentSpan).toEqual({ start: 17, end: 25 });
     expect(redirect.terminatorSpan).toEqual({ start: 27, end: 30 });
 
-    const embed = parsed.value.segments.find(
-      (segment) => segment.kind === "embed",
-    );
+    const embed = parsed.segments.find((segment) => segment.kind === "embed");
     expect(embed?.kind).toBe("embed");
     if (!embed) return;
     expect(embed.span).toEqual({ start: 17, end: 25 });
     expect(embed.content.language).toBe("python");
     expect(embed.content.text).toBe("print(1)");
 
-    const pieces = buildSourceRenderPieces(parsed.value);
+    const pieces = buildSourceRenderPieces(parsed);
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(command);
     const rich = pieces.find((piece) => piece.kind === "rich");
     expect(rich?.kind).toBe("rich");

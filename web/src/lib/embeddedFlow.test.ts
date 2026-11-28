@@ -234,11 +234,23 @@ it("returns null when loading the Bash parse rejects", async () => {
   }
 });
 
-it("returns null when Bash parses with a rejected diagnostic", async () => {
+it("keeps Bash analysis when a nested Bash payload cannot parse", async () => {
   const source = "bash -c 'cat <<EOF'";
 
-  await expect(analyzeEmbedded("bash", source)).resolves.toBeNull();
-  expect(getCachedEmbeddedAnalysis("bash", source)).toBeNull();
+  const analysis = await analyzeEmbedded("bash", source);
+  expect(analysis).toMatchObject({
+    language: "bash",
+    text: source,
+    sources: [
+      {
+        layout: "inline",
+        value: { text: "cat <<EOF" },
+        sinks: [{ kind: "program", language: "bash", channel: "argv" }],
+        child: null,
+      },
+    ],
+  });
+  expect(getCachedEmbeddedAnalysis("bash", source)).toEqual(analysis);
   await expect(
     shellParser.loadParsedShellDocument(source),
   ).resolves.toMatchObject({

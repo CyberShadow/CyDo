@@ -12,14 +12,9 @@ import {
 } from "./shellParser";
 import { fileSink, shellArgumentWords, shellFdTable } from "./shellFdTable";
 import { ownsWholeCommand } from "./shellInvocationOwnership";
-import type {
-  SourceSegment,
-  SourceTreeParseResult,
-  SourceTreeRejectCode,
-} from "./sourceTree";
+import type { SourceNode, SourceSegment } from "./sourceTree";
 
 type SourceEmbedSegment = Extract<SourceSegment, { kind: "embed" }>;
-type SourceTreeRejection = Extract<SourceTreeParseResult, { ok: false }>;
 
 const unknownSink = { kind: "unknown" } as const;
 
@@ -158,76 +153,15 @@ export function analyzeShellDocument(
   return { language: "bash", text: document.source, sources };
 }
 
-function sourceTreeRejection(
-  document: ParsedShellDocument,
-): SourceTreeRejection | null {
-  const diagnostic = document.diagnostics.find(
-    (candidate) =>
-      !(
-        candidate.kind === "unsupported_wrapper" &&
-        candidate.issue === "wrong_flag"
-      ),
-  );
-  if (diagnostic !== undefined) {
-    if (diagnostic.kind === "child_parse_failed")
-      return reject(
-        diagnostic.reason === "invalid_heredoc"
-          ? "invalid_heredoc"
-          : "unsafe_shell_syntax",
-        `shell parser rejected child: ${diagnostic.reason}`,
-      );
-    if (diagnostic.kind === "unsupported_heredoc_header")
-      return reject("invalid_heredoc", "shell parser rejected heredoc header");
-    return reject(
-      "unsafe_shell_syntax",
-      `shell parser rejected ${diagnostic.kind}`,
-    );
-  }
-  for (const { child } of document.embeddedInvocations) {
-    if (child === null) continue;
-    const rejection = sourceTreeRejection(child);
-    if (rejection !== null) return rejection;
-  }
-  return null;
-}
-
-export function shellFlowDocument(
-  document: ParsedShellDocument,
-): FlowDocument | SourceTreeRejection {
+export function shellFlowDocument(document: ParsedShellDocument): FlowDocument {
   assertValidParsedShellDocument(document);
-  const rejection = sourceTreeRejection(document);
-  if (rejection !== null) return rejection;
-
-  const flow = analyzeShellDocument(document);
-  const pending = [flow];
-  while (pending.length > 0) {
-    for (const source of pending.pop()!.sources) {
-      if (source.child !== null) {
-        pending.push(source.child);
-      } else if (
-        source.sinks.some(
-          (sink) => sink.kind === "program" && sink.language === "bash",
-        )
-      ) {
-        throw new Error("Accepted Bash program source lacks a parsed child");
-      }
-    }
-  }
-  return flow;
+  return analyzeShellDocument(document);
 }
 
 export function buildShellSourceTree(
   document: ParsedShellDocument,
-): SourceTreeParseResult {
-  const flow = shellFlowDocument(document);
-  return "ok" in flow ? flow : { ok: true, value: buildFlowSourceTree(flow) };
-}
-
-function reject(
-  code: SourceTreeRejectCode,
-  reason: string,
-): SourceTreeRejection {
-  return { ok: false, code, reason };
+): SourceNode {
+  return buildFlowSourceTree(shellFlowDocument(document));
 }
 
 export function isShellCommandWrapperEmbed(

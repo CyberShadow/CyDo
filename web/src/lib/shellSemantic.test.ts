@@ -1670,8 +1670,16 @@ describe("heredoc writes", () => {
     const parsed = await loadParsedShellDocument(command);
     assert(parsed.ok);
     expect(buildShellSourceTree(parsed.document)).toMatchObject({
-      ok: false,
-      code: "unsafe_shell_syntax",
+      text: command,
+      segments: [
+        { kind: "text" },
+        {
+          kind: "embed",
+          content: { language: "markdown", text: "body" },
+          presentation: { kind: "rich" },
+        },
+        { kind: "text" },
+      ],
     });
   });
 
@@ -1858,9 +1866,7 @@ describe("plain-context heredoc flow", () => {
       assert(source);
 
       const tree = buildShellSourceTree(parsed.document);
-      expect(tree, command).toHaveProperty("ok", true);
-      assert(tree.ok);
-      const embed = tree.value.segments.find(
+      const embed = tree.segments.find(
         (segment) =>
           segment.kind === "embed" &&
           segment.origin?.construct === "heredoc-body",
@@ -2681,14 +2687,12 @@ describe("source tree parsing and invariants", () => {
     const cmd =
       "/run/current-system/sw/bin/zsh -lc 'program --some-flag -y \"hello world\"'";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.value.language).toBe("bash");
-    expect(parsed.value.text).toBe(cmd);
-    const payload = parsed.value.segments.find((s) => s.kind === "embed");
+    expect(parsed.language).toBe("bash");
+    expect(parsed.text).toBe(cmd);
+    const payload = parsed.segments.find((s) => s.kind === "embed");
     expect(payload?.kind).toBe("embed");
     if (!payload) return;
-    expect(parsed.value.text.slice(payload.span.start, payload.span.end)).toBe(
+    expect(parsed.text.slice(payload.span.start, payload.span.end)).toBe(
       'program --some-flag -y "hello world"',
     );
     expect(payload.content.language).toBe("bash");
@@ -2699,14 +2703,12 @@ describe("source tree parsing and invariants", () => {
     const cmd =
       '/run/current-system/sw/bin/zsh -lc "nl -ba source/cydo/app.d | sed -n \'720,790p\' && rg -n \\"CYDO_SKIP_LOAD_TASKS\\" -n source tests"';
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.value.text).toBe(cmd);
-    const payload = parsed.value.segments.find((s) => s.kind === "embed");
+    expect(parsed.text).toBe(cmd);
+    const payload = parsed.segments.find((s) => s.kind === "embed");
     expect(payload?.kind).toBe("embed");
     if (!payload) return;
 
-    expect(parsed.value.text.slice(payload.span.start, payload.span.end)).toBe(
+    expect(parsed.text.slice(payload.span.start, payload.span.end)).toBe(
       "nl -ba source/cydo/app.d | sed -n '720,790p' && rg -n \\\"CYDO_SKIP_LOAD_TASKS\\\" -n source tests",
     );
     expect(payload.content.text).toBe(
@@ -2727,9 +2729,7 @@ describe("source tree parsing and invariants", () => {
     const cmd =
       "/run/current-system/sw/bin/zsh -lc \"python - <<'PY'\nprint('x')\nPY\"";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const wrapper = parsed.value.segments.find((s) => s.kind === "embed");
+    const wrapper = parsed.segments.find((s) => s.kind === "embed");
     expect(wrapper?.kind).toBe("embed");
     if (!wrapper) return;
     const heredoc = wrapper.content.segments.find((s) => s.kind === "embed");
@@ -2747,16 +2747,14 @@ describe("source tree parsing and invariants", () => {
     expect(heredoc.presentation).toEqual({ kind: "rich" });
     expect(heredoc.content.language).toBe("python");
     expect(heredoc.content.text).toBe("print('x')");
-    expect(parsed.value.text).toBe(cmd);
+    expect(parsed.text).toBe(cmd);
   });
 
   it("segment spans are offsets into each containing node text", async () => {
     const cmd = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    for (const segment of parsed.value.segments) {
-      const parentSlice = parsed.value.text.slice(
+    for (const segment of parsed.segments) {
+      const parentSlice = parsed.text.slice(
         segment.span.start,
         segment.span.end,
       );
@@ -2767,13 +2765,17 @@ describe("source tree parsing and invariants", () => {
     }
   });
 
-  it("dynamic double-quoted wrapper payload rejects source-tree parsing", async () => {
+  it("dynamic double-quoted wrapper payload stays plain shell text", async () => {
     const parsed = await loadParsedShellDocument(
       '/run/current-system/sw/bin/zsh -lc "cat $HOME/README.md"',
     );
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(buildShellSourceTree(parsed.document)).toMatchObject({ ok: false });
+    const tree = buildShellSourceTree(parsed.document);
+    expect(tree.segments).toEqual([
+      { kind: "text", span: { start: 0, end: tree.text.length } },
+    ]);
+    expect(tree.text).toBe(parsed.document.source);
   });
 
   it("multiple heredocs and <<- remain rejected safely", async () => {
@@ -2790,7 +2792,7 @@ describe("source tree parsing and invariants", () => {
   it("quoted << literal remains parseable and keeps search semantic behavior", async () => {
     const cmd = "rg -n '<<' web/src/lib/sourceTree.ts";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
+    expect(parsed.text).toBe(cmd);
     const semantic = await parseShellSemantic(cmd);
     expect(semantic.ok).toBe(true);
     assert(semantic.ok);
@@ -2891,10 +2893,7 @@ describe("batch 1 wrapper quoting and heredoc source preservation", () => {
       const body = "# Title\n\nSome *markdown* with a list:\n- a\n- b";
       const command = `/run/current-system/sw/bin/zsh -lc "mkdir -p 21420${joiner}${writer} <<'EOF'\n${body}\nEOF"`;
       const tree = await buildLoadedShellSourceTree(command);
-      assert(tree.ok);
-      const wrapper = tree.value.segments.find(
-        (segment) => segment.kind === "embed",
-      );
+      const wrapper = tree.segments.find((segment) => segment.kind === "embed");
       assert(wrapper);
       const heredoc = wrapper.content.segments.find(
         (segment) => segment.kind === "embed",
@@ -2979,7 +2978,7 @@ describe("batch 1 wrapper quoting and heredoc source preservation", () => {
   it("trailing quoted << literal after heredoc does not trigger false multi-heredoc rejection", async () => {
     const cmd = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF\necho '<<'";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
+    expect(parsed.text).toBe(cmd);
     const r = await parseShellSemantic(cmd);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
@@ -2989,7 +2988,7 @@ describe("batch 1 wrapper quoting and heredoc source preservation", () => {
   it("trailing comment with << after heredoc does not trigger false multi-heredoc rejection", async () => {
     const cmd = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF\n# << comment";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
+    expect(parsed.text).toBe(cmd);
     const r = await parseShellSemantic(cmd);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
@@ -2999,7 +2998,7 @@ describe("batch 1 wrapper quoting and heredoc source preservation", () => {
   it("trailing ;# comment with << after heredoc does not trigger false multi-heredoc rejection", async () => {
     const cmd = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF\n:;# << comment";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
+    expect(parsed.text).toBe(cmd);
     const r = await parseShellSemantic(cmd);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
@@ -3022,7 +3021,7 @@ describe("batch 1 wrapper quoting and heredoc source preservation", () => {
     const cmd =
       "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF\ngrep foo <<< 'bar'";
     const parsed = await buildLoadedShellSourceTree(cmd);
-    expect(parsed.ok).toBe(true);
+    expect(parsed.text).toBe(cmd);
     const r = await parseShellSemantic(cmd);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
@@ -4026,12 +4025,8 @@ describe("Unit 2 public shell semantic contracts", () => {
     });
 
     const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.value.text).toBe(command);
-    const outer = parsed.value.segments.find(
-      (segment) => segment.kind === "embed",
-    );
+    expect(parsed.text).toBe(command);
+    const outer = parsed.segments.find((segment) => segment.kind === "embed");
     expect(outer?.kind).toBe("embed");
     if (!outer) return;
     expect(outer.content.text).toBe("bash -lc 'cat README.md'");

@@ -24,8 +24,7 @@ type EmbeddedAnalyzer = {
 
 function parsedShellFlow(parsed: ParseResult): FlowDocument | null {
   if (!parsed.ok) return null;
-  const flow = shellFlowDocument(parsed.document);
-  return "ok" in flow ? null : flow;
+  return shellFlowDocument(parsed.document);
 }
 
 export function* pendingProgramSources(

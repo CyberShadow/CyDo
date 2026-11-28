@@ -1,6 +1,12 @@
+import { buildFlowSourceTree } from "./contentFlow";
+import { analyzeEmbedded } from "./embeddedFlow";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
-import { beforeAll, describe, expect, it } from "vitest";
-import { prepareEmbedProjection, type SourceSegment } from "./sourceTree";
+import { assert, beforeAll, describe, expect, it } from "vitest";
+import {
+  prepareEmbedProjection,
+  type SourceNode,
+  type SourceSegment,
+} from "./sourceTree";
 import { loadParsedShellDocument } from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
@@ -42,6 +48,225 @@ function reconstructSource(node: {
     .join("");
 }
 
+function expectPlainShell(tree: SourceNode, source: string) {
+  expect(tree.language).toBe("bash");
+  expect(findFirstEmbed(tree.segments)).toBeNull();
+  expect(reconstructSource(tree)).toBe(source);
+}
+
+function expectBashLeaf(tree: SourceNode, payload: string) {
+  const embed = findFirstEmbed(tree.segments);
+  assert(embed);
+  expect(embed.presentation).toBeUndefined();
+  expect(embed.content).toMatchObject({
+    language: "bash",
+    text: payload,
+    segments: [{ kind: "text", span: { start: 0, end: payload.length } }],
+  });
+}
+
+describe("local shell source failures", () => {
+  const sibling = "cat > g.md <<'MD'\n# Sibling\nMD";
+  it.each([
+    [
+      "unsupported construct",
+      "if true; then cat > f.md <<'EOF'\n# Hidden\nEOF\nfi; ",
+      null,
+    ],
+    ["unsupported ||", "false || python3 - <<'EOF'\nprint(1)\nEOF\n", "text"],
+    ["unsupported &", "python3 -c 'print(1)' & ", null],
+    [
+      "unsupported stdin arguments",
+      "python3 foo.py <<'EOF'\nprint(1)\nEOF\n",
+      "text",
+    ],
+    ["dynamic wrapper payload", 'bash -c "$X"; ', null],
+    ["unsupported env option", "env -i python3 -c 'print(1)'; ", null],
+    ["failed Bash child", `bash -c 'echo "unterminated'; `, "bash"],
+  ] as const)(
+    "isolates %s and keeps the Markdown sibling",
+    async (_label, affected, language) => {
+      // Sequential-heredoc support will allow a same-document sibling.
+      const nestedSibling = affected.includes("<<");
+      const source =
+        affected + (nestedSibling ? `bash -c "${sibling}"` : sibling);
+      const flow = await analyzeEmbedded("bash", source);
+      expect(flow, source).not.toBeNull();
+      if (!flow) throw new Error("expected a Bash flow");
+      const tree = buildFlowSourceTree(flow);
+
+      const embeds = tree.segments.filter(
+        (segment) => segment.kind === "embed",
+      );
+      expect(
+        embeds.map(({ content, presentation }) => [
+          content.language,
+          presentation,
+        ]),
+      ).toEqual([
+        ...(language === null ? [] : [[language, undefined]]),
+        nestedSibling ? ["bash", undefined] : ["markdown", { kind: "rich" }],
+      ]);
+      const siblingEmbed = embeds.at(-1);
+      assert(siblingEmbed);
+      if (nestedSibling) {
+        expect(
+          siblingEmbed.content.segments.filter(
+            (segment) => segment.kind === "embed",
+          ),
+        ).toMatchObject([
+          {
+            content: { language: "markdown", text: "# Sibling" },
+            presentation: { kind: "rich" },
+          },
+        ]);
+      }
+      if (language === "bash") expectBashLeaf(tree, 'echo "unterminated');
+
+      const pieces = buildSourceRenderPieces(tree);
+      const actual = pieces
+        .filter((piece) => piece.sourceSpan.start < affected.length)
+        .map((piece) => {
+          if (piece.kind !== "inline")
+            throw new Error("expected inline source");
+          return {
+            text: piece.text.slice(0, affected.length - piece.sourceSpan.start),
+            language: piece.language,
+            highlightSource: piece.highlightSource,
+          };
+        });
+      if (language === null) {
+        expect(actual).toEqual([
+          { text: affected, language: "bash", highlightSource: tree },
+        ]);
+      } else {
+        const affectedEmbed = embeds[0];
+        assert(affectedEmbed);
+        const payload = language === "text" ? "print(1)" : 'echo "unterminated';
+        const start = affected.indexOf(payload);
+        expect(actual).toEqual([
+          {
+            text: affected.slice(0, start),
+            language: "bash",
+            highlightSource: tree,
+          },
+          { text: payload, language, highlightSource: affectedEmbed.content },
+          {
+            text: affected.slice(start + payload.length),
+            language: "bash",
+            highlightSource: tree,
+          },
+        ]);
+        expect(actual.map((piece) => piece.highlightSource === tree)).toEqual([
+          true,
+          false,
+          true,
+        ]);
+        expect(actual[1]!.highlightSource).toBe(affectedEmbed.content);
+      }
+      expect(pieces.filter((piece) => piece.kind === "rich")).toMatchObject([
+        { mode: "rich-markdown", language: "markdown", text: "# Sibling" },
+      ]);
+      expect(
+        pieces
+          .map((piece) =>
+            piece.kind === "rich" ? piece.sourceText : piece.text,
+          )
+          .join(""),
+      ).toBe(source);
+    },
+  );
+});
+
+it.each([
+  ["|| true", "text"],
+  ["|& cat", "text"],
+  ["| cat |& true", "text"],
+  ["&& true || false", "text"],
+  ["| cat && true || false", "text"],
+  ["&& cat |& true", "python"],
+  ["| cat", "python"],
+])("renders an interpreter heredoc with %s as %s", async (header, language) => {
+  const source = `python3 - <<PY ${header}\nprint(7)\nPY`;
+  const flow = await analyzeEmbedded("bash", source);
+  assert(flow);
+  const tree = buildFlowSourceTree(flow);
+  expect(findFirstEmbed(tree.segments)).toMatchObject({
+    content: { language, text: "print(7)" },
+  });
+  expect(reconstructSource(tree)).toBe(source);
+});
+
+it.each([
+  [" && ", " || true", false],
+  [" | ", " |& cat", false],
+  [" | ", " |& true && true", false],
+  [" | ", " | true || true && true", false],
+  [" | ", " || true", false],
+  [" && cat | ", " |& cat", true],
+  [" | cat && ", " |& cat", true],
+  [" && ", " | cat && true || false", false],
+  [" && ", " && cat |& cat", true],
+  [" && ", " | (false || true)", true],
+  ["; ", " || true", true],
+  ["\n", " |& cat", true],
+])(
+  "uses ordinary operator scope for a heredoc after %j with %j",
+  async (join, tail, keepsWrapper) => {
+    const wrapper = "bash -c 'python3 - <<PY\nprint(7)\nPY'";
+    const control = `${wrapper}${join}cat${tail}`;
+    const command = `${wrapper}${join}cat <<DOC${tail}\nouter\nDOC`;
+    for (const source of [control, command]) {
+      const flow = await analyzeEmbedded("bash", source);
+      assert(flow);
+      const tree = buildFlowSourceTree(flow);
+      const pieces = buildSourceRenderPieces(tree);
+      expect(
+        pieces
+          .filter((piece) => piece.kind === "rich")
+          .map((piece) => [piece.language, piece.sourceText]),
+      ).toEqual(keepsWrapper ? [["python", "print(7)"]] : []);
+      expect(
+        pieces
+          .map((piece) =>
+            piece.kind === "rich" ? piece.sourceText : piece.text,
+          )
+          .join(""),
+      ).toBe(source);
+    }
+  },
+);
+
+it.each([
+  [" | ", " |& cat"],
+  [" | ", " || true"],
+  [" && ", " || true"],
+])(
+  "suppresses both an earlier wrapper and an interpreter heredoc after %j with %j",
+  async (join, tail) => {
+    const command = `bash -c "python3 - <<INNER\nprint(1)\nINNER"${join}python3 - <<PY${tail}\nprint(2)\nPY`;
+    const flow = await analyzeEmbedded("bash", command);
+    assert(flow);
+    const tree = buildFlowSourceTree(flow);
+    expect(
+      tree.segments.flatMap((segment) =>
+        segment.kind === "embed"
+          ? [[segment.content.language, segment.content.text]]
+          : [],
+      ),
+    ).toEqual([["text", "print(2)"]]);
+    expect(reconstructSource(tree)).toBe(command);
+  },
+);
+
+it.each(["&", ";;"])("rejects %s inside a heredoc header", async (header) => {
+  const source = `python3 - <<PY ${header}\nprint(7)\nPY`;
+  await expect(loadParsedShellDocument(source)).resolves.toMatchObject({
+    ok: false,
+    issue: "error_node",
+  });
+});
+
 describe("sourceTree projection parser", () => {
   it.each([
     ["delimiter text inside an expansion", ":<<E\n$xE "],
@@ -62,8 +287,7 @@ describe("sourceTree projection parser", () => {
     ["before CRLF", ":<<E\n$x\nE\r\n"],
   ])("accepts a heredoc terminator %s", async (_label, source) => {
     const tree = await buildLoadedShellSourceTree(source);
-    expect(tree.ok).toBe(true);
-    if (tree.ok) expect(reconstructSource(tree.value)).toBe(source);
+    expect(reconstructSource(tree)).toBe(source);
   });
 
   it("rejects multiple heredocs on the same command line", async () => {
@@ -79,10 +303,8 @@ describe("sourceTree projection parser", () => {
     const source = Array(4_000).fill("true").join(" && ");
     const tree = await buildLoadedShellSourceTree(source);
 
-    expect(tree.ok).toBe(true);
-    if (!tree.ok) return;
-    expect(tree.value.text).toBe(source);
-    expect(reconstructSource(tree.value)).toBe(source);
+    expect(tree.text).toBe(source);
+    expect(reconstructSource(tree)).toBe(source);
   });
 
   it("reconstructs the full source of a long && chain with redirects", async () => {
@@ -92,9 +314,7 @@ describe("sourceTree projection parser", () => {
     ).join(" && ");
     const tree = await buildLoadedShellSourceTree(source);
 
-    expect(tree.ok).toBe(true);
-    if (!tree.ok) return;
-    expect(reconstructSource(tree.value)).toBe(source);
+    expect(reconstructSource(tree)).toBe(source);
   });
 
   it("preserves every Python embed and reconstructs a 4,000-command wrapper chain", async () => {
@@ -107,43 +327,42 @@ describe("sourceTree projection parser", () => {
       .join(" && ");
     const tree = await buildLoadedShellSourceTree(source);
 
-    expect(tree.ok).toBe(true);
-    if (!tree.ok) return;
-    const embeds = tree.value.segments.filter(
-      (segment) => segment.kind === "embed",
-    );
+    const embeds = tree.segments.filter((segment) => segment.kind === "embed");
     expect(
       embeds.map(({ content }) => [content.language, content.text]),
     ).toEqual(payloads.map((payload) => ["python", payload]));
-    expect(reconstructSource(tree.value)).toBe(source);
+    expect(reconstructSource(tree)).toBe(source);
   });
 
-  it("returns a typed child rejection for a 4,000-command broken Bash wrapper chain", async () => {
+  it("preserves 4,000 failed Bash payloads as leaves", async () => {
     const source = Array(4_000).fill("bash -c 'if'").join(" && ");
-    await expect(buildLoadedShellSourceTree(source)).resolves.toEqual({
-      ok: false,
-      code: "unsafe_shell_syntax",
-      reason: "shell parser rejected child: unsafe_shell_syntax",
-    });
+    const tree = await buildLoadedShellSourceTree(source);
+    const embeds = tree.segments.filter((segment) => segment.kind === "embed");
+    expect(embeds).toHaveLength(4_000);
+    expect(
+      embeds.every(
+        ({ content }) =>
+          content.language === "bash" &&
+          content.text === "if" &&
+          content.segments.length === 1 &&
+          content.segments[0]?.kind === "text",
+      ),
+    ).toBe(true);
+    expect(reconstructSource(tree)).toBe(source);
   });
 
   it("parses at least three nested shell wrapper levels", async () => {
     const command = 'zsh -lc "bash -lc \'sh -c \\"cat README.md\\"\'"';
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const level1 = findFirstEmbed(parsed.value.segments);
-    expect(level1).not.toBeNull();
-    if (!level1) return;
+    const level1 = findFirstEmbed(tree.segments);
+    assert(level1);
     const level2 = findFirstEmbed(level1.content.segments);
-    expect(level2).not.toBeNull();
-    if (!level2) return;
+    assert(level2);
     const level3 = findFirstEmbed(level2.content.segments);
-    expect(level3).not.toBeNull();
-    if (!level3) return;
+    assert(level3);
 
-    expect(parsed.value.language).toBe("bash");
+    expect(tree.language).toBe("bash");
     expect(level1.content.language).toBe("bash");
     expect(level2.content.language).toBe("bash");
     expect(level3.content.language).toBe("bash");
@@ -151,21 +370,18 @@ describe("sourceTree projection parser", () => {
     expect(level2.origin?.attributes?.ownsWholeCommand === true).toBe(true);
     expect(level3.origin?.attributes?.ownsWholeCommand === true).toBe(true);
     expect(level3.content.text).toBe("cat README.md");
-    expect(parsed.value.text).toBe(command);
+    expect(tree.text).toBe(command);
   });
 
   it("preserves raw escaped double-quote payload text and projects decoded quote spans", async () => {
     const command = 'zsh -lc "echo \\"CYDO_SKIP_LOAD_TASKS\\""';
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const wrapper = findFirstEmbed(parsed.value.segments);
-    expect(wrapper).not.toBeNull();
-    if (!wrapper || !wrapper.projection) return;
+    const wrapper = findFirstEmbed(tree.segments);
+    assert(wrapper?.projection);
 
-    expect(parsed.value.text).toBe(command);
-    expect(parsed.value.text).toContain('\\"CYDO_SKIP_LOAD_TASKS\\"');
+    expect(tree.text).toBe(command);
+    expect(tree.text).toContain('\\"CYDO_SKIP_LOAD_TASKS\\"');
     expect(wrapper.content.text).toBe('echo "CYDO_SKIP_LOAD_TASKS"');
     expect(Object.keys(wrapper.projection)).toEqual(["points"]);
     expect(wrapper.projection).not.toHaveProperty("span");
@@ -180,20 +396,17 @@ describe("sourceTree projection parser", () => {
     expect(parentStart).not.toBeNull();
     expect(parentEnd).not.toBeNull();
     if (parentStart === null || parentEnd === null) return;
-    expect(parsed.value.text.slice(parentStart, parentEnd)).toBe('\\"');
+    expect(tree.text.slice(parentStart, parentEnd)).toBe('\\"');
   });
 
   it("preserves raw single-quote close/escape/reopen text and projects apostrophe spans", async () => {
     const command = "zsh -lc 'printf '\\''hi'\\'''";
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const wrapper = findFirstEmbed(parsed.value.segments);
-    expect(wrapper).not.toBeNull();
-    if (!wrapper) return;
+    const wrapper = findFirstEmbed(tree.segments);
+    assert(wrapper);
 
-    expect(parsed.value.text).toContain("'\\''");
+    expect(tree.text).toContain("'\\''");
     expect(wrapper.content.text).toBe("printf 'hi'");
     expect(wrapper.content.text.includes("'")).toBe(true);
 
@@ -203,23 +416,19 @@ describe("sourceTree projection parser", () => {
 
     const project = prepareEmbedProjection(wrapper)!();
     expect(
-      parsed.value.text.slice(project(apostrophe)!, project(apostrophe + 1)!),
+      tree.text.slice(project(apostrophe)!, project(apostrophe + 1)!),
     ).toBe("'\\''");
   });
 
   it("parses mixed quoted wrapper payload words and preserves raw source with decoded heredoc body", async () => {
     const command =
       "zsh -lc \"cat <<'EOF'\nheredoc body with \\\"quotes\\\" and \"'$literal\nEOF'";
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const wrapperIdx = parsed.value.segments.findIndex(
-      (s) => s.kind === "embed",
-    );
+    const wrapperIdx = tree.segments.findIndex((s) => s.kind === "embed");
     expect(wrapperIdx).toBeGreaterThanOrEqual(0);
     if (wrapperIdx < 0) return;
-    const wrapper = parsed.value.segments[wrapperIdx];
+    const wrapper = tree.segments[wrapperIdx];
     expect(wrapper?.kind).toBe("embed");
     if (!wrapper || wrapper.kind !== "embed") return;
 
@@ -227,7 +436,7 @@ describe("sourceTree projection parser", () => {
     expect(wrapper.content.text).toBe(
       "cat <<'EOF'\nheredoc body with \"quotes\" and $literal\nEOF",
     );
-    expect(parsed.value.text).toContain('\\"quotes\\" and "\'$literal');
+    expect(tree.text).toContain('\\"quotes\\" and "\'$literal');
 
     const heredocIdx = wrapper.content.segments.findIndex(
       (segment) => segment.kind === "embed",
@@ -245,7 +454,7 @@ describe("sourceTree projection parser", () => {
     });
     expect(heredoc.projection).not.toHaveProperty("span");
 
-    const piece = buildSourceRenderPieces(parsed.value).find(
+    const piece = buildSourceRenderPieces(tree).find(
       (piece) =>
         piece.kind === "inline" && piece.highlightSource === heredoc.content,
     );
@@ -253,25 +462,19 @@ describe("sourceTree projection parser", () => {
   });
 
   it("accepts adjacent quoted wrapper fragments as one payload word", async () => {
-    const parsed = await buildLoadedShellSourceTree(
-      "zsh -lc 'cat README.md''x'",
-    );
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const wrapper = findFirstEmbed(parsed.value.segments);
+    const tree = await buildLoadedShellSourceTree("zsh -lc 'cat README.md''x'");
+    const wrapper = findFirstEmbed(tree.segments);
     expect(wrapper?.kind).toBe("embed");
     if (!wrapper) return;
     expect(wrapper.content.text).toBe("cat README.mdx");
   });
 
-  it("rejects wrapper payload fragments split by whitespace as extra argv", async () => {
-    const parsed = await buildLoadedShellSourceTree(
-      "zsh -lc 'cat README.md' 'x'",
-    );
-    expect(parsed.ok).toBe(false);
+  it("leaves wrapper payload fragments split by whitespace as shell text", async () => {
+    const source = "zsh -lc 'cat README.md' 'x'";
+    expectPlainShell(await buildLoadedShellSourceTree(source), source);
   });
 
-  it("rejects unsafe wrapper payload syntax", async () => {
+  it("leaves unsupported wrapper payload syntax as shell text", async () => {
     const bad = [
       'zsh -lc "cat $HOME/README.md"',
       'zsh -lc "cat `pwd`/README.md"',
@@ -279,22 +482,20 @@ describe("sourceTree projection parser", () => {
       'bash -lc "echo ok" x',
     ];
     for (const command of bad) {
-      const parsed = await buildLoadedShellSourceTree(command);
-      expect(parsed.ok).toBe(false);
+      const tree = await buildLoadedShellSourceTree(command);
+      expectPlainShell(tree, command);
     }
   });
 
   it("keeps supported outer suffixes outside normalized wrapper embeds", async () => {
     for (const suffix of [";README.md", "|README.md", ">README.md"]) {
       const command = `zsh -lc cat${suffix}`;
-      const parsed = await buildLoadedShellSourceTree(command);
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) continue;
-      const wrapper = findFirstEmbed(parsed.value.segments);
+      const tree = await buildLoadedShellSourceTree(command);
+      const wrapper = findFirstEmbed(tree.segments);
       expect(wrapper?.span).toEqual({ start: 8, end: 11 });
       expect(wrapper?.content.text).toBe("cat");
-      expect(parsed.value.text.slice(11)).toBe(suffix);
-      expect(parsed.value.text).toBe(command);
+      expect(tree.text.slice(11)).toBe(suffix);
+      expect(tree.text).toBe(command);
     }
   });
 
@@ -302,24 +503,20 @@ describe("sourceTree projection parser", () => {
     const directBashCommand = "bash <<'EOF'\ncat README.md\nEOF";
     const directBashParsed =
       await buildLoadedShellSourceTree(directBashCommand);
-    expect(directBashParsed.ok).toBe(true);
-    if (!directBashParsed.ok) return;
-    const directBashHeredoc = findFirstEmbed(directBashParsed.value.segments);
+    const directBashHeredoc = findFirstEmbed(directBashParsed.segments);
     expect(directBashHeredoc?.content.language).toBe("bash");
 
     const shellCommand =
       "cat > /tmp/a/script.sh <<'EOF'\nzsh -lc 'cat README.md'\nEOF";
     const shellParsed = await buildLoadedShellSourceTree(shellCommand);
-    expect(shellParsed.ok).toBe(true);
-    if (!shellParsed.ok) return;
-    const shellHeredoc = findFirstEmbed(shellParsed.value.segments);
+    const shellHeredoc = findFirstEmbed(shellParsed.segments);
     expect(shellHeredoc?.kind).toBe("embed");
     if (!shellHeredoc) return;
     expect(shellHeredoc.content.language).toBe("bash");
     expect(shellHeredoc.content.text).toBe("zsh -lc 'cat README.md'");
     expect(shellHeredoc.content.segments).toHaveLength(1);
     expect(shellHeredoc.content.segments[0]?.kind).toBe("text");
-    expect(shellParsed.value.text).toBe(shellCommand);
+    expect(shellParsed.text).toBe(shellCommand);
 
     const shellDocument = await loadParsedShellDocument(shellCommand);
     expect(shellDocument.ok).toBe(true);
@@ -328,30 +525,23 @@ describe("sourceTree projection parser", () => {
 
     const markdownCommand = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF";
     const markdownParsed = await buildLoadedShellSourceTree(markdownCommand);
-    expect(markdownParsed.ok).toBe(true);
-    if (!markdownParsed.ok) return;
-    const markdownHeredoc = findFirstEmbed(markdownParsed.value.segments);
+    const markdownHeredoc = findFirstEmbed(markdownParsed.segments);
     expect(markdownHeredoc?.content.language).toBe("markdown");
     expect(markdownHeredoc?.content.segments).toHaveLength(1);
     expect(markdownHeredoc?.content.segments[0]?.kind).toBe("text");
 
     const svgCommand = "cat > /tmp/a/output.svg <<'EOF'\n<svg></svg>\nEOF";
     const svgParsed = await buildLoadedShellSourceTree(svgCommand);
-    expect(svgParsed.ok).toBe(true);
-    if (!svgParsed.ok) return;
-    const svgHeredoc = findFirstEmbed(svgParsed.value.segments);
+    const svgHeredoc = findFirstEmbed(svgParsed.segments);
     expect(svgHeredoc?.content.language).toBe("xml");
     expect(svgHeredoc?.content.segments).toHaveLength(1);
     expect(svgHeredoc?.content.segments[0]?.kind).toBe("text");
   });
 
   it("returns null for malformed wrapper projections", async () => {
-    const parsed = await buildLoadedShellSourceTree("zsh -lc 'cat README.md'");
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const wrapper = findFirstEmbed(parsed.value.segments);
-    expect(wrapper).not.toBeNull();
-    if (!wrapper) return;
+    const tree = await buildLoadedShellSourceTree("zsh -lc 'cat README.md'");
+    const wrapper = findFirstEmbed(tree.segments);
+    assert(wrapper);
 
     const project = prepareEmbedProjection(wrapper)!();
     expect(project(wrapper.content.text.length + 1)).toBeNull();
@@ -372,101 +562,75 @@ describe("sourceTree projection parser", () => {
   });
 
   it("supports zero-length wrapper payload projections", async () => {
-    const parsed = await buildLoadedShellSourceTree('zsh -lc ""');
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree('zsh -lc ""');
 
-    const wrapper = findFirstEmbed(parsed.value.segments);
-    expect(wrapper).not.toBeNull();
-    if (!wrapper) return;
+    const wrapper = findFirstEmbed(tree.segments);
+    assert(wrapper);
     expect(wrapper.content.text).toBe("");
 
     expect(prepareEmbedProjection(wrapper)!()(0)).toBe(wrapper.span.start);
   });
 
   it("recognizes python -c double-quoted payload as python embed", async () => {
-    const parsed = await buildLoadedShellSourceTree('python -c "import json"');
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const tree = await buildLoadedShellSourceTree('python -c "import json"');
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.language).toBe("python");
     expect(embed.content.text).toBe("import json");
-    expect(parsed.value.language).toBe("bash");
+    expect(tree.language).toBe("bash");
   });
 
   it("recognizes python -c single-quoted payload as python embed", async () => {
-    const parsed = await buildLoadedShellSourceTree("python -c 'print(1)'");
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const tree = await buildLoadedShellSourceTree("python -c 'print(1)'");
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.language).toBe("python");
     expect(embed.content.text).toBe("print(1)");
   });
 
   it("recognizes node -e double-quoted payload as javascript embed", async () => {
-    const parsed = await buildLoadedShellSourceTree('node -e "console.log(1)"');
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const tree = await buildLoadedShellSourceTree('node -e "console.log(1)"');
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.language).toBe("javascript");
     expect(embed.content.text).toBe("console.log(1)");
   });
 
   it("recognizes ruby -e single-quoted payload as ruby embed", async () => {
-    const parsed = await buildLoadedShellSourceTree("ruby -e 'puts 42'");
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const tree = await buildLoadedShellSourceTree("ruby -e 'puts 42'");
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.language).toBe("ruby");
     expect(embed.content.text).toBe("puts 42");
   });
 
   it("recognizes python3 -c as python embed (basename alias)", async () => {
-    const parsed = await buildLoadedShellSourceTree('python3 -c "import sys"');
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const tree = await buildLoadedShellSourceTree('python3 -c "import sys"');
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.language).toBe("python");
     expect(embed.content.text).toBe("import sys");
   });
 
   it("does not recognize python script.py as a wrapper (no flag)", async () => {
-    const parsed = await buildLoadedShellSourceTree("python script.py");
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(findFirstEmbed(parsed.value.segments)).toBeNull();
-    expect(parsed.value.language).toBe("bash");
+    const tree = await buildLoadedShellSourceTree("python script.py");
+    expect(findFirstEmbed(tree.segments)).toBeNull();
+    expect(tree.language).toBe("bash");
   });
 
   it("does not recognize python -e as a wrapper (wrong flag for python)", async () => {
-    const parsed = await buildLoadedShellSourceTree("python -e 'whatever'");
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(findFirstEmbed(parsed.value.segments)).toBeNull();
+    const tree = await buildLoadedShellSourceTree("python -e 'whatever'");
+    expect(findFirstEmbed(tree.segments)).toBeNull();
   });
 
   it("does not recognize node -c as a wrapper (wrong flag for node)", async () => {
-    const parsed = await buildLoadedShellSourceTree("node -c something");
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(findFirstEmbed(parsed.value.segments)).toBeNull();
+    const tree = await buildLoadedShellSourceTree("node -c something");
+    expect(findFirstEmbed(tree.segments)).toBeNull();
   });
 
   it("does not recognize unsupported interpreter as a wrapper", async () => {
-    const parsed = await buildLoadedShellSourceTree('go run -e "..."');
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(findFirstEmbed(parsed.value.segments)).toBeNull();
+    const tree = await buildLoadedShellSourceTree('go run -e "..."');
+    expect(findFirstEmbed(tree.segments)).toBeNull();
   });
 
   it("accepts trailing I/O redirections after wrapper payload", async () => {
@@ -477,12 +641,9 @@ describe("sourceTree projection parser", () => {
       ['python -c "\nimport json\n" 2>&1', "python", "\nimport json\n"],
     ];
     for (const [command, language, payload] of cases) {
-      const parsed = await buildLoadedShellSourceTree(command);
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) continue;
-      const embed = findFirstEmbed(parsed.value.segments);
-      expect(embed).not.toBeNull();
-      if (!embed) continue;
+      const tree = await buildLoadedShellSourceTree(command);
+      const embed = findFirstEmbed(tree.segments);
+      assert(embed);
       expect(embed.content.language).toBe(language);
       expect(embed.content.text).toBe(payload);
     }
@@ -490,14 +651,11 @@ describe("sourceTree projection parser", () => {
 
   it("does not recurse into non-shell interpreter wrapper payloads", async () => {
     // python payload looks like a shell wrapper but must not be recursed into
-    const parsed = await buildLoadedShellSourceTree(
+    const tree = await buildLoadedShellSourceTree(
       "python -c 'bash -c \"echo hi\"'",
     );
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.language).toBe("python");
     // The child is a leaf — its segments should be a single text segment, not another embed
     expect(embed.content.segments).toHaveLength(1);
@@ -507,36 +665,32 @@ describe("sourceTree projection parser", () => {
   it("keeps the compound heredoc header and trailing pipeline parent-owned", async () => {
     const command =
       "cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF\ngit diff | cat";
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    expect(parsed.value.text).toBe(command);
-    expect(parsed.value.text.length).toBe(56);
-    expect(parsed.value.segments.map((segment) => segment.span)).toEqual([
+    expect(tree.text).toBe(command);
+    expect(tree.text.length).toBe(56);
+    expect(tree.segments.map((segment) => segment.span)).toEqual([
       { start: 0, end: 29 },
       { start: 29, end: 37 },
       { start: 37, end: 56 },
     ]);
-    const heredoc = findFirstEmbed(parsed.value.segments);
+    const heredoc = findFirstEmbed(tree.segments);
     expect(heredoc?.origin?.construct).toBe("heredoc-body");
     expect(heredoc?.content.language).toBe("python");
     expect(heredoc?.content.text).toBe("print(1)");
-    expect(parsed.value.text.slice(0, 29)).toContain("cd /tmp &&");
-    expect(parsed.value.text.slice(37)).toBe("\nEOF\ngit diff | cat");
+    expect(tree.text.slice(0, 29)).toContain("cd /tmp &&");
+    expect(tree.text.slice(37)).toBe("\nEOF\ngit diff | cat");
   });
 
   it("recognizes an env-prefixed heredoc by its effective interpreter", async () => {
     const command = "env FOO=1 python3 - <<EOF\nprint(1)\nEOF";
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const embed = findFirstEmbed(parsed.value.segments);
+    const embed = findFirstEmbed(tree.segments);
     expect(embed?.content.language).toBe("python");
     expect(embed?.content.text).toBe("print(1)");
-    expect(parsed.value.text).toBe(command);
-    expect(parsed.value.text.slice(0, embed?.span.start ?? 0)).toBe(
+    expect(tree.text).toBe(command);
+    expect(tree.text.slice(0, embed?.span.start ?? 0)).toBe(
       "env FOO=1 python3 - <<EOF\n",
     );
   });
@@ -560,17 +714,13 @@ describe("sourceTree projection parser", () => {
     ] as const;
 
     for (const [command, language, payload, prefix, suffix] of cases) {
-      const parsed = await buildLoadedShellSourceTree(command);
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) continue;
-      const embed = findFirstEmbed(parsed.value.segments);
+      const tree = await buildLoadedShellSourceTree(command);
+      const embed = findFirstEmbed(tree.segments);
       expect(embed?.content.language).toBe(language);
       expect(embed?.content.text).toBe(payload);
-      expect(parsed.value.text).toBe(command);
-      expect(parsed.value.text.slice(0, embed?.span.start ?? 0)).toBe(prefix);
-      expect(parsed.value.text.slice(embed?.span.end ?? command.length)).toBe(
-        suffix,
-      );
+      expect(tree.text).toBe(command);
+      expect(tree.text.slice(0, embed?.span.start ?? 0)).toBe(prefix);
+      expect(tree.text.slice(embed?.span.end ?? command.length)).toBe(suffix);
     }
   });
 
@@ -593,11 +743,9 @@ describe("sourceTree projection parser", () => {
       });
 
     for (const source of ["cat {fd} \\\n>out", "cat {fd} \\\r\n>out"]) {
-      const parsed = await buildLoadedShellSourceTree(source);
-      expect(parsed.ok, source).toBe(true);
-      if (!parsed.ok) continue;
-      expect(reconstructSource(parsed.value)).toBe(source);
-      expect(findFirstEmbed(parsed.value.segments)).toBeNull();
+      const tree = await buildLoadedShellSourceTree(source);
+      expect(reconstructSource(tree)).toBe(source);
+      expect(findFirstEmbed(tree.segments)).toBeNull();
     }
   });
 
@@ -758,11 +906,9 @@ describe("sourceTree projection parser", () => {
 
   it("selects sibling wrapper embeds and leaves their separators raw", async () => {
     const command = "python3 -c 'print(1)' && node -e 'console.log(2)'";
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const embeds = parsed.value.segments.filter(
+    const embeds = tree.segments.filter(
       (segment): segment is Extract<SourceSegment, { kind: "embed" }> =>
         segment.kind === "embed",
     );
@@ -771,10 +917,10 @@ describe("sourceTree projection parser", () => {
       "print(1)",
       "console.log(2)",
     ]);
-    expect(
-      parsed.value.text.slice(embeds[0]!.span.end, embeds[1]!.span.start),
-    ).toBe("' && node -e '");
-    expect(parsed.value.text).toBe(command);
+    expect(tree.text.slice(embeds[0]!.span.end, embeds[1]!.span.start)).toBe(
+      "' && node -e '",
+    );
+    expect(tree.text).toBe(command);
   });
 
   it("adapts recursive documents without flattening their local invocation IDs", async () => {
@@ -784,8 +930,7 @@ describe("sourceTree projection parser", () => {
     if (!result.ok) return;
 
     const rootInvocation = result.document.embeddedInvocations[0];
-    expect(rootInvocation).toBeDefined();
-    if (!rootInvocation || !rootInvocation.child) return;
+    assert(rootInvocation?.child);
     const childInvocation = rootInvocation.child.embeddedInvocations[0];
     expect(childInvocation).toBeDefined();
     if (!childInvocation) return;
@@ -793,13 +938,10 @@ describe("sourceTree projection parser", () => {
     expect(childInvocation.id).toBe(0);
 
     const tree = buildShellSourceTree(result.document);
-    expect(tree.ok).toBe(true);
-    if (!tree.ok) return;
-    expect(tree.value.text).toBe(command);
-    const outer = findFirstEmbed(tree.value.segments);
+    expect(tree.text).toBe(command);
+    const outer = findFirstEmbed(tree.segments);
     expect(outer?.content.text).toBe("python3 -c 'print(1)'");
-    expect(outer).not.toBeNull();
-    if (!outer) return;
+    assert(outer);
     expect(outer.origin?.attributes?.ownsWholeCommand === true).toBe(true);
     expect(
       outer.content.segments.some(
@@ -811,14 +953,11 @@ describe("sourceTree projection parser", () => {
 
   it("preserves BMP and astral characters through wrapper projections", async () => {
     const command = 'python3 -c "print(中, \\"😀\\")"';
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const tree = await buildLoadedShellSourceTree(command);
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.text).toBe('print(中, "😀")');
-    expect(parsed.value.text).toBe(command);
+    expect(tree.text).toBe(command);
     const emoji = embed.content.text.indexOf("😀");
     const project = prepareEmbedProjection(embed)!();
     expect([project(emoji), project(emoji + "😀".length)]).toEqual([
@@ -829,15 +968,12 @@ describe("sourceTree projection parser", () => {
 
   it("preserves CRLF offsets through wrapper projections", async () => {
     const command = 'python3 -c "print(1)\r\n"';
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const tree = await buildLoadedShellSourceTree(command);
 
-    const embed = findFirstEmbed(parsed.value.segments);
-    expect(embed).not.toBeNull();
-    if (!embed) return;
+    const embed = findFirstEmbed(tree.segments);
+    assert(embed);
     expect(embed.content.text).toBe("print(1)\r\n");
-    expect(parsed.value.text).toBe(command);
+    expect(tree.text).toBe(command);
 
     const project = prepareEmbedProjection(embed)!();
     expect([project(0), project(embed.content.text.length)]).toEqual([
@@ -854,12 +990,9 @@ describe("sourceTree projection parser", () => {
       "zsh -lc \"bash -lc 'cat README.md'\"",
     ];
     for (const command of positive) {
-      const parsed = await buildLoadedShellSourceTree(command);
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) continue;
-      const wrapper = findFirstEmbed(parsed.value.segments);
-      expect(wrapper).not.toBeNull();
-      if (!wrapper) continue;
+      const tree = await buildLoadedShellSourceTree(command);
+      const wrapper = findFirstEmbed(tree.segments);
+      assert(wrapper);
       expect(isShellCommandWrapperEmbed(wrapper)).toBe(true);
       expect(wrapper.origin?.attributes?.ownsWholeCommand === true).toBe(true);
       expect(wrapper.origin?.attributes?.ownsWholeCommand).toBe(true);
@@ -877,18 +1010,15 @@ describe("sourceTree projection parser", () => {
       ">prefix zsh -lc 'cat README.md'",
     ];
     for (const command of negative) {
-      const parsed = await buildLoadedShellSourceTree(command);
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) continue;
-      const wrapper = parsed.value.segments.find(
+      const tree = await buildLoadedShellSourceTree(command);
+      const wrapper = tree.segments.find(
         (segment): segment is Extract<SourceSegment, { kind: "embed" }> =>
           segment.kind === "embed" && isShellCommandWrapperEmbed(segment),
       );
-      expect(wrapper).not.toBeNull();
-      if (!wrapper) continue;
+      assert(wrapper);
       expect(wrapper.origin?.attributes?.ownsWholeCommand === true).toBe(false);
       expect(wrapper.origin?.attributes?.ownsWholeCommand).toBe(false);
-      expect(parsed.value.text).toBe(command);
+      expect(tree.text).toBe(command);
     }
   });
 
@@ -913,28 +1043,20 @@ describe("sourceTree projection parser", () => {
       });
       expect(ownsWholeCommand(loaded.document, invocation)).toBe(false);
 
-      const expected = {
-        ok: false,
-        code,
-        reason: `shell parser rejected child: ${code}`,
-      };
-      expect(buildShellSourceTree(loaded.document), source).toEqual(expected);
-      await expect(buildLoadedShellSourceTree(source), source).resolves.toEqual(
-        expected,
-      );
+      const tree = buildShellSourceTree(loaded.document);
+      expectBashLeaf(tree, invocation.payload.text);
+      expect(reconstructSource(tree)).toBe(source);
     },
   );
 
-  it("propagates a failed recursive Bash adapter without sibling leakage", async () => {
+  it("keeps a parsed Bash child with a dynamic wrapper and preserves its sibling", async () => {
     const command = "bash -c 'zsh -lc \"cat $HOME/README.md\"'";
     const siblingCommand = `${command} && python3 -c 'print(1)'`;
     for (const source of [command, siblingCommand]) {
       const loaded = await loadParsedShellDocument(source);
-      expect(loaded.ok).toBe(true);
-      if (!loaded.ok) continue;
+      assert(loaded.ok);
       const invocation = loaded.document.embeddedInvocations[0];
-      expect(invocation?.child).not.toBeNull();
-      if (!invocation?.child) continue;
+      assert(invocation?.child);
       expect(
         invocation.child.diagnostics.some(
           (diagnostic) =>
@@ -943,15 +1065,20 @@ describe("sourceTree projection parser", () => {
         ),
       ).toBe(true);
 
-      const adapted = buildShellSourceTree(loaded.document);
-      const parsed = await buildLoadedShellSourceTree(source);
-      expect(adapted).toEqual(parsed);
-      expect(adapted).toEqual({
-        ok: false,
-        code: "unsafe_shell_syntax",
-        reason: "shell parser rejected unsupported_wrapper",
-      });
-      expect(adapted).not.toHaveProperty("value");
+      const flow = await analyzeEmbedded("bash", source);
+      assert(flow);
+      for (const tree of [
+        buildShellSourceTree(loaded.document),
+        buildFlowSourceTree(flow),
+      ]) {
+        expectBashLeaf(tree, 'zsh -lc "cat $HOME/README.md"');
+        expect(
+          tree.segments.flatMap((segment) =>
+            segment.kind === "embed" ? [segment.content.language] : [],
+          ),
+        ).toEqual(source === command ? ["bash"] : ["bash", "python"]);
+        expect(reconstructSource(tree)).toBe(source);
+      }
     }
   });
 
@@ -965,21 +1092,13 @@ describe("sourceTree projection parser", () => {
     ["while pipeline", "while true; do echo x; done | cat <<EOF\nbody\nEOF"],
     ["subshell pipeline", "(echo x) | cat <<EOF\nbody\nEOF"],
   ] as const)(
-    "returns the unsupported-construct fallback after a leading opaque %s",
+    "keeps the heredoc as plain text after a leading opaque %s",
     async (_label, source) => {
-      const loaded = await loadParsedShellDocument(source);
-      expect(loaded.ok, source).toBe(true);
-      if (!loaded.ok) return;
-      const expected = {
-        ok: false,
-        code: "unsafe_shell_syntax",
-        reason: "shell parser rejected unsupported_construct",
-      };
-
-      expect(buildShellSourceTree(loaded.document), source).toEqual(expected);
-      await expect(buildLoadedShellSourceTree(source), source).resolves.toEqual(
-        expected,
-      );
+      const tree = await buildLoadedShellSourceTree(source);
+      expect(findFirstEmbed(tree.segments)).toMatchObject({
+        content: { language: "text", text: "body" },
+      });
+      expect(reconstructSource(tree)).toBe(source);
     },
   );
 
@@ -1174,17 +1293,16 @@ describe("sourceTree projection parser", () => {
     ).toThrow("parsed shell document invariant: heredoc redirect id");
   });
 
-  it("validates corrupted diagnostics before SourceTree fallback selection", async () => {
+  it("validates redirect ownership even when env is unsupported", async () => {
     const loaded = await loadParsedShellDocument(
       "env -i cat README.md >/tmp/output.log",
     );
     expect(loaded.ok).toBe(true);
     if (!loaded.ok) return;
-    expect(buildShellSourceTree(loaded.document)).toEqual({
-      ok: false,
-      code: "unsafe_shell_syntax",
-      reason: "shell parser rejected unsupported_env",
-    });
+    expectPlainShell(
+      buildShellSourceTree(loaded.document),
+      loaded.document.source,
+    );
     const redirect = loaded.document.redirects[0];
     if (redirect === undefined) throw new Error("test redirect missing");
     expect(() =>
@@ -1356,20 +1474,16 @@ describe("sourceTree projection parser", () => {
     ] as const;
     for (const [owner, redirects, language] of cases) {
       const source = `${owner} ${redirects} <<EOF\n${body}\nEOF`;
-      const parsed = await buildLoadedShellSourceTree(source);
-      expect(parsed.ok).toBe(true);
-      if (!parsed.ok) continue;
-      const embed = findFirstEmbed(parsed.value.segments);
+      const tree = await buildLoadedShellSourceTree(source);
+      const embed = findFirstEmbed(tree.segments);
       expect(embed?.content.language, `${owner} ${redirects}`).toBe(language);
       expect(embed?.content.text).toBe(body);
-      expect(parsed.value.text).toBe(source);
-      expect(reconstructSource(parsed.value)).toBe(source);
+      expect(tree.text).toBe(source);
+      expect(reconstructSource(tree)).toBe(source);
     }
     const dynamicOwner = `"$CAT" >/tmp/output.py <<EOF\n${body}\nEOF`;
     const dynamicParsed = await buildLoadedShellSourceTree(dynamicOwner);
-    expect(dynamicParsed.ok).toBe(true);
-    if (!dynamicParsed.ok) return;
-    expect(findFirstEmbed(dynamicParsed.value.segments)?.content.language).toBe(
+    expect(findFirstEmbed(dynamicParsed.segments)?.content.language).toBe(
       "text",
     );
   });
@@ -1385,13 +1499,11 @@ describe("sourceTree projection parser", () => {
     ] as const;
 
     for (const [source, language] of cases) {
-      const parsed = await buildLoadedShellSourceTree(source);
-      expect(parsed.ok, source).toBe(true);
-      if (!parsed.ok) continue;
-      const embed = findFirstEmbed(parsed.value.segments);
+      const tree = await buildLoadedShellSourceTree(source);
+      const embed = findFirstEmbed(tree.segments);
       expect(embed?.content.language, source).toBe(language);
       expect(embed?.content.text, source).toBe(body);
-      expect(reconstructSource(parsed.value), source).toBe(source);
+      expect(reconstructSource(tree), source).toBe(source);
     }
 
     await expect(
@@ -1791,15 +1903,13 @@ describe("sourceTree projection parser", () => {
 
   it("keeps sibling redirects out of a heredoc owner's language policy", async () => {
     const command = "echo before >/tmp/other.py; cat <<EOF\nprint(1)\nEOF";
-    const parsed = await buildLoadedShellSourceTree(command);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    const embed = findFirstEmbed(parsed.value.segments);
+    const tree = await buildLoadedShellSourceTree(command);
+    const embed = findFirstEmbed(tree.segments);
     expect(embed?.content.language).toBe("text");
-    expect(parsed.value.text).toBe(command);
+    expect(tree.text).toBe(command);
   });
 
-  it("keeps adjacent fd-zero output redirects on the typed raw path", async () => {
+  it("rejects adjacent fd-zero output redirects and keeps failed Bash children as leaves", async () => {
     for (const source of [
       "cat 0>/tmp/output.py <<EOF\nprint(1)\nEOF",
       "cat 01>/tmp/output.py <<EOF\nprint(1)\nEOF",
@@ -1825,11 +1935,9 @@ describe("sourceTree projection parser", () => {
     expect(wrapped.document.diagnostics).toMatchObject([
       { kind: "child_parse_failed", reason: "unsafe_shell_syntax" },
     ]);
-    expect(buildShellSourceTree(wrapped.document)).toEqual({
-      ok: false,
-      code: "unsafe_shell_syntax",
-      reason: "shell parser rejected child: unsafe_shell_syntax",
-    });
+    const tree = buildShellSourceTree(wrapped.document);
+    expectBashLeaf(tree, "cat >a 0>/tmp/output.py");
+    expect(reconstructSource(tree)).toBe(wrapped.document.source);
   });
 
   it("rejects adjacent numeric descriptors across line continuations", async () => {
@@ -1853,12 +1961,10 @@ describe("sourceTree projection parser", () => {
 
   it("keeps a whitespace boundary before a continuation numeric argument", async () => {
     for (const source of ["cat >a 0 \\\n>out", "cat >a 0 \\\r\n>out"]) {
-      const parsed = await buildLoadedShellSourceTree(source);
-      expect(parsed.ok, source).toBe(true);
-      if (!parsed.ok) continue;
-      expect(parsed.value.text).toBe(source);
-      expect(reconstructSource(parsed.value)).toBe(source);
-      expect(findFirstEmbed(parsed.value.segments)).toBeNull();
+      const tree = await buildLoadedShellSourceTree(source);
+      expect(tree.text).toBe(source);
+      expect(reconstructSource(tree)).toBe(source);
+      expect(findFirstEmbed(tree.segments)).toBeNull();
     }
   });
 
@@ -1934,9 +2040,7 @@ describe("heredoc routing", () => {
     ["tee-heredoc-on-stderr", "tee note.md <in >/dev/null 2<<'EOF'", "text"],
   ])("routes %s using its sinks", async (_label, header, language) => {
     const tree = await buildLoadedShellSourceTree(header + body);
-    expect(tree).toMatchObject({ ok: true });
-    if (!tree.ok) throw new Error(tree.reason);
-    const embed = findFirstEmbed(tree.value.segments);
+    const embed = findFirstEmbed(tree.segments);
     expect(embed?.content.language).toBe(language);
     expect(embed?.presentation?.kind).toBe(
       language === "text" || language === "bash" ? undefined : "rich",
@@ -1959,8 +2063,7 @@ describe("heredoc routing", () => {
       },
     ]);
     const tree = buildShellSourceTree(parsed.document);
-    if (!tree.ok) throw new Error(tree.reason);
-    expect(findFirstEmbed(tree.value.segments)).toMatchObject({
+    expect(findFirstEmbed(tree.segments)).toMatchObject({
       content: { language: "markdown" },
       presentation: { kind: "rich" },
     });
@@ -1970,24 +2073,27 @@ describe("heredoc routing", () => {
     const tree = await buildLoadedShellSourceTree(
       "python3 - <<PY > out.json\nprint(1)\nPY",
     );
-    expect(tree).toMatchObject({ ok: true });
-    if (!tree.ok) throw new Error(tree.reason);
-    expect(findFirstEmbed(tree.value.segments)).toMatchObject({
+    expect(findFirstEmbed(tree.segments)).toMatchObject({
       content: { language: "python", text: "print(1)" },
       presentation: { kind: "rich" },
     });
   });
 
   it.each([
-    ["cat-late-file-operand", "cat >note.md <<'EOF' a"],
-    ["tee-late-operand", "tee >/dev/null <<'EOF' note.md"],
-  ])("rejects the unsupported header in %s", async (_label, header) => {
-    expect(await buildLoadedShellSourceTree(header + body)).toMatchObject({
-      ok: false,
-      code: "invalid_heredoc",
-      reason: "shell parser rejected heredoc header",
-    });
-  });
+    ["cat-late-file-operand", "cat >note.md <<'EOF' a", "text", undefined],
+    ["tee-late-operand", "tee >/dev/null <<'EOF' note.md", "markdown", "rich"],
+  ])(
+    "uses the late heredoc operand in %s",
+    async (_label, header, language, presentation) => {
+      const source = header + body;
+      const tree = await buildLoadedShellSourceTree(source);
+      const embed = findFirstEmbed(tree.segments);
+      assert(embed);
+      expect(embed.content.language).toBe(language);
+      expect(embed.presentation?.kind).toBe(presentation);
+      expect(reconstructSource(tree)).toBe(source);
+    },
+  );
 
   it.each([
     ["cat-fd0-replaced", "cat >note.md <<'EOF' 0>out"],
@@ -2014,9 +2120,7 @@ describe("heredoc routing", () => {
     async (_label, joiner, writer, heredoc) => {
       const command = `/run/current-system/sw/bin/zsh -lc "mkdir -p 21420${joiner}${writer} <<'EOF'${heredoc}"`;
       const tree = await buildLoadedShellSourceTree(command);
-      expect(tree).toMatchObject({ ok: true });
-      if (!tree.ok) throw new Error(tree.reason);
-      const wrapper = findFirstEmbed(tree.value.segments);
+      const wrapper = findFirstEmbed(tree.segments);
       expect(wrapper?.content.language).toBe("bash");
       expect(findFirstEmbed(wrapper!.content.segments)).toMatchObject({
         content: {
