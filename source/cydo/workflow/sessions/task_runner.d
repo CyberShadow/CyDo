@@ -1354,8 +1354,9 @@ public:
 				return;
 			}
 
+			auto execFailure = session.execFailure;
 			auto startupFailure = session.startupFailure;
-			bool failedStartup = startupFailure.length > 0
+			bool failedStartup = (!execFailure.isNull || startupFailure.length > 0)
 				&& current.killPromise is null
 				&& current.processQueue.goalState == ProcessState.Alive
 				&& !current.wasKilledByUser;
@@ -1459,8 +1460,12 @@ public:
 
 			if (failedStartup)
 			{
-				finalizeLaunchFailure(tid, startupFailure,
-					"Agent startup failed", startupFailure);
+				if (!execFailure.isNull)
+					finalizeLaunchFailure(tid, execFailureMessage(execFailure.get),
+						"Failed to resume session", buildExecFailureBody(tid, execFailure.get));
+				else
+					finalizeLaunchFailure(tid, startupFailure,
+						"Agent startup failed", startupFailure);
 				host_.unsubscribeTaskHistorySubscribers(tid);
 				if (!reloadEmitted)
 					host_.emitTaskReload(tid);
@@ -1889,6 +1894,84 @@ private:
 	{
 		return "Failed to resume session.\n\n```\n"
 			~ e.classinfo.name ~ ": " ~ e.msg ~ "\n```";
+	}
+
+	private static string execFailureMessage(ExecFailure failure)
+	{
+		return "Failed to execute `" ~ failure.executable ~ "`: "
+			~ execErrorDescription(failure.errorNumber);
+	}
+
+	private static string execErrorDescription(int errorNumber)
+	{
+		import core.stdc.string : strerror;
+		import std.string : fromStringz;
+
+		return strerror(errorNumber).fromStringz.idup;
+	}
+
+	private string buildExecFailureBody(int tid, ExecFailure failure)
+	{
+		import core.stdc.errno : ENOENT;
+		import std.algorithm : canFind;
+		import std.string : toUpper;
+
+		auto td = requireTask(tid, "Task must exist while rendering launch failure");
+		auto ta = host_.tryAgentForTask(tid);
+		auto driverName = ta is null ? td.agentName : to!string(ta.driver);
+		auto binEnvVar = "CYDO_" ~ driverName.toUpper ~ "_BIN";
+		auto pathAdvice = " the `" ~ binEnvVar
+			~ "` environment variable to its absolute path, then click **Resume** again.";
+
+		if (failure.errorNumber != ENOENT)
+			return "The **`" ~ td.agentName ~ "`** CLI (`" ~ failure.executable
+				~ "`) could not be executed: " ~ execErrorDescription(failure.errorNumber)
+				~ " (`" ~ execErrnoName(failure.errorNumber) ~ "`).\n\n"
+				~ "Set" ~ pathAdvice;
+
+		string installHint = "the appropriate package for your agent";
+		if (ta !is null)
+			final switch (ta.driver)
+			{
+			case AgentDriver.claude:
+				installHint = "`npm install -g @anthropic-ai/claude-code`";
+				break;
+			case AgentDriver.codex:
+				installHint = "`npm install -g @openai/codex`";
+				break;
+			case AgentDriver.copilot:
+				break;
+			}
+		auto location = failure.executable.canFind('/') ? "" : " on `PATH`";
+		return "The **`" ~ failure.executable ~ "`** CLI was not found" ~ location ~ ".\n\n"
+			~ "Install it (e.g. via " ~ installHint ~ ") or set" ~ pathAdvice;
+	}
+}
+
+private string execErrnoName(int errorNumber)
+{
+	import core.stdc.errno;
+
+	switch (errorNumber)
+	{
+		case E2BIG: return "E2BIG";
+		case EACCES: return "EACCES";
+		case EFAULT: return "EFAULT";
+		case EINVAL: return "EINVAL";
+		case EIO: return "EIO";
+		case EISDIR: return "EISDIR";
+		version (linux) case ELIBBAD: return "ELIBBAD";
+		case ELOOP: return "ELOOP";
+		case EMFILE: return "EMFILE";
+		case ENAMETOOLONG: return "ENAMETOOLONG";
+		case ENFILE: return "ENFILE";
+		case ENOENT: return "ENOENT";
+		case ENOEXEC: return "ENOEXEC";
+		case ENOMEM: return "ENOMEM";
+		case ENOTDIR: return "ENOTDIR";
+		case EPERM: return "EPERM";
+		case ETXTBSY: return "ETXTBSY";
+		default: return "errno " ~ errorNumber.to!string;
 	}
 }
 
@@ -4699,10 +4782,16 @@ version (unittest) private final class DeferredExitTestAgent : ClaudeCodeAgent
 }
 
 version (unittest) private void testStartupFailureAtExit(string resumeId, TaskStatus initialStatus,
-	bool failDuringCreate = false, bool missingCredential = false)
+	bool failDuringCreate = false, bool missingCredential = false,
+	Nullable!ExecFailure execFailureAtExit = Nullable!ExecFailure.init,
+	string startupFailure = "The CyDo MCP server failed to connect.",
+	bool stoppedByUser = false, string expectedExecMessage = null)
 {
+	import core.stdc.errno : ENOENT;
+	import core.stdc.string : strerror;
 	import std.algorithm : canFind, startsWith;
 	import std.file : rmdirRecurse;
+	import std.string : fromStringz;
 	import std.uuid : randomUUID;
 
 	import ae.utils.statequeue : StateQueue;
@@ -4733,7 +4822,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		sandbox.env["ANTHROPIC_API_KEY"] = `{{ read_file("` ~ credentialPath ~ `") }}`;
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		sandbox, "", fixture.workspaceRoot);
-	string failure = "The CyDo MCP server failed to connect.";
+	string failure = startupFailure;
+	bool genericExit = stoppedByUser || (execFailureAtExit.isNull && startupFailure.length == 0);
 	scope (exit) runner.cleanupTaskLaunch(task);
 
 	auto agent = new DeferredExitTestAgent;
@@ -4752,8 +4842,9 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	);
 	TaskStatus[] terminalOutcomes;
 	string[] liveDiagnostics;
-	task.history.reset(Watermark.init);
-	auto generation = task.history.generation;
+	int startupHistoryResets;
+	int historyUnsubscriptions;
+	task.history.reset(Watermark.none());
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: runner.host_.getTask,
 		makeTaskDiagnosticEventJson: (string subject, string body) =>
@@ -4777,16 +4868,20 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		failPendingPermissionPromptOnExit = (int tid) {};
 		cancelExitBackgroundWork = (int tid) {};
 		resetHistoryWatermarkOnly = (int tid) {
-			task.history.reset(Watermark.init);
+			startupHistoryResets++;
+			task.history.reset(Watermark.none());
 			return false;
 		};
-		resetHistoryWatermarkAfterExit = resetHistoryWatermarkOnly;
+		resetHistoryWatermarkAfterExit = (int tid) {
+			task.history.reset(Watermark.none());
+			return false;
+		};
 		persistResultText = (int tid, string result) { publications ~= "result:" ~ result; };
 		transitionTask = &lifecycle.transitionTask;
 		transitionTaskFrom = &lifecycle.transitionTask;
 		appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
 		broadcastAppendedTaskEvent = (int tid, string event) { liveDiagnostics ~= event; };
-		unsubscribeTaskHistorySubscribers = (int tid) {};
+		unsubscribeTaskHistorySubscribers = (int tid) { historyUnsubscriptions++; };
 		recordChildTerminal = (int tid) {
 			terminalOutcomes ~= task.status;
 			return true;
@@ -4822,11 +4917,22 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			? TaskStatus.active : initialStatus));
 		publications.length = 0;
 		auto session = agent.sessions[0];
-		session.failureAtExit = failure;
+		session.failureAtExit = startupFailure;
+		session.execFailureAtExit = execFailureAtExit;
+		task.wasKilledByUser = stoppedByUser;
+		task.history.reset(Watermark.atBytes(42));
+		auto generation = task.history.generation;
 		session.closeStdin();
-		session.exit(1);
+		session.exit(execFailureAtExit.isNull && startupFailure.length > 0 ? 1 : 127);
 		drainNextTicks();
 		assert(task.history.generation > generation);
+		assert(task.history.watermark == Watermark.none());
+		assert(startupHistoryResets == (genericExit ? 0 : 1));
+		assert(historyUnsubscriptions == (genericExit ? 0 : 1));
+		if (genericExit)
+			failure = "Process exited unexpectedly";
+		else if (!execFailureAtExit.isNull)
+			failure = expectedExecMessage;
 	}
 
 	assert(task.status == TaskStatus.failed);
@@ -4837,6 +4943,12 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure;
 	assert(publications == expectedPublications);
 	assert(terminalOutcomes == [TaskStatus.failed]);
+	if (genericExit)
+	{
+		assert(liveDiagnostics.length == 0);
+		assert(task.history.length == 0);
+		return;
+	}
 	assert(liveDiagnostics.length == 1);
 	assert(task.history.length == 1);
 	auto replayEvent = extractEventFromEnvelope(cast(string) task.history[0].toGC());
@@ -4855,6 +4967,25 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	{
 		assert(diagnostic.subject == "Failed to resume session");
 		assert(diagnostic.body.canFind(failure));
+		assert(!diagnostic.body.canFind("npm install"));
+	}
+	else if (!execFailureAtExit.isNull)
+	{
+		auto execFailure = execFailureAtExit.get;
+		assert(diagnostic.subject == "Failed to resume session");
+		assert(diagnostic.body.canFind("`" ~ execFailure.executable ~ "`"));
+		assert(diagnostic.body.canFind("CYDO_CLAUDE_BIN"));
+		if (execFailure.errorNumber == ENOENT)
+		{
+			assert(diagnostic.body.canFind("npm install -g @anthropic-ai/claude-code"));
+			assert(diagnostic.body.canFind("on `PATH`") == !execFailure.executable.canFind('/'));
+		}
+		else
+		{
+			assert(diagnostic.body.canFind(strerror(execFailure.errorNumber).fromStringz));
+			assert(diagnostic.body.canFind("`EACCES`"));
+			assert(!diagnostic.body.canFind("npm install"));
+		}
 	}
 	else
 		assert(diagnostic.subject == "Agent startup failed" && diagnostic.body == failure);
@@ -4872,6 +5003,68 @@ unittest
 	foreach (status; [TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
 		TaskStatus.completed, TaskStatus.failed])
 		testStartupFailureAtExit("existing-session", status);
+}
+
+@("Runner suggests installing a missing CLI on fresh launch and resume")
+unittest
+{
+	import core.stdc.errno : ENOENT;
+
+	auto failure = Nullable!ExecFailure(ExecFailure("custom-claude", ENOENT));
+	enum expected = "Failed to execute `custom-claude`: No such file or directory";
+	testStartupFailureAtExit(null, TaskStatus.pending,
+		execFailureAtExit: failure, startupFailure: null, expectedExecMessage: expected);
+	foreach (status; [TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
+		TaskStatus.completed, TaskStatus.failed])
+		testStartupFailureAtExit("existing-session", status,
+			execFailureAtExit: failure, startupFailure: null, expectedExecMessage: expected);
+}
+
+@("Runner prioritizes an absolute missing CLI over a concurrent readiness failure")
+unittest
+{
+	import core.stdc.errno : ENOENT;
+
+	testStartupFailureAtExit("existing-session", TaskStatus.active,
+		execFailureAtExit: Nullable!ExecFailure(ExecFailure("/missing/custom-claude", ENOENT)),
+		startupFailure: "App server did not become ready.",
+		expectedExecMessage: "Failed to execute `/missing/custom-claude`: No such file or directory");
+}
+
+@("Runner reports permission denied without an install hint")
+unittest
+{
+	import core.stdc.errno : EACCES;
+
+	testStartupFailureAtExit(null, TaskStatus.pending,
+		execFailureAtExit: Nullable!ExecFailure(ExecFailure("/opt/custom-claude", EACCES)),
+		startupFailure: null,
+		expectedExecMessage: "Failed to execute `/opt/custom-claude`: Permission denied");
+}
+
+@("Runner treats exit 127 without a startup failure as a generic process exit")
+unittest
+{
+	testStartupFailureAtExit(null, TaskStatus.pending, startupFailure: null);
+}
+
+@("Runner suppresses the install hint when the user stops a failing launch")
+unittest
+{
+	import core.stdc.errno : ENOENT;
+
+	testStartupFailureAtExit(null, TaskStatus.pending,
+		execFailureAtExit: Nullable!ExecFailure(ExecFailure("custom-claude", ENOENT)),
+		startupFailure: null, stoppedByUser: true);
+}
+
+@("Exec errno names render a mapped errno and a numeric fallback")
+unittest
+{
+	import core.stdc.errno : EACCES;
+
+	assert(execErrnoName(EACCES) == "EACCES");
+	assert(execErrnoName(12345) == "errno 12345");
 }
 
 @("Runner reports a missing sandbox credential as a launch failure")
