@@ -1942,16 +1942,14 @@ unittest
 string substituteVars(string text, string[string] vars)
 {
 	import djinja.ast.node : IdentNode;
-	import djinja.djinja : loadData, JinjaConfig;
 	import djinja.render : Render;
 	import uninode.serialization : serialize = serializeToUniNode;
 
-	import cydo.foundation.text.template_functions : registerTemplateFunctions;
+	import cydo.foundation.text.template_functions : loadTemplate, registerTemplateFunctions;
 
-	enum JinjaConfig conf = { cmntOpInline: "$$", stmtOpInline: "$$$" };
 	class StrictRenderer : Render
 	{
-		this() { super(loadData!conf(text)); }
+		this() { super(loadTemplate(text)); }
 
 		override void visit(IdentNode node)
 		{
@@ -1964,6 +1962,13 @@ string substituteVars(string text, string[string] vars)
 	auto renderer = new StrictRenderer;
 	registerTemplateFunctions(renderer);
 	return renderer.render(serialize(vars));
+}
+
+unittest // Line prefixes are literal in task templates.
+{
+	assert(substituteVars("# {{ value }} #\n## text ##\n$$ text $$\n$$$ text $$$",
+		["value": "rendered"])
+		== "# rendered #\n## text ##\n$$ text $$\n$$$ text $$$");
 }
 
 unittest

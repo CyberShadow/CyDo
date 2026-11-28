@@ -305,7 +305,7 @@ struct CydoConfig
 
 private void validateSandbox(const ref SandboxConfig sandbox, string source)
 {
-	import djinja.djinja : loadData;
+	import cydo.foundation.text.template_functions : loadTemplate;
 	import std.algorithm : canFind;
 
 	sandbox.memory.validate(source ~ ".memory");
@@ -320,7 +320,7 @@ private void validateSandbox(const ref SandboxConfig sandbox, string source)
 	}
 
 	try
-		loadData(value);
+		loadTemplate(value);
 	catch (Exception e)
 		throw new Exception(source ~ ": unsandboxed_command_execution: " ~ e.msg, e);
 }

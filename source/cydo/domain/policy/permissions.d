@@ -132,11 +132,11 @@ string evaluatePermissionPolicy(string policy, bool autoMode, string toolName,
 	// Evaluate as Djinja template expression
 	try
 	{
-		import djinja.djinja : loadData;
+		import cydo.foundation.text.template_functions : loadTemplate;
 		import djinja.render : Render;
 		import std.string : strip;
 
-		auto renderer = new Render(loadData(policy));
+		auto renderer = new Render(loadTemplate(policy));
 
 		UniNode[string] ctx;
 		ctx["tool_name"] = UniNode(toolName);
@@ -185,4 +185,15 @@ unittest
 	assert(evaluatePermissionPolicy(rejectDangerous, false, "Bash", `{}`, false, true) == "allow");
 	enum askUnattended = `{{ "ask" if dangerous else "allow" }}`;
 	assert(evaluatePermissionPolicy(askUnattended, false, "Bash", `{}`, true, false) == "ask");
+}
+
+unittest // Line prefixes are literal in permission templates.
+{
+	// The filter compares the literal text before returning a policy decision.
+	enum policy = "{% macro literal_decision(text) %}"
+		~ `{% endmacro return "allow" if text == "\n# text #\n## text ##\n$$ text $$\n$$$ text $$$" else "deny" %}`
+		~ "{% filter literal_decision %}\n"
+		~ "# text #\n## text ##\n$$ text $$\n$$$ text $$$"
+		~ "{% endfilter %}";
+	assert(evaluatePermissionPolicy(policy, false, "Bash", `{}`, false, true) == "allow");
 }

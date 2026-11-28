@@ -7,7 +7,7 @@ enum string defaultUnsandboxedCommandExecutionExpr = `{{ "ask" if interactive el
 UnsandboxedCommandExecution evaluateUnsandboxedCommandExecution(string expression,
 	string source, string taskType, bool interactive, string taskDefault = null)
 {
-	import djinja.djinja : loadData;
+	import cydo.foundation.text.template_functions : loadTemplate;
 	import djinja.render : Render;
 	import std.algorithm : canFind;
 	import std.string : strip;
@@ -22,7 +22,7 @@ UnsandboxedCommandExecution evaluateUnsandboxedCommandExecution(string expressio
 		if (taskDefault !is null)
 			context["default"] = UniNode(taskDefault);
 		try
-			expression = (new Render(loadData(expression))).render(UniNode(context)).strip();
+			expression = (new Render(loadTemplate(expression))).render(UniNode(context)).strip();
 		catch (Exception e)
 			throw new Exception(source ~ ": unsandboxed_command_execution: " ~ e.msg, e);
 	}

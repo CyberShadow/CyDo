@@ -551,10 +551,9 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 	if (!raw.canFind("{{"))
 		return expandAllTildes(raw, home);
 
-	import djinja.djinja : loadData;
 	import uninode.node : UniNode;
 
-	import cydo.foundation.text.template_functions : registerTemplateFunctions;
+	import cydo.foundation.text.template_functions : loadTemplate, registerTemplateFunctions;
 
 	UniNode[string] envMap;
 	foreach (k, v; hostEnv)
@@ -563,7 +562,7 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 	UniNode[string] data;
 	data["env"] = UniNode(envMap);
 
-	auto renderer = new SandboxEnvRender(loadData(raw), home);
+	auto renderer = new SandboxEnvRender(loadTemplate(raw), home);
 	registerTemplateFunctions(renderer);
 	return renderer.render(UniNode(data));
 }
@@ -650,6 +649,14 @@ unittest // trim also works as a function call.
 {
 	assert(renderSandboxEnvValue("{{ trim('  sandbox value  ') }}", null)
 		== "sandbox value");
+}
+
+unittest // Line prefixes are literal in sandbox environment templates.
+{
+	assert(renderSandboxEnvValue(
+		"# {{ env.VALUE }} #\n## text ##\n$$ text $$\n$$$ text $$$",
+		["VALUE": "rendered"])
+		== "# rendered #\n## text ##\n$$ text $$\n$$$ text $$$");
 }
 
 unittest // Reading a missing file fails template rendering.
