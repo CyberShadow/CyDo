@@ -224,6 +224,7 @@ struct TaskSessionRunnerHost
 	bool delegate(int tid) hasBatchChild;
 	bool delegate(int tid) hasPendingChildQuestion;
 	void delegate(int tid) sendPendingChildAnswerReminder;
+	void delegate(int tid, string reason) failPresentedChildQuestions;
 	void delegate(int tid, const(BackgroundWork)[] running) sendBackgroundWorkReminder;
 	YieldGateFinding delegate(int tid) checkOutputGate;
 	YieldGateFinding delegate(int tid) checkWorktreeBranchGate;
@@ -1257,8 +1258,25 @@ public:
 				|| current.pendingContinuation !is null || hasOnYield;
 			bool completesOnIdle = !consumerWaiting && current.relationType == "subtask"
 				&& !host_.shuttingDown();
-			bool canRemind = completesOnIdle || (consumerWaiting
-				&& current.pendingContinuation is null && !current.lastTurnFailed);
+			// An accepted continuation owns the turn result and any owed question.
+			if (current.lastTurnFailed && current.pendingContinuation is null
+				&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
+			{
+				import std.array : join;
+
+				@JSONPartial struct ErrorDetails
+				{
+					@JSONOptional string subtype;
+					@JSONOptional string[] errors;
+				}
+
+				auto details = jsonParse!ErrorDetails(ev.translated);
+				auto reason = details.errors.length ? details.errors.join("\n") : current.resultText;
+				host_.failPresentedChildQuestions(tid, reason.length ? reason : details.subtype);
+			}
+
+			bool canRemind = !current.lastTurnFailed && (completesOnIdle
+				|| (consumerWaiting && current.pendingContinuation is null));
 			if (canRemind && host_.hasPendingChildQuestion(tid))
 				host_.sendPendingChildAnswerReminder(tid);
 			else if (consumerWaiting)
@@ -1270,6 +1288,7 @@ public:
 			else if (host_.shuttingDown()) return;
 			else if (completesOnIdle)
 			{
+				// A settled child keeps its completed status after a follow-up.
 				completeIdleSubtask(current);
 				closeSessionStdin(tid, session);
 				session.killAfterTimeout(5.seconds);
@@ -3904,7 +3923,7 @@ version (unittest) private class YieldGateTestSession : AgentSession
 	void result(bool failed = false)
 	{
 		outputCallback(TranslatedEvent(failed
-			? `{"type":"turn/result","subtype":"error","is_error":true,"result":"failed"}`
+			? `{"type":"turn/result","subtype":"error","is_error":true,"result":"stale summary","errors":["first detail","π second detail"]}`
 			: `{"type":"turn/result","subtype":"success","result":"done"}`, null));
 	}
 
@@ -4071,6 +4090,9 @@ version (unittest) private void assertYieldGateRunnerCase(
 					backend is null ? consumerWaiting : backend.hasBatchChild(tid),
 				hasPendingChildQuestion: (int tid) =>
 					backend !is null && backend.hasPendingChildQuestion(tid),
+				failPresentedChildQuestions: (int tid, string reason) {
+					backend.failPresentedChildQuestions(tid, reason);
+				},
 				sendPendingChildAnswerReminder: (int tid) {
 					backend.sendPendingChildAnswerReminder(tid);
 				},
@@ -4188,6 +4210,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					shuttingDown: () => false,
 					tasksShareWorkspace: (int asker, int answerer) => true,
 					persistInsertQuestion: &persistence.insertQuestion,
+					persistDeleteQuestion: &persistence.deleteQuestion,
 					transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 						TaskNotificationChange change) {
 						assert(from.canFind(tasks[tid].status));
@@ -4225,6 +4248,32 @@ version (unittest) private void assertYieldGateRunnerCase(
 				assert(backend.hasPendingChildQuestion(1));
 				assert(!backend.hasLiveBatchOwner(1) && !backend.hasBatchChild(1));
 				assert(reminders.length == 0);
+
+				if (failedTurn)
+				{
+					import std.format : format;
+
+					// This fixture only drives the answerer's session.
+					tasks[2].isProcessing = true;
+					if (continuation)
+						tasks[1].pendingContinuation = new PendingContinuation(
+							PendingContinuation.Kind.switchMode, "next");
+					agent.session.result(true);
+					socketManager.loop();
+					assert(tasks[1].lastTurnFailed);
+					auto afterFirstError = reminders.length;
+					if (!agent.session.stdinClosed)
+					{
+						agent.session.result(true);
+						socketManager.loop();
+					}
+					assert(reminders.length == 0,
+						format!"Expected no answer reminders after error turns. After first: %s. Total: %s. Prompts: %s"(
+							afterFirstError, reminders.length, reminders));
+					assert(agent.session.stdinClosed);
+					assert(backend.hasPendingChildQuestion(1) == continuation);
+					return;
+				}
 
 				agent.session.result();
 				socketManager.loop();
@@ -4582,6 +4631,22 @@ unittest
 		false, false, false, false, true);
 }
 
+@("translated error turns do not send answer reminders to a settled subtask")
+unittest
+{
+	assertYieldGateRunnerCase("unanswered-follow-up-error", false, false, true, 0,
+		false, false, false, false, false, false, null, false, false, false,
+		false, false, false, false, true);
+}
+
+@("translated error turns preserve an owed question during an accepted continuation")
+unittest
+{
+	assertYieldGateRunnerCase("unanswered-follow-up-switch-mode", false, false, true, 0,
+		true, false, false, false, false, false, null, false, false, false,
+		false, false, false, false, true);
+}
+
 unittest
 {
 	assertYieldGateRunnerCase("missing", false, true, false, 0, false, false, true);
@@ -4663,15 +4728,19 @@ version (unittest) private final class FollowUpExitRunner : TaskSessionRunner
 }
 
 // Drive the production completion and exit handlers with a controllable session.
-version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunnerHost host)
+version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunnerHost host,
+	bool failed = false, bool onYield = false)
 {
 	import ae.net.asockets : socketManager;
 	import ae.utils.statequeue : StateQueue;
 
 	withGitMetadataLaunchFixture("cydo-follow-up-exit",
 		(GitMetadataLaunchFixture fixture) {
-			host.taskTypeCatalog = gitMetadataTaskCatalog(fixture,
-				"task_types:\n  " ~ child.taskType ~ ":\n    model_class: large\n");
+			auto yaml = "task_types:\n  " ~ child.taskType ~ ":\n    model_class: large\n";
+			if (onYield)
+				yaml ~= "    on_yield:\n      task_type: next\n      prompt_template: prompts/blank.md\n"
+					~ "  next:\n    model_class: large\n";
+			host.taskTypeCatalog = gitMetadataTaskCatalog(fixture, yaml);
 			auto agent = new YieldGateTestAgent;
 			host.agentForTask = (int tid) => cast(Agent) agent;
 			host.tryAgentForTask = host.agentForTask;
@@ -4705,8 +4774,10 @@ version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunner
 			auto runner = new FollowUpExitRunner(fixture.root, host);
 			runner.spawnTaskSession(child.tid);
 			auto awaitingAnswer = host.hasPendingChildQuestion(child.tid);
-			agent.session.result();
-			if (awaitingAnswer)
+			agent.session.result(failed);
+			if (failed || !awaitingAnswer)
+				assert(agent.session.stdinClosed);
+			if (awaitingAnswer && !failed)
 			{
 				assert(child.status == TaskStatus.active);
 				assert(child.processQueue.goalState == ProcessState.Alive);
@@ -4714,12 +4785,13 @@ version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunner
 			}
 			else
 			{
-				assert(child.status == TaskStatus.completed);
+				assert(child.status == (onYield ? TaskStatus.active : TaskStatus.completed));
 				assert(child.processQueue.goalState == ProcessState.Dead);
 			}
 			agent.session.exit(0);
 			socketManager.loop();
-			assert(child.status == TaskStatus.completed);
+			assert(child.status == (onYield ? TaskStatus.active : TaskStatus.completed));
+			assert(child.processQueue.oldState == ProcessState.Dead);
 			assert(runner.sessionForTask(child.tid) is null);
 		});
 }

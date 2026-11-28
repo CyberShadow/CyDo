@@ -1573,6 +1573,12 @@ public:
 		return findPendingChildQuestion(tid, childTid, question, qid);
 	}
 
+	void failPresentedChildQuestions(int tid, string reason)
+	{
+		foreach (askerTid; failQuestionsForAnswerer(tid, reason, true))
+			pump(askerTid);
+	}
+
 	void sendPendingChildAnswerReminder(int tid)
 	{
 		import std.conv : to;
@@ -2069,12 +2075,14 @@ private:
 		};
 	}
 
-	int[] failQuestionsForAnswerer(int tid, string reason)
+	int[] failQuestionsForAnswerer(int tid, string reason, bool presentedOnly = false)
 	{
 		int[] askers, removeQids;
 		foreach (qid, ref q; questions_)
 		{
 			if (q.answererTid != tid)
+				continue;
+			if (presentedOnly && (!q.presented || q.state != QuestionState.open))
 				continue;
 			final switch (q.state)
 			{
@@ -4199,38 +4207,66 @@ unittest
 		assert(f.focusHints == [[2, 1]]);
 	}
 
-	// Both outcomes return focus exactly once across turn end and the
+	// Each outcome returns focus exactly once across turn end and the
 	// production session-exit callback, after the original batch is gone.
-	foreach (answer; [true, false])
+	enum FollowUpOutcome { answered, unanswered, failed, failedOnYield }
+	foreach (outcome; [FollowUpOutcome.answered, FollowUpOutcome.unanswered,
+		FollowUpOutcome.failed, FollowUpOutcome.failedOnYield])
 	{
 		import std.algorithm : filter;
 		import std.range : array;
 		import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost, finishFollowUpSession;
 
 		auto f = new BatchInvariantFixture;
+		auto answer = outcome == FollowUpOutcome.answered;
+		auto onYield = outcome == FollowUpOutcome.failedOnYield;
+		auto failed = onYield || outcome == FollowUpOutcome.failed;
 		f.tasks[2].relationType = "subtask";
+		f.tasks[2].resultText = "original batch result";
 		auto b = f.makeBackend();
 		McpResult batchResult, askResult, answerResult;
-		int askOutcomes, reminders;
+		int batchOutcomes, askOutcomes, reminders, onYieldCalls;
 		b.registerBatchAndAwait("1", [LaunchedTask(2)]).then((McpResult r) {
 			batchResult = r;
+			batchOutcomes++;
 		}).ignoreResult();
 		assert(b.finalizeCompletedSubTask(2));
 		drainNextTicks();
 		assert(!batchResult.isError
 			&& batchResult.text.jsonParse!BatchResultEnvelope.tasks.length == 1);
+		auto originalBatchResult = batchResult.text;
+		assert(originalBatchResult.canFind("original batch result"));
 		b.onToolCallDelivered("1", batchResult);
 		assert(!b.hasLiveBatchOwner(2) && !b.hasBatchChild(2));
 
 		auto firstFollowUpHint = f.focusHints.length;
+		if (failed)
+			f.tasks[2].isProcessing = true;
 		b.handleAsk("1", new RecordingEnricher, "follow up", 2).then((McpResult r) {
 			askResult = r;
 			askOutcomes++;
 		}).ignoreResult();
+		McpResult otherAskResult;
+		int otherQid, otherAskOutcomes;
+		if (failed)
+		{
+			f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
+			f.tasks[3].status = TaskStatus.active;
+			b.handleAsk("3", new RecordingEnricher, "parallel follow up", 2).then((McpResult r) {
+				otherAskResult = r;
+				otherAskOutcomes++;
+			}).ignoreResult();
+			f.tasks[2].isProcessing = false;
+			assert(b.pump(2));
+			drainNextTicks();
+			otherQid = b.presentedQuestionFor(2, 3);
+			assert(otherQid > 0);
+		}
 		drainNextTicks();
 		auto qid = b.presentedQuestionFor(2);
 		assert(qid > 0);
-		assert(f.sentBodies.length == 1 && f.sentBodies[0].canFind(followUpFromParentSubject(qid)));
+		assert(f.sentTids == [2] && f.sentBodies.length == (failed ? 2 : 1)
+			&& f.sentBodies[0].canFind(followUpFromParentSubject(qid)));
 		assert(f.tasks[2].isProcessing && askResult.text.length == 0);
 		f.tasks[2].status = TaskStatus.active;
 		if (answer)
@@ -4250,6 +4286,7 @@ unittest
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
 			hasBatchChild: &b.hasBatchChild,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
+			failPresentedChildQuestions: &b.failPresentedChildQuestions,
 			sendPendingChildAnswerReminder: (int tid) {
 				auto hintsBeforeReminder = f.focusHints.length;
 				b.sendPendingChildAnswerReminder(tid);
@@ -4257,21 +4294,40 @@ unittest
 				assert(askOutcomes == 0);
 				reminders++;
 			},
-			recordChildTerminal: &b.recordChildTerminal,
+			recordChildTerminal: (int tid) {
+				auto recorded = b.recordChildTerminal(tid);
+				assert(!recorded, "Follow-up recorded another batch terminal result");
+				return recorded;
+			},
+			spawnOnYieldContinuation: (int tid) {
+				assert(tid == 2 && onYield);
+				onYieldCalls++;
+			},
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 				TaskNotificationChange notification) {
 				b.host_.transitionTaskFrom(tid, from, to, notification);
 				b.onTaskTerminal(tid);
 			},
-		));
+		), failed, onYield);
 		drainNextTicks();
 		if (!answer)
 			b.onToolCallDelivered("1", askResult);
 		assert(f.focusHints[firstFollowUpHint .. $].filter!(hint => hint == [2, 1]).array == [[2, 1]]);
-		assert(askOutcomes == 1 && reminders == (answer ? 0 : 1));
-		if (!answer)
+		assert(askOutcomes == 1 && reminders == (outcome == FollowUpOutcome.unanswered ? 1 : 0));
+		if (failed)
+		{
+			assert(askResult.isError && askResult.text == format!"Question %d: first detail\nπ second detail"(qid));
+			assert(otherAskOutcomes == 1 && otherAskResult.isError
+				&& otherAskResult.text == format!"Question %d: first detail\nπ second detail"(otherQid));
+			b.onToolCallDelivered("3", otherAskResult);
+			assert(!b.hasPendingChildQuestion(2) && b.mailbox(3).empty);
+		}
+		else if (!answer)
 			assert(askResult.isError
 				&& askResult.text.canFind("Session ended while waiting for Ask response"));
+		assert(batchOutcomes == 1 && !batchResult.isError && batchResult.text == originalBatchResult);
+		assert(!b.hasBatchChild(2) && b.mailbox(1).empty);
+		assert(onYieldCalls == (onYield ? 1 : 0));
 	}
 
 	// A batch rebuilt from storage sends its hint when the pump delivers it.

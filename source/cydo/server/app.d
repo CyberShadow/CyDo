@@ -779,6 +779,7 @@ class App
 			hasBatchChild: &workflowTools.hasBatchChild,
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
 			sendPendingChildAnswerReminder: &workflowTools.sendPendingChildAnswerReminder,
+			failPresentedChildQuestions: &workflowTools.failPresentedChildQuestions,
 			checkOutputGate: &checkOutputGate,
 			checkWorktreeBranchGate: &checkWorktreeBranchGate,
 			evaluateDiskUsage: (int tid) => measureDiskUsageAsync(diskScanInput(tid)),
