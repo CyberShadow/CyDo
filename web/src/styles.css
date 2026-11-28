@@ -2191,6 +2191,7 @@ button.task-bar-title {
 /* Input box */
 .input-box {
   --composer-btn-h: 36px;
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;

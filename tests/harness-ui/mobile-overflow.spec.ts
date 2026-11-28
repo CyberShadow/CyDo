@@ -21,6 +21,21 @@ test(
   { tag: "@claude-only" },
   async ({ page }) => {
     await enterSession(page);
+    const bar = page.locator(".task-bar:visible");
+    const welcome = page.locator(".welcome-prompt:visible");
+    const draftDocumentScroll = await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      return window.scrollY;
+    });
+    expect(draftDocumentScroll).toBe(0);
+    await welcome.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    await expect(bar).toBeInViewport({ ratio: 1 });
+    await expect(welcome.locator(".input-textarea")).toBeInViewport({
+      ratio: 1,
+    });
+
     await sendMessage(page, "usage headers fixture 5h");
     await expect(assistantText(page, "usage-headers-5h")).toBeVisible();
     await sendMessage(page, "usage headers fixture 7d");
@@ -28,7 +43,6 @@ test(
 
     const documentWidth = () =>
       page.evaluate(() => document.documentElement.scrollWidth);
-    const bar = page.locator(".task-bar:visible");
     await expect(bar).toHaveAttribute("data-connection", "connected");
     await bar.locator(".hamburger-btn").click();
     const account = page.locator(".sidebar .sidebar-account");
