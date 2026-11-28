@@ -203,7 +203,9 @@ private void reportInitConfiguration(DetectedWorkspace[] workspaces,
 /// Detect and install the initial user configuration without starting the app.
 void initializeUserConfiguration()
 {
-	auto workspaces = detectInitWorkspaces();
+	import std.file : tempDir;
+
+	auto workspaces = detectInitWorkspaces(tempDir());
 	initializeUserConfiguration(workspaces, (string line) { writeln(line); });
 }
 

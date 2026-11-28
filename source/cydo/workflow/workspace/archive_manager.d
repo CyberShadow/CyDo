@@ -1,6 +1,6 @@
 module cydo.workflow.workspace.archive_manager;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir, initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
 
 import std.conv : to;
 import std.file : exists, isDir;
@@ -12,7 +12,7 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.utils.promise : Promise;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.runtime.launch.sandbox : runtimeDir, sharedTmpBaseDir;
+import cydo.runtime.launch.sandbox : sharedTmpBaseDir;
 import cydo.domain.tasks.model : ArchiveState;
 import cydo.domain.tasks.model : worktreePathForTaskDir;
 import cydo.workflow.workspace.worktree : archiveWorktree, hasArchiveRef, unarchiveWorktree;
@@ -32,6 +32,7 @@ struct ArchiveTaskSnapshot
 
 struct ArchiveManagerHost
 {
+	string sharedTmpBase;
 	bool delegate(int tid, out ArchiveTaskSnapshot task) tryGetTask;
 	ArchiveTaskSnapshot[int] delegate() snapshotTasks;
 	string delegate(int tid, string workspace, string projectPath) tryTaskDir;
@@ -183,7 +184,7 @@ private:
 		{
 			auto rootTask = rootTid in tasks;
 			if (rootTask !is null && (rootTid == tid || rootTask.archived))
-				cleanupTmpPath = buildPath(sharedTmpBaseDir(), "tmp-" ~ rootTid.to!string);
+				cleanupTmpPath = buildPath(sharedTmpBaseDir(host_.sharedTmpBase), "tmp-" ~ rootTid.to!string);
 		}
 
 		infof("archive transition start: transitionTid=%d rootTid=%d goal=%s operationCount=%d",
@@ -389,14 +390,12 @@ unittest
 	ArchiveTaskSnapshot[int] tasks;
 	bool runnerCalled;
 	ArchiveExecutionPlan capturedPlan;
-	auto scratchDir = buildPath(runtimeDir(), "archive-manager-unittest");
-	scope(exit)
-	{
-		if (exists(scratchDir))
-			rmdirRecurse(scratchDir);
-	}
+	auto scratch = TestDir("am");
+	auto scratchDir = scratch.path;
 
+	auto sharedFixture = TestDir("st");
 	auto host = ArchiveManagerHost(
+		sharedTmpBase: sharedFixture.path,
 		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
 			auto taskPtr = tid in tasks;
 			if (taskPtr is null)
@@ -452,7 +451,7 @@ unittest
 	assert(capturedPlan.ops.length == 2);
 	assert(capturedPlan.ops[0].tid == 1);
 	assert(capturedPlan.ops[1].tid == 2);
-	assert(capturedPlan.cleanupTmpPath == buildPath(sharedTmpBaseDir(), "tmp-1"));
+	assert(capturedPlan.cleanupTmpPath == buildPath(sharedTmpBaseDir(sharedFixture.path), "tmp-1"));
 }
 
 version(unittest)
@@ -488,7 +487,9 @@ unittest
 	int[] broadcasts;
 	string[] errors;
 
+	auto sharedFixture = TestDir("st");
 	auto host = ArchiveManagerHost(
+		sharedTmpBase: sharedFixture.path,
 		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
 			auto taskPtr = tid in tasks;
 			if (taskPtr is null)
@@ -549,7 +550,9 @@ unittest
 	int broadcastCalls;
 	string[] errors;
 
+	auto sharedFixture = TestDir("st");
 	auto host = ArchiveManagerHost(
+		sharedTmpBase: sharedFixture.path,
 		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
 			auto taskPtr = tid in tasks;
 			if (taskPtr is null)
@@ -623,17 +626,15 @@ unittest
 			rmdirRecurse(repoDir);
 	}
 
-	auto scratchDir = buildPath(runtimeDir(), "archive-manager-rollback-worktree-failure");
-	scope(exit)
-	{
-		if (exists(scratchDir))
-			rmdirRecurse(scratchDir);
-	}
+	auto scratch = TestDir("am");
+	auto scratchDir = scratch.path;
 
 	taskDir = buildPath(scratchDir, "task-1");
 	mkdirRecurse(worktreePathForTaskDir(taskDir));
 
+	auto sharedFixture = TestDir("st");
 	auto host = ArchiveManagerHost(
+		sharedTmpBase: sharedFixture.path,
 		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
 			auto taskPtr = tid in tasks;
 			if (taskPtr is null)
@@ -710,19 +711,17 @@ unittest
 			rmdirRecurse(repoDir);
 	}
 
-	auto scratchDir = buildPath(runtimeDir(), "archive-manager-precomputed-worktree-ops");
-	scope(exit)
-	{
-		if (exists(scratchDir))
-			rmdirRecurse(scratchDir);
-	}
+	auto scratch = TestDir("am");
+	auto scratchDir = scratch.path;
 
 	taskDirs[1] = buildPath(scratchDir, "task-1");
 	mkdirRecurse(taskDirs[1]);
 	auto worktreePath = worktreePathForTaskDir(taskDirs[1]);
 	checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", worktreePath]);
 
+	auto sharedFixture = TestDir("st");
 	auto host = ArchiveManagerHost(
+		sharedTmpBase: sharedFixture.path,
 		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
 			auto taskPtr = tid in tasks;
 			if (taskPtr is null)

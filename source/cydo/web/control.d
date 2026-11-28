@@ -3,6 +3,7 @@ module cydo.web.control;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv;
 
+import cydo.runtime.launch.types : RuntimeDirBase;
 import core.stdc.errno : ECONNREFUSED, ENOENT, errno;
 import core.sys.posix.sys.stat : S_ISDIR, lstat, stat_t;
 import core.sys.posix.unistd : getuid;
@@ -30,14 +31,14 @@ import cydo.web.auth_http : AuthGate, sanitizeNext;
 
 package(cydo):
 
-string controlDirectory()
+string controlDirectory(RuntimeDirBase runtimeBase)
 {
-	return buildPath(runtimeDir(), "control");
+	return buildPath(runtimeDir(runtimeBase), "control");
 }
 
-string prepareControlDirectory()
+string prepareControlDirectory(RuntimeDirBase runtimeBase)
 {
-	auto directory = controlDirectory();
+	auto directory = controlDirectory(runtimeBase);
 	checkDirectories(directory, true);
 	return directory;
 }
@@ -90,7 +91,7 @@ final class ControlServer
 
 	/// A null listen address describes a Unix-socket web listener.
 	this(AuthGate auth, string listenAddress, ushort port, bool tls,
-		string directory = controlDirectory())
+		string directory)
 	{
 		checkDirectories(directory, true);
 		socketPath = buildPath(directory, "control.sock");
@@ -239,9 +240,9 @@ private HttpResponse postControl(string socketPath, HttpRequest request)
 	return result;
 }
 
-string requestLoginLink(string next)
+string requestLoginLink(string next, RuntimeDirBase runtimeBase)
 {
-	auto path = buildPath(controlDirectory(), "control.sock");
+	auto path = buildPath(controlDirectory(runtimeBase), "control.sock");
 	auto result = postControl(path, controlRequest("login-link", LoginLinkRequest(next).toJson()));
 	if (result is null)
 		throw new ControlError("CyDo server is not running (no control socket at " ~ path ~ ")");
@@ -250,9 +251,9 @@ string requestLoginLink(string next)
 
 enum CredentialReload { serverStopped, applied, authDisabled, unchanged }
 
-CredentialReload requestCredentialReload()
+CredentialReload requestCredentialReload(RuntimeDirBase runtimeBase)
 {
-	auto path = buildPath(controlDirectory(), "control.sock");
+	auto path = buildPath(controlDirectory(runtimeBase), "control.sock");
 	auto result = postControl(path, controlRequest("reload-credentials", "{}"));
 	if (result is null)
 		return CredentialReload.serverStopped;

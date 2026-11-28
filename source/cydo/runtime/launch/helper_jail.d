@@ -1,9 +1,10 @@
 module cydo.runtime.launch.helper_jail;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir;
 
 version (linux):
 
+import cydo.runtime.launch.types : RuntimeDirBase;
 import std.conv : to;
 import std.exception : enforce;
 
@@ -21,7 +22,7 @@ struct HelperJail
 	string stdoutLink;
 }
 
-string[] buildHelperJailCommand(const ref HelperJail jail, const string[] command, string bwrap)
+string[] buildHelperJailCommand(const ref HelperJail jail, const string[] command, string bwrap, RuntimeDirBase runtimeBase)
 {
 	auto args = [bwrap, "--unshare-user", "--unshare-ipc", "--unshare-pid",
 		"--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns",
@@ -45,7 +46,7 @@ string[] buildHelperJailCommand(const ref HelperJail jail, const string[] comman
 					"Helper jail runtime path " ~ destination ~ " conflicts with staging path " ~ file);
 	}
 
-	auto plan = planMounts(jail.paths, null, null, prepareControlDirectory(),
+	auto plan = planMounts(jail.paths, null, null, prepareControlDirectory(runtimeBase),
 		PlannedSandboxMount.init, (const ref PlannedSandboxMount mount) {
 			enforce(mount.source == mount.destination,
 				"Helper jail mount must bind host content: " ~ mount.destination);
@@ -77,24 +78,20 @@ unittest
 {
 	import std.algorithm : canFind, count, countUntil;
 	import std.exception : collectException;
-	import std.file : mkdirRecurse, rmdirRecurse, symlink, tempDir;
+	import std.file : symlink;
 	import std.path : buildPath;
-	import std.process : environment;
 
 	import ae.sys.file : realPath;
 	import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin, SandboxPathOriginKind;
 
-	auto root = buildPath(realPath(tempDir()), "cydo-helper-jail");
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto fixture = TestDir("hj");
+	auto root = realPath(fixture.path);
 	auto bwrap = buildPath(root, "bwrap");
-	auto env = ScopedEnv(["XDG_RUNTIME_DIR": buildPath(root, "runtime")]);
+	auto runtime = RuntimeDirBase(root, "cydo");
 
-	auto first = buildPath(root, "first");
-	auto second = buildPath(root, "second");
+	auto first = realPath(fixture.sub("first"));
+	auto second = realPath(fixture.sub("second"));
 	auto link = buildPath(root, "link");
-	mkdirRecurse(first);
-	mkdirRecurse(second);
 	symlink("second", link);
 	auto jail = HelperJail(SandboxPaths.init, 4096, ["NAME": "value"]);
 	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, "helper", "test");
@@ -102,7 +99,7 @@ unittest
 	jail.paths.require(link, PathAccess.ro, origin);
 
 	auto command = [first ~ "/helper", "arg"];
-	auto args = buildHelperJailCommand(jail, command, bwrap);
+	auto args = buildHelperJailCommand(jail, command, bwrap, runtime);
 	foreach (flag; ["--unshare-user", "--unshare-ipc", "--unshare-pid",
 		"--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns",
 		"--die-with-parent", "--new-session", "--clearenv"])
@@ -120,23 +117,23 @@ unittest
 	assert(args[$ - tail.length .. $] == tail);
 
 	jail.stdinFile = first;
-	auto collision = collectException(buildHelperJailCommand(jail, command, bwrap));
+	auto collision = collectException(buildHelperJailCommand(jail, command, bwrap, runtime));
 	assert(collision !is null && collision.msg ==
 		"Helper jail runtime path " ~ first ~ " conflicts with staging path " ~ first);
 
 	HelperJail invalid;
 	invalid.paths.set(first, PathMode.rw, origin);
-	auto writable = collectException(buildHelperJailCommand(invalid, command, bwrap));
+	auto writable = collectException(buildHelperJailCommand(invalid, command, bwrap, runtime));
 	assert(writable !is null && writable.msg == "Helper jail mount must be read-only: " ~ first);
 
-	auto controlDirectory = prepareControlDirectory();
+	auto controlDirectory = prepareControlDirectory(runtime);
 	HelperJail writableControlJail;
 	writableControlJail.paths.set(controlDirectory, PathMode.rw, origin);
-	auto writableControl = collectException(buildHelperJailCommand(writableControlJail, command, bwrap));
+	auto writableControl = collectException(buildHelperJailCommand(writableControlJail, command, bwrap, runtime));
 	assert(writableControl !is null
 		&& writableControl.msg == "Helper jail mount must be read-only: " ~ controlDirectory);
 
 	invalid.paths.set(first, PathMode.tmpfs, origin);
-	auto synthetic = collectException(buildHelperJailCommand(invalid, command, bwrap));
+	auto synthetic = collectException(buildHelperJailCommand(invalid, command, bwrap, runtime));
 	assert(synthetic !is null && synthetic.msg == "Helper jail mount must bind host content: " ~ first);
 }

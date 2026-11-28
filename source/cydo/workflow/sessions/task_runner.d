@@ -37,7 +37,7 @@ import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, Sandb
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
-import cydo.runtime.launch.types : AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
+import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
@@ -314,6 +314,7 @@ struct SandboxedCommandResult
 
 struct TaskSessionRunnerHost
 {
+	RuntimeDirBase runtimeBase;
 	void delegate(int, UsageSource, string, string) usageSessionStarted;
 	void delegate(int) usageSessionEnded;
 	string delegate(int) usageProfileForSession;
@@ -750,7 +751,7 @@ class TaskSessionRunner
 
 		string profile;
 		try
-			profile = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost()).profile.root;
+			profile = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost(), host_.runtimeBase).profile.root;
 		catch (Exception)
 		{
 			// A historical task can outlive the configuration needed to resolve its profile.
@@ -871,7 +872,7 @@ class TaskSessionRunner
 		try
 		{
 			auto context = taskNativeHistoryContext(td);
-			resolved = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost());
+			resolved = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost(), host_.runtimeBase);
 		}
 		catch (Exception e)
 		{
@@ -1196,7 +1197,7 @@ public:
 		auto context = ConfiguredNativeHistoryContext(td.agentName, workspace, workDir, readOnly,
 			mount.isolation);
 		auto nativeHistoryContext = resolveNativeHistoryContext(*host_.currentConfig(),
-			taskAgent, context, host_.currentAgentScopeHost());
+			taskAgent, context, host_.currentAgentScopeHost(), host_.runtimeBase);
 		enforce(nativeHistoryContext.agent.driver == taskAgent.driver,
 			"Configured native history Agent does not match the task Agent driver");
 		auto sandbox = nativeHistoryContext.sandbox;
@@ -2867,6 +2868,7 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 		sandbox: workspaceSandbox)];
 
 	return new TaskSessionRunner(TaskSessionRunnerHost(
+		runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 		getTask: (int tid) {
 			auto task = tid in *tasks;
 			return task is null ? null : &(*tasks)[tid];
@@ -3272,6 +3274,7 @@ unittest
 
 	Agent agent = new ClaudeCodeAgent();
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		runtimeBase: RuntimeDirBase(root, "cydo"),
 		getTask: (int tid) {
 			auto task = tid in tasks;
 			return task is null ? null : &tasks[tid];
@@ -3338,6 +3341,7 @@ version (unittest) private void assertRunnerMcpConfigCleanup(scope ref const(Sco
 			bool shutdownInProgress;
 			auto taskDir = buildPath(fixture.root, "tasks", "task");
 			auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 				getTask: (int tid) {
 					auto task = tid in tasks;
 					return task is null ? null : &tasks[tid];
@@ -5110,6 +5114,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
 			);
 			auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 				taskDir: (const TaskData* td) => buildPath(fixture.root, "tasks", "task"),
 				outputPath: (const TaskData* td) => buildPath(fixture.root, "tasks", "task", "output.md"),
@@ -8487,7 +8492,7 @@ unittest
 		auto launched = runner.prepareTaskSessionLaunch(1, agent, type);
 		assert(!launched.processLaunch.sandbox.isolate_environment);
 		auto context = runner.taskNativeHistoryContext(&tasks[1]);
-		auto history = resolveNativeHistoryContext(*runner.host_.currentConfig(), agent, context, runner.host_.currentAgentScopeHost());
+		auto history = resolveNativeHistoryContext(*runner.host_.currentConfig(), agent, context, runner.host_.currentAgentScopeHost(), runner.host_.runtimeBase);
 		assert(!history.sandbox.isolate_environment);
 		assert(history.profile == launched.processLaunch.nativeHistoryProfile);
 	});

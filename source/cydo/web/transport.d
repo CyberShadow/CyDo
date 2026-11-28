@@ -1,6 +1,8 @@
 module cydo.web.transport;
 
 import core.time : MonoTime;
+import cydo.runtime.launch.sandbox_materialization : runtimeDir;
+import cydo.runtime.launch.types : RuntimeDirBase;
 import std.conv : ConvException, to;
 import core.stdc.limits : NAME_MAX, PATH_MAX;
 import std.algorithm : any, canFind, splitter;
@@ -24,7 +26,6 @@ import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.protocol : GitCommitSubjectsRequest;
-import cydo.runtime.launch.sandbox : runtimeDir;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.web.auth_http : AuthGate;
@@ -210,9 +211,9 @@ class TransportAdapter
 		auth_.startSweep();
 	}
 
-	void startMcpSocket()
+	void startMcpSocket(RuntimeDirBase runtimeBase)
 	{
-		mcpSocketPath_ = buildPath(runtimeDir(), "mcp.sock");
+		mcpSocketPath_ = buildPath(runtimeDir(runtimeBase), "mcp.sock");
 
 		if (exists(mcpSocketPath_))
 			remove(mcpSocketPath_);

@@ -1,6 +1,6 @@
 module cydo.agent.drivers.codex;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 import core.time : seconds;
 
@@ -48,7 +48,7 @@ import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
-import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
 	ProcessLaunch;
 import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, resolveExecutablePath;
@@ -1331,6 +1331,8 @@ unittest
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
 	ResolvedSandbox sandbox;
+	auto runtime = TestDir("rt");
+	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	sandbox.isolate_filesystem = true;
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = suppliedProfile;
@@ -1703,6 +1705,8 @@ unittest
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
 	ResolvedSandbox sandbox;
+	auto runtime = TestDir("rt");
+	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	sandbox.isolate_filesystem = true;
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["PATH"] = fakeBin;
@@ -1878,6 +1882,8 @@ unittest
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
 	ResolvedSandbox sandbox;
+	auto runtime = TestDir("rt");
+	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	sandbox.isolate_filesystem = true;
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = profileRoot;

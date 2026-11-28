@@ -293,6 +293,7 @@ unittest // A Unix listener starts without any extra authentication settings.
 			auto socketPath = makeStaleControlSocket(root);
 			auto env = startupEnvironment();
 			env["CYDO_LISTEN_SOCKET"] = "http.sock";
+			env["TMPDIR"] = root;
 			if (disabled)
 				env["CYDO_AUTH"] = "disabled";
 			enum waitForSocket = `
@@ -433,10 +434,11 @@ unittest // Init requires an existing absolute HOME before writing.
 
 version (unittest) private string makeStaleControlSocket(string root)
 {
+	import cydo.runtime.launch.types : RuntimeDirBase;
 	import cydo.web.control : prepareControlDirectory;
 	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
 
-	auto directory = prepareControlDirectory();
+	auto directory = prepareControlDirectory(RuntimeDirBase(buildPath(root, "runtime"), "cydo"));
 	assert(directory == buildPath(root, "runtime", "cydo", "control"));
 	auto path = buildPath(directory, "control.sock");
 	auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
@@ -569,6 +571,7 @@ unittest // First startup uses private directories under a user-private-group um
 			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
 			auto env = startupEnvironment();
 			env["CYDO_LISTEN_SOCKET"] = "http.sock";
+			env["TMPDIR"] = root;
 			if (disabled)
 				env["CYDO_AUTH"] = "disabled";
 			auto runtime = buildPath(root, "runtime", "cydo");

@@ -1,6 +1,6 @@
 module cydo.runtime.launch.sandbox_materialization;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind;
 import std.file : SpanMode, dirEntries, exists, isDir, isFile, readText,
@@ -12,7 +12,7 @@ import std.random : uniform;
 
 import core.sys.posix.unistd : getgid, getuid;
 
-import cydo.runtime.launch.types : ResolvedSandbox;
+import cydo.runtime.launch.types : ResolvedSandbox, RuntimeDirBase;
 
 /// Remove temp files created during sandbox setup.
 void cleanup(ref ResolvedSandbox sandbox)
@@ -35,31 +35,36 @@ package(cydo) final class RuntimeDirectoryError : Exception
 	}
 }
 
-/// Return the CyDo runtime directory (e.g. /run/user/1000/cydo/).
-/// Uses $XDG_RUNTIME_DIR if set, otherwise /tmp/cydo-<uid>/.
-string runtimeDir()
+/// Select the runtime parent and name without accessing the filesystem.
+RuntimeDirBase selectRuntimeDirBase(string xdg, uint uid = getuid()) pure
 {
+	return xdg.length > 0 ? RuntimeDirBase(xdg, "cydo")
+		: RuntimeDirBase("/tmp", tmpRuntimeDirName(uid));
+}
 
-	auto xdg = environment.get("XDG_RUNTIME_DIR", "");
-	string base;
-	if (xdg.length > 0)
+unittest
+{
+	assert(selectRuntimeDirBase("", 1234) == RuntimeDirBase("/tmp", "cydo-1234"));
+	assert(selectRuntimeDirBase("/run/user/1234", 1234) == RuntimeDirBase("/run/user/1234", "cydo"));
+	assert(selectRuntimeDirBase("/tmp", 1234) == RuntimeDirBase("/tmp", "cydo"));
+}
+
+/// Materialize the CyDo runtime directory under the selected base.
+string runtimeDir(RuntimeDirBase runtimeBase)
+{
+	auto base = runtimeBase.parent;
+	if (runtimeBase.name == "cydo" && !exists(base))
 	{
-		if (!exists(xdg))
-		{
-			auto parent = dirName(xdg);
-			if (!exists(parent) || !isDir(parent))
-				throw new RuntimeDirectoryError("XDG_RUNTIME_DIR requires an existing parent directory: "
-					~ parent ~ " (for " ~ xdg ~ ")");
-			makePrivateDirectory(xdg);
-		}
-		base = buildPath(xdg, "cydo");
-	}
-	else
-		base = buildPath("/tmp", tmpRuntimeDirName());
-
-	if (!exists(base))
+		auto parent = dirName(base);
+		if (!exists(parent) || !isDir(parent))
+			throw new RuntimeDirectoryError("XDG_RUNTIME_DIR requires an existing parent directory: "
+				~ parent ~ " (for " ~ base ~ ")");
 		makePrivateDirectory(base);
-	return base;
+	}
+	auto path = buildPath(base, runtimeBase.name);
+	if (!exists(path))
+		makePrivateDirectory(path);
+	return path;
 }
 
 /// Create a private directory without changing the permissions of an existing entry.
@@ -95,7 +100,7 @@ package(cydo) void makePrivateDirectory(string path)
 /// Return the base directory for sandboxed tasks' shared /tmp trees.
 /// Deliberately not under $XDG_RUNTIME_DIR: /run/user/<uid> is a small tmpfs
 /// unsuited to bulk /tmp data.
-string sharedTmpBaseDir()
+string sharedTmpBaseDir(string directory)
 {
 	import core.stdc.errno : EEXIST, errno;
 	import core.sys.posix.fcntl : O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, open;
@@ -106,7 +111,7 @@ string sharedTmpBaseDir()
 	import std.exception : enforce, errnoEnforce;
 	import std.string : toStringz;
 
-	auto base = buildPath(tempDir(), "cydo-shared-tmp-" ~ getuid().to!string);
+	auto base = buildPath(directory, "cydo-shared-tmp-" ~ getuid().to!string);
 	auto basez = base.toStringz;
 	auto operatorGuidance = "; remove or fix it: " ~ base;
 	if (mkdir(basez, cast(mode_t) octal!700) != 0 && errno != EEXIST)
@@ -139,10 +144,10 @@ string sharedTmpBaseDir()
 	return base;
 }
 
-string tmpRuntimeDirName()
+string tmpRuntimeDirName(uint uid = getuid()) pure
 {
 	import std.conv : to;
-	return "cydo-" ~ getuid().to!string;
+	return "cydo-" ~ uid.to!string;
 }
 
 private enum taskTmpDirPrefix = "cydo-task-";
@@ -183,9 +188,9 @@ string taskTmpAgentPath(string sharedTmpPath, int tid, bool isolateFilesystem)
 }
 
 /// Return path to a guaranteed-empty file for ro-bind mounts.
-package(cydo.runtime.launch) string emptyFilePath()
+package(cydo.runtime.launch) string emptyFilePath(RuntimeDirBase runtimeBase)
 {
-	auto path = buildPath(runtimeDir(), "empty-file");
+	auto path = buildPath(runtimeDir(runtimeBase), "empty-file");
 
 	// If it exists as a directory, remove it
 	if (exists(path) && isDir(path))
@@ -314,81 +319,26 @@ string writeTempFile(string prefix, string content)
 	return path;
 }
 
-version (unittest)
-{
-	private void removeSandboxMaterializationTestPath(string path)
-	{
-		import std.file : isSymlink;
-
-		if (!exists(path))
-			return;
-		if (!isSymlink(path) && isDir(path))
-			rmdirRecurse(path);
-		else
-			remove(path);
-	}
-
-	private struct SandboxMaterializationTestPath
-	{
-		string base;
-		string backup;
-		bool hadOriginal;
-
-		this(string base, string suffix)
-		{
-			import core.sys.posix.unistd : getpid;
-			import std.conv : to;
-			import std.file : rename;
-
-			this.base = base;
-			backup = base ~ "." ~ suffix ~ "-" ~ getpid().to!string;
-			assert(!exists(backup));
-			hadOriginal = exists(base);
-			if (hadOriginal)
-				rename(base, backup);
-		}
-
-		void restore()
-		{
-			import std.file : rename;
-
-			removeSandboxMaterializationTestPath(base);
-			if (hadOriginal)
-				rename(backup, base);
-		}
-	}
-}
-
-// Without XDG_RUNTIME_DIR, runtimeDir() retains its /tmp/cydo-<uid> fallback
-// while sharedTmpBaseDir() uses the distinct /tmp/cydo-shared-tmp-<uid> base.
-unittest
+unittest // Materialize both runtime directory names below the selected base.
 {
 	import std.conv : octal, to;
-	import std.file : getAttributes, isDir, setAttributes;
+	import std.file : getAttributes;
 
-	auto env = ScopedEnv(["XDG_RUNTIME_DIR": environment.get("XDG_RUNTIME_DIR")]);
-	environment.remove("XDG_RUNTIME_DIR");
+	auto fixture = TestDir("rt");
+	auto xdg = buildPath(fixture.path, "xdg");
+	auto fallback = fixture.sub("fallback");
+	auto fallbackName = "cydo-" ~ getuid().to!string;
 
-	auto runtimeBase = buildPath("/tmp", tmpRuntimeDirName());
-	auto sharedBase = buildPath(tempDir(), "cydo-shared-tmp-" ~ getuid().to!string);
-	assert(buildPath(tempDir(), "cydo-" ~ getuid().to!string) == runtimeBase);
-	assert(sharedBase != runtimeBase);
-	auto runtimePath = SandboxMaterializationTestPath(
-		runtimeBase, "runtime-dir-fallback-unittest");
-	scope (exit) runtimePath.restore();
-	auto sharedPath = SandboxMaterializationTestPath(
-		sharedBase, "shared-tmp-base-dir-unittest");
-	scope (exit) sharedPath.restore();
-
-	assert(runtimeDir() == runtimeBase);
-	assert(isDir(runtimeBase));
-	setAttributes(runtimeBase, octal!777);
-	assert((getAttributes(runtimeBase) & octal!7777) == octal!777);
-
-	assert(sharedTmpBaseDir() == sharedBase);
-	assert(isDir(sharedBase));
-	assert((getAttributes(sharedBase) & octal!7777) == octal!700);
-	assert((getAttributes(runtimeBase) & octal!7777) == octal!777);
+	assert(tmpRuntimeDirName() == fallbackName);
+	foreach (base, name; [xdg: "cydo", fallback: fallbackName])
+	{
+		auto expected = buildPath(base, name);
+		assert(!exists(expected));
+		assert(runtimeDir(RuntimeDirBase(base, name)) == expected);
+		assert(isDir(expected));
+		assert((getAttributes(expected) & octal!7777) == octal!700);
+	}
+	assert((getAttributes(xdg) & octal!7777) == octal!700);
 }
 
 // A restrictive process umask must not prevent a newly created shared base
@@ -397,18 +347,15 @@ unittest
 {
 	import core.sys.posix.sys.stat : umask;
 	import std.conv : octal, to;
-	import std.file : getAttributes, isDir;
+	import std.file : getAttributes;
 
-	auto base = buildPath(tempDir(), "cydo-shared-tmp-" ~ getuid().to!string);
-	auto path = SandboxMaterializationTestPath(
-		base, "restrictive-umask-shared-tmp-base-dir-unittest");
-	scope (exit) path.restore();
-	assert(!exists(base));
+	auto fixture = TestDir("st");
+	auto base = buildPath(fixture.path, "cydo-shared-tmp-" ~ getuid().to!string);
 
 	auto originalUmask = umask(octal!777);
 	scope (exit) umask(originalUmask);
 
-	assert(sharedTmpBaseDir() == base);
+	assert(sharedTmpBaseDir(fixture.path) == base);
 	assert(isDir(base));
 	assert((getAttributes(base) & octal!7777) == octal!700);
 	assert(umask(octal!777) == octal!777);
@@ -419,49 +366,33 @@ unittest
 unittest
 {
 	import std.conv : octal, to;
-	import std.file : getAttributes, isDir, mkdirRecurse, setAttributes;
+	import std.file : getAttributes, setAttributes;
 
-	auto base = buildPath(tempDir(), "cydo-shared-tmp-" ~ getuid().to!string);
-	auto path = SandboxMaterializationTestPath(
-		base, "permissive-shared-tmp-base-dir-unittest");
-	scope (exit) path.restore();
-
-	mkdirRecurse(base);
+	auto fixture = TestDir("st");
+	auto base = fixture.sub("cydo-shared-tmp-" ~ getuid().to!string);
 	setAttributes(base, octal!777);
 	assert((getAttributes(base) & octal!7777) == octal!777);
 
-	assert(sharedTmpBaseDir() == base);
-	assert(isDir(base));
+	assert(sharedTmpBaseDir(fixture.path) == base);
 	assert((getAttributes(base) & octal!7777) == octal!700);
 }
 
 // A symlink at the shared base must be rejected without touching its target.
 unittest
 {
-	import core.sys.posix.unistd : getpid;
 	import std.conv : octal, to;
 	import std.exception : assertThrown;
-	import std.file : getAttributes, isSymlink, mkdirRecurse, setAttributes, symlink;
+	import std.file : getAttributes, isSymlink, setAttributes, symlink;
 
-	auto base = buildPath(tempDir(), "cydo-shared-tmp-" ~ getuid().to!string);
-	auto target = base ~ ".shared-tmp-base-dir-symlink-target-" ~ getpid().to!string;
-	assert(!exists(target));
-	scope (exit)
-		if (exists(target))
-			rmdirRecurse(target);
-
-	auto path = SandboxMaterializationTestPath(base, "symlink-shared-tmp-base-dir-unittest");
-	scope (exit) path.restore();
-
-	mkdirRecurse(target);
+	auto fixture = TestDir("st");
+	auto base = buildPath(fixture.path, "cydo-shared-tmp-" ~ getuid().to!string);
+	auto target = fixture.sub("target");
 	setAttributes(target, octal!755);
-	auto targetMode = getAttributes(target) & octal!7777;
 	symlink(target, base);
-	assert(isSymlink(base));
 
-	assertThrown!Exception(sharedTmpBaseDir());
+	assertThrown!Exception(sharedTmpBaseDir(fixture.path));
 	assert(isSymlink(base));
-	assert((getAttributes(target) & octal!7777) == targetMode);
+	assert((getAttributes(target) & octal!7777) == octal!755);
 }
 
 unittest

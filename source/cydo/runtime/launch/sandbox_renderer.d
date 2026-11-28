@@ -1,6 +1,6 @@
 module cydo.runtime.launch.sandbox_renderer;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind, splitter, startsWith;
 import std.exception : enforce;
@@ -24,7 +24,7 @@ import cydo.runtime.launch.environment : effectiveChildEnvValue,
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, PlannedSandboxSymlink,
 	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath, planMounts;
-import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
 
 /// Look up an env value from the prepared launch environment, falling back to
@@ -165,7 +165,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 	args ~= "--die-with-parent";
 
 	// A read-only parent mount still permits connecting to Unix sockets.
-	auto controlDir = prepareControlDirectory();
+	auto controlDir = prepareControlDirectory(sandbox.runtimeBase);
 	if (sandbox.isolate_filesystem)
 	{
 		// Restricted mode: selective bind mounts
@@ -253,7 +253,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 					args ~= ["--tmpfs", entry.destination];
 					break;
 				case PathMode.empty_file:
-					args ~= ["--ro-bind", emptyFilePath(), entry.destination];
+					args ~= ["--ro-bind", emptyFilePath(sandbox.runtimeBase), entry.destination];
 					break;
 			}
 		}
@@ -603,8 +603,10 @@ unittest
 				"Claude data directory"),
 		],
 	);
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.env["HOME"] = home;
 	sandbox.env["CLAUDE_CONFIG_DIR"] = profileRoot;
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
@@ -637,8 +639,10 @@ unittest
 	import std.algorithm : canFind;
 	import cydo.runtime.config : AgentDriver;
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.env["HOME"] = "/tmp/cydo-native-history-invalid-home";
 	sandbox.env["CODEX_HOME"] = "cydo-native-history-relative-root";
 	auto rule = NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
@@ -684,8 +688,10 @@ unittest
 		"TMPDIR": prefixTempDir,
 	]);
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.env["HOME"] = home;
 	sandbox.env["CODEX_HOME"] = readOnlyWorktree;
 	sandbox.paths.set(readOnlyWorktree, PathMode.rw,
@@ -744,8 +750,10 @@ unittest
 		"USER": "root",
 	]);
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.gitName = "prefix cleanup";
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = profileRoot;
@@ -970,8 +978,10 @@ unittest
 		return result;
 	}
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.isolate_processes = false;
 	sandbox.isolate_environment = false;
 	sandbox.env["A"] = "1";
@@ -1136,8 +1146,10 @@ unittest
 	symlink("moved", hop);
 	symlink(buildPath(hop, "tasks"), tasksLink);
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.isolate_processes = false;
 	sandbox.isolate_environment = false;
 	sandbox.paths.set(wsRoot, PathMode.ro,
@@ -1234,8 +1246,10 @@ private void checkTaskTmpdirRoundTrip(bool isolated, string[] command, string[] 
 
 	auto env = ScopedEnv(["TMPDIR": buildPath(root, "inherited")]);
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = isolated;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.isolate_processes = false;
 	sandbox.isolate_environment = false;
 	sandbox.sharedTmpPath = sharedTmp;
@@ -1333,8 +1347,10 @@ unittest
 		mkdirRecurse(path);
 	write(emptyFilePath_, "");
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.isolate_processes = false;
 	sandbox.isolate_environment = false;
 	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
@@ -1359,14 +1375,14 @@ unittest
 	assert(args.canFind(["--tmpfs", tmpfsPath]));
 	assert(args.canFind(["--tmpfs", emptyDirPath_]));
 	assert(args.canFind(["--remount-ro", emptyDirPath_]));
-	assert(args.canFind(["--ro-bind", emptyFilePath(), emptyFilePath_]));
+	assert(args.canFind(["--ro-bind", buildPath(sandboxRuntime.path, "cydo", "empty-file"), emptyFilePath_]));
 	assert(repeatedArgs.canFind(["--ro-bind", roPath, roPath]));
 	assert(repeatedArgs.canFind(["--bind", rwPath, rwPath]));
 	assert(repeatedArgs.canFind(["--bind", alwaysRwPath, alwaysRwPath]));
 	assert(repeatedArgs.canFind(["--tmpfs", tmpfsPath]));
 	assert(repeatedArgs.canFind(["--tmpfs", emptyDirPath_]));
 	assert(repeatedArgs.canFind(["--remount-ro", emptyDirPath_]));
-	assert(repeatedArgs.canFind(["--ro-bind", emptyFilePath(), emptyFilePath_]));
+	assert(repeatedArgs.canFind(["--ro-bind", buildPath(sandboxRuntime.path, "cydo", "empty-file"), emptyFilePath_]));
 
 	auto logicalAfter = sandbox.paths.snapshot;
 	assert(logicalAfter.length == logicalBefore.length);
@@ -1415,25 +1431,33 @@ unittest
 	auto configOrigin = SandboxPathOrigin(
 		SandboxPathOriginKind.globalConfig, "renderer nix mount", "user path");
 
+	auto requiredRuntime = TestDir("rt");
 	ResolvedSandbox required;
 	required.isolate_filesystem = true;
+	required.runtimeBase = RuntimeDirBase(requiredRuntime.path, "cydo");
 	required.paths.requireReadVisible("/nix/store", requirementOrigin);
 	assert(!required.paths.exact("/nix").isNull);
 	auto requiredArgs = buildSandboxPrefix(required, "", "");
 	assert(rendererSequenceCount(requiredArgs, nixMount) == 1);
 
+	auto withoutNixRuntime = TestDir("rt");
 	ResolvedSandbox withoutNix;
 	withoutNix.isolate_filesystem = true;
+	withoutNix.runtimeBase = RuntimeDirBase(withoutNixRuntime.path, "cydo");
 	auto withoutNixArgs = buildSandboxPrefix(withoutNix, "", "");
 	assert(rendererSequenceCount(withoutNixArgs, nixMount) == 0);
 
+	auto nixOsRuntime = TestDir("rt");
 	ResolvedSandbox nixOs;
 	nixOs.isolate_filesystem = true;
+	nixOs.runtimeBase = RuntimeDirBase(nixOsRuntime.path, "cydo");
 	auto nixOsArgs = buildSandboxPrefix(nixOs, "", "/run/current-system");
 	assert(rendererSequenceCount(nixOsArgs, nixMount) == 1);
 
+	auto configuredRuntime = TestDir("rt");
 	ResolvedSandbox configured;
 	configured.isolate_filesystem = true;
+	configured.runtimeBase = RuntimeDirBase(configuredRuntime.path, "cydo");
 	configured.paths.set("/nix", PathMode.ro, configOrigin);
 	configured.paths.requireReadVisible("/nix/store", requirementOrigin);
 	auto configuredArgs = buildSandboxPrefix(configured, "", "");
@@ -1445,6 +1469,8 @@ unittest
 	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
 	auto isolated = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 		SandboxConfig.init, agent, "");
+	auto isolatedRuntime = TestDir("rt");
+	isolated.runtimeBase = RuntimeDirBase(isolatedRuntime.path, "cydo");
 	auto isolatedArgs = buildCommandPrefix(isolated, "");
 	assert(isolatedArgs.canFind(["--unshare-pid", "--as-pid-1"]));
 	assert(isolatedArgs[$ - 4 .. $] == ["--", cydoBinaryPath, "sandbox-init", "--"]);
@@ -1455,6 +1481,7 @@ unittest
 	SandboxConfig fsConfig;
 	fsConfig.isolate_processes = SetInfo!bool(false);
 	auto fsOnly = resolveSandbox(fsConfig, SandboxConfig.init, SandboxConfig.init, agent, "");
+	fsOnly.runtimeBase = isolated.runtimeBase;
 	auto fsArgs = buildCommandPrefix(fsOnly, "");
 	assert(!fsArgs.canFind("--unshare-pid"));
 	assert(fsArgs[$ - 4 .. $] == ["--", cydoBinaryPath, "sandbox-init", "--"]);
@@ -1489,8 +1516,10 @@ unittest
 	auto executable = buildPath(bin, "shell");
 	symlink("intermediate", executable);
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	auto origin = SandboxPathOrigin(
 		SandboxPathOriginKind.agentRequirement, "renderer executable symlink", "executable");
 	foreach (path; executableMountPaths(executable))
@@ -1542,8 +1571,10 @@ unittest
 
 	foreach (reverseRegistration; [false, true])
 	{
+		auto sandboxRuntime = TestDir("rt");
 		ResolvedSandbox sandbox;
 		sandbox.isolate_filesystem = true;
+		sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 		sandbox.isolate_processes = false;
 		sandbox.isolate_environment = false;
 		if (reverseRegistration)
@@ -1621,8 +1652,10 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	limits.max = MemorySize.fromString("8G");
 	auto memoryScope = AgentMemoryScope(limits, AgentScopeHost(slice, "cydo.service"));
 
+	auto bwrapSandboxRuntime = TestDir("rt");
 	ResolvedSandbox bwrapSandbox;
 	bwrapSandbox.isolate_processes = true;
+	bwrapSandbox.runtimeBase = RuntimeDirBase(bwrapSandboxRuntime.path, "cydo");
 	auto bwrapPrefix = buildCommandPrefix(bwrapSandbox, bin);
 	assert(bwrapPrefix[0] == findBwrap());
 	bwrapSandbox.memoryScope = memoryScope;
@@ -1696,8 +1729,10 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 	symlink("child", link);
 	write(buildPath(root, "hidden"), "host contents");
 
+	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
+	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.gitName = "Empty directory test";
 	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, root, "empty_dir test");
 	sandbox.paths.set(root, PathMode.empty_dir, origin);
@@ -1747,13 +1782,13 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	mkdirRecurse(root);
 	auto runtimeTarget = buildPath(root, "runtime-target");
 	auto runtimeLink = buildPath(root, "runtime-link");
-	auto env = ScopedEnv(["XDG_RUNTIME_DIR": runtimeTarget]);
 	scope (exit)
 	{
 		rmdirRecurse(root);
 	}
 
-	auto runtime = runtimeDir();
+	auto runtimeBase = RuntimeDirBase(runtimeTarget, "cydo");
+	auto runtime = runtimeDir(runtimeBase);
 	auto control = buildPath(runtime, "control");
 	assert(!exists(control));
 	symlink("runtime-target", runtimeLink);
@@ -1765,6 +1800,7 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	auto candidates = external ? systemBwrapCandidates() : [bwrapFixture];
 
 	ResolvedSandbox unrestricted;
+	unrestricted.runtimeBase = runtimeBase;
 	unrestricted.isolate_processes = true;
 	auto unrestrictedArgs = buildSandboxPrefix(unrestricted, "", resolveNixCurrentSystem(), candidates);
 	assert(unrestrictedArgs.canFind(["--dev-bind", "/", "/"]));
@@ -1776,6 +1812,7 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	auto privateFile = buildPath(control, "private");
 	write(privateFile, "");
 	ResolvedSandbox invalid;
+	invalid.runtimeBase = runtimeBase;
 	invalid.isolate_filesystem = true;
 	invalid.paths.require(privateFile, PathAccess.ro,
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, privateFile, "invalid control bind"));
@@ -1792,13 +1829,13 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	{
 		auto sharedTmp = profile[2] == PathMode.rw;
 		auto unrestrictedProfile = profile[1].length == 0 && !sharedTmp;
-		auto profileEnv = ScopedEnv(["XDG_RUNTIME_DIR": sharedTmp ? runtimeTarget : profile[0]]);
 		auto agentRuntime = buildPath(profile[0], "cydo");
 		auto agentMcp = buildPath(agentRuntime, "mcp.sock");
 		auto agentControl = buildPath(agentRuntime, "control");
 		auto mask = sharedTmp ? agentControl : control;
 		auto masked = profile[2] != PathMode.empty_dir;
 		ResolvedSandbox sandbox;
+		sandbox.runtimeBase = RuntimeDirBase(sharedTmp ? runtimeTarget : profile[0], "cydo");
 		sandbox.isolate_filesystem = !unrestrictedProfile;
 		sandbox.isolate_processes = unrestrictedProfile;
 		auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, profile[1], "socket parent");
@@ -1887,16 +1924,16 @@ unittest // Helper jails hide the control socket with and without a runtime bind
 	// The helper mounts its own /tmp, so put the host fixture outside it.
 	auto root = buildPath("/dev/shm", "cydo-helper-" ~ randomUUID().toString());
 	mkdirRecurse(root);
-	auto env = ScopedEnv(["XDG_RUNTIME_DIR": root]);
 	scope (exit)
 	{
 		rmdirRecurse(root);
 	}
 
-	auto runtime = runtimeDir();
+	auto runtimeBase = RuntimeDirBase(root, "cydo");
+	auto runtime = runtimeDir(runtimeBase);
 	auto marker = buildPath(runtime, "visible");
 	write(marker, "runtime contents");
-	auto controlSocket = buildPath(prepareControlDirectory(), "control.sock");
+	auto controlSocket = buildPath(prepareControlDirectory(runtimeBase), "control.sock");
 	auto address = new UnixAddress(controlSocket);
 	auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
 	scope (exit) listener.close();
@@ -1937,7 +1974,7 @@ net.createConnection(path.join(control, "control.sock"))
 			jail.paths.require(bindRoot, PathAccess.ro, origin);
 		jail.paths.require("/nix", PathAccess.ro, origin);
 		auto args = buildHelperJailCommand(jail,
-			[node, "-e", probe, runtime, bindRoot.length == 0 ? "false" : "true"], bwrap);
+			[node, "-e", probe, runtime, bindRoot.length == 0 ? "false" : "true"], bwrap, runtimeBase);
 		auto result = execute(args);
 		assert(result.status == 0, bindRoot ~ ": " ~ result.output);
 	}

@@ -5,6 +5,7 @@ import core.lifetime : move;
 import std.file : exists, isFile, thisExePath;
 import std.format : format;
 import std.logger : tracef, infof, warningf, errorf, fatalf;
+import std.process : environment;
 import std.stdio : File, stderr;
 import std.string : representation;
 
@@ -64,7 +65,7 @@ import cydo.agent.session : AgentSession;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, WorkspaceConfig;
 import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
-import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, runtimeDir;
+import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, selectRuntimeDirBase;
 import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, ContinuationDef,
 	OutputType, WorktreeMode, byName, isInteractive, loadTaskTypes,
 	renderPrompt, renderContinuationPrompt, substituteVars, loadSystemPrompt,
@@ -387,7 +388,8 @@ static:
 			password = password[0 .. $ - 1];
 		auto credential = hashPassword(password);
 		saveCredential(credential);
-		final switch (requestCredentialReload())
+		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+		final switch (requestCredentialReload(runtimeBase))
 		{
 			case CredentialReload.serverStopped:
 				writeln("Password saved. Start the server to apply it.");
@@ -479,7 +481,8 @@ static:
 
 			HeicConverter converter;
 			bool failed;
-			converter = createHeicConverter(globalUsesBwrap(loadRuntimeConfig().sandbox), {
+			auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+			converter = createHeicConverter(globalUsesBwrap(loadRuntimeConfig().sandbox), runtimeBase, {
 				if (!converter.status.available)
 					return;
 				converter.toJpeg(input.data).then((immutable(ubyte)[] jpeg) {
@@ -649,7 +652,8 @@ static:
 				urlPath ~= projectName.replace("/", ":");
 		}
 
-		auto url = requestLoginLink(urlPath);
+		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+		auto url = requestLoginLink(urlPath, runtimeBase);
 
 		// Try chromium --app mode first, fall back to browse()
 		auto chromiumResult = execute(["which", "chromium"]);
@@ -729,7 +733,8 @@ static:
 		{
 			agent = createConfiguredAgent(config, selectedAgentName);
 			auto context = ConfiguredNativeHistoryContext(selectedAgentName, "", "", false);
-			auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init);
+			auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+			auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 			launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
 				resolved.profile, "", agent.executableName(resolved.sandbox.env));
 		}
@@ -865,10 +870,11 @@ static:
 			workspaces: () => config.workspaces,
 			taskDirTemplate: () => taskDirTemplate,
 		));
+		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		string jsonData;
 		try
 			jsonData = exportTaskData(taskRows, config, &allTasks, taskPathResolver,
-				typeInfo);
+				runtimeBase, typeInfo);
 		catch (Exception e)
 		{
 			stderr.writeln("Error: ", e.msg);

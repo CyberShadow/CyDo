@@ -59,6 +59,50 @@ void drainNextTicksAndDueTimers()
 	while (mainTimer.prod(MonoTime.currTime()));
 }
 
+/// An owned temporary directory for fixtures.
+struct TestDir
+{
+	private string root;
+
+	@disable this(this);
+
+	this(string name)
+	{
+		import core.sys.posix.stdlib : mkdtemp;
+		import std.exception : errnoEnforce;
+		import std.file : tempDir;
+		import std.path : absolutePath, buildPath;
+
+		auto templateName = (buildPath(absolutePath(tempDir()), name ~ "-XXXXXX") ~ '\0').dup;
+		errnoEnforce(mkdtemp(templateName.ptr) !is null, "Cannot create test directory");
+		root = templateName[0 .. $ - 1].idup;
+	}
+
+	string path() const
+	{
+		assert(root.length);
+		return root;
+	}
+
+	string sub(string child) const
+	{
+		import std.file : mkdirRecurse;
+		import std.path : buildPath;
+
+		auto result = buildPath(path, child);
+		mkdirRecurse(result);
+		return result;
+	}
+
+	~this()
+	{
+		import std.file : rmdirRecurse;
+
+		if (root.length)
+			rmdirRecurse(root);
+	}
+}
+
 struct ScopedEnv
 {
 	private string[string] previous;

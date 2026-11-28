@@ -1,6 +1,6 @@
 module cydo.cli.init_detection;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTestRepo, testGitEnvironment;
 
 import std.algorithm : sort;
 import std.array : array;
@@ -28,7 +28,7 @@ struct DetectedWorkspace
 }
 
 /// Detect Git workspaces from the invocation directory and native histories.
-DetectedWorkspace[] detectInitWorkspaces()
+DetectedWorkspace[] detectInitWorkspaces(string systemTempDir)
 {
 	auto sandbox = ResolvedSandbox.init;
 	auto homeValue = effectiveChildEnvValue(sandbox, "HOME");
@@ -42,7 +42,7 @@ DetectedWorkspace[] detectInitWorkspaces()
 	enforce(mainConfigPath.length > 0 && isAbsolute(mainConfigPath),
 		"CyDo configuration path must be nonempty and absolute: " ~ mainConfigPath);
 	auto home = canonicalProjectPath(homeValue.value);
-	auto systemTemp = canonicalProjectPath(tempDir());
+	auto systemTemp = canonicalProjectPath(systemTempDir);
 
 	NativeHistoryProfile[] profiles;
 	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
@@ -474,11 +474,10 @@ version (unittest)
 	unittest
 	{
 		auto gitEnv = testGitEnvironment();
-		auto root = buildPath("/build", "cydo-init-detection-host-environment");
-		resetInitDetectionTestDir(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
+		auto fixture = TestDir("init");
+		auto root = canonicalProjectPath(fixture.path);
+		auto systemTemp = buildPath(root, "system-temp");
+		mkdirRecurse(systemTemp);
 
 		auto originalCwd = getcwd();
 		scope (exit) chdir(originalCwd);
@@ -524,11 +523,7 @@ version (unittest)
 			`{"type":"session_meta","payload":{"cwd":"` ~ codexOverrideRepo ~ `"}}` ~ "\n");
 		write(buildPath(copilotHome, "session-state", "p", "events.jsonl"),
 			`{"type":"session.start","data":{"context":{"cwd":"` ~ copilotOverrideRepo ~ `"}}}` ~ "\n");
-		auto tempRepo = buildPath(tempDir(), "cydo-init-detection-real-temp-repo");
-		resetInitDetectionTestDir(tempRepo);
-		scope (exit)
-			if (exists(tempRepo))
-				rmdirRecurse(tempRepo);
+		auto tempRepo = buildPath(systemTemp, "excluded-repo");
 		initInitDetectionTestRepo(gitEnv, tempRepo);
 		write(buildPath(home, ".claude", "projects", "p", "temp.jsonl"),
 			claudeHistoryUserRecord(tempRepo));
@@ -537,7 +532,7 @@ version (unittest)
 		environment.remove("CODEX_HOME");
 		environment.remove("COPILOT_HOME");
 		chdir(invocationRepo);
-		assert(detectInitWorkspaces() == [
+		assert(detectInitWorkspaces(systemTemp) == [
 			DetectedWorkspace("claude-default", claudeRepo),
 			DetectedWorkspace("codex-default", codexRepo),
 			DetectedWorkspace("copilot-default", copilotRepo),
@@ -551,7 +546,7 @@ version (unittest)
 		environment["CLAUDE_CONFIG_DIR"] = claudeHome;
 		environment["CODEX_HOME"] = codexHome;
 		environment["COPILOT_HOME"] = copilotHome;
-		assert(detectInitWorkspaces() == [
+		assert(detectInitWorkspaces(systemTemp) == [
 			DetectedWorkspace("claude-override", claudeOverrideRepo),
 			DetectedWorkspace("codex-override", codexOverrideRepo),
 			DetectedWorkspace("copilot-override", copilotOverrideRepo),

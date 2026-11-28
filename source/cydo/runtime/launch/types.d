@@ -35,6 +35,12 @@ struct AgentMemoryScope
 	AgentScopeHost host;
 }
 
+struct RuntimeDirBase
+{
+	string parent;
+	string name;
+}
+
 struct TaskIsolationOverrides
 {
 	Nullable!bool isolate_filesystem;
@@ -60,6 +66,7 @@ struct ResolvedSandbox
 	string gitEmail;
 	string[] tempFiles;
 	string sharedTmpPath;
+	RuntimeDirBase runtimeBase;
 	Nullable!AgentMemoryScope memoryScope;
 
 	@property bool useBwrap() const { return isolate_filesystem || isolate_processes; }

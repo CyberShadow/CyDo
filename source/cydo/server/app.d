@@ -45,7 +45,7 @@ import cydo.runtime.storage.disk_usage : DiskScanInput;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
 	WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
-import cydo.web.control : ControlServer, prepareControlDirectory;
+import cydo.web.control : ControlServer, controlDirectory, prepareControlDirectory;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
 import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
@@ -114,8 +114,8 @@ version (unittest) import cydo.workflow.tools.backend : awaitTestMailboxEvent, m
 version (unittest) import cydo.runtime.image.converter : UnavailableHeicConverter;
 import cydo.server.attachment_intake : AttachmentRejection, SubmissionIntake, needsNormalization;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, runtimeDir, sharedTmpBaseDir;
-import cydo.runtime.launch.types : AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
+import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, loadProjectMemory, readProjectMemory,
@@ -357,6 +357,8 @@ class App
 
 	private TransportAdapter transport;
 	private ControlServer controlServer;
+	private RuntimeDirBase runtimeBase;
+	private string sharedTmpBase;
 	private ClientHub clientHub;
 	private struct DraftConnection
 	{
@@ -425,6 +427,9 @@ class App
 
 	void start(Durability durability)
 	{
+		import std.file : tempDir;
+		import std.process : environment;
+
 		// Consume server-only settings before anything can spawn a child.
 		auto serverEnv = consumeServerEnvironment();
 		initLogger();
@@ -477,6 +482,8 @@ class App
 				])));
 
 		config = loadRuntimeConfig();
+		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+		sharedTmpBase = tempDir();
 		configureHeicConverter();
 		version (linux)
 			if (memoryLimitingInUse(config))
@@ -515,7 +522,7 @@ class App
 				},
 			);
 			import std.path : dirName;
-			createPidFile("cydo.pid", dirName(prepareControlDirectory()));
+			createPidFile("cydo.pid", dirName(prepareControlDirectory(runtimeBase)));
 		}
 		auto auth = new AuthGate(authEnabled, &persistence, credential,
 			lifetime: () => config.auth.lifetimeSeconds());
@@ -555,6 +562,7 @@ class App
 			GitRoutes(&lookupGitCommit, &lookupGitCommitFile, &lookupGitCommitSubjects),
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
+			sharedTmpBase: sharedTmpBase,
 			tryGetTask: &tryGetArchiveTask,
 			snapshotTasks: &snapshotArchiveTasks,
 			tryTaskDir: &taskPathResolver.tryResolveTaskDir,
@@ -583,12 +591,13 @@ class App
 			worktreePath: &taskPathResolver.worktreePath,
 		));
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
+			runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
 			snapshotNativeHistoryContexts: &snapshotNativeHistoryContexts,
 			tryConfiguredAgent: &tryCreateConfiguredAppAgent,
 			resolveCurrentNativeHistoryContext: (Agent configured,
 				const ref ConfiguredNativeHistoryContext context) {
-				return resolveNativeHistoryContext(config, configured, context, agentScopeHost_);
+				return resolveNativeHistoryContext(config, configured, context, agentScopeHost_, runtimeBase);
 			},
 			loadSessionMetaCache: () => persistence.loadSessionMetaCache(),
 			withMutationTransaction: &withDiscoveryMutationTransaction,
@@ -876,6 +885,7 @@ class App
 			},
 		));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			runtimeBase: runtimeBase,
 			usageSessionStarted: &claudeUsageService.sessionStarted,
 			usageSessionEnded: &claudeUsageService.sessionEnded,
 			usageProfileForSession: &claudeUsageService.profileForSession,
@@ -1092,7 +1102,7 @@ class App
 		// Internal UNIX socket for MCP proxy calls (no auth required).
 		// Must run before resumeInFlightTasks so mcpSocketPath is set
 		// when generating MCP configs for auto-resumed sessions.
-		transport.startMcpSocket();
+		transport.startMcpSocket(runtimeBase);
 
 		recoverLastActive();
 
@@ -1133,7 +1143,8 @@ class App
 			auto addrStr = listenAddr ? listenAddr : "*";
 			infof("CyDo server listening on %s://%s:%d", proto, addrStr, boundPort);
 		}
-		controlServer = new ControlServer(auth, listenSocket ? null : listenAddrEnv, boundPort, transport.tls);
+		controlServer = new ControlServer(auth, listenSocket ? null : listenAddrEnv, boundPort,
+			transport.tls, controlDirectory(runtimeBase));
 	}
 
 	/// Graceful shutdown: stop all agent sessions and close servers.
@@ -2247,7 +2258,7 @@ class App
 		auto access = resolution.requireAccess();
 		auto candidate = tryAgentByName(context.agentName);
 		assert(candidate !is null);
-		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_);
+		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_, runtimeBase);
 		if (resolved.profile != access.profile)
 		{
 			string explanation;
@@ -4235,7 +4246,7 @@ class App
 			"The selected workspace does not contain the import preview checkout");
 		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false,
 			TaskIsolationOverrides(task.overrides));
-		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_);
+		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_, runtimeBase);
 		enforce(resolved.profile == access.profile && task.agentSessionId == access.sessionId,
 			"Import preview for session " ~ access.sessionId ~ " belongs to " ~ access.profile.root
 				~ " but the selected checkout resolves to " ~ resolved.profile.root);
@@ -4254,7 +4265,7 @@ class App
 				continue;
 			ResolvedNativeHistoryContext resolved;
 			try
-				resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_);
+				resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_, runtimeBase);
 			catch (Exception e)
 			{
 				failure = e.msg;
@@ -4353,7 +4364,7 @@ class App
 		enforce(agent !is null, "History fork destination requires a configured agent");
 		enforce(agent.driver == sourceAccess.agent.driver,
 			"Generic history forks cannot convert between native history drivers");
-		auto resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_);
+		auto resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_, runtimeBase);
 		enforce(resolved.profile.root == sourceAccess.profile.root,
 			"Generic history forks cannot move between native history profiles");
 		auto sessionId = randomUUID().toString();
@@ -5145,7 +5156,7 @@ class App
 		import std.path : buildPath;
 
 		int rootTid = findRootTid(tid);
-		auto path = buildPath(sharedTmpBaseDir(), "tmp-" ~ rootTid.to!string);
+		auto path = buildPath(sharedTmpBaseDir(sharedTmpBase), "tmp-" ~ rootTid.to!string);
 		if (!exists(path))
 			mkdirRecurse(path);
 		return path;
@@ -5242,7 +5253,7 @@ class App
 		{
 			auto context = ConfiguredNativeHistoryContext((*record).agentName,
 				json.workspace, td.repoPath, false, TaskIsolationOverrides(td.overrides));
-			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, agentScopeHost_);
+			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, agentScopeHost_, runtimeBase);
 		}
 		catch (Exception e)
 		{
@@ -5266,7 +5277,7 @@ class App
 				continue;
 			try
 			{
-				auto resolved = resolveNativeHistoryContext(config, configured, context, agentScopeHost_);
+				auto resolved = resolveNativeHistoryContext(config, configured, context, agentScopeHost_, runtimeBase);
 				if (resolved.profile.driver == (*record).key.driver
 					&& resolved.profile.root == (*record).key.profileRoot)
 				{
@@ -5320,7 +5331,7 @@ class App
 	private void configureHeicConverter()
 	{
 		HeicConverter converter;
-		converter = createHeicConverter(globalUsesBwrap(config.sandbox), {
+		converter = createHeicConverter(globalUsesBwrap(config.sandbox), runtimeBase, {
 			if (heicConverter is converter)
 				broadcastServerStatus();
 		});
@@ -9183,6 +9194,7 @@ unittest
 			loadTemplateText: (string templateName, string lookupProjectPath) => "",
 		));
 	fixture.app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		sharedTmpBase: root,
 		tryGetTask: (int lookupTid, out ArchiveTaskSnapshot snapshot) {
 			auto task = lookupTid in fixture.app.tasks;
 			if (task is null)
@@ -14534,6 +14546,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	}
 
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		runtimeBase: RuntimeDirBase(tmp, "cydo"),
 		getTask: &getTask,
 		taskDir: (const TaskData* td) => buildPath(tmp, "task"),
 		outputPath: (const TaskData* td) => buildPath(tmp, "task", "output"),
@@ -14770,6 +14783,7 @@ unittest
 	}
 
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		runtimeBase: RuntimeDirBase(tmp, "cydo"),
 		getTask: (int tid) {
 			auto td = tid in app.tasks;
 			return td is null ? null : &app.tasks[tid];
@@ -14970,6 +14984,7 @@ unittest
 	string[] reportedTaskTypes;
 
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		runtimeBase: RuntimeDirBase(tmp, "cydo"),
 		getTask: (int tid) {
 			auto td = tid in tasks;
 			return td is null ? null : &tasks[tid];
@@ -15816,6 +15831,7 @@ version (unittest) private final class CodexOfferFixture
 
 		base = new GatedSubmissionFixture(restart ? ":memory:" : dbPath);
 		app = base.app;
+		app.runtimeBase = RuntimeDirBase(root, "cydo");
 		profileRoot = buildPath(root, "codex-profile");
 		rolloutPath = buildPath(profileRoot, "sessions", "rollout.jsonl");
 		mkdirRecurse(buildPath(profileRoot, "sessions"));
@@ -15839,6 +15855,7 @@ version (unittest) private final class CodexOfferFixture
 			WorkspaceInfo("local", [ProjectInfo("project", projectPath, false, true)])
 		];
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			runtimeBase: app.runtimeBase,
 			getTask: (int taskId) => taskId in app.tasks,
 			currentConfig: () => &app.config,
 			currentAgentScopeHost: () => Nullable!AgentScopeHost.init,

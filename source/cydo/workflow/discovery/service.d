@@ -22,7 +22,7 @@ import cydo.domain.storage.persistence : Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	ResolvedNativeHistoryContext;
-import cydo.runtime.launch.types : NativeHistoryProfile, TaskIsolationOverrides;
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, TaskIsolationOverrides;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
 	resolveSandboxForDiscovery;
 import cydo.domain.tasks.model : ProjectInfo, WorkspaceInfo;
@@ -70,6 +70,7 @@ alias ImportableReconciliationCommit = void delegate();
 
 struct DiscoveryServiceHost
 {
+	RuntimeDirBase runtimeBase;
 	DiscoveryTaskSnapshot[int] delegate() snapshotTasks;
 	ConfiguredNativeHistoryContext[] delegate() snapshotNativeHistoryContexts;
 	Agent delegate(string agentName) tryConfiguredAgent;
@@ -179,6 +180,7 @@ class DiscoveryService
 			{
 				auto sandbox = resolveSandboxForDiscovery(
 					config.sandbox, ws.sandbox, ws.root, ws.name);
+				sandbox.runtimeBase = host_.runtimeBase;
 				scope (exit) cleanup(sandbox);
 				auto cmdPrefix = buildCommandPrefix(sandbox, "/");
 				auto cmd = cmdPrefix ~ cydoBinaryPath
@@ -686,7 +688,10 @@ unittest
 
 	string[string] reportedErrors;
 	DiscoveryTaskSnapshot[int] tasks;
+	import cydo.foundation.testing : TestDir;
+	auto runtime = TestDir("rt");
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		runtimeBase: RuntimeDirBase(runtime.path, "cydo"),
 		snapshotTasks: () => tasks,
 		reportDiscoveryFailures: (string[string] errors) { reportedErrors = errors; },
 	));
@@ -1071,8 +1076,11 @@ unittest // Managed history in an inherited profile must not be offered again.
 	import cydo.workflow.history.native_history : resolveNativeHistoryContext;
 	import std.process : environment;
 
+	import cydo.foundation.testing : ScopedEnv, TestDir;
+
 	enum profileRoot = "/tmp/cydo-discovery-inherited-profile";
-	import cydo.foundation.testing : ScopedEnv;
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 
 	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": profileRoot]);
 
@@ -1085,7 +1093,7 @@ unittest // Managed history in an inherited profile must not be offered again.
 		tryConfiguredAgent: (string name) => agent,
 		resolveCurrentNativeHistoryContext: (Agent actual,
 			const ref ConfiguredNativeHistoryContext context) =>
-			resolveNativeHistoryContext(config, actual, context, Nullable!AgentScopeHost.init),
+			resolveNativeHistoryContext(config, actual, context, Nullable!AgentScopeHost.init, runtimeBase),
 	));
 
 	TaskOverrides overrides;

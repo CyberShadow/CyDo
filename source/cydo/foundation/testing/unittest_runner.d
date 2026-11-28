@@ -30,18 +30,6 @@ private UnitTestResult runUnitTests()
 		}
 	}
 
-	// tempDir caches its result process-wide. Use /tmp so the shared base
-	// and runtimeDir's no-XDG fallback are sibling paths in the tests.
-	auto originalTmpDir = environment.get("TMPDIR");
-	environment["TMPDIR"] = "/tmp";
-	scope (exit)
-	{
-		if (originalTmpDir is null)
-			environment.remove("TMPDIR");
-		else
-			environment["TMPDIR"] = originalTmpDir;
-	}
-
 	if ("CYDO_TEST_EXTERNAL" in environment)
 	{
 		assert(environment["CYDO_TEST_EXTERNAL"] == "1", "CYDO_TEST_EXTERNAL must be unset or 1");

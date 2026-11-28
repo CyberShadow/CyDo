@@ -2,7 +2,7 @@ module cydo.workflow.tools.backend;
 
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment, checkedTestGit;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTestRepo, testGitEnvironment, checkedTestGit;
 
 import core.time : Duration;
 import std.algorithm : any;
@@ -6505,7 +6505,9 @@ unittest
 		int[] persistedTasks;
 		string[] errors;
 
+		auto sharedTmp = TestDir("st");
 		auto host = ArchiveManagerHost(
+			sharedTmpBase: sharedTmp.path,
 			tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
 				task = tasks[tid];
 				return true;

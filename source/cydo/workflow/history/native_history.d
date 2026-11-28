@@ -3,7 +3,7 @@
 /// reconstruction and native ROLLBACK admission are deliberately separate.
 module cydo.workflow.history.native_history;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.typecons : Nullable;
 import std.exception : enforce;
@@ -17,7 +17,7 @@ import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
-import cydo.runtime.launch.types : AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
+import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 
 struct ConfiguredNativeHistoryContext
@@ -368,7 +368,8 @@ private void validateHistoryAccess(ref HistoryAccess value)
 ResolvedNativeHistoryContext resolveNativeHistoryContext(
 	ref CydoConfig config,
 	Agent agent,
-	const ref ConfiguredNativeHistoryContext context, Nullable!AgentScopeHost scopeHost)
+	const ref ConfiguredNativeHistoryContext context, Nullable!AgentScopeHost scopeHost,
+	RuntimeDirBase runtimeBase)
 {
 	enforce(agent !is null,
 		"Configured native history resolution requires a supplied Agent");
@@ -407,6 +408,7 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 	auto sandbox = resolveSandbox(config.sandbox, configured.config.sandbox,
 		workspaceSandbox, agentSandbox, context.projectDir, workspaceRoot,
 		context.readOnly, context.isolation);
+	sandbox.runtimeBase = runtimeBase;
 	version (linux)
 	{
 		import cydo.runtime.launch.memory_scope : resolveAgentMemoryScope;
@@ -468,6 +470,8 @@ unittest
 	import cydo.runtime.config : AgentConfig, AgentDriver, PathMode, WorkspaceConfig;
 
 	auto root = buildPath("/tmp", "cydo-configured-native-history");
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	if (exists(root))
 		rmdirRecurse(root);
 	scope (exit)
@@ -506,7 +510,7 @@ unittest
 	auto workspaceRequest = ConfiguredNativeHistoryContext("configured-codex",
 		"selected-workspace", projectDir, false);
 	auto workspaceContext = resolveNativeHistoryContext(config, codex,
-		workspaceRequest, Nullable!AgentScopeHost.init);
+		workspaceRequest, Nullable!AgentScopeHost.init, runtimeBase);
 	assert(workspaceContext.profile.driver == AgentDriver.codex);
 	assert(workspaceContext.profile.root == workspaceProfile);
 	assert(workspaceContext.sandbox.env["CODEX_HOME"] == workspaceProfile);
@@ -518,11 +522,11 @@ unittest
 	assert(!exists(workspaceProfile));
 	auto readOnlyRequest = ConfiguredNativeHistoryContext("configured-codex",
 		"selected-workspace", projectDir, true);
-	auto readOnlyContext = resolveNativeHistoryContext(config, codex, readOnlyRequest, Nullable!AgentScopeHost.init);
+	auto readOnlyContext = resolveNativeHistoryContext(config, codex, readOnlyRequest, Nullable!AgentScopeHost.init, runtimeBase);
 	assert(readOnlyContext.sandbox.paths.exact(projectDir).get.effectiveMode == PathMode.ro);
 
 	auto noWorkspaceRequest = ConfiguredNativeHistoryContext("configured-codex", "", "", false);
-	auto noWorkspaceContext = resolveNativeHistoryContext(config, codex, noWorkspaceRequest, Nullable!AgentScopeHost.init);
+	auto noWorkspaceContext = resolveNativeHistoryContext(config, codex, noWorkspaceRequest, Nullable!AgentScopeHost.init, runtimeBase);
 	assert(noWorkspaceContext.profile.root == agentProfile);
 	assert(noWorkspaceContext.sandbox.env["CODEX_HOME"] == agentProfile);
 	assert(noWorkspaceContext.sandbox.paths.exact(agentProfile).isNull);
@@ -539,7 +543,7 @@ unittest
 	globalOnlyConfig.agents["configured-codex"] = globalOnlyCodex;
 	auto globalOnlyRequest = ConfiguredNativeHistoryContext("configured-codex", "", "", false);
 	auto globalOnlyContext = resolveNativeHistoryContext(globalOnlyConfig, codex,
-		globalOnlyRequest, Nullable!AgentScopeHost.init);
+		globalOnlyRequest, Nullable!AgentScopeHost.init, runtimeBase);
 	assert(globalOnlyContext.profile.root == globalProfile);
 	assert(globalOnlyContext.sandbox.env["CODEX_HOME"] == globalProfile);
 	assert(globalOnlyContext.sandbox.paths.exact(globalProfile).isNull);
@@ -547,11 +551,11 @@ unittest
 
 	auto missingWorkspaceRequest = ConfiguredNativeHistoryContext("configured-codex",
 		"missing-workspace", "", false);
-	assertThrown!Exception(resolveNativeHistoryContext(config, codex, missingWorkspaceRequest, Nullable!AgentScopeHost.init));
+	assertThrown!Exception(resolveNativeHistoryContext(config, codex, missingWorkspaceRequest, Nullable!AgentScopeHost.init, runtimeBase));
 	auto missingAgentRequest = ConfiguredNativeHistoryContext("missing-agent", "", "", false);
-	assertThrown!Exception(resolveNativeHistoryContext(config, codex, missingAgentRequest, Nullable!AgentScopeHost.init));
+	assertThrown!Exception(resolveNativeHistoryContext(config, codex, missingAgentRequest, Nullable!AgentScopeHost.init, runtimeBase));
 	auto mismatchRequest = ConfiguredNativeHistoryContext("configured-codex", "", "", false);
-	assertThrown!Exception(resolveNativeHistoryContext(config, new ClaudeCodeAgent(), mismatchRequest, Nullable!AgentScopeHost.init));
+	assertThrown!Exception(resolveNativeHistoryContext(config, new ClaudeCodeAgent(), mismatchRequest, Nullable!AgentScopeHost.init, runtimeBase));
 }
 
 unittest
@@ -563,6 +567,8 @@ unittest
 	import cydo.runtime.config : AgentConfig, AgentDriver;
 
 	auto root = buildPath("/tmp", "cydo-native-history-rendered-config");
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	auto firstKey = "CYDO_NATIVE_HISTORY_RENDER_ONCE";
 	auto secondKey = "CYDO_NATIVE_HISTORY_MUST_NOT_RENDER";
 	auto env = ScopedEnv([
@@ -581,7 +587,7 @@ unittest
 	config.agents["configured-codex"] = configuredCodex;
 
 	auto request = ConfiguredNativeHistoryContext("configured-codex", "", "", false);
-	auto context = resolveNativeHistoryContext(config, new CodexAgent(), request, Nullable!AgentScopeHost.init);
+	auto context = resolveNativeHistoryContext(config, new CodexAgent(), request, Nullable!AgentScopeHost.init, runtimeBase);
 	// The rendered agent value wins over global config and is not rendered again.
 	assert(context.profile.root == root ~ "/{{ env." ~ secondKey ~ " }}");
 }
@@ -600,6 +606,8 @@ unittest
 	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
 
 	auto root = buildPath("/tmp", "cydo-replay-native-history-launch");
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	if (exists(root))
 		rmdirRecurse(root);
 	scope (exit)
@@ -628,7 +636,7 @@ unittest
 
 		auto agent = createConfiguredAgent(config, "standalone-codex");
 		auto context = ConfiguredNativeHistoryContext("standalone-codex", "", "", false);
-		auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init);
+		auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 		assert(resolved.profile.root == profileRoot);
 		assert(!exists(profileRoot));
 
@@ -700,6 +708,8 @@ unittest
 	}
 
 	auto root = buildPath("/tmp", "cydo-native-history-default-launch-goldens");
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	if (exists(root))
 		rmdirRecurse(root);
 	scope (exit)
@@ -822,7 +832,7 @@ unittest
 		configured.driver = SetInfo!AgentDriver(golden.agent.driver, true);
 		config.agents[golden.agentName] = configured;
 		auto context = ConfiguredNativeHistoryContext(golden.agentName, "", "", false);
-		auto resolved = resolveNativeHistoryContext(config, golden.agent, context, Nullable!AgentScopeHost.init);
+		auto resolved = resolveNativeHistoryContext(config, golden.agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 		auto profileRoot = buildPath(childHome, golden.homeRelativeDefault);
 		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
 			resolved.profile, workDir, golden.agent.executableName(resolved.sandbox.env));
@@ -890,7 +900,7 @@ unittest
 		isolatedConfigured.driver = SetInfo!AgentDriver(golden.agent.driver, true);
 		isolatedConfig.agents[golden.agentName] = isolatedConfigured;
 		auto isolatedResolved = resolveNativeHistoryContext(isolatedConfig, golden.agent,
-			context, Nullable!AgentScopeHost.init);
+			context, Nullable!AgentScopeHost.init, runtimeBase);
 		auto isolatedProfileRoot = buildPath(isolatedHome, golden.homeRelativeDefault);
 		auto isolatedLaunch = prepareProcessLaunch(isolatedResolved.sandbox,
 			isolatedResolved.rule, isolatedResolved.profile, isolatedWorkDir,
@@ -948,6 +958,8 @@ version (linux) unittest // Only the selected workspace's limits wrap its agent 
 	import std.uuid : randomUUID;
 
 	auto root = buildPath(tempDir(), "cydo-workspace-scope-" ~ randomUUID().toString());
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	mkdir(root);
 	scope (exit) rmdirRecurse(root);
 	auto systemdRun = buildPath(root, "systemd-run");
@@ -972,7 +984,7 @@ version (linux) unittest // Only the selected workspace's limits wrap its agent 
 	void verifyLaunch(string workspace, Nullable!AgentScopeHost scopeHost, string firstArg)
 	{
 		auto context = ConfiguredNativeHistoryContext("codex", workspace, root, false);
-		auto resolved = resolveNativeHistoryContext(config, agent, context, scopeHost);
+		auto resolved = resolveNativeHistoryContext(config, agent, context, scopeHost, runtimeBase);
 		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile, root);
 		scope (exit) cleanup(launch.sandbox);
 		assert(launch.cmdPrefix.length && launch.cmdPrefix[0] == firstArg, workspace);

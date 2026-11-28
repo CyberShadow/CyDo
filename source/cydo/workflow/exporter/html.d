@@ -11,7 +11,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, SessionConfig;
 import cydo.agent.resolver : tryCreateConfiguredAgent;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
-import cydo.runtime.launch.types : AgentScopeHost, TaskIsolationOverrides;
+import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolationOverrides;
 import cydo.protocol : TaskEventSeqEnvelope, TaskOverrides, TranslatedEvent;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TypeInfoEntry, parseRawTaskEnvelope, stdTimeToUnixMillis;
@@ -106,7 +106,7 @@ Persistence.TaskRow[] collectTaskTree(ref Persistence persistence, int[] rootTid
 /// Format: {"tasks": [...], "events": {"<tid>": [TaskEventSeqEnvelope, ...]}, "typeInfo": [...]}
 string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 	TaskData[int]* allTasks, TaskPathResolver taskPathResolver,
-	TypeInfoEntry[] typeInfo = null)
+	RuntimeDirBase runtimeBase, TypeInfoEntry[] typeInfo = null)
 {
 	import std.format : format;
 
@@ -174,7 +174,7 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 				~ ": task context is unavailable");
 		auto context = ConfiguredNativeHistoryContext(t.agentName, t.workspace,
 			(*td).repoPath, false, TaskIsolationOverrides(jsonParse!TaskOverrides(t.overrides)));
-		auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init);
+		auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 		if (auto driver = HistoryAccess.driverServingHistory(agent))
 		{
 			eventsMap[format!"%d"(t.tid)] = driverServedEvents(driver, t, resolved);
@@ -250,6 +250,7 @@ private string exportHistoryEvent(ref const Data msg, int tid, size_t seq)
 
 unittest
 {
+	import cydo.foundation.testing : TestDir;
 	import std.datetime : SysTime, UTC;
 	import std.json : parseJSON;
 
@@ -259,14 +260,16 @@ unittest
 	row.createdAt = SysTime.fromUnixTime(1_700_000_000, UTC()).stdTime + 1_230_000;
 	row.lastActive = SysTime.fromUnixTime(1_700_000_001, UTC()).stdTime + 4_560_000;
 
+	auto runtime = TestDir("rt");
+	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	CydoConfig config;
-	auto task = parseJSON(exportTaskData([row], config, null, null))["tasks"].array[0];
+	auto task = parseJSON(exportTaskData([row], config, null, null, runtimeBase))["tasks"].array[0];
 	assert(task["entry_point"].str == "agentic");
 	assert(task["created_at"].integer == 1_700_000_000_123);
 	assert(task["last_active"].integer == 1_700_000_001_456);
 
 	row.lastActive = 0;
-	task = parseJSON(exportTaskData([row], config, null, null))["tasks"].array[0];
+	task = parseJSON(exportTaskData([row], config, null, null, runtimeBase))["tasks"].array[0];
 	assert(task["last_active"].integer == 0);
 }
 
@@ -314,7 +317,7 @@ unittest // Export locates history in the profile inherited by a task's environm
 	tasks[1] = TaskData(1, "", root);
 	auto row = Persistence.TaskRow(tid: 1, agentName: "claude", agentSessionId: sessionId,
 		overrides: `{"isolate_environment":false}`);
-	auto events = parseJSON(exportTaskData([row], config, &tasks, null))["events"]["1"].array;
+	auto events = parseJSON(exportTaskData([row], config, &tasks, null, RuntimeDirBase(root, "cydo")))["events"]["1"].array;
 	assert(events.length == 1);
 }
 

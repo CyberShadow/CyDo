@@ -1,5 +1,6 @@
 module cydo.runtime.image.converter;
 
+import cydo.runtime.launch.types : RuntimeDirBase;
 import ae.utils.promise : Promise, Result, reject, resolve, toResult;
 
 public import cydo.protocol : HeicConversionStatus;
@@ -35,12 +36,12 @@ final class UnavailableHeicConverter : HeicConverter
 
 enum maxHeicInputBytes = 32 * 1024 * 1024;
 
-HeicConverter createHeicConverter(bool jailed, void delegate() statusChanged = null)
+HeicConverter createHeicConverter(bool jailed, RuntimeDirBase runtimeBase, void delegate() statusChanged = null)
 {
 	version (linux)
 	{
 		try
-			return BoundedHeicConverter.fromPath(jailed, statusChanged);
+			return BoundedHeicConverter.fromPath(jailed, runtimeBase, statusChanged);
 		catch (Exception e)
 			return new UnavailableHeicConverter(e.msg);
 	}
@@ -113,7 +114,7 @@ version (linux)
 			});
 		}
 
-		static BoundedHeicConverter fromPath(bool jailed, void delegate() statusChanged)
+		static BoundedHeicConverter fromPath(bool jailed, RuntimeDirBase runtimeBase, void delegate() statusChanged)
 		{
 			static string findTool(string name)
 			{
@@ -134,9 +135,9 @@ version (linux)
 				decoderJail.stdinFile = "/tmp/in.heic";
 				decoderJail.stdoutLink = "/tmp/out.jpg";
 				auto decoderCommand = buildHelperJailCommand(decoderJail,
-					[heif] ~ decoderOptions ~ [decoderJail.stdinFile, decoderJail.stdoutLink], bwrap);
+					[heif] ~ decoderOptions ~ [decoderJail.stdinFile, decoderJail.stdoutLink], bwrap, runtimeBase);
 				auto cleanerJail = toolJail(jpegtran);
-				clean = buildHelperJailCommand(cleanerJail, clean, bwrap);
+				clean = buildHelperJailCommand(cleanerJail, clean, bwrap, runtimeBase);
 				decode = (input, limits) => runBoundedFilter(decoderCommand, input, limits,
 					allowEmptyOutput: true);
 			}
