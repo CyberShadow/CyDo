@@ -63,6 +63,10 @@ function captions(root: ParentNode) {
   );
 }
 
+function caption(panel: Element) {
+  return panel.querySelector(":scope > figcaption")?.textContent;
+}
+
 function controls(root: ParentNode) {
   return Array.from(
     root.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"),
@@ -98,7 +102,7 @@ describe("Markdown local file layout", () => {
     ).not.toBeNull();
     const [toggle] = controls(buttons);
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
-    expect(captions(paragraph.nextElementSibling!)).toEqual(["/w/shot.png"]);
+    expect(caption(paragraph.nextElementSibling!)).toBe("/w/shot.png");
 
     await click(toggle!);
     expect(paragraph.nextElementSibling).toBeNull();
@@ -109,28 +113,136 @@ describe("Markdown local file layout", () => {
       "See [PNG link](/x/link.png) and ![Text embed](/x/embed.txt).",
     );
     const paragraph = root.querySelector("p")!;
-    const panels = paragraph.nextElementSibling!;
     const buttons = controls(paragraph);
     expect(buttons).toHaveLength(2);
     const link = buttons[0]!;
     const embed = buttons[1]!;
 
     expect(paragraph.querySelector("a, figure")).toBeNull();
-    expect(panels.classList.contains("local-file-expansions")).toBe(true);
     expect(link.getAttribute("aria-expanded")).toBe("false");
     expect(embed.getAttribute("aria-expanded")).toBe("true");
-    expect(captions(panels)).toEqual(["/x/embed.txt"]);
+    expect(caption(paragraph.nextElementSibling!)).toBe("/x/embed.txt");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fx%2Fembed.txt",
     ]);
 
     await click(link);
     expect(link.getAttribute("aria-expanded")).toBe("true");
-    expect(captions(panels)).toEqual(["/x/link.png", "/x/embed.txt"]);
+    expect(captions(root)).toEqual(["/x/link.png", "/x/embed.txt"]);
 
     await click(embed);
     expect(embed.getAttribute("aria-expanded")).toBe("false");
-    expect(captions(panels)).toEqual(["/x/link.png"]);
+    expect(caption(paragraph.nextElementSibling!)).toBe("/x/link.png");
+  });
+
+  it("places each consecutive embed panel immediately after its source line", async () => {
+    const root = await mount(
+      "First ![one](/x/one.txt)\nSecond ![two](/x/two.txt)",
+    );
+    const [first, second] = controls(root);
+    const firstLine = first!.closest("p")!;
+    const secondLine = second!.closest("p")!;
+    const firstPanels = firstLine.nextElementSibling!;
+
+    expect(caption(firstPanels)).toBe("/x/one.txt");
+    expect(firstPanels.nextElementSibling).toBe(secondLine);
+    expect(caption(secondLine.nextElementSibling!)).toBe("/x/two.txt");
+  });
+
+  it("orders two opened previews by their links on the same line", async () => {
+    const root = await mount(
+      "[one](/x/one.txt) and [two](/x/two.txt)\nFollowing line.",
+    );
+    await click(controls(root)[1]!);
+    await click(controls(root)[0]!);
+
+    const [first, second] = controls(root);
+    const line = first!.closest("p")!;
+    const firstPanel = line.nextElementSibling!;
+    const secondPanel = firstPanel.nextElementSibling!;
+    expect(second!.closest("p")).toBe(line);
+    expect(caption(firstPanel)).toBe("/x/one.txt");
+    expect(caption(secondPanel)).toBe("/x/two.txt");
+    expect(secondPanel.nextElementSibling?.textContent).toBe("Following line.");
+  });
+
+  it("keeps an open preview specific to its original link when a line streams in", async () => {
+    const firstLine = "[original](/w/same.md)";
+    const root = await mount(firstLine);
+    await click(controls(root)[0]!);
+
+    await act(() => {
+      roots.render(markdown(firstLine + "\n[repeated](/w/same.md)"), root);
+    });
+
+    const [original, repeated] = controls(root);
+    expect(original?.getAttribute("aria-expanded")).toBe("true");
+    expect(repeated?.getAttribute("aria-expanded")).toBe("false");
+    const panels = original!.closest("p")!.nextElementSibling!;
+    expect(caption(panels)).toBe("/w/same.md");
+    expect(panels.nextElementSibling).toBe(repeated!.closest("p"));
+    expect(panels.nextElementSibling?.nextElementSibling).toBeNull();
+  });
+
+  it.each([
+    "opening an earlier preview",
+    "appending a line",
+    "closing streamed emphasis",
+  ] as const)("keeps an open nested preview when %s", async (change) => {
+    fetchMock
+      .mockResolvedValueOnce(new Response("[nested](/w/nested.txt)"))
+      .mockImplementation(() => new Promise(() => {}));
+    const text =
+      change === "closing streamed emphasis"
+        ? "*First\nSecond ![outer](/w/outer.md)"
+        : "[earlier](/w/earlier.txt)\n![outer](/w/outer.md)";
+    const root = await mount(text);
+    const nestedControl = () =>
+      root.querySelector<HTMLButtonElement>(
+        '.local-file-expansion button[aria-label$=" /w/nested.txt"]',
+      );
+    await actPoll({
+      description: "the nested Markdown preview's expansion control",
+      ready: () => nestedControl() !== null,
+    });
+    const nested = nestedControl()!;
+    await click(nested);
+    expect(nested.getAttribute("aria-expanded")).toBe("true");
+
+    if (change === "opening an earlier preview") {
+      await click(controls(root)[0]!);
+      expect(captions(root)).toContain("/w/earlier.txt");
+    } else if (change === "appending a line") {
+      await act(() => {
+        roots.render(markdown(text + "\nAppended line."), root);
+      });
+      expect(root.textContent).toContain("Appended line.");
+    } else {
+      await act(() => {
+        roots.render(markdown(text + "*"), root);
+      });
+      expect(root.querySelector("p > em > br")).not.toBeNull();
+    }
+
+    expect(nestedControl()).toBe(nested);
+    expect(nestedControl()?.getAttribute("aria-expanded")).toBe("true");
+    expect(captions(root)).toContain("/w/nested.txt");
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url]) => url === "/api/live-file?tid=7&path=%2Fw%2Fouter.md",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("keeps all single-line text together before its preview", async () => {
+    const root = await mount("Before ![file](/x/a.txt) after.");
+    const paragraph = root.querySelector("p")!;
+
+    expect(paragraph.textContent.replace(/\s+/g, " ")).toBe(
+      "Before file after.",
+    );
+    expect(caption(paragraph.nextElementSibling!)).toBe("/x/a.txt");
+    expect(paragraph.nextElementSibling?.nextElementSibling).toBeNull();
   });
 
   it.each([
@@ -166,11 +278,29 @@ describe("Markdown local file layout", () => {
     const outerPanels = outer.querySelector(":scope > p")!.nextElementSibling!;
     const nestedList = outerPanels.nextElementSibling!;
 
-    expect(captions(outerPanels)).toEqual(["/x/first.txt"]);
+    expect(caption(outerPanels)).toBe("/x/first.txt");
     expect(nestedList.tagName).toBe("UL");
     expect(
-      captions(nestedList.querySelector("li > p")!.nextElementSibling!),
-    ).toEqual(["/x/second.txt"]);
+      caption(nestedList.querySelector("li > p")!.nextElementSibling!),
+    ).toBe("/x/second.txt");
+  });
+
+  it("places both multiline item previews before the nested list", async () => {
+    const root = await mount(
+      "- First ![one](/x/one.txt)\n  Second ![two](/x/two.txt)\n  - Nested item",
+    );
+    const outer = root.querySelector(".markdown > ul > li")!;
+    const [first, second] = controls(outer);
+    const firstPanels = first!.closest("p")!.nextElementSibling!;
+    const secondLine = second!.closest("p")!;
+    const secondPanels = secondLine.nextElementSibling!;
+
+    expect(caption(firstPanels)).toBe("/x/one.txt");
+    expect(firstPanels.nextElementSibling).toBe(secondLine);
+    expect(caption(secondPanels)).toBe("/x/two.txt");
+    expect(secondPanels.nextElementSibling).toBe(
+      outer.querySelector(":scope > ul"),
+    );
   });
 
   it("discards overrides when Markdown replaces existing text", async () => {

@@ -48,9 +48,10 @@ function isParent(
 // Render a block-level node
 function BlockNode({ node }: { node: RootContent }): VNode | null {
   switch (node.type) {
-    case "heading":
-    case "paragraph": {
-      const tag = node.type === "heading" ? (`h${node.depth}` as const) : "p";
+    case "paragraph":
+      return <ParagraphNode nodes={node.children} />;
+    case "heading": {
+      const tag = `h${node.depth}` as const;
       return (
         <LinkHost nodes={node.children}>
           {h(tag, null, <InlineChildren nodes={node.children} />)}
@@ -111,6 +112,51 @@ function BlockNode({ node }: { node: RootContent }): VNode | null {
       }
       return null;
   }
+}
+
+function ParagraphNode({ nodes }: { nodes: PhrasingContent[] }): VNode {
+  const lines: PhrasingContent[][] = [];
+  const lineEnds: number[] = [];
+  let lineStart = 0;
+  // Only direct breaks split a paragraph. Breaks inside inline nodes stay
+  // with those nodes, including any links and panels they contain.
+  nodes.forEach((node, i) => {
+    if (node.type === "break") {
+      lines.push(nodes.slice(lineStart, i));
+      lineEnds.push(i);
+      lineStart = i + 1;
+    }
+  });
+  lines.push(nodes.slice(lineStart));
+  lineEnds.push(nodes.length);
+
+  const { panelsByGroup, ...host } = useLinkHost(lines);
+  const children: VNode[] = [];
+  let start = 0;
+  panelsByGroup.forEach((panels, line) => {
+    const last = line === lines.length - 1;
+    if (panels.length === 0 && !last) return;
+
+    const end = lineEnds[line]!;
+    children.push(
+      <p
+        key={start}
+        class={
+          `${start > 0 ? "paragraph-continuation" : ""} ${last ? "" : "paragraph-interrupted"}`.trim() ||
+          undefined
+        }
+      >
+        <InlineChildren nodes={nodes.slice(start, end)} />
+      </p>,
+    );
+    // Keep figures as siblings so their link keys survive line regrouping.
+    children.push(...panels);
+    start = end + 1;
+  });
+
+  return (
+    <LinkHostContext.Provider value={host}>{children}</LinkHostContext.Provider>
+  );
 }
 
 // Render a list item
@@ -265,62 +311,67 @@ interface LinkHostState {
 const LinkHostContext = createContext<LinkHostState | null>(null);
 const InsideAnchorContext = createContext(false);
 
-function useLinkHost(nodes: readonly (PhrasingContent | TableCell)[]) {
+function useLinkHost(
+  groups: readonly (readonly (PhrasingContent | TableCell)[])[],
+) {
   const access = useContext(LocalFileContext);
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(
     () => new Map(),
   );
   const links = new Map<FileLinkNode, HostedLink>();
   const controlsByAnchor = new Map<FileLinkNode, VNode[]>();
-  const panels: VNode[] = [];
   const occurrences = new Map<string, number>();
-  for (const { node, target, anchor } of collectLocalFileLinks(
-    nodes,
-    access?.baseDir ?? null,
-  )) {
-    if (target.kind === "unresolved") {
-      links.set(node, target);
-      continue;
-    }
+  const panelsByGroup = groups.map((nodes) => {
+    const panels: VNode[] = [];
+    for (const { node, target, anchor } of collectLocalFileLinks(
+      nodes,
+      access?.baseDir ?? null,
+    )) {
+      if (target.kind === "unresolved") {
+        links.set(node, target);
+        continue;
+      }
 
-    const { path } = target;
-    const group = JSON.stringify([node.type, path]);
-    const occurrence = occurrences.get(group) ?? 0;
-    occurrences.set(group, occurrence + 1);
-    const key = `${group}:${occurrence}`;
-    const expanded =
-      overrides.get(key) ??
-      (node.type === "image" && !access?.ancestorPaths.includes(path));
-    const toggle = () => {
-      setOverrides((previous) => new Map(previous).set(key, !expanded));
-    };
-    links.set(node, { ...target, expanded, toggle });
-    if (access && anchor) {
-      const controls = controlsByAnchor.get(anchor) ?? [];
-      controls.push(
-        <LocalFileControls
-          key={key}
-          path={path}
-          expanded={expanded}
-          toggle={toggle}
-        />,
-      );
-      controlsByAnchor.set(anchor, controls);
+      const { path } = target;
+      const group = JSON.stringify([node.type, path]);
+      const occurrence = occurrences.get(group) ?? 0;
+      occurrences.set(group, occurrence + 1);
+      const key = `${group}:${occurrence}`;
+      const expanded =
+        overrides.get(key) ??
+        (node.type === "image" && !access?.ancestorPaths.includes(path));
+      const toggle = () => {
+        setOverrides((previous) => new Map(previous).set(key, !expanded));
+      };
+      links.set(node, { ...target, expanded, toggle });
+      if (access && anchor) {
+        const controls = controlsByAnchor.get(anchor) ?? [];
+        controls.push(
+          <LocalFileControls
+            key={key}
+            path={path}
+            expanded={expanded}
+            toggle={toggle}
+          />,
+        );
+        controlsByAnchor.set(anchor, controls);
+      }
+      if (access && expanded) {
+        panels.push(
+          <figure key={key} class="local-file-expansion">
+            <figcaption class="local-file-expansion-caption" title={path}>
+              {path}
+            </figcaption>
+            <div class="local-file-expansion-body">
+              <LiveFilePreview path={path} />
+            </div>
+          </figure>,
+        );
+      }
     }
-    if (access && expanded) {
-      panels.push(
-        <figure key={key} class="local-file-expansion">
-          <figcaption class="local-file-expansion-caption" title={path}>
-            {path}
-          </figcaption>
-          <div class="local-file-expansion-body">
-            <LiveFilePreview path={path} />
-          </div>
-        </figure>,
-      );
-    }
-  }
-  return { links, controlsByAnchor, panels };
+    return panels;
+  });
+  return { links, controlsByAnchor, panelsByGroup };
 }
 
 function LinkHost({
@@ -330,13 +381,16 @@ function LinkHost({
   nodes: readonly (PhrasingContent | TableCell)[];
   children: ComponentChildren;
 }) {
-  const { panels, ...host } = useLinkHost(nodes);
+  const {
+    panelsByGroup: [panels],
+    ...host
+  } = useLinkHost([nodes]);
   return (
     <>
       <LinkHostContext.Provider value={host}>
         {children}
       </LinkHostContext.Provider>
-      {panels.length > 0 && <div class="local-file-expansions">{panels}</div>}
+      {panels!.length > 0 && <div class="local-file-expansions">{panels}</div>}
     </>
   );
 }

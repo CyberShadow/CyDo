@@ -1749,6 +1749,14 @@ button.task-bar-title {
   margin-bottom: 0;
 }
 
+.markdown p.paragraph-interrupted {
+  margin-bottom: 0;
+}
+
+.markdown p.paragraph-continuation {
+  margin-top: 0;
+}
+
 .markdown h1,
 .markdown h2,
 .markdown h3,
@@ -1836,9 +1844,13 @@ button.task-bar-title {
 }
 
 .local-file-expansion {
-  margin: 0;
+  margin: 0.5em 0;
   border: 1px solid var(--border);
   min-width: 0;
+}
+
+.local-file-expansions > .local-file-expansion {
+  margin: 0;
 }
 
 .local-file-expansion-caption {
