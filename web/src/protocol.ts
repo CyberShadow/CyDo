@@ -263,8 +263,9 @@ export interface TaskListEntry {
   alive: boolean;
   resumable: boolean;
   isProcessing: boolean;
-  stdinClosed?: boolean;
-  canStop?: boolean;
+  ending?: boolean;
+  canKill?: boolean;
+  killScope?: string | null;
   needsAttention?: boolean;
   hasPendingQuestion?: boolean;
   notificationBody?: string;

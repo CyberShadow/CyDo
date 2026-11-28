@@ -1904,8 +1904,9 @@ struct TaskListEntry
 	bool alive;
 	bool resumable;
 	bool isProcessing;
-	bool stdinClosed;
-	bool canStop;
+	bool ending;
+	bool canKill;
+	string killScope;
 	bool needsAttention;
 	bool hasPendingQuestion;
 	string notificationBody;

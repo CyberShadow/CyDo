@@ -9,7 +9,7 @@ import {
 import { isTaskWaiting } from "../../web/src/taskStatus";
 import type { TaskState } from "../../web/src/types";
 import { harnessTest } from "../lib/harness";
-import { stopTask } from "../lib/session-lifecycle";
+import { killTask } from "../lib/session-lifecycle";
 import { currentMessageList, toolResult } from "../lib/rendered-fixtures";
 
 const askAnswerTimeout = 90_000;
@@ -543,7 +543,7 @@ harnessTest(
     await expect(
       view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
     ).toBeVisible();
-    await stopTask(client, 2);
+    await killTask(client, 2);
   },
 );
 
@@ -606,7 +606,7 @@ harnessTest(
     );
     // master ask-answer.spec.ts:1487
     assert.equal(typeof question.qid, "number");
-    client.stopTask(4);
+    client.killTask(4);
     await client.waitFor("stalled grandchild exits after Kill", () =>
       client.tasks.get(4)?.alive === false,
     );

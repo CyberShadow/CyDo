@@ -98,7 +98,7 @@ describe("computeStatusClass", () => {
     expect(computeStatusClass({ ...live, status: "waiting" })).toBe("waiting");
   });
   it("shows a live idle task with closed stdin as ending even when its status is waiting", () => {
-    const ending = { ...live, status: "waiting", stdinClosed: true };
+    const ending = { ...live, status: "waiting", ending: true };
     expect(computeStatusClass(ending)).toBe("ending");
     expect(isTaskWaiting(ending)).toBe(false);
     expect(isTaskWaiting({ ...ending, isProcessing: true })).toBe(true);
@@ -124,7 +124,7 @@ function task(tid: number, extra: Partial<SidebarTask> = {}): SidebarTask {
   return {
     tid,
     alive: false,
-    canStop: false,
+    canKill: false,
     resumable: false,
     isProcessing: false,
     childCount: 0,

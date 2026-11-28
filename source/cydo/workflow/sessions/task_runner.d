@@ -828,8 +828,19 @@ class TaskSessionRunner
 
 	bool taskCanKill(int tid)
 	{
+		string killScope;
+		return taskCanKill(tid, killScope);
+	}
+
+	bool taskCanKill(int tid, out string killScope)
+	{
 		auto session = sessionForTask(tid);
-		return tid in pendingDiskExits_ || (session !is null && session.canKill);
+		if (session !is null && session.canKill)
+		{
+			killScope = session.killScope;
+			return true;
+		}
+		return (tid in pendingDiskExits_) !is null;
 	}
 
 	TaskHistoryResolution resolveTaskHistory(int tid)

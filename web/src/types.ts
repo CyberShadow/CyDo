@@ -357,8 +357,9 @@ export interface TaskState {
   sessionStatus?: string | null;
   turnWorking: boolean;
   isProcessing: boolean;
-  stdinClosed: boolean;
-  canStop: boolean;
+  ending: boolean;
+  canKill: boolean;
+  killScope?: string;
   needsAttention: boolean;
   hasPendingQuestion: boolean;
   totalCost?: number;
@@ -455,7 +456,7 @@ export function makeTaskState(
   relationType?: string,
   status: TaskStatus = "pending",
   isProcessing: boolean = false,
-  stdinClosed: boolean = false,
+  ending: boolean = false,
   needsAttention: boolean = false,
   hasPendingQuestion: boolean = false,
   taskType?: string,
@@ -465,7 +466,8 @@ export function makeTaskState(
   agentName?: string,
   entryPoint?: string,
   archiving: boolean = false,
-  canStop: boolean = alive,
+  canKill: boolean = alive,
+  killScope?: string,
   driver?: string,
 ): TaskState {
   return {
@@ -482,8 +484,9 @@ export function makeTaskState(
     sessionStatus: null,
     turnWorking: false,
     isProcessing,
-    stdinClosed,
-    canStop,
+    ending,
+    canKill,
+    killScope,
     needsAttention,
     hasPendingQuestion,
     alive,

@@ -25,8 +25,9 @@ interface ExportTaskEntry {
   parent_tid?: number;
   relation_type?: string;
   status?: TaskStatus;
-  stdinClosed?: boolean;
-  canStop?: boolean;
+  ending?: boolean;
+  canKill?: boolean;
+  killScope?: string | null;
   task_type?: string;
   archived?: boolean;
   archiving?: boolean;
@@ -90,7 +91,7 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
       entry.relation_type,
       entry.status ?? "completed",
       false, // isProcessing
-      entry.stdinClosed ?? false,
+      entry.ending ?? false,
       false, // needsAttention
       false, // hasPendingQuestion
       entry.task_type,
@@ -100,7 +101,8 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
       entry.agent_name,
       entry.entry_point,
       entry.archiving ?? false,
-      entry.canStop ?? entry.alive ?? false,
+      entry.canKill ?? entry.alive ?? false,
+      entry.killScope ?? undefined,
       entry.driver,
     );
     const batch = new WriteBatch();
@@ -202,10 +204,10 @@ export function useExportedTaskManager(): TaskManager {
         .map((t) => ({
           tid: t.tid,
           alive: t.alive,
-          canStop: t.canStop,
+          canKill: t.canKill,
           resumable: t.resumable,
           isProcessing: t.isProcessing,
-          stdinClosed: t.stdinClosed,
+          ending: t.ending,
           title: t.title,
           parentTid: t.parentTid,
           childCount: t.childCount,
@@ -231,7 +233,7 @@ export function useExportedTaskManager(): TaskManager {
     tasksLoaded: true,
     send: noop,
     interrupt: noop,
-    stop: noop,
+    kill: noop,
     closeStdin: noop,
     resume: noop,
     promote: noop,

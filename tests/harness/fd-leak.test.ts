@@ -5,7 +5,7 @@ import { taskView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
-import { stopTask } from "../lib/session-lifecycle";
+import { killTask } from "../lib/session-lifecycle";
 
 function getFdCount(pid: number): number {
   return readdirSync(`/proc/${pid}/fd`).length;
@@ -79,7 +79,7 @@ async function runSessionCycle(
   await expect(view.locator(".suggestions")).toBeVisible();
   // master fd-leak.spec.ts:81
   // master fd-leak.spec.ts:124
-  await stopTask(client, tid);
+  await killTask(client, tid);
   await client.waitForHistory();
   await client.waitFor("backend child processes from the session cycle to exit", () =>
     backendChildren(backendPid).every((pid) => previousChildren.has(pid)),

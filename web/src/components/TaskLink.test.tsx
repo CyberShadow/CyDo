@@ -23,7 +23,7 @@ describe("taskLinkStatus", () => {
     ["alive", { alive: true }, { tone: "alive", label: "Active" }],
     [
       "ending",
-      { alive: true, stdinClosed: true },
+      { alive: true, ending: true, canKill: true },
       { tone: "ending", label: "Ending" },
     ],
     ["failed", { status: "failed" }, { tone: "failed", label: "Failed" }],

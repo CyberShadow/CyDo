@@ -6,10 +6,10 @@ export interface SidebarTask {
   tid: number;
   lastActive?: number;
   alive: boolean;
-  canStop: boolean;
+  canKill: boolean;
   resumable: boolean;
   isProcessing: boolean;
-  stdinClosed?: boolean;
+  ending?: boolean;
   title?: string;
   parentTid?: number;
   childCount: number;
@@ -60,7 +60,7 @@ function insertArchiveNodes(nodes: TreeNode[]): TreeNode[] {
       task: {
         tid: 0,
         alive: false,
-        canStop: false,
+        canKill: false,
         resumable: false,
         isProcessing: false,
         title: "Archive",
@@ -120,7 +120,7 @@ export function buildTree(
       task: {
         tid: 0,
         alive: false,
-        canStop: false,
+        canKill: false,
         resumable: false,
         isProcessing: false,
         title: "Archive",
@@ -147,7 +147,7 @@ export function buildTree(
       task: {
         tid: 0,
         alive: false,
-        canStop: false,
+        canKill: false,
         resumable: false,
         isProcessing: false,
         title: "Import",

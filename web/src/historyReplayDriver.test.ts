@@ -32,7 +32,7 @@ const BASE_ENTRY: TaskSnapshotEntry = {
   alive: false,
   resumable: true,
   isProcessing: false,
-  canStop: false,
+  canKill: false,
   needsAttention: false,
   hasPendingQuestion: false,
   title: "Reloaded task",

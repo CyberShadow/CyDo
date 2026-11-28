@@ -2,11 +2,11 @@ import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 
-export async function stopTask(client: HarnessClient, tid: number) {
+export async function killTask(client: HarnessClient, tid: number) {
   const view = taskView(client, tid);
   await expect(view.locator(".btn-banner-stop")).toBeEnabled();
   // master fixtures.ts:206
-  client.stopTask(tid);
+  client.killTask(tid);
   // master fixtures.ts:207
   await expect(view.locator(".btn-banner-archive")).toBeVisible();
 }

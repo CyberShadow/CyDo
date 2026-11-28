@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import type { TaskMessage } from "../../web/src/protocol";
 import {
   activeStatusBand,
   test,
@@ -187,4 +188,55 @@ test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, asy
     resumeCopilotChildren(stopped);
   }
   await expect(page.locator(".btn-banner-archive")).toBeVisible();
+});
+
+// Claude exposes the real agent process exit code for the interrupted task.
+test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async ({
+  page,
+  agentType,
+}) => {
+  // The process exit code is available on the wire, while the task bar
+  // only shows whether the process is still alive.
+  const exitCodes: number[] = [];
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", ({ payload }) => {
+      const frame: Partial<TaskMessage> = JSON.parse(payload.toString());
+      const { event } = frame;
+      if (event?.type === "process/exit") {
+        exitCodes.push(event.code);
+      }
+    });
+  });
+
+  await enterSession(page);
+  const command = "run command tail -f /dev/null";
+  await sendMessage(page, command);
+  await expect(page.locator(".tool-call", { hasText: "tail -f /dev/null" })).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+
+  await page.getByRole("button", { name: "End", exact: true }).click();
+  const band = activeStatusBand(page);
+  const kill = page.getByRole("button", { name: "Kill", exact: true });
+  const archive = page.getByRole("button", { name: "Archive", exact: true });
+  await expect(band).toHaveAttribute("data-status", "ending");
+  await expect(kill).toBeVisible();
+  await expect(kill).toBeEnabled();
+
+  // Leave End in effect long enough to catch an automatic force-kill.
+  await page.waitForTimeout(3_000);
+  await expect(band).toHaveAttribute("data-status", "ending");
+  await expect(archive).not.toBeVisible();
+
+  await kill.click();
+  await expect(archive).toBeVisible({ timeout: 5_000 });
+  expect(exitCodes).toEqual([-9]);
+  await expect(
+    page.locator(".sidebar-item.active .task-type-icon.failed"),
+  ).toBeVisible({ timeout: 5_000 });
+
+  await page.reload();
+  await expect(
+    page.locator(".message.user-message", { hasText: command }),
+  ).toBeVisible();
 });

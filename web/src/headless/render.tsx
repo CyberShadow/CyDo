@@ -150,7 +150,7 @@ function taskMarkup(client: RenderClient, tid: number) {
       isActive
       onSend={unexpectedInteraction}
       onInterrupt={unexpectedInteraction}
-      onStop={unexpectedInteraction}
+      onKill={unexpectedInteraction}
       onCloseStdin={unexpectedInteraction}
       onResume={unexpectedInteraction}
       onPromote={unexpectedInteraction}

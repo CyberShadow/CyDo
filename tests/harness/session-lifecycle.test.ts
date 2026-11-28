@@ -7,7 +7,7 @@ import { harnessTest } from "../lib/harness";
 import {
   fillComposer,
   sendFromComposer,
-  stopTask,
+  killTask,
 } from "../lib/session-lifecycle";
 
 async function resumeIdleTask(
@@ -45,7 +45,7 @@ harnessTest(
     await client.reloadHistory(tid);
     await expect(band).toHaveAttribute("data-status", "working");
 
-    await stopTask(client, tid);
+    await killTask(client, tid);
     await expect(band).toHaveAttribute("data-status", "idle");
   },
 );
@@ -87,7 +87,7 @@ harnessTest(
     client.answerAskUserQuestion(tid, [{ selectedOptions: ["Yes"] }]);
     await expect(band).toHaveAttribute("data-status", "working");
 
-    await stopTask(client, tid);
+    await killTask(client, tid);
     await expect(band).toHaveAttribute("data-status", "idle");
   },
 );
@@ -141,7 +141,7 @@ harnessTest(
     await client.reloadHistory(tid);
     await expect(band).toHaveAttribute("data-status", "working");
 
-    await stopTask(client, tid);
+    await killTask(client, tid);
     await expect(band).toHaveAttribute("data-status", "idle");
   },
 );
@@ -159,7 +159,7 @@ harnessTest(
         hasText: "nodups",
       }),
     ).toBeVisible();
-    await stopTask(client, tid);
+    await killTask(client, tid);
 
     const view = taskView(client, tid);
     const countUserRows = async () => {
@@ -198,7 +198,7 @@ harnessTest(
         hasText: "resume-idle",
       }),
     ).toBeVisible();
-    await stopTask(client, tid);
+    await killTask(client, tid);
     await resumeIdleTask(client, tid, true);
     await fillComposer(client, tid, "hello");
   },
@@ -217,7 +217,7 @@ harnessTest(
         hasText: "pre-resume",
       }),
     ).toBeVisible();
-    await stopTask(client, tid);
+    await killTask(client, tid);
     await resumeIdleTask(client, tid);
     await sendFromComposer(client, tid, 'Please reply with "post-resume"');
     await expect(
@@ -240,7 +240,7 @@ harnessTest(
     // master session-lifecycle.spec.ts:136
     await expect(assistantText(view, "before-auto")).toBeVisible();
     // master session-lifecycle.spec.ts:140
-    await stopTask(client, tid);
+    await killTask(client, tid);
 
     await sendFromComposer(client, tid, 'Please reply with "after-auto"');
     // master session-lifecycle.spec.ts:145

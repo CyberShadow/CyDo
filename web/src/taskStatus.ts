@@ -1,13 +1,13 @@
 export function computeStatusClass(t: {
   isProcessing: boolean;
   alive: boolean;
-  stdinClosed?: boolean;
+  ending?: boolean;
   resumable: boolean;
   status?: string;
   hasMessages?: boolean;
 }): string {
   if (t.isProcessing) return t.status === "waiting" ? "waiting" : "processing";
-  if (t.alive && t.stdinClosed) return "ending";
+  if (t.alive && t.ending) return "ending";
   // Between turns but not idle: its background work or sub-tasks will
   // start the next turn.
   if (t.alive) return t.status === "waiting" ? "waiting" : "alive";
@@ -27,12 +27,12 @@ export function isTaskWaiting(
 
 export function canKillTask({
   alive,
-  canStop,
+  canKill,
 }: {
   alive: boolean;
-  canStop: boolean;
+  canKill: boolean;
 }): boolean {
-  return alive && canStop;
+  return alive && canKill;
 }
 
 export function canResumeTask({

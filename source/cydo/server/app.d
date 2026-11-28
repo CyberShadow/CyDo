@@ -1709,7 +1709,7 @@ class App
 			case "unsend_message":    handleUnsendMessage(ws, json); break;
 			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
 			case "close_stdin":       handleCloseStdinMsg(json); break;
-			case "stop":              handleKillMsg(json); break;
+			case "kill":              handleKillMsg(json); break;
 			case "dismiss_attention": handleDismissAttention(json); break;
 			case "fork_task":         handleForkTaskMsg(ws, json); break;
 			case "undo_task":         handleUndoTaskMsg(ws, json); break;
@@ -5277,11 +5277,6 @@ class App
 		return taskSessionRunner.taskAlive(tid);
 	}
 
-	private bool taskCanKill(int tid)
-	{
-		return taskSessionRunner.taskCanKill(tid);
-	}
-
 	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
 	private string driverForTask(int tid)
 	{
@@ -5309,10 +5304,11 @@ class App
 			auto td = taskScope.tid in tasks;
 			assert(td !is null, "Captured task disappeared while building task list");
 			auto alive = taskAlive(taskScope.tid);
-			auto canStop = taskCanKill(taskScope.tid);
+			string killScope;
+			auto canKill = taskSessionRunner.taskCanKill(taskScope.tid, killScope);
 			auto driver = driverForTask(taskScope.tid);
-			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canStop, driver,
-				taskSessionRunner.usageProfileForTask(taskScope.tid));
+			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill, driver,
+				taskSessionRunner.usageProfileForTask(taskScope.tid), killScope);
 		}
 		return buildTasksListPackets(entries);
 	}
@@ -5325,9 +5321,11 @@ class App
 		auto childCounts = countTaskListChildren(scopes);
 		auto td = tid in tasks;
 		assert(td !is null, "Task update requested for missing task");
+		string killScope;
+		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcast(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(*td, childCounts[tid], taskAlive(tid), taskCanKill(tid),
-				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid)))));
+			buildTaskEntry(*td, childCounts[tid], taskAlive(tid), canKill,
+				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), killScope))));
 	}
 
 	private void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -10549,7 +10547,7 @@ unittest
 
 version (unittest) private void testSubmissionThroughExit(string scenario)
 {
-	import std.algorithm : canFind, startsWith;
+	import std.algorithm : canFind, find, startsWith;
 	import cydo.protocol : AnswerResult;
 	import cydo.workflow.tools.backend : RecordingEnricher;
 	import cydo.domain.tasks.model : PendingContinuation;
@@ -14588,7 +14586,7 @@ unittest
 	auto socket = fixture.base.socket;
 	auto message = WsMessage(tid: fixture.tid, workspace: "local");
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
-		"background_tool_call", "close_stdin", "stop", "dismiss_attention", "fork_task", "undo_task",
+		"background_tool_call", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
 		"ask_user_response", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",

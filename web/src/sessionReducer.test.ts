@@ -127,7 +127,7 @@ describe("turn activity band", () => {
       state.sessionStatus,
       state.isProcessing,
       state.turnWorking,
-      state.stdinClosed,
+      state.ending,
       state.alive,
     );
   }

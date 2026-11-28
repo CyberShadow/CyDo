@@ -347,8 +347,8 @@ export class Connection {
     this.send(JSON.stringify({ type: "interrupt", tid }));
   }
 
-  sendStop(tid: number) {
-    this.send(JSON.stringify({ type: "stop", tid }));
+  sendKill(tid: number) {
+    this.send(JSON.stringify({ type: "kill", tid }));
   }
 
   sendCloseStdin(tid: number) {

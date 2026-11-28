@@ -1,7 +1,7 @@
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
-import { stopTask } from "../lib/session-lifecycle";
+import { endTask } from "../lib/session-lifecycle";
 import {
   confirmConversationUndo,
   previewUndo,
@@ -33,7 +33,7 @@ harnessTest(
     ).toBeVisible();
 
     // master undo-steering.spec.ts:36
-    await stopTask(client, tid);
+    await endTask(client, tid);
     // master undo-steering.spec.ts:41
     await expect(
       view.locator(".message.user-message:not(.pending)", {

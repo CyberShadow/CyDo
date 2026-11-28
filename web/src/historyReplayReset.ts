@@ -109,8 +109,9 @@ type TaskResetLifecycle = Pick<
   TaskState,
   | "alive"
   | "isProcessing"
-  | "stdinClosed"
-  | "canStop"
+  | "ending"
+  | "canKill"
+  | "killScope"
   | "needsAttention"
   | "hasPendingQuestion"
 >;
@@ -166,8 +167,9 @@ export function resetTaskForHistoryReplay(
   const reset = resetTaskTimeline(task, {
     alive: task.alive,
     isProcessing: task.isProcessing,
-    stdinClosed: task.stdinClosed,
-    canStop: task.canStop,
+    ending: task.ending,
+    canKill: task.canKill,
+    killScope: task.killScope,
     needsAttention: task.needsAttention,
     hasPendingQuestion: task.hasPendingQuestion,
   });
@@ -200,8 +202,9 @@ export function resetTaskForReload(
     ...resetTaskTimeline(task, {
       alive: false,
       isProcessing: false,
-      stdinClosed: false,
-      canStop: false,
+      ending: false,
+      canKill: false,
+      killScope: undefined,
       needsAttention: false,
       hasPendingQuestion: false,
     }),

@@ -73,7 +73,7 @@ function session(
         onBackgroundToolCall={onBackgroundToolCall}
         onSend={() => {}}
         onInterrupt={() => {}}
-        onStop={() => {}}
+        onKill={() => {}}
         onCloseStdin={() => {}}
         onResume={() => {}}
         onFork={() => {}}

@@ -55,7 +55,7 @@ function AppContent() {
     tasksLoaded,
     send,
     interrupt,
-    stop,
+    kill,
     closeStdin,
     resume,
     promote,
@@ -649,7 +649,7 @@ function AppContent() {
                           isActive={isActive}
                           onSend={send}
                           onInterrupt={interrupt}
-                          onStop={stop}
+                          onKill={kill}
                           onCloseStdin={closeStdin}
                           onResume={resume}
                           onPromote={promote}

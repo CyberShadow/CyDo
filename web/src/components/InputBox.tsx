@@ -28,7 +28,7 @@ interface CommonProps {
   getHeicConversion: () => HeicConversionStatus;
   onInterrupt: () => void;
   isProcessing: boolean;
-  stdinClosed?: boolean;
+  ending?: boolean;
   disabled: boolean;
   inputRef?: RefObject<HTMLTextAreaElement>;
   insertTextRef?: RefObject<((text: string) => void) | null>;
@@ -474,11 +474,11 @@ function ImagePreviews({
 }
 
 function inputPlaceholder({
-  stdinClosed,
+  ending,
   disabled,
   isProcessing,
-}: Pick<CommonProps, "stdinClosed" | "disabled" | "isProcessing">) {
-  return stdinClosed
+}: Pick<CommonProps, "ending" | "disabled" | "isProcessing">) {
+  return ending
     ? "Session ending..."
     : disabled
       ? "Connecting..."
@@ -499,7 +499,7 @@ function OrdinaryInputBox({
   onSend,
   onInterrupt,
   isProcessing,
-  stdinClosed,
+  ending,
   disabled,
   heicConversion,
   getHeicConversion,
@@ -556,7 +556,7 @@ function OrdinaryInputBox({
     onDragLeave,
     onDrop,
   } = useImageAttachments(
-    !disabled && !stdinClosed,
+    !disabled && !ending,
     getHeicConversion,
     undefined,
     undefined,
@@ -813,13 +813,13 @@ function OrdinaryInputBox({
         }}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
-        placeholder={inputPlaceholder({ stdinClosed, disabled, isProcessing })}
+        placeholder={inputPlaceholder({ ending, disabled, isProcessing })}
         disabled={disabled}
         rows={1}
       />
       <AttachButton
         key="attach"
-        disabled={disabled || !!stdinClosed}
+        disabled={disabled || !!ending}
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
@@ -832,9 +832,7 @@ function OrdinaryInputBox({
         key="send"
         class="btn btn-send"
         onClick={send}
-        disabled={
-          disabled || !!stdinClosed || (!text.trim() && images.length === 0)
-        }
+        disabled={disabled || !!ending || (!text.trim() && images.length === 0)}
       >
         Send
       </button>
@@ -845,7 +843,7 @@ function OrdinaryInputBox({
 function ControlledInputBox({
   onInterrupt,
   isProcessing,
-  stdinClosed,
+  ending,
   disabled,
   heicConversion,
   getHeicConversion,
@@ -874,7 +872,7 @@ function ControlledInputBox({
     onDragLeave,
     onDrop,
   } = useImageAttachments(
-    !disabled && !stdinClosed,
+    !disabled && !ending,
     getHeicConversion,
     composerResetToken,
     imageStore,
@@ -992,13 +990,13 @@ function ControlledInputBox({
         }}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
-        placeholder={inputPlaceholder({ stdinClosed, disabled, isProcessing })}
+        placeholder={inputPlaceholder({ ending, disabled, isProcessing })}
         disabled={disabled}
         rows={1}
       />
       <AttachButton
         key="attach"
-        disabled={disabled || !!stdinClosed}
+        disabled={disabled || !!ending}
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
@@ -1014,7 +1012,7 @@ function ControlledInputBox({
         disabled={
           disabled ||
           submitDisabled ||
-          !!stdinClosed ||
+          !!ending ||
           (!value.trim() && images.length === 0)
         }
       >

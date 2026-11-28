@@ -31,7 +31,7 @@ const entry: TaskListEntry = {
   archiving: true,
   needsAttention: true,
   hasPendingQuestion: true,
-  canStop: false,
+  canKill: false,
   draft: "Server draft",
 };
 
@@ -57,7 +57,7 @@ it("initializes task state from a snapshot entry", () => {
     archiving: true,
     needsAttention: true,
     hasPendingQuestion: true,
-    canStop: false,
+    canKill: false,
     serverDraft: entry.draft,
   });
 });

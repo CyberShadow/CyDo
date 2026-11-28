@@ -300,8 +300,8 @@ export class HarnessClient {
     this.send({ type: "interrupt", tid });
   }
 
-  stopTask(tid: number) {
-    this.send({ type: "stop", tid });
+  killTask(tid: number) {
+    this.send({ type: "kill", tid });
   }
 
   closeStdin(tid: number) {

@@ -197,31 +197,37 @@ describe("task bar", () => {
     },
   );
 
-  it("uses the exported lifecycle slot and keeps the theme toggle last", () => {
-    const root = roots.create();
-    roots.render(
-      bar({
-        exportMode: true,
-        alive: true,
-        canStop: true,
-        tasksLoading: true,
-      }),
-      root,
-    );
+  it.each([true, false])(
+    "uses the exported lifecycle slot when alive is %s",
+    (alive) => {
+      const root = roots.create();
+      roots.render(
+        bar({
+          exportMode: true,
+          alive,
+          canKill: true,
+          resumable: true,
+          onResume: vi.fn(),
+          onSetArchived: vi.fn(),
+          tasksLoading: true,
+        }),
+        root,
+      );
 
-    const taskBar = root.querySelector(".task-bar")!;
-    expect(taskBar.hasAttribute("data-connection")).toBe(false);
-    expect(taskBar.querySelector(".task-bar-exported")?.textContent).toBe(
-      "Exported",
-    );
-    expect(taskBar.textContent).not.toContain("Loading…");
-    expect(
-      taskBar.querySelector(
-        ".btn-banner-end, .btn-banner-stop, .btn-banner-resume, .btn-banner-archive",
-      ),
-    ).toBeNull();
-    expect(taskBar.lastElementChild?.matches(".theme-toggle")).toBe(true);
-  });
+      const taskBar = root.querySelector(".task-bar")!;
+      expect(taskBar.hasAttribute("data-connection")).toBe(false);
+      expect(taskBar.querySelector(".task-bar-exported")?.textContent).toBe(
+        "Exported",
+      );
+      expect(taskBar.textContent).not.toContain("Loading…");
+      expect(
+        taskBar.querySelector(
+          ".btn-banner-end, .btn-banner-stop, .btn-banner-resume, .btn-banner-archive",
+        ),
+      ).toBeNull();
+      expect(taskBar.lastElementChild?.matches(".theme-toggle")).toBe(true);
+    },
+  );
 
   it.each([
     [true, ["End", "Kill"]],
@@ -231,7 +237,7 @@ describe("task bar", () => {
     roots.render(
       bar({
         alive,
-        canStop: true,
+        canKill: true,
         resumable: true,
         onResume: vi.fn(),
         onSetArchived: vi.fn(),

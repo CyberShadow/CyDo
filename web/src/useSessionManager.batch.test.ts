@@ -638,7 +638,7 @@ describe("task event batches", () => {
           isActive: true,
           onSend: noop,
           onInterrupt: noop,
-          onStop: noop,
+          onKill: noop,
           onCloseStdin: noop,
           onResume: noop,
           onFork: noop,

@@ -52,7 +52,7 @@ function mount(
   mode: "ordinary" | "controlled",
   options: {
     disabled?: boolean;
-    stdinClosed?: boolean;
+    ending?: boolean;
     composerResetToken?: number;
     imageKey?: string;
     sessionId?: string;
@@ -287,7 +287,7 @@ it.each(modes)(
 it.each(modes)(
   "disables the picker when stdin is closed in the %s composer",
   (mode) => {
-    mount(mode, { stdinClosed: true });
+    mount(mode, { ending: true });
     expect(attach().disabled).toBe(true);
     expect(picker().disabled).toBe(true);
   },

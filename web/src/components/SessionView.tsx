@@ -62,7 +62,7 @@ interface Props {
   isActive: boolean;
   onSend: (uuid: string, text: string, images?: ImageAttachment[]) => void;
   onInterrupt: (uuid: string) => void;
-  onStop: (uuid: string) => void;
+  onKill: (uuid: string) => void;
   onCloseStdin: (uuid: string) => void;
   onResume: (uuid: string) => void;
   onPromote?: (tid: number) => void;
@@ -154,7 +154,7 @@ function SessionViewInner({
   isActive,
   onSend,
   onInterrupt,
-  onStop,
+  onKill,
   onCloseStdin,
   onResume,
   onPromote,
@@ -571,13 +571,14 @@ function SessionViewInner({
         connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         cost={task.totalCost}
-        stdinClosed={task.stdinClosed}
+        ending={task.ending}
         alive={task.alive}
-        canStop={task.canStop}
+        canKill={task.canKill}
+        killScope={task.killScope}
         theme={theme}
         onToggleTheme={onToggleTheme}
-        onStop={() => {
-          onStop(task.uuid);
+        onKill={() => {
+          onKill(task.uuid);
         }}
         onCloseStdin={() => {
           onCloseStdin(task.uuid);
@@ -658,7 +659,7 @@ function SessionViewInner({
             normalizeSessionStatus(task.sessionStatus),
             task.isProcessing,
             task.turnWorking,
-            task.stdinClosed,
+            task.ending,
             task.alive,
           )}
           onFork={canMutateHistory ? onFork : undefined}
@@ -751,7 +752,7 @@ function SessionViewInner({
               onInterrupt(task.uuid);
             }}
             isProcessing={task.isProcessing}
-            stdinClosed={task.stdinClosed}
+            ending={task.ending}
             disabled={connectionStatus !== "connected"}
             sessionId={task.uuid}
             tid={tid}

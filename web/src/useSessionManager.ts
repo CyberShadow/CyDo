@@ -268,7 +268,7 @@ export interface TaskManager {
   tasksLoaded: boolean;
   send: (uuid: string, text: string, images?: ImageAttachment[]) => void;
   interrupt: (uuid: string) => void;
-  stop: (uuid: string) => void;
+  kill: (uuid: string) => void;
   closeStdin: (uuid: string) => void;
   resume: (uuid: string) => void;
   promote: (tid: number) => void;
@@ -316,10 +316,10 @@ export interface TaskManager {
   sidebarTasks: Array<{
     tid: number;
     alive: boolean;
-    canStop: boolean;
+    canKill: boolean;
     resumable: boolean;
     isProcessing: boolean;
-    stdinClosed?: boolean;
+    ending?: boolean;
     title?: string;
     parentTid?: number;
     childCount: number;
@@ -3245,9 +3245,9 @@ export function useTaskManager(
     if (tid !== null) connRef.current?.sendInterrupt(tid);
   }, []);
 
-  const stop = useCallback((uuid: string) => {
+  const kill = useCallback((uuid: string) => {
     const tid = liveStates.get(uuid)?.tid ?? null;
-    if (tid !== null) connRef.current?.sendStop(tid);
+    if (tid !== null) connRef.current?.sendKill(tid);
   }, []);
 
   const closeStdin = useCallback((uuid: string) => {
@@ -3651,10 +3651,10 @@ export function useTaskManager(
           tid: t.tid,
           ...(activitySort && { lastActive: t.lastActive }),
           alive: t.alive,
-          canStop: t.canStop,
+          canKill: t.canKill,
           resumable: t.resumable,
           isProcessing: t.isProcessing,
-          stdinClosed: t.stdinClosed,
+          ending: t.ending,
           title:
             t.title ||
             (t.status === "pending" && t.messages.length === 0 && text
@@ -3682,10 +3682,10 @@ export function useTaskManager(
           t.tid === p.tid &&
           (!activitySort || t.lastActive === p.lastActive) &&
           t.alive === p.alive &&
-          t.canStop === p.canStop &&
+          t.canKill === p.canKill &&
           t.resumable === p.resumable &&
           t.isProcessing === p.isProcessing &&
-          t.stdinClosed === p.stdinClosed &&
+          t.ending === p.ending &&
           t.title === p.title &&
           t.parentTid === p.parentTid &&
           t.childCount === p.childCount &&
@@ -3737,7 +3737,7 @@ export function useTaskManager(
     tasksLoaded,
     send,
     interrupt,
-    stop,
+    kill,
     closeStdin,
     resume,
     promote,

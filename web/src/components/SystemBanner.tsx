@@ -39,12 +39,13 @@ interface Props {
   lastActive?: number;
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
-  stdinClosed?: boolean;
+  ending?: boolean;
   alive?: boolean;
-  canStop?: boolean;
+  canKill?: boolean;
+  killScope?: string;
   theme: Theme;
   onToggleTheme: () => void;
-  onStop?: () => void;
+  onKill?: () => void;
   onCloseStdin?: () => void;
   taskType?: string;
   onToggleSidebar?: () => void;
@@ -90,12 +91,13 @@ export function SystemBanner({
   lastActive,
   connectionStatus,
   tasksLoading,
-  stdinClosed,
+  ending,
   alive,
-  canStop,
+  canKill,
+  killScope,
   theme,
   onToggleTheme,
-  onStop,
+  onKill,
   onCloseStdin,
   taskType,
   onToggleSidebar,
@@ -182,12 +184,8 @@ export function SystemBanner({
   const secondaryAction =
     !exportMode &&
     (alive
-      ? canKillTask({ alive, canStop: canStop === true }) && (
-          <button
-            class="btn-banner-stop"
-            onClick={onStop}
-            title="Force-stop task execution"
-          >
+      ? canKillTask({ alive, canKill: canKill === true }) && (
+          <button class="btn-banner-stop" onClick={onKill} title={killScope}>
             Kill
           </button>
         )
@@ -306,7 +304,7 @@ export function SystemBanner({
         <span class="task-bar-exported">Exported</span>
       ) : (
         <>
-          {alive && !stdinClosed && (
+          {alive && !ending && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}

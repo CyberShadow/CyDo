@@ -160,10 +160,10 @@ export function deriveBandStatus(
   sessionStatus: string | null | undefined,
   isProcessing: boolean,
   turnWorking: boolean,
-  stdinClosed: boolean,
+  ending: boolean,
   alive: boolean,
 ): string {
-  if (alive && stdinClosed) return "ending";
+  if (alive && ending) return "ending";
   if (sessionStatus && isCompactingStatus(sessionStatus)) return "compacting";
   if (isProcessing) return turnWorking ? "working" : "starting";
   return "idle";
