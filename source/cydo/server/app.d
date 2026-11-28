@@ -1518,6 +1518,7 @@ class App
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
 			case "permission_prompt_response": workflowTools.handlePermissionPromptResponse(json); break;
+			case "permission_prompt_cancel_timeout": workflowTools.handlePermissionPromptTimeoutCancel(json); break;
 			case "approve_retry":     handleApproveRetryMsg(json); break;
 			case "refresh_workspaces": handleRefreshWorkspacesMsg(); break;
 			case "promote_task":     handlePromoteTaskMsg(ws, json); break;
@@ -9532,7 +9533,8 @@ unittest
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
 		"sigint", "close_stdin", "stop", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
-		"ask_user_response", "permission_prompt_response", "approve_retry", "refresh_workspaces",
+		"ask_user_response", "permission_prompt_response", "permission_prompt_cancel_timeout",
+		"approve_retry", "refresh_workspaces",
 		"set_task_title", "set_task_type", "set_entry_point", "set_agent_name", "request_task_types"])
 	{
 		message.type = command;

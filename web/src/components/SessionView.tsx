@@ -71,6 +71,7 @@ interface Props {
   onSaveDraft?: (tid: number, draft: string) => void;
   addToast?: (level: ToastEntry["level"], message: string) => void;
   onAskUserResponse: (tid: number, content: string) => void;
+  onPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   onPermissionPromptResponse: (
     tid: number,
     toolUseId: string,
@@ -115,6 +116,7 @@ function SessionViewInner({
   addToast,
   onAskUserResponse,
   onPermissionPromptResponse,
+  onPermissionPromptCancelTimeout,
   theme,
   onToggleTheme,
   onToggleSidebar,
@@ -557,6 +559,9 @@ function SessionViewInner({
           reason={permission.reason}
           expiresAt={permission.expiresAt}
           sending={!task.pendingPermission}
+          onCancelTimeout={() => {
+            onPermissionPromptCancelTimeout(tid, permission.toolUseId);
+          }}
           onAllow={() => {
             handlePermissionAllow(permission.toolUseId);
           }}

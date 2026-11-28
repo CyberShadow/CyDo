@@ -72,6 +72,7 @@ function AppContent() {
     saveDraft,
     sendAskUserResponse,
     sendPermissionPromptResponse,
+    sendPermissionPromptCancelTimeout,
     editMessage,
     editRawEvent,
     draftView,
@@ -645,6 +646,9 @@ function AppContent() {
                           onAskUserResponse={sendAskUserResponse}
                           onPermissionPromptResponse={
                             sendPermissionPromptResponse
+                          }
+                          onPermissionPromptCancelTimeout={
+                            sendPermissionPromptCancelTimeout
                           }
                           onEditMessage={editMessage}
                           onEditRawEvent={editRawEvent}

@@ -1450,6 +1450,27 @@ public:
 		host_.broadcastTaskUpdate(tid);
 	}
 
+	void handlePermissionPromptTimeoutCancel(WsMessage json)
+	{
+		enforce(json.tool_use_id.length > 0, "Permission timeout cancellation requires tool_use_id");
+		auto tid = json.tid;
+		auto queue = tid in permissionPromptQueues_;
+		if (queue is null || (*queue)[0].prompt.toolUseId != json.tool_use_id)
+		{
+			warningf("Ignoring stale permission timeout cancellation for task %s, tool use %s",
+				tid, json.tool_use_id);
+			return;
+		}
+
+		if (tid !in permissionPromptTimeouts_)
+			return;
+
+		cancelPermissionPromptTimeout(tid);
+		auto head = &(*queue)[0];
+		head.deadline = SysTime.init;
+		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline));
+	}
+
 	void handlePermissionPromptResponse(WsMessage json)
 	{
 		enforce(json.tool_use_id.length > 0, "Permission response requires tool_use_id");
@@ -5938,6 +5959,15 @@ private final class PermissionQueueTest
 		backend.handlePermissionPromptResponse(response);
 	}
 
+	void cancelTimeout(string id)
+	{
+		WsMessage message;
+		message.type = "permission_prompt_cancel_timeout";
+		message.tid = tid;
+		message.tool_use_id = id;
+		backend.handlePermissionPromptTimeoutCancel(message);
+	}
+
 	string[] replay()
 	{
 		string[] ids;
@@ -6042,6 +6072,62 @@ unittest // Each prompt gets its full timeout once visible.
 		assert(t.decisions[id].canFind(`"behavior":"deny"`));
 		assert(t.decisions[id].canFind("nobody answered the permission prompt"));
 	}
+}
+
+unittest // Cancelling the timeout republishes the pending prompt without a deadline.
+{
+	import core.time : msecs;
+
+	auto t = new PermissionQueueTest(50.msecs);
+	assert(t.deadlines[0] != SysTime.init);
+	t.cancelTimeout("first");
+	t.cancelTimeout("first");
+	assert(t.shown == ["first", "first"]);
+	assert(t.deadlines[1] == SysTime.init);
+
+	PermissionPromptMessage[] replayed;
+	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
+		replayed ~= jsonParse!PermissionPromptMessage(payload);
+	});
+	assert(replayed.length == 1);
+	assert(replayed[0].tool_use_id == "first");
+	assert(replayed[0].expires_at == 0);
+}
+
+unittest // The cancelled prompt stays pending and the next prompt still times out.
+{
+	import ae.net.asockets : socketManager;
+	import core.time : msecs;
+	import std.algorithm.searching : canFind;
+
+	enum timeout = 50.msecs;
+	auto t = new PermissionQueueTest(timeout);
+	t.cancelTimeout("first");
+	setTimeout(() {}, timeout * 2);
+	socketManager.loop();
+	assert(t.decisions.length == 0);
+	assert(t.shown == ["first", "first"]);
+	assert(t.clears == 0);
+
+	t.respond("first");
+	assert(t.shown == ["first", "first", "second"]);
+	assert(t.deadlines[2] != SysTime.init);
+	socketManager.loop();
+	assert(t.decisions["first"] == makePermissionAllowJson(`{"command":"echo first"}`));
+	assert(t.decisions["second"].canFind("nobody answered the permission prompt"));
+}
+
+unittest // Cancelling with a queued prompt's ID leaves the visible timer running.
+{
+	import ae.net.asockets : socketManager;
+	import core.time : msecs;
+	import std.algorithm.searching : canFind;
+
+	auto t = new PermissionQueueTest(50.msecs);
+	t.cancelTimeout("second");
+	assert(t.shown == ["first"]);
+	socketManager.loop();
+	assert(t.decisions["first"].canFind("nobody answered the permission prompt"));
 }
 
 unittest // Reconnecting clients see only the current prompt.

@@ -60,6 +60,7 @@ function session(
       ordinaryDraftStore={createOrdinaryDraftStore()}
       onAskUserResponse={() => {}}
       onPermissionPromptResponse={() => {}}
+      onPermissionPromptCancelTimeout={() => {}}
       theme="dark"
       onToggleTheme={() => {}}
       onToggleSidebar={() => {}}

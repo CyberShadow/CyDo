@@ -226,6 +226,7 @@ export interface TaskManager {
   setArchived: (tid: number, archived: boolean) => void;
   saveDraft: (tid: number, draft: string) => void;
   sendAskUserResponse: (tid: number, content: string) => void;
+  sendPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   sendPermissionPromptResponse: (
     tid: number,
     toolUseId: string,
@@ -3233,6 +3234,13 @@ export function useTaskManager(
     [commitTask],
   );
 
+  const sendPermissionPromptCancelTimeout = useCallback(
+    (tid: number, toolUseId: string) => {
+      connRef.current?.sendPermissionPromptCancelTimeout(tid, toolUseId);
+    },
+    [],
+  );
+
   const sendPermissionPromptResponse = useCallback(
     (tid: number, toolUseId: string, content: string) => {
       connRef.current?.sendPermissionPromptResponse(tid, toolUseId, content);
@@ -3496,6 +3504,7 @@ export function useTaskManager(
     saveDraft,
     sendAskUserResponse,
     sendPermissionPromptResponse,
+    sendPermissionPromptCancelTimeout,
     editMessage,
     editRawEvent,
     draftView,

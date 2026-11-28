@@ -5209,6 +5209,22 @@ a.task-link:hover .task-link-title {
   color: var(--text-dim);
   margin-bottom: 4px;
 }
+.permission-prompt-timer {
+  display: flex;
+  align-items: center;
+}
+.permission-prompt-cancel-timeout {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 0 4px;
+  font: inherit;
+  line-height: 1;
+}
+.permission-prompt-cancel-timeout:hover {
+  color: var(--text);
+}
 .permission-prompt-timeout {
   font-weight: normal;
   text-transform: none;

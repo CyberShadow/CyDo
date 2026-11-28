@@ -584,6 +584,7 @@ describe("task event batches", () => {
         ordinaryDraftStore: manager.ordinaryDraftStore,
         onAskUserResponse: noop,
         onPermissionPromptResponse: noop,
+        onPermissionPromptCancelTimeout: noop,
         theme: "dark",
         onToggleTheme: noop,
         onToggleSidebar: noop,

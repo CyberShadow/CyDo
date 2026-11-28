@@ -23,6 +23,7 @@ describe("PermissionPromptForm", () => {
           expiresAt={expiresAt}
           onAllow={() => {}}
           onDeny={() => {}}
+          onCancelTimeout={() => {}}
         />,
       );
     expect(render(Date.now() + 60_000)).toContain("Denied automatically in");
@@ -31,6 +32,41 @@ describe("PermissionPromptForm", () => {
 });
 
 const roots = ownedRoots();
+
+it("lets the user cancel the timeout only while the timed prompt accepts input", async () => {
+  const root = roots.create();
+  const onCancelTimeout = vi.fn();
+  const render = (expiresAt?: number, sending = false) => {
+    roots.render(
+      <PermissionPromptForm
+        toolName="Bash"
+        input={{ command: "ls" }}
+        expiresAt={expiresAt}
+        sending={sending}
+        onAllow={() => {}}
+        onDeny={() => {}}
+        onCancelTimeout={onCancelTimeout}
+      />,
+      root,
+    );
+  };
+  const cancelButton = () =>
+    root.querySelector<HTMLButtonElement>(
+      'button[aria-label="Cancel the automatic denial and wait for your answer"]',
+    );
+  const deadline = Date.now() + 60_000;
+  render();
+  expect(cancelButton()).toBeNull();
+  render(deadline, true);
+  expect(cancelButton()).toBeNull();
+  render(deadline);
+  const button = cancelButton();
+  expect(button).not.toBeNull();
+  await act(() => {
+    button!.click();
+  });
+  expect(onCancelTimeout).toHaveBeenCalledTimes(1);
+});
 
 function renderPermissionQuoteForm() {
   const root = roots.create();
@@ -44,6 +80,7 @@ function renderPermissionQuoteForm() {
         sending={sending}
         onAllow={() => {}}
         onDeny={onDeny}
+        onCancelTimeout={() => {}}
         insertTextRef={insertTextRef}
       />,
       root,

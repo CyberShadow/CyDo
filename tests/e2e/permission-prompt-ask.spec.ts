@@ -143,6 +143,46 @@ workspaces:
   });
 });
 
+test("permission_policy ask: cancelling the timeout lets the user allow a call after the original timeout", { tag: "@claude-only" }, async ({
+  page,
+  agentType,
+}) => {
+  writeTestConfig(
+    "/tmp/playwright-home/.config/cydo/config.yaml",
+    `default_agent: claude
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+    permissions:
+      policy: ask
+      prompt_timeout: 2
+`,
+  );
+
+  await page.waitForTimeout(500);
+  await enterSession(page);
+  await sendMessage(page, "run command echo keep-waiting-result | base64");
+
+  const form = page.locator(".permission-prompt-form");
+  await expect(form).toBeVisible({ timeout: responseTimeout(agentType) });
+  await form
+    .getByRole("button", {
+      name: "Cancel the automatic denial and wait for your answer",
+    })
+    .click();
+  await expect(form.locator(".permission-prompt-timeout")).toHaveCount(0);
+
+  // Wait beyond the original deadline before answering.
+  await page.waitForTimeout(2_100);
+  await expect(form).toBeVisible();
+  await expect(form.locator(".permission-prompt-timeout")).toHaveCount(0);
+  await form.getByRole("button", { name: "Allow", exact: true }).click();
+  await expect(form).not.toBeVisible();
+  await expect(
+    page.locator(".tool-result", { hasText: "a2VlcC13YWl0aW5nLXJlc3VsdAo=" }),
+  ).toBeVisible({ timeout: responseTimeout(agentType) });
+});
+
 test("default policy: a call the CLI's safety checks flag asks a person", { tag: "@claude-only" }, async ({
   page,
   agentType,

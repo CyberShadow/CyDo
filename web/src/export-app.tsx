@@ -89,6 +89,7 @@ export function ExportApp() {
               ordinaryDraftStore={ordinaryDraftStore}
               onAskUserResponse={noop}
               onPermissionPromptResponse={noop}
+              onPermissionPromptCancelTimeout={noop}
               theme={theme}
               onToggleTheme={toggleTheme}
               onToggleSidebar={handleToggleSidebar}

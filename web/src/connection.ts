@@ -452,6 +452,16 @@ export class Connection {
     this.send(JSON.stringify({ type: "ask_user_response", tid, content }));
   }
 
+  sendPermissionPromptCancelTimeout(tid: number, toolUseId: string) {
+    this.send(
+      JSON.stringify({
+        type: "permission_prompt_cancel_timeout",
+        tid,
+        tool_use_id: toolUseId,
+      }),
+    );
+  }
+
   sendPermissionPromptResponse(
     tid: number,
     toolUseId: string,

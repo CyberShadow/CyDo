@@ -11,6 +11,7 @@ interface Props {
   /** Answered: awaiting the agent taking the answer. */
   sending?: boolean;
   insertTextRef?: RefObject<((text: string) => void) | null>;
+  onCancelTimeout: () => void;
   onAllow: () => void;
   onDeny: (message?: string) => void;
 }
@@ -46,6 +47,7 @@ export function PermissionPromptForm({
   expiresAt,
   sending,
   insertTextRef,
+  onCancelTimeout,
   onAllow,
   onDeny,
 }: Props) {
@@ -82,7 +84,18 @@ export function PermissionPromptForm({
           </span>
         ) : (
           expiresAt !== undefined && (
-            <PermissionPromptTimeout expiresAt={expiresAt} />
+            <div class="permission-prompt-timer">
+              <PermissionPromptTimeout expiresAt={expiresAt} />
+              <button
+                type="button"
+                class="permission-prompt-cancel-timeout"
+                title="Cancel the automatic denial and wait for your answer"
+                aria-label="Cancel the automatic denial and wait for your answer"
+                onClick={onCancelTimeout}
+              >
+                ×
+              </button>
+            </div>
           )
         )}
       </div>
