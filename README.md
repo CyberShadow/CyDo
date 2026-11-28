@@ -235,6 +235,18 @@ build/cydo init
 build/cydo
 ```
 
+### HTML and SVG previews
+
+CyDo renders agent-written HTML and SVG from a separate hostname that never
+receives CyDo's cookies. On `localhost`, previews work without setup.
+
+For remote access, create a DNS name such as `cydo-content.example.net`. Prefer a
+separate registrable domain. A same-site subdomain also works with CyDo's
+host-only cookies. Forward both hostnames to the same backend, preserving each
+original `Host` header. Make sure your TLS certificates cover both names.
+Start CyDo with `CYDO_CONTENT_HOST=cydo-content.example.net`. Without a configured
+content host, remote HTML and SVG are available as source.
+
 ### HEIC attachments
 
 On Linux, CyDo discovers `heif-dec` with the libde265 decoder, `jpegtran`,
