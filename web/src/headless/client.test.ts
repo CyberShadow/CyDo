@@ -169,6 +169,13 @@ it("replaces live messages with the empty replay", async () => {
 
 it("mirrors top-level assistant text and counts nested assistant messages", () => {
   const client = new HarnessClient();
+  sockets[0]!.receive({
+    type: "server_status",
+    ui: {},
+    heic_conversion: { available: false },
+    auth_enabled: false,
+    dev_mode: true,
+  });
   const task = makeTaskState(1);
   const blocks: Block[] = [
     {
@@ -205,6 +212,8 @@ it("mirrors top-level assistant text and counts nested assistant messages", () =
     },
   ];
   client.tasks.set(1, task);
+  expect(client.assistantTexts(1)).toEqual([]);
+  task.historyLoaded = true;
   expect(client.assistantTexts(1)).toEqual(["visible text", "visible output"]);
   expect(client.assistantMessageCount(1)).toBe(2);
 });

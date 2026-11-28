@@ -1,3 +1,4 @@
+import { all, renderTaskPane } from "./render";
 import { dispatchServerFrame } from "../frameDispatch";
 import type { AgnosticEvent, ControlMessage } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
@@ -158,21 +159,19 @@ export class HarnessClient {
 
   /** Mirror assistantText: top-level text and command-output blocks in render order. */
   assistantTexts(tid: number, after?: DisplayMessage) {
-    const task = this.tasks.get(tid);
-    if (!task) return [];
-    const messages = after
-      ? task.messages.slice(task.messages.indexOf(after) + 1)
-      : task.messages;
-    return messages.flatMap((message) =>
-      message.type === "assistant" && !message.parentToolUseId
-        ? (message.blockIds ?? []).flatMap((id) => {
-            const block = task.blocks.get(id);
-            return block?.type === "text" || block?.type === "command_output"
-              ? [block.text]
-              : [];
-          })
-        : [],
-    );
+    if (!this.tasks.has(tid)) return [];
+    const pane = renderTaskPane(this, tid);
+    const selector = '[data-testid="assistant-text"]';
+    if (!after) return all(pane, selector).map((node) => node.textContent);
+
+    const rows = all(pane, ".message-wrapper[id]");
+    const start = rows.findIndex((row) => row.id === `msg-${after.id}`);
+    if (start < 0)
+      throw new Error(`Missing rendered message ${after.id} in task ${tid}`);
+    return rows
+      .slice(start + 1)
+      .flatMap((row) => all(row, selector))
+      .map((node) => node.textContent);
   }
 
   waitForAssistantText(tid: number, text: string) {

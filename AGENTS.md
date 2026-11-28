@@ -174,7 +174,11 @@ For a browserless test, add a `*.test.ts` file in `tests/harness/` or
 `tests/backend/` and register it with
 `harnessTest(title, options, async ({ client, agentType, backend }) => { … })`
 from `tests/lib/harness.ts`. Drive the backend through the client and use
-`client.waitFor` to assert on reduced task state. In `harness`, set `only` or
+`client.waitFor` to assert on reduced task state. For markup rendered from
+task state, use `renderTaskPane` or `renderSidebar` and query the real
+component tree with `one` or `all`. The probe covers element presence,
+text and attributes. Use Playwright for computed CSS visibility, layout,
+effects, interactions and rendering paths that depend on browser globals. In `harness`, set `only` or
 `except` with a `because` string when an agent capability restricts the test.
 The runner checks backend exit and unknown agent data after the test.
 Use `allowUnknownAgentData` only in tests that assert on that data themselves.

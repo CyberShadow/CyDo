@@ -311,10 +311,7 @@ harnessTest(
     await client.waitForOne("Mode switch: plan", () =>
       client.systemMessages(tid, "Mode switch: plan"),
     );
-    await client.waitForAssistantText(
-      tid,
-      "`SwitchMode` to `plan` successful.",
-    );
+    await client.waitForAssistantText(tid, "SwitchMode to plan successful.");
     await client.waitForTurnIdle(tid, 540_000);
 
     if (agentType === "codex") {
@@ -408,7 +405,7 @@ harnessTest(
     );
     await client.waitForAssistantText(
       tid,
-      "`SwitchMode` to `implement` successful.",
+      "SwitchMode to implement successful.",
     );
     await client.waitForTurnIdle(tid, 540_000);
   },
@@ -419,10 +416,7 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "call switchmode plan");
-    await client.waitForAssistantText(
-      tid,
-      "`SwitchMode` to `plan` successful.",
-    );
+    await client.waitForAssistantText(tid, "SwitchMode to plan successful.");
     await client.waitForTurnIdle(tid, 540_000);
     const replay = await client.reloadHistory(tid);
     assert.equal(client.systemMessages(replay, "Mode switch: plan").length, 1);

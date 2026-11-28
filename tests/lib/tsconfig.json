@@ -4,5 +4,11 @@
     "types": ["node"],
     "typeRoots": ["../../web/node_modules/@types"]
   },
-  "include": ["../harness/**/*.ts", "../backend/**/*.ts", "./*.ts"]
+  "include": [
+    "../harness/**/*.ts",
+    "../backend/**/*.ts",
+    "./*.ts",
+    "../../web/node_modules/vite/client.d.ts",
+    "../../web/src/htmldiff-js.d.ts"
+  ]
 }

@@ -266,7 +266,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
 
             buildPhase = ''
               runHook preBuild
@@ -295,7 +295,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
             dontNpmBuild = true;
 
             installPhase = ''
@@ -905,7 +905,7 @@ EOF
               };
               node = {
                 inputs = [];
-                command = "node ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
+                command = "env CYDO_SHELL_PARSER_ASSETS=${self.packages.${system}.frontend}/dist/assets node ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
               };
             }.${runner};
           in pkgs.stdenv.mkDerivation ({
@@ -1293,7 +1293,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
             postPatch = ''
               mkdir -p workspace/web
               ln -s "$PWD/src" "$PWD/tsconfig.json" "$PWD/node_modules" workspace/web/
@@ -1316,10 +1316,36 @@ EOF
                     ${lib.escapeShellArg "await runHarness(${builtins.toJSON file});"} \
                     > ${lib.escapeShellArg entry}
                 '') nodeFiles}
-              node_modules/.bin/esbuild ${lib.escapeShellArgs (map
-                (file: "workspace/tests/${lib.removeSuffix ".test.ts" file}.entry.ts") nodeFiles)} \
-                --bundle --splitting --platform=node --format=esm --target=node22 \
-                --outbase=workspace/tests --outdir=bundle --out-extension:.js=.mjs
+              node --input-type=module - ${lib.escapeShellArgs (map
+                (file: "workspace/tests/${lib.removeSuffix ".test.ts" file}.entry.ts") nodeFiles)} <<'JS'
+              import { build } from "esbuild";
+              import { readFile } from "node:fs/promises";
+              await build({
+                entryPoints: process.argv.slice(2),
+                bundle: true,
+                splitting: true,
+                platform: "node",
+                format: "esm",
+                target: "node22",
+                loader: { ".svg": "text" },
+                outbase: "workspace/tests",
+                outdir: "bundle",
+                outExtension: { ".js": ".mjs" },
+                plugins: [{
+                  name: "inline-logo",
+                  setup(builder) {
+                    builder.onResolve({ filter: /^\/logo-banner\.svg\?inline$/ }, () => ({
+                      path: "public/logo-banner.svg",
+                      namespace: "inline-logo",
+                    }));
+                    builder.onLoad({ filter: /.*/, namespace: "inline-logo" }, async ({ path }) => ({
+                      contents: await readFile(path),
+                      loader: "dataurl",
+                    }));
+                  },
+                }],
+              });
+              JS
               ${lib.concatMapStringsSep "\n" (file: ''
                 mv ${lib.escapeShellArg "bundle/${lib.removeSuffix ".test.ts" file}.entry.mjs"} \
                    ${lib.escapeShellArg "bundle/${lib.removeSuffix ".test.ts" file}.mjs"}
@@ -1547,7 +1573,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
 
             buildPhase = ''
               runHook preBuild
@@ -1564,7 +1590,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
 
             buildPhase = ''
               runHook preBuild
@@ -1581,7 +1607,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
 
             buildPhase = ''
               runHook preBuild
@@ -1598,7 +1624,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
 
             buildPhase = ''
               runHook preBuild
@@ -1637,7 +1663,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-C+LX8lne+BDxt0i5FTDYrGQH9BCgEwI/871gu/sO02o=";
+            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
 
             nativeBuildInputs = [ pkgs.python314 ];
             CYDO_TEST_PYTHON = "${pkgs.python314}/bin/python3";

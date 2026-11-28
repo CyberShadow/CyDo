@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { configureTreeSitterAssets } from "../../web/src/lib/treeSitterRuntime";
 import { HarnessClient } from "../../web/src/headless/client";
 import { parseTestAgent, type AgentType } from "./agent";
 import { withBackend, type TestBackend } from "./backend";
@@ -69,6 +72,26 @@ export async function runHarness(file: string) {
     `Expected one test for ${stem} / ${title}, found ${matches.length}`,
   );
   const { options, body } = matches[0]!;
+
+  // ShellCommandInput reads the configured parser even on the initial render.
+  // Use the same pinned WASM bytes emitted into the browser's asset directory.
+  const assetDir = process.env.CYDO_SHELL_PARSER_ASSETS!;
+  const assets = readdirSync(assetDir);
+  const readAsset = (pattern: RegExp) => {
+    const matches = assets.filter((asset) => pattern.test(asset));
+    assert.equal(
+      matches.length,
+      1,
+      `Expected one shell parser asset for ${pattern}`,
+    );
+    return readFileSync(join(assetDir, matches[0]!));
+  };
+  const runtime = readAsset(/^web-tree-sitter-.+\.wasm$/);
+  configureTreeSitterAssets({
+    kind: "bytes",
+    loadRuntime: () => Promise.resolve(runtime),
+    loadLanguage: async (grammar) => readAsset(new RegExp(`^tree-sitter-${grammar}-.+\\.wasm$`)),
+  });
   const agentType = parseTestAgent(process.env.CYDO_TEST_AGENT);
   assert.ok(
     (!options.only || options.only.includes(agentType)) &&
