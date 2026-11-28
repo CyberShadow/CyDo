@@ -1209,94 +1209,44 @@ private:
 		}).ignoreResult();
 	}
 
-	static size_t findJsonObjectEnd(string input, size_t start)
-	{
-		assert(start < input.length && input[start] == '{');
-
-		int depth = 0;
-		bool inString = false;
-		bool escaping = false;
-
-		foreach (i, ch; input[start .. $])
-		{
-			if (inString)
-			{
-				if (escaping)
-				{
-					escaping = false;
-					continue;
-				}
-				if (ch == '\\')
-				{
-					escaping = true;
-					continue;
-				}
-				if (ch == '"')
-					inString = false;
-				continue;
-			}
-
-			switch (ch)
-			{
-				case '"':
-					inString = true;
-					break;
-				case '{':
-					depth++;
-					break;
-				case '}':
-					depth--;
-					if (depth == 0)
-						return start + i + 1;
-					break;
-				default:
-					break;
-			}
-		}
-
-		throw new Exception("Invalid JSON in edited event");
-	}
-
 	static string[] compactRawEventObjectSequence(string input)
 	{
 		import std.ascii : isWhite;
-		import std.json : JSONType, parseJSON;
+		import std.json : JSONType, JSONValue, parseJSON;
+
+		import ae.utils.serialization.json : JsonParser;
 
 		string[] compactLines;
-		size_t pos = 0;
+		auto parser = JsonParser!(immutable char)(input, 0);
 		while (true)
 		{
-			while (pos < input.length && input[pos].isWhite)
-				pos++;
-			if (pos >= input.length)
+			while (!parser.eof && isWhite(parser.peek()))
+				parser.skip();
+			if (parser.eof)
 				return compactLines;
-			if (input[pos] != '{')
-				throw new Exception("Edited event must contain only JSON objects");
-
-			auto end = findJsonObjectEnd(input, pos);
+			auto start = parser.mark();
+			JSONValue value;
 			try
 			{
-				auto parsed = parseJSON(input[pos .. end]);
-				if (parsed.type != JSONType.object)
-					throw new Exception("Edited event must contain only JSON objects");
-				compactLines ~= parsed.toString();
+				parser.skipValue();
+				value = parseJSON(parser.slice(start, parser.mark()));
 			}
-			catch (Exception e)
-			{
-				if (e.msg == "Edited event must contain only JSON objects")
-					throw e;
+			catch (Exception)
 				throw new Exception("Invalid JSON in edited event");
-			}
-			pos = end;
+			if (value.type != JSONType.object)
+				throw new Exception("Edited event must contain only JSON objects");
+			compactLines ~= value.toString();
 		}
 	}
 
 	unittest
 	{
-		import std.exception : assertThrown;
+		import std.exception : collectExceptionMsg;
 		import std.json : parseJSON;
 
 		assert(compactRawEventObjectSequence(" \n\t ").length == 0);
+		foreach (input; ["{}\f{}", "{}\v{}"])
+			assert(compactRawEventObjectSequence(input) == ["{}", "{}"], input);
 
 		auto compact = compactRawEventObjectSequence(
 			"{\n"
@@ -1309,9 +1259,12 @@ private:
 		assert(parseJSON(compact[1])["message"].str == "two");
 		assert(parseJSON(compact[2])["message"].str == "three");
 
-		assertThrown!Exception(compactRawEventObjectSequence("null"));
-		assertThrown!Exception(compactRawEventObjectSequence("{\"message\":1} trailing"));
-		assertThrown!Exception(compactRawEventObjectSequence("{\"message\":"));
+		foreach (input; ["null", "[]", `"text"`, "42"])
+			assert(collectExceptionMsg(compactRawEventObjectSequence(input)) ==
+				"Edited event must contain only JSON objects", input);
+		foreach (input; ["[", "garbage", "{\"message\":1} trailing", "{\"message\":"])
+			assert(collectExceptionMsg(compactRawEventObjectSequence(input)) ==
+				"Invalid JSON in edited event", input);
 	}
 
 	void fallbackUndoKillAndTruncate(MutationReplySocket ws, int tid, WsMessage json,
