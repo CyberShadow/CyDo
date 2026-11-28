@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ownedRoots } from "../test-support/preactAct";
+import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { makeTaskState, type TaskState } from "../types";
+import {
+  extractFragment,
+  insertMarkdownSyntax,
+} from "../vendor/quote-selection/markdown";
 import { LocalFileContext } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
 
@@ -206,4 +210,58 @@ it("renders only the label for a task reference nested in a web link", async () 
   expect(anchors[0]?.getAttribute("href")).toBe("https://example.com");
   expect(anchors[0]?.textContent).toBe("7");
   expect(root.querySelector(".task-link")).toBeNull();
+});
+
+it.each([
+  "[42](/task/42)",
+  '[follow-up](/task/42 "work item")',
+  '[the *implementer* `x`](/task/42 "work item")',
+])("annotates a task chip with %s", async (source) => {
+  const { root } = await mount(`See ${source}.`);
+  expect(
+    root
+      .querySelector("span.markdown-task-reference")
+      ?.getAttribute("data-markdown"),
+  ).toBe(source);
+});
+
+it("quotes whole widgets in a partial paragraph without their interface or preview text", async () => {
+  vi.mocked(fetch).mockResolvedValueOnce(new Response("Private preview body"));
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(
+        private readonly callback: (
+          entries: { isIntersecting: boolean }[],
+        ) => void,
+      ) {}
+      observe() {
+        this.callback([{ isIntersecting: true }]);
+      }
+      disconnect() {}
+    },
+  );
+  const { root } = await mount(
+    'Skip Keep [7](/task/7) and [log.txt](./log.txt "Run output").',
+  );
+  await act(() => {
+    root
+      .querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!
+      .click();
+  });
+  const preview = root.querySelector("figure.local-file-expansion")!;
+  await actPoll({
+    description: "the expanded log preview text",
+    ready: () => preview.textContent.includes("Private preview body"),
+  });
+
+  const range = document.createRange();
+  range.setStart(root.querySelector(".markdown > p")!.firstChild!, 5);
+  range.setEndAfter(preview);
+  const fragment = extractFragment(range, "");
+  insertMarkdownSyntax(fragment);
+
+  expect(fragment.textContent).toBe(
+    'Keep [7](/task/7) and [log.txt](./log.txt "Run output").',
+  );
 });

@@ -180,7 +180,16 @@ function ParagraphNode({
     children.push(
       <p
         key={start}
-        data-markdown={start === 0 && last ? markdown : undefined}
+        data-markdown={start === 0 ? markdown : undefined}
+        data-markdown-part={
+          markdown === undefined || (start === 0 && last)
+            ? undefined
+            : start === 0
+              ? "head"
+              : last
+                ? "last"
+                : "middle"
+        }
         class={
           `${start > 0 ? "paragraph-continuation" : ""} ${last ? "" : "paragraph-interrupted"}`.trim() ||
           undefined
@@ -216,12 +225,7 @@ function ListItemNode({
           )}
         >
           <label>
-            <input
-              type="checkbox"
-              checked={node.checked}
-              disabled
-              data-markdown=""
-            />
+            <input type="checkbox" checked={node.checked} disabled />
             {node.children.map((child, i) => {
               // For task items, paragraphs are rendered inline (unwrap the <p>)
               if (child.type === "paragraph") {
@@ -411,7 +415,7 @@ function useLinkHost(
       }
       if (access && expanded) {
         panels.push(
-          <figure key={key} class="local-file-expansion">
+          <figure key={key} class="local-file-expansion" data-markdown="">
             <figcaption class="local-file-expansion-caption" title={path}>
               <PathDisplay path={path} />
             </figcaption>
@@ -443,9 +447,72 @@ function LinkHost({
       <LinkHostContext.Provider value={host}>
         {children}
       </LinkHostContext.Provider>
-      {panels!.length > 0 && <div class="local-file-expansions">{panels}</div>}
+      {panels!.length > 0 && (
+        <div class="local-file-expansions" data-markdown="">
+          {panels}
+        </div>
+      )}
     </>
   );
+}
+
+function escapeLabel(value: string): string {
+  return value.replace(/[\\`*_~[\]<>]/g, "\\$&");
+}
+
+function labelMarkdown(node: PhrasingContent): string {
+  switch (node.type) {
+    case "text":
+    case "html":
+      return escapeLabel(node.value);
+    case "strong":
+    case "emphasis":
+    case "delete": {
+      const marker = { strong: "**", emphasis: "*", delete: "~~" }[node.type];
+      return marker + node.children.map(labelMarkdown).join("") + marker;
+    }
+    case "inlineCode": {
+      const longest = (node.value.match(/`+/g) ?? []).reduce(
+        (max, run) => Math.max(max, run.length),
+        0,
+      );
+      const fence = "`".repeat(longest + 1);
+      const pad =
+        /^`|`$/.test(node.value) ||
+        (node.value.startsWith(" ") &&
+          node.value.endsWith(" ") &&
+          /[^ ]/.test(node.value))
+          ? " "
+          : "";
+      return fence + pad + node.value + pad + fence;
+    }
+    case "image":
+    case "link":
+      return linkMarkdown(node);
+    case "break":
+      return "\\\n";
+    default:
+      if (isParent(node)) {
+        return (node.children as PhrasingContent[]).map(labelMarkdown).join("");
+      }
+      if ("value" in node && typeof node.value === "string") {
+        return escapeLabel(node.value);
+      }
+      return "";
+  }
+}
+
+function linkMarkdown(node: FileLinkNode): string {
+  const label =
+    node.type === "image"
+      ? "!" + "[" + escapeLabel(node.alt ?? "") + "]"
+      : "[" + node.children.map(labelMarkdown).join("") + "]";
+  const url = /[\s()<>]/.test(node.url)
+    ? "<" + node.url.replace(/[\\<>]/g, "\\$&") + ">"
+    : node.url.replaceAll("\\", "\\\\");
+  const title =
+    node.title == null ? "" : ' "' + node.title.replace(/[\\"]/g, "\\$&") + '"';
+  return label + "(" + url + title + ")";
 }
 
 function InlineLink({ node }: { node: FileLinkNode }) {
@@ -500,7 +567,11 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         ? link.reason
         : `${link.kind === "local" ? link.path : node.url} (not available here)`;
     return (
-      <span class="local-file-link local-file-link-inert" title={title}>
+      <span
+        class="local-file-link local-file-link-inert"
+        title={title}
+        data-markdown={linkMarkdown(node)}
+      >
         {label}
       </span>
     );
@@ -524,7 +595,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         )
       : null;
   return (
-    <span class="local-file-link">
+    <span class="local-file-link" data-markdown={linkMarkdown(node)}>
       {insideAnchor ? (
         <span class="local-file-link-label" title={title}>
           {label}
@@ -569,7 +640,7 @@ function TaskReference({ node, tid }: { node: Link; tid: number }) {
     child?.type === "text" &&
     child.value === String(tid);
   return (
-    <span class="markdown-task-reference">
+    <span class="markdown-task-reference" data-markdown={linkMarkdown(node)}>
       {!bare && (
         <>
           <span class="markdown-task-reference-label">
@@ -594,7 +665,7 @@ function LocalFileControls({
   const access = useLocalFileAccess()!;
   const action = expanded ? "Collapse" : "Expand";
   return (
-    <span class="local-file-link-controls">
+    <span class="local-file-link-controls" data-markdown="">
       <button
         type="button"
         class="msg-action-btn"

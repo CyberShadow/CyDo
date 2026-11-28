@@ -2,6 +2,10 @@
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
+import {
+  extractFragment,
+  insertMarkdownSyntax,
+} from "../vendor/quote-selection/markdown";
 import { LocalFileContext } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
 import { FileContentPreview } from "./file-preview/FileContentPreview";
@@ -337,6 +341,9 @@ describe("Markdown local file layout", () => {
     expect(paragraph.textContent.replace(/\s+/g, " ")).toBe(
       "Before file after.",
     );
+    expect(paragraph.getAttribute("data-markdown")).toBe(
+      "Before ![file](/x/a.txt) after.",
+    );
     expect(caption(paragraph.nextElementSibling!)).toBe("/x/a.txt");
     expect(paragraph.nextElementSibling?.nextElementSibling).toBeNull();
   });
@@ -646,5 +653,176 @@ describe("Markdown file previews", () => {
       request,
     ]);
     expect(controls(root)[2]!.getAttribute("aria-expanded")).toBe("false");
+  });
+});
+
+describe("Markdown local file quote source", () => {
+  const link = '[log.txt](./log.txt "Run output")';
+  const image = '![plot](./plot.png "Chart")';
+  const splitSource = `Start *here* ${image}\nFinish  __now__ with ![other](./other.png).`;
+
+  beforeEach(() => {
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+  });
+
+  it.each([true, false])(
+    "preserves file link and image Markdown with local access set to %s",
+    async (hasAccess) => {
+      const root = roots.create();
+      const text = `See ${link} and ${image}.`;
+      await act(() => {
+        roots.render(
+          hasAccess ? (
+            markdown(text)
+          ) : (
+            <Markdown text={text} enableSourceToggle={false} />
+          ),
+          root,
+        );
+      });
+      expect(
+        Array.from(root.querySelectorAll("span.local-file-link"), (span) =>
+          span.getAttribute("data-markdown"),
+        ),
+      ).toEqual([link, image]);
+    },
+  );
+
+  it("keeps the visible text of a reference inside a local link label", async () => {
+    const root = await mount("[a [b]](./file.txt)");
+    const link = root.querySelector(".local-file-link")!;
+    expect(link.querySelector(".local-file-link-label")!.textContent).toBe(
+      "a b",
+    );
+    expect(link.getAttribute("data-markdown")).toBe("[a b](./file.txt)");
+  });
+
+  it("keeps an all-space inline code label the same length after reparsing", async () => {
+    const root = await mount("[a `  ` b](./file.txt)");
+    const link = root.querySelector(".local-file-link")!;
+    const source = link.getAttribute("data-markdown")!;
+    expect(source).toBe("[a `  ` b](./file.txt)");
+    const reparsed = await mount(source);
+    expect(reparsed.querySelector(".local-file-link code")!.textContent).toBe(
+      "  ",
+    );
+  });
+
+  it("marks both a group of previews and its figures for removal from quotes", async () => {
+    const root = await mount(`## ${image} and ![other](./other.png)`);
+    const group = root.querySelector(".local-file-expansions")!;
+    expect(group.getAttribute("data-markdown")).toBe("");
+    expect(
+      Array.from(
+        group.querySelectorAll("figure.local-file-expansion"),
+        (figure) => figure.getAttribute("data-markdown"),
+      ),
+    ).toEqual(["", ""]);
+  });
+
+  it.each([false, true])(
+    "quotes a whole paragraph split by an expanded image as one source block (reverse: %s)",
+    async (reverse) => {
+      const root = await mount(splitSource);
+      const [first, continuation] = root.querySelectorAll(".markdown > p");
+      expect(
+        first!.nextElementSibling?.matches("figure.local-file-expansion"),
+      ).toBe(true);
+      expect(
+        continuation!.nextElementSibling?.matches(
+          "figure.local-file-expansion",
+        ),
+      ).toBe(true);
+      expect(continuation!.hasAttribute("data-markdown-part")).toBe(true);
+      const start = first!.firstChild as Text;
+      const end = continuation!.lastChild as Text;
+      const selection = window.getSelection()!;
+      if (reverse) selection.setBaseAndExtent(end, end.length, start, 0);
+      else selection.setBaseAndExtent(start, 0, end, end.length);
+
+      const fragment = extractFragment(selection.getRangeAt(0), "");
+      selection.removeAllRanges();
+      insertMarkdownSyntax(fragment);
+
+      expect(fragment.children).toHaveLength(1);
+      const replacement = fragment.querySelector<HTMLElement>("p > span")!;
+      expect(replacement.style.whiteSpace).toBe("pre-wrap");
+      expect(replacement.textContent).toBe(splitSource);
+    },
+  );
+
+  it.each([false, true])(
+    "quotes a whole blockquote before its expanded preview (reverse: %s)",
+    async (reverse) => {
+      const source = `> See ${image} and finish.`;
+      const root = await mount(source);
+      const paragraph = root.querySelector("blockquote p")!;
+      expect(paragraph.nextElementSibling?.getAttribute("data-markdown")).toBe(
+        "",
+      );
+      const start = paragraph.firstChild as Text;
+      const end = paragraph.lastChild as Text;
+      const selection = window.getSelection()!;
+      if (reverse) selection.setBaseAndExtent(end, end.length, start, 0);
+      else selection.setBaseAndExtent(start, 0, end, end.length);
+
+      const fragment = extractFragment(selection.getRangeAt(0), "");
+      selection.removeAllRanges();
+      insertMarkdownSyntax(fragment);
+      expect(fragment.textContent).toBe(source);
+    },
+  );
+
+  it.each([
+    "__Before__ [log output](<./a  b.txt> 'Run output')",
+    "*Read* [guide](./guide.md)",
+    "## *Read* [guide](./guide.md)",
+  ])("quotes %s through text endpoints in either direction", async (source) => {
+    const root = await mount(source);
+    const start = root.querySelector("strong, em")!.firstChild as Text;
+    const label = root.querySelector(".local-file-link-label")!;
+    expect(label.nextElementSibling?.matches(".local-file-link-controls")).toBe(
+      true,
+    );
+    const end = label.lastChild as Text;
+    const selection = window.getSelection()!;
+    for (const reverse of [false, true]) {
+      if (reverse) selection.setBaseAndExtent(end, end.length, start, 0);
+      else selection.setBaseAndExtent(start, 0, end, end.length);
+
+      const fragment = extractFragment(selection.getRangeAt(0), "");
+      selection.removeAllRanges();
+      insertMarkdownSyntax(fragment);
+      expect(fragment.textContent).toBe(source);
+    }
+  });
+
+  it("keeps legacy conversion when a selection ends inside a local link label", async () => {
+    const root = await mount("Before [log output](./log.txt) after.");
+    const paragraph = root.querySelector(".markdown p")!;
+    const label = paragraph.querySelector("a.local-file-link-label")!;
+    const range = document.createRange();
+    range.setStart(paragraph.firstChild!, 2);
+    range.setEnd(label.firstChild!, 3);
+
+    const fragment = extractFragment(range, "");
+    insertMarkdownSyntax(fragment);
+    expect(fragment.textContent).toBe(
+      `fore [log](${label.getAttribute("href")})`,
+    );
+  });
+
+  it("falls back when a selection ends partway through a split paragraph", async () => {
+    const root = await mount(splitSource);
+    const [first, continuation] = root.querySelectorAll(".markdown > p");
+    const range = document.createRange();
+    range.setStart(first!.firstChild!, 0);
+    range.setEnd(continuation!.firstChild!, "Finish".length);
+    const fragment = extractFragment(range, "");
+    insertMarkdownSyntax(fragment);
+
+    expect(Array.from(fragment.childNodes, (node) => node.textContent)).toEqual(
+      [`Start _here_ ${image}`, "Finish"],
+    );
   });
 });

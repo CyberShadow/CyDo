@@ -195,6 +195,21 @@ for (let level = 2; level <= 6; ++level) {
 }
 
 const sourceAttribute = "data-markdown";
+const partAttribute = "data-markdown-part";
+
+// File previews sit between paragraph segments. The last segment must
+// survive cloning with its annotation before the head can stand for all.
+function completeParagraphParts(head: Element): Element[] {
+  const parts: Element[] = [];
+  for (let el = head.nextElementSibling; el; el = el.nextElementSibling) {
+    if (el.getAttribute(sourceAttribute) === "") continue;
+    const part = el.getAttribute(partAttribute);
+    if (part !== "middle" && part !== "last") break;
+    parts.push(el);
+    if (part === "last") return parts;
+  }
+  return [];
+}
 
 // Legacy filters flatten ancestors to text and prefix its lines. Carry each
 // source through them as one private code point per source line, chosen
@@ -208,6 +223,11 @@ function replaceMarkdownSource(root: DocumentFragment): Map<string, string[]> {
   let code = 0xe000;
   for (const el of root.querySelectorAll<HTMLElement>(`[${sourceAttribute}]`)) {
     if (!root.contains(el)) continue; // An outer annotation already won.
+    if (el.getAttribute(partAttribute) === "head") {
+      const parts = completeParagraphParts(el);
+      if (parts.length === 0) continue;
+      parts.forEach((part) => part.remove());
+    }
     const source = el.getAttribute(sourceAttribute)!;
     if (!source) {
       el.remove();
@@ -292,7 +312,8 @@ function markdownAncestorsAtEdge(
   ) {
     if (
       current instanceof HTMLElement &&
-      current.hasAttribute(sourceAttribute)
+      (current.hasAttribute(sourceAttribute) ||
+        current.hasAttribute(partAttribute))
     ) {
       ancestors.push(current);
     }
@@ -342,7 +363,8 @@ function partialCloneAncestors(
     copy = (start ? copy.firstChild : copy.lastChild)!;
     if (
       original instanceof Element &&
-      original.hasAttribute(sourceAttribute) &&
+      (original.hasAttribute(sourceAttribute) ||
+        original.hasAttribute(partAttribute)) &&
       copy instanceof Element
     ) {
       ancestors.push(copy);
@@ -413,6 +435,7 @@ export function extractFragment(
     ...partialCloneAncestors(range, fragment, false),
   ]) {
     ancestor.removeAttribute(sourceAttribute);
+    ancestor.removeAttribute(partAttribute);
   }
   if (selector) {
     const contentElement = fragment.querySelector(selector);

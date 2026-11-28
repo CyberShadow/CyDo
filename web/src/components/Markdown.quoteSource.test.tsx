@@ -223,3 +223,27 @@ it.each([false, true])(
     expect(fragment.textContent).toBe(source);
   },
 );
+
+it("keeps task markers when only the first task item is selected", async () => {
+  const root = roots.create();
+  await show(root, "+ [x] Done\n+ [ ] Pending");
+  const list = root.querySelector("ul")!;
+  const range = document.createRange();
+  range.setStart(list, 0);
+  range.setEnd(list, 1);
+  const fragment = extractFragment(range, "");
+  insertMarkdownSyntax(fragment);
+  expect(fragment.textContent).toBe("* [x] Done");
+});
+
+it("keeps an unchecked marker when only the second task item is selected", async () => {
+  const root = roots.create();
+  await show(root, "+ [x] Done\n+ [ ] Pending");
+  const list = root.querySelector("ul")!;
+  const range = document.createRange();
+  range.setStart(list, 1);
+  range.setEnd(list, 2);
+  const fragment = extractFragment(range, "");
+  insertMarkdownSyntax(fragment);
+  expect(fragment.textContent).toBe("* [ ] Pending");
+});
