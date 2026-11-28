@@ -1879,6 +1879,10 @@ button.task-bar-title {
 }
 
 .markdown table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin: 0.5em 0;
 }
