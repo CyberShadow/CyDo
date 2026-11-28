@@ -10,6 +10,7 @@ type AgentRestriction = [AgentType, ...AgentType[]];
 
 type Options = {
   backendEnv?: Record<string, string>;
+  backendReadiness?: { path: "/ws"; connection: "close" };
   allowUnknownAgentData?: boolean;
 } & (
   | { only?: never; except?: never; because?: never }
@@ -126,7 +127,7 @@ export async function runHarness(file: string) {
         closeClient = undefined;
       }
     },
-    { budget: budget.signal },
+    { budget: budget.signal, readinessRequest: options.backendReadiness },
   ).finally(() => {
     clearTimeout(timer);
   });

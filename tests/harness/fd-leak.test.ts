@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { readdirSync, readlinkSync } from "node:fs";
+import type { HarnessClient } from "../../web/src/headless/client";
+import { harnessTest } from "../lib/harness";
+import { stopTask, waitForPaneElement } from "../lib/session-lifecycle";
+
+function getFdCount(pid: number): number {
+  return readdirSync(`/proc/${pid}/fd`).length;
+}
+
+async function waitForFdStabilization(
+  pid: number,
+  timeoutMs: number = 540_000,
+  pollMs: number = 200,
+  stableSamples: number = 4,
+): Promise<void> {
+  let stableCount = 0;
+  let lastCount = getFdCount(pid);
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    const current = getFdCount(pid);
+    if (current === lastCount) {
+      stableCount += 1;
+      if (stableCount >= stableSamples) {
+        return;
+      }
+      continue;
+    }
+    lastCount = current;
+    stableCount = 0;
+  }
+
+  throw new Error(
+    `FD count for backend pid ${pid} did not stabilize within ${timeoutMs}ms (last count: ${lastCount})`,
+  );
+}
+
+function getFdDetails(pid: number): string[] {
+  const fdDir = `/proc/${pid}/fd`;
+  const entries = readdirSync(fdDir);
+  return entries.map((fd) => {
+    try {
+      return `${fd} -> ${readlinkSync(`${fdDir}/${fd}`)}`;
+    } catch {
+      return `${fd} -> (unreadable)`;
+    }
+  });
+}
+
+async function runSessionCycle(
+  client: HarnessClient,
+  agentType: string,
+  reply: string,
+) {
+  const tid = await client.createTask(
+    agentType,
+    `Please reply with "${reply}"`,
+  );
+  await client.waitForAssistantText(tid, reply);
+  await waitForPaneElement(client, tid, ".suggestions");
+  await stopTask(client, tid);
+}
+
+harnessTest(
+  "agent session teardown does not leak file descriptors",
+  { backendReadiness: { path: "/ws", connection: "close" } },
+  async ({ client, backend, agentType }) => {
+    await waitForFdStabilization(backend.pid);
+
+    const fdBefore = getFdCount(backend.pid);
+    const fdDetailsBefore = getFdDetails(backend.pid);
+
+    await runSessionCycle(client, agentType, "fd-leak-test");
+    await waitForFdStabilization(backend.pid);
+
+    const fdAfter = getFdCount(backend.pid);
+    const fdDetailsAfter = getFdDetails(backend.pid);
+
+    // Compute which FDs are new (leaked)
+    const beforeSet = new Set(fdDetailsBefore);
+    const leakedFds = fdDetailsAfter.filter((fd) => !beforeSet.has(fd));
+
+    // FD count should not grow — leaked ThreadAnchor socket pairs add 2 FDs each
+    assert.ok(
+      fdAfter <= fdBefore,
+      `FD count grew from ${fdBefore} to ${fdAfter} after session teardown (leak of ${fdAfter - fdBefore} FDs).\n` +
+        `Before (${fdBefore} FDs):\n${fdDetailsBefore.join("\n")}\n\n` +
+        `After (${fdAfter} FDs):\n${fdDetailsAfter.join("\n")}\n\n` +
+        `New FDs:\n${leakedFds.join("\n")}`,
+    );
+  },
+);
+
+harnessTest(
+  "FD count stays stable across multiple session cycles",
+  { backendReadiness: { path: "/ws", connection: "close" } },
+  async ({ client, backend, agentType }) => {
+    await waitForFdStabilization(backend.pid);
+
+    const fdBaseline = getFdCount(backend.pid);
+    const cycles = 3;
+    const fdCounts: number[] = [fdBaseline];
+
+    for (let i = 0; i < cycles; i++) {
+      await runSessionCycle(client, agentType, `cycle-${i}`);
+      await waitForFdStabilization(backend.pid);
+
+      const fdNow = getFdCount(backend.pid);
+      fdCounts.push(fdNow);
+    }
+
+    const fdFinal = fdCounts[fdCounts.length - 1]!;
+    const fdDetailsAfter = getFdDetails(backend.pid);
+
+    assert.ok(
+      fdFinal <= fdBaseline + 1, // allow 1 FD of slack
+      `FD count drifted over ${cycles} cycles: ${fdCounts.join(" → ")}\n` +
+        `Final FDs (${fdFinal}):\n${fdDetailsAfter.join("\n")}`,
+    );
+  },
+);

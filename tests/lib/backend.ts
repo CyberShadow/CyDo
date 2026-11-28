@@ -89,10 +89,11 @@ export type BackendAuth =
 export async function withBackend<T>(
   backendEnv: Record<string, string>,
   run: (backend: TestBackend) => Promise<T>,
-  { auth = { mode: "disabled" }, cydoConfig, budget }: {
+  { auth = { mode: "disabled" }, cydoConfig, budget, readinessRequest }: {
     auth?: BackendAuth;
     cydoConfig?: string;
     budget?: AbortSignal;
+    readinessRequest?: { path: "/ws"; connection: "close" };
   } = {},
 ): Promise<T> {
   const workDir = "/tmp/cydo-backend";
@@ -160,8 +161,11 @@ export async function withBackend<T>(
     const readiness = new AbortController();
     const waitUntilReady = async () => {
       for (let attempt = 0; attempt < 120; attempt++) {
-        const response = await fetch(baseURL, {
+        const response = await fetch(baseURL + (readinessRequest?.path ?? ""), {
           signal: readiness.signal,
+          headers: readinessRequest && {
+            Connection: readinessRequest.connection,
+          },
         }).catch(() => undefined);
         await response?.body?.cancel();
         if (response && response.status < 500) return;
