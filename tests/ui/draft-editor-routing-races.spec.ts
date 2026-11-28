@@ -304,17 +304,20 @@ test("direct task route opens its own editor after the initial snapshot", async 
   page,
   browser,
   baseURL,
-  agentType,
 }) => {
   const seedContext = await browser.newContext({ baseURL });
   const seedPage = await seedContext.newPage();
   const seedRecorder = installPassiveRecorder(seedPage);
   const persistedText =
     "direct editor from tasks list\nwith complete persisted body";
-  const persistedAgent = agentType === "codex" ? "claude" : "codex";
 
   await seedPage.goto(baseURL!);
   await enterSession(seedPage);
+  const persistedAgent = await seedPage
+    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .first()
+    .evaluate((option: HTMLOptionElement) => option.value);
+  expect(persistedAgent).toBeTruthy();
   await expect(
     seedPage.locator(`.agent-picker option[value="${persistedAgent}"]`),
   ).toHaveCount(1);
@@ -380,6 +383,17 @@ test("direct task route opens its own editor after the initial snapshot", async 
   await expect(page.locator(".agent-picker:visible")).toHaveValue(
     persistedAgent,
   );
+  expect(proxy.createRequests).toEqual([]);
+  expect(proxy.deleteRequests).toEqual([]);
+
+  await page.locator(".sidebar-new-task:visible").click();
+  await expect(page).toHaveURL(new RegExp(`${projectPath}$`));
+  const draftLink = page.locator(`.sidebar-item[data-tid="${tid}"]`);
+  await expect(draftLink).toBeAttached();
+  await draftLink.click();
+  await expect(page).toHaveURL(new RegExp(`/task/${tid}(?:/|$)`));
+  await expect(input).toHaveCount(1);
+  await expect(input).toHaveValue(persistedText);
   expect(proxy.createRequests).toEqual([]);
   expect(proxy.deleteRequests).toEqual([]);
 

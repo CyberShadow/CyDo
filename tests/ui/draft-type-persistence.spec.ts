@@ -62,7 +62,7 @@ function installOutboundRecorder(page: Page): OutboundRecorder {
   // This only observes the application's existing WebSocket; it never proxies
   // or otherwise changes the traffic being exercised by the test.
   page.on("websocket", (socket) => {
-    if (!socket.url().endsWith("/ws")) return;
+    if (new URL(socket.url()).pathname !== "/ws") return;
 
     socket.on("framesent", (event) => {
       const frame = parseControlFrame(event.payload.toString());
@@ -278,4 +278,163 @@ test("agent type persists across page reload on draft", async ({
   await expect(page.locator(".agent-picker")).toBeVisible();
 
   await expect(page.locator(".agent-picker")).toHaveValue(targetAgent);
+});
+
+test("New Task defaults stay independent of promoted draft selectors", async ({
+  page,
+  agentType,
+}) => {
+  const recorder = installOutboundRecorder(page);
+  const targetAgent = agentType === "codex" ? "claude" : "codex";
+
+  await enterSession(page);
+
+  const input = page.locator(".input-textarea:visible");
+  const agentPicker = page.locator(".agent-picker:visible");
+  await expect(input).toHaveCount(1);
+  await expect(input).toHaveValue("");
+  await expect(
+    agentPicker.locator(`option[value="${targetAgent}"]`),
+  ).toHaveCount(1);
+
+  // Select both defaults on the blank New Task composition.
+  await page.locator(".task-type-row", { hasText: "blank" }).click();
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  await agentPicker.selectOption(targetAgent);
+  await expect(agentPicker).toHaveValue(targetAgent);
+  expect(recorder.controls("create_task")).toHaveLength(0);
+
+  const textA = "selector defaults draft A";
+  const createAStart = recorder.mark();
+  await input.fill(textA);
+
+  await expect
+    .poll(
+      () => recorder.controls("create_task", { since: createAStart }).length,
+    )
+    .toBe(1);
+  const createA = recorder.controls("create_task", { since: createAStart })[0]!;
+  expect(createA.content).toEqual([]);
+  expect(createA.entry_point).toBe("blank");
+  expect(createA.agent_name).toBe(targetAgent);
+  const correlationA = requireCorrelation(createA, "A");
+  const tidA = await waitForCreatedTid(recorder, correlationA);
+  await expect(page.locator(`.sidebar-item[data-tid="${tidA}"]`)).toHaveCount(
+    1,
+  );
+  await waitForPersistedDraft(recorder, createAStart, tidA, textA, {
+    entryPoint: "blank",
+    agentName: targetAgent,
+  });
+
+  await expect(page).toHaveURL(new RegExp(`/task/${tidA}(?:/|$)`));
+  const changedA = recorder.mark();
+  await page.locator(".task-type-row", { hasText: "isolated" }).click();
+  await agentPicker.selectOption(agentType);
+  await expect
+    .poll(
+      () =>
+        recorder
+          .controls("set_entry_point", { tid: tidA, since: changedA })
+          .at(-1)?.entry_point,
+    )
+    .toBe("isolated");
+  await expect
+    .poll(
+      () =>
+        recorder
+          .controls("set_agent_name", { tid: tidA, since: changedA })
+          .at(-1)?.agent_name,
+    )
+    .toBe(agentType);
+  await page.locator(".sidebar-new-task").click();
+  await expect(input).toBeEnabled();
+  await expect(input).toHaveValue("");
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  await expect(agentPicker).toHaveValue(targetAgent);
+
+  const textB = "selector defaults draft B";
+  const createBStart = recorder.mark();
+  await input.fill(textB);
+
+  await expect
+    .poll(
+      () => recorder.controls("create_task", { since: createBStart }).length,
+    )
+    .toBe(1);
+  const createB = recorder.controls("create_task", { since: createBStart })[0]!;
+  expect(createB.content).toEqual([]);
+  expect(createB.entry_point).toBe("blank");
+  expect(createB.agent_name).toBe(targetAgent);
+  const correlationB = requireCorrelation(createB, "B");
+  expect(correlationB).not.toBe(correlationA);
+  const tidB = await waitForCreatedTid(recorder, correlationB);
+  expect(tidB).not.toBe(tidA);
+  await expect(page.locator(`.sidebar-item[data-tid="${tidB}"]`)).toHaveCount(
+    1,
+  );
+  await waitForPersistedDraft(recorder, createBStart, tidB, textB, {
+    entryPoint: "blank",
+    agentName: targetAgent,
+  });
+  await expect(input).toHaveValue(textB);
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  await expect(agentPicker).toHaveValue(targetAgent);
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${tidB}"] .task-type-icon-blank`),
+  ).toBeVisible();
+
+  const createsBeforeReattach = recorder.controls("create_task").length;
+  const deletesBeforeReattach = recorder.controls("delete_task").length;
+  expect(createsBeforeReattach).toBe(2);
+  expect(deletesBeforeReattach).toBe(0);
+
+  await page.locator(".sidebar-back-btn:visible").click();
+  await expect(page).toHaveURL(/\/$/);
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/task/${tidB}(?:/|$)`));
+  await expect(input).toHaveCount(1);
+  await expect(input).toHaveValue(textB);
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  await expect(agentPicker).toHaveValue(targetAgent);
+  await expect(page.locator(`.sidebar-item[data-tid="${tidB}"]`)).toHaveCount(
+    1,
+  );
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${tidB}"] .task-type-icon-blank`),
+  ).toBeVisible();
+  expect(recorder.controls("create_task")).toHaveLength(createsBeforeReattach);
+  expect(recorder.controls("delete_task")).toHaveLength(deletesBeforeReattach);
+  expect(recorder.createdTid(correlationB)).toBe(tidB);
+
+  const clearBStart = recorder.mark();
+  await input.fill("");
+  await expect
+    .poll(
+      () =>
+        recorder.controls("delete_task", { tid: tidB, since: clearBStart })
+          .length,
+    )
+    .toBe(1);
+  await expect(page.locator(`.sidebar-item[data-tid="${tidB}"]`)).toHaveCount(
+    0,
+  );
+  expect(recorder.controls("delete_task").map((frame) => frame.tid)).toEqual([
+    tidB,
+  ]);
+  await page.locator(`.sidebar-item[data-tid="${tidA}"]`).click();
+  await expect(page).toHaveURL(new RegExp(`/task/${tidA}(?:/|$)`));
+  await expect(input).toHaveValue(textA);
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("isolated");
+  await expect(agentPicker).toHaveValue(agentType);
 });

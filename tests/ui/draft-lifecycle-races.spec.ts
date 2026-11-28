@@ -182,7 +182,7 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
     return observed;
   };
 
-  await page.routeWebSocket(/\/ws$/, (browserSocket) => {
+  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
     const serverSocket = browserSocket.connectToServer();
 
     const deliverServerFrame = (message: SocketMessage) => {
@@ -1096,6 +1096,189 @@ test("typing before held project metadata creates once after resolution", async 
   ).toHaveLength(1);
 });
 
+test("clear and retype creates a successor while the original create is held", async ({
+  page,
+}) => {
+  const proxy = await installDraftRaceProxy(page);
+  await enterSession(page);
+  await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
+
+  const input = page.locator(".input-textarea:visible");
+  await input.fill("draft A that must never be projected");
+
+  await expect.poll(() => proxy.createRequests.length).toBe(1);
+  const createA = proxy.createRequests[0]!;
+  expect(createA.content).toEqual([]);
+  const correlationA = requireCorrelation(createA, "A");
+  const tidA = await waitForCreatedTid(proxy, correlationA);
+  expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
+  await verifyTransientLoadingFallbackObservation(page);
+  await observeStaleProjection(page, tidA);
+
+  await input.fill("");
+  await input.fill("replacement B stays controlled");
+  await expectControlledTextarea(page, "replacement B stays controlled");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+
+  proxy.armDeleteAckHold(tidA);
+  await expect.poll(() => proxy.createRequests.length).toBe(2);
+  const createB = proxy.createRequests[1]!;
+  expect(createB.content).toEqual([]);
+  const correlationB = requireCorrelation(createB, "B");
+  expect(correlationB).not.toBe(correlationA);
+  const tidB = await waitForCreatedTid(proxy, correlationB);
+  expect(tidB).not.toBe(tidA);
+
+  proxy.releaseCreateAck();
+
+  await expect.poll(() => proxy.deleteRequests).toEqual([tidA]);
+  await expect.poll(() => proxy.isDeleteAckHeld(tidA)).toBe(true);
+  await expectControlledTextarea(page, "replacement B stays controlled");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await expectNoStaleProjection(page, tidA);
+
+  proxy.releaseDeleteAck(tidA);
+  await waitForServerDelivery(proxy, "task_deleted", tidA);
+
+  await expect(page).toHaveURL(new RegExp(`/task/${tidB}(?:/|$)`));
+
+  await expectControlledTextarea(page, "replacement B stays controlled");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await expectNoStaleProjection(page, tidA);
+  await expect(page.locator(`.sidebar-item[data-tid="${tidB}"]`)).toHaveCount(
+    1,
+  );
+  expect(proxy.deleteRequests).toEqual([tidA]);
+  expect(proxy.taskDeleted.filter((tid) => tid === tidA)).toHaveLength(1);
+});
+
+test("clear replaces an unacknowledged draft with a usable blank form", async ({
+  page,
+}) => {
+  const proxy = await installDraftRaceProxy(page);
+  await enterSession(page);
+  await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
+
+  const input = page.locator(".input-textarea:visible");
+  await input.fill("draft A that will be cleared");
+
+  await expect.poll(() => proxy.createRequests.length).toBe(1);
+  const createA = proxy.createRequests[0]!;
+  expect(createA.content).toEqual([]);
+  const correlationA = requireCorrelation(createA, "A");
+  const tidA = await waitForCreatedTid(proxy, correlationA);
+  expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
+  await observeLoadingFallback(page);
+  await observeStaleProjection(page, tidA);
+
+  const previousInput = await input.elementHandle();
+  await input.fill("");
+  await expectControlledTextarea(page, "");
+  expect(await previousInput!.evaluate((element) => element.isConnected)).toBe(
+    false,
+  );
+  await previousInput!.dispose();
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  expect(proxy.createRequests).toHaveLength(1);
+
+  proxy.armDeleteAckHold(tidA);
+  proxy.releaseCreateAck();
+
+  await expect.poll(() => proxy.deleteRequests).toEqual([tidA]);
+  await expect.poll(() => proxy.isDeleteAckHeld(tidA)).toBe(true);
+  expect(proxy.createRequests).toHaveLength(1);
+  await expectControlledTextarea(page, "");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await expectNoStaleProjection(page, tidA);
+
+  await observeDeleteAcknowledgementProcessing(page);
+  proxy.releaseDeleteAck(tidA);
+
+  await waitForDeleteAcknowledgementProcessing(page);
+  await expectControlledTextarea(page, "");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await expectNoStaleProjection(page, tidA);
+  const blankInput = page.locator(".input-textarea:visible");
+  await blankInput.click();
+  await expect(blankInput).toBeFocused();
+  expect(proxy.createRequests).toHaveLength(1);
+  expect(proxy.deleteRequests).toEqual([tidA]);
+  expect(proxy.taskDeleted.filter((tid) => tid === tidA)).toHaveLength(1);
+});
+
+test("post-tid clear and retype creates a successor while deletion is held", async ({
+  page,
+}) => {
+  const proxy = await installDraftRaceProxy(page);
+  await enterSession(page);
+  await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
+
+  const input = page.locator(".input-textarea:visible");
+  await input.fill("post-tid draft A");
+
+  await expect.poll(() => proxy.createRequests.length).toBe(1);
+  const createA = proxy.createRequests[0]!;
+  expect(createA.content).toEqual([]);
+  const correlationA = requireCorrelation(createA, "A");
+  const tidA = await waitForCreatedTid(proxy, correlationA);
+  expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
+
+  proxy.releaseCreateAck();
+  await waitForServerDelivery(proxy, "task_created", tidA);
+  await waitForServerDelivery(proxy, "focus_hint", tidA);
+  await settleDeliveredServerFrame(page);
+  await expectControlledTextarea(page, "post-tid draft A");
+  await expect(page).toHaveURL(new RegExp(`/task/${tidA}(?:/|$)`));
+  await expect(page.locator(`.sidebar-item[data-tid="${tidA}"]`)).toHaveCount(
+    1,
+  );
+
+  await observeLoadingFallback(page);
+  await observeBrowserNavigation(page);
+  await observeStaleProjection(page, tidA, false);
+  proxy.armDeleteAckHold(tidA);
+  await input.fill("");
+  await input.fill("post-tid replacement B");
+
+  await expect.poll(() => proxy.deleteRequests).toEqual([tidA]);
+  await expect.poll(() => proxy.isDeleteAckHeld(tidA)).toBe(true);
+  await expectControlledTextarea(page, "post-tid replacement B");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await expectStaleProjectionAbsentAndWatch(page, tidA);
+  await expectNoNavigationToTid(page, tidA);
+
+  await expect.poll(() => proxy.createRequests.length).toBe(2);
+  const createB = proxy.createRequests[1]!;
+  expect(createB.content).toEqual([]);
+  const correlationB = requireCorrelation(createB, "B");
+  expect(correlationB).not.toBe(correlationA);
+  const tidB = await waitForCreatedTid(proxy, correlationB);
+  expect(tidB).not.toBe(tidA);
+
+  proxy.releaseDeleteAck(tidA);
+  await waitForServerDelivery(proxy, "task_deleted", tidA);
+
+  await expect(page).toHaveURL(new RegExp(`/task/${tidB}(?:/|$)`));
+
+  await expectControlledTextarea(page, "post-tid replacement B");
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await expectNoStaleProjection(page, tidA);
+  await expectNoNavigationToTid(page, tidA);
+  await expect(page.locator(`.sidebar-item[data-tid="${tidB}"]`)).toHaveCount(
+    1,
+  );
+  expect(proxy.deleteRequests).toEqual([tidA]);
+  expect(proxy.taskDeleted.filter((tid) => tid === tidA)).toHaveLength(1);
+});
+
 async function expectSubmittingComposer(page: Page, prompt: string) {
   await expect(page.locator(".task-type-picker:visible")).toBeVisible();
   const textarea = page.locator(".input-textarea:visible");
@@ -1181,6 +1364,83 @@ test("submitting during a held empty create delivers one raw message after ackno
   expect(messagesForTid()).toEqual(rawMessages);
   expect(proxy.controls("set_draft", outbound)).toHaveLength(0);
   await expect(page.locator(".sidebar-item .draft-label")).toHaveCount(0);
+});
+
+test("submitted present draft never overlaps its user message in the ordinary composer", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const proxy = await installDraftRaceProxy(page);
+  await enterSession(page);
+  await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
+
+  const prompt = 'Please reply with "no-submission-draft-overlap"';
+  const input = page.locator(".input-textarea:visible");
+  await input.fill(prompt);
+
+  await expect.poll(() => proxy.createRequests.length).toBe(1);
+  const create = proxy.createRequests[0]!;
+  expect(create.content).toEqual([]);
+  const correlationId = requireCorrelation(create, "persisted draft");
+  const tid = await waitForCreatedTid(proxy, correlationId);
+  expect(proxy.isCreateAckHeld(correlationId)).toBe(true);
+
+  proxy.releaseCreateAck();
+  await waitForServerDelivery(proxy, "task_created", tid);
+  await waitForServerDelivery(proxy, "focus_hint", tid);
+  await expectControlledTextarea(page, prompt);
+  await expect
+    .poll(() =>
+      proxy
+        .controls("set_draft", {
+          tid,
+          direction: "browser-to-server",
+        })
+        .some((control) => control.frame.content === prompt),
+    )
+    .toBe(true);
+
+  proxy.armAcceptanceHold(tid);
+  await page.locator(".btn-send:visible").click();
+
+  await expect.poll(() => proxy.isAcceptanceHeld(tid)).toBe(true);
+  await settleDeliveredServerFrame(page);
+  await expectSubmittingComposer(page, prompt);
+  expect(
+    proxy.rawMessages().filter((message) => message.tid === tid),
+  ).toHaveLength(1);
+  const emptyDraftWrites = () =>
+    proxy
+      .controls("set_draft", { tid, direction: "browser-to-server" })
+      .filter(({ frame }) => frame.content === "");
+  expect(emptyDraftWrites()).toHaveLength(0);
+  expect(
+    proxy
+      .controls("draft_updated", { tid, direction: "server-delivered" })
+      .some(({ frame }) => frame.new_draft === ""),
+  ).toBe(true);
+
+  await page.evaluate(() => {
+    const capture = () => {
+      if (document.querySelector(".task-type-picker")) return;
+      const textarea = [
+        ...document.querySelectorAll<HTMLTextAreaElement>(".input-textarea"),
+      ].find((input) => input.getClientRects().length > 0);
+      if (!textarea) return;
+      textarea.dataset.firstOrdinaryValue = textarea.value;
+      observer.disconnect();
+    };
+    const observer = new MutationObserver(capture);
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  proxy.releaseAcceptanceHold(tid);
+  await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
+  await expect(input).toHaveAttribute("data-first-ordinary-value", "");
+  await expect(
+    page.locator(".message.user-message:visible", { hasText: prompt }),
+  ).toHaveCount(1);
+  await expect(input).toHaveValue("");
+  expect(emptyDraftWrites()).toHaveLength(0);
 });
 
 test("detached acknowledgement persists the latest controlled form without routing", async ({
@@ -1303,4 +1563,79 @@ test("detached acknowledgement persists the latest controlled form without routi
   expect(proxy.createdTid(correlationA)).toBe(tidA);
   await expectNoTaskLoading(page);
   await expectNoObservedLoadingFallback(page);
+});
+
+test("returning before acknowledgement promotes the same attached composition", async ({
+  page,
+}) => {
+  const proxy = await installDraftRaceProxy(page);
+  await enterSession(page);
+  await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
+
+  const input = page.locator(".input-textarea:visible");
+  const text = "return before acknowledgement text";
+  await input.fill(text);
+  await page.locator(".task-type-row", { hasText: "blank" }).click();
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+
+  await expect.poll(() => proxy.createRequests.length).toBe(1);
+  const createA = proxy.createRequests[0]!;
+  expect(createA.content).toEqual([]);
+  const correlationA = requireCorrelation(createA, "A");
+  const tidA = await waitForCreatedTid(proxy, correlationA);
+  expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
+  await observeLoadingFallback(page);
+
+  await page.locator(".sidebar-back-btn:visible").click();
+  await expect(page).toHaveURL(/\/$/);
+  await page.goBack();
+  await expectControlledTextarea(page, text);
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  expect(proxy.createRequests).toHaveLength(1);
+  expect(proxy.deleteRequests).toEqual([]);
+  expect(requireCorrelation(proxy.createRequests[0]!, "returned A")).toBe(
+    correlationA,
+  );
+
+  await observeBrowserNavigation(page);
+  expect(await browserNavigations(page)).toEqual([]);
+
+  proxy.releaseCreateAck();
+  await waitForServerDelivery(proxy, "task_created", tidA);
+  await waitForServerDelivery(proxy, "focus_hint", tidA);
+  await settleDeliveredServerFrame(page);
+
+  await expect(page).toHaveURL(new RegExp(`/task/${tidA}(?:/|$)`));
+  await expectControlledTextarea(page, text);
+  await expect(
+    page.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("blank");
+  await expect(page.locator(`.sidebar-item[data-tid="${tidA}"]`)).toHaveCount(
+    1,
+  );
+  expect(
+    proxy.controls("focus_hint", {
+      tid: tidA,
+      direction: "server-delivered",
+    }),
+  ).toHaveLength(1);
+  const promotedNavigations = (await browserNavigations(page)).filter(
+    ({ pathname }) => new RegExp(`/task/${tidA}(?:/|$)`).test(pathname),
+  );
+  expect(promotedNavigations).toHaveLength(1);
+  expect(promotedNavigations[0]!.kind).toBe("replaceState");
+  expect(proxy.createRequests).toHaveLength(1);
+  expect(proxy.deleteRequests).toEqual([]);
+  await expectNoTaskLoading(page);
+  await expectNoObservedLoadingFallback(page);
+  await page.locator(".sidebar-new-task").click();
+  await expectControlledTextarea(page, "");
+  await expect(page.locator(`.sidebar-item[data-tid="${tidA}"]`)).toHaveCount(
+    1,
+  );
+  expect(proxy.deleteRequests).toEqual([]);
 });
