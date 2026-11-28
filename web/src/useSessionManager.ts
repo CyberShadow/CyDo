@@ -1665,7 +1665,7 @@ export function useTaskManager(
         nativeUuid,
         correlationId,
       );
-      if (updated !== prev) commitTask(uuid, updated);
+      commitTask(uuid, updated);
       executeDraftEffectsRef.current(effects);
     },
     [applyDraftEvent, commitTask],

@@ -472,11 +472,11 @@ describe("task event batches", () => {
     if (replayEvents.length === 100) break;
   }
 
-  function startHistory() {
+  function startHistory(total = replayEvents.length) {
     connection.onControlMessage({
       type: "task_history_start",
       tid,
-      total: replayEvents.length,
+      total,
     });
   }
 
@@ -996,6 +996,139 @@ describe("task event batches", () => {
       historyReceived: undefined,
       historyOperations,
       inputDraft: undefined,
+    });
+  });
+
+  it("keeps a root pending message when a nested replay echo matches its text", async () => {
+    const user = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "same",
+      content: [{ type: "text", text: "same" }],
+    } satisfies ReplayEvent["event"];
+    await flush(() => {
+      startHistory(2);
+      connection.onUnconfirmedUserMessage(tid, user, "root-nonce");
+      connection.onTaskMessage(
+        tid,
+        {
+          ...user,
+          uuid: "child-user",
+          parent_tool_use_id: "child-scope",
+          is_replay: true,
+          is_sidechain: true,
+        },
+        1,
+      );
+      endHistory();
+    });
+    expect(
+      currentTask().messages.filter((row) => row.type === "user"),
+    ).toMatchObject([
+      { nonce: "root-nonce", ackState: 3, pending: true },
+      { uuid: "child-user", parentToolUseId: "child-scope" },
+    ]);
+  });
+
+  describe("wire stderr adjacency", () => {
+    it("groups live stderr the same as persisted replay across a live session status", async () => {
+      const first = { type: "process/stderr", text: "first" } as const;
+      const second = { type: "process/stderr", text: "second" } as const;
+      await flush(() => {
+        startHistory(0);
+        endHistory();
+        connection.onTaskMessage(tid, first, 0);
+        // The pipeline broadcasts status without a sequence and does not
+        // include it in the stored bundle.
+        connection.onTaskMessage(tid, {
+          type: "session/status",
+          status: "busy",
+        });
+        connection.onTaskMessage(tid, second, 1);
+      });
+      const stderrContent = () =>
+        currentTask()
+          .messages.filter(({ subtype }) => subtype === "stderr")
+          .map(({ content }) => content);
+      const live = stderrContent();
+      expect(currentTask().sessionStatus).not.toBeNull();
+
+      await flush(() => {
+        startHistory(2);
+        connection.onTaskMessage(tid, first, 0);
+        connection.onTaskMessage(tid, second, 1);
+        endHistory();
+      });
+      expect(stderrContent()).toEqual([
+        [{ type: "text", text: "first\nsecond" }],
+      ]);
+      expect(live).toEqual(stderrContent());
+    });
+
+    it.each([false, true])(
+      "separates stderr around an unconfirmed user frame (live=%s)",
+      async (live) => {
+        await flush(() => {
+          startHistory(live ? 1 : 3);
+          connection.onTaskMessage(
+            tid,
+            { type: "process/stderr", text: "first" },
+            0,
+          );
+          if (live)
+            connection.onControlMessage({ type: "task_history_end", tid });
+        });
+        await flush(() => {
+          connection.onUnconfirmedUserMessage(
+            tid,
+            {
+              type: "item/started",
+              item_type: "user_message",
+              item_id: "pending",
+              content: [{ type: "text", text: "intervening user input" }],
+            },
+            "new-submission",
+          );
+          connection.onTaskMessage(
+            tid,
+            { type: "process/stderr", text: "second" },
+            2,
+          );
+          if (!live)
+            connection.onControlMessage({ type: "task_history_end", tid });
+        });
+        expect(currentTask().historyLoaded).toBe(true);
+        expect(currentTask().messages.map((message) => message.type)).toEqual([
+          "system",
+          "user",
+          "system",
+        ]);
+      },
+    );
+
+    it("merges adjacent wire stderr even when an optimistic user row is inserted locally", async () => {
+      await flush(() => {
+        connection.onTaskMessage(
+          tid,
+          { type: "process/stderr", text: "first" },
+          0,
+        );
+      });
+      await act(() => {
+        manager.send(currentTask().uuid, "local optimistic message");
+      });
+      await flush(() => {
+        connection.onTaskMessage(
+          tid,
+          { type: "process/stderr", text: "second" },
+          1,
+        );
+      });
+      const rows = currentTask().messages;
+      expect(rows.map((row) => row.type)).toEqual(["system", "user"]);
+      expect(rows[0]?.content).toEqual([
+        { type: "text", text: "first\nsecond" },
+      ]);
     });
   });
 });

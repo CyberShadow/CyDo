@@ -365,6 +365,7 @@ export interface TaskState {
   pendingContext: Map<string, ContextOperation[]>;
   nextContextOrder: number;
   streamingMessageCount: number;
+  lastStderrRowId: string | undefined;
   mayHaveEchoPending: boolean;
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
@@ -495,6 +496,7 @@ export function makeTaskState(
     pendingContext: new Map(),
     nextContextOrder: 0,
     streamingMessageCount: 0,
+    lastStderrRowId: undefined,
     mayHaveEchoPending: false,
     replacementEvents: new Map(),
     sessionInfo: null,

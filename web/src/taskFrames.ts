@@ -405,10 +405,11 @@ export function reduceUnconfirmedUserMessage(
     | AssistantContentBlock[]
     | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
 
+  const next = { ...prev, lastStderrRowId: undefined };
   const messages = prev.messages;
   if (browserNonce) {
     const settled = settleBrowserRow(
-      prev,
+      next,
       browserNonce,
       correlationId,
       3,
@@ -428,11 +429,11 @@ export function reduceUnconfirmedUserMessage(
           (correlationId !== undefined && row.correlationId === correlationId)),
     )
   )
-    return prev;
+    return next;
 
   const msgIdCounter = prev.msgIdCounter + 1;
   return {
-    ...prev,
+    ...next,
     msgIdCounter,
     messages: [
       ...messages,

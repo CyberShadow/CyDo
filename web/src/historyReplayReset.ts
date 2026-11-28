@@ -173,6 +173,7 @@ function resetTaskTimeline(
     pendingContext: new Map(),
     nextContextOrder: 0,
     streamingMessageCount: 0,
+    lastStderrRowId: undefined,
     replacementEvents: new Map(),
     sessionInfo: null,
     sessionStatus: null,

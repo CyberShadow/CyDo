@@ -2341,7 +2341,7 @@ it("closes only the assistant row in the stop's parent scope", () => {
   expect(s.streamingMessageCount).toBe(1);
 });
 
-it("closes a child-only stream when an interrupted turn reports its result", () => {
+it("leaves a child-only stream open at a result until its scoped stop", () => {
   const started = reduceMessage(makeState(), {
     type: "item/started",
     item_type: "text",
@@ -2360,21 +2360,141 @@ it("closes a child-only stream when an interrupted turn reports its result", () 
     usage: { input_tokens: 1, output_tokens: 1 },
   });
 
-  expect(interrupted.streamingMessageCount).toBe(0);
-  expect(interrupted.messages[0]?.streaming).toBe(false);
-  expect(interrupted.blocks.get(child.blockIds![0]!)?.completed).toBe(true);
+  expect(interrupted.streamingMessageCount).toBe(1);
+  expect(interrupted.messages[0]?.streaming).toBe(true);
+  expect(interrupted.blocks.get(child.blockIds![0]!)?.completed).toBe(false);
 
-  const resumed = reduceMessage(interrupted, {
+  const stopped = reduceMessage(interrupted, {
+    type: "turn/stop",
+    parent_tool_use_id: "agent-call",
+  });
+  expect(stopped.streamingMessageCount).toBe(0);
+  expect(stopped.messages[0]?.streaming).toBe(false);
+  expect(stopped.blocks.get(child.blockIds![0]!)?.completed).toBe(true);
+});
+
+describe("parent-scoped streaming rows", () => {
+  const child = {
     type: "item/started",
     item_type: "text",
-    item_id: "next-child-text",
-    parent_tool_use_id: "agent-call",
-    text: "New output",
+    item_id: "child",
+    parent_tool_use_id: "launcher",
+  } as const;
+  const root = {
+    type: "item/started",
+    item_type: "tool_use",
+    item_id: "launcher",
+  } as const;
+  const rootResult = {
+    type: "turn/result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    duration_ms: 1,
+    total_cost_usd: 0,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  } as const;
+
+  function bothOpen() {
+    return reduceMessage(reduceMessage(makeState(), root), child);
+  }
+
+  it("completes the root row and its blocks at a root result only", () => {
+    const state = reduceMessage(bothOpen(), rootResult);
+    expect(state.streamingMessageCount).toBe(1);
+    expect(state.messages[0]?.streaming).toBe(false);
+    expect(state.messages[1]?.streaming).toBe(true);
+    expect(state.blocks.get(state.itemIdMap.get("launcher")!)?.completed).toBe(
+      true,
+    );
+    expect(state.blocks.get(state.itemIdMap.get("child")!)?.completed).toBe(
+      false,
+    );
+    const stopped = reduceMessage(state, {
+      type: "turn/stop",
+      parent_tool_use_id: child.parent_tool_use_id,
+    });
+    expect(stopped.streamingMessageCount).toBe(0);
   });
-  expect(resumed.messages[0]?.blockIds).toHaveLength(1);
-  expect(resumed.messages[2]).toMatchObject({
-    parentToolUseId: "agent-call",
-    streaming: true,
+
+  const diagnostic = {
+    type: "cydo/task_diagnostic",
+    severity: "warning",
+    subject: "Notice",
+    body: "Notice text",
+  } as const;
+  it.each([
+    diagnostic,
+    { ...diagnostic, type: "agent/notice" },
+    { type: "agent/unrecognized", reason: "Unknown event" },
+    { type: "turn/retracted", uuids: ["unrelated"], notice: diagnostic },
+  ] satisfies Parameters<typeof reduceMessage>[1][])(
+    "puts $type in the root scope, with a standalone row when root is closed",
+    (event) => {
+      const open = bothOpen();
+      const onlyChild = reduceMessage(open, { type: "turn/stop" });
+      const attached = reduceMessage(open, event, 42);
+      expect(attached.messages).toHaveLength(2);
+      expect(attached.messages[0]?.blockIds).toHaveLength(2);
+      expect(attached.messages[1]).toEqual(open.messages[1]);
+      const standalone = reduceMessage(onlyChild, event, 42);
+      expect(standalone.messages).toHaveLength(3);
+      expect(standalone.messages[1]).toEqual(onlyChild.messages[1]);
+      expect(standalone.messages[2]?.parentToolUseId).toBeUndefined();
+      expect(standalone.messages[2]?.seq).toBe(42);
+    },
+  );
+
+  it("sets metadata on the root row without touching the newer nested row", () => {
+    const before = bothOpen();
+    const after = reduceMessage(before, {
+      type: "turn/delta",
+      model: "root-model",
+      uuid: "root-uuid",
+    });
+    expect(after.messages[0]).toMatchObject({
+      model: "root-model",
+      uuid: "root-uuid",
+    });
+    expect(after.messages[1]).toEqual(before.messages[1]);
+  });
+
+  it("puts user echoes before the streaming row in their own scope", () => {
+    const showUser = (
+      state: TaskState,
+      uuid: string,
+      parent_tool_use_id?: string,
+    ) =>
+      reduceMessage(state, {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: uuid,
+        uuid,
+        parent_tool_use_id,
+        content: [{ type: "text", text: uuid }],
+      });
+
+    let state = showUser(bothOpen(), "root-user");
+    state = showUser(state, "child-user", child.parent_tool_use_id);
+    state = showUser(state, "other-user", "another-launcher");
+    expect(state.messages.map((row) => row.uuid ?? row.type)).toEqual([
+      "root-user",
+      "assistant",
+      "child-user",
+      "assistant",
+      "other-user",
+    ]);
+  });
+
+  it("merges stderr across a nested row with no intervening root row", () => {
+    let state = reduceMessage(makeState(), root);
+    state = reduceMessage(state, { type: "process/stderr", text: "first" });
+    state = reduceMessage(state, child);
+    state = reduceMessage(state, { type: "process/stderr", text: "second" });
+    expect(state.messages).toHaveLength(3);
+    expect(state.messages[1]?.content).toEqual([
+      { type: "text", text: "first\nsecond" },
+    ]);
   });
 });
 

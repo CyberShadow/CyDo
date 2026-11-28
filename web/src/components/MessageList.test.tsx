@@ -379,64 +379,69 @@ describe("MessageList top-edge badges", () => {
   });
 });
 
-it("shows one user bubble when a Claude echo precedes the outbox receipt", () => {
-  const root = roots.create();
-  const tid = 7;
-  const nonce = "send-nonce";
-  const content = [{ type: "text" as const, text: "Review the plan" }];
-  const pending: TaskState = {
-    ...makeTaskState(tid),
-    driver: "claude",
-    messages: [
-      {
-        id: "optimistic",
-        type: "user",
+it.each([true, false])(
+  "shows one user bubble when a Claude echo precedes the outbox receipt (browser nonce: %s)",
+  (hasBrowserNonce) => {
+    const root = roots.create();
+    const tid = 7;
+    const nonce = "send-nonce";
+    const content = [{ type: "text" as const, text: "Review the plan" }];
+    const pending: TaskState = {
+      ...makeTaskState(tid),
+      driver: "claude",
+      messages: [
+        {
+          id: "optimistic",
+          type: "user",
+          content,
+          nonce,
+          ackState: 4,
+          pending: true,
+          isProvisional: true,
+        },
+      ],
+    };
+    const show = (state: TaskState) => {
+      roots.render(
+        <MessageListWithTaskLinks
+          taskTid={tid}
+          messages={state.messages}
+          replacementEvents={state.replacementEvents}
+          blocks={state.blocks}
+          isProcessing={false}
+          bandStatus=""
+        />,
+        root,
+      );
+    };
+
+    outbox.add({ tid, nonce, content, createdAt: 1 });
+    try {
+      show(pending);
+      expect(root.querySelectorAll(".user-message")).toHaveLength(1);
+
+      const echoed = reduceMessage(pending, {
+        type: "item/started",
+        item_id: "cc-user-msg",
+        item_type: "user_message",
         content,
-        nonce,
-        ackState: 4,
-        pending: true,
-        isProvisional: true,
-      },
-    ],
-  };
-  const show = (state: TaskState) => {
-    roots.render(
-      <MessageListWithTaskLinks
-        taskTid={tid}
-        messages={state.messages}
-        replacementEvents={state.replacementEvents}
-        blocks={state.blocks}
-        isProcessing={false}
-        bandStatus=""
-      />,
-      root,
-    );
-  };
+        is_replay: true,
+        uuid: nonce,
+        ...(hasBrowserNonce && { browser_nonce: nonce }),
+      });
+      expect(echoed.messages[0]?.nonce).toBe(
+        hasBrowserNonce ? nonce : undefined,
+      );
+      show(echoed);
 
-  outbox.add({ tid, nonce, content, createdAt: 1 });
-  try {
-    show(pending);
-    expect(root.querySelectorAll(".user-message")).toHaveLength(1);
-
-    const echoed = reduceMessage(pending, {
-      type: "item/started",
-      item_id: "cc-user-msg",
-      item_type: "user_message",
-      content,
-      is_replay: true,
-      uuid: nonce,
-      browser_nonce: nonce,
-    });
-    expect(echoed.messages[0]?.nonce).toBeUndefined();
-    show(echoed);
-
-    expect(outbox.byTid(tid)).toHaveLength(1);
-    expect(root.querySelectorAll(".user-message")).toHaveLength(1);
-    expect(root.querySelector("#msg-outbox-send-nonce")).toBeNull();
-  } finally {
-    outbox.remove(nonce);
-  }
-});
+      expect(outbox.byTid(tid)).toHaveLength(1);
+      expect(root.querySelectorAll(".user-message")).toHaveLength(1);
+      expect(root.querySelector("#msg-outbox-send-nonce")).toBeNull();
+    } finally {
+      outbox.remove(nonce);
+    }
+  },
+);
 
 describe("MessageList sub-task end footer", () => {
   it.each([

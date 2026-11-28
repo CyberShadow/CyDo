@@ -846,9 +846,11 @@ describe("history replay reset", () => {
       }),
     );
 
-    expect(
-      matchingReplay.messages.filter((message) => message.nonce === "nonce-1"),
-    ).toHaveLength(0);
+    const matchingRows = matchingReplay.messages.filter(
+      (message) => message.nonce === "nonce-1",
+    );
+    expect(matchingRows).toHaveLength(1);
+    expect(matchingRows[0]?.rawSource).toMatchObject({ item_id: "u-2" });
     expect(
       matchingReplay.messages.filter((message) =>
         message.content.some(

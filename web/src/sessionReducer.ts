@@ -858,15 +858,13 @@ function reduceResultMessage(
   msg: ResultMessage,
   seq?: number,
 ): SessionState {
-  // A result (especially error_during_execution from an interrupt) means the
-  // current turn is over. Clear any lingering streaming state so the next
-  // response creates a fresh assistant message instead of appending to the
-  // interrupted one.
+  // A result closes the root turn. Nested rows stay open until their
+  // producer sends the matching scoped stop.
   const t = b.object(s);
   t.messages = b.array(t.messages);
   const messages = t.messages;
 
-  const i = findStreamingMessage(t);
+  const i = findStreamingMessage(t, undefined);
   if (i >= 0) {
     const updated = b.object(messages[i]!);
     updated.streaming = false;
@@ -929,29 +927,25 @@ function reduceResultMessage(
   return msg.is_error ? cancelPendingFileEdits(b, t) : t;
 }
 
+// Streaming rows belong to exactly one scope. An empty protocol parent is root.
 function findStreamingMessage(
   s: SessionState,
-  parentToolUseId?: string,
-  mode?: "matching-parent",
+  parentToolUseId: string | undefined,
 ): number {
   if (s.streamingMessageCount === 0) return -1;
-  const matchAnyParent = !parentToolUseId && mode !== "matching-parent";
+  const parent = parentToolUseId || undefined;
   let sawStreaming = false;
   for (let i = s.messages.length - 1; i >= 0; i--) {
     const message = s.messages[i]!;
     if (message.type !== "assistant" || !message.streaming) continue;
-    if (
-      matchAnyParent ||
-      (message.parentToolUseId || undefined) === (parentToolUseId || undefined)
-    )
-      return i;
+    if (message.parentToolUseId === parent) return i;
     sawStreaming = true;
   }
   if (!sawStreaming) throw new Error("Streaming message count is inconsistent");
   return -1;
 }
 
-/** Insert a message before any in-progress streaming assistant message.
+/** Insert a message before its in-progress streaming assistant message.
  *  User messages should always precede the assistant's response, but the
  *  protocol may deliver the user echo after streaming has already started. */
 function insertBeforeStreaming(
@@ -959,7 +953,7 @@ function insertBeforeStreaming(
   s: SessionState,
   msg: DisplayMessage,
 ): DisplayMessage[] {
-  const i = findStreamingMessage(s);
+  const i = findStreamingMessage(s, msg.parentToolUseId || undefined);
   const result = b.array(s.messages);
   if (i >= 0) result.splice(i, 0, msg);
   else result.push(msg);
@@ -974,7 +968,7 @@ function getOrCreateStreamingMessage(
   parentToolUseId?: string,
   ts?: number,
 ): number {
-  const i = findStreamingMessage(s, parentToolUseId, "matching-parent");
+  const i = findStreamingMessage(s, parentToolUseId);
   if (i >= 0) return i;
   const placeholder = b.adopt<DisplayMessage>({
     id: `streaming-${++s.msgIdCounter}`,
@@ -983,9 +977,9 @@ function getOrCreateStreamingMessage(
     blockIds: b.adopt([]),
     streaming: true,
     nextCreationOrder: 0,
+    parentToolUseId: parentToolUseId || undefined,
     ts,
   });
-  if (parentToolUseId) placeholder.parentToolUseId = parentToolUseId;
   s.messages = b.array(s.messages);
   s.messages.push(placeholder);
   s.streamingMessageCount++;
@@ -1125,7 +1119,12 @@ function reduceItemStartedUserMessage(
   let exactIdx = -1;
   for (let i = 0; i < s.messages.length; i++) {
     const message = s.messages[i]!;
-    if (message.type !== "user") continue;
+    if (
+      message.type !== "user" ||
+      (message.parentToolUseId || undefined) !==
+        (event.parent_tool_use_id || undefined)
+    )
+      continue;
     const isPending = message.ackState !== undefined && message.ackState > 1;
     if (
       (isPending ||
@@ -1138,6 +1137,15 @@ function reduceItemStartedUserMessage(
     }
   }
   const pendingMsg = exactIdx >= 0 ? s.messages[exactIdx] : undefined;
+  if (
+    !event.is_replay &&
+    eventNonce !== undefined &&
+    pendingMsg?.nonce !== undefined &&
+    pendingMsg.nonce !== eventNonce
+  )
+    throw new Error(
+      "Native user echo nonce differs from the pending submission",
+    );
 
   let state = s;
   let displacedPlaceholder: DisplayMessage | undefined;
@@ -1210,7 +1218,7 @@ function reduceItemStartedUserMessage(
     seq,
     uuid: event.uuid,
     nativeId: event.uuid,
-    nonce: event.is_replay ? undefined : pendingMsg?.nonce,
+    nonce: eventNonce ?? (event.is_replay ? undefined : pendingMsg?.nonce),
     cydoMeta:
       displacedPlaceholder?.cydoMeta ?? pendingMsg?.cydoMeta ?? eventCydoMeta,
     mergedUuids,
@@ -1442,10 +1450,6 @@ function reduceItemStarted(
   // unique within a turn, so scope them with the message ID.
   const blockKey = itemBlockKey(msg.id, event.item_id);
   const isDuplicateBlockKey = msg.blockIds?.includes(blockKey) ?? false;
-
-  if (event.parent_tool_use_id) {
-    msg.parentToolUseId = event.parent_tool_use_id;
-  }
 
   appendRawSource(b, msg, event, seq);
 
@@ -1880,8 +1884,6 @@ function reduceTurnDelta(
   // Apply turn-level metadata eagerly.
   if (event.model) updated.model ??= event.model;
   if (event.usage) updated.usage = event.usage;
-  if (event.parent_tool_use_id)
-    updated.parentToolUseId ??= event.parent_tool_use_id;
   if (event.is_sidechain) updated.isSidechain = event.is_sidechain;
   const deltaExtras = getExtras(event);
   updated.extraFields = mergeExtras(updated.extraFields, deltaExtras);
@@ -1899,11 +1901,7 @@ function reduceTurnStop(
   event: TurnStopEvent,
   seq?: number,
 ): SessionState {
-  const i = findStreamingMessage(
-    s,
-    event.parent_tool_use_id,
-    "matching-parent",
-  );
+  const i = findStreamingMessage(s, event.parent_tool_use_id);
   if (i < 0) return s;
   const t = b.object(s);
   t.messages = b.array(t.messages);
@@ -1915,8 +1913,6 @@ function reduceTurnStop(
   // ??= guards prevent overwriting values already set by turn/delta.
   if (event.model) updated.model ??= event.model;
   if (event.usage) updated.usage ??= event.usage;
-  if (event.parent_tool_use_id)
-    updated.parentToolUseId ??= event.parent_tool_use_id;
   if (event.is_sidechain) updated.isSidechain ??= event.is_sidechain;
   const stopExtras = getExtras(event);
   updated.extraFields = mergeExtras(stopExtras, updated.extraFields);
@@ -1951,14 +1947,20 @@ function reduceTurnStop(
   return t;
 }
 
+// Unconfirmed envelopes are stream events, even when they only upgrade
+// an optimistic row that the client has already rendered.
 function reduceStderr(
   b: WriteBatch,
   s: SessionState,
   event: StderrMessage,
   seq?: number,
 ): SessionState {
-  const lastMessage = s.messages[s.messages.length - 1];
-  if (lastMessage?.type === "system" && lastMessage.subtype === "stderr") {
+  if (s.lastStderrRowId !== undefined) {
+    let index = s.messages.length - 1;
+    while (index >= 0 && s.messages[index]!.id !== s.lastStderrRowId) index--;
+    const lastMessage = s.messages[index];
+    if (lastMessage?.type !== "system" || lastMessage.subtype !== "stderr")
+      throw new Error("Previous root stderr has no stderr row");
     const t = b.object(s);
     t.messages = b.array(t.messages);
     const messages = t.messages;
@@ -1977,12 +1979,13 @@ function reduceStderr(
       },
     ];
     appendRawSource(b, updated, event, seq);
-    messages[messages.length - 1] = updated;
+    messages[index] = updated;
     return t;
   }
 
   const t = b.object(s);
   const id = `stderr-${++t.msgIdCounter}`;
+  t.lastStderrRowId = id;
   t.messages = b.array(t.messages);
   t.messages.push(
     b.adopt<DisplayMessage>({
@@ -2054,7 +2057,7 @@ function reduceTaskDiagnostic(
     msg.type === "agent/notice" && msg.collapsible
       ? { stdout: msg.stdout, stderr: msg.stderr, output: msg.output }
       : undefined;
-  const i = findStreamingMessage(s);
+  const i = findStreamingMessage(s, undefined);
   if (i >= 0) {
     const t = b.object(s);
     t.messages = b.array(t.messages);
@@ -2122,7 +2125,28 @@ export function reduceMessageIn(
   seq?: number,
   ts?: number,
 ): SessionState {
-  const t = reduceEvent(b, s, msg, seq, ts);
+  const next = resolveEventContext(b, reduceEvent(b, s, msg, seq, ts), msg);
+  if (
+    msg.type === "process/stderr" ||
+    // Session status is live-only. It has no position in stored history.
+    msg.type === "session/status" ||
+    msg.type === "turn/working" ||
+    ("parent_tool_use_id" in msg && msg.parent_tool_use_id) ||
+    next.lastStderrRowId === undefined
+  )
+    return next;
+
+  // A root stream event breaks adjacency even if it leaves no row.
+  const updated = b.object(next);
+  updated.lastStderrRowId = undefined;
+  return updated;
+}
+
+function resolveEventContext(
+  b: WriteBatch,
+  t: SessionState,
+  msg: AgnosticEvent,
+): SessionState {
   if (t.pendingContext.size === 0) return t;
 
   let established: AgentContextEvent["owner"] | undefined;
@@ -2309,7 +2333,7 @@ function reduceEvent(
 
     case "agent/unrecognized": {
       // If mid-turn, embed in the streaming message to preserve temporal order.
-      const streamingMsgIdx = findStreamingMessage(s);
+      const streamingMsgIdx = findStreamingMessage(s, undefined);
       if (streamingMsgIdx >= 0) {
         const t = b.object(s);
         t.messages = b.array(t.messages);
