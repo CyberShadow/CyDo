@@ -530,6 +530,8 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 	import djinja.render : Render;
 	import uninode.node : UniNode;
 
+	import cydo.foundation.text.template_functions : registerTemplateFunctions;
+
 	UniNode[string] envMap;
 	foreach (k, v; hostEnv)
 		envMap[k] = UniNode(v);
@@ -537,16 +539,9 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 	UniNode[string] data;
 	data["env"] = UniNode(envMap);
 
-	try
-	{
-		auto tmpl = loadData(raw);
-		return (new Render(tmpl)).render(UniNode(data));
-	}
-	catch (Exception e)
-	{
-		warningf("sandbox.env: failed to render template %s: %s", raw, e.msg);
-		return "";
-	}
+	auto renderer = new Render(loadData(raw));
+	registerTemplateFunctions(renderer);
+	return renderer.render(UniNode(data));
 }
 
 /// Merge source env into destination (source wins on conflicts).
@@ -556,6 +551,68 @@ void mergeEnv(ref string[string] dest, string[string] source)
 		return;
 	foreach (k, v; source)
 		dest[k] = v;
+}
+
+unittest // File contents can be piped through trim.
+{
+	import std.file : mkdir, rmdirRecurse, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto path = buildPath(root, "value");
+	write(path, " \t sandbox value \r\n");
+
+	assert(renderSandboxEnvValue("{{ read_file(env.VALUE_FILE) | trim }}",
+		["VALUE_FILE" : path]) == "sandbox value");
+}
+
+unittest // trim also works as a function call.
+{
+	assert(renderSandboxEnvValue("{{ trim('  sandbox value  ') }}", null)
+		== "sandbox value");
+}
+
+unittest // Reading a missing file fails template rendering.
+{
+	import core.stdc.errno : ENOENT;
+	import std.exception : collectException;
+	import std.file : FileException, mkdir, rmdirRecurse;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto path = buildPath(root, "missing");
+
+	auto error = collectException!FileException(
+		renderSandboxEnvValue("{{ read_file(env.VALUE_FILE) }}", ["VALUE_FILE" : path]));
+	assert(error !is null);
+	assert(error.errno == ENOENT && error.msg.canFind(path), error.msg);
+}
+
+unittest // read_file requires an absolute path.
+{
+	import std.exception : collectException;
+	import std.file : getcwd, mkdir, rmdirRecurse, write;
+	import std.path : buildPath, relativePath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto path = buildPath(root, "value");
+	write(path, "sandbox value");
+
+	auto relative = relativePath(path, getcwd());
+	auto error = collectException(
+		renderSandboxEnvValue("{{ read_file(env.VALUE_FILE) }}", ["VALUE_FILE" : relative]));
+	assert(error !is null);
+	assert(error.msg == format(
+		"read_file(\"%s\"): the path must be absolute or start with ~", relative), error.msg);
 }
 
 unittest

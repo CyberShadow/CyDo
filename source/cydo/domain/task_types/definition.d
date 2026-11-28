@@ -1937,28 +1937,16 @@ unittest
 	assertThrown(promptTemplateSource(dirs, "prompts/b.md"));
 }
 
-/// `read_file(path)` in a prompt template: the text of a file outside the
-/// prompt search path, as it is (it is not itself a template). `path` is
-/// absolute or starts with `~`.
-private string readFileForTemplate(string path)
-{
-	import std.file : readText;
-	import std.path : expandTilde, isAbsolute;
-
-	auto expanded = expandTilde(path);
-	enforce(expanded.isAbsolute, format(
-		"read_file(\"%s\"): the path must be absolute or start with ~", path));
-	return readText(expanded);
-}
-
 /// Render a prompt template: `{{key}}` placeholders take their values from
 /// the given map, and `{{ read_file("path") }}` is the text of that file.
 string substituteVars(string text, string[string] vars)
 {
 	import djinja.ast.node : IdentNode;
 	import djinja.djinja : loadData, JinjaConfig;
-	import djinja.render : Render, registerFunction;
+	import djinja.render : Render;
 	import uninode.serialization : serialize = serializeToUniNode;
+
+	import cydo.foundation.text.template_functions : registerTemplateFunctions;
 
 	enum JinjaConfig conf = { cmntOpInline: "$$", stmtOpInline: "$$$" };
 	class StrictRenderer : Render
@@ -1974,7 +1962,7 @@ string substituteVars(string text, string[string] vars)
 	}
 
 	auto renderer = new StrictRenderer;
-	renderer.registerFunction!readFileForTemplate("read_file");
+	registerTemplateFunctions(renderer);
 	return renderer.render(serialize(vars));
 }
 

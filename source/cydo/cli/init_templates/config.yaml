@@ -340,11 +340,16 @@ workspaces: {}
 ## Default: No added entries, or entries inherited by key.
 ## Accepted values: Use env.NAME to read host variables. The executable lookup
 ##   uses host PATH when no override is set.
-## Notes: After rendering, ~/ expands using host HOME. A template error
-##   logs a warning and produces an empty string.
+## Notes: Use read_file with an absolute or tilde-prefixed path to read a file.
+##   Use trim to strip leading and trailing whitespace. After rendering, ~/
+##   expands using host HOME. A template error prevents launch.
 # sandbox:
 #   env:
 #     PATH: "{{ env.PATH }}"
+#     # Read a secret from a file. The trim filter drops the trailing newline.
+#     ANTHROPIC_API_KEY: '{{ read_file("~/.secrets/anthropic_key") | trim }}'
+#     # Under systemd, LoadCredential= files live in $CREDENTIALS_DIRECTORY.
+#     # ANTHROPIC_API_KEY: '{{ read_file(env.CREDENTIALS_DIRECTORY ~ "/anthropic_key") | trim }}'
 
 ## git
 ## Purpose: Overrides the Git identity under filesystem isolation.

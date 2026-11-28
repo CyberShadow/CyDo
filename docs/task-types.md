@@ -144,6 +144,8 @@ taken as it is. The path is absolute or starts with `~`:
 {{ read_file("~/notes/landing-workflow.md") }}
 ```
 
+Use `| trim` to remove leading and trailing whitespace from a string.
+
 ## Singletons
 
 The top-level `singletons:` map in `task-types.yaml` defines named tasks that
