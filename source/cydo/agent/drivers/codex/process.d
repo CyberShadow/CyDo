@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex.process;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.exception : enforce;
 import std.logger : warningf;
 import std.typecons : Nullable;
@@ -668,15 +670,7 @@ unittest
 	import std.path : buildPath;
 	import std.process : environment, thisProcessID;
 
-	auto codexKey = environment.get("CODEX_API_KEY", null);
-	auto openAIKey = environment.get("OPENAI_API_KEY", null);
-	environment.remove("CODEX_API_KEY");
-	environment.remove("OPENAI_API_KEY");
-	scope (exit)
-	{
-		if (codexKey !is null) environment["CODEX_API_KEY"] = codexKey;
-		if (openAIKey !is null) environment["OPENAI_API_KEY"] = openAIKey;
-	}
+	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
 
 	auto marker = buildPath(tempDir, "cydo-codex-ready-eof-" ~ thisProcessID.to!string);
 	scope (exit) if (exists(marker)) remove(marker);

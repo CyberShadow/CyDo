@@ -1,5 +1,7 @@
 module cydo.domain.task_types.catalog;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, requireUnprivilegedTestRunner;
+
 import core.sys.posix.sys.stat : S_ISDIR;
 import std.algorithm : map, reverse, sort;
 import std.array : array, join;
@@ -345,18 +347,9 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto defsDir = buildPath(tmp, "built-in-defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -410,18 +403,9 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -455,18 +439,9 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -515,18 +490,9 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -569,18 +535,9 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -639,33 +596,20 @@ version (unittest) private struct PackCatalogFixture
 	string projectConfig;
 	string shipped;
 	TaskTypeCatalog catalog;
-	private string oldHome;
-	private bool hadHome;
 
-	void setup(string name)
+	void setup(string fixtureRoot)
 	{
-		oldHome = environment.get("HOME", "");
-		hadHome = "HOME" in environment;
-		root = makeTempRoot(name);
+		root = fixtureRoot;
 		auto home = buildPath(root, "home");
 		userConfig = buildPath(home, ".config", "cydo");
 		project = buildPath(root, "project");
 		projectConfig = buildPath(project, ".cydo");
 		shipped = buildPath(root, "shipped");
 		mkdirRecurse(userConfig);
-		environment["HOME"] = home;
 		writeGlobalTaskTypes(shipped, yaml("shipped"));
 		catalog = new TaskTypeCatalog(shipped, buildPath(shipped, "task-types.yaml"), &isKnownTestAgent);
 	}
 
-	void cleanup()
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-		rmdirRecurse(root);
-	}
 
 	static string yaml(string description)
 	{
@@ -692,9 +636,11 @@ unittest
 	import std.file : remove, rmdir, symlink;
 	import std.typecons : tuple;
 
+	auto root = makeTempRoot("cydo-test-task-type-pack-precedence");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-precedence");
+	fixture.setup(root);
 
 	auto early = buildPath(fixture.userConfig, "packs", "a-early");
 	auto late = buildPath(fixture.userConfig, "packs", "z-late");
@@ -736,9 +682,11 @@ unittest
 {
 	import cydo.domain.task_types.definition : promptTemplateSource;
 
+	auto root = makeTempRoot("cydo-test-task-type-pack-prompts");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-prompts");
+	fixture.setup(root);
 
 	auto userPromptPack = buildPath(fixture.userConfig, "packs", "prompts");
 	auto projectPromptPack = buildPath(fixture.projectConfig, "packs", "a-prompts");
@@ -759,9 +707,11 @@ unittest
 
 unittest
 {
+	auto root = makeTempRoot("cydo-test-task-type-pack-last-good");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-last-good");
+	fixture.setup(root);
 
 	assert(fixture.description() == "shipped");
 	auto lastGoodDirs = fixture.catalog.promptSearchPath(fixture.project).dup;
@@ -784,17 +734,18 @@ unittest
 
 unittest
 {
-	import core.sys.posix.unistd : geteuid;
+
 	import std.conv : octal;
 	import std.exception : collectException;
 	import std.file : setAttributes;
 
-	if (geteuid() == 0)
-		return;
+	requireUnprivilegedTestRunner();
 
+	auto root = makeTempRoot("cydo-test-task-type-pack-directory-unreadable");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-directory-unreadable");
+	fixture.setup(root);
 
 	auto packs = buildPath(fixture.projectConfig, "packs");
 	mkdirRecurse(packs);
@@ -807,19 +758,19 @@ unittest
 
 unittest
 {
-	import core.sys.posix.unistd : geteuid;
+
 	import std.conv : octal;
 	import std.exception : collectException;
 	import std.file : setAttributes;
 	import cydo.domain.task_types.definition : loadTaskTypes;
 
-	// A privileged process can open a file in a directory without search permission.
-	if (geteuid() == 0)
-		return;
+	requireUnprivilegedTestRunner();
 
+	auto root = makeTempRoot("cydo-test-task-type-pack-inaccessible");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-inaccessible");
+	fixture.setup(root);
 
 	auto pack = buildPath(fixture.projectConfig, "packs", "restricted");
 	auto packYaml = buildPath(pack, "task-types.yaml");
@@ -846,9 +797,11 @@ unittest
 	import std.exception : collectException;
 	import std.file : remove, rename, symlink;
 
+	auto root = makeTempRoot("cydo-test-task-type-pack-symlink-loop");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-symlink-loop");
+	fixture.setup(root);
 
 	auto packs = buildPath(fixture.projectConfig, "packs");
 	auto shippedYaml = buildPath(fixture.shipped, "task-types.yaml");
@@ -908,9 +861,11 @@ unittest
 		}
 	}
 
+	auto root = makeTempRoot("cydo-test-task-type-pack-schema-error");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	scope (exit) fixture.cleanup();
-	fixture.setup("cydo-test-task-type-pack-schema-error");
+	fixture.setup(root);
 
 	auto first = buildPath(fixture.projectConfig, "packs", "10-first");
 	auto second = buildPath(fixture.projectConfig, "packs", "20-second");
@@ -937,9 +892,11 @@ unittest // An invalid project override preserves only a previously accepted sna
 	import std.file : remove;
 	import std.typecons : Tuple, tuple;
 
+	auto root = makeTempRoot("cydo-test-task-type-invalid-project-override");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-invalid-project-override");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	auto overridePath = buildPath(fixture.projectConfig, "task-types.yaml");
 	auto shippedPath = buildPath(fixture.shipped, "task-types.yaml");
 
@@ -989,9 +946,11 @@ unittest // Rejected global edits leave the accepted layers available even to co
 {
 	import std.exception : collectException;
 
+	auto root = makeTempRoot("cydo-test-task-type-rejected-global");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-rejected-global");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	fixture.writeLayer(fixture.userConfig, "accepted user");
 	auto acceptedGlobal = fixture.catalog.getTaskTypes();
 	assert(fixture.description() == "accepted user");
@@ -1020,9 +979,11 @@ unittest // Global snapshots reject unknown task type references.
 {
 	import std.exception : collectException;
 
+	auto root = makeTempRoot("cydo-test-task-type-global-unknown-reference");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-global-unknown-reference");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	auto userYaml = buildPath(fixture.userConfig, "task-types.yaml");
 	write(userYaml, PackCatalogFixture.yaml("invalid")
 		~ "    creatable_tasks:\n      delegate:\n        task_type: missing\n");
@@ -1036,9 +997,11 @@ unittest // A candidate agent set must satisfy pins in the accepted global catal
 {
 	import std.exception : collectException;
 
+	auto root = makeTempRoot("cydo-test-task-type-global-agent-pin");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-global-agent-pin");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	write(userTaskTypesPath(), PackCatalogFixture.yaml("pinned") ~ "    agent: work-claude\n");
 	bool acceptsPinnedAgent(string name)
 	{
@@ -1059,9 +1022,11 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 	import std.exception : collectException;
 	import std.typecons : Tuple, tuple;
 
+	auto root = makeTempRoot("cydo-test-task-type-invalid-prompt");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-invalid-prompt");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 
 	enum promptName = "prompts/verifier.md";
 	enum entryPoint = "user_entry_points:\n  blank:\n    description: Verifier\n"
@@ -1131,9 +1096,11 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 
 unittest // Sequential project overlays preserve an independent global base.
 {
+	auto root = makeTempRoot("cydo-test-task-type-project-merge-isolation");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-project-merge-isolation");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 
 	auto second = buildPath(fixture.root, "second-project");
 	writeProjectTaskTypes(fixture.project, PackCatalogFixture.yaml("first project"));
@@ -1157,9 +1124,11 @@ unittest // Sequential project overlays preserve an independent global base.
 
 unittest // Disabling a global type only removes it from the project that disables it.
 {
+	auto root = makeTempRoot("cydo-test-task-type-project-disable-isolation");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-project-disable-isolation");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 
 	auto second = buildPath(fixture.root, "second-project");
 	writeProjectTaskTypes(fixture.project, "task_types:\n  sample:\n    enabled: false\n");
@@ -1180,9 +1149,11 @@ unittest // Disabling a global type only removes it from the project that disabl
 
 unittest // A project without overlays sees the current global catalog.
 {
+	auto root = makeTempRoot("cydo-test-task-type-project-without-overlays");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-project-without-overlays");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 
 	auto catalog = fixture.catalog;
 	assert(fixture.description() == "shipped");
@@ -1205,9 +1176,11 @@ unittest // A project without overlays sees the current global catalog.
 
 unittest // Projects without overlays revalidate inherited prompts on load.
 {
+	auto root = makeTempRoot("cydo-test-task-type-project-inherited-prompt");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-project-inherited-prompt");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 
 	enum promptName = "prompts/start.md";
 	enum validPrompt = "User start\n";
@@ -1248,9 +1221,11 @@ unittest // A project prompt without YAML takes precedence and is validated on r
 {
 	import cydo.domain.task_types.definition : promptTemplateSource;
 
+	auto root = makeTempRoot("cydo-test-task-type-project-prompt-only");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
-	fixture.setup("cydo-test-task-type-project-prompt-only");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 
 	enum promptName = "prompts/start.md";
 	write(userTaskTypesPath(), PackCatalogFixture.yaml("global")

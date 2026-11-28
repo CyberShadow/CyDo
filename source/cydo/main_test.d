@@ -1,5 +1,7 @@
 module cydo.main_test;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, repositoryTestPath, requireUnprivilegedTestRunner;
+
 import cydo.cli.initialize : configTemplate, taskTypesTemplate;
 import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 
@@ -12,7 +14,7 @@ import std.process : Config, environment, execute;
 
 version (unittest):
 
-import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+import cydo.foundation.testing : externalTestsEnabled, requiredPin, testGitEnvironment;
 
 private typeof(execute(["true"])) runCydo(string cli, string[] arguments)
 {
@@ -99,7 +101,7 @@ private typeof(execute(["true"])) runCydoServer(string cli, string[string] env)
 		env, Config.newEnv);
 }
 
-private void withInitCliFixture(string name, void delegate(string root) body)
+private void withInitCliFixture(scope ref const(ScopedEnv) gitEnv, string name, void delegate(string root) body)
 {
 	auto root = buildPath(tempDir(), name);
 	if (exists(root))
@@ -113,28 +115,14 @@ private void withInitCliFixture(string name, void delegate(string root) body)
 	mkdirRecurse(cwd);
 	chdir(cwd);
 
-	enum profileVariables = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-		"COPILOT_HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME"];
-	string[string] originalValues;
-	bool[string] originallyPresent;
-	foreach (variable; profileVariables)
-	{
-		originallyPresent[variable] = variable in environment;
-		if (originallyPresent[variable])
-			originalValues[variable] = environment[variable];
-	}
-	scope (exit)
-		foreach (variable; profileVariables)
-			if (originallyPresent[variable])
-				environment[variable] = originalValues[variable];
-			else
-				environment.remove(variable);
-
-	environment["HOME"] = root;
-	environment["XDG_RUNTIME_DIR"] = buildPath(root, "runtime");
-	environment["XDG_DATA_HOME"] = buildPath(root, "data-home");
-	foreach (variable; profileVariables[1 .. 4])
-		environment.remove(variable);
+	auto env = ScopedEnv([
+		"HOME": root,
+		"XDG_RUNTIME_DIR": buildPath(root, "runtime"),
+		"XDG_DATA_HOME": buildPath(root, "data-home"),
+		"CLAUDE_CONFIG_DIR": null,
+		"CODEX_HOME": null,
+		"COPILOT_HOME": null,
+	]);
 	body(root);
 }
 
@@ -152,9 +140,10 @@ unittest // The server refuses unauthenticated non-loopback TCP binds before ope
 	if (!externalTestsEnabled("The server refuses unauthenticated non-loopback TCP binds before opening the database"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	foreach (address; ["*", "0.0.0.0"])
 	{
-		withInitCliFixture("cydo-main-unauthenticated-bind", (string root)
+		withInitCliFixture(gitEnv, "cydo-main-unauthenticated-bind", (string root)
 		{
 			auto env = startupEnvironment();
 			env["CYDO_AUTH"] = "disabled";
@@ -173,7 +162,8 @@ unittest // Startup rejects an invalid or unauthenticated content host.
 	if (!externalTestsEnabled("Startup rejects an invalid or unauthenticated content host")) return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 
-	withInitCliFixture("cydo-main-content-host", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-content-host", (string root)
 	{
 		auto env = startupEnvironment();
 		foreach (host; ["content.example:443", "content.\xFFexample"])
@@ -211,10 +201,11 @@ unittest // Malformed YAML aborts startup before creating server state.
 	if (!externalTestsEnabled("Malformed YAML aborts startup before creating server state"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import std.file : write;
 	import std.path : dirName;
 
-	withInitCliFixture("cydo-main-server-malformed-config", (string root)
+	withInitCliFixture(gitEnv, "cydo-main-server-malformed-config", (string root)
 	{
 		auto path = configPath();
 		mkdirRecurse(dirName(path));
@@ -228,16 +219,16 @@ unittest // A config that exists without read permission also aborts startup.
 	if (!externalTestsEnabled("A config that exists without read permission also aborts startup"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import core.sys.posix.sys.stat : chmod;
-	import core.sys.posix.unistd : geteuid;
+
 	import std.file : write;
 	import std.path : dirName;
 	import std.string : toStringz;
 
-	if (geteuid() == 0)
-		return;
+	requireUnprivilegedTestRunner();
 
-	withInitCliFixture("cydo-main-server-unreadable-config", (string root)
+	withInitCliFixture(gitEnv, "cydo-main-server-unreadable-config", (string root)
 	{
 		auto path = configPath();
 		mkdirRecurse(dirName(path));
@@ -252,9 +243,10 @@ unittest // Startup rejects legacy auth variables, including empty values.
 	if (!externalTestsEnabled("Startup rejects legacy auth variables, including empty values"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS"])
 		foreach (value; ["", "x"])
-			withInitCliFixture("cydo-main-legacy-auth", (string root) {
+			withInitCliFixture(gitEnv, "cydo-main-legacy-auth", (string root) {
 				auto env = startupEnvironment();
 				env[name] = value;
 				auto result = runCydoServer(cli, env);
@@ -270,7 +262,8 @@ unittest // Only the documented authentication opt-out is accepted.
 	if (!externalTestsEnabled("Only the documented authentication opt-out is accepted"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-invalid-auth", (string root) {
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-invalid-auth", (string root) {
 		auto env = startupEnvironment();
 		env["CYDO_AUTH"] = "yes";
 		auto result = runCydoServer(cli, env);
@@ -284,12 +277,13 @@ unittest // A Unix listener starts without any extra authentication settings.
 	if (!externalTestsEnabled("A Unix listener starts without any extra authentication settings"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import std.file : symlink;
 	import std.path : absolutePath;
 
-	auto defs = absolutePath(environment.get("CYDO_TEST_DEFS", "defs"));
+	auto defs = repositoryTestPath("defs");
 	foreach (disabled; [false, true])
-		withInitCliFixture("cydo-main-unix-auth", (string root) {
+		withInitCliFixture(gitEnv, "cydo-main-unix-auth", (string root) {
 			import std.file : write;
 			import cydo.runtime.config.paths : configDir;
 
@@ -333,7 +327,8 @@ unittest // Actual Program/FunOpt root help documents init.
 	if (!externalTestsEnabled("Actual Program/FunOpt root help documents init"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-init-cli-root-help", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-init-cli-root-help", (string root)
 	{
 		auto result = runCydo(cli, ["--help"]);
 		assert(result.status == 0, result.output);
@@ -347,7 +342,8 @@ unittest // Actual init dispatch writes its canonical pair.
 	if (!externalTestsEnabled("Actual init dispatch writes its canonical pair"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-init-cli-success", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-init-cli-success", (string root)
 	{
 		auto result = runCydo(cli, ["init"]);
 		assert(result.status == 0, result.output);
@@ -363,7 +359,8 @@ unittest // Action help and rejected arguments leave the fixture untouched.
 	if (!externalTestsEnabled("Action help and rejected arguments leave the fixture untouched"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-init-cli-no-side-effects", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-init-cli-no-side-effects", (string root)
 	{
 		auto help = runCydo(cli, ["init", "--help"]);
 		assert(help.status == 0, help.output);
@@ -386,7 +383,8 @@ unittest // Init rejects invalid native history profile overrides before writing
 	if (!externalTestsEnabled("Init rejects invalid native history profile overrides before writing"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-init-cli-invalid-profiles", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-init-cli-invalid-profiles", (string root)
 	{
 		foreach (name; ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"])
 		{
@@ -410,7 +408,8 @@ unittest // Init requires an existing absolute HOME before writing.
 	if (!externalTestsEnabled("Init requires an existing absolute HOME before writing"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-init-cli-invalid-home", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-init-cli-invalid-home", (string root)
 	{
 		environment.remove("HOME");
 		auto missing = runCydo(cli, ["init"]);
@@ -453,12 +452,13 @@ unittest // Open reports a stopped server for both missing and stale control soc
 	if (!externalTestsEnabled("Open reports a stopped server for both missing and stale control sockets"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import cydo.runtime.config.paths : configDir;
 	import std.file : write;
 	import std.string : strip;
 
 	foreach (stale; [false, true])
-		withInitCliFixture("cydo-main-open-cli-no-server", (string root) {
+		withInitCliFixture(gitEnv, "cydo-main-open-cli-no-server", (string root) {
 			mkdirRecurse(configDir());
 			write(configPath(), "workspaces: {}\n");
 			auto path = stale ? makeStaleControlSocket(root)
@@ -474,13 +474,14 @@ unittest // Open creates a missing XDG runtime directory and its CyDo child with
 	if (!externalTestsEnabled("Open creates a missing XDG runtime directory and its CyDo child with mode 0700"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, write;
 	import std.string : strip;
 
 	foreach (mask; ["0002", "0777"])
-		withInitCliFixture("cydo-main-xdg-runtime-missing", (string root) {
+		withInitCliFixture(gitEnv, "cydo-main-xdg-runtime-missing", (string root) {
 			mkdirRecurse(configDir());
 			write(configPath(), "workspaces: {}\n");
 			auto xdg = environment["XDG_RUNTIME_DIR"];
@@ -501,11 +502,12 @@ unittest // A missing XDG runtime parent is a CLI error and no ancestors are cre
 	if (!externalTestsEnabled("A missing XDG runtime parent is a CLI error and no ancestors are created"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import cydo.runtime.config.paths : configDir;
 	import std.file : write;
 	import std.string : strip;
 
-	withInitCliFixture("cydo-main-xdg-runtime-parent-missing", (string root) {
+	withInitCliFixture(gitEnv, "cydo-main-xdg-runtime-parent-missing", (string root) {
 		mkdirRecurse(configDir());
 		write(configPath(), "workspaces: {}\n");
 		auto parent = buildPath(root, "missing");
@@ -526,10 +528,11 @@ unittest // Passwd stores a verifier from stdin even with a missing or stale con
 	if (!externalTestsEnabled("Passwd stores a verifier from stdin even with a missing or stale control socket"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import cydo.auth.credential : loadCredential, verifyPassword;
 
 	foreach (stale; [false, true])
-		withInitCliFixture("cydo-main-passwd-cli-success", (string root) {
+		withInitCliFixture(gitEnv, "cydo-main-passwd-cli-success", (string root) {
 			if (stale)
 				makeStaleControlSocket(root);
 			enum password = "test password from stdin";
@@ -551,15 +554,16 @@ unittest // First startup uses private directories under a user-private-group um
 	if (!externalTestsEnabled("First startup uses private directories under a user-private-group umask"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, symlink, write;
 	import std.path : absolutePath;
 	import std.string : splitLines;
 
-	auto defs = absolutePath(environment.get("CYDO_TEST_DEFS", "defs"));
+	auto defs = repositoryTestPath("defs");
 	foreach (disabled; [false, true])
-		withInitCliFixture("cydo-main-passwd-live", (string root) {
+		withInitCliFixture(gitEnv, "cydo-main-passwd-live", (string root) {
 			symlink(defs, "defs");
 			mkdirRecurse(configDir());
 			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
@@ -609,6 +613,7 @@ unittest // Open and passwd report unsafe pre-existing directories without a sta
 	if (!externalTestsEnabled("Open and passwd report unsafe pre-existing directories without a stack trace"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import core.sys.posix.sys.stat : chmod;
 	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
@@ -616,7 +621,7 @@ unittest // Open and passwd report unsafe pre-existing directories without a sta
 	import std.string : strip, toStringz;
 
 	foreach (unsafeRuntime; [true, false])
-		withInitCliFixture("cydo-main-unsafe-control-directory", (string root) {
+		withInitCliFixture(gitEnv, "cydo-main-unsafe-control-directory", (string root) {
 			mkdirRecurse(configDir());
 			write(configPath(), "workspaces: {}\n");
 			auto runtime = buildPath(root, "runtime", "cydo");
@@ -642,7 +647,8 @@ unittest // Passwd rejects an empty input line without creating a credential.
 	if (!externalTestsEnabled("Passwd rejects an empty input line without creating a credential"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	withInitCliFixture("cydo-main-passwd-cli-empty", (string root)
+	auto gitEnv = testGitEnvironment();
+	withInitCliFixture(gitEnv, "cydo-main-passwd-cli-empty", (string root)
 	{
 		auto result = execute(["bash", "-c", "exec \"$1\" passwd <<< '' 2>&1",
 			"cydo", cli]);
@@ -657,6 +663,7 @@ unittest // Interrupting passwd at either prompt restores terminal echo.
 	if (!externalTestsEnabled("Interrupting passwd at either prompt restores terminal echo"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
 	import core.sys.posix.fcntl : O_CLOEXEC, O_NOCTTY, O_RDWR, open;
 	import core.sys.posix.poll : POLLIN, poll, pollfd;
 	import core.sys.posix.signal : SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM;
@@ -669,7 +676,7 @@ unittest // Interrupting passwd at either prompt restores terminal echo.
 	import std.process : kill, spawnProcess, tryWait, wait;
 	import std.stdio : File;
 
-	withInitCliFixture("cydo-main-passwd-cli-interrupt", (string root)
+	withInitCliFixture(gitEnv, "cydo-main-passwd-cli-interrupt", (string root)
 	{
 		foreach (signal; [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGPIPE])
 		foreach (prompt; ["New password: ", "Confirm password: "])

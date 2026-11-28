@@ -1,5 +1,7 @@
 module cydo.cli.init_detection;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment;
+
 import std.algorithm : sort;
 import std.array : array;
 import std.exception : ErrnoException, enforce;
@@ -219,10 +221,10 @@ version (unittest)
 		mkdirRecurse(path);
 	}
 
-	private void initInitDetectionTestRepo(string path)
+	private void initInitDetectionTestRepo(scope ref const(ScopedEnv) gitEnv, string path)
 	{
 		mkdirRecurse(path);
-		assert(execute(["git", "-C", path, "init", "-q"]).status == 0);
+		initTestRepo(gitEnv, path);
 	}
 
 	private string claudeHistoryUserRecord(string cwd)
@@ -251,6 +253,7 @@ version (unittest)
 
 	unittest
 	{
+		auto gitEnv = testGitEnvironment();
 		auto root = buildPath(tempDir(), "cydo-init-detection-native-history");
 		resetInitDetectionTestDir(root);
 		scope (exit)
@@ -307,6 +310,7 @@ version (unittest)
 
 	unittest
 	{
+		auto gitEnv = testGitEnvironment();
 		auto root = buildPath(tempDir(), "cydo-init-detection-selection");
 		resetInitDetectionTestDir(root);
 		scope (exit)
@@ -324,20 +328,20 @@ version (unittest)
 		auto excludedTempRoot = buildPath(tempDir(), "cydo-init-detection-excluded-temp");
 		auto tempWorktree = buildPath(excludedTempRoot, "repo");
 		auto tempSibling = excludedTempRoot ~ "-sibling";
-		initInitDetectionTestRepo(parent);
+		initInitDetectionTestRepo(gitEnv, parent);
 		mkdirRecurse(nested);
-		initInitDetectionTestRepo(firstWork);
-		initInitDetectionTestRepo(secondWork);
-		initInitDetectionTestRepo(taskWorktree);
-		initInitDetectionTestRepo(tasksOld);
+		initInitDetectionTestRepo(gitEnv, firstWork);
+		initInitDetectionTestRepo(gitEnv, secondWork);
+		initInitDetectionTestRepo(gitEnv, taskWorktree);
+		initInitDetectionTestRepo(gitEnv, tasksOld);
 		mkdirRecurse(nonGit);
 		write(regularFile, "not a directory");
 		resetInitDetectionTestDir(tempWorktree);
 		scope (exit)
 			if (exists(tempWorktree))
 				rmdirRecurse(tempWorktree);
-		initInitDetectionTestRepo(tempWorktree);
-		initInitDetectionTestRepo(tempSibling);
+		initInitDetectionTestRepo(gitEnv, tempWorktree);
+		initInitDetectionTestRepo(gitEnv, tempSibling);
 		scope (exit) if (exists(tempSibling)) rmdirRecurse(tempSibling);
 
 		auto selected = selectDetectedWorkspaces(
@@ -469,6 +473,7 @@ version (unittest)
 
 	unittest
 	{
+		auto gitEnv = testGitEnvironment();
 		auto root = buildPath("/build", "cydo-init-detection-host-environment");
 		resetInitDetectionTestDir(root);
 		scope (exit)
@@ -479,25 +484,12 @@ version (unittest)
 		scope (exit) chdir(originalCwd);
 		chdir(root);
 
-		auto oldHome = environment.get("HOME", "");
-		auto oldClaudeHome = environment.get("CLAUDE_CONFIG_DIR", "");
-		auto oldCodexHome = environment.get("CODEX_HOME", "");
-		auto oldCopilotHome = environment.get("COPILOT_HOME", "");
-		bool hadHome = "HOME" in environment;
-		bool hadClaudeHome = "CLAUDE_CONFIG_DIR" in environment;
-		bool hadCodexHome = "CODEX_HOME" in environment;
-		bool hadCopilotHome = "COPILOT_HOME" in environment;
-		scope (exit)
-		{
-			if (hadHome) environment["HOME"] = oldHome;
-			else environment.remove("HOME");
-			if (hadClaudeHome) environment["CLAUDE_CONFIG_DIR"] = oldClaudeHome;
-			else environment.remove("CLAUDE_CONFIG_DIR");
-			if (hadCodexHome) environment["CODEX_HOME"] = oldCodexHome;
-			else environment.remove("CODEX_HOME");
-			if (hadCopilotHome) environment["COPILOT_HOME"] = oldCopilotHome;
-			else environment.remove("COPILOT_HOME");
-		}
+		auto env = ScopedEnv([
+			"HOME": environment.get("HOME"),
+			"CLAUDE_CONFIG_DIR": null,
+			"CODEX_HOME": null,
+			"COPILOT_HOME": null,
+		]);
 
 		auto home = buildPath(root, "home");
 		auto claudeHome = buildPath(root, "claude-profile");
@@ -513,7 +505,7 @@ version (unittest)
 		mkdirRecurse(home);
 		foreach (repo; [invocationRepo, claudeRepo, codexRepo, copilotRepo,
 			claudeOverrideRepo, codexOverrideRepo, copilotOverrideRepo])
-			initInitDetectionTestRepo(repo);
+			initInitDetectionTestRepo(gitEnv, repo);
 		mkdirRecurse(buildPath(home, ".claude", "projects", "p"));
 		mkdirRecurse(buildPath(home, ".codex", "sessions", "2026", "09", "04"));
 		mkdirRecurse(buildPath(home, ".copilot", "session-state", "p"));
@@ -537,7 +529,7 @@ version (unittest)
 		scope (exit)
 			if (exists(tempRepo))
 				rmdirRecurse(tempRepo);
-		initInitDetectionTestRepo(tempRepo);
+		initInitDetectionTestRepo(gitEnv, tempRepo);
 		write(buildPath(home, ".claude", "projects", "p", "temp.jsonl"),
 			claudeHistoryUserRecord(tempRepo));
 		environment["HOME"] = home;

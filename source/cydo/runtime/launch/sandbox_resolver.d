@@ -1,5 +1,7 @@
 module cydo.runtime.launch.sandbox_resolver;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
 import std.exception : enforce;
@@ -601,16 +603,7 @@ unittest // Expand literal text while preserving expression paths and results.
 	auto home = buildPath(root, `h"o\me{{x}}`);
 	mkdir(home);
 
-	auto hadHome = "HOME" in environment;
-	auto oldHome = environment.get("HOME", "");
-	environment["HOME"] = home;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
+	auto env = ScopedEnv(["HOME": home]);
 
 	enum fileContents = "~leading literal~/segment\n";
 	write(buildPath(home, "credential"), fileContents);
@@ -1118,16 +1111,8 @@ unittest
 	import std.process : environment;
 
 	auto hadHome = "HOME" in environment;
-	auto oldHome = environment.get("HOME", "");
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 
-	environment["HOME"] = "/tmp/cydo-sandbox-home";
+	auto env = ScopedEnv(["HOME": "/tmp/cydo-sandbox-home"]);
 
 	SandboxConfig workspace;
 	workspace.env["CYDO_TEMPLATE"] = "{{ env.HOME }}/cfg:~/bin";

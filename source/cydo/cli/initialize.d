@@ -1,5 +1,7 @@
 module cydo.cli.initialize;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import ae.sys.file : openFile;
 import cydo.cli.init_detection : DetectedWorkspace, detectInitWorkspaces;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointDef, CreatableTaskDef,
@@ -441,18 +443,12 @@ unittest
 
 unittest
 {
-	import ae.utils.path : findProgramDirectory;
+	import cydo.foundation.testing : repositoryTestPath;
 	import std.file : readText;
 	import std.regex : matchAll, matchFirst, regex;
 
 	enum registryFile = "web/src/components/TaskTypeIcon.tsx";
-	auto registryPath = environment.get("CYDO_TEST_TASK_TYPE_ICON_SOURCE", "");
-	if (registryPath == "")
-	{
-		auto programDir = findProgramDirectory(registryFile);
-		assert(programDir !is null, "Cannot locate " ~ registryFile);
-		registryPath = buildPath(programDir, registryFile);
-	}
+	auto registryPath = repositoryTestPath(registryFile);
 
 	auto registry = readText(registryPath).matchFirst(
 		regex(`(?ms)^const rawIcons\b[^=]*=\s*\{(.*?)^\};`));
@@ -649,7 +645,14 @@ unittest // The complete examples and documented edits load through the runtime.
 	import cydo.runtime.launch.sandbox_resolver : resolveSandboxForDiscovery;
 	import cydo.server.config_resolution : resolveConfig;
 	import cydo.workflow.discovery.scanner : discoverProjects;
+	import std.file : mkdir, tempDir;
 	import std.path : dirName;
+	import std.uuid : randomUUID;
+
+	auto home = buildPath(tempDir(), "cydo-init-template-home-" ~ randomUUID().toString());
+	mkdir(home);
+	scope (exit) rmdirRecurse(home);
+	auto homeEnv = ScopedEnv(["HOME": home]);
 
 	auto configExamples = specimen(configTemplate, "workspaces: {}");
 	auto config = parseYamlConfigString!CydoConfig(configExamples.complete, "config.yaml");
@@ -664,6 +667,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	auto sandbox = resolveSandboxForDiscovery(config.sandbox,
 		config.workspaces[0].sandbox, "/workspace", workspaceName);
 	assert(sandbox.env["PATH"] == environment["PATH"]);
+	assert(!sandbox.paths.exact(buildPath(home, "work", "cydo-scratch")).isNull);
 	auto globalPolicy = resolvePermissionSettings(config, "claude", "");
 	assert(evaluatePermissionPolicy(globalPolicy.policy, globalPolicy.autoMode,
 		"Bash", "{}", false, true) == "ask");
@@ -820,10 +824,7 @@ unittest
 	auto root = buildPath("/tmp", "cydo-init-install");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	auto workspaceRoot = buildPath(root, "workspace");
 	mkdirRecurse(workspaceRoot);
 	auto workspaces = [DetectedWorkspace("workspace", workspaceRoot)];
@@ -871,10 +872,7 @@ unittest
 	auto root = buildPath("/tmp", "cydo-init-install-rollback");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	mkdirRecurse(configDir());
 	auto sibling = buildPath(configDir(), "existing");
 	write(sibling, "preserve");
@@ -893,9 +891,7 @@ unittest // A first partial write is tracked at exclusive open and rolled back.
 	auto root = buildPath("/tmp", "cydo-init-first-write-failure");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	auto original = new Exception("first write failure");
 	Exception caught;
 	try installInitConfiguration([], (ref File file, string contents) { file.write("partial"); throw original; });
@@ -908,9 +904,8 @@ unittest // A foreign second target created after preflight survives exclusive-o
 	auto root = buildPath("/tmp", "cydo-init-exclusive-race");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root; mkdirRecurse(configDir());
+	auto env = ScopedEnv(["HOME": root]);
+	mkdirRecurse(configDir());
 	auto sibling = buildPath(configDir(), "sibling"); write(sibling, "keep");
 	int writes; Exception caught;
 	try installInitConfiguration([], (ref File file, string contents) {
@@ -925,9 +920,8 @@ unittest // Cleanup failures remain secondary and do not stop later cleanup atte
 	auto root = buildPath("/tmp", "cydo-init-cleanup-failure");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root; mkdirRecurse(configDir());
+	auto env = ScopedEnv(["HOME": root]);
+	mkdirRecurse(configDir());
 	auto sibling = buildPath(configDir(), "sibling"); write(sibling, "keep");
 	auto original = new Exception("original failure"); auto prior = new Exception("prior failure"); original.next = prior;
 	int writes; Exception caught;
@@ -946,9 +940,7 @@ unittest // An absent pair is vacant; a dangling symlink is still occupied.
 	auto root = buildPath("/tmp", "cydo-init-install-occupancy");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	installInitConfiguration([]);
 	assert(exists(configPath()) && exists(userTaskTypesPath()));
 	remove(configPath()); remove(userTaskTypesPath());
@@ -965,9 +957,7 @@ unittest // Generated documents use only detected workspaces and real loader fix
 	auto root = buildPath("/tmp", "cydo-init-loader-fixups");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	installInitConfiguration([]);
 	auto empty = loadConfig();
 	assert(empty.workspaces == [WorkspaceConfig("local", root)]);
@@ -991,9 +981,8 @@ unittest // Target collisions are preflighted without changing either entry.
 	auto root = buildPath("/tmp", "cydo-init-all-collisions");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root; mkdirRecurse(configDir());
+	auto env = ScopedEnv(["HOME": root]);
+	mkdirRecurse(configDir());
 	foreach (target; [configPath(), userTaskTypesPath()]) foreach (kind; 0 .. 4)
 	{
 		if (kind == 0) write(target, "file");
@@ -1020,9 +1009,9 @@ unittest // Existing config directories may be real or symlinked directories onl
 	auto root = buildPath("/tmp", "cydo-init-config-dir");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit) { if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME"); }
-	environment["HOME"] = root; mkdirRecurse(configDir()); installInitConfiguration([]);
+	auto env = ScopedEnv(["HOME": root]);
+	mkdirRecurse(configDir());
+	installInitConfiguration([]);
 	remove(configPath()); remove(userTaskTypesPath()); rmdirRecurse(configDir());
 	auto actual = buildPath(root, "actual"); mkdirRecurse(actual); symlink(actual, configDir()); installInitConfiguration([]);
 	remove(configPath()); remove(userTaskTypesPath()); remove(configDir());
@@ -1035,12 +1024,7 @@ unittest // Validation happens before creating the parent, and output is complet
 	auto root = buildPath("/tmp", "cydo-init-validation-output");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", ""); auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome) environment["HOME"] = oldHome; else environment.remove("HOME");
-	}
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	bool caught;
 	try installInitConfiguration([], null,
 		(DetectedWorkspace[] selected) { return "workspaces: [malformed\n"; });

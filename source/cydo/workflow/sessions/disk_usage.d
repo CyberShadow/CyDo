@@ -1,5 +1,7 @@
 module cydo.workflow.sessions.disk_usage;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, testGitEnvironment;
+
 import ae.utils.promise : Promise;
 import ae.utils.promise.concurrency : threadAsync;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
@@ -70,6 +72,8 @@ unittest
 	import std.path : buildPath;
 	import std.process : execute;
 	import std.uuid : randomUUID;
+
+	auto gitEnv = testGitEnvironment();
 
 	auto root = buildPath(tempDir(), "cydo-disk-worker-" ~ randomUUID().toString());
 	auto task = buildPath(root, "task");
@@ -142,7 +146,8 @@ unittest
 	assert(completed);
 	input.taskDir = task;
 
-	assert(execute(["git", "init", "-q", repo]).status == 0);
+	mkdirRecurse(repo);
+	initTestRepo(gitEnv, repo);
 	auto fork = buildPath(task, "fork");
 	mkdirRecurse(fork);
 	input.forkWorktree = fork;
@@ -181,23 +186,21 @@ unittest
 	assert(rejected);
 
 	import core.sys.posix.sys.stat : chmod;
-	import core.sys.posix.unistd : geteuid;
+
 	import std.string : toStringz;
-	if (geteuid() != 0)
-	{
-		input.forkWorktree = "";
-		input.forkBaseSha = "";
-		input.forkRepository = "";
-		assert(chmod(task.toStringz, 0) == 0);
-		scope (exit) assert(chmod(task.toStringz, 448) == 0);
-		rejected = false;
-		measureDiskUsageAsync(input).then((DiskEvaluation result) {
-			assert(false, "expected unreadable-root failure");
-		}, (Exception e) {
-			assert(e.msg.canFind(task));
-			rejected = true;
-		}).ignoreResult();
-		socketManager.loop();
-		assert(rejected);
-	}
+	requireUnprivilegedTestRunner();
+	input.forkWorktree = "";
+	input.forkBaseSha = "";
+	input.forkRepository = "";
+	assert(chmod(task.toStringz, 0) == 0);
+	scope (exit) assert(chmod(task.toStringz, 448) == 0);
+	rejected = false;
+	measureDiskUsageAsync(input).then((DiskEvaluation result) {
+		assert(false, "expected unreadable-root failure");
+	}, (Exception e) {
+		assert(e.msg.canFind(task));
+		rejected = true;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(rejected);
 }

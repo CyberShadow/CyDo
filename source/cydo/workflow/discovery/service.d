@@ -673,23 +673,14 @@ private DiscoveryScanOutput testScanOutput(ScannedSessionRecord[] records)
 unittest
 {
 	import std.algorithm : canFind;
-	import std.process : environment;
-	import configy.attributes : SetInfo;
 	import cydo.runtime.config : WorkspaceConfig;
 
-	if (exists("/run/wrappers/bin/bwrap") || exists("/usr/bin/bwrap"))
-		return;
-
-	auto oldPath = environment.get("PATH", "");
-	environment["PATH"] = "/tmp/cydo-find-bwrap-without-binary";
-	scope (exit) environment["PATH"] = oldPath;
 
 	WorkspaceConfig workspace;
 	workspace.name = "sandboxed";
-	workspace.root = "/tmp";
+	workspace.root = "relative-discovery-fixture";
 	workspace.default_agent = "codex";
 	workspace.default_task_type = "review";
-	workspace.sandbox.isolate_filesystem = SetInfo!bool(true);
 	CydoConfig config;
 	config.workspaces = [workspace];
 
@@ -708,7 +699,7 @@ unittest
 	assert(reportedErrors.length == 1);
 	auto error = workspace.name in reportedErrors;
 	assert(error !is null);
-	assert((*error).canFind("bubblewrap"), *error);
+	assert((*error).canFind("path must be absolute"), *error);
 }
 
 unittest
@@ -1081,13 +1072,9 @@ unittest // Managed history in an inherited profile must not be offered again.
 	import std.process : environment;
 
 	enum profileRoot = "/tmp/cydo-discovery-inherited-profile";
-	auto previous = environment.get("CLAUDE_CONFIG_DIR");
-	environment["CLAUDE_CONFIG_DIR"] = profileRoot;
-	scope (exit)
-		if (previous is null)
-			environment.remove("CLAUDE_CONFIG_DIR");
-		else
-			environment["CLAUDE_CONFIG_DIR"] = previous;
+	import cydo.foundation.testing : ScopedEnv;
+
+	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": profileRoot]);
 
 	CydoConfig config;
 	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));

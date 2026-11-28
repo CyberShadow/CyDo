@@ -1,5 +1,7 @@
 module cydo.runtime.storage.nix_roots_tests;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 version (unittest)
 {
     import cydo.foundation.testing : externalTestsEnabled, PinKind, requiredPin;
@@ -128,9 +130,7 @@ exit "$status"
     fixture.respond(closureResponse(dirName(dirName(fixture.target)), 1));
     auto links = [DiskSymlink("/tmp/named", fixture.target)];
     assert(reportNixClosures(links, fixture.store, fixture.executable).entries.length == 1);
-    auto originalPath = environment.get("PATH", "");
-    scope (exit) environment["PATH"] = originalPath;
-    environment["PATH"] = fixture.root;
+    auto env = ScopedEnv(["PATH": fixture.root]);
     assert(reportNixClosures(links, fixture.store).entries.length == 0);
 }
 
@@ -308,9 +308,7 @@ exit "$status"
     failed.respond(closureResponse(target, 1));
     foreach (executable; [null, failed.executable])
     {
-        auto originalPath = environment.get("PATH", "");
-        scope (exit) environment["PATH"] = originalPath;
-        if (executable is null) environment["PATH"] = fixture.root;
+        auto env = ScopedEnv(executable is null ? ["PATH": fixture.root] : null);
         bool completed;
         string error;
         DiskEvaluation evaluation;
@@ -392,24 +390,11 @@ exit "$status"
     auto nix = requiredPin("CYDO_TEST_NIX_BIN");
     auto state = requiredPin("CYDO_TEST_NIX_STATE_DIR", PinKind.directory);
     auto target = requiredPin("CYDO_TEST_NIX_STORE_FIXTURE", PinKind.directory);
-    string[string] previous;
-    string[string] settings = [
+    auto env = ScopedEnv([
         "NIX_REMOTE": "local",
         "NIX_STATE_DIR": state,
         "NIX_LOG_DIR": buildPath(state, "logs"),
-    ];
-    foreach (name, value; settings)
-    {
-        if (name in environment)
-            previous[name] = environment[name];
-        environment[name] = value;
-    }
-    scope (exit)
-        foreach (name, value; settings)
-            if (auto original = name in previous)
-                environment[name] = *original;
-            else
-                environment.remove(name);
+    ]);
 
     auto fixture = Fixture(tempDir());
     auto link = buildPath(fixture.root, "deps-link");

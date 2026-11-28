@@ -11,7 +11,7 @@ import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent;
 import cydo.agent.contract : InterruptedToolCallRepair;
-import cydo.domain.storage.persistence : LoadedHistory, Persistence, createForkTask, noSourceLine;
+import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, createForkTask, noSourceLine;
 import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.runtime.config : AgentDriver;
 
@@ -429,7 +429,7 @@ unittest
 
 	auto dbPath = buildPath(root, "cydo.db");
 	mkdirRecurse(root);
-	auto persistence = Persistence(dbPath, false);
+	auto persistence = Persistence(dbPath, Durability.fast);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
 	enum overrides = `{"effort":"high","read_only":false}`;
 	persistence.setOverrides(sourceTid, overrides);
@@ -704,7 +704,7 @@ unittest
 	if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 	scope(exit) if (exists(root)) rmdirRecurse(root);
-	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
+	auto persistence = Persistence(buildPath(root, "cydo.db"), Durability.fast);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
 	Agent agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, buildPath(root, "profile"));
@@ -766,7 +766,7 @@ unittest
 	if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
-	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
+	auto persistence = Persistence(buildPath(root, "cydo.db"), Durability.fast);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
 	Agent agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, root);
@@ -872,7 +872,7 @@ unittest
 	auto root = buildPath(tempDir(), "cydo-queue-dependencies-" ~ randomUUID().toString());
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
-	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
+	auto persistence = Persistence(buildPath(root, "cydo.db"), Durability.fast);
 	auto sourceTid = persistence.createTask("", root, "claude");
 	auto agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, root);

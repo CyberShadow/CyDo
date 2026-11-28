@@ -1,5 +1,7 @@
 module cydo.runtime.launch.helper_jail;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 version (linux):
 
 import std.conv : to;
@@ -86,15 +88,7 @@ unittest
 	mkdirRecurse(root);
 	scope (exit) rmdirRecurse(root);
 	auto bwrap = buildPath(root, "bwrap");
-	auto oldRuntimeDir = environment.get("XDG_RUNTIME_DIR");
-	environment["XDG_RUNTIME_DIR"] = buildPath(root, "runtime");
-	scope (exit)
-	{
-		if (oldRuntimeDir is null)
-			environment.remove("XDG_RUNTIME_DIR");
-		else
-			environment["XDG_RUNTIME_DIR"] = oldRuntimeDir;
-	}
+	auto env = ScopedEnv(["XDG_RUNTIME_DIR": buildPath(root, "runtime")]);
 
 	auto first = buildPath(root, "first");
 	auto second = buildPath(root, "second");

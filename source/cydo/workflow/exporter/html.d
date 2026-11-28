@@ -298,13 +298,9 @@ unittest // Export locates history in the profile inherited by a task's environm
 	auto projects = buildPath(profile, "projects", "project");
 	mkdirRecurse(projects);
 	scope (exit) rmdirRecurse(root);
-	auto previous = environment.get("CLAUDE_CONFIG_DIR");
-	environment["CLAUDE_CONFIG_DIR"] = profile;
-	scope (exit)
-		if (previous is null)
-			environment.remove("CLAUDE_CONFIG_DIR");
-		else
-			environment["CLAUDE_CONFIG_DIR"] = previous;
+	import cydo.foundation.testing : ScopedEnv;
+
+	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": profile]);
 
 	CydoConfig config;
 	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));

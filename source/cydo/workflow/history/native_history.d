@@ -3,6 +3,8 @@
 /// reconstruction and native ROLLBACK admission are deliberately separate.
 module cydo.workflow.history.native_history;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.typecons : Nullable;
 import std.exception : enforce;
 import std.file : exists, isFile;
@@ -563,23 +565,10 @@ unittest
 	auto root = buildPath("/tmp", "cydo-native-history-rendered-config");
 	auto firstKey = "CYDO_NATIVE_HISTORY_RENDER_ONCE";
 	auto secondKey = "CYDO_NATIVE_HISTORY_MUST_NOT_RENDER";
-	auto oldFirst = environment.get(firstKey, "");
-	auto oldSecond = environment.get(secondKey, "");
-	bool hadFirst = firstKey in environment;
-	bool hadSecond = secondKey in environment;
-	scope (exit)
-	{
-		if (hadFirst)
-			environment[firstKey] = oldFirst;
-		else
-			environment.remove(firstKey);
-		if (hadSecond)
-			environment[secondKey] = oldSecond;
-		else
-			environment.remove(secondKey);
-	}
-	environment[firstKey] = root ~ "/{{ env." ~ secondKey ~ " }}";
-	environment[secondKey] = "expanded-on-a-second-pass";
+	auto env = ScopedEnv([
+		firstKey: root ~ "/{{ env." ~ secondKey ~ " }}",
+		secondKey: "expanded-on-a-second-pass",
+	]);
 
 	CydoConfig config;
 	config.sandbox.env["CODEX_HOME"] = buildPath(root, "global-profile");
@@ -619,9 +608,7 @@ unittest
 	auto fakeBin = buildPath(root, "bin");
 	mkdirRecurse(fakeBin);
 	write(buildPath(fakeBin, "bwrap"), "");
-	auto oldPath = environment.get("PATH", "");
-	environment["PATH"] = fakeBin ~ ":" ~ oldPath;
-	scope (exit) environment["PATH"] = oldPath;
+	auto env = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
 
 	void verifyCompletionCleanup(bool succeeds)
 	{
@@ -728,26 +715,12 @@ unittest
 		"GH_TOKEN", "GITHUB_TOKEN", "COPILOT_MODEL", "HTTPS_PROXY",
 		"NODE_TLS_REJECT_UNAUTHORIZED",
 	];
-	string[string] previousEnvironment;
-	bool[string] hadEnvironment;
+	string[string] overrides;
 	foreach (key; environmentKeys)
-	{
-		hadEnvironment[key] = key in environment;
-		previousEnvironment[key] = environment.get(key, "");
-		environment.remove(key);
-	}
-	scope (exit)
-	{
-		foreach (key; environmentKeys)
-		{
-			if (hadEnvironment[key])
-				environment[key] = previousEnvironment[key];
-			else
-				environment.remove(key);
-		}
-	}
-	environment["HOME"] = backendHome;
-	environment["PATH"] = previousEnvironment["PATH"];
+		overrides[key] = null;
+	overrides["HOME"] = backendHome;
+	overrides["PATH"] = environment.get("PATH");
+	auto scopedEnvironment = ScopedEnv(overrides);
 
 	LaunchGolden[] goldens = [
 		LaunchGolden("claude", new ClaudeCodeAgent(), "CYDO_CLAUDE_BIN", "claude",
@@ -980,9 +953,7 @@ version (linux) unittest // Only the selected workspace's limits wrap its agent 
 	auto systemdRun = buildPath(root, "systemd-run");
 	write(systemdRun, "");
 	setAttributes(systemdRun, octal!700);
-	auto oldPath = environment["PATH"];
-	environment["PATH"] = root;
-	scope (exit) environment["PATH"] = oldPath;
+	auto env = ScopedEnv(["PATH": root]);
 
 	CydoConfig config;
 	config.sandbox.isolate_filesystem = SetInfo!bool(false, true);

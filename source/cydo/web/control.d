@@ -1,6 +1,8 @@
 /// Local launcher and credential control over a private Unix socket.
 module cydo.web.control;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import core.stdc.errno : ECONNREFUSED, ENOENT, errno;
 import core.sys.posix.sys.stat : S_ISDIR, lstat, stat_t;
 import core.sys.posix.unistd : getuid;
@@ -355,23 +357,18 @@ unittest // Reload works through a Unix web listener, and revokes sessions only 
 
 	import cydo.auth.credential : PasswordCredential, hashPassword, saveCredential;
 	import cydo.auth.sessions : AuthMethod, SessionStore;
-	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.storage.persistence : Durability, Persistence;
 	import std.datetime : Clock;
 
 	auto root = buildPath(tempDir(), "c6-" ~ randomUUID().toString()[0 .. 8]);
 	makePrivateDirectory(root);
-	auto previousData = environment.get("XDG_DATA_HOME");
-	environment["XDG_DATA_HOME"] = root;
+	auto env = ScopedEnv(["XDG_DATA_HOME": root]);
 	scope (exit)
 	{
-		if (previousData is null)
-			environment.remove("XDG_DATA_HOME");
-		else
-			environment["XDG_DATA_HOME"] = previousData;
 		rmdirRecurse(root);
 	}
 
-	auto persistence = Persistence(":memory:", false);
+	auto persistence = Persistence(":memory:", Durability.fast);
 	auto gate = new AuthGate(true, &persistence, Nullable!PasswordCredential.init);
 	auto sessions = SessionStore(&persistence, () => Clock.currTime());
 	auto lockedSession = sessions.create(AuthMethod.login_link, "");

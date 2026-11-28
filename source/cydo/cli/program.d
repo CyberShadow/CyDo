@@ -63,7 +63,7 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope, ContentBlock,
 import cydo.agent.session : AgentSession;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, WorkspaceConfig;
-import cydo.domain.storage.persistence : Persistence, openDatabase;
+import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, runtimeDir;
 import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, ContinuationDef,
 	OutputType, WorktreeMode, byName, isInteractive, loadTaskTypes,
@@ -81,6 +81,13 @@ import cydo.workflow.workspace.worktree;
 import cydo.server.app : App, initLogger, applyConfiguredLogLevel;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.shutdown : setupShutdownPipe;
+
+private Durability databaseDurability()
+{
+	import std.process : environment;
+
+	return environment.get("CI", "").length ? Durability.fast : Durability.durable;
+}
 
 private string resolveTaskTypesPath()
 {
@@ -405,7 +412,7 @@ static:
 		setGCThreshold(256 * 1024 * 1024);
 		initializeProcessSignals();
 		auto app = new App();
-		app.start();
+		app.start(databaseDurability());
 
 		// Install signal-safe SIGTERM/SIGINT handlers using a self-pipe.
 		//
@@ -783,7 +790,7 @@ static:
 		import ae.utils.path : findProgramDirectory;
 
 		import cydo.workflow.exporter.html : buildExportHtml, collectTaskTree, exportTaskData;
-		import cydo.domain.storage.persistence : Persistence, openDatabase;
+		import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
 
 		if (tids.length == 0)
 		{
@@ -808,7 +815,7 @@ static:
 		// Open database
 		Persistence persistence;
 		try
-			persistence = openDatabase();
+			persistence = openDatabase(databaseDurability());
 		catch (Exception e)
 		{
 			stderr.writeln("Error: could not open database: ", e.msg);

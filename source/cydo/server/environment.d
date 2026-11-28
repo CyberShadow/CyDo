@@ -55,15 +55,19 @@ unittest
 {
 	import std.process : execute;
 
-	environment["CYDO_AUTH_USER"] = "alice";
-	environment["CYDO_AUTH_PASS"] = "";
-	environment["CYDO_AUTH"] = "disabled";
-	environment["CYDO_LISTEN_PORT"] = "4000";
-	environment["CYDO_CONTENT_HOST"] = "content.example.net";
-	environment.remove("CYDO_TLS_CERT");
-	environment.remove("CYDO_TLS_KEY");
-	environment.remove("CYDO_LISTEN_SOCKET");
-	environment.remove("CYDO_LISTEN_ADDRESS");
+	import cydo.foundation.testing : ScopedEnv;
+
+	auto env = ScopedEnv([
+		"CYDO_AUTH_USER": "alice",
+		"CYDO_AUTH_PASS": "",
+		"CYDO_AUTH": "disabled",
+		"CYDO_LISTEN_PORT": "4000",
+		"CYDO_CONTENT_HOST": "content.example.net",
+		"CYDO_TLS_CERT": null,
+		"CYDO_TLS_KEY": null,
+		"CYDO_LISTEN_SOCKET": null,
+		"CYDO_LISTEN_ADDRESS": null,
+	]);
 
 	auto serverEnv = consumeServerEnvironment();
 	assert(serverEnv.legacyAuthVariablesSet);

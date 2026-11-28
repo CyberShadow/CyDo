@@ -1,5 +1,7 @@
 module cydo.cli.tasktype_config;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, testGitEnvironment;
+
 import std.stdio : stderr;
 
 import cydo.domain.task_types.definition : TaskTypeConfig;
@@ -25,6 +27,8 @@ unittest
 	import std.process : execute;
 	import std.uuid : randomUUID;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto root = buildPath(realPath(tempDir()), "cydo-task-type-project-" ~ randomUUID().toString());
 	mkdirRecurse(root);
 	scope (exit) rmdirRecurse(root);
@@ -34,8 +38,7 @@ unittest
 	auto plain = buildPath(root, "plain");
 	mkdirRecurse(nested);
 	mkdirRecurse(plain);
-	auto init = execute(["git", "-C", repo, "init", "-q"]);
-	assert(init.status == 0, init.output);
+	initTestRepo(gitEnv, repo);
 
 	assert(selectTaskTypeProject(nested, null) == repo);
 	assert(selectTaskTypeProject(nested, plain) == plain);

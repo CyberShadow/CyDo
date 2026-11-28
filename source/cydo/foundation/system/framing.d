@@ -400,21 +400,12 @@ unittest
 unittest
 {
     // --- 2. Real templates: render → wrap → parse → match ---
-    import std.file : dirEntries, exists, readText, SpanMode, thisExePath;
-    import std.path : buildPath, dirName;
+    import std.file : dirEntries, readText, SpanMode;
+    import std.path : buildPath;
+    import cydo.foundation.testing : repositoryTestPath;
     import std.string : endsWith;
 
-    // Locate defs/prompts/ relative to the executable or source root.
-    // dub test runs from the project root, so use a relative path first.
-    string defsDir = "defs/prompts";
-    if (!exists(defsDir))
-    {
-        // Fallback: walk up from executable location
-        auto exeDir = dirName(thisExePath);
-        defsDir = buildPath(exeDir, "../defs/prompts");
-        if (!exists(defsDir))
-            return; // skip if not found (e.g. CI sandbox without sources)
-    }
+    auto defsDir = repositoryTestPath("defs/prompts");
 
     // Fixture values to test with
     string[] fixtureValues = [

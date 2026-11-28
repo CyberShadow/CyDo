@@ -1,5 +1,7 @@
 module cydo.domain.tasks.model;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, checkedTestGit, testGitEnvironment;
+
 struct ProjectRepoResolution
 {
 	string repoPath;
@@ -2008,6 +2010,7 @@ unittest
 	import std.path : buildPath;
 	import std.process : execute;
 
+	auto gitEnv = testGitEnvironment();
 	auto root = buildPath("/tmp", "cydo-task-data-is-git-checkout");
 	if (exists(root))
 		rmdirRecurse(root);
@@ -2026,18 +2029,13 @@ unittest
 	assert(!plainTask.isGitCheckout);
 	assert(plainTask.repoPath == plainDir);
 
-	assert(execute(["git", "-C", repoRoot, "init", "-q"]).status == 0);
-	assert(execute(["git", "-C", repoRoot, "config", "user.email", "test@example.com"])
-		.status == 0);
-	assert(execute(["git", "-C", repoRoot, "config", "user.name", "CyDo Test"])
-		.status == 0);
+	initTestRepo(gitEnv, repoRoot);
+
 	write(buildPath(repoRoot, "README.md"), "checkout fixture\n");
-	assert(execute(["git", "-C", repoRoot, "add", "README.md"]).status == 0);
-	assert(execute(["git", "-C", repoRoot, "commit", "-qm", "initial fixture"])
-		.status == 0);
+	checkedTestGit(["-C", repoRoot, "add", "README.md"]);
+	checkedTestGit(["-C", repoRoot, "commit", "-qm", "initial fixture"]);
 	mkdirRecurse(nestedDir);
-	assert(execute(["git", "-C", repoRoot, "worktree", "add", "--detach", linkedCheckout])
-		.status == 0);
+	checkedTestGit(["-C", repoRoot, "worktree", "add", "--detach", linkedCheckout]);
 
 	auto rootTask = TaskData(2, "local", repoRoot);
 	assert(rootTask.isGitCheckout);
@@ -2059,6 +2057,8 @@ unittest
 	import std.path : buildPath;
 	import std.process : environment, execute, ProcessException;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto root = buildPath("/tmp", "cydo-project-repo-resolution-cache-after-probe-error");
 	if (exists(root))
 		rmdirRecurse(root);
@@ -2068,26 +2068,17 @@ unittest
 
 	auto repoRoot = buildPath(root, "repository");
 	mkdirRecurse(repoRoot);
-	assert(execute(["git", "-C", repoRoot, "init", "-q"]).status == 0);
+	initTestRepo(gitEnv, repoRoot);
 
 	projectRepoResolutionCache.remove(repoRoot);
 	scope (exit)
 		projectRepoResolutionCache.remove(repoRoot);
 
-	auto oldPath = environment.get("PATH", "");
-	auto hadPath = "PATH" in environment;
-	scope (exit)
-	{
-		if (hadPath)
-			environment["PATH"] = oldPath;
-		else
-			environment.remove("PATH");
-	}
 	// Make the first real Git probe fail, then allow the retry to resolve it.
-	environment["PATH"] = buildPath(root, "without-git");
-	assertThrown!ProcessException(resolveProjectRepo(repoRoot));
-
-	environment["PATH"] = oldPath;
+	{
+		auto env = ScopedEnv(["PATH": buildPath(root, "without-git")]);
+		assertThrown!ProcessException(resolveProjectRepo(repoRoot));
+	}
 	auto resolution = resolveProjectRepo(repoRoot);
 	assert(resolution.repoPath == repoRoot);
 	assert(resolution.isGitCheckout);

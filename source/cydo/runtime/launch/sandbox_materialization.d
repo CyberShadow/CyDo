@@ -1,5 +1,7 @@
 module cydo.runtime.launch.sandbox_materialization;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.algorithm : canFind;
 import std.file : SpanMode, dirEntries, exists, isDir, isFile, readText,
 	remove, rmdirRecurse, tempDir, write;
@@ -364,14 +366,7 @@ unittest
 	import std.conv : octal, to;
 	import std.file : getAttributes, isDir, setAttributes;
 
-	auto oldXdgRuntimeDir = environment.get("XDG_RUNTIME_DIR");
-	scope (exit)
-	{
-		if (oldXdgRuntimeDir is null)
-			environment.remove("XDG_RUNTIME_DIR");
-		else
-			environment["XDG_RUNTIME_DIR"] = oldXdgRuntimeDir;
-	}
+	auto env = ScopedEnv(["XDG_RUNTIME_DIR": environment.get("XDG_RUNTIME_DIR")]);
 	environment.remove("XDG_RUNTIME_DIR");
 
 	auto runtimeBase = buildPath("/tmp", tmpRuntimeDirName());
@@ -473,10 +468,6 @@ unittest
 {
 	import std.file : exists, mkdirRecurse, readText, remove, rmdirRecurse, write;
 
-	auto oldHome = environment.get("HOME", "");
-	scope(exit)
-		environment["HOME"] = oldHome;
-
 	auto home = buildPath("/tmp", "cydo-sandbox-git-home");
 	auto gitDir = buildPath(home, ".config", "git");
 	if (exists(home))
@@ -488,7 +479,7 @@ unittest
 	mkdirRecurse(gitDir);
 	write(buildPath(gitDir, "config"), "[core]\n\teditor = vim\n");
 
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto path = createGitConfigTempFile("CyDo Test", "test@example.com");
 	scope(exit)

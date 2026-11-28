@@ -1,5 +1,7 @@
 module cydo.runtime.launch.memory_scope;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 version (linux):
 
 import core.sys.posix.unistd : getuid;
@@ -221,9 +223,7 @@ unittest // The user manager must identify this process as MainPID.
 	auto bin = buildPath(tempDir(), "cydo-mainpid-" ~ randomUUID().toString());
 	mkdir(bin);
 	scope (exit) rmdirRecurse(bin);
-	auto oldPath = environment["PATH"];
-	environment["PATH"] = bin;
-	scope (exit) environment["PATH"] = oldPath;
+	auto env = ScopedEnv(["PATH": bin]);
 	auto systemctl = buildPath(bin, "systemctl");
 	auto argsFile = buildPath(bin, "args");
 	auto pid = thisProcessID.to!string;
@@ -276,9 +276,7 @@ unittest // Aggregate limits still place the agent in a scope tied to the servic
 	auto bin = buildPath(tempDir(), "cydo-scope-prefix-" ~ randomUUID().toString());
 	mkdir(bin);
 	scope (exit) rmdirRecurse(bin);
-	auto oldPath = environment["PATH"];
-	environment["PATH"] = bin;
-	scope (exit) environment["PATH"] = oldPath;
+	auto env = ScopedEnv(["PATH": bin]);
 	auto systemdRun = buildPath(bin, "systemd-run");
 	write(systemdRun, "#!/bin/sh\nexit 0\n");
 	setAttributes(systemdRun, octal!700);
@@ -311,9 +309,7 @@ unittest // Resetting the slice clears every memory limit and reports systemctl 
 	auto bin = buildPath(tempDir(), "cydo-reset-slice-" ~ randomUUID().toString());
 	mkdir(bin);
 	scope (exit) rmdirRecurse(bin);
-	auto oldPath = environment["PATH"];
-	environment["PATH"] = bin;
-	scope (exit) environment["PATH"] = oldPath;
+	auto env = ScopedEnv(["PATH": bin]);
 	auto systemctl = buildPath(bin, "systemctl");
 	auto argsFile = buildPath(bin, "args");
 	enum slice = "cydo-test.slice";

@@ -1,5 +1,7 @@
 module cydo.workflow.history.pipeline;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.algorithm : canFind, startsWith;
 import std.file : append, exists, mkdirRecurse, read;
 import std.format : format;
@@ -1393,15 +1395,7 @@ unittest
 	mkdirRecurse(projectPath);
 
 	// Keep any Claude profile resolution inside the temp location.
-	auto oldConfigDir = environment.get("CLAUDE_CONFIG_DIR");
-	environment["CLAUDE_CONFIG_DIR"] = buildPath(dir, "claude");
-	scope(exit)
-	{
-		if (oldConfigDir is null)
-			environment.remove("CLAUDE_CONFIG_DIR");
-		else
-			environment["CLAUDE_CONFIG_DIR"] = oldConfigDir;
-	}
+	auto env = ScopedEnv(["CLAUDE_CONFIG_DIR": buildPath(dir, "claude")]);
 
 	enum tid = 1;
 	auto td = TaskData(tid, "local", projectPath);
@@ -1514,15 +1508,7 @@ unittest
 	auto projectPath = buildPath(dir, "project");
 	mkdirRecurse(projectPath);
 
-	auto oldConfigDir = environment.get("CLAUDE_CONFIG_DIR");
-	environment["CLAUDE_CONFIG_DIR"] = buildPath(dir, "claude");
-	scope(exit)
-	{
-		if (oldConfigDir is null)
-			environment.remove("CLAUDE_CONFIG_DIR");
-		else
-			environment["CLAUDE_CONFIG_DIR"] = oldConfigDir;
-	}
+	auto env = ScopedEnv(["CLAUDE_CONFIG_DIR": buildPath(dir, "claude")]);
 
 	enum tid = 1;
 	auto td = TaskData(tid, "local", projectPath);
@@ -1977,15 +1963,7 @@ unittest
 	auto projectPath = buildPath(dir, "project");
 	mkdirRecurse(projectPath);
 
-	auto oldConfigDir = environment.get("CLAUDE_CONFIG_DIR");
-	environment["CLAUDE_CONFIG_DIR"] = buildPath(dir, "claude");
-	scope(exit)
-	{
-		if (oldConfigDir is null)
-			environment.remove("CLAUDE_CONFIG_DIR");
-		else
-			environment["CLAUDE_CONFIG_DIR"] = oldConfigDir;
-	}
+	auto env = ScopedEnv(["CLAUDE_CONFIG_DIR": buildPath(dir, "claude")]);
 
 	enum tid = 1;
 	auto td = TaskData(tid, "local", projectPath);

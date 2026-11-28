@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import core.time : seconds;
 
 import std.conv : to;
@@ -1177,26 +1179,6 @@ unittest
 		if (exists(root))
 			rmdirRecurse(root);
 
-	auto environmentKeys = ["HOME", "PATH", "CODEX_HOME", "OPENAI_API_KEY",
-		"OPENAI_BASE_URL", "CODEX_API_KEY"];
-	string[string] previousEnvironment;
-	bool[string] hadEnvironment;
-	foreach (key; environmentKeys)
-	{
-		hadEnvironment[key] = key in environment;
-		previousEnvironment[key] = environment.get(key, "");
-	}
-	scope (exit)
-	{
-		foreach (key; environmentKeys)
-		{
-			if (hadEnvironment[key])
-				environment[key] = previousEnvironment[key];
-			else
-				environment.remove(key);
-		}
-	}
-
 	auto home = buildPath(root, "home");
 	auto codexHome = buildPath(home, "configured-codex-home");
 	auto npmRoot = buildPath(home, ".npm-packages");
@@ -1206,12 +1188,14 @@ unittest
 	mkdirRecurse(executableDir);
 	write(executable, "#!/bin/sh\nexit 0\n");
 	execute(["chmod", "+x", executable]);
-	environment["HOME"] = home;
-	environment["CODEX_HOME"] = codexHome;
-	environment["OPENAI_API_KEY"] = "test-openai-key";
-	environment["OPENAI_BASE_URL"] = "https://codex.test.invalid/v1";
-	environment["CODEX_API_KEY"] = "test-codex-key";
-	environment["PATH"] = executableDir;
+	auto scopedEnvironment = ScopedEnv([
+		"HOME": home,
+		"CODEX_HOME": codexHome,
+		"OPENAI_API_KEY": "test-openai-key",
+		"OPENAI_BASE_URL": "https://codex.test.invalid/v1",
+		"CODEX_API_KEY": "test-codex-key",
+		"PATH": executableDir,
+	]);
 
 	auto agent = new CodexAgent;
 	auto cydoDir = cydoBinaryDir();
@@ -1336,36 +1320,13 @@ unittest
 	write(buildPath(suppliedProfile, "config.toml"), "provider = \"supplied\"\n");
 	write(buildPath(hostProfile, "config.toml"), "provider = \"host\"\n");
 
-	auto oldCodexHome = environment.get("CODEX_HOME", "");
-	auto oldHome = environment.get("HOME", "");
-	auto oldPath = environment.get("PATH", "");
-	auto oldTmpDir = environment.get("TMPDIR", "");
-	auto oldUser = environment.get("USER", "");
-	bool hadCodexHome = "CODEX_HOME" in environment;
-	bool hadTmpDir = "TMPDIR" in environment;
-	bool hadUser = "USER" in environment;
-	scope (exit)
-	{
-		if (hadCodexHome)
-			environment["CODEX_HOME"] = oldCodexHome;
-		else
-			environment.remove("CODEX_HOME");
-		environment["HOME"] = oldHome;
-		environment["PATH"] = oldPath;
-		if (hadTmpDir)
-			environment["TMPDIR"] = oldTmpDir;
-		else
-			environment.remove("TMPDIR");
-		if (hadUser)
-			environment["USER"] = oldUser;
-		else
-			environment.remove("USER");
-	}
-	environment["CODEX_HOME"] = hostProfile;
-	environment["HOME"] = childHome;
-	environment["PATH"] = fakeBin ~ ":" ~ oldPath;
-	environment["TMPDIR"] = prefixTempDir;
-	environment["USER"] = "root";
+	auto env = ScopedEnv([
+		"CODEX_HOME": hostProfile,
+		"HOME": childHome,
+		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
+		"TMPDIR": prefixTempDir,
+		"USER": "root",
+	]);
 
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
@@ -1733,22 +1694,11 @@ unittest
 	assert(execute(["chmod", "+x", fakeBwrap]).status == 0);
 	assert(execute(["chmod", "+x", fakeCodex]).status == 0);
 
-	auto oldHome = environment.get("HOME", "");
-	auto oldPath = environment.get("PATH", "");
-	auto oldUser = environment.get("USER", "");
-	bool hadUser = "USER" in environment;
-	scope (exit)
-	{
-		environment["HOME"] = oldHome;
-		environment["PATH"] = oldPath;
-		if (hadUser)
-			environment["USER"] = oldUser;
-		else
-			environment.remove("USER");
-	}
-	environment["HOME"] = hostHome;
-	environment["PATH"] = fakeBin ~ ":" ~ oldPath;
-	environment["USER"] = "root";
+	auto env = ScopedEnv([
+		"HOME": hostHome,
+		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
+		"USER": "root",
+	]);
 
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
@@ -1918,29 +1868,12 @@ unittest
 	write(buildPath(fakeBin, "bwrap"), "");
 	write(buildPath(profileRoot, "config.toml"), "provider = \"configured\"\n");
 
-	auto oldHome = environment.get("HOME", "");
-	auto oldPath = environment.get("PATH", "");
-	auto oldTmpDir = environment.get("TMPDIR", "");
-	auto oldUser = environment.get("USER", "");
-	bool hadTmpDir = "TMPDIR" in environment;
-	bool hadUser = "USER" in environment;
-	scope (exit)
-	{
-		environment["HOME"] = oldHome;
-		environment["PATH"] = oldPath;
-		if (hadTmpDir)
-			environment["TMPDIR"] = oldTmpDir;
-		else
-			environment.remove("TMPDIR");
-		if (hadUser)
-			environment["USER"] = oldUser;
-		else
-			environment.remove("USER");
-	}
-	environment["HOME"] = hostHome;
-	environment["PATH"] = fakeBin ~ ":" ~ oldPath;
-	environment["TMPDIR"] = prefixTempDir;
-	environment["USER"] = "root";
+	auto env = ScopedEnv([
+		"HOME": hostHome,
+		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
+		"TMPDIR": prefixTempDir,
+		"USER": "root",
+	]);
 
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
@@ -6505,15 +6438,7 @@ version (unittest) private void testQueuedFailureDuringLogin(string loginResult)
 	auto startup = TestCodexStartup.create();
 	AppServerProcess.spawnForTest = &startup.spawn;
 	scope (exit) AppServerProcess.spawnForTest = null;
-	auto previousKey = environment.get("CODEX_API_KEY", null);
-	environment["CODEX_API_KEY"] = "test-startup-key";
-	scope (exit)
-	{
-		if (previousKey is null)
-			environment.remove("CODEX_API_KEY");
-		else
-			environment["CODEX_API_KEY"] = previousKey;
-	}
+	auto env = ScopedEnv(["CODEX_API_KEY": "test-startup-key"]);
 
 	startup.read("initializing", startup.workingExecutable).ignoreResult();
 	auto initialize = startup.connection.takeRequest("initialize");
@@ -6558,15 +6483,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 	import std.process : environment;
 
-	auto previousKey = environment.get("CODEX_API_KEY", null);
-	environment["CODEX_API_KEY"] = "test-startup-key";
-	scope (exit)
-	{
-		if (previousKey is null)
-			environment.remove("CODEX_API_KEY");
-		else
-			environment["CODEX_API_KEY"] = previousKey;
-	}
+	auto env = ScopedEnv(["CODEX_API_KEY": "test-startup-key"]);
 
 	foreach (phase; ["initialize", "login notification", "confirmed exit"])
 	{
@@ -7040,15 +6957,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 	import std.process : environment;
 
-	auto previousKey = environment.get("CODEX_API_KEY", null);
-	environment["CODEX_API_KEY"] = "test-startup-key";
-	scope (exit)
-	{
-		if (previousKey is null)
-			environment.remove("CODEX_API_KEY");
-		else
-			environment["CODEX_API_KEY"] = previousKey;
-	}
+	auto env = ScopedEnv(["CODEX_API_KEY": "test-startup-key"]);
 
 	foreach (method; ["initialize", "account/login/start"])
 	{

@@ -22,7 +22,7 @@ import cydo.agent.contract : Agent, FileRevertPreview,
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.domain.storage.persistence : Persistence, createForkTask, logDraftWrite;
+import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, ErrorMessage,
 	TaskEnvelope, parseTaskEnvelope, ProcessState, TaskCreatedMessage, TaskData, TaskProcessQueue,
@@ -2092,7 +2092,7 @@ unittest
 		~ `{"type":"assistant","uuid":"reply-record","parentUuid":"prompt","sessionId":"adopted-session","message":{"id":"reply","role":"assistant","content":[{"type":"text","text":"hello back"}]}}` ~ "\n";
 	write(sourcePath, history);
 
-	auto persistence = Persistence(":memory:", false);
+	auto persistence = Persistence(":memory:", Durability.fast);
 	auto tid = persistence.createTask("", root);
 	persistence.setAgentSessionId(tid, "adopted-session");
 	persistence.setTitle(tid, "Adopted conversation");
@@ -2658,7 +2658,7 @@ unittest
 	assert(granted);
 
 	// A read-only fork neither owns the old exit nor cancels a pending send.
-	auto forkDatabase = Persistence(":memory:", false);
+	auto forkDatabase = Persistence(":memory:", Durability.fast);
 	auto persistedSourceTid = forkDatabase.createTask(task.workspace, task.projectPath, task.agentName);
 	forkDatabase.db.stmt!"UPDATE tasks SET tid = ? WHERE tid = ?".exec(tid, persistedSourceTid);
 	task.description = "source conversation";
@@ -2888,7 +2888,7 @@ unittest
 		mkdir(root);
 		scope (exit) rmdirRecurse(root);
 
-		auto db = Persistence(buildPath(root, "tasks.sqlite"), false);
+		auto db = Persistence(buildPath(root, "tasks.sqlite"), Durability.fast);
 		auto tid = db.createTask("local", root, "claude");
 		auto task = TaskData(tid, "local", root);
 		task.taskType = "runner";
@@ -3432,7 +3432,7 @@ unittest
 		auto expectedPrefix = tornCapture ? currentPrefix : retained;
 		write(path, current);
 
-		auto persistence = Persistence(":memory:", false);
+		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("", dir);
 		TaskData[int] tasks;
 		auto source = TaskData(tid, "local", dir);
@@ -3516,7 +3516,7 @@ unittest
 		// match cannot supply the undo target.
 		auto capture = inactiveFirst ? rootPrompt ~ earlyAbandoned : content;
 
-		auto persistence = Persistence(":memory:", false);
+		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("", dir);
 		auto task = TaskData(tid, "local", dir);
 		task.agentName = "claude";

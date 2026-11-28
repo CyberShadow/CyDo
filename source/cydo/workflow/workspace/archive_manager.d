@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.archive_manager;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
+
 import std.conv : to;
 import std.file : exists, isDir;
 import std.format : format;
@@ -455,7 +457,7 @@ unittest
 
 version(unittest)
 {
-	string setupArchiveManagerTestRepo(string name)
+	string setupArchiveManagerTestRepo(scope ref const(ScopedEnv) gitEnv, string name)
 	{
 		import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 		import std.path : buildPath;
@@ -465,12 +467,11 @@ version(unittest)
 		if (exists(repoDir))
 			rmdirRecurse(repoDir);
 		mkdirRecurse(repoDir);
-		execute(["git", "-C", repoDir, "init", "-q"]);
-		execute(["git", "-C", repoDir, "config", "user.email", "test@test"]);
-		execute(["git", "-C", repoDir, "config", "user.name", "Test"]);
+		initTestRepo(gitEnv, repoDir);
+
 		write(buildPath(repoDir, "README.md"), "initial\n");
-		execute(["git", "-C", repoDir, "add", "."]);
-		execute(["git", "-C", repoDir, "commit", "-qm", "init"]);
+		checkedTestGit(["-C", repoDir, "add", "."]);
+		checkedTestGit(["-C", repoDir, "commit", "-qm", "init"]);
 		return repoDir;
 	}
 
@@ -607,13 +608,15 @@ unittest
 	import std.path : buildPath;
 	import ae.utils.promise : reject, resolve;
 
+	auto gitEnv = testGitEnvironment();
+
 	ArchiveTaskSnapshot[int] tasks;
 	string taskDir;
 	bool[] persistedStates;
 	int[] broadcasts;
 	string[] errors;
 
-	auto repoDir = setupArchiveManagerTestRepo("cydo-archive-manager-rollback-worktree-failure");
+	auto repoDir = setupArchiveManagerTestRepo(gitEnv, "cydo-archive-manager-rollback-worktree-failure");
 	scope(exit)
 	{
 		if (exists(repoDir))
@@ -695,10 +698,12 @@ unittest
 	import std.process : execute;
 	import ae.utils.promise : resolve;
 
+	auto gitEnv = testGitEnvironment();
+
 	ArchiveTaskSnapshot[int] tasks;
 	string[int] taskDirs;
 
-	auto repoDir = setupArchiveManagerTestRepo("cydo-archive-manager-precomputed-worktree-ops");
+	auto repoDir = setupArchiveManagerTestRepo(gitEnv, "cydo-archive-manager-precomputed-worktree-ops");
 	scope(exit)
 	{
 		if (exists(repoDir))
@@ -715,8 +720,7 @@ unittest
 	taskDirs[1] = buildPath(scratchDir, "task-1");
 	mkdirRecurse(taskDirs[1]);
 	auto worktreePath = worktreePathForTaskDir(taskDirs[1]);
-	auto addResult = execute(["git", "-C", repoDir, "worktree", "add", "--detach", worktreePath]);
-	assert(addResult.status == 0, "worktree add failed: " ~ addResult.output);
+	checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", worktreePath]);
 
 	auto host = ArchiveManagerHost(
 		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {

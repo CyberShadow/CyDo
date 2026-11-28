@@ -1,5 +1,7 @@
 module cydo.agent.drivers.copilot;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
@@ -896,27 +898,6 @@ unittest
 		if (exists(root))
 			rmdirRecurse(root);
 
-	auto environmentKeys = ["HOME", "PATH", "COPILOT_HOME",
-		"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_MODEL",
-		"HTTPS_PROXY", "NODE_TLS_REJECT_UNAUTHORIZED"];
-	string[string] previousEnvironment;
-	bool[string] hadEnvironment;
-	foreach (key; environmentKeys)
-	{
-		hadEnvironment[key] = key in environment;
-		previousEnvironment[key] = environment.get(key, "");
-	}
-	scope (exit)
-	{
-		foreach (key; environmentKeys)
-		{
-			if (hadEnvironment[key])
-				environment[key] = previousEnvironment[key];
-			else
-				environment.remove(key);
-		}
-	}
-
 	auto home = buildPath(root, "home");
 	auto copilotHome = buildPath(home, "configured-copilot-home");
 	auto executableDir = buildPath(root, "bin");
@@ -925,15 +906,17 @@ unittest
 	mkdirRecurse(executableDir);
 	write(executable, "#!/bin/sh\nexit 0\n");
 	execute(["chmod", "+x", executable]);
-	environment["HOME"] = home;
-	environment["COPILOT_HOME"] = copilotHome;
-	environment["COPILOT_GITHUB_TOKEN"] = "test-copilot-token";
-	environment["GH_TOKEN"] = "test-gh-token";
-	environment["GITHUB_TOKEN"] = "test-github-token";
-	environment["COPILOT_MODEL"] = "test-copilot-model";
-	environment["HTTPS_PROXY"] = "http://copilot.test.invalid:8080";
-	environment["NODE_TLS_REJECT_UNAUTHORIZED"] = "0";
-	environment["PATH"] = executableDir;
+	auto scopedEnvironment = ScopedEnv([
+		"HOME": home,
+		"COPILOT_HOME": copilotHome,
+		"COPILOT_GITHUB_TOKEN": "test-copilot-token",
+		"GH_TOKEN": "test-gh-token",
+		"GITHUB_TOKEN": "test-github-token",
+		"COPILOT_MODEL": "test-copilot-model",
+		"HTTPS_PROXY": "http://copilot.test.invalid:8080",
+		"NODE_TLS_REJECT_UNAUTHORIZED": "0",
+		"PATH": executableDir,
+	]);
 
 	auto agent = new CopilotAgent;
 	auto cydoDir = cydoBinaryDir();

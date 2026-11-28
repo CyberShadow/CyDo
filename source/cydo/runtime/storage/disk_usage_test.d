@@ -1,5 +1,7 @@
 module cydo.runtime.storage.disk_usage_test;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, checkedTestGit, testGitEnvironment;
+
 version (unittest)
 {
     import cydo.runtime.storage.disk_usage;
@@ -296,12 +298,11 @@ unittest
 
 unittest
 {
-    import core.stdc.errno : EACCES;
     import core.sys.posix.sys.stat : chmod;
-    import core.sys.posix.unistd : geteuid;
-    import std.file : FileException;
+
     import std.string : toStringz;
 
+    requireUnprivilegedTestRunner();
     DiskFixture fixture = DiskFixture("shared-tmp-blocked");
     auto task = buildPath(fixture.root, "task");
     auto temporary = buildPath(fixture.root, "tmp");
@@ -319,12 +320,7 @@ unittest
         sharedTmpDir: sharedTmp, sharedBaseline: baseline);
     assert(chmod(blocked.toStringz, 0) == 0);
     scope (exit) assert(chmod(blocked.toStringz, 448) == 0);
-    auto result = geteuid() == 0
-        ? measureDiskUsage(input, (string dir) {
-            if (dir == blocked) throw new FileException(dir, EACCES);
-            return listDirectory(dir);
-        })
-        : measureDiskUsage(input);
+    auto result = measureDiskUsage(input);
     assert(result.sharedTemporaryBytes == 3);
     assert(result.unmeasured.length == 1);
     assert(result.unmeasured[0].category == DiskCategory.sharedTemporary);
@@ -369,22 +365,22 @@ unittest
     import std.file : getSize, remove, symlink;
     import std.string : strip;
 
+    auto gitEnv = testGitEnvironment();
+
     DiskFixture fixture = DiskFixture("git-base");
     auto task = buildPath(fixture.root, "task");
     auto repo = buildPath(task, "repo");
     auto temporary = buildPath(fixture.root, "tmp");
     mkdirRecurse(repo);
     mkdirRecurse(temporary);
-    assert(execute(["git", "init", "-q", "--separate-git-dir",
-        buildPath(fixture.root, "git-metadata"), repo]).status == 0);
+    initTestRepo(gitEnv, repo, ["--separate-git-dir", buildPath(fixture.root, "git-metadata")]);
     write(buildPath(repo, "same"), "abc");
     write(buildPath(repo, "grow"), "abc");
     write(buildPath(repo, "delete"), "abcdef");
     symlink("same", buildPath(repo, "link"));
-    assert(execute(["git", "-C", repo, "add", "."]).status == 0);
-    assert(execute(["git", "-C", repo, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "base"]).status == 0);
-    auto base = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
+    checkedTestGit(["-C", repo, "add", "."]);
+    checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
     auto input = DiskScanInput(task, temporary, repo, base,
         buildPath(fixture.root, "git-metadata"));
     auto pointerBytes = cast(long) getSize(buildPath(repo, ".git"));
@@ -408,16 +404,15 @@ unittest
     // An untracked five-byte file counts fully.
     write(buildPath(repo, "new"), "12345");
     assert(measureDiskUsage(input).taskBytes == pointerBytes + 3);
-    assert(execute(["git", "-C", repo, "add", "."]).status == 0);
-    assert(execute(["git", "-C", repo, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "child"]).status == 0);
+    checkedTestGit(["-C", repo, "add", "."]);
+    checkedTestGit(["-C", repo, "commit", "-qm", "child"]);
     // Moving child HEAD does not replace the supplied fork-base SHA.
     auto afterCommit = measureDiskUsage(input);
     assert(afterCommit.taskBytes == pointerBytes + 3);
     assert(afterCommit.symlinks.length == 1);
     assert(afterCommit.symlinks[0].rawTarget == "same");
     // Supplying child HEAD explicitly makes the edited tree the baseline.
-    input.forkBaseSha = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
+    input.forkBaseSha = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
     assert(measureDiskUsage(input).taskBytes == pointerBytes);
 }
 
@@ -622,6 +617,8 @@ unittest
     import std.process : execute;
     import std.string : strip;
 
+    auto gitEnv = testGitEnvironment();
+
     DiskFixture fixture = DiskFixture("linked-worktree");
     auto repo = buildPath(fixture.root, "project");
     auto task = buildPath(fixture.root, "task");
@@ -630,14 +627,13 @@ unittest
     mkdirRecurse(repo);
     mkdirRecurse(task);
     mkdirRecurse(temporary);
-    assert(execute(["git", "-C", repo, "init", "-q"]).status == 0);
+    initTestRepo(gitEnv, repo);
     write(buildPath(repo, "one"), "abc");
     write(buildPath(repo, "two"), "12345");
-    assert(execute(["git", "-C", repo, "add", "."]).status == 0);
-    assert(execute(["git", "-C", repo, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "base"]).status == 0);
-    auto base = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
-    assert(execute(["git", "-C", repo, "worktree", "add", "-q", fork, "HEAD"]).status == 0);
+    checkedTestGit(["-C", repo, "add", "."]);
+    checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
+    checkedTestGit(["-C", repo, "worktree", "add", "-q", fork, "HEAD"]);
     write(buildPath(repo, "large-untracked"), new char[1_000_000]);
     auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
     assert(result.taskBytes == getSize(buildPath(fork, ".git")));
@@ -686,19 +682,19 @@ unittest
     import std.process : execute;
     import std.string : strip;
 
+    auto gitEnv = testGitEnvironment();
+
     DiskFixture fixture = DiskFixture("vanished");
     auto task = buildPath(fixture.root, "task");
     auto fork = buildPath(task, "fork");
     auto temporary = buildPath(fixture.root, "tmp");
     mkdirRecurse(fork);
     mkdirRecurse(temporary);
-    assert(execute(["git", "init", "-q", "--separate-git-dir",
-        buildPath(fixture.root, "git-metadata"), fork]).status == 0);
+    initTestRepo(gitEnv, fork, ["--separate-git-dir", buildPath(fixture.root, "git-metadata")]);
     write(buildPath(fork, "vanished"), "12345");
-    assert(execute(["git", "-C", fork, "add", "."]).status == 0);
-    assert(execute(["git", "-C", fork, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "base"]).status == 0);
-    auto base = execute(["git", "-C", fork, "rev-parse", "HEAD"]).output.strip;
+    checkedTestGit(["-C", fork, "add", "."]);
+    checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
     remove(buildPath(fork, "vanished"));
     write(buildPath(fork, "real"), "abc");
     string[] delegate(string) list = (string dir) {
@@ -715,12 +711,11 @@ unittest
 // A blocked subtree is reported without losing the bytes from readable siblings.
 unittest
 {
-    import core.stdc.errno : EACCES;
     import core.sys.posix.sys.stat : chmod;
-    import core.sys.posix.unistd : geteuid;
-    import std.file : FileException;
+
     import std.string : toStringz;
 
+    requireUnprivilegedTestRunner();
     DiskFixture fixture = DiskFixture("unreadable-subtree");
     auto task = buildPath(fixture.root, "task");
     auto blocked = buildPath(task, "nested", "blocked");
@@ -740,14 +735,6 @@ unittest
         assert(result.unmeasured[0].error.length != 0);
     }
 
-    if (geteuid() == 0)
-    {
-        check(measureDiskUsage(input, (string dir) {
-            if (dir == blocked) throw new FileException(dir, EACCES);
-            return listDirectory(dir);
-        }));
-        return;
-    }
     foreach (mode; [0, 64, 256]) // 0000, 0100, 0400
     {
         assert(chmod(blocked.toStringz, mode) == 0);
@@ -759,13 +746,12 @@ unittest
 // An unreadable or unsearchable scan root still fails the scan.
 unittest
 {
-    import core.stdc.errno : EACCES;
     import core.sys.posix.sys.stat : chmod;
-    import core.sys.posix.unistd : geteuid;
+
     import std.exception : collectException;
-    import std.file : FileException;
     import std.string : toStringz;
 
+    requireUnprivilegedTestRunner();
     DiskFixture fixture = DiskFixture("unreadable-root");
     auto task = buildPath(fixture.root, "task");
     auto temporary = buildPath(fixture.root, "tmp");
@@ -775,15 +761,6 @@ unittest
     write(buildPath(temporary, "file"), "temporary bytes");
     auto input = DiskScanInput(task, temporary);
 
-    if (geteuid() == 0)
-    {
-        auto failure = collectException(measureDiskUsage(input, (string dir) {
-            if (dir == task) throw new FileException(dir, EACCES);
-            return listDirectory(dir);
-        }));
-        assert(failure && failure.msg.canFind(task));
-        return;
-    }
 
     foreach (path; [task, temporary])
         foreach (mode; [0, 256]) // 0000, 0400
@@ -803,6 +780,8 @@ unittest
     import std.process : execute;
     import std.string : strip;
 
+    auto gitEnv = testGitEnvironment();
+
     DiskFixture fixture = DiskFixture("unreadable-baseline");
     auto task = buildPath(fixture.root, "task");
     auto fork = buildPath(task, "fork");
@@ -811,14 +790,12 @@ unittest
     auto deleted = buildPath(fork, "foobar");
     mkdirRecurse(blocked);
     mkdirRecurse(temporary);
-    assert(execute(["git", "init", "-q", "--separate-git-dir",
-        buildPath(fixture.root, "git-metadata"), fork]).status == 0);
+    initTestRepo(gitEnv, fork, ["--separate-git-dir", buildPath(fixture.root, "git-metadata")]);
     write(buildPath(blocked, "tracked"), new ubyte[1000]);
     write(deleted, "12345");
-    assert(execute(["git", "-C", fork, "add", "."]).status == 0);
-    assert(execute(["git", "-C", fork, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "base"]).status == 0);
-    auto base = execute(["git", "-C", fork, "rev-parse", "HEAD"]).output.strip;
+    checkedTestGit(["-C", fork, "add", "."]);
+    checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
     auto input = DiskScanInput(task, temporary, fork, base,
         buildPath(fixture.root, "git-metadata"));
     auto readable = measureDiskUsage(input);
@@ -843,11 +820,13 @@ unittest
 unittest
 {
     import core.sys.posix.sys.stat : chmod;
-    import core.sys.posix.unistd : geteuid;
+
     import std.exception : assertThrown, collectException;
     import std.file : remove;
     import std.process : execute;
     import std.string : strip, toStringz;
+
+    auto gitEnv = testGitEnvironment();
 
     DiskFixture fixture = DiskFixture("blocked-fork-baseline");
     auto project = buildPath(fixture.root, "project");
@@ -857,14 +836,13 @@ unittest
     mkdirRecurse(project);
     mkdirRecurse(task);
     mkdirRecurse(temporary);
-    assert(execute(["git", "-C", project, "init", "-q"]).status == 0);
+    initTestRepo(gitEnv, project);
     write(buildPath(project, "tracked"), new ubyte[1000]);
     write(buildPath(project, "deleted"), new ubyte[500]);
-    assert(execute(["git", "-C", project, "add", "."]).status == 0);
-    assert(execute(["git", "-C", project, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "base"]).status == 0);
-    auto base = execute(["git", "-C", project, "rev-parse", "HEAD"]).output.strip;
-    assert(execute(["git", "-C", project, "worktree", "add", "-q", "--detach", fork]).status == 0);
+    checkedTestGit(["-C", project, "add", "."]);
+    checkedTestGit(["-C", project, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", project, "rev-parse", "HEAD"]).strip;
+    checkedTestGit(["-C", project, "worktree", "add", "-q", "--detach", fork]);
     remove(buildPath(fork, "deleted"));
     write(buildPath(task, "sibling"), "12345");
 
@@ -882,7 +860,7 @@ unittest
 
     auto readable = measureDiskUsage(input);
     assert(readable.unmeasured.length == 0);
-    if (geteuid() == 0) return;
+    requireUnprivilegedTestRunner();
     foreach (mode; [0, 256]) // 0000, 0400
     {
         assert(chmod(fork.toStringz, mode) == 0);
@@ -911,11 +889,13 @@ unittest
 unittest
 {
     import core.sys.posix.sys.stat : chmod;
-    import core.sys.posix.unistd : geteuid;
+
     import std.process : execute;
     import std.string : strip, toStringz;
 
-    if (geteuid() == 0) return;
+    auto gitEnv = testGitEnvironment();
+
+    requireUnprivilegedTestRunner();
     DiskFixture fixture = DiskFixture("blocked-worktree-metadata");
     auto task = buildPath(fixture.root, "task");
     auto primary = buildPath(task, "primary");
@@ -923,13 +903,12 @@ unittest
     auto temporary = buildPath(fixture.root, "tmp");
     mkdirRecurse(primary);
     mkdirRecurse(temporary);
-    assert(execute(["git", "-C", primary, "init", "-q"]).status == 0);
+    initTestRepo(gitEnv, primary);
     write(buildPath(primary, "tracked"), "base");
-    assert(execute(["git", "-C", primary, "add", "."]).status == 0);
-    assert(execute(["git", "-C", primary, "-c", "user.name=CyDo",
-        "-c", "user.email=cydo@example.test", "commit", "-qm", "base"]).status == 0);
-    auto base = execute(["git", "-C", primary, "rev-parse", "HEAD"]).output.strip;
-    assert(execute(["git", "-C", primary, "worktree", "add", "-q", "--detach", fork]).status == 0);
+    checkedTestGit(["-C", primary, "add", "."]);
+    checkedTestGit(["-C", primary, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", primary, "rev-parse", "HEAD"]).strip;
+    checkedTestGit(["-C", primary, "worktree", "add", "-q", "--detach", fork]);
     write(buildPath(temporary, "sibling"), "abc");
 
     auto metadata = buildPath(primary, ".git", "worktrees", "fork");

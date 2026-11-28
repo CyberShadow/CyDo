@@ -1,5 +1,7 @@
 module cydo.runtime.launch.sandbox_paths;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.algorithm : canFind, endsWith, sort, splitter, startsWith;
 import std.exception : enforce;
 import std.format : format;
@@ -607,9 +609,7 @@ version (unittest)
 
 	unittest
 	{
-		auto oldHome = environment.get("HOME", "");
-		scope (exit) environment["HOME"] = oldHome;
-		environment["HOME"] = "/tmp/cydo-sandbox-paths-home";
+		auto env = ScopedEnv(["HOME": "/tmp/cydo-sandbox-paths-home"]);
 
 		auto origin = testOrigin(SandboxPathOriginKind.builtinDefault,
 			"normalization-scope", "normalization-detail");
@@ -647,9 +647,7 @@ version (unittest)
 
 	unittest
 	{
-		auto oldHome = environment.get("HOME", "");
-		scope (exit) environment["HOME"] = oldHome;
-		environment["HOME"] = "/tmp/cydo-config-layer-home";
+		auto env = ScopedEnv(["HOME": "/tmp/cydo-config-layer-home"]);
 
 		auto global = testOrigin(SandboxPathOriginKind.globalConfig,
 			"global-layer", "global-detail");

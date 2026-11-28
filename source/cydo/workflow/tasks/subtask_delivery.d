@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.subtask_delivery;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment;
+
 import std.array : join;
 import std.conv : to;
 import std.exception : enforce;
@@ -235,7 +237,9 @@ unittest
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : execute;
-	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.storage.persistence : Durability, Persistence;
+
+	auto gitEnv = testGitEnvironment();
 
 	auto repo = buildPath(tempDir(), "cydo-subtask-delivery-commit-range");
 	if (exists(repo))
@@ -243,26 +247,25 @@ unittest
 	mkdirRecurse(repo);
 	scope(exit) rmdirRecurse(repo);
 
-	execute(["git", "-C", repo, "init", "-q"]);
-	execute(["git", "-C", repo, "config", "user.email", "test@test"]);
-	execute(["git", "-C", repo, "config", "user.name", "Test"]);
+	initTestRepo(gitEnv, repo);
+
 	write(buildPath(repo, "work.txt"), "base\n");
-	execute(["git", "-C", repo, "add", "work.txt"]);
-	execute(["git", "-C", repo, "commit", "-qm", "base"]);
-	auto taskStartHead = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
+	checkedTestGit(["-C", repo, "add", "work.txt"]);
+	checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
+	auto taskStartHead = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 	auto dbPath = buildPath(tempDir(), "cydo-subtask-delivery-reload.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto persistence = Persistence(dbPath, false);
+	auto persistence = Persistence(dbPath, Durability.fast);
 	auto persistedTid = persistence.createTask();
 	persistence.setTaskStartHead(persistedTid, taskStartHead);
 	auto reloadedTaskStartHead = persistence.loadTasks()[0].taskStartHead;
 	write(buildPath(repo, "work.txt"), "first\n");
-	execute(["git", "-C", repo, "commit", "-am", "first", "-q"]);
-	auto firstCommit = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
+	checkedTestGit(["-C", repo, "commit", "-am", "first", "-q"]);
+	auto firstCommit = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 	write(buildPath(repo, "work.txt"), "second\n");
-	execute(["git", "-C", repo, "commit", "-am", "second", "-q"]);
-	auto secondCommit = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
+	checkedTestGit(["-C", repo, "commit", "-am", "second", "-q"]);
+	auto secondCommit = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 
 	TaskData[int] tasks;
 	tasks[2] = TaskData(2, "local", repo);
@@ -286,18 +289,15 @@ unittest
 	assert(result.commits == [secondCommit, firstCommit]);
 	assert(result.note == "Cherry-pick commits from the worktree: " ~ cherryPick ~ talkNote);
 
-	auto branch = execute(["git", "-C", repo, "branch", "cydo/2"]);
-	assert(branch.status == 0, branch.output);
+	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
 	result = delivery.buildTaskResult(2);
 	assert(result.commits == [secondCommit, firstCommit]);
 	assert(result.note == "The commits are on branch `cydo/2` in the worktree. To cherry-pick them: "
 		~ cherryPick ~ talkNote);
 
-	auto detach = execute(["git", "-C", repo, "switch", "--detach"]);
-	assert(detach.status == 0, detach.output);
-	auto commit = execute(["git", "-C", repo, "commit", "--allow-empty", "-qm", "detached work"]);
-	assert(commit.status == 0, commit.output);
-	auto detachedCommit = execute(["git", "-C", repo, "rev-parse", "HEAD"]).output.strip;
+	checkedTestGit(["-C", repo, "switch", "--detach"]);
+	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "detached work"]);
+	auto detachedCommit = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 
 	result = delivery.buildTaskResult(2);
 	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
@@ -310,17 +310,16 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto repo = buildPath(tempDir(), "cydo-subtask-delivery-report");
 	if (exists(repo))
 		rmdirRecurse(repo);
 	mkdirRecurse(repo);
 	scope(exit) rmdirRecurse(repo);
 
-	auto init = execute(["git", "-C", repo, "init", "-q"]);
-	assert(init.status == 0, init.output);
-	auto commit = execute(["git", "-C", repo, "-c", "user.name=Test",
-		"-c", "user.email=test@test", "commit", "--allow-empty", "-qm", "base"]);
-	assert(commit.status == 0, commit.output);
+	initTestRepo(gitEnv, repo);
+	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "base"]);
 	auto output = buildPath(repo, "report.md");
 	write(output, "findings");
 
@@ -338,8 +337,7 @@ unittest
 	auto talkNote = " Use mcp__cydo__Ask(question, 2) to ask follow-up questions.";
 	assert(delivery.buildTaskResult(2).note == note ~ "." ~ talkNote);
 
-	auto branch = execute(["git", "-C", repo, "branch", "cydo/2"]);
-	assert(branch.status == 0, branch.output);
+	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
 	assert(delivery.buildTaskResult(2).note == note ~ "; its work is on branch `cydo/2`." ~ talkNote);
 }
 
@@ -349,13 +347,14 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto repo = buildPath(tempDir(), "cydo-legacy-subtask");
 	if (exists(repo))
 		rmdirRecurse(repo);
 	mkdirRecurse(repo);
 	scope(exit) rmdirRecurse(repo);
-	auto init = execute(["git", "-C", repo, "init", "-q"]);
-	assert(init.status == 0, init.output);
+	initTestRepo(gitEnv, repo);
 
 	auto output = buildPath(repo, "output.md");
 	write(output, "legacy output");

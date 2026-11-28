@@ -1,5 +1,7 @@
 module cydo.server.app;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit;
+
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
 
@@ -102,7 +104,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
-import cydo.domain.storage.persistence : LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
+import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
@@ -421,7 +423,7 @@ class App
 			}, () => MonoTime.currTime);
 	}
 
-	void start()
+	void start(Durability durability)
 	{
 		// Consume server-only settings before anything can spawn a child.
 		auto serverEnv = consumeServerEnvironment();
@@ -501,7 +503,7 @@ class App
 		}
 		taskTypeCatalog.reloadGlobal();
 		{
-			persistence = openDatabase();
+			persistence = openDatabase(durability);
 			taskLifecycle = TaskLifecycle(
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 				persistStatus: &persistence.setLifecycleStatus,
@@ -6898,7 +6900,7 @@ version (unittest) private final class GatedSubmissionFixture
 		converter = new GatedFakeConverter;
 		app.heicConverter = converter;
 		app.submissionIntake = new SubmissionIntake(converter);
-		app.persistence = Persistence(dbPath, false);
+		app.persistence = Persistence(dbPath, Durability.fast);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
 		app.tasks[tid].taskType = "test";
@@ -6920,7 +6922,7 @@ version (unittest) private final class GatedSubmissionFixture
 		scope (exit) rmdirRecurse(defs);
 		auto definitions = buildPath(defs, "task-types.yaml");
 		write(definitions, "task_types: {}\n");
-		auto bundled = environment.get("CYDO_TEST_DEFS", "defs");
+		auto bundled = repositoryTestPath("defs");
 		app.taskTypeCatalog = new TaskTypeCatalog(bundled, definitions, (string name) => true);
 		app.taskTypeCatalog.reloadGlobal();
 		socket = new SubmissionCaptureWebSocket((string payload) {
@@ -7706,7 +7708,7 @@ unittest
 	import std.conv : to;
 
 	auto app = new App;
-	app.persistence = Persistence(":memory:", false);
+	app.persistence = Persistence(":memory:", Durability.fast);
 	auto asker = app.persistence.createTask();
 	auto target = app.persistence.createTask();
 	app.tasks[asker] = TaskData(asker, "local", "/tmp/cydo-app-delete-ask");
@@ -7760,7 +7762,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 	this(bool hasSibling)
 	{
 		app = new App;
-		app.persistence = Persistence(":memory:", false);
+		app.persistence = Persistence(":memory:", Durability.fast);
 		parent = app.persistence.createTask();
 		deleted = app.persistence.createTask();
 		app.tasks[parent] = TaskData(parent, "local", "/tmp/cydo-app-delete-batch");
@@ -7893,7 +7895,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 		app.tasks[f.parent].processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
 		app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
 		app.config.workspaces = [WorkspaceConfig(name: "local")];
-		auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+		auto defs = repositoryTestPath("defs");
 		app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
 			(string name) => true);
 		app.taskTypeCatalog.reloadGlobal();
@@ -7979,7 +7981,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	auto app = new App();
-	app.persistence = Persistence(dbPath, false);
+	app.persistence = Persistence(dbPath, Durability.fast);
 	auto tid = app.persistence.createTask();
 	app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
 	app.tasks[tid].agentName = "test";
@@ -9065,33 +9067,25 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto root = buildPath(tempDir(), "cydo-app-create-submission-acceptance");
 	if (exists(root))
 		rmdirRecurse(root);
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope(exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(root, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto projectPath = buildPath(root, "project");
 	mkdirRecurse(projectPath);
-	execute(["git", "-C", projectPath, "init", "-q"]);
-	execute(["git", "-C", projectPath, "config", "user.email", "test@test"]);
-	execute(["git", "-C", projectPath, "config", "user.name", "Test"]);
+	initTestRepo(gitEnv, projectPath);
+
 	write(buildPath(projectPath, "README.md"), "initial\n");
-	execute(["git", "-C", projectPath, "add", "."]);
-	execute(["git", "-C", projectPath, "commit", "-qm", "init"]);
+	checkedTestGit(["-C", projectPath, "add", "."]);
+	checkedTestGit(["-C", projectPath, "commit", "-qm", "init"]);
 
 	auto defs = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defs, "prompts"));
@@ -10846,8 +10840,7 @@ unittest
 	// An unborn repository cannot supply the HEAD required by git worktree add.
 	auto unbornProject = buildPath(root, "unborn");
 	mkdirRecurse(unbornProject);
-	auto gitInit = execute(["git", "-C", unbornProject, "init", "-q"]);
-	assert(gitInit.status == 0, gitInit.output);
+	initTestRepo(gitEnv, unbornProject);
 
 	{
 		import std.exception : collectException;
@@ -11145,6 +11138,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
 		|| crashAfterPresentation || copilotAsk;
 
+	auto gitEnv = testGitEnvironment();
 	auto root = buildPath(tempDir(), "cydo-app-codex-initial-submission-exit");
 	if (exists(root))
 		rmdirRecurse(root);
@@ -13915,23 +13909,14 @@ unittest
 		rmdirRecurse(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(root, "home");
 	if (!exists(home))
 		mkdirRecurse(home);
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
-	auto bundled = environment.get("CYDO_TEST_DEFS", "defs");
+	auto bundled = repositoryTestPath("defs");
 	assert(exists(buildPath(bundled, "gates", "missing_outputs.md")),
-		"bundled missing-output template is required; set CYDO_TEST_DEFS");
+		"bundled missing-output template is required");
 	auto app = new App();
 	app.taskTypeCatalog = new TaskTypeCatalog(bundled,
 		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
@@ -13983,17 +13968,10 @@ unittest
 	auto root = buildPath(tempDir(), "cydo-app-disk-cleanup-template");
 	if (exists(root)) rmdirRecurse(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome) environment["HOME"] = oldHome;
-		else environment.remove("HOME");
-	}
 	auto home = buildPath(root, "home");
 	mkdirRecurse(home);
-	environment["HOME"] = home;
-	auto bundled = environment.get("CYDO_TEST_DEFS", "defs");
+	auto env = ScopedEnv(["HOME": home]);
+	auto bundled = repositoryTestPath("defs");
 	assert(exists(buildPath(bundled, "gates", "disk_cleanup.md")));
 	auto app = new App();
 	app.taskTypeCatalog = new TaskTypeCatalog(bundled,
@@ -14135,20 +14113,15 @@ unittest // Config reload publishes agent changes only after validation.
 		~ "  other:\n    driver: claude\n";
 
 	auto root = buildPath(tempDir(), "cydo-app-rejected-config-reload");
-	auto oldHome = environment.get("HOME", "");
 	bool hadHome = "HOME" in environment;
 	scope (exit)
 	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
 		rmdirRecurse(root);
 	}
 
 	auto home = buildPath(root, "home");
 	mkdirRecurse(buildPath(home, ".config", "cydo"));
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 	auto configFile = configPath();
 	write(configFile, original);
 
@@ -14223,9 +14196,7 @@ unittest // Config reload publishes agent changes only after validation.
 		write(systemctl, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \""
 			~ marker ~ "\"\n");
 		setAttributes(systemctl, octal!700);
-		auto oldPath = environment["PATH"];
-		environment["PATH"] = bin ~ ":" ~ oldPath;
-		scope (exit) environment["PATH"] = oldPath;
+		auto pathEnv = ScopedEnv(["PATH": bin ~ ":" ~ environment.get("PATH", "")]);
 		assert(app.tryApplyRuntimeConfig());
 		assert(!exists(marker));
 	}
@@ -14239,7 +14210,7 @@ unittest // Config reload publishes agent changes only after validation.
 	assert(app.agent is app.agentsByName["other"]);
 
 	// Register a live socket before aging its session past the new lifetime.
-	auto persistence = Persistence(":memory:", false);
+	auto persistence = Persistence(":memory:", Durability.fast);
 	auto auth = new AuthGate(true, &persistence, Nullable!PasswordCredential.init,
 		lifetime: () => app.config.auth.lifetimeSeconds());
 	app.transport = new TransportAdapter(null, WebSocketCallbacks.init,
@@ -14266,15 +14237,13 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 
 	App app;
 	string root, project, overridePath, projectNoticeId;
-	private string oldHome;
-	private bool hadHome;
 
-	void setup(string name)
+	void setup(string fixtureRoot)
 	{
 		import std.algorithm : map;
 		import std.array : join;
 
-		root = buildPath(tempDir(), "cydo-app-task-type-" ~ name);
+		root = fixtureRoot;
 		project = buildPath(root, "project");
 		auto projectConfig = buildPath(project, ".cydo");
 		mkdirRecurse(projectConfig);
@@ -14283,9 +14252,6 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 		projectNoticeId = "task-types:" ~ (cast(const(ubyte)[]) project).map!(b => format!"%02x"(b)).join;
 		auto home = buildPath(root, "home");
 		mkdirRecurse(buildPath(home, ".config", "cydo"));
-		oldHome = environment.get("HOME", "");
-		hadHome = "HOME" in environment;
-		environment["HOME"] = home;
 
 		auto defs = buildPath(root, "defs");
 		mkdirRecurse(buildPath(defs, "prompts"));
@@ -14320,14 +14286,6 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 		assert(projectNoticeId !in app.activeNotices, "Repair should clear the notice via the watcher");
 	}
 
-	void cleanup()
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-		rmdirRecurse(root);
-	}
 
 	void assertLoadNotice(string id, string description, string impact, string path)
 	{
@@ -14356,9 +14314,11 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 
 unittest // A cold project publishes its load error and clears it after repair.
 {
+	auto root = buildPath(tempDir(), "cydo-app-task-type-cold");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
-	fixture.setup("cold");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	write(fixture.overridePath, fixture.invalidYaml);
 	fixture.app.configWatcher.start();
 	{
@@ -14377,9 +14337,11 @@ unittest // A cold project publishes its load error and clears it after repair.
 
 unittest // A failed warm reload reports that the previous project snapshot is kept.
 {
+	auto root = buildPath(tempDir(), "cydo-app-task-type-warm");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
-	fixture.setup("warm");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	fixture.app.configWatcher.start();
 	scope (exit) fixture.app.configWatcher.stop();
 	assert(fixture.app.taskTypeCatalog.getEntryPointsForProject(fixture.project).byName("start") !is null);
@@ -14396,9 +14358,11 @@ unittest // A rejected global edit raises a notice until the next accepted edit.
 {
 	import cydo.runtime.config.paths : userTaskTypesPath;
 
+	auto root = buildPath(tempDir(), "cydo-app-task-type-global");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
-	fixture.setup("global");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	auto path = userTaskTypesPath();
 	write(path, fixture.invalidYaml);
 	fixture.app.onUserTaskTypesChanged();
@@ -14413,12 +14377,14 @@ unittest // A rejected global edit raises a notice until the next accepted edit.
 
 unittest // A create-first load rejects until the watcher observes a repair.
 {
+	auto root = buildPath(tempDir(), "cydo-app-task-type-create-refusal");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
-	fixture.setup("create-refusal");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	write(fixture.overridePath, fixture.invalidYaml);
 	auto app = fixture.app;
-	app.persistence = Persistence(":memory:", false);
+	app.persistence = Persistence(":memory:", Durability.fast);
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init);
 
 	app.configWatcher.start();
@@ -14458,14 +14424,16 @@ unittest // A create-first load rejects until the watcher observes a repair.
 
 unittest // Sending the first message to a pending task requires a project snapshot.
 {
+	auto root = buildPath(tempDir(), "cydo-app-task-type-pending-refusal");
+	scope (exit) rmdirRecurse(root);
+	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
-	fixture.setup("pending-refusal");
-	scope (exit) fixture.cleanup();
+	fixture.setup(root);
 	write(fixture.overridePath, fixture.invalidYaml);
 	auto app = fixture.app;
 	app.configWatcher.start();
 	scope (exit) app.configWatcher.stop();
-	app.persistence = Persistence(":memory:", false);
+	app.persistence = Persistence(":memory:", Durability.fast);
 	auto tid = app.persistence.createTask("local", fixture.project, "claude", "start");
 	app.persistence.setTaskType(tid, "worker");
 	app.persistence.setDraft(tid, "Start work");
@@ -14527,6 +14495,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	import std.uuid : randomUUID;
 
 	enum tid = 41;
+	auto gitEnv = testGitEnvironment();
 	auto tmp = buildPath(tempDir(), "cydo-failed-launch-" ~ randomUUID().toString());
 	mkdirRecurse(tmp);
 	scope (exit) rmdirRecurse(tmp);
@@ -14534,15 +14503,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	auto projectPath = buildPath(tmp, "project");
 	mkdirRecurse(projectPath);
 
-	auto previousShell = environment.get("SHELL");
-	environment["SHELL"] = "/bin/sh";
-	scope (exit)
-	{
-		if (previousShell is null)
-			environment.remove("SHELL");
-		else
-			environment["SHELL"] = previousShell;
-	}
+	auto env = ScopedEnv(["SHELL": "/bin/sh"]);
 
 	auto app = new App();
 	auto sandbox = SandboxConfig(
@@ -14554,6 +14515,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tmp, sandbox: sandbox)];
 	AgentConfig codexConfig;
 	codexConfig.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
+	codexConfig.sandbox.env["HOME"] = tmp;
+	codexConfig.sandbox.env["CYDO_CODEX_BIN"] = buildPath(tmp, "codex");
 	codexConfig.sandbox.env["CODEX_HOME"] = buildPath(tmp, "codex-profile");
 	app.config.agents["codex"] = codexConfig;
 	app.taskTypeCatalog = new TaskTypeCatalog(buildPath(tmp, "defs"),
@@ -14625,6 +14588,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	auto tmp = buildPath("/tmp", "cydo-app-task-prompt-parity");
 	scope (exit)
 	{
@@ -14633,22 +14597,13 @@ unittest
 	}
 	writePromptParityFixture(tmp);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
 	mkdirRecurse(buildPath(home, ".claude"));
 	mkdirRecurse(buildPath(home, ".local", "share", "claude"));
 	mkdirRecurse(buildPath(home, ".copilot"));
 	write(buildPath(home, ".claude.json"), "{}\n");
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto workspaceRoot = buildPath(tmp, "workspace");
 	auto projectPath = buildPath(workspaceRoot, "project");
@@ -14665,16 +14620,22 @@ unittest
 	AgentConfig codexConfig;
 	codexConfig.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
 	codexConfig.sandbox = app.config.sandbox;
+	codexConfig.sandbox.env["HOME"] = tmp;
+	codexConfig.sandbox.env["CYDO_CODEX_BIN"] = buildPath(tmp, "codex");
 	codexConfig.sandbox.env["CODEX_HOME"] = buildPath(tmp, "codex-profile");
 	app.config.agents["codex"] = codexConfig;
 	AgentConfig claudeConfig;
 	claudeConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	claudeConfig.sandbox = app.config.sandbox;
+	claudeConfig.sandbox.env["HOME"] = tmp;
+	claudeConfig.sandbox.env["CYDO_CLAUDE_BIN"] = buildPath(tmp, "claude");
 	claudeConfig.sandbox.env["CLAUDE_CONFIG_DIR"] = buildPath(tmp, "claude-profile");
 	app.config.agents["claude"] = claudeConfig;
 	AgentConfig copilotConfig;
 	copilotConfig.driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
 	copilotConfig.sandbox = app.config.sandbox;
+	copilotConfig.sandbox.env["HOME"] = tmp;
+	copilotConfig.sandbox.env["CYDO_COPILOT_BIN"] = buildPath(tmp, "copilot");
 	copilotConfig.sandbox.env["COPILOT_HOME"] = buildPath(tmp, "copilot-profile");
 	app.config.agents["copilot"] = copilotConfig;
 	app.taskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
@@ -14745,7 +14706,7 @@ unittest
 			parent.knowledge_base = null;
 		}
 
-		auto store = Persistence(":memory:", false);
+		auto store = Persistence(":memory:", Durability.fast);
 		auto tid = store.createTask();
 		app.tasks[tid] = TaskData(tid, "local", projectPath);
 		scope (exit) app.tasks.remove(tid);
@@ -14952,6 +14913,7 @@ unittest
 		return yaml;
 	}
 
+	auto gitEnv = testGitEnvironment();
 	auto tmp = buildPath("/tmp", "cydo-app-mcp-tool-description-limit");
 	scope (exit)
 	{
@@ -14960,21 +14922,12 @@ unittest
 	}
 	writeToolDescriptionLimitFixture(tmp, buildTaskTypesYaml(220));
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
 	auto home = buildPath(tmp, "home");
 	mkdirRecurse(home);
 	mkdirRecurse(buildPath(home, ".claude"));
 	mkdirRecurse(buildPath(home, ".local", "share", "claude"));
 	write(buildPath(home, ".claude.json"), "{}\n");
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 
 	auto workspaceRoot = buildPath(tmp, "workspace");
 	auto projectPath = buildPath(workspaceRoot, "project");
@@ -15123,7 +15076,7 @@ unittest
 		if (exists(dbPath))
 			remove(dbPath);
 		auto app = new App();
-		app.persistence = Persistence(dbPath, false);
+		app.persistence = Persistence(dbPath, Durability.fast);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-exit-unavailable");
 		app.tasks[tid].taskType = "test";
@@ -15510,6 +15463,7 @@ unittest
 {
 	import cydo.protocol : SessionCompactedEvent;
 
+	auto gitEnv = testGitEnvironment();
 	auto root = buildPath(tempDir(), "cydo-app-compaction-reminder");
 	if (exists(root)) rmdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
@@ -15876,6 +15830,8 @@ version (unittest) private final class CodexOfferFixture
 		);
 		app.config.sandbox = sandbox;
 		app.config.agents["test"].sandbox = sandbox;
+		app.config.agents["test"].sandbox.env["HOME"] = root;
+		app.config.agents["test"].sandbox.env["CYDO_CODEX_BIN"] = buildPath(root, "codex");
 		app.config.agents["test"].sandbox.env["CODEX_HOME"] = profileRoot;
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: root, sandbox: sandbox)];
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
@@ -15912,7 +15868,7 @@ version (unittest) private final class CodexOfferFixture
 		if (restart)
 		{
 			app.tasks.remove(base.tid);
-			app.persistence = Persistence(dbPath, false);
+			app.persistence = Persistence(dbPath, Durability.fast);
 			app.loadPersistedTasks();
 			return;
 		}
@@ -16369,6 +16325,7 @@ unittest
 	import std.conv : to;
 	import std.json : parseJSON;
 
+	auto gitEnv = testGitEnvironment();
 	auto root = buildPath(tempDir(), "cydo-app-codex-offer-commands");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
@@ -16472,6 +16429,7 @@ unittest
 {
 	import std.exception : assertThrown;
 
+	auto gitEnv = testGitEnvironment();
 	auto root = buildPath(tempDir(), "cydo-app-codex-offer-selected-workspace");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
@@ -16480,7 +16438,7 @@ unittest
 	auto task = fixture.tid in app.tasks;
 	auto other = app.config.workspaces[0];
 	other.name = "other";
-	other.sandbox.env = ["CODEX_HOME": buildPath(root, "other-profile")];
+	other.sandbox.env["CODEX_HOME"] = buildPath(root, "other-profile");
 	app.config.workspaces = [other, app.config.workspaces[0]];
 	auto projects = app.discoveryService.workspacesInfo[0].projects;
 	app.discoveryService.workspacesInfo = [WorkspaceInfo("other", projects),
@@ -16507,6 +16465,7 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	auto root = buildPath(tempDir(), "cydo-app-codex-offer-promotion");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
@@ -18160,9 +18119,9 @@ unittest
 
 	auto project = buildPath(root, "project");
 	mkdirRecurse(project);
-	assert(execute(["git", "-C", project, "init", "-q"]).status == 0);
-	assert(execute(["git", "-C", project, "-c", "user.name=CyDo",
-		"-c", "user.email=cydo@example.org", "commit", "--allow-empty", "-qm", "init"]).status == 0);
+	auto gitEnv = testGitEnvironment();
+	initTestRepo(gitEnv, project);
+	checkedTestGit(["-C", project, "commit", "--allow-empty", "-qm", "init"]);
 
 	enum Sender { create, message, compaction }
 	void checkSender(string agentName, Sender sender, string role, string reason)
@@ -18272,7 +18231,7 @@ version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	app.taskSessionRunner = new GatedSubmissionRunner(null, app);
-	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
 		(string name) => true);
 	app.taskTypeCatalog.reloadGlobal();
@@ -19005,7 +18964,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto defs = repositoryTestPath("defs");
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
 		~ "  destination-mode:\n    model_class: model-b\n");
@@ -19048,7 +19007,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto defs = repositoryTestPath("defs");
 	auto definitions = buildPath(root, "task-types.yaml");
 	enum prefix = "task_types:\n  current-mode:\n    model_class: ";
 	write(definitions, prefix ~ "model-a\n");
@@ -19106,7 +19065,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto defs = repositoryTestPath("defs");
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
 		~ "  destination-mode:\n    model_class: alias-high\n");
@@ -19162,7 +19121,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto defs = repositoryTestPath("defs");
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  fallback-mode:\n    model_class: \"\"\n");
 	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
@@ -19597,15 +19556,7 @@ unittest
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new AgentChangeFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
-	auto oldProfile = environment.get("CLAUDE_CONFIG_DIR", null);
-	scope(exit)
-	{
-		if (oldProfile is null)
-			environment.remove("CLAUDE_CONFIG_DIR");
-		else
-			environment["CLAUDE_CONFIG_DIR"] = oldProfile;
-	}
-	environment["CLAUDE_CONFIG_DIR"] = fixture.profileRoot;
+	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": fixture.profileRoot]);
 	fixture.app.config.agents["claude"].sandbox.env = ["HOME": root];
 	fixture.app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	fixture.writeTranscript();

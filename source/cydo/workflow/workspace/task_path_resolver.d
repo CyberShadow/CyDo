@@ -136,6 +136,9 @@ version(unittest)
 
 unittest
 {
+	import cydo.foundation.testing : testGitEnvironment;
+
+	auto gitEnv = testGitEnvironment();
 	TaskData[int] tasks;
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => getTaskFromMap(&tasks, tid),

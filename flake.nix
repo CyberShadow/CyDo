@@ -125,16 +125,14 @@
         "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
       };
 
-      backendSrc = lib.fileset.toSource {
-        root = ./.;
-        fileset = lib.fileset.unions [
-          ./source
-          ./tests/data/colors.heic
-          ./dub.sdl
-          ./scripts/generate-version.sh
-          ./dub.selections.json
-        ];
-      };
+      backendFiles = lib.fileset.unions [
+        ./source
+        ./tests/data/colors.heic
+        ./dub.sdl
+        ./scripts/generate-version.sh
+        ./dub.selections.json
+      ];
+      backendSrc = lib.fileset.toSource { root = ./.; fileset = backendFiles; };
 
       frontendSrc = lib.fileset.toSource {
         root = ./web;
@@ -1524,11 +1522,15 @@ EOF
           in pkgs.buildDubPackage {
             pname = "cydo-unittests";
             inherit version;
-            src = backendSrc;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                backendFiles
+                ./defs
+                ./web/src/components/TaskTypeIcon.tsx
+              ];
+            };
             CYDO_SKIP_VERSION_GENERATION = "1";
-            preBuild = ''
-              ln -s ${./defs} defs
-            '';
 
             dubLock = ./dub-lock.json;
 
@@ -1544,18 +1546,7 @@ EOF
             CYDO_TEST_CLAUDE_BIN = "${pkgs.claude-code}/bin/claude";
             CYDO_TEST_NIX_BIN = "${nixForUnitTests}/bin/nix";
             CYDO_TEST_NIX_STORE_FIXTURE = "${pkgs.hello}";
-            # Unit tests read the shipped gate templates from this directory.
-            CYDO_TEST_DEFS = "${./defs}";
-
-            CYDO_TEST_PACKAGED_TASK_TYPES = "${./defs}/task-types.yaml";
-            CYDO_TEST_TASK_TYPE_ICON_SOURCE = "${./web/src/components/TaskTypeIcon.tsx}";
             CYDO_TEST_PWA_MANIFEST = "${./web/public/manifest.json}";
-
-            # Provide git identity so worktree unit tests can create commits.
-            GIT_AUTHOR_NAME = "CyDo Test";
-            GIT_AUTHOR_EMAIL = "test@example.com";
-            GIT_COMMITTER_NAME = "CyDo Test";
-            GIT_COMMITTER_EMAIL = "test@example.com";
 
             buildPhase = ''
               runHook preBuild

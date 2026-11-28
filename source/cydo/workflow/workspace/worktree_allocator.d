@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.worktree_allocator;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
+
 import std.file : exists, mkdirRecurse;
 import std.format : format;
 import std.logger : infof;
@@ -160,7 +162,7 @@ version(unittest)
 		}
 	}
 
-	private string setupWorktreeAllocatorTestRepo(string name)
+	private string setupWorktreeAllocatorTestRepo(scope ref const(ScopedEnv) gitEnv, string name)
 	{
 		import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 		import std.path : buildPath;
@@ -170,12 +172,11 @@ version(unittest)
 		if (exists(repoDir))
 			rmdirRecurse(repoDir);
 		mkdirRecurse(repoDir);
-		execute(["git", "-C", repoDir, "init", "-q"]);
-		execute(["git", "-C", repoDir, "config", "user.email", "test@test"]);
-		execute(["git", "-C", repoDir, "config", "user.name", "Test"]);
+		initTestRepo(gitEnv, repoDir);
+
 		write(buildPath(repoDir, "README.md"), "initial\n");
-		execute(["git", "-C", repoDir, "add", "."]);
-		execute(["git", "-C", repoDir, "commit", "-qm", "init"]);
+		checkedTestGit(["-C", repoDir, "add", "."]);
+		checkedTestGit(["-C", repoDir, "commit", "-qm", "init"]);
 		return repoDir;
 	}
 
@@ -186,7 +187,7 @@ version(unittest)
 	}
 }
 
-version (unittest) private void testRequiredRootWorktree(bool adopt)
+version (unittest) private void testRequiredRootWorktree(scope ref const(ScopedEnv) gitEnv, bool adopt)
 {
 	import std.file : exists, rmdirRecurse;
 	import std.process : execute;
@@ -197,7 +198,7 @@ version (unittest) private void testRequiredRootWorktree(bool adopt)
 	int[int] persisted;
 
 	auto name = adopt ? "cydo-worktree-allocator-adopt-root" : "cydo-worktree-allocator-create-root";
-	auto repoDir = setupWorktreeAllocatorTestRepo(name);
+	auto repoDir = setupWorktreeAllocatorTestRepo(gitEnv, name);
 	scope(exit)
 	{
 		if (exists(repoDir))
@@ -242,19 +243,22 @@ version (unittest) private void testRequiredRootWorktree(bool adopt)
 	assert(tasks[1].worktreeTid == 1);
 	assert(persisted[1] == 1);
 	assert(exists(worktree));
-	auto branch = execute(["git", "-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"]);
-	assert(branch.status == 0, branch.output);
-	assert(branch.output.strip == "cydo/1");
+	auto branch = checkedTestGit(["-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"]);
+	assert(branch.strip == "cydo/1");
 }
 
 unittest
 {
-	testRequiredRootWorktree(true);
+	auto gitEnv = testGitEnvironment();
+
+	testRequiredRootWorktree(gitEnv, true);
 }
 
 unittest
 {
-	testRequiredRootWorktree(false);
+	auto gitEnv = testGitEnvironment();
+
+	testRequiredRootWorktree(gitEnv, false);
 }
 
 unittest
@@ -262,7 +266,9 @@ unittest
 	import cydo.domain.task_types.definition : CreatableTaskDef;
 	import std.file : mkdir, rmdirRecurse;
 
-	auto repo = setupWorktreeAllocatorTestRepo("cydo-worktree-allocator-eligibility");
+	auto gitEnv = testGitEnvironment();
+
+	auto repo = setupWorktreeAllocatorTestRepo(gitEnv, "cydo-worktree-allocator-eligibility");
 	scope(exit) rmdirRecurse(repo);
 	auto nonGit = repo ~ "-non-git";
 	mkdir(nonGit);

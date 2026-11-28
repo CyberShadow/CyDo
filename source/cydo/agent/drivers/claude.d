@@ -1,5 +1,7 @@
 module cydo.agent.drivers.claude;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import core.time : seconds;
 
 import std.algorithm : startsWith;
@@ -1745,25 +1747,6 @@ unittest
 		if (exists(root))
 			rmdirRecurse(root);
 
-	auto environmentKeys = ["HOME", "PATH"];
-	string[string] previousEnvironment;
-	bool[string] hadEnvironment;
-	foreach (key; environmentKeys)
-	{
-		hadEnvironment[key] = key in environment;
-		previousEnvironment[key] = environment.get(key, "");
-	}
-	scope (exit)
-	{
-		foreach (key; environmentKeys)
-		{
-			if (hadEnvironment[key])
-				environment[key] = previousEnvironment[key];
-			else
-				environment.remove(key);
-		}
-	}
-
 	auto home = buildPath(root, "home");
 	auto profileRoot = buildPath(root, "configured-claude-profile");
 	auto executableDir = buildPath(root, "bin");
@@ -1772,8 +1755,10 @@ unittest
 	mkdirRecurse(executableDir);
 	write(executable, "#!/bin/sh\nexit 0\n");
 	execute(["chmod", "+x", executable]);
-	environment["HOME"] = home;
-	environment["PATH"] = executableDir;
+	auto scopedEnvironment = ScopedEnv([
+		"HOME": home,
+		"PATH": executableDir,
+	]);
 
 	auto agent = new ClaudeCodeAgent;
 	auto cydoDir = cydoBinaryDir();

@@ -1,5 +1,7 @@
 module cydo.runtime.config;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import configy.attributes : ConfigParser, Key, Optional, SetInfo;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
@@ -419,17 +421,11 @@ version (unittest)
 		import std.uuid : randomUUID;
 
 		auto root = buildPath(tempDir(), "cydo-config-load-" ~ randomUUID().toString());
-		auto oldHome = environment.get("HOME", "");
-		auto hadHome = "HOME" in environment;
-		environment["HOME"] = root;
+		auto env = ScopedEnv(["HOME": root]);
 		auto path = configPath();
 		mkdirRecurse(dirName(path));
 		scope (exit)
 		{
-			if (hadHome)
-				environment["HOME"] = oldHome;
-			else
-				environment.remove("HOME");
 			rmdirRecurse(root);
 		}
 		body(path);
@@ -720,17 +716,8 @@ version (unittest)
 		import cydo.runtime.config.paths : configDir, pathsConfigPath = configPath,
 			userTaskTypesPath, userDefsDir;
 
-		auto oldHome = environment.get("HOME", "");
-		auto hadHome = "HOME" in environment;
-		scope (exit)
-		{
-			if (hadHome)
-				environment["HOME"] = oldHome;
-			else
-				environment.remove("HOME");
-		}
 
-		environment["HOME"] = "/tmp/cydo-test-runtime-config-paths-home";
+		auto env = ScopedEnv(["HOME": "/tmp/cydo-test-runtime-config-paths-home"]);
 		auto expectedDir = buildPath(environment["HOME"], ".config", "cydo");
 		assert(configDir() == expectedDir);
 		assert(configPath() == buildPath(expectedDir, "config.yaml"));

@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.worktree;
 
+version (unittest) import cydo.foundation.testing : initTestRepo, testGitEnvironment, checkedTestGit, ScopedEnv;
+
 import std.algorithm : filter;
 import std.array : array, join;
 import std.file : exists, readText;
@@ -126,15 +128,16 @@ unittest
     // a non-git projectPath makes `git -C` exit 128; before the fix that
     // non-0/1 status was treated as a genuine git failure and threw. it must
     // resolve to Missing instead.
+    auto gitEnv = testGitEnvironment();
     assert(getArchiveRefState(dir, 1) == ArchiveRefState.Missing);
 
     // inside a real repo the genuine 0/1 path still holds: Missing until the
     // ref exists, Present once it does, and per-tid.
-    execute(["git", "-C", dir, "init", "-q"]);
+    initTestRepo(gitEnv, dir);
     assert(getArchiveRefState(dir, 1) == ArchiveRefState.Missing);
 
-    execute(["git", "-C", dir, "commit", "-q", "--allow-empty", "-m", "seed"]);
-    execute(["git", "-C", dir, "update-ref", "refs/cydo/worktree-archive/1", "HEAD"]);
+    checkedTestGit(["-C", dir, "commit", "-q", "--allow-empty", "-m", "seed"]);
+    checkedTestGit(["-C", dir, "update-ref", "refs/cydo/worktree-archive/1", "HEAD"]);
     assert(getArchiveRefState(dir, 1) == ArchiveRefState.Present);
     assert(getArchiveRefState(dir, 2) == ArchiveRefState.Missing);
 }
@@ -599,19 +602,8 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
 
 version(unittest)
 {
-    // Set git identity env vars so commit-tree works in the test sandbox
-    // where no global git config may be present.
-    shared static this()
-    {
-        import std.process : environment;
-        environment["GIT_AUTHOR_NAME"] = "CyDo Test";
-        environment["GIT_AUTHOR_EMAIL"] = "test@example.com";
-        environment["GIT_COMMITTER_NAME"] = "CyDo Test";
-        environment["GIT_COMMITTER_EMAIL"] = "test@example.com";
-    }
-
     /// Set up a fresh temp git repo with an initial commit.
-    string setupTestRepo(string name)
+    string setupTestRepo(scope ref const(ScopedEnv) gitEnv, string name)
     {
         import std.file : exists, mkdirRecurse, rmdirRecurse, write;
         import std.path : buildPath;
@@ -621,12 +613,11 @@ version(unittest)
         if (exists(repoDir))
             rmdirRecurse(repoDir);
         mkdirRecurse(repoDir);
-        execute(["git", "-C", repoDir, "init", "-q"]);
-        execute(["git", "-C", repoDir, "config", "user.email", "test@test"]);
-        execute(["git", "-C", repoDir, "config", "user.name", "Test"]);
+        initTestRepo(gitEnv, repoDir);
+
         write(buildPath(repoDir, "README.md"), "initial\n");
-        execute(["git", "-C", repoDir, "add", "."]);
-        execute(["git", "-C", repoDir, "commit", "-qm", "init"]);
+        checkedTestGit(["-C", repoDir, "add", "."]);
+        checkedTestGit(["-C", repoDir, "commit", "-qm", "init"]);
         return repoDir;
     }
 
@@ -634,9 +625,8 @@ version(unittest)
     {
         import std.string : stripRight;
 
-        auto result = execute(["git", "-C", repoDir] ~ args);
-        assert(result.status == 0, result.output);
-        return result.output.stripRight();
+        auto result = checkedTestGit(["-C", repoDir] ~ args);
+        return result.stripRight();
     }
 }
 
@@ -646,7 +636,9 @@ unittest
     import std.file : rmdirRecurse;
     import std.string : splitLines;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
 
@@ -657,9 +649,8 @@ unittest
     assert(testGit(repoDir, "rev-parse", "cydo/101") == testGit(repoDir, "rev-parse", "HEAD"));
     assert(!exists(buildPath(repoDir, "cydo-workspace-101")));
 
-    auto worktrees = execute(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-    assert(worktrees.status == 0, worktrees.output);
-    assert(worktrees.output.splitLines().canFind("worktree " ~ wtDir), worktrees.output);
+    auto worktrees = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
+    assert(worktrees.splitLines().canFind("worktree " ~ wtDir), worktrees);
 }
 
 unittest
@@ -668,7 +659,9 @@ unittest
     import std.file : mkdirRecurse, remove, rmdirRecurse, symlink;
     import std.path : isAbsolute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-relative-paths");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-relative-paths");
     scope(exit) rmdirRecurse(repoDir);
     auto taskDir = buildPath(repoDir, "tasks", "110");
     mkdirRecurse(taskDir);
@@ -677,14 +670,12 @@ unittest
     symlink(taskDir, taskLink);
     scope(exit) remove(taskLink);
     auto wtDir = buildPath(taskLink, "wt");
-    auto config = execute(["git", "-C", repoDir, "config", "worktree.useRelativePaths", "true"]);
-    assert(config.status == 0, config.output);
+    checkedTestGit(["-C", repoDir, "config", "worktree.useRelativePaths", "true"]);
 
     addWorktree(repoDir, 110, wtDir);
 
-    auto registration = execute(["git", "-C", wtDir, "rev-parse", "--absolute-git-dir"]);
-    assert(registration.status == 0, registration.output);
-    assert(baseName(registration.output.strip()) == "cydo-workspace-110", registration.output);
+    auto registration = checkedTestGit(["-C", wtDir, "rev-parse", "--absolute-git-dir"]);
+    assert(baseName(registration.strip()) == "cydo-workspace-110", registration);
     enum prefix = "gitdir: ";
     auto gitFile = readText(buildPath(wtDir, ".git")).strip();
     assert(gitFile.startsWith(prefix), gitFile);
@@ -696,7 +687,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : chdir, getcwd, rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-relative-destination");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-relative-destination");
     scope(exit) rmdirRecurse(repoDir);
     auto previousDir = getcwd();
     chdir(repoDir);
@@ -722,20 +715,19 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-revision");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-revision");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
-    auto olderHead = execute(["git", "-C", repoDir, "rev-parse", "HEAD"]);
-    assert(olderHead.status == 0, olderHead.output);
-    auto commit = execute(["git", "-C", repoDir, "commit", "--allow-empty", "-qm", "new tip"]);
-    assert(commit.status == 0, commit.output);
+    auto olderHead = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]);
+    checkedTestGit(["-C", repoDir, "commit", "--allow-empty", "-qm", "new tip"]);
 
-    addWorktree(repoDir, 102, wtDir, olderHead.output.strip());
+    addWorktree(repoDir, 102, wtDir, olderHead.strip());
 
-    auto head = execute(["git", "-C", wtDir, "rev-parse", "HEAD"]);
-    assert(head.status == 0, head.output);
-    assert(head.output.strip() == olderHead.output.strip(), head.output);
-    assert(testGit(repoDir, "rev-parse", "cydo/102") == olderHead.output.strip());
+    auto head = checkedTestGit(["-C", wtDir, "rev-parse", "HEAD"]);
+    assert(head.strip() == olderHead.strip(), head);
+    assert(testGit(repoDir, "rev-parse", "cydo/102") == olderHead.strip());
 }
 
 unittest
@@ -743,7 +735,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-branch-collision");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-branch-collision");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto sha = testGit(repoDir, "rev-parse", "HEAD");
@@ -771,7 +765,9 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-fork-base");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-fork-base");
     scope(exit) rmdirRecurse(repoDir);
     auto parent = buildPath(repoDir, "parent");
     auto child = buildPath(repoDir, "child");
@@ -790,7 +786,9 @@ unittest
     import std.file : rmdirRecurse;
     import std.string : splitLines;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-duplicate-id");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-duplicate-id");
     scope(exit) rmdirRecurse(repoDir);
     auto first = buildPath(repoDir, "other", "cydo-workspace-103");
     auto second = buildPath(repoDir, "second");
@@ -807,14 +805,12 @@ unittest
         assert(e.msg.canFind("got 'cydo-workspace-103"), e.msg);
     }
 
-    auto worktrees = execute(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-    assert(worktrees.status == 0, worktrees.output);
-    auto entries = worktrees.output.splitLines().filter!(line => line.startsWith("worktree ")).array;
-    assert(entries == ["worktree " ~ repoDir, "worktree " ~ first], worktrees.output);
+    auto worktrees = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
+    auto entries = worktrees.splitLines().filter!(line => line.startsWith("worktree ")).array;
+    assert(entries == ["worktree " ~ repoDir, "worktree " ~ first], worktrees);
     assert(!exists(second));
     assert(!exists(buildPath(repoDir, "cydo-workspace-103")));
-    auto branch = execute(["git", "-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/103"]);
-    assert(branch.status == 1, branch.output);
+    checkedTestGit(["-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/103"], 1);
 }
 
 unittest
@@ -822,16 +818,15 @@ unittest
     import std.algorithm : canFind;
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-move-failure");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-move-failure");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
-    auto add = execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
-    assert(add.status == 0, add.output);
-    auto lock = execute(["git", "-C", repoDir, "worktree", "lock", wtDir]);
-    assert(lock.status == 0, lock.output);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "lock", wtDir]);
     rmdirRecurse(wtDir);
-    auto before = execute(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-    assert(before.status == 0, before.output);
+    auto before = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
 
     try
     {
@@ -844,49 +839,49 @@ unittest
         assert(e.msg.canFind("is a missing but locked worktree"), e.msg);
     }
 
-    auto after = execute(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-    assert(after.status == 0, after.output);
-    assert(after.output == before.output, after.output);
+    auto after = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
+    assert(after == before, after);
     assert(!exists(wtDir));
     assert(!exists(buildPath(repoDir, "cydo-workspace-107")));
-    auto branch = execute(["git", "-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/107"]);
-    assert(branch.status == 1, branch.output);
+    checkedTestGit(["-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/107"], 1);
 }
 
 unittest
 {
     import std.array : replicate;
     import std.conv : octal;
-    import std.file : rmdirRecurse, setAttributes, write;
+    import std.file : mkdir, rmdirRecurse, setAttributes, write;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-submodule-hook");
+    import cydo.foundation.testing : ScopedEnv;
+
+    auto gitEnv = testGitEnvironment();
+
+    auto protocolEnv = ScopedEnv(["GIT_ALLOW_PROTOCOL": "file"]);
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-submodule-hook");
     scope(exit) rmdirRecurse(repoDir);
-    auto subRepo = setupTestRepo("cydo-wt-test-add-submodule-source");
+    auto subRepo = setupTestRepo(gitEnv, "cydo-wt-test-add-submodule-source");
     scope(exit) rmdirRecurse(subRepo);
     auto wtDir = buildPath(repoDir, "wt");
 
-    auto submodule = execute(["git", "-C", repoDir, "-c", "protocol.file.allow=always",
+    checkedTestGit(["-C", repoDir,
         "submodule", "add", subRepo, "dep"]);
-    assert(submodule.status == 0, submodule.output);
-    auto commit = execute(["git", "-C", repoDir, "commit", "-qm", "add submodule"]);
-    assert(commit.status == 0, commit.output);
-    auto head = execute(["git", "-C", repoDir, "rev-parse", "HEAD"]);
-    assert(head.status == 0, head.output);
+    checkedTestGit(["-C", repoDir, "commit", "-qm", "add submodule"]);
+    auto head = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]);
 
     auto hooksDir = buildPath(repoDir, ".git", "hooks");
+    mkdir(hooksDir);
     auto hook = buildPath(hooksDir, "post-checkout");
     write(hook, "#!/bin/sh\n"
         ~ "printf '%s\\n' \"$PWD\" \"$@\" >> hook-args\n"
-        ~ "git -c protocol.file.allow=always submodule update --init\n");
+        ~ "git submodule update --init\n");
     setAttributes(hook, octal!755);
-    auto config = execute(["git", "-C", repoDir, "config", "core.hooksPath", hooksDir]);
-    assert(config.status == 0, config.output);
+    checkedTestGit(["-C", repoDir, "config", "core.hooksPath", hooksDir]);
 
     addWorktree(repoDir, 108, wtDir);
 
     assert(baseName(readText(buildPath(wtDir, ".git")).strip()) == "cydo-workspace-108");
     assert(readText(buildPath(wtDir, "dep", "README.md")) == "initial\n");
-    auto oid = head.output.strip();
+    auto oid = head.strip();
     auto args = readText(buildPath(wtDir, "hook-args"));
     assert(args == wtDir ~ "\n" ~ "0".replicate(oid.length) ~ "\n" ~ oid ~ "\n1\n", args);
 }
@@ -895,22 +890,23 @@ unittest
 {
     import std.algorithm : canFind;
     import std.conv : octal;
-    import std.file : rmdirRecurse, setAttributes, write;
+    import std.file : mkdir, rmdirRecurse, setAttributes, write;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-hook-failure");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-hook-failure");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto hooksDir = buildPath(repoDir, ".git", "hooks");
+    mkdir(hooksDir);
     auto hook = buildPath(hooksDir, "post-checkout");
     write(hook, "#!/bin/sh\n"
         ~ "git worktree lock \"$PWD\" || exit 2\n"
         ~ "echo 'checkout hook rejected worktree' >&2\n"
         ~ "exit 1\n");
     setAttributes(hook, octal!755);
-    auto config = execute(["git", "-C", repoDir, "config", "core.hooksPath", hooksDir]);
-    assert(config.status == 0, config.output);
-    auto before = execute(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-    assert(before.status == 0, before.output);
+    checkedTestGit(["-C", repoDir, "config", "core.hooksPath", hooksDir]);
+    auto before = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
 
     try
     {
@@ -923,13 +919,11 @@ unittest
         assert(e.msg.canFind("checkout hook rejected worktree"), e.msg);
     }
 
-    auto after = execute(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-    assert(after.status == 0, after.output);
-    assert(after.output == before.output, after.output);
+    auto after = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
+    assert(after == before, after);
     assert(!exists(wtDir));
     assert(!exists(buildPath(repoDir, "cydo-workspace-109")));
-    auto branch = execute(["git", "-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/109"]);
-    assert(branch.status == 1, branch.output);
+    checkedTestGit(["-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/109"], 1);
 }
 
 unittest
@@ -937,7 +931,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : mkdir, rmdirRecurse, write;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-existing-destination");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-existing-destination");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     mkdir(wtDir);
@@ -963,7 +959,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : dirEntries, isDir, mkdir, rmdirRecurse, SpanMode;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-existing-temporary-path");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-existing-temporary-path");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto temporaryPath = buildPath(repoDir, "cydo-workspace-111");
@@ -989,20 +987,20 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-add-after-prune");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-after-prune");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto gitFilePath = buildPath(wtDir, ".git");
     addWorktree(repoDir, 104, wtDir);
     auto originalGitFile = readText(gitFilePath).strip();
-    auto registration = execute(["git", "-C", wtDir, "rev-parse", "--absolute-git-dir"]);
-    assert(registration.status == 0, registration.output);
-    auto originalRegistration = registration.output.strip();
+    auto registration = checkedTestGit(["-C", wtDir, "rev-parse", "--absolute-git-dir"]);
+    auto originalRegistration = registration.strip();
     assert(exists(originalRegistration), originalRegistration);
 
     rmdirRecurse(wtDir);
-    auto prune = execute(["git", "-C", repoDir, "worktree", "prune"]);
-    assert(prune.status == 0, prune.output);
+    checkedTestGit(["-C", repoDir, "worktree", "prune"]);
     addWorktree(repoDir, 105, wtDir);
 
     assert(!exists(originalRegistration), originalRegistration);
@@ -1013,6 +1011,7 @@ unittest
 {
     import std.exception : assertThrown;
 
+    auto gitEnv = testGitEnvironment();
     assertThrown!Exception(archiveWorktree(
         "/tmp/cydo-archive-missing-worktree",
         "/tmp/cydo-archive-missing-repo",
@@ -1024,6 +1023,7 @@ unittest
 {
     import std.exception : assertThrown;
 
+    auto gitEnv = testGitEnvironment();
     assertThrown!Exception(unarchiveWorktree(
         "/tmp/cydo-unarchive-missing-repo",
         9002,
@@ -1035,11 +1035,13 @@ unittest
 {
     import std.exception : assertThrown;
 
-    auto repoDir = setupTestRepo("cydo-test-worktree-stale-ref-archive");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-test-worktree-stale-ref-archive");
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
-    auto head = execute(["git", "-C", repoDir, "rev-parse", "HEAD"]).output.strip();
-    execute(["git", "-C", repoDir, "update-ref", "refs/cydo/worktree-archive/777", head]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    auto head = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]).strip();
+    checkedTestGit(["-C", repoDir, "update-ref", "refs/cydo/worktree-archive/777", head]);
 
     assertThrown!Exception(archiveWorktree(wtDir, repoDir, 777));
 }
@@ -1048,11 +1050,13 @@ unittest
 {
     import std.exception : assertThrown;
 
-    auto repoDir = setupTestRepo("cydo-test-worktree-stale-ref-unarchive");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-test-worktree-stale-ref-unarchive");
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
-    auto head = execute(["git", "-C", repoDir, "rev-parse", "HEAD"]).output.strip();
-    execute(["git", "-C", repoDir, "update-ref", "refs/cydo/worktree-archive/778", head]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    auto head = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]).strip();
+    checkedTestGit(["-C", repoDir, "update-ref", "refs/cydo/worktree-archive/778", head]);
 
     assertThrown!Exception(unarchiveWorktree(repoDir, 778, wtDir));
     assert(hasArchiveRef(repoDir, 778), "archive ref should be preserved when worktree already exists");
@@ -1060,24 +1064,25 @@ unittest
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: full 3-layer archive and restore (staged + modified + untracked)
     import std.file : exists, isDir, mkdirRecurse, readText, rmdirRecurse, write;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-full");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-full");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    auto gitResult = execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
-    assert(gitResult.status == 0, "worktree add failed: " ~ gitResult.output);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // Test: hasArchiveRef returns false before archive
     assert(!hasArchiveRef(repoDir, 42));
 
     // Set up dirty state: staged, modified, untracked
     write(buildPath(wtDir, "staged.txt"), "staged content\n");
-    execute(["git", "-C", wtDir, "add", "staged.txt"]);
+    checkedTestGit(["-C", wtDir, "add", "staged.txt"]);
 
     write(buildPath(wtDir, "README.md"), "modified content\n");  // tracked + modified (unstaged)
 
@@ -1103,30 +1108,27 @@ unittest
     assert(!hasArchiveRef(repoDir, 42), "archive ref should be deleted after unarchive");
 
     // Check staged file is staged (in index)
-    auto stagedCheck = execute(["git", "-C", wtDir2, "diff", "--cached", "--name-only"]);
-    assert(stagedCheck.status == 0);
-    assert(stagedCheck.output.strip() == "staged.txt",
-        "staged.txt should be staged, got: " ~ stagedCheck.output);
+    auto stagedCheck = checkedTestGit(["-C", wtDir2, "diff", "--cached", "--name-only"]);
+    assert(stagedCheck.strip() == "staged.txt",
+        "staged.txt should be staged, got: " ~ stagedCheck);
 
     // Check staged file content
     assert(readText(buildPath(wtDir2, "staged.txt")) == "staged content\n",
         "staged.txt content mismatch");
 
     // Check modified file is unstaged (working tree differs from index)
-    auto modCheck = execute(["git", "-C", wtDir2, "diff", "--name-only"]);
-    assert(modCheck.status == 0);
-    assert(modCheck.output.strip() == "README.md",
-        "README.md should be unstaged-modified, got: " ~ modCheck.output);
+    auto modCheck = checkedTestGit(["-C", wtDir2, "diff", "--name-only"]);
+    assert(modCheck.strip() == "README.md",
+        "README.md should be unstaged-modified, got: " ~ modCheck);
 
     // Check modified file content
     assert(readText(buildPath(wtDir2, "README.md")) == "modified content\n",
         "README.md content mismatch");
 
     // Check untracked file
-    auto untrackedCheck = execute(["git", "-C", wtDir2, "ls-files", "--others", "--exclude-standard"]);
-    assert(untrackedCheck.status == 0);
-    assert(untrackedCheck.output.strip() == "untracked.txt",
-        "untracked.txt should be untracked, got: " ~ untrackedCheck.output);
+    auto untrackedCheck = checkedTestGit(["-C", wtDir2, "ls-files", "--others", "--exclude-standard"]);
+    assert(untrackedCheck.strip() == "untracked.txt",
+        "untracked.txt should be untracked, got: " ~ untrackedCheck);
 
     // Check untracked file content
     assert(readText(buildPath(wtDir2, "untracked.txt")) == "untracked content\n",
@@ -1135,20 +1137,22 @@ unittest
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: clean worktree round-trip (no dirty state)
     import std.file : exists, isDir, rmdirRecurse;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-clean");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-clean");
     scope(exit) rmdirRecurse(repoDir);
 
     // Get current HEAD
-    auto headResult = execute(["git", "-C", repoDir, "rev-parse", "HEAD"]);
-    auto originalHead = headResult.output.strip();
+    auto headResult = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]);
+    auto originalHead = headResult.strip();
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // Archive clean worktree
     archiveWorktree(wtDir, repoDir, 99);
@@ -1161,33 +1165,33 @@ unittest
     assert(exists(wtDir2) && isDir(wtDir2));
 
     // HEAD should be same as original
-    auto headResult2 = execute(["git", "-C", wtDir2, "rev-parse", "HEAD"]);
-    assert(headResult2.output.strip() == originalHead, "HEAD should match original after clean round-trip");
+    auto headResult2 = checkedTestGit(["-C", wtDir2, "rev-parse", "HEAD"]);
+    assert(headResult2.strip() == originalHead, "HEAD should match original after clean round-trip");
     assert(testGit(wtDir2, "symbolic-ref", "HEAD") == "refs/heads/cydo/99");
 
     // No staged or unstaged changes
-    auto stagedCheck = execute(["git", "-C", wtDir2, "diff", "--cached", "--quiet"]);
-    assert(stagedCheck.status == 0, "should have no staged changes after clean round-trip");
-    auto diffCheck = execute(["git", "-C", wtDir2, "diff", "--quiet"]);
-    assert(diffCheck.status == 0, "should have no unstaged changes after clean round-trip");
+    checkedTestGit(["-C", wtDir2, "diff", "--cached", "--quiet"]);
+    checkedTestGit(["-C", wtDir2, "diff", "--quiet"]);
 }
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: only-staged round-trip
     import std.file : exists, rmdirRecurse, write;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-staged");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-staged");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // Only staged
     write(buildPath(wtDir, "newfile.txt"), "new staged\n");
-    execute(["git", "-C", wtDir, "add", "newfile.txt"]);
+    checkedTestGit(["-C", wtDir, "add", "newfile.txt"]);
 
     archiveWorktree(wtDir, repoDir, 11);
     assert(!exists(wtDir));
@@ -1196,26 +1200,27 @@ unittest
     unarchiveWorktree(repoDir, 11, wtDir2);
 
     // newfile.txt should be staged
-    auto stagedCheck = execute(["git", "-C", wtDir2, "diff", "--cached", "--name-only"]);
-    assert(stagedCheck.output.strip() == "newfile.txt",
-        "newfile.txt should be staged, got: " ~ stagedCheck.output);
+    auto stagedCheck = checkedTestGit(["-C", wtDir2, "diff", "--cached", "--name-only"]);
+    assert(stagedCheck.strip() == "newfile.txt",
+        "newfile.txt should be staged, got: " ~ stagedCheck);
     // No unstaged changes
-    auto diffCheck = execute(["git", "-C", wtDir2, "diff", "--quiet"]);
-    assert(diffCheck.status == 0, "should have no unstaged changes");
+    checkedTestGit(["-C", wtDir2, "diff", "--quiet"]);
 }
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: only-modified round-trip
     import std.file : exists, rmdirRecurse, readText, write;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-modified");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-modified");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // Only modified (no staged, no untracked)
     write(buildPath(wtDir, "README.md"), "modified content\n");
@@ -1227,27 +1232,28 @@ unittest
     unarchiveWorktree(repoDir, 22, wtDir2);
 
     // No staged changes
-    auto stagedCheck = execute(["git", "-C", wtDir2, "diff", "--cached", "--quiet"]);
-    assert(stagedCheck.status == 0, "should have no staged changes");
+    checkedTestGit(["-C", wtDir2, "diff", "--cached", "--quiet"]);
     // README.md should be unstaged-modified
-    auto diffCheck = execute(["git", "-C", wtDir2, "diff", "--name-only"]);
-    assert(diffCheck.output.strip() == "README.md",
-        "README.md should be unstaged-modified, got: " ~ diffCheck.output);
+    auto diffCheck = checkedTestGit(["-C", wtDir2, "diff", "--name-only"]);
+    assert(diffCheck.strip() == "README.md",
+        "README.md should be unstaged-modified, got: " ~ diffCheck);
     assert(readText(buildPath(wtDir2, "README.md")) == "modified content\n");
 }
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: only-untracked round-trip
     import std.file : exists, rmdirRecurse, readText, write;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-untracked");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-untracked");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // Only untracked
     write(buildPath(wtDir, "new.txt"), "new untracked\n");
@@ -1259,29 +1265,29 @@ unittest
     unarchiveWorktree(repoDir, 33, wtDir2);
 
     // No staged or unstaged changes
-    auto stagedCheck = execute(["git", "-C", wtDir2, "diff", "--cached", "--quiet"]);
-    assert(stagedCheck.status == 0, "should have no staged changes");
-    auto diffCheck = execute(["git", "-C", wtDir2, "diff", "--quiet"]);
-    assert(diffCheck.status == 0, "should have no unstaged changes");
+    checkedTestGit(["-C", wtDir2, "diff", "--cached", "--quiet"]);
+    checkedTestGit(["-C", wtDir2, "diff", "--quiet"]);
     // new.txt should be untracked
-    auto untrackedCheck = execute(["git", "-C", wtDir2, "ls-files", "--others", "--exclude-standard"]);
-    assert(untrackedCheck.output.strip() == "new.txt",
-        "new.txt should be untracked, got: " ~ untrackedCheck.output);
+    auto untrackedCheck = checkedTestGit(["-C", wtDir2, "ls-files", "--others", "--exclude-standard"]);
+    assert(untrackedCheck.strip() == "new.txt",
+        "new.txt should be untracked, got: " ~ untrackedCheck);
     assert(readText(buildPath(wtDir2, "new.txt")) == "new untracked\n");
 }
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: idempotency of archiveWorktree (second call is a no-op)
     import std.file : exists, rmdirRecurse;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-arch-idem");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-arch-idem");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // First archive
     archiveWorktree(wtDir, repoDir, 66);
@@ -1297,16 +1303,18 @@ unittest
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: idempotency of unarchiveWorktree (second call is a no-op)
     import std.file : exists, rmdirRecurse;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-idem");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-idem");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     archiveWorktree(wtDir, repoDir, 55);
 
@@ -1320,16 +1328,18 @@ unittest
 
 unittest
 {
+    auto gitEnv = testGitEnvironment();
+
     // Test: hasArchiveRef lifecycle — false before, true after archive, false after unarchive
     import std.file : exists, rmdirRecurse;
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-ref");
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-ref");
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
-    execute(["git", "-C", repoDir, "worktree", "add", "--detach", wtDir]);
+    checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
 
     // Before archive: ref does not exist
     assert(!hasArchiveRef(repoDir, 77));
@@ -1350,7 +1360,9 @@ unittest
 {
     import std.file : rmdirRecurse, write;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-branch");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto restored = buildPath(repoDir, "restored");
@@ -1366,8 +1378,7 @@ unittest
 
     assert(!exists(wtDir));
     assert(hasArchiveRef(repoDir, 120));
-    auto branch = execute(["git", "-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/120"]);
-    assert(branch.status == 1, branch.output);
+    checkedTestGit(["-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/120"], 1);
 
     unarchiveWorktree(repoDir, 120, restored);
 
@@ -1386,7 +1397,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : rmdirRecurse, write;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-branch-ahead");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-ahead");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 121, wtDir);
@@ -1417,7 +1430,9 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-branch-behind");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-behind");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 122, wtDir);
@@ -1427,8 +1442,7 @@ unittest
 
     archiveWorktree(wtDir, repoDir, 122);
 
-    auto branch = execute(["git", "-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/122"]);
-    assert(branch.status == 1, branch.output);
+    checkedTestGit(["-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/cydo/122"], 1);
 
     unarchiveWorktree(repoDir, 122, wtDir);
 
@@ -1441,7 +1455,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-unarchive-branch-collision");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-unarchive-branch-collision");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1469,7 +1485,9 @@ unittest
     import std.algorithm : canFind;
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-branch-rollback");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-rollback");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 124, wtDir);
@@ -1500,7 +1518,9 @@ unittest
     import std.file : mkdir, remove, rmdirRecurse, setAttributes, write;
     import std.string : startsWith;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-rollback-new-branch");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-rollback-new-branch");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1545,7 +1565,9 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-head-status");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-head-status");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 125, wtDir);
@@ -1573,7 +1595,9 @@ unittest
     import cydo.domain.tasks.yield_gate : YieldGate;
     import cydo.workflow.sessions.yield_gates : evaluateWorktreeBranchGate;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-orphan-head-status");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-orphan-head-status");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 130, wtDir);
@@ -1594,7 +1618,9 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-legacy-head-status");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-legacy-head-status");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1606,7 +1632,9 @@ unittest
 {
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-deleted-branch-head-status");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-deleted-branch-head-status");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 128, wtDir);
@@ -1620,7 +1648,9 @@ unittest
     import std.exception : collectException;
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-symbolic-branch");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-symbolic-branch");
     scope(exit) rmdirRecurse(repoDir);
     testGit(repoDir, "branch", "-M", "master");
     auto master = testGit(repoDir, "rev-parse", "refs/heads/master");
@@ -1645,7 +1675,9 @@ unittest
     import std.file : mkdir, rmdirRecurse, setAttributes, write;
     import std.string : startsWith;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-new-branch");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-new-branch");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1673,7 +1705,9 @@ unittest
 {
     import std.file : rmdirRecurse, write;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-archive-branch-in-other-worktree");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-in-other-worktree");
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto otherDir = buildPath(repoDir, "other wt");
@@ -1711,7 +1745,9 @@ unittest
     import std.exception : assertThrown;
     import std.file : rmdirRecurse;
 
-    auto repoDir = setupTestRepo("cydo-wt-test-invalid-head-status");
+    auto gitEnv = testGitEnvironment();
+
+    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-invalid-head-status");
     scope(exit) rmdirRecurse(repoDir);
     rmdirRecurse(buildPath(repoDir, ".git"));
 

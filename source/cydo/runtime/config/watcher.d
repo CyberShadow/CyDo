@@ -1,5 +1,7 @@
 module cydo.runtime.config.watcher;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import core.stdc.errno : ENOENT, ENOTDIR;
 import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK;
 import core.time : Duration, MonoTime, msecs;
@@ -395,15 +397,9 @@ unittest
 
 	auto root = buildPath(tempDir, "cydo-test-config-pack-watcher");
 	auto home = buildPath(root, "home");
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	environment["HOME"] = home;
+	auto env = ScopedEnv(["HOME": home]);
 	scope (exit)
 	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
 		rmdirRecurse(root);
 	}
 
@@ -710,21 +706,12 @@ unittest // Creating a rejected stylesheet reloads the candidate without another
 	import cydo.server.config_resolution : loadRuntimeConfig;
 
 	auto root = buildPath(tempDir, "cydo-stylesheet-watcher-" ~ randomUUID().toString());
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	environment["HOME"] = root;
+	auto homeEnv = ScopedEnv(["HOME": root]);
 	auto path = configPath();
 	auto cssDir = buildPath(root, "styles");
 	mkdirRecurse(dirName(path));
 	mkdirRecurse(cssDir);
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-		rmdirRecurse(root);
-	}
+	scope (exit) rmdirRecurse(root);
 
 	auto initialCssPath = buildPath(root, "original.css");
 	auto cssPath = buildPath(cssDir, "new.css");
@@ -779,17 +766,11 @@ unittest // Config reloads observe completed saves and settled removals.
 	import cydo.server.config_resolution : loadRuntimeConfig;
 
 	auto root = buildPath(tempDir, "cydo-config-watcher-" ~ randomUUID().toString());
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	environment["HOME"] = root;
+	auto env = ScopedEnv(["HOME": root]);
 	auto path = configPath();
 	mkdirRecurse(dirName(path));
 	scope (exit)
 	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
 		rmdirRecurse(root);
 	}
 
@@ -1016,15 +997,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 	enum { untouched = -1, complete, incomplete, pending }
 	enum { C, U, P, P2 }
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
+	auto env = ScopedEnv(["HOME": environment.get("HOME")]);
 
 	string row, root, dir, cfg, user, project, other, projectDir, projectYaml,
 		userPacks, projectPacks, target, staged, away;

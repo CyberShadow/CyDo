@@ -32,7 +32,7 @@ import cydo.web.content;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
-version (unittest) import cydo.domain.storage.persistence : Persistence;
+version (unittest) import cydo.domain.storage.persistence : Durability, Persistence;
 version (unittest) import core.exception : AssertError;
 version (unittest) import core.time : msecs, seconds;
 version (unittest) import std.file : exists, remove, tempDir;
@@ -1381,7 +1381,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	foreach (pub; TransportAdapter.pwaPublicFiles)
 		write(buildPath(webDistDir, pub), pub == "manifest.json" ? `{"name":"CyDo"}` : "asset");
 
-	auto persistence = Persistence(":memory:", false);
+	auto persistence = Persistence(":memory:", Durability.fast);
 	if (gate is null)
 		gate = new AuthGate(authEnabled, &persistence, Nullable!PasswordCredential.init);
 
@@ -1857,7 +1857,7 @@ version (unittest) private final class AuthHttpFixture
 
 	this(Nullable!PasswordCredential credential, AuthGate.Verifier verifier)
 	{
-		persistence = Persistence(":memory:", false);
+		persistence = Persistence(":memory:", Durability.fast);
 		gate = new AuthGate(true, &persistence, credential, verifier);
 	}
 
@@ -2289,7 +2289,7 @@ unittest // Launcher links start sessions while locked, expire, and are consumed
 {
 	import core.time : MonoTime;
 
-	auto persistence = Persistence(":memory:", false);
+	auto persistence = Persistence(":memory:", Durability.fast);
 	auto now = MonoTime.currTime();
 	auto gate = new AuthGate(true, &persistence, Nullable!PasswordCredential.init, null, () => now);
 

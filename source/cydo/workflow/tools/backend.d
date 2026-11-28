@@ -2,6 +2,8 @@ module cydo.workflow.tools.backend;
 
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment, checkedTestGit;
+
 import core.time : Duration;
 import std.algorithm : any;
 import std.array : join;
@@ -29,7 +31,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, Dj
 	UserEntryPointDef, SingletonDef, WorktreeMode, byName, creatableEntryPointsOf, isInteractive, singletonsOfferedTo,
 	loadProjectMemory, renderContinuationPrompt, renderPrompt, resolveAgent,
 	substituteVars;
-import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord, QuestionState;
+import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRecord, QuestionState;
 import cydo.agent.session : AgentSession, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
@@ -183,6 +185,8 @@ unittest
 	import std.path : buildPath;
 
 	import cydo.foundation.testing : drainNextTicks;
+
+	auto gitEnv = testGitEnvironment();
 
 	TaskTypeDef parentType;
 	parentType.name = "parent";
@@ -2816,6 +2820,8 @@ import std.typecons : Nullable;
 
 	import cydo.foundation.testing : drainNextTicks;
 
+	auto gitEnv = testGitEnvironment();
+
 	TaskTypeDef parentType;
 	parentType.name = "parent";
 	parentType.agent = "fake";
@@ -2844,12 +2850,11 @@ import std.typecons : Nullable;
 	tasks[1].agentName = "fake";
 	int nextTid = 2;
 	import cydo.domain.storage.persistence : Persistence;
-	auto persistence = Persistence(":memory:", false);
+	auto persistence = Persistence(":memory:", Durability.fast);
 	string persistedTaskStartHead;
 	int launchCalls;
 	bool producesCommitOutput = true;
 	bool assignWorktree = true;
-	bool initializeWorktree;
 	string expectedTaskStartHead;
 
 	int lastQid;
@@ -2919,14 +2924,6 @@ import std.typecons : Nullable;
 			mkdirRecurse(worktree);
 			if (assignWorktree)
 				tasks[childTid].worktreeTid = childTid;
-			if (initializeWorktree)
-			{
-				execute(["git", "-C", worktree, "init", "-q"]);
-				execute(["git", "-C", worktree, "config", "user.email", "test@test"]);
-				execute(["git", "-C", worktree, "config", "user.name", "Test"]);
-				execute(["git", "-C", worktree, "commit", "--allow-empty", "-qm", "base"]);
-				expectedTaskStartHead = execute(["git", "-C", worktree, "rev-parse", "HEAD"]).output.strip;
-			}
 		},
 		linkWorktreeFiles: (const TaskData* td) {},
 		shuttingDown: () => false,
@@ -3043,7 +3040,11 @@ import std.typecons : Nullable;
 
 	producesCommitOutput = true;
 	assignWorktree = true;
-	initializeWorktree = true;
+	auto worktree = buildPath(taskRoot, "tasks", nextTid.to!string, "worktree");
+	mkdirRecurse(worktree);
+	initTestRepo(gitEnv, worktree);
+	checkedTestGit(["-C", worktree, "commit", "--allow-empty", "-qm", "base"]);
+	expectedTaskStartHead = checkedTestGit(["-C", worktree, "rev-parse", "HEAD"]).strip;
 	resolved = false;
 	async({
 		return tools.createTasks([
@@ -3155,7 +3156,7 @@ version (unittest)
 
 		this()
 		{
-			persistence = Persistence(":memory:", false);
+			persistence = Persistence(":memory:", Durability.fast);
 			TaskTypeDef parentType;
 			parentType.name = "parent";
 			parentType.agent = "fake";
@@ -3426,6 +3427,8 @@ unittest
 	import std.file : exists, tempDir;
 	import std.path : buildPath;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	f.offerUserEntryPoint(false);
 	auto backend = f.makeBackend();
@@ -3499,6 +3502,8 @@ unittest
 	import std.file : tempDir;
 	import std.path : buildPath;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	f.offerUserEntryPoint();
 	f.taskTypes[0].creatable_entry_points = [CreatableEntryPointDef("other")]
@@ -3539,6 +3544,8 @@ unittest
 unittest
 {
 	import std.conv : to;
+
+	auto gitEnv = testGitEnvironment();
 
 	foreach (fail; [false, true])
 	{
@@ -3703,6 +3710,8 @@ unittest
 // An accepted SwitchMode waits for queue preparation and history correction.
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	foreach (failure; ["", "rejected", "thrown"])
 	{
 		auto f = new BatchInvariantFixture;
@@ -3822,6 +3831,8 @@ unittest
 		import cydo.domain.tasks.model : ProcessState;
 	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
 
+	auto gitEnv = testGitEnvironment();
+
 	void assertRestart(BatchInvariantFixture f, int[] taskIds, int[] expectedNudges, int[] expectedRetries)
 	{
 		auto b = f.makeBackend();
@@ -3934,6 +3945,8 @@ unittest
 	import std.exception : assertThrown;
 	import cydo.domain.task_types.definition : SingletonAudience;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
+
+	auto gitEnv = testGitEnvironment();
 
 	// A persisted preparation failure can be rebuilt without its paths.
 	{
@@ -4854,7 +4867,7 @@ unittest
 		}
 		assert(f.tasks[2].status == TaskStatus.active && f.tasks[2].turns.busy);
 
-		finishFollowUpSession((2 in f.tasks), TaskSessionRunnerHost(
+		finishFollowUpSession(gitEnv, (2 in f.tasks), TaskSessionRunnerHost(
 			getTask: (int tid) => tid in f.tasks,
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
@@ -5941,7 +5954,7 @@ unittest
 version (unittest) private class CreateWorktreeTestFixture
 {
 	import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
-	import std.file : mkdirRecurse, tempDir, write;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
 	string root;
@@ -5953,14 +5966,13 @@ version (unittest) private class CreateWorktreeTestFixture
 	int linkCalls;
 	int[int] persisted;
 
-	this(string name)
+	this(scope ref const(ScopedEnv) gitEnv, string name)
 	{
 		root = buildPath(tempDir(), "cydo-create-worktree-" ~ name);
 		auto repo = buildPath(root, "repo");
 		mkdirRecurse(repo);
-		assert(execute(["git", "-C", repo, "init", "-q"]).status == 0);
-		assert(execute(["git", "-C", repo, "-c", "user.name=Test", "-c",
-			"user.email=test@example.org", "commit", "--allow-empty", "-qm", "init"]).status == 0);
+		initTestRepo(gitEnv, repo);
+		checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "init"]);
 		write(buildPath(repo, "local.md"), "local instructions");
 		auto taskDir = buildPath(root, "task-1");
 		worktree = buildPath(taskDir, "worktree");
@@ -6001,6 +6013,11 @@ version (unittest) private class CreateWorktreeTestFixture
 		));
 	}
 
+	void cleanup()
+	{
+		rmdirRecurse(root);
+	}
+
 	private TaskData* getTask(int tid)
 	{
 		assert(tid == 1);
@@ -6010,13 +6027,15 @@ version (unittest) private class CreateWorktreeTestFixture
 
 unittest
 {
-	import std.file : readLink, rmdirRecurse;
+	import std.file : readLink;
 	import std.path : buildPath;
 	import std.string : strip;
 import std.typecons : Nullable;
 
-	auto f = new CreateWorktreeTestFixture("success");
-	scope(exit) rmdirRecurse(f.root);
+	auto gitEnv = testGitEnvironment();
+
+	auto f = new CreateWorktreeTestFixture(gitEnv, "success");
+	scope (exit) f.cleanup();
 
 	auto result = f.backend.handleCreateWorktree("1");
 	assert(!result.isError, result.text);
@@ -6024,9 +6043,8 @@ import std.typecons : Nullable;
 	assert(result.text.canFind("cydo/1"));
 	assert(f.task.worktreeTid == 1 && f.persisted[1] == 1);
 	assert(f.allocationCalls == 1 && f.linkCalls == 1);
-	auto branch = execute(["git", "-C", f.worktree, "rev-parse", "--abbrev-ref", "HEAD"]);
-	assert(branch.status == 0, branch.output);
-	assert(branch.output.strip == "cydo/1");
+	auto branch = checkedTestGit(["-C", f.worktree, "rev-parse", "--abbrev-ref", "HEAD"]);
+	assert(branch.strip == "cydo/1");
 	assert(readLink(buildPath(f.worktree, "local.md")) == buildPath(f.task.repoPath, "local.md"));
 
 	auto repeated = f.backend.handleCreateWorktree("1");
@@ -6038,10 +6056,12 @@ import std.typecons : Nullable;
 
 unittest
 {
-	import std.file : exists, rmdirRecurse;
+	import std.file : exists;
 
-	auto f = new CreateWorktreeTestFixture("ineligible");
-	scope(exit) rmdirRecurse(f.root);
+	auto gitEnv = testGitEnvironment();
+
+	auto f = new CreateWorktreeTestFixture(gitEnv, "ineligible");
+	scope (exit) f.cleanup();
 
 	f.task.parentTid = 5;
 	auto child = f.backend.handleCreateWorktree("1");
@@ -6058,10 +6078,12 @@ unittest
 
 unittest
 {
-	import std.file : exists, rmdirRecurse;
+	import std.file : exists;
 
-	auto f = new CreateWorktreeTestFixture("allocator-failure");
-	scope(exit) rmdirRecurse(f.root);
+	auto gitEnv = testGitEnvironment();
+
+	auto f = new CreateWorktreeTestFixture(gitEnv, "allocator-failure");
+	scope (exit) f.cleanup();
 	f.backend.host_.setupWorktreeForEdge = (int tid, int parentTid, WorktreeMode mode) {
 		throw new Exception("worktree allocation failed");
 	};
@@ -6080,15 +6102,16 @@ unittest
 	import std.path : buildPath;
 	import std.conv : to;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto root = buildPath(tempDir(), "cydo-task-worktree-failure");
 	assert(!exists(root));
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
 	auto repo = buildPath(root, "repo");
 	mkdirRecurse(repo);
-	assert(execute(["git", "-C", repo, "init"]).status == 0);
-	assert(execute(["git", "-C", repo, "-c", "user.name=Verifier",
-		"-c", "user.email=verifier@example.org", "commit", "--allow-empty", "-m", "init"]).status == 0);
+	initTestRepo(gitEnv, repo);
+	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-m", "init"]);
 	string taskDir(const TaskData* td) { return buildPath(root, td.tid.to!string); }
 	string worktreePath(const TaskData* td) { return buildPath(root, td.worktreeTid.to!string, "worktree"); }
 
@@ -6154,6 +6177,8 @@ unittest
 unittest
 {
 	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
+
+	auto gitEnv = testGitEnvironment();
 
 	enum Failure { none, prompt, outputPath, submission, commit, persist }
 	foreach (failure; [Failure.none, Failure.prompt, Failure.outputPath, Failure.submission, Failure.commit, Failure.persist])
@@ -6296,6 +6321,8 @@ unittest
 // Interleaved child launches announce each child to its own call.
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	auto b = f.makeBackend();
 	auto firstCall = new RecordingEnricher;
@@ -6320,6 +6347,8 @@ unittest
 // A question handed to an answerer whose session ends fails the Ask once.
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	f.tasks[2].turns.observeTurn();
 	auto b = f.makeBackend();
@@ -6350,6 +6379,8 @@ unittest
 // An answer handed to an asker whose session ends loses its owning record.
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	f.tasks[1].turns.observeTurn();
 	f.tasks[2].turns.observeTurn();
@@ -6381,6 +6412,8 @@ unittest
 // A completed batch survives the end of the carrier's session.
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	f.tasks[1].turns.observeTurn();
 	auto b = f.makeBackend();
@@ -6419,6 +6452,8 @@ unittest
 // A live carrier skips a cancelled handoff and returns the next question.
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto f = new BatchInvariantFixture;
 	f.tasks[2].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
@@ -6446,6 +6481,8 @@ unittest
 	import ae.net.http.websocket : WebSocketAdapter;
 	import cydo.workflow.workspace.archive_manager :
 		ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
+
+	auto gitEnv = testGitEnvironment();
 
 	// Exercise the child directly and through its enclosing subtree.
 	foreach (requestedTid; [2, 1])
@@ -6544,6 +6581,8 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	// An earlier parent-to-child question does not prevent a second Ask.
 	{
 		auto f = new BatchInvariantFixture;
@@ -7247,7 +7286,6 @@ private final class UnsandboxedCommandTest
 
 	PermissionQueueTest queue;
 	string cwd;
-	string previousShell;
 	McpResult[string] results;
 	enum description = "Check the host execution context outside the task sandbox";
 
@@ -7257,16 +7295,10 @@ private final class UnsandboxedCommandTest
 		queue.task.unsandboxedCommandExecution = UnsandboxedCommandExecution.ask;
 		cwd = buildPath(tempDir(), "cydo-unsandboxed-" ~ randomUUID().toString());
 		mkdir(cwd);
-		previousShell = environment.get("SHELL");
-		environment["SHELL"] = "/bin/sh";
 	}
 
 	void cleanup()
 	{
-		if (previousShell is null)
-			environment.remove("SHELL");
-		else
-			environment["SHELL"] = previousShell;
 		rmdirRecurse(cwd);
 	}
 
@@ -7291,6 +7323,7 @@ unittest // A task without access cannot prompt or execute.
 	import ae.net.asockets : socketManager;
 	import std.algorithm.searching : canFind;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	t.queue.task.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
@@ -7308,6 +7341,7 @@ unittest // `yes` runs the command without a prompt.
 	import std.file : exists, readText;
 	import std.path : buildPath;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	t.queue.task.unsandboxedCommandExecution = UnsandboxedCommandExecution.yes;
@@ -7330,18 +7364,11 @@ unittest // Approval runs the exact command with the host environment, cwd and s
 	import std.json : parseJSON;
 	import std.process : environment;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	enum variable = "CYDO_UT_UNSANDBOXED_MARKER";
-	auto previous = environment.get(variable);
-	scope (exit)
-	{
-		if (previous is null)
-			environment.remove(variable);
-		else
-			environment[variable] = previous;
-	}
-	environment[variable] = "host-marker";
+	auto env = ScopedEnv([variable: "host-marker"]);
 
 	enum command = `printf '%s:%s:' "$CYDO_UT_UNSANDBOXED_MARKER" "$0"; pwd -P`;
 	t.call("approved", command, 10);
@@ -7369,6 +7396,7 @@ unittest // An approved command can fail and still return its output.
 {
 	import ae.net.asockets : socketManager;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	t.call("failed", "printf failure; exit 7");
@@ -7384,6 +7412,7 @@ unittest // Concurrent calls prompt in order and a denied call never runs.
 	import std.file : exists;
 	import std.path : buildPath;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	t.call("first");
@@ -7415,6 +7444,7 @@ unittest // An unanswered prompt times out without running the command.
 	import core.time : msecs;
 	import std.algorithm.searching : canFind;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest(50.msecs);
 	scope (exit) t.cleanup();
 	t.call("expired");
@@ -7434,6 +7464,7 @@ unittest // Invalid arguments and an invalid configured shell fail before prompt
 	import std.path : buildPath;
 	import std.process : environment;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	auto file = buildPath(t.cwd, "file");
@@ -7468,10 +7499,9 @@ unittest // Shell resolution precedes prompting, and the approved call uses that
 
 	foreach (configured; [true, false])
 	{
+		auto shellEnv = ScopedEnv(["SHELL": configured ? "/bin/sh" : null]);
 		auto t = new UnsandboxedCommandTest;
 		scope (exit) t.cleanup();
-		if (!configured)
-			environment.remove("SHELL");
 		bool lookedUpPasswd;
 		McpResult[] results;
 		enum command = `printf '%s' "$0"; printf ran > marker`;
@@ -7501,9 +7531,9 @@ unittest // An absent SHELL and passwd login shell fail before prompting.
 	import std.algorithm.searching : canFind;
 	import std.process : environment;
 
+	auto shellEnv = ScopedEnv(["SHELL": cast(string) null]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
-	environment.remove("SHELL");
 
 	bool lookedUpPasswd;
 	McpResult[] results;
@@ -7527,6 +7557,7 @@ unittest // Cancelling the visible call clears its prompt without executing.
 {
 	import ae.net.asockets : socketManager;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	auto token = new ToolCallCancellation;
@@ -7545,6 +7576,7 @@ unittest // Cancelling a queued call leaves the visible request in place.
 {
 	import ae.net.asockets : socketManager;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	t.call("visible");
@@ -7570,6 +7602,7 @@ unittest // A call that arrives already cancelled never prompts or executes.
 {
 	import ae.net.asockets : socketManager;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	auto token = new ToolCallCancellation;
@@ -7586,6 +7619,7 @@ unittest // Cancellation after approval is dequeued prevents the deferred spawn.
 {
 	import ae.net.asockets : socketManager;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	auto token = new ToolCallCancellation;
@@ -7619,6 +7653,7 @@ private void checkUnsandboxedProcessGroup(void delegate(ToolCallCancellation) ca
 	import std.path : buildPath;
 	import std.string : lastIndexOf;
 
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	auto token = new ToolCallCancellation;
@@ -8416,9 +8451,9 @@ unittest
 	auto repo = buildPath(root, "repo");
 	mkdirRecurse(repo);
 	scope (exit) rmdirRecurse(root);
-	assert(execute(["git", "-C", repo, "init"]).status == 0);
-	assert(execute(["git", "-C", repo, "-c", "user.name=Verifier",
-		"-c", "user.email=verifier@example.org", "commit", "--allow-empty", "-m", "init"]).status == 0);
+	auto gitEnv = testGitEnvironment();
+	initTestRepo(gitEnv, repo);
+	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "init"]);
 
 	enum Failure { systemPrompt, worktree, ownership }
 	foreach (failure; [Failure.systemPrompt, Failure.worktree, Failure.ownership])
@@ -8565,7 +8600,8 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 			drainNextTicks();
 		}
 		int gateChecks;
-		finishFollowUpSession(2 in f.tasks, TaskSessionRunnerHost(
+		auto gitEnv = testGitEnvironment();
+		finishFollowUpSession(gitEnv, 2 in f.tasks, TaskSessionRunnerHost(
 			getTask: (int tid) => tid in f.tasks,
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
@@ -8775,8 +8811,9 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		KnownSystemMessageMatch match;
 		assert(tryKnownSystemMessageMatch(subject, match));
 		assert(match.kind == KnownSystemMessageKind.modeSwitch);
+		auto gitEnv = testGitEnvironment();
 		if (dropOverrides)
-			withGitMetadataLaunchFixture("cydo-model-after-override-carry", (GitMetadataLaunchFixture fixture) {
+			withGitMetadataLaunchFixture(gitEnv, "cydo-model-after-override-carry", (GitMetadataLaunchFixture fixture) {
 				auto catalog = gitMetadataTaskCatalog(fixture,
 					"task_types:\n  child: {model_class: large}\n");
 				auto child = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("child");

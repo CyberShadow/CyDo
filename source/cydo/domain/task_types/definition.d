@@ -1732,18 +1732,9 @@ private bool[string] computeWorktreeReachability(TaskTypeDef[] types, bool inclu
 
 version (unittest) package(cydo) string packagedTaskTypesPath()
 {
-	import std.path : buildPath;
-	import std.process : environment;
+	import cydo.foundation.testing : repositoryTestPath;
 
-	auto packagedPath = environment.get("CYDO_TEST_PACKAGED_TASK_TYPES", "");
-	if (packagedPath == "")
-	{
-		import ae.utils.path : findProgramDirectory;
-		auto programDir = findProgramDirectory("defs/task-types.yaml");
-		assert(programDir !is null);
-		packagedPath = buildPath(programDir, "defs/task-types.yaml");
-	}
-	return packagedPath;
+	return repositoryTestPath("defs/task-types.yaml");
 }
 
 unittest // Creatable inherit edges resolve their targets and propagate transitively.

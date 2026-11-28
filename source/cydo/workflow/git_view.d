@@ -3403,6 +3403,7 @@ unittest // Textconv runs while other configured helpers stay inactive.
 	import std.exception : collectException;
 	import std.file : exists, mkdir, write;
 	import std.path : buildPath;
+	import cydo.foundation.testing : ScopedEnv;
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
@@ -3415,9 +3416,7 @@ unittest // Textconv runs while other configured helpers stay inactive.
 		~ " fixture\n -----END PGP SIGNATURE-----\n", "Signed-looking fixture\n");
 
 	auto marker = buildPath(fixture.root, "helper-ran");
-	auto gitPath = environment.get("PATH", "");
-	environment["PATH"] = fixture.root ~ ":" ~ gitPath;
-	scope (exit) environment["PATH"] = gitPath;
+	auto pathEnv = ScopedEnv(["PATH": fixture.root ~ ":" ~ environment.get("PATH", "")]);
 	auto hooks = buildPath(fixture.root, "hooks");
 	mkdir(hooks);
 	auto helper = buildPath(hooks, "post-index-change");

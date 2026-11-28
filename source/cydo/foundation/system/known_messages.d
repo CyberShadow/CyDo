@@ -402,8 +402,9 @@ unittest
 unittest
 {
 	import std.conv : to;
-	import std.file : exists, thisExePath;
-	import std.path : buildPath, dirName;
+	import std.path : buildPath;
+	import cydo.foundation.testing : repositoryTestPath;
+	import std.file : exists;
 	import std.traits : EnumMembers;
 
 	static string sampleSubject(KnownSystemMessageKind kind)
@@ -449,14 +450,7 @@ unittest
 			~ ", got " ~ to!string(m.kind));
 	}
 
-	string defsDir = "defs/prompts";
-	if (!exists(defsDir))
-	{
-		auto exeDir = dirName(thisExePath);
-		defsDir = buildPath(exeDir, "../defs/prompts");
-		if (!exists(defsDir))
-			return;
-	}
+	auto defsDir = repositoryTestPath("defs/prompts");
 
 	foreach (templateName; [
 		"follow_up_from_parent.md",

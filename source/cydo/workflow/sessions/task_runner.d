@@ -4,6 +4,8 @@ version (unittest) import cydo.workflow.tools.backend : makeTestWorkflowToolsBac
 
 version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, checkedTestGit, testGitEnvironment;
+
 
 import std.conv : to;
 import std.algorithm : canFind;
@@ -2662,11 +2664,11 @@ version (unittest) package(cydo) final class LinkedWorktreeSandboxTestAgent : Cl
 	}
 }
 
-version (unittest) private void assertLinkedWorktreeGitMetadataMode(
+version (unittest) private void assertLinkedWorktreeGitMetadataMode(scope ref const(ScopedEnv) gitEnv,
 	string fixtureName, string taskTypeName, PathMode expectedMode,
 	bool projectIsMasked = false)
 {
-	withGitMetadataLaunchFixture(fixtureName,
+	withGitMetadataLaunchFixture(gitEnv, fixtureName,
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -2719,31 +2721,41 @@ version (unittest) private void assertLinkedWorktreeGitMetadataMode(
 
 unittest
 {
-	assertLinkedWorktreeGitMetadataMode(
+	auto gitEnv = testGitEnvironment();
+
+	assertLinkedWorktreeGitMetadataMode(gitEnv,
 		"cydo-task-runner-linked-worktree-writable", "writable", PathMode.rw);
 }
 
 unittest
 {
-	assertLinkedWorktreeGitMetadataMode(
+	auto gitEnv = testGitEnvironment();
+
+	assertLinkedWorktreeGitMetadataMode(gitEnv,
 		"cydo-task-runner-linked-worktree-readonly", "readonly", PathMode.ro);
 }
 
 unittest
 {
-	assertLinkedWorktreeGitMetadataMode(
+	auto gitEnv = testGitEnvironment();
+
+	assertLinkedWorktreeGitMetadataMode(gitEnv,
 		"cydo-task-runner-linked-worktree-tmpfs", "writable", PathMode.tmpfs, true);
 }
 
 unittest
 {
-	assertLinkedWorktreeGitMetadataMode(
+	auto gitEnv = testGitEnvironment();
+
+	assertLinkedWorktreeGitMetadataMode(gitEnv,
 		"cydo-task-runner-linked-worktree-empty-dir", "writable", PathMode.empty_dir, true);
 }
 
 unittest
 {
-	assertLinkedWorktreeGitMetadataMode(
+	auto gitEnv = testGitEnvironment();
+
+	assertLinkedWorktreeGitMetadataMode(gitEnv,
 		"cydo-task-runner-linked-worktree-empty-file", "writable", PathMode.empty_file, true);
 }
 
@@ -2757,7 +2769,7 @@ version (unittest) package(cydo) struct GitMetadataLaunchFixture
 	string commonGitDir;
 }
 
-version (unittest) package(cydo) void withGitMetadataLaunchFixture(string fixtureName,
+version (unittest) package(cydo) void withGitMetadataLaunchFixture(scope ref const(ScopedEnv) gitEnv, string fixtureName,
 	void delegate(GitMetadataLaunchFixture fixture) test)
 {
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
@@ -2770,39 +2782,24 @@ version (unittest) package(cydo) void withGitMetadataLaunchFixture(string fixtur
 		if (exists(root))
 			rmdirRecurse(root);
 
-	auto oldHome = environment.get("HOME", "");
-	auto hadHome = "HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-	}
-	environment["HOME"] = buildPath(root, "home");
+	auto env = ScopedEnv(["HOME": buildPath(root, "home")]);
 
 	auto workspaceRoot = buildPath(root, "workspace");
 	auto primaryRepo = buildPath(workspaceRoot, "primary");
 	auto linkedCheckout = buildPath(workspaceRoot, "linked");
 	mkdirRecurse(primaryRepo);
-	assert(execute(["git", "-C", primaryRepo, "init", "-q"]).status == 0);
-	assert(execute(["git", "-C", primaryRepo, "config", "user.email", "test@example.com"])
-		.status == 0);
-	assert(execute(["git", "-C", primaryRepo, "config", "user.name", "CyDo Test"])
-		.status == 0);
+	initTestRepo(gitEnv, primaryRepo);
+
 	write(buildPath(primaryRepo, "README.md"), "linked worktree fixture\n");
-	assert(execute(["git", "-C", primaryRepo, "add", "README.md"]).status == 0);
-	assert(execute(["git", "-C", primaryRepo, "commit", "-qm", "initial fixture"])
-		.status == 0);
-	assert(execute(["git", "-C", primaryRepo, "worktree", "add", "--detach", linkedCheckout])
-		.status == 0);
+	checkedTestGit(["-C", primaryRepo, "add", "README.md"]);
+	checkedTestGit(["-C", primaryRepo, "commit", "-qm", "initial fixture"]);
+	checkedTestGit(["-C", primaryRepo, "worktree", "add", "--detach", linkedCheckout]);
 
 	string gitPath(string checkoutPath, string flag)
 	{
-		auto result = execute(["git", "-C", checkoutPath, "rev-parse",
+		auto result = checkedTestGit(["-C", checkoutPath, "rev-parse",
 			"--path-format=absolute", flag]);
-		assert(result.status == 0, result.output);
-		return result.output.strip;
+		return result.strip;
 	}
 
 	GitMetadataLaunchFixture fixture;
@@ -2902,26 +2899,17 @@ unittest
 	import std.process : environment;
 	import configy.attributes : SetInfo;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-persistent-tmp",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-persistent-tmp",
 		(GitMetadataLaunchFixture fixture) {
-			auto oldTmpDir = environment.get("TMPDIR", "");
-			auto hadTmpDir = "TMPDIR" in environment;
-			scope (exit)
-			{
-				if (hadTmpDir)
-					environment["TMPDIR"] = oldTmpDir;
-				else
-					environment.remove("TMPDIR");
-			}
-			environment["TMPDIR"] = buildPath(fixture.root, "inherited-tmp");
+			auto env = ScopedEnv(["TMPDIR": buildPath(fixture.root, "inherited-tmp")]);
 			auto fakeBin = buildPath(fixture.root, "bin");
 			mkdirRecurse(fakeBin);
 			auto fakeBwrap = buildPath(fakeBin, "bwrap");
 			write(fakeBwrap, "#!/bin/sh\nexit 0\n");
 			assert(execute(["chmod", "+x", fakeBwrap]).status == 0);
-			auto oldPath = environment.get("PATH", "");
-			environment["PATH"] = fakeBin ~ ":" ~ oldPath;
-			scope (exit) environment["PATH"] = oldPath;
+			auto pathEnv = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
 
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  operation:\n    model_class: large\n");
@@ -2975,7 +2963,8 @@ unittest
 @("Codex task launches in the same workspace have distinct server pool keys")
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-codex-pool-key",
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-codex-pool-key",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  runner:\n    model_class: large\n");
@@ -3009,7 +2998,9 @@ unittest
 
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-operation-launch",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-operation-launch",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -3039,13 +3030,13 @@ version (unittest) private final class SandboxedCommandTestAgent : ClaudeCodeAge
 	}
 }
 
-version (unittest) private void withSandboxedCommandTestRunner(string name,
+version (unittest) private void withSandboxedCommandTestRunner(scope ref const(ScopedEnv) gitEnv, string name,
 	void delegate(TaskSessionRunner, TaskData*, GitMetadataLaunchFixture) test,
 	Agent delegate(int) agentForTask = null, bool isolateFilesystem = false)
 {
 	import configy.attributes : SetInfo;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-command-" ~ name,
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-command-" ~ name,
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  operation:\n    model_class: large\n");
@@ -3078,7 +3069,9 @@ version (unittest) private SandboxedCommandResult waitForSandboxedCommand(
 
 unittest
 {
-	withSandboxedCommandTestRunner("live",
+	auto gitEnv = testGitEnvironment();
+
+	withSandboxedCommandTestRunner(gitEnv, "live",
 		(TaskSessionRunner runner, TaskData* td, GitMetadataLaunchFixture fixture) {
 			td.launch.nativeHistoryProfile.root = buildPath(fixture.root, "live-profile");
 			td.launch.cmdPrefix = ["false", "--"];
@@ -3100,7 +3093,9 @@ unittest
 	import std.file : dirEntries, exists, mkdir, SpanMode, tempDir, write;
 	import std.process : environment;
 
-	withSandboxedCommandTestRunner("operation",
+	auto gitEnv = testGitEnvironment();
+
+	withSandboxedCommandTestRunner(gitEnv, "operation",
 		(TaskSessionRunner runner, TaskData* td, GitMetadataLaunchFixture fixture) {
 			// The Nix build sandbox cannot create another mount namespace.
 			// Run the command with the working directory from the rendered prefix.
@@ -3117,9 +3112,7 @@ unittest
 				~ "done\n"
 				~ "exit 1\n");
 			assert(execute(["chmod", "+x", bwrap]).status == 0);
-			auto oldPath = environment["PATH"];
-			environment["PATH"] = bin ~ ":" ~ oldPath;
-			scope (exit) environment["PATH"] = oldPath;
+			auto pathEnv = ScopedEnv(["PATH": bin ~ ":" ~ environment.get("PATH", "")]);
 
 			auto existingTemps = dirEntries(tempDir(), "cydo-*", SpanMode.shallow)
 				.map!(entry => entry.name).array;
@@ -3143,7 +3136,9 @@ unittest
 
 unittest
 {
-	withSandboxedCommandTestRunner("failure",
+	auto gitEnv = testGitEnvironment();
+
+	withSandboxedCommandTestRunner(gitEnv, "failure",
 		(TaskSessionRunner runner, TaskData*, GitMetadataLaunchFixture) {
 			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(1,
 				["/bin/sh", "-c", "printf 'first\\nsecond\\n' >&2; exit 7"]));
@@ -3156,7 +3151,9 @@ unittest
 
 unittest
 {
-	withSandboxedCommandTestRunner("importable",
+	auto gitEnv = testGitEnvironment();
+
+	withSandboxedCommandTestRunner(gitEnv, "importable",
 		(TaskSessionRunner runner, TaskData* td, GitMetadataLaunchFixture) {
 			td.status = TaskStatus.importable;
 			assertThrown!Exception(runner.runInTaskSandbox(1, ["/bin/sh", "-c", ":"]));
@@ -3185,7 +3182,9 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 unittest
 {
 
-	withGitMetadataLaunchFixture("cydo-task-runner-cold-import-preview",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-cold-import-preview",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  operation:\n    model_class: large\n");
@@ -3291,7 +3290,7 @@ unittest
 	assert(access.path == historyFile);
 }
 
-version (unittest) private void assertRunnerMcpConfigCleanup(
+version (unittest) private void assertRunnerMcpConfigCleanup(scope ref const(ScopedEnv) gitEnv,
 	string fixtureName, string agentName, string executableEnvName, Agent agent,
 	bool stop = false,
 	void delegate(TaskSessionRunner, TaskData[int]*, string[]*) checkSession = null,
@@ -3305,7 +3304,7 @@ version (unittest) private void assertRunnerMcpConfigCleanup(
 	import std.file : exists, write;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
 
-	withGitMetadataLaunchFixture(fixtureName,
+	withGitMetadataLaunchFixture(gitEnv, fixtureName,
 		(GitMetadataLaunchFixture fixture) {
 			auto profileRoot = buildPath(fixture.root, agentName ~ "-profile");
 			auto executable = buildPath(fixture.root, agentName ~ "-blocking-agent");
@@ -3447,19 +3446,24 @@ version (unittest) private void assertRunnerMcpConfigCleanup(
 
 unittest
 {
-	assertRunnerMcpConfigCleanup("cydo-task-runner-copilot-mcp-cleanup", "copilot",
+	auto gitEnv = testGitEnvironment();
+
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-copilot-mcp-cleanup", "copilot",
 		"CYDO_COPILOT_BIN", new CopilotAgent());
 }
 
 unittest
 {
-	assertRunnerMcpConfigCleanup("cydo-task-runner-claude-stop", "claude",
+	auto gitEnv = testGitEnvironment();
+
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-claude-stop", "claude",
 		"CYDO_CLAUDE_BIN", new ClaudeCodeAgent(), true);
 }
 
 @("Claude MCP startup failure requests cancel through the runner without an intentional exit")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
 	import std.file : exists, readText;
 	import std.string : splitLines;
@@ -3472,7 +3476,7 @@ unittest
 	}
 
 	foreach (userEnd; [false, true])
-	assertRunnerMcpConfigCleanup(userEnd ? "cydo-task-runner-claude-end-before-mcp-failure"
+	assertRunnerMcpConfigCleanup(gitEnv, userEnd ? "cydo-task-runner-claude-end-before-mcp-failure"
 		: "cydo-task-runner-claude-mcp-failure", "claude",
 		"CYDO_CLAUDE_BIN", new ClaudeCodeAgent(), false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
@@ -3557,6 +3561,7 @@ SCRIPT");
 @("Claude stdin loss withdraws pending permission and queues Dead without signalling")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
 	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
 	import std.file : exists, write;
@@ -3565,7 +3570,7 @@ unittest
 
 	auto previous = signal(SIGPIPE, SIG_IGN);
 	scope (exit) signal(SIGPIPE, previous);
-	assertRunnerMcpConfigCleanup("cydo-task-runner-claude-stdin-loss", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-claude-stdin-loss", "claude",
 		"CYDO_CLAUDE_BIN", new ClaudeCodeAgent(), false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
 			auto session = cast(ClaudeCodeSession) runner.sessionForTask(1);
@@ -3646,9 +3651,10 @@ SCRIPT");
 @("Reap-first Claude exit notifies before settling queued wakes")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
 
-	assertRunnerMcpConfigCleanup("cydo-claude-reap-first", "claude", "CYDO_CLAUDE_BIN",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-claude-reap-first", "claude", "CYDO_CLAUDE_BIN",
 		new ClaudeCodeAgent(), false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
 			auto original = cast(ClaudeCodeSession) runner.sessionForTask(1);
@@ -3710,11 +3716,12 @@ SCRIPT");
 @("Codex thread setup failure settles a queued wake without a replacement")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
 
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
-	assertRunnerMcpConfigCleanup("cydo-codex-thread-setup-failure", "codex", "CYDO_CODEX_BIN",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-codex-thread-setup-failure", "codex", "CYDO_CODEX_BIN",
 		agent, false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
 			auto session = cast(CodexSession) runner.sessionForTask(1);
@@ -3754,8 +3761,9 @@ SCRIPT");
 @("A queued End keeps its superseding Dead when transport ending arrives")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-end-before-loss", "claude", "CYDO_CLAUDE_BIN", agent,
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-end-before-loss", "claude", "CYDO_CLAUDE_BIN", agent,
 		false, (runner, tasks, lifecycle) {
 			Exception rejection;
 			runner.wakeSession(1, (AgentSession) {
@@ -3774,8 +3782,9 @@ unittest
 @("Cancelling the old session leaves a later End in finish mode")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-end-mode", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-end-mode", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			auto original = agent.session;
 			original.exitOnClose = false;
@@ -3797,14 +3806,18 @@ unittest
 
 unittest
 {
-	assertRunnerMcpConfigCleanup("cydo-task-runner-copilot-stop", "copilot",
+	auto gitEnv = testGitEnvironment();
+
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-copilot-stop", "copilot",
 		"CYDO_COPILOT_BIN", new CopilotAgent(), true);
 }
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-sync-close", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-sync-close", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			runner.endTask(1);
 			drainNextTicks();
@@ -3816,8 +3829,10 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-processing-exit", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-processing-exit", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			(*tasks)[1].turns.observeTurn();
 			runner.endTask(1);
@@ -3829,10 +3844,12 @@ unittest
 
 unittest
 {
-	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.storage.persistence : Durability, Persistence;
+
+	auto gitEnv = testGitEnvironment();
 
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-subtask-turn-end", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-subtask-turn-end", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
 			task.status = TaskStatus.active;
@@ -3840,7 +3857,7 @@ unittest
 			task.turns.observeTurn();
 			enum turnStart = 42;
 			enum turnEnd = 43;
-			auto persistence = Persistence(":memory:", false);
+			auto persistence = Persistence(":memory:", Durability.fast);
 			assert(persistence.createTask() == task.tid);
 			persistence.setLastActive(task.tid, turnStart);
 			int writes;
@@ -3863,10 +3880,12 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	foreach (processing; [false, true])
 	{
 		auto agent = new SynchronousCloseTestAgent;
-		assertRunnerMcpConfigCleanup(processing ? "cydo-task-runner-processing-shutdown"
+		assertRunnerMcpConfigCleanup(gitEnv, processing ? "cydo-task-runner-processing-shutdown"
 			: "cydo-task-runner-idle-shutdown", "claude", "CYDO_CLAUDE_BIN", agent,
 			false, (runner, tasks, lifecycle) {
 				if (processing)
@@ -3887,10 +3906,12 @@ unittest
 
 	import cydo.foundation.testing : drainNextTicks;
 
+	auto gitEnv = testGitEnvironment();
+
 	foreach (replacementWorks; [false, true])
 	{
 		auto agent = new SynchronousCloseTestAgent;
-		assertRunnerMcpConfigCleanup(replacementWorks ? "cydo-task-runner-resume-work"
+		assertRunnerMcpConfigCleanup(gitEnv, replacementWorks ? "cydo-task-runner-resume-work"
 			: "cydo-task-runner-resume-idle", "claude", "CYDO_CLAUDE_BIN", agent,
 			false, (runner, tasks, lifecycle) {
 				auto task = &(*tasks)[1];
@@ -3932,8 +3953,10 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-unprompted-work", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-unprompted-work", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
 			assert(!task.turns.busy);
@@ -3950,8 +3973,10 @@ unittest
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-missing-task", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-missing-task", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			assert((*tasks).remove(1));
 			agent.session.result();
@@ -3968,7 +3993,7 @@ version (unittest) private enum PermissionTeardown
 	stop, closeStdin, observedExit, missingTask,
 }
 
-version (unittest) private void assertPermissionPromptTeardown(PermissionTeardown path)
+version (unittest) private void assertPermissionPromptTeardown(scope ref const(ScopedEnv) gitEnv, PermissionTeardown path)
 {
 	import ae.net.asockets : socketManager;
 	import std.process : environment;
@@ -3978,17 +4003,9 @@ version (unittest) private void assertPermissionPromptTeardown(PermissionTeardow
 
 	auto agent = new SynchronousCloseTestAgent;
 	WorkflowToolsBackend backend;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-permission-" ~ path.to!string, "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-permission-" ~ path.to!string, "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
-			auto previousShell = environment.get("SHELL");
-			environment["SHELL"] = "/bin/sh";
-			scope (exit)
-			{
-				if (previousShell is null)
-					environment.remove("SHELL");
-				else
-					environment["SHELL"] = previousShell;
-			}
+			auto env = ScopedEnv(["SHELL": "/bin/sh"]);
 
 			string[] shown;
 			int clears;
@@ -4097,25 +4114,35 @@ version (unittest) private void assertPermissionPromptTeardown(PermissionTeardow
 
 unittest
 {
-	assertPermissionPromptTeardown(PermissionTeardown.stop);
+	auto gitEnv = testGitEnvironment();
+
+	assertPermissionPromptTeardown(gitEnv, PermissionTeardown.stop);
 }
 unittest
 {
-	assertPermissionPromptTeardown(PermissionTeardown.closeStdin);
+	auto gitEnv = testGitEnvironment();
+
+	assertPermissionPromptTeardown(gitEnv, PermissionTeardown.closeStdin);
 }
 unittest
 {
-	assertPermissionPromptTeardown(PermissionTeardown.observedExit);
+	auto gitEnv = testGitEnvironment();
+
+	assertPermissionPromptTeardown(gitEnv, PermissionTeardown.observedExit);
 }
 unittest
 {
-	assertPermissionPromptTeardown(PermissionTeardown.missingTask);
+	auto gitEnv = testGitEnvironment();
+
+	assertPermissionPromptTeardown(gitEnv, PermissionTeardown.missingTask);
 }
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	auto agent = new SynchronousCloseTestAgent;
-	assertRunnerMcpConfigCleanup("cydo-task-runner-turn-abandonment", "claude",
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-turn-abandonment", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			agent.session.abandonCallback();
 			assert(*lifecycle == ["open", "abandon"]);
@@ -4128,7 +4155,9 @@ unittest
 
 unittest
 {
-	assertRunnerMcpConfigCleanup("cydo-task-runner-claude-mcp-cleanup", "claude",
+	auto gitEnv = testGitEnvironment();
+
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-claude-mcp-cleanup", "claude",
 		"CYDO_CLAUDE_BIN", new ClaudeCodeAgent());
 }
 
@@ -4136,7 +4165,9 @@ unittest
 {
 	import std.file : mkdirRecurse, write;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-registry-requirements",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-registry-requirements",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4188,11 +4219,10 @@ unittest
 			assert(!writablePaths.exact(memory).get.requirement.isNull);
 
 			auto managedCheckout = buildPath(fixture.workspaceRoot, "readonly-managed");
-			assert(execute(["git", "-C", fixture.primaryRepo, "worktree", "add", "--detach",
-				managedCheckout]).status == 0);
-			auto managedGitDir = execute(["git", "-C", managedCheckout, "rev-parse",
+			checkedTestGit(["-C", fixture.primaryRepo, "worktree", "add", "--detach",
+				managedCheckout]);
+			auto managedGitDir = checkedTestGit(["-C", managedCheckout, "rev-parse",
 				"--path-format=absolute", "--git-dir"]);
-			assert(managedGitDir.status == 0, managedGitDir.output);
 
 			TaskData[int] readonlyTasks;
 			readonlyTasks[2] = TaskData(2, "local", fixture.linkedCheckout);
@@ -4208,7 +4238,7 @@ unittest
 			assert(readonlyPaths.exact(fixture.linkedCheckout).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(fixture.linkedGitDir).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(managedCheckout).get.effectiveMode == PathMode.ro);
-			assert(readonlyPaths.exact(managedGitDir.output.strip).get.effectiveMode == PathMode.ro);
+			assert(readonlyPaths.exact(managedGitDir.strip).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(fixture.commonGitDir).get.effectiveMode == PathMode.ro);
 			assert(readonlyPaths.exact(taskDir).get.effectiveMode == PathMode.rw);
 			assert(readonlyPaths.exact(taskRoot).get.effectiveMode == PathMode.ro);
@@ -4222,7 +4252,9 @@ unittest
 	import std.algorithm : canFind;
 	import std.file : write;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-registry-conflicts",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-registry-conflicts",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4289,7 +4321,9 @@ unittest
 
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-git-requirement-joins",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-git-requirement-joins",
 		(GitMetadataLaunchFixture fixture) {
 			auto base = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
 				fixture.linkedCheckout, "base checkout");
@@ -4333,7 +4367,9 @@ unittest
 {
 	import std.algorithm : canFind;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-git-metadata-conflicts",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-git-metadata-conflicts",
 		(GitMetadataLaunchFixture fixture) {
 			auto modes = [PathMode.ro, PathMode.tmpfs, PathMode.empty_dir,
 				PathMode.empty_file];
@@ -4388,7 +4424,9 @@ unittest
 	import std.file : exists, mkdirRecurse, remove, symlink, write;
 	import std.process : environment;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-relocated-task-paths",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-relocated-task-paths",
 		(GitMetadataLaunchFixture fixture) {
 			auto physicalTaskRoot = buildPath(fixture.root, "moved", "tasks");
 			auto logicalTaskRoot = buildPath(fixture.workspaceRoot, ".cydo", "tasks");
@@ -4401,9 +4439,7 @@ unittest
 			auto fakeBin = buildPath(fixture.root, "bin");
 			mkdirRecurse(fakeBin);
 			write(buildPath(fakeBin, "bwrap"), "");
-			auto oldPath = environment.get("PATH", "");
-			environment["PATH"] = fakeBin ~ ":" ~ oldPath;
-			scope (exit) environment["PATH"] = oldPath;
+			auto pathEnv = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
 
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4437,14 +4473,15 @@ unittest
 
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-managed-linked-worktree",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-managed-linked-worktree",
 		(GitMetadataLaunchFixture fixture) {
 			auto managedCheckout = buildPath(fixture.workspaceRoot, "managed");
-			assert(execute(["git", "-C", fixture.primaryRepo, "worktree", "add", "--detach",
-				managedCheckout]).status == 0);
-			auto managedGitDir = execute(["git", "-C", managedCheckout, "rev-parse",
+			checkedTestGit(["-C", fixture.primaryRepo, "worktree", "add", "--detach",
+				managedCheckout]);
+			auto managedGitDir = checkedTestGit(["-C", managedCheckout, "rev-parse",
 				"--path-format=absolute", "--git-dir"]);
-			assert(managedGitDir.status == 0, managedGitDir.output);
 
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4469,7 +4506,7 @@ unittest
 			auto workDirMode = launch.processLaunch.sandbox.paths.exact(fixture.linkedCheckout);
 			auto baseGitMode = launch.processLaunch.sandbox.paths.exact(fixture.linkedGitDir);
 			auto worktreeMode = launch.processLaunch.sandbox.paths.exact(managedCheckout);
-			auto managedGitMode = launch.processLaunch.sandbox.paths.exact(managedGitDir.output.strip);
+			auto managedGitMode = launch.processLaunch.sandbox.paths.exact(managedGitDir.strip);
 			auto commonGitMode = launch.processLaunch.sandbox.paths.exact(fixture.commonGitDir);
 			assert(!workDirMode.isNull);
 			assert(!baseGitMode.isNull);
@@ -4484,22 +4521,21 @@ unittest
 		});
 }
 
-version (unittest) private void assertReadOnlyManagedWorktreeAccess(
+version (unittest) private void assertReadOnlyManagedWorktreeAccess(scope ref const(ScopedEnv) gitEnv,
 	string fixtureName, int tid, int parentTid, PathMode expectedMode)
 {
 	import std.conv : to;
 	import std.file : mkdirRecurse;
 
-	withGitMetadataLaunchFixture(fixtureName, (GitMetadataLaunchFixture fixture) {
+	withGitMetadataLaunchFixture(gitEnv, fixtureName, (GitMetadataLaunchFixture fixture) {
 		auto tasksRoot = buildPath(fixture.root, "tasks");
 		auto ownerTaskDir = buildPath(tasksRoot, "1");
 		mkdirRecurse(ownerTaskDir);
 		auto managedCheckout = buildPath(ownerTaskDir, "worktree");
-		assert(execute(["git", "-C", fixture.primaryRepo, "worktree", "add", "--detach",
-			managedCheckout]).status == 0);
-		auto managedGitDir = execute(["git", "-C", managedCheckout, "rev-parse",
+		checkedTestGit(["-C", fixture.primaryRepo, "worktree", "add", "--detach",
+			managedCheckout]);
+		auto managedGitDir = checkedTestGit(["-C", managedCheckout, "rev-parse",
 			"--path-format=absolute", "--git-dir"]);
-		assert(managedGitDir.status == 0, managedGitDir.output);
 
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n"
@@ -4524,7 +4560,7 @@ version (unittest) private void assertReadOnlyManagedWorktreeAccess(
 		auto paths = launch.processLaunch.sandbox.paths;
 		auto checkoutMode = paths.exact(fixture.linkedCheckout);
 		auto worktreeMode = paths.exact(managedCheckout);
-		auto gitDirMode = paths.exact(managedGitDir.output.strip);
+		auto gitDirMode = paths.exact(managedGitDir.strip);
 		assert(!checkoutMode.isNull && checkoutMode.get.effectiveMode == PathMode.ro,
 			"Base checkout must be mounted read-only");
 		assert(!worktreeMode.isNull && worktreeMode.get.effectiveMode == expectedMode,
@@ -4536,13 +4572,17 @@ version (unittest) private void assertReadOnlyManagedWorktreeAccess(
 
 unittest
 {
-	assertReadOnlyManagedWorktreeAccess("cydo-task-runner-readonly-owned-worktree",
+	auto gitEnv = testGitEnvironment();
+
+	assertReadOnlyManagedWorktreeAccess(gitEnv, "cydo-task-runner-readonly-owned-worktree",
 		1, 0, PathMode.rw);
 }
 
 unittest
 {
-	assertReadOnlyManagedWorktreeAccess("cydo-task-runner-readonly-shared-worktree",
+	auto gitEnv = testGitEnvironment();
+
+	assertReadOnlyManagedWorktreeAccess(gitEnv, "cydo-task-runner-readonly-shared-worktree",
 		2, 1, PathMode.ro);
 }
 
@@ -4550,7 +4590,9 @@ unittest
 {
 	import std.algorithm : canFind;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-create-worktree-tool",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-create-worktree-tool",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4603,7 +4645,9 @@ unittest
 {
 	import std.algorithm : canFind;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-create-worktree-cycle",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-create-worktree-cycle",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4648,7 +4692,9 @@ unittest
 
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-reaches-worktree-git-metadata",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-reaches-worktree-git-metadata",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4691,7 +4737,9 @@ unittest
 
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-non-git-managed-worktree",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-non-git-managed-worktree",
 		(GitMetadataLaunchFixture fixture) {
 			import std.algorithm : canFind;
 			import std.file : mkdirRecurse;
@@ -4730,7 +4778,9 @@ unittest
 
 unittest
 {
-	withGitMetadataLaunchFixture("cydo-task-runner-non-git-reaches-worktree",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-non-git-reaches-worktree",
 		(GitMetadataLaunchFixture fixture) {
 			import std.file : mkdirRecurse;
 
@@ -4895,7 +4945,8 @@ version (unittest) final class YieldGateTestAgent : ClaudeCodeAgent
 unittest
 {
 
-	withGitMetadataLaunchFixture("cydo-end-before-turn-result",
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-end-before-turn-result",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  runner:\n    model_class: large\n");
@@ -4955,7 +5006,7 @@ unittest
 		});
 }
 
-version (unittest) private void assertYieldGateRunnerCase(
+version (unittest) private void assertYieldGateRunnerCase(scope ref const(ScopedEnv) gitEnv,
 	string caseName, bool outputsPresent, bool consumerWaiting, bool failedTurn,
 	int exitCode, bool continuation, bool onYield, bool secondExit,
 	bool retryFails = false, bool highDisk = false, bool deferredScan = false,
@@ -4977,7 +5028,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 	import configy.attributes : SetInfo;
 	import cydo.domain.task_types.definition : substituteVars;
 	import cydo.domain.tasks.yield_gate : YieldGate;
-	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.mcp : McpResult;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
@@ -4986,17 +5037,16 @@ version (unittest) private void assertYieldGateRunnerCase(
 	import cydo.workflow.sessions.yield_gates : evaluateWorktreeBranchGate;
 	import cydo.workflow.workspace.worktree : WorktreeHeadStatus;
 
-	withGitMetadataLaunchFixture("cydo-yield-gate-" ~ caseName,
+	withGitMetadataLaunchFixture(gitEnv, "cydo-yield-gate-" ~ caseName,
 		(GitMetadataLaunchFixture fixture) {
-			auto oldPath = environment.get("PATH", "");
-			scope (exit) environment["PATH"] = oldPath;
+			ScopedEnv pathEnv;
 			if (isolateFilesystem)
 			{
 				// The test agent never executes the sandbox command.
 				auto fakeBin = buildPath(fixture.root, "bin");
 				mkdirRecurse(fakeBin);
 				write(buildPath(fakeBin, "bwrap"), "");
-				environment["PATH"] = fakeBin ~ ":" ~ oldPath;
+				pathEnv = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
 			}
 			auto yaml = "task_types:\n"
 				~ "  runner:\n"
@@ -5020,7 +5070,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 			config.workspaces = [WorkspaceConfig(name: "local", root: fixture.workspaceRoot,
 				sandbox: workspaceSandbox)];
 
-			auto persistence = Persistence(buildPath(fixture.root, "yield-gates.db"), false);
+			auto persistence = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast);
 			assert(persistence.createTask("local", fixture.linkedCheckout) == 1);
 			TaskData[int] tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
@@ -5034,7 +5084,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				mask.mark(YieldGate.diskCleanup);
 				tasks[1].naggedYieldGates = mask;
 				persistence.setYieldGatesNagged(1, mask);
-				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
+				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 					.loadTasks()[0].naggedYieldGates.bits == 3);
 			}
 			auto agent = new YieldGateTestAgent;
@@ -5149,7 +5199,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 					if (heldEventAtIdle)
 						assert(deliveries == 0 && failedDeliveries == 0);
-					auto storedMask = Persistence(buildPath(fixture.root, "yield-gates.db"), false)
+					auto storedMask = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 						.loadTasks()[0].naggedYieldGates;
 					assert(storedMask.contains(finding.gate));
 					if (finding.gate == YieldGate.outputs)
@@ -5159,7 +5209,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 						assert(finding.vars["worktree_path"] == fixture.linkedCheckout);
 						assert(finding.vars["branch"] == "cydo/7");
 						assert(finding.vars["head"] == "a detached HEAD at abc");
-						auto templatePath = buildPath(environment.get("CYDO_TEST_DEFS", "defs"),
+						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "worktree_branch.md");
 						auto body = substituteVars(readText(templatePath), finding.vars);
 						assert(body.canFind("Your worktree " ~ fixture.linkedCheckout
@@ -5172,7 +5222,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					{
 						assert(finding.gate == YieldGate.diskCleanup);
 						assert(finding.vars["total_bytes"] == "10485760");
-						auto templatePath = buildPath(environment.get("CYDO_TEST_DEFS", "defs"),
+						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "disk_cleanup.md");
 						auto body = substituteVars(readText(templatePath), finding.vars);
 						auto temporaryDir = isolateFilesystem ? "/tmp/cydo-task-1" : hostTemporaryDir;
@@ -5491,7 +5541,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					assert(retryGates == expectedRetries[0 .. i + 1]);
 					assert(scans == 0 && deliveries == 0);
 					tasks[1].naggedYieldGates = Persistence(buildPath(fixture.root,
-						"yield-gates.db"), false).loadTasks()[0].naggedYieldGates;
+						"yield-gates.db"), Durability.fast).loadTasks()[0].naggedYieldGates;
 					runner.resumeTask(1).ignoreResult();
 					drainNextTicks();
 					agent.session.result();
@@ -5602,7 +5652,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					assert(collectException(drainNextTicks()) is diskRetryError);
 					assert(tasks[1].status == TaskStatus.active);
 					assert(tasks[1].naggedYieldGates.bits == 2);
-					assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
+					assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 						.loadTasks()[0].naggedYieldGates.bits == 2);
 					assert(failedDeliveries == 0 && retries == 1 && deliveries == 0);
 					return;
@@ -5625,7 +5675,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				== (bothNagged || outputsFire));
 			assert(tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup)
 				== (bothNagged || diskFires));
-			auto storedBits = Persistence(buildPath(fixture.root, "yield-gates.db"), false)
+			auto storedBits = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 				.loadTasks()[0].naggedYieldGates.bits;
 			assert(storedBits == (bothNagged ? 3 : outputsFire ? 1 : diskFires ? 2 : 0),
 				caseName ~ " stored bits " ~ to!string(storedBits));
@@ -5662,7 +5712,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 						agent.session.exit(0);
 						socketManager.loop();
 						assert(tasks[1].naggedYieldGates.bits == 0);
-						assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
+						assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 							.loadTasks()[0].naggedYieldGates.bits == 0);
 					}
 					diskEvaluation.usage.totalBytes = 10_485_760;
@@ -5677,14 +5727,14 @@ version (unittest) private void assertYieldGateRunnerCase(
 				socketManager.loop();
 				assert(retries == 1);
 				assert(tasks[1].naggedYieldGates.bits == (laterHigh ? 2 : 1));
-				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
+				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 					.loadTasks()[0].naggedYieldGates.bits == (laterHigh ? 2 : 1));
 				return;
 			}
 			if (secondExit)
 			{
 				tasks[1].naggedYieldGates = Persistence(buildPath(fixture.root,
-					"yield-gates.db"), false).loadTasks()[0].naggedYieldGates;
+					"yield-gates.db"), Durability.fast).loadTasks()[0].naggedYieldGates;
 				if (diskFirstThenMissing)
 				{
 					assert(tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup));
@@ -5721,26 +5771,34 @@ version (unittest) private void assertYieldGateRunnerCase(
 
 unittest
 {
-	assertYieldGateRunnerCase("branch-off", true, true, false, 0,
+	auto gitEnv = testGitEnvironment();
+
+	assertYieldGateRunnerCase(gitEnv, "branch-off", true, true, false, 0,
 		false, false, false, branchOff: true);
 }
 
 unittest
 {
-	assertYieldGateRunnerCase("outputs-then-branch", false, true, false, 0,
+	auto gitEnv = testGitEnvironment();
+
+	assertYieldGateRunnerCase(gitEnv, "outputs-then-branch", false, true, false, 0,
 		false, false, false, branchOff: true);
 }
 
 unittest
 {
-	assertYieldGateRunnerCase("held-event-at-idle", false, false, false, 0,
+	auto gitEnv = testGitEnvironment();
+
+	assertYieldGateRunnerCase(gitEnv, "held-event-at-idle", false, false, false, 0,
 		false, false, false, false, false, false, null, false, false, false,
 		false, false, false, true);
 }
 
 unittest
 {
-	assertYieldGateRunnerCase("unanswered-follow-up", false, false, false, 0,
+	auto gitEnv = testGitEnvironment();
+
+	assertYieldGateRunnerCase(gitEnv, "unanswered-follow-up", false, false, false, 0,
 		false, false, false, false, false, false, null, false, false, false,
 		false, false, false, false, true);
 }
@@ -5748,14 +5806,16 @@ unittest
 @("successful reminder turn does not remind a settled subtask again for the same question")
 unittest
 {
-	assertYieldGateRunnerCase("repeated-answer-reminder", false, false, false, 0,
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "repeated-answer-reminder", false, false, false, 0,
 		false, false, false, unansweredFollowUp: true, repeatReminderTurn: true);
 }
 
 @("translated error turns do not send answer reminders to a settled subtask")
 unittest
 {
-	assertYieldGateRunnerCase("unanswered-follow-up-error", false, false, true, 0,
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "unanswered-follow-up-error", false, false, true, 0,
 		false, false, false, false, false, false, null, false, false, false,
 		false, false, false, false, true);
 }
@@ -5763,93 +5823,102 @@ unittest
 @("translated error turns preserve an owed question during an accepted continuation")
 unittest
 {
-	assertYieldGateRunnerCase("unanswered-follow-up-switch-mode", false, false, true, 0,
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "unanswered-follow-up-switch-mode", false, false, true, 0,
 		true, false, false, false, false, false, null, false, false, false,
 		false, false, false, false, true);
 }
 
 unittest
 {
-	assertYieldGateRunnerCase("missing", false, true, false, 0, false, false, true);
-	assertYieldGateRunnerCase("retry-fails", false, true, false, 0, false, false, true, true);
-	assertYieldGateRunnerCase("present", true, true, false, 0, false, false, false);
-	assertYieldGateRunnerCase("nonzero", false, true, false, 1, false, false, false);
-	assertYieldGateRunnerCase("failed-turn", false, true, true, 0, false, false, false);
-	assertYieldGateRunnerCase("no-consumer", false, false, false, 0, false, false, false);
-	assertYieldGateRunnerCase("continuation", false, true, false, 0, true, false, false);
-	assertYieldGateRunnerCase("on-yield", false, true, false, 0, false, true, false);
+	auto gitEnv = testGitEnvironment();
+
+	assertYieldGateRunnerCase(gitEnv, "missing", false, true, false, 0, false, false, true);
+	assertYieldGateRunnerCase(gitEnv, "retry-fails", false, true, false, 0, false, false, true, true);
+	assertYieldGateRunnerCase(gitEnv, "present", true, true, false, 0, false, false, false);
+	assertYieldGateRunnerCase(gitEnv, "nonzero", false, true, false, 1, false, false, false);
+	assertYieldGateRunnerCase(gitEnv, "failed-turn", false, true, true, 0, false, false, false);
+	assertYieldGateRunnerCase(gitEnv, "no-consumer", false, false, false, 0, false, false, false);
+	assertYieldGateRunnerCase(gitEnv, "continuation", false, true, false, 0, true, false, false);
+	assertYieldGateRunnerCase(gitEnv, "on-yield", false, true, false, 0, false, true, false);
 }
 
 @("End dispatches a successor only on a zero exit")
 unittest
 {
+	auto gitEnv = testGitEnvironment();
 	import std.conv : to;
 
 	foreach (exitCode; [0, 1])
 	{
 		auto name = "end-" ~ to!string(exitCode);
-		assertYieldGateRunnerCase(name, true, false, false, exitCode,
+		assertYieldGateRunnerCase(gitEnv, name, true, false, false, exitCode,
 			false, false, false, userEnd: true);
-		assertYieldGateRunnerCase(name ~ "-continuation", true, false, false, exitCode,
+		assertYieldGateRunnerCase(gitEnv, name ~ "-continuation", true, false, false, exitCode,
 			true, false, false, userEnd: true);
-		assertYieldGateRunnerCase(name ~ "-on-yield", true, false, false, exitCode,
+		assertYieldGateRunnerCase(gitEnv, name ~ "-on-yield", true, false, false, exitCode,
 			false, true, false, userEnd: true);
 	}
-	assertYieldGateRunnerCase("end-completed", true, false, false, 1,
+	assertYieldGateRunnerCase(gitEnv, "end-completed", true, false, false, 1,
 		false, false, false, userEnd: true, statusAtEnd: TaskStatus.completed);
 }
 
 @("disk cleanup prompt uses the task-visible temporary directory")
 unittest
 {
-	assertYieldGateRunnerCase("disk-path-isolated", true, true, false, 0,
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "disk-path-isolated", true, true, false, 0,
 		false, false, false, highDisk: true, isolateFilesystem: true);
-	assertYieldGateRunnerCase("disk-path-host", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-path-host", true, true, false, 0,
 		false, false, false, highDisk: true);
 }
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	// The awaiting parent stays unresolved until the disk promise settles.
-	assertYieldGateRunnerCase("disk-deferred-pass", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-deferred-pass", true, true, false, 0,
 		false, false, false, false, false, true);
-	assertYieldGateRunnerCase("disk-deferred-retry", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-deferred-retry", true, true, false, 0,
 		false, false, false, false, true, true);
 	// Outputs preempt scanning, then disk remains eligible at the next exit.
-	assertYieldGateRunnerCase("outputs-then-disk", false, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "outputs-then-disk", false, true, false, 0,
 		false, false, true, false, true);
-	assertYieldGateRunnerCase("no-consumer-high-disk", true, false, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "no-consumer-high-disk", true, false, false, 0,
 		false, false, false, false, true);
-	assertYieldGateRunnerCase("failed-turn-high-disk", true, true, true, 0,
+	assertYieldGateRunnerCase(gitEnv, "failed-turn-high-disk", true, true, true, 0,
 		false, false, false, false, true);
-	assertYieldGateRunnerCase("nonzero-high-disk", true, true, false, 1,
+	assertYieldGateRunnerCase(gitEnv, "nonzero-high-disk", true, true, false, 1,
 		false, false, false, false, true);
-	assertYieldGateRunnerCase("continuation-high-disk", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "continuation-high-disk", true, true, false, 0,
 		true, false, false, false, true);
-	assertYieldGateRunnerCase("on-yield-high-disk", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "on-yield-high-disk", true, true, false, 0,
 		false, true, false, false, true);
-	assertYieldGateRunnerCase("both-gates-nagged", false, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "both-gates-nagged", false, true, false, 0,
 		false, false, false, false, true, false, null, false, true);
-	assertYieldGateRunnerCase("disk-then-missing-output", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-then-missing-output", true, true, false, 0,
 		false, false, true, false, true, false, null, false, false, true);
-	assertYieldGateRunnerCase("later-disk-growth", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "later-disk-growth", true, true, false, 0,
 		false, false, false, false, false, false, null, false, false, false, true);
-	assertYieldGateRunnerCase("later-output-loss", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "later-output-loss", true, true, false, 0,
 		false, false, false, false, false, false, null, false, false, false, false, true);
 }
 
 unittest
 {
+	auto gitEnv = testGitEnvironment();
+
 	foreach (mode; ["relaunch", "archive", "removal", "stop", "generation", "consumer", "goal-alive"])
-		assertYieldGateRunnerCase("disk-stale-" ~ mode, true, true, false, 0,
+		assertYieldGateRunnerCase(gitEnv, "disk-stale-" ~ mode, true, true, false, 0,
 			false, false, false, false, true, true, mode);
-	assertYieldGateRunnerCase("disk-stale-generation-rejection", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-stale-generation-rejection", true, true, false, 0,
 		false, false, false, false, true, true, "generation-reject", true);
-	assertYieldGateRunnerCase("disk-stop-rejected-late-scan", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-stop-rejected-late-scan", true, true, false, 0,
 		false, false, false, false, true, true, "stop-reject", true);
-	assertYieldGateRunnerCase("disk-scan-rejection", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-scan-rejection", true, true, false, 0,
 		false, false, false, false, false, true, null, true);
-	assertYieldGateRunnerCase("disk-retry-submission-failure", true, true, false, 0,
+	assertYieldGateRunnerCase(gitEnv, "disk-retry-submission-failure", true, true, false, 0,
 		false, false, false, false, true, true, null, false,
 		false, false, false, false, true);
 }
@@ -5940,7 +6009,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import std.algorithm : canFind;
 	import std.string : strip;
 	static import std.file;
-	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.domain.tasks.model : parseTaskStatus;
@@ -5952,7 +6021,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
 	import cydo.workflow.tools.backend : RecordingEnricher, WorkflowToolsBackend, WorkflowToolsHost, awaitTestMailboxEvent;
 
-	withGitMetadataLaunchFixture("cydo-recorded-yield", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-recorded-yield", (GitMetadataLaunchFixture fixture) {
 		enum mainReport = "main report";
 		enum nestedReport = "nested child report";
 		enum continuedReport = "continuing";
@@ -5963,7 +6033,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		enum switchPrompt = "Source report: {{ result_text }}";
 		enum rejectedPrompt = "Successor prompt rejected";
 		auto dbPath = buildPath(fixture.root, "recorded-yield.db");
-		auto persistence = Persistence(dbPath, false);
+		auto persistence = Persistence(dbPath, Durability.fast);
 		TaskData[int] tasks;
 		foreach (tid; 1 .. (probe.queuedAsk || probe.presentedAsk
 			|| probe.askBeforeYield || probe.askAfterYield || probe.nestedBatch
@@ -6183,14 +6253,14 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			appendTaskDiagnostic: (int tid, string subject, string body) => body,
 			broadcastAppendedTaskEvent: (int tid, string event) {},
 			markYieldGateNagged: (int tid, YieldGate gate) {
-				assert(Persistence(dbPath, false).loadTasks()[1].resultText == expectedAtRefusal);
+				assert(Persistence(dbPath, Durability.fast).loadTasks()[1].resultText == expectedAtRefusal);
 				child.naggedYieldGates.mark(gate);
 				persistence.setYieldGatesNagged(tid, child.naggedYieldGates);
 			},
 			requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 				refused ~= finding.gate;
 				gateClaim = runner.claimTurn(tid, TurnPurpose.gate);
-				assert(Persistence(dbPath, false).loadTasks()[1].naggedYieldGates.contains(finding.gate));
+				assert(Persistence(dbPath, Durability.fast).loadTasks()[1].naggedYieldGates.contains(finding.gate));
 			},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(tid == 2 && target is agent.session && !retryToolCall);
@@ -6224,7 +6294,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		wakeFailedChild = &spawn;
 		void reload()
 		{
-			persistence = Persistence(dbPath, false);
+			persistence = Persistence(dbPath, Durability.fast);
 			auto row = persistence.loadTasks()[1];
 			assert(row.tid == 2);
 			tasks[2] = TaskData(2, row.workspace, row.projectPath);
@@ -6255,7 +6325,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				drainNextTicks();
 				assert(child.status == TaskStatus.failed && agent.session.stdinClosed);
 			}
-			auto db = Persistence(dbPath, false);
+			auto db = Persistence(dbPath, Durability.fast);
 			assert(db.loadTasks()[1].status == "failed");
 			auto outcome = db.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
 			assert(outcome.tid == 2 && outcome.status == "error" && outcome.summary == summary);
@@ -6277,7 +6347,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			drainNextTicks();
 			assert(child.status == TaskStatus.failed && child.turns.quiescent);
 			assert(childSubmissions.length == 1 && agent.session.endModes.length == 1);
-			assert(Persistence(dbPath, false).loadTaskDeps()[0].results[0]
+			assert(Persistence(dbPath, Durability.fast).loadTaskDeps()[0].results[0]
 				.jsonParse!TaskResult.summary == expected);
 		}
 
@@ -6372,7 +6442,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		if (answerOwed)
 		{
 			assert(reminders == 1 && !agent.session.stdinClosed && refused.length == 0);
-			assert(!Persistence(dbPath, false).loadTasks()[1].yielded);
+			assert(!Persistence(dbPath, Durability.fast).loadTasks()[1].yielded);
 			answerOwed = false;
 			agent.session.result(false, "second turn");
 		}
@@ -6395,7 +6465,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			if (deferScan)
 			{
 				assert(scanCount == 1);
-				auto db = Persistence(dbPath, false);
+				auto db = Persistence(dbPath, Durability.fast);
 				auto row = db.loadTasks()[1];
 				assert(row.yielded && row.resultText == mainReport);
 				assert(row.naggedYieldGates.bits == 0 && db.loadTaskDeps()[0].results == [""]);
@@ -6478,7 +6548,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				assert(caught == interrupted, caught);
 				interruptBeforeSlot = false;
 
-				auto db = Persistence(dbPath, false);
+				auto db = Persistence(dbPath, Durability.fast);
 				auto row = db.loadTasks()[1];
 				assert(row.yielded && row.status == "failed" && row.resultText == expected);
 				assert(db.loadTaskDeps()[0].results == [""]);
@@ -6551,7 +6621,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					auto expectedBeforeExit = switching
 						? mainReport ~ recordedYieldNote ~ "first detail\nπ second detail" : expectedAtRefusal;
 					assert(child.status == TaskStatus.active && child.resultText == expectedBeforeExit);
-					auto beforeExit = Persistence(dbPath, false);
+					auto beforeExit = Persistence(dbPath, Durability.fast);
 					assert(beforeExit.loadTaskDeps()[0].results == [""]);
 					assert(beforeExit.loadTasks()[1].resultText == expectedBeforeExit);
 				}
@@ -6616,7 +6686,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			socketManager.loop();
 			if (switchFails)
 			{
-				auto row = Persistence(dbPath, false).loadTasks()[1];
+				auto row = Persistence(dbPath, Durability.fast).loadTasks()[1];
 				assert(row.taskType == "runner" && row.yielded);
 				assert(childSubmissions.length == 0);
 			}
@@ -6629,7 +6699,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				assert(childSubmissions[0].canFind("Source report: " ~ preSwitchReport));
 				if (expectsReminder)
 					assert(childSubmissions[1].canFind(switchQuestion));
-				auto row = Persistence(dbPath, false).loadTasks()[1];
+				auto row = Persistence(dbPath, Durability.fast).loadTasks()[1];
 				assert(child.taskType == "successor" && !child.turns.yielded && child.resultText == "");
 				assert(row.taskType == "successor" && !row.yielded && row.resultText == "");
 				assert(row.naggedYieldGates.contains(YieldGate.outputs));
@@ -6655,7 +6725,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					answerQuestion();
 					agent.session.result(false, switchReport);
 					assert(child.resultText == switchReport);
-					assert(Persistence(dbPath, false).loadTasks()[1].resultText == switchReport);
+					assert(Persistence(dbPath, Durability.fast).loadTasks()[1].resultText == switchReport);
 				}
 				agent.session.exit(0);
 				socketManager.loop();
@@ -7012,12 +7082,12 @@ unittest
 }
 
 // Drive the production completion and exit handlers with a controllable session.
-version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunnerHost host,
+version (unittest) void finishFollowUpSession(scope ref const(ScopedEnv) gitEnv, TaskData* child, TaskSessionRunnerHost host,
 	bool failed = false, bool onYield = false, string text = "done")
 {
 	import ae.net.asockets : socketManager;
 
-	withGitMetadataLaunchFixture("cydo-follow-up-exit",
+	withGitMetadataLaunchFixture(gitEnv, "cydo-follow-up-exit",
 		(GitMetadataLaunchFixture fixture) {
 			auto yaml = "task_types:\n  " ~ child.taskType ~ ":\n    model_class: large\n";
 			if (onYield)
@@ -7067,13 +7137,15 @@ unittest
 {
 	import std.algorithm : canFind;
 
+	auto gitEnv = testGitEnvironment();
+
 	auto child = TaskData(2, "local", "");
 	child.taskType = "runner";
 	child.parentTid = 1;
 	child.relationType = "subtask";
 	child.status = TaskStatus.active;
 	int recordCalls;
-	finishFollowUpSession(&child, TaskSessionRunnerHost(
+	finishFollowUpSession(gitEnv, &child, TaskSessionRunnerHost(
 		getTask: (int tid) => tid == 2 ? &child : null,
 		hasLiveBatchOwner: (int tid) => false,
 		hasPendingChildQuestion: (int tid) => false,
@@ -7675,13 +7747,14 @@ unittest
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
 
+	auto gitEnv = testGitEnvironment();
 	foreach (malformed, diagnostic; [
 		`{"type":"user","uuid":"bad","isSidechain":"true"}`:
 			"expected boolean, got string [line 1, field isSidechain]",
 		`{"type":"queue-operation","uuid":"bad","operation":"enqueue","content":12}`:
 			"expected string, got number. Claude queue content must be a string [line 1, field content]",
 	])
-		withGitMetadataLaunchFixture("cydo-task-runner-malformed-exit-history",
+		withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-malformed-exit-history",
 			(GitMetadataLaunchFixture fixture) {
 				auto catalog = gitMetadataTaskCatalog(fixture,
 					"task_types:\n  runner:\n    model_class: large\n");
@@ -7792,7 +7865,8 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
-	withGitMetadataLaunchFixture("cydo-codex-exit", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-codex-exit", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  runner:\n    model_class: large\n");
 		auto agent = new UnattachedExitTestCodexAgent;
@@ -8083,7 +8157,9 @@ unittest
 	import std.algorithm : canFind;
 	import std.exception : collectException;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-unsandboxed-verdict",
+	auto gitEnv = testGitEnvironment();
+
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-unsandboxed-verdict",
 		(GitMetadataLaunchFixture fixture) {
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -8179,8 +8255,9 @@ unittest
 	import std.exception : collectException;
 
 	enum Site { activate, publish, publishAfterDead, finalizeAfterDead }
+	auto gitEnv = testGitEnvironment();
 	foreach (site; [Site.activate, Site.publish, Site.publishAfterDead, Site.finalizeAfterDead])
-		withGitMetadataLaunchFixture("cydo-installation-failure",
+		withGitMetadataLaunchFixture(gitEnv, "cydo-installation-failure",
 			(GitMetadataLaunchFixture fixture) {
 				auto catalog = gitMetadataTaskCatalog(fixture,
 					"task_types:\n  runner:\n    model_class: large\n");
@@ -8322,7 +8399,8 @@ unittest // Only launches that render developer prompts check the stored role te
 	import configy.attributes : SetInfo;
 	import std.file : mkdirRecurse, write;
 
-	withGitMetadataLaunchFixture("cydo-task-override-template-gate", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-override-template-gate", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: large}\n");
 		auto systemPrompts = buildPath(fixture.root, "defs", "system_prompts");
@@ -8373,7 +8451,8 @@ unittest
 	import configy.attributes : SetInfo;
 	import std.exception : collectException;
 
-	withGitMetadataLaunchFixture("cydo-task-override-isolation", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-override-isolation", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: large}\n");
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
@@ -8419,7 +8498,8 @@ unittest
 	import configy.attributes : SetInfo;
 	import std.exception : collectException;
 
-	withGitMetadataLaunchFixture("cydo-task-override-shared-worktree", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-override-shared-worktree", (GitMetadataLaunchFixture fixture) {
 		auto checkout = buildPath(fixture.workspaceRoot, "managed");
 		assert(execute(["git", "-C", fixture.primaryRepo, "worktree", "add", "--detach",
 			checkout]).status == 0);
@@ -8468,7 +8548,8 @@ unittest
 	import cydo.runtime.config : ModelSpecFields;
 	import std.exception : collectException;
 
-	withGitMetadataLaunchFixture("cydo-task-override-model", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-override-model", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  worker: {model_class: '{{ workspace }}'}\n");
 		TaskData[int] tasks;
@@ -8519,7 +8600,8 @@ unittest
 
 unittest // A historical task's usage profile is cached even if its workspace disappears.
 {
-	withGitMetadataLaunchFixture("cydo-usage-profile-cache", (GitMetadataLaunchFixture fixture) {
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-usage-profile-cache", (GitMetadataLaunchFixture fixture) {
 		auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}");
 		TaskData[int] tasks;
 		tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
@@ -8641,7 +8723,8 @@ unittest
 version (unittest) package(cydo) void withShutdownTestSession(
 	void delegate(TaskSessionRunner) test)
 {
-	assertRunnerMcpConfigCleanup("cydo-app-shutdown", "claude", "CYDO_CLAUDE_BIN",
+	auto gitEnv = testGitEnvironment();
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-app-shutdown", "claude", "CYDO_CLAUDE_BIN",
 		new ClaudeCodeAgent, false, (runner, tasks, lifecycle) {
 			test(runner);
 			assert(*lifecycle == ["open", "close"]);

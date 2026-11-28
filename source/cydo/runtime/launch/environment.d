@@ -1,5 +1,7 @@
 module cydo.runtime.launch.environment;
 
+version (unittest) import cydo.foundation.testing : ScopedEnv;
+
 import std.exception : enforce;
 import std.path : buildPath, isAbsolute;
 import std.process : environment;
@@ -82,23 +84,10 @@ unittest
 	auto hostProfile = buildPath(root, "host-profile");
 	auto explicitHome = buildPath(root, "explicit-home");
 	auto explicitProfile = buildPath(root, "explicit-profile");
-	auto oldHome = environment.get("HOME", "");
-	auto oldProfile = environment.get("CODEX_HOME", "");
-	bool hadHome = "HOME" in environment;
-	bool hadProfile = "CODEX_HOME" in environment;
-	scope (exit)
-	{
-		if (hadHome)
-			environment["HOME"] = oldHome;
-		else
-			environment.remove("HOME");
-		if (hadProfile)
-			environment["CODEX_HOME"] = oldProfile;
-		else
-			environment.remove("CODEX_HOME");
-	}
-	environment["HOME"] = hostHome;
-	environment["CODEX_HOME"] = hostProfile;
+	auto env = ScopedEnv([
+		"HOME": hostHome,
+		"CODEX_HOME": hostProfile,
+	]);
 
 	auto rule = NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
 	void expectConfigurationFailure(void delegate() action, string expectedText)
