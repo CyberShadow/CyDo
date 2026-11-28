@@ -2,6 +2,7 @@ module cydo.agent.drivers.copilot;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
+import std.algorithm : canFind;
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
@@ -427,7 +428,8 @@ class CopilotAgent : Agent
 		meta = agent.readSessionMeta(session);
 		assert(meta.projectPath == "");
 
-		auto initEvents = agent.translateHistoryLine(
+		auto replay = agent.createHistoryReplay();
+		auto initEvents = replay.translateHistoryLine(
 			`{"type":"session.start","id":"start-id","timestamp":"2026-09-09T22:10:03.180Z","data":{"sessionId":"persisted-session","selectedModel":"claude-opus-4.6","context":{"cwd":"/workspace"}}}`,
 			1);
 		assert(initEvents.length == 1);
@@ -435,7 +437,7 @@ class CopilotAgent : Agent
 		assert(init.model == "claude-opus-4.6");
 		assert(init.cwd == "/workspace");
 
-		auto userEvents = agent.translateHistoryLine(
+		auto userEvents = replay.translateHistoryLine(
 			`{"type":"user.message","id":"user-id","data":{"content":"real user content"}}`, 2);
 		assert(userEvents.length == 1);
 		assert(userEvents[0].ts == AbsTime.init);
@@ -448,7 +450,7 @@ class CopilotAgent : Agent
 	{
 		import std.datetime.systime : SysTime;
 
-		auto events = translateHistoryLine(
+		auto events = (new CopilotAgent).createHistoryReplay().translateHistoryLine(
 			`{"type":"user.message","id":"user-id","timestamp":"2026-03-30T14:29:14.993Z",`
 			~ `"data":{"content":"hello"}}`, 1);
 		assert(events.length == 1);
@@ -457,14 +459,81 @@ class CopilotAgent : Agent
 
 	unittest
 	{
-		import std.algorithm.searching : canFind;
+		@JSONPartial static struct ResultProbe
+		{
+			string type;
+			@JSONOptional JSONFragment total_cost_usd;
+		}
 
-		auto events = translateHistoryLine(
+		auto events = (new CopilotAgent).createHistoryReplay().translateHistoryLine(
 			`{"type":"assistant.turn_end","id":"turn-end","data":{}}`, 1);
 		assert(events.length == 1);
-		auto translated = events[0].translated;
-		assert(translated.canFind(`"type":"turn/result"`), translated);
-		assert(!translated.canFind(`"total_cost_usd"`), translated);
+		auto result = jsonParse!ResultProbe(events[0].translated);
+		assert(result.type == "turn/result");
+		assert(result.total_cost_usd.json is null);
+	}
+
+	unittest
+	{
+		auto replay = (new CopilotAgent).createHistoryReplay();
+		auto start = replay.translateHistoryLine(
+			`{"type":"tool.execution_start","id":"start","data":{"toolCallId":"child","parentToolCallId":"parent"}}`, 1);
+		assert(jsonParse!ItemStartedEvent(start[0].translated).parent_tool_use_id == "parent");
+
+		auto events = replay.translateHistoryLine(
+			`{"type":"tool.execution_complete","id":"done","data":{"toolCallId":"child","parentToolCallId":"wrong-parent"}}`, 2);
+		assert(jsonParse!TurnStopEvent(events[$ - 1].translated).parent_tool_use_id == "parent");
+		events = replay.translateHistoryLine(
+			`{"type":"tool.execution_complete","id":"unmatched","data":{"toolCallId":"child","parentToolCallId":"wrong-parent"}}`, 3);
+		assert(jsonParse!TurnStopEvent(events[$ - 1].translated).parent_tool_use_id.length == 0);
+	}
+
+	unittest
+	{
+		auto replay = (new CopilotAgent).createHistoryReplay();
+		replay.translateHistoryLine(
+			`{"type":"tool.execution_start","id":"start","data":{"toolCallId":"child","parentToolCallId":"parent"}}`, 1);
+		replay.translateHistoryLine(
+			`{"type":"tool.execution_start","id":"start2","data":{"toolCallId":"child2","parentToolCallId":"parent"}}`, 2);
+		enum end = `{"type":"assistant.turn_end","id":"turn-end","data":{}}`;
+		auto events = replay.translateHistoryLine(end, 3);
+		assert(events.length == 4);
+		assert(jsonParse!ItemCompletedEvent(events[0].translated).item_id == "child");
+		assert(jsonParse!ItemCompletedEvent(events[1].translated).item_id == "child2");
+		assert(jsonParse!TurnStopEvent(events[2].translated).parent_tool_use_id == "parent");
+		assert(translatedEventHead(events[3].translated).type == "turn/result");
+		assert(replay.translateHistoryLine(end, 4).length == 1);
+
+		auto root = replay.translateHistoryLine(
+			`{"type":"tool.execution_start","id":"root-start","data":{"toolCallId":"root"}}`, 5);
+		assert(root.length == 1);
+		assert(jsonParse!ItemStartedEvent(root[0].translated).parent_tool_use_id.length == 0);
+		auto late = replay.translateHistoryLine(
+			`{"type":"tool.execution_complete","id":"late","data":{"toolCallId":"child"}}`, 6);
+		assert(late.length == 2);
+		assert(jsonParse!ItemCompletedEvent(late[0].translated).item_id == "child");
+		assert(jsonParse!ItemResultEvent(late[1].translated).item_id == "child");
+	}
+
+	@("a late Copilot root completion does not stop the next turn")
+	unittest
+	{
+		auto replay = (new CopilotAgent).createHistoryReplay();
+		auto start = replay.translateHistoryLine(
+			`{"type":"tool.execution_start","id":"old-start","data":{"toolCallId":"old"}}`, 1);
+		assert(jsonParse!ItemStartedEvent(start[0].translated).parent_tool_use_id.length == 0);
+		auto end = replay.translateHistoryLine(
+			`{"type":"assistant.turn_end","id":"turn-end","data":{}}`, 2);
+		assert(translatedEventHead(end[$ - 1].translated).type == "turn/result");
+		auto next = replay.translateHistoryLine(
+			`{"type":"tool.execution_start","id":"next-start","data":{"toolCallId":"next"}}`, 3);
+		assert(jsonParse!ItemStartedEvent(next[0].translated).item_id == "next");
+
+		auto late = replay.translateHistoryLine(
+			`{"type":"tool.execution_complete","id":"old-done","data":{"toolCallId":"old"}}`, 4);
+		assert(late.length == 2);
+		assert(jsonParse!ItemCompletedEvent(late[0].translated).item_id == "old");
+		assert(jsonParse!ItemResultEvent(late[1].translated).item_id == "old");
 	}
 
 	// ---- History / fork ----
@@ -493,12 +562,20 @@ class CopilotAgent : Agent
 		return historyPath(sessionId, profile);
 	}
 
-	HistoryReplay createHistoryReplay()
+	private struct HistoryToolScope
 	{
-		return HistoryReplay((line, lineNum) => translateHistoryLine(line, lineNum));
+		string parent;
+		bool swept;
 	}
 
-	private static TranslatedEvent[] translateHistoryLine(string line, int lineNum)
+	HistoryReplay createHistoryReplay()
+	{
+		HistoryToolScope[string] toolScopes;
+		return HistoryReplay((line, lineNum) => translateHistoryLine(line, lineNum, toolScopes));
+	}
+
+	private static TranslatedEvent[] translateHistoryLine(string line, int lineNum,
+		ref HistoryToolScope[string] toolScopes)
 	{
 		import std.uuid : randomUUID;
 
@@ -608,13 +685,18 @@ class CopilotAgent : Agent
 					startEv.name = toolName;
 				startEv.input     = JSONFragment(inputJson);
 				startEv.parent_tool_use_id = ev.data.parentToolCallId;
+				toolScopes[toolId] = HistoryToolScope(ev.data.parentToolCallId);
 
 				evStrings = [toJson(startEv)];
 				break;
 			}
 			case "tool.execution_complete":
 			{
-				@JSONPartial static struct CpToolComplete { string toolCallId; JSONFragment result; }
+				@JSONPartial static struct CpToolComplete
+				{
+					string toolCallId;
+					JSONFragment result;
+				}
 				@JSONPartial static struct CpToolCompleteEvent { CpToolComplete data; }
 				CpToolCompleteEvent ev;
 				try ev = jsonParse!CpToolCompleteEvent(line);
@@ -631,19 +713,41 @@ class CopilotAgent : Agent
 				resCb.type = "text";
 				resCb.text = outputText;
 				resEv.content = JSONFragment(toJson([resCb]));
-				TurnStopEvent tsEv;
-				evStrings = [toJson(compEv), toJson(resEv), toJson(tsEv)];
+				const scopeInfo = toolScopes.get(toolId, HistoryToolScope.init);
+				toolScopes.remove(toolId);
+				evStrings = [toJson(compEv), toJson(resEv)];
+				// Turn end already closed a swept scope. An unmatched
+				// completion keeps its root stop.
+				if (!scopeInfo.swept)
+					evStrings ~= toJson(TurnStopEvent(parent_tool_use_id: scopeInfo.parent));
 				break;
 			}
 			case "assistant.turn_end":
 			{
+				import std.algorithm : sort, uniq;
+
+				string[] parents;
+				foreach (toolId; toolScopes.keys.sort())
+				{
+					auto scopeInfo = toolId in toolScopes;
+					if (scopeInfo.swept)
+						continue;
+					scopeInfo.swept = true;
+					if (scopeInfo.parent.length == 0)
+						continue; // The result below closes the root.
+					evStrings ~= toJson(ItemCompletedEvent(item_id: toolId));
+					parents ~= scopeInfo.parent;
+				}
+				foreach (parent; parents.sort().uniq())
+					evStrings ~= toJson(TurnStopEvent(parent_tool_use_id: parent));
+
 				TurnResultEvent histTrEv;
 				histTrEv.subtype        = "success";
 				histTrEv.is_error       = false;
 				histTrEv.num_turns      = 1;
 				histTrEv.duration_ms    = 0;
 				histTrEv.usage          = UsageInfo(0, 0);
-				evStrings = [toJson(histTrEv)];
+				evStrings ~= toJson(histTrEv);
 				break;
 			}
 			case "subagent.started":
@@ -1119,7 +1223,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private ToolItem[string] activeTools; // keyed by toolCallId
 
 	private string lastResultText;  // last completed text content, for turn/result
-	private bool hadItemsSinceLastStop_;
+	private string[] nestedTurnScopes_;
 	private string currentRawJson_; // raw event data.json from handleEvent, for _raw injection
 	private AbsTime currentEventTs_; // timestamp of the current live event
 	private string currentSubagentParent_;  // toolCallId of current sub-agent parent (task tool)
@@ -1198,7 +1302,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		replayMode = false; // Done with replay (or was never in it)
 		turnInProgress = false;
 		sessionReady_ = true;
-		hadItemsSinceLastStop_ = false;
+		nestedTurnScopes_ = null;
 
 		// Emit synthetic session/init.
 		notifyNativeSessionStarted();
@@ -1286,7 +1390,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		nextItemIndex = 0;
 		activeTextItem = ActiveTextItem.init;
 		activeTools = null;
-		hadItemsSinceLastStop_ = false;
+		nestedTurnScopes_ = null;
 		lastResultText = null;
 		currentAssistantMessageId_ = null;
 		currentSubagentParent_ = null;
@@ -1316,7 +1420,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		nextItemIndex = 0;
 		activeTextItem = ActiveTextItem.init;
 		activeTools = null;
-		hadItemsSinceLastStop_ = false;
+		nestedTurnScopes_ = null;
 		inFlightMessages ~= submission;
 		expectedUserMessages ~= submission;
 
@@ -1819,7 +1923,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		nextItemIndex = 0;
 		activeTextItem = ActiveTextItem.init;
 		activeTools = null;
-		hadItemsSinceLastStop_ = false;
+		nestedTurnScopes_ = null;
 		currentSubagentParent_ = null;
 		activeTurnNamespace_ = sessionId ~ "-" ~ eventId;
 	}
@@ -1845,7 +1949,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			textStartEv.item_type          = "text";
 			textStartEv.parent_tool_use_id = currentSubagentParent_;
 			emitEvent(toJson(textStartEv), currentRawJson_);
-			hadItemsSinceLastStop_ = true;
+			recordNestedTurnOutput(textStartEv.parent_tool_use_id);
 		}
 
 		activeTextItem.text ~= text;
@@ -1881,7 +1985,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			thinkStartEv.item_type          = "thinking";
 			thinkStartEv.parent_tool_use_id = currentSubagentParent_;
 			emitEvent(toJson(thinkStartEv), currentRawJson_);
-			hadItemsSinceLastStop_ = true;
+			recordNestedTurnOutput(thinkStartEv.parent_tool_use_id);
 		}
 
 		activeTextItem.text ~= text;
@@ -1937,7 +2041,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		toolStartEv.parent_tool_use_id = ts.parentToolCallId;
 		toolStartEv.input              = JSONFragment(inputJson);
 		emitEvent(toJson(toolStartEv), currentRawJson_);
-		hadItemsSinceLastStop_ = true;
+		recordNestedTurnOutput(toolStartEv.parent_tool_use_id);
 
 		// Emit the full input as a single input_json_delta so the UI can
 		// display it during streaming.
@@ -2067,6 +2171,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	// ----- Turn completion -----
 
+	private void recordNestedTurnOutput(string parent)
+	{
+		if (parent.length > 0 && !nestedTurnScopes_.canFind(parent))
+			nestedTurnScopes_ ~= parent;
+	}
+
 	private void finalizeTurnItemsAndEmitStop(string uuid)
 	{
 		// Finalize any still-active text/thinking item.
@@ -2075,11 +2185,22 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		// but cleans up if turn ends before tool.execution_complete arrives).
 		finalizeAllTools();
 
-		TurnStopEvent tsEv;
-		tsEv.model = model;
-		tsEv.uuid = uuid;
-		emitEvent(toJson(tsEv), currentRawJson_);
-		hadItemsSinceLastStop_ = false;
+		foreach (parent; nestedTurnScopes_)
+		{
+			TurnStopEvent nestedStop;
+			nestedStop.model = model;
+			nestedStop.parent_tool_use_id = parent;
+			emitEvent(toJson(nestedStop), currentRawJson_);
+		}
+
+		if (uuid.length > 0)
+		{
+			TurnStopEvent tsEv;
+			tsEv.model = model;
+			tsEv.uuid = uuid;
+			emitEvent(toJson(tsEv), currentRawJson_);
+		}
+		nestedTurnScopes_ = null;
 	}
 
 	private void handleAssistantTurnEnd()
@@ -2094,17 +2215,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		if (auto callback = toolCallsAbandonedHandler_)
 			output_.afterHeld(callback);
-		if (currentAssistantMessageId_.length > 0)
-		{
-			finalizeTurnItemsAndEmitStop(currentAssistantMessageId_);
-			currentAssistantMessageId_ = null;
-		}
-		else
-		{
-			finalizeActiveTextItem();
-			finalizeAllTools();
-			hadItemsSinceLastStop_ = false;
-		}
+		finalizeTurnItemsAndEmitStop(currentAssistantMessageId_);
+		currentAssistantMessageId_ = null;
 		turnInProgress = false;
 
 		// Include the last text item as "result" so extractResultText can retrieve it.
@@ -3386,7 +3498,7 @@ version (unittest) private final class TestCopilotEchoOrder
 				order ~= "user_message";
 			if (event.translated.canFind(`"item_type":"tool_use"`))
 				order ~= "tool_start";
-			if (event.translated.canFind(`"type":"turn/stop"`))
+			if (translatedEventHead(event.translated).type == "turn/stop")
 				order ~= "turn_stop";
 			if (event.translated.canFind(`"type":"turn/result"`))
 			{
@@ -3831,10 +3943,11 @@ unittest
 	enum retained = `{"type":"user.message","id":"first","data":{"content":"retained"}}`;
 	enum removed = `{"type":"user.message","id":"native","data":{"content":"prompt"}}`;
 	auto agent = new CopilotAgent;
-	assert(CopilotAgent.translateHistoryLine(removed, 2).length == 1);
+	auto replay = agent.createHistoryReplay();
+	assert(replay.translateHistoryLine(removed, 2).length == 1);
 	write(path, retained ~ "\n" ~ removed ~ "\n");
 	assert(truncateJsonl(path, readText(path), 2, &agent.historyLinesDependentOn) == 1);
-	auto replayed = CopilotAgent.translateHistoryLine(readText(path), 1);
+	auto replayed = replay.translateHistoryLine(readText(path), 1);
 	assert(replayed.length == 1);
 	assert(jsonParse!ItemStartedEvent(replayed[0].translated).uuid == "first");
 }
@@ -4000,8 +4113,49 @@ unittest
 	end.data = jsonParse!(typeof(end.data))(`{}`);
 	session.handleEvent(end);
 	assert(output.length == 4);
-	assert(output[3].translated.canFind(`"type":"turn/stop"`));
-	assert(output[3].translated.canFind(`"uuid":"native-assistant-1"`));
+	auto stop = jsonParse!TurnStopEvent(output[3].translated);
+	assert(stop.type == "turn/stop" && stop.uuid == "native-assistant-1");
+}
+
+unittest
+{
+	foreach (terminal; ["assistant.turn_end", "session.idle", "interrupted"])
+	{
+		auto session = new CopilotSession(null, 1, "scoped-stops", "", ".", null, null);
+		TurnStopEvent[] stops;
+		session.onOutput = (TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "turn/stop")
+				stops ~= jsonParse!TurnStopEvent(event.translated);
+		};
+
+		void sendEvent(string type, string id, string data)
+		{
+			SdkEvent event;
+			event.type = type;
+			event.id = id;
+			event.timestamp = "2026-03-30T14:29:14.993Z";
+			event.data = jsonParse!(typeof(event.data))(data);
+			session.handleEvent(event);
+		}
+
+		sendEvent("assistant.turn_start", "start", `{}`);
+		sendEvent("tool.execution_start", "root", `{"toolCallId":"root","toolName":"task"}`);
+		sendEvent("tool.execution_start", "child", `{"toolCallId":"child","toolName":"bash","parentToolCallId":"parent"}`);
+		sendEvent("subagent.started", "nested", `{"toolCallId":"parent"}`);
+		sendEvent("assistant.message_delta", "delta", `{"deltaContent":"nested output"}`);
+		sendEvent("tool.execution_start", "other", `{"toolCallId":"other","toolName":"bash","parentToolCallId":"another-parent"}`);
+		const interrupted = terminal == "interrupted";
+		if (!interrupted)
+			sendEvent("assistant.message", "native-message", `{"content":""}`);
+		if (terminal == "assistant.turn_end")
+			sendEvent(terminal, "end", `{}`);
+		sendEvent("session.idle", "idle", `{}`);
+		assert(stops.length == (interrupted ? 2 : 3), toJson(stops));
+		assert(stops[0].parent_tool_use_id == "parent" && stops[0].uuid.length == 0);
+		assert(stops[1].parent_tool_use_id == "another-parent" && stops[1].uuid.length == 0);
+		if (!interrupted)
+			assert(stops[2].parent_tool_use_id.length == 0 && stops[2].uuid == "native-message");
+	}
 }
 
 unittest

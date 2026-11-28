@@ -932,15 +932,19 @@ function reduceResultMessage(
 function findStreamingMessage(
   s: SessionState,
   parentToolUseId?: string,
-  mode?: "item-placement",
+  mode?: "matching-parent",
 ): number {
   if (s.streamingMessageCount === 0) return -1;
-  const matchAnyParent = !parentToolUseId && mode !== "item-placement";
+  const matchAnyParent = !parentToolUseId && mode !== "matching-parent";
   let sawStreaming = false;
   for (let i = s.messages.length - 1; i >= 0; i--) {
     const message = s.messages[i]!;
     if (message.type !== "assistant" || !message.streaming) continue;
-    if (matchAnyParent || message.parentToolUseId === parentToolUseId) return i;
+    if (
+      matchAnyParent ||
+      (message.parentToolUseId || undefined) === (parentToolUseId || undefined)
+    )
+      return i;
     sawStreaming = true;
   }
   if (!sawStreaming) throw new Error("Streaming message count is inconsistent");
@@ -970,7 +974,7 @@ function getOrCreateStreamingMessage(
   parentToolUseId?: string,
   ts?: number,
 ): number {
-  const i = findStreamingMessage(s, parentToolUseId, "item-placement");
+  const i = findStreamingMessage(s, parentToolUseId, "matching-parent");
   if (i >= 0) return i;
   const placeholder = b.adopt<DisplayMessage>({
     id: `streaming-${++s.msgIdCounter}`,
@@ -1895,7 +1899,11 @@ function reduceTurnStop(
   event: TurnStopEvent,
   seq?: number,
 ): SessionState {
-  const i = findStreamingMessage(s, event.parent_tool_use_id);
+  const i = findStreamingMessage(
+    s,
+    event.parent_tool_use_id,
+    "matching-parent",
+  );
   if (i < 0) return s;
   const t = b.object(s);
   t.messages = b.array(t.messages);

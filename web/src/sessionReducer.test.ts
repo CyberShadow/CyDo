@@ -2312,6 +2312,35 @@ it("keeps interleaved root output in the root assistant message", () => {
   ]);
 });
 
+it("closes only the assistant row in the stop's parent scope", () => {
+  let s = reduceMessage(makeState(), {
+    type: "item/started",
+    item_type: "tool_use",
+    item_id: "launcher",
+  });
+  for (const parent of ["launcher", "another-launcher"]) {
+    s = reduceMessage(s, {
+      type: "item/started",
+      item_type: "text",
+      item_id: parent + "-text",
+      parent_tool_use_id: parent,
+    });
+  }
+  s = reduceMessage(s, { type: "turn/stop", parent_tool_use_id: "" });
+  expect(s.messages.map((message) => message.streaming)).toEqual([
+    false,
+    true,
+    true,
+  ]);
+  s = reduceMessage(s, { type: "turn/stop", parent_tool_use_id: "launcher" });
+  expect(s.messages.map((message) => message.streaming)).toEqual([
+    false,
+    false,
+    true,
+  ]);
+  expect(s.streamingMessageCount).toBe(1);
+});
+
 it("closes a child-only stream when an interrupted turn reports its result", () => {
   const started = reduceMessage(makeState(), {
     type: "item/started",
