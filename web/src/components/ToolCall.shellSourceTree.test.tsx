@@ -394,6 +394,20 @@ it("renders nested rich Markdown as a sibling between two code blocks", (context
     expect(after!.textContent).toBe(suffix);
   }));
 
+it("renders inline Python without the semantic shell script selector", (context) =>
+  run(context, async ({ root, poll }) => {
+    await actStep(() => {
+      render(toolInput("python3 -c 'print(42)'", "dark"), root);
+    });
+    await poll({
+      description: "inline Python source tree",
+      ready: () => !!root.querySelector(treeSelector),
+    });
+    expect(
+      root.querySelector('[data-testid="semantic-shell-script"]'),
+    ).toBeNull();
+  }));
+
 it("keeps recognized semantic and source-tree selectors through a theme rerender", (context) =>
   run(context, async ({ root, poll }) => {
     const command = "python3 - <<'PY'\nprint(1)\nPY";
@@ -409,11 +423,6 @@ it("keeps recognized semantic and source-tree selectors through a theme rerender
         render(toolInput(command, "dark"), root);
       });
       await poll(
-        {
-          description: "semantic shell script selector",
-          ready: () =>
-            !!root.querySelector('[data-testid="semantic-shell-script"]'),
-        },
         {
           description: "source-tree input selector",
           ready: () =>
@@ -1244,8 +1253,8 @@ it.for([
       ).filter((block) => block.textContent === "print(7)");
       expect(bodyBlocks).toHaveLength(keepsWrapper ? 1 : 0);
       expect(
-        root.querySelector('[data-testid="semantic-shell-script"]'),
-      ).toBeNull();
+        root.querySelector('[data-testid="semantic-shell-script"]') !== null,
+      ).toBe(keepsWrapper);
     }),
 );
 
@@ -1304,7 +1313,7 @@ it.for(scopeCommands)(
       ).filter((block) => block.textContent === "print(7)");
       expect(bodyBlocks).toHaveLength(keepsPython ? 1 : 0);
       expect(
-        root.querySelector('[data-testid="semantic-shell-script"]'),
-      ).toBeNull();
+        root.querySelector('[data-testid="semantic-shell-script"]') !== null,
+      ).toBe(keepsPython);
     }),
 );

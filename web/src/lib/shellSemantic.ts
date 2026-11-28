@@ -51,42 +51,13 @@ export interface ShellHeredocWriteSemantic {
   output?: OutputSegment[];
 }
 
-export interface ShellScriptExecSemantic {
-  kind: "script-exec";
-  commandName: string;
-  command: string;
-  language: string;
-  scriptSource:
-    | {
-        type: "heredoc";
-        delimiter: string;
-        quoted: boolean;
-        content: string;
-        terminator: string;
-        commandLine: string;
-      }
-    | {
-        type: "inline";
-        flag: string;
-        content: string;
-      };
-  segments: Array<
-    | { kind: "command-header"; text: string }
-    | { kind: "script-content"; text: string; language: string }
-    | { kind: "command-footer"; text: string }
-  >;
-}
-
 export interface ShellOutputSemantic {
   kind: "output";
   command: string;
   output: OutputSegment[];
 }
 
-export type ShellSemantic =
-  | ShellOutputSemantic
-  | ShellHeredocWriteSemantic
-  | ShellScriptExecSemantic;
+export type ShellSemantic = ShellOutputSemantic | ShellHeredocWriteSemantic;
 
 export type ShellSemanticResult =
   | { ok: true; value: ShellSemantic }
@@ -1446,103 +1417,29 @@ function parseCdArgs(command: SimpleCommand): ParseResult<string> {
   return { ok: true, value: target.text };
 }
 
-function isLiteralCd(command: SimpleCommand | null): command is SimpleCommand {
-  return command !== null && command.name === "cd" && parseCdArgs(command).ok;
-}
-
-function invocationContextCommand(
-  document: ParsedShellDocument,
-): number | null {
-  let unit: ParsedShellUnit = document.program;
-  for (;;) {
-    if (unit.kind === "command") return unit.commandId;
-    if (unit.kind === "redirected_statement") {
-      unit = unit.body;
-      continue;
-    }
-    if (unit.kind === "program") {
-      if (
-        unit.children.length === 0 ||
-        unit.boundaries.length !== unit.children.length - 1 ||
-        unit.boundaries.some(
-          (boundary) =>
-            boundary.kind !== "newline" && boundary.kind !== "semicolon",
-        )
-      )
-        return null;
-      unit = unit.children[0]!;
-      continue;
-    }
-    break;
-  }
-
-  if (unit.kind !== "list") return null;
-  const children = flattenAndUnits(unit);
-  if (children === null) return null;
-  let prefixLength = 0;
-  for (const child of children) {
-    if (!isLiteralCd(directCommand(document, child)))
-      return prefixLength > 0 ? directCommandId(child) : null;
-    prefixLength++;
-  }
-  return null;
-}
-
 function oneEligibleInvocation(
   document: ParsedShellDocument,
-): ParsedShellEmbeddedInvocation | null {
-  if (document.embeddedInvocations.length === 0) return null;
-  const contextCommand = invocationContextCommand(document);
-  const soleCommand =
-    document.program.children.length === 1
-      ? directCommandId(document.program.children[0]!)
-      : null;
-  let eligible: ParsedShellEmbeddedInvocation | null = null;
-  for (const invocation of document.embeddedInvocations) {
-    const candidate =
-      invocation.kind === "inline" && invocation.interpreter.language === "bash"
-        ? soleCommand
-        : contextCommand;
-    if (
-      invocation.commandId !== candidate ||
-      commandForId(document, invocation.commandId).assignments.length > 0
-    )
-      continue;
-    if (eligible !== null) return null;
-    eligible = invocation;
-  }
-  return eligible;
-}
-
-function heredocForInvocation(
-  document: ParsedShellDocument,
-  invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "heredoc" }>,
-): Extract<ParsedShellRedirect, { kind: "heredoc" }> {
-  return document.redirects[invocation.heredocRedirectId]! as Extract<
-    ParsedShellRedirect,
-    { kind: "heredoc" }
-  >;
-}
-
-function heredocSegments(
-  document: ParsedShellDocument,
-  redirect: Extract<ParsedShellRedirect, { kind: "heredoc" }>,
-  content: string,
-  language: string,
-): ShellScriptExecSemantic["segments"] {
-  const headerEnd = redirect.headerLineBreakSpan.end;
-  const contentEnd = redirect.contentSpan.end;
-  return [
-    {
-      kind: "command-header",
-      text: document.source.slice(redirect.headerSpan.start, headerEnd),
-    },
-    { kind: "script-content", text: content, language },
-    {
-      kind: "command-footer",
-      text: document.source.slice(contentEnd, redirect.terminatorSpan.end),
-    },
-  ];
+): Extract<ParsedShellEmbeddedInvocation, { kind: "inline" }> | null {
+  if (document.program.children.length !== 1) return null;
+  const soleCommand = directCommandId(document.program.children[0]!);
+  if (
+    soleCommand === null ||
+    commandForId(document, soleCommand).assignments.length > 0
+  )
+    return null;
+  return (
+    document.embeddedInvocations.find(
+      (
+        invocation,
+      ): invocation is Extract<
+        ParsedShellEmbeddedInvocation,
+        { kind: "inline" }
+      > =>
+        invocation.kind === "inline" &&
+        invocation.interpreter.language === "bash" &&
+        invocation.commandId === soleCommand,
+    ) ?? null
+  );
 }
 
 type HeredocWriteContext = {
@@ -1825,122 +1722,25 @@ function classifyHeredocWrite(
   };
 }
 
-function classifyScriptHeredoc(
-  document: ParsedShellDocument,
-  invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "heredoc" }>,
-  originalCommand: string,
-): ShellSemanticResult {
-  const redirect = heredocForInvocation(document, invocation);
-  const command = adaptCommand(document, invocation.commandId);
-  if (command === null)
-    return reject("unsupported_command", "unsupported heredoc command");
-  if (
-    redirect.header.arguments.length > 0 ||
-    redirect.header.continuation ||
-    command.redirects.some(
-      (redirect) =>
-        redirect.operator === ">" ||
-        redirect.operator === ">>" ||
-        redirect.operator === ">|" ||
-        redirect.operator === "&>" ||
-        redirect.operator === "&>>",
-    )
-  )
-    return reject("invalid_heredoc", "unsupported interpreter heredoc header");
-  const content = document.source.slice(
-    redirect.contentSpan.start,
-    redirect.contentSpan.end,
-  );
-  const language = invocation.interpreter.language;
-  return {
-    ok: true,
-    value: {
-      kind: "script-exec",
-      command: originalCommand,
-      commandName: invocation.interpreter.basename,
-      language,
-      scriptSource: {
-        type: "heredoc",
-        delimiter: redirect.delimiter.value,
-        quoted: redirect.delimiter.quoted,
-        content,
-        terminator: document.source.slice(
-          redirect.terminatorSpan.start,
-          redirect.terminatorSpan.end,
-        ),
-        commandLine: document.source.slice(
-          redirect.headerSpan.start,
-          redirect.headerSpan.end,
-        ),
-      },
-      segments: heredocSegments(document, redirect, content, language),
-    },
-  };
-}
-
-function invocationFlagAndPayload(
-  document: ParsedShellDocument,
-  invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "inline" }>,
-): { flag: string; content: string } | null {
-  const command = commandForId(document, invocation.commandId);
-  const flag = command.arguments[invocation.flagArgumentIndex]!.word as Extract<
-    ParsedShellCommand["name"],
-    { kind: "literal" }
-  >;
-  if (flag.value !== "-c" && flag.value !== "-e") return null;
-  return {
-    flag: flag.value,
-    content: invocation.payload.text,
-  };
-}
-
 function classifyInlineInvocation(
   document: ParsedShellDocument,
   invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "inline" }>,
   originalCommand: string,
 ): ShellSemanticResult {
-  if (invocation.interpreter.language === "bash") {
-    const command = commandForId(document, invocation.commandId);
-    const wrapperRejection = rejectRedirectEffect({
-      name:
-        invocation.prefix.kind === "env"
-          ? "env"
-          : invocation.interpreter.basename,
-      redirects: command.redirectIds.map((id) => redirectForId(document, id)),
-    });
-    return classifyNormalizedDocument(
-      invocation.child!,
-      originalCommand,
-      false,
-      wrapperRejection,
-    );
-  }
-  const metadata = invocationFlagAndPayload(document, invocation);
-  if (metadata === null)
-    return reject("unsafe_shell_syntax", "invalid normalized invocation");
-  const commandName = invocation.interpreter.basename;
-  return {
-    ok: true,
-    value: {
-      kind: "script-exec",
-      command: originalCommand,
-      commandName,
-      language: invocation.interpreter.language,
-      scriptSource: {
-        type: "inline",
-        flag: metadata.flag,
-        content: metadata.content,
-      },
-      segments: [
-        { kind: "command-header", text: originalCommand },
-        {
-          kind: "script-content",
-          text: metadata.content,
-          language: invocation.interpreter.language,
-        },
-      ],
-    },
-  };
+  const command = commandForId(document, invocation.commandId);
+  const wrapperRejection = rejectRedirectEffect({
+    name:
+      invocation.prefix.kind === "env"
+        ? "env"
+        : invocation.interpreter.basename,
+    redirects: command.redirectIds.map((id) => redirectForId(document, id)),
+  });
+  return classifyNormalizedDocument(
+    invocation.child!,
+    originalCommand,
+    false,
+    wrapperRejection,
+  );
 }
 
 function classifyNormalizedAST(
@@ -1981,23 +1781,14 @@ function classifyNormalizedDocument(
   wrapperRejection: ReturnType<typeof rejectRedirectEffect> = null,
 ): ShellSemanticResult {
   assertValidParsedShellDocument(document);
-  const invocation = oneEligibleInvocation(document);
-  if (
-    invocation !== null &&
-    (allowWholeCommand || invocation.interpreter.language !== "bash")
-  ) {
-    if (
-      invocation.kind === "inline" &&
-      invocation.interpreter.language === "bash" &&
-      !ownsWholeCommand(document, invocation)
-    )
+  const invocation = allowWholeCommand ? oneEligibleInvocation(document) : null;
+  if (invocation !== null) {
+    if (!ownsWholeCommand(document, invocation))
       return reject(
         "unsupported_command",
         "unsupported shell wrapper structure",
       );
-    return invocation.kind === "inline"
-      ? classifyInlineInvocation(document, invocation, originalCommand)
-      : classifyScriptHeredoc(document, invocation, originalCommand);
+    return classifyInlineInvocation(document, invocation, originalCommand);
   }
   const heredoc = document.redirects.find(
     (redirect) => redirect.kind === "heredoc",
@@ -2090,7 +1881,7 @@ export async function parseShellSemantic(
     return reject("unsafe_shell_syntax", "shell parser initialization failed");
   }
   const result = classifyNormalizedDocument(parsed.document, command, true);
-  if (result.ok && result.value.kind !== "script-exec" && result.value.output) {
+  if (result.ok && result.value.output) {
     const view = shellOutputView(result.value.output);
     if (!view.ok) return reject("unsupported_command", view.reason);
   }

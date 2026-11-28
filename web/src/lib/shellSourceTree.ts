@@ -164,6 +164,23 @@ export function buildShellSourceTree(
   return buildFlowSourceTree(shellFlowDocument(document));
 }
 
+export function hasProgramStdinBlock(flow: FlowDocument): boolean {
+  return flow.sources.some(
+    (source) =>
+      (source.layout === "block" &&
+        source.origin.construct === "heredoc-body" &&
+        source.sinks.length > 0 &&
+        source.sinks.every(
+          (sink) => sink.kind === "program" && sink.channel === "stdin",
+        )) ||
+      (source.child?.language === "bash" &&
+        source.sinks.some(
+          (sink) => sink.kind === "program" && sink.language === "bash",
+        ) &&
+        hasProgramStdinBlock(source.child)),
+  );
+}
+
 export function isShellCommandWrapperEmbed(
   segment: SourceEmbedSegment,
 ): boolean {

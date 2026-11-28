@@ -14,11 +14,36 @@ import { ownsWholeCommand } from "./shellInvocationOwnership";
 import {
   analyzeShellDocument,
   buildShellSourceTree,
+  hasProgramStdinBlock,
   isShellCommandWrapperEmbed,
 } from "./shellSourceTree";
 
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
+});
+
+describe("hasProgramStdinBlock", () => {
+  it.each([
+    ["python3 - <<PY\nprint(1)\nPY", true],
+    ["env FOO=1 python3 - <<EOF\nprint(1)\nEOF", true],
+    ["cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF\ngit diff | cat", true],
+    [
+      "/run/current-system/sw/bin/zsh -lc \"python - <<'PY'\nprint('x')\nPY\"",
+      true,
+    ],
+    ["bash <<SH\necho hi\nSH", true],
+    ["cat > f.py <<EOF\nprint(1)\nEOF", false],
+    ["python3 -c 'print(1)'", false],
+    ["python3 foo.py <<EOF\nprint(1)\nEOF", false],
+    [`zsh -lc "bash -lc 'cat README.md'"`, false],
+  ] as const)(
+    "reports a program stdin block for %j as %s",
+    async (source, expected) => {
+      const flow = await analyzeEmbedded("bash", source);
+      if (!flow) throw new Error("expected a Bash flow");
+      expect(hasProgramStdinBlock(flow)).toBe(expected);
+    },
+  );
 });
 
 function findFirstEmbed(
@@ -219,6 +244,7 @@ it.each([
     for (const source of [control, command]) {
       const flow = await analyzeEmbedded("bash", source);
       assert(flow);
+      expect(hasProgramStdinBlock(flow)).toBe(keepsWrapper);
       const tree = buildFlowSourceTree(flow);
       const pieces = buildSourceRenderPieces(tree);
       expect(

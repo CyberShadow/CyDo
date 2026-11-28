@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { buildFlowSourceTree } from "./lib/contentFlow";
+import { buildFlowSourceTree, type FlowDocument } from "./lib/contentFlow";
 import {
   analyzeEmbedded,
   getCachedEmbeddedAnalysis,
@@ -7,34 +7,45 @@ import {
 } from "./lib/embeddedFlow";
 import type { SourceNode } from "./lib/sourceTree";
 
+type SourceTreeAnalysis = {
+  flow: FlowDocument;
+  tree: SourceNode;
+};
+
+function sourceTreeAnalysis(
+  flow: FlowDocument | null,
+): SourceTreeAnalysis | null {
+  return flow === null ? null : { flow, tree: buildFlowSourceTree(flow) };
+}
+
 type SourceTreeState = {
   language: EmbeddedLanguage;
   text: string | null;
-  tree: SourceNode | null;
+  analysis: SourceTreeAnalysis | null;
 };
 
 function cachedSourceTree(
   language: EmbeddedLanguage,
   text: string | null,
-): SourceNode | null {
+): SourceTreeAnalysis | null {
   if (text === null) return null;
   const cached = getCachedEmbeddedAnalysis(language, text);
-  return cached == null ? null : buildFlowSourceTree(cached);
+  return sourceTreeAnalysis(cached ?? null);
 }
 
 export function useSourceTree(
   language: EmbeddedLanguage,
   text: string | null,
-): SourceNode | null {
+): SourceTreeAnalysis | null {
   const [state, setState] = useState<SourceTreeState>(() => ({
     language,
     text,
-    tree: cachedSourceTree(language, text),
+    analysis: cachedSourceTree(language, text),
   }));
 
   useEffect(() => {
     if (text === null) {
-      setState({ language, text, tree: null });
+      setState({ language, text, analysis: null });
       return;
     }
     const cached = getCachedEmbeddedAnalysis(language, text);
@@ -42,7 +53,7 @@ export function useSourceTree(
       setState({
         language,
         text,
-        tree: cached === null ? null : buildFlowSourceTree(cached),
+        analysis: sourceTreeAnalysis(cached),
       });
       return;
     }
@@ -54,12 +65,12 @@ export function useSourceTree(
           setState({
             language,
             text,
-            tree: flow === null ? null : buildFlowSourceTree(flow),
+            analysis: sourceTreeAnalysis(flow),
           });
         }
       },
       () => {
-        if (active) setState({ language, text, tree: null });
+        if (active) setState({ language, text, analysis: null });
       },
     );
     return () => {
@@ -67,6 +78,6 @@ export function useSourceTree(
     };
   }, [language, text]);
 
-  if (state.language === language && state.text === text) return state.tree;
+  if (state.language === language && state.text === text) return state.analysis;
   return cachedSourceTree(language, text);
 }

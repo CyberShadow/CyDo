@@ -109,25 +109,11 @@ vi.mock("../lib/shellSemantic", async () => {
         return writeResult;
       }
       if (command.startsWith("python - <<'PY'")) {
-        const scriptResult: ShellSemanticResult = {
-          ok: true,
-          value: {
-            kind: "script-exec",
-            commandName: "python",
-            command,
-            language: "python",
-            scriptSource: {
-              type: "heredoc",
-              delimiter: "PY",
-              quoted: true,
-              content: 'print("hi")',
-              terminator: "PY",
-              commandLine: "python - <<'PY'",
-            },
-            segments: [{ kind: "command-header", text: "python - <<'PY'" }],
-          },
-        };
-        return scriptResult;
+        return {
+          ok: false,
+          code: "unsupported_command",
+          reason: "unsupported heredoc command",
+        } satisfies ShellSemanticResult;
       }
       if (command === "cat unplanned.txt") {
         const unplanned: ShellSemanticResult = {
@@ -1499,24 +1485,33 @@ describe("ToolCall asynchronous shell source tree", () => {
     load.mockRestore();
   });
 
-  it("preserves semantic write, script, and wrapper selectors when ready", async () => {
-    const cases = [
-      ["cat > README.md <<EOF\n# Title\nEOF", "semantic-shell-write"],
-      ["python - <<'PY'\nprint(\"hi\")\nPY", "semantic-shell-script"],
-      ["zsh -lc 'cat README.md'", "semantic-shell-wrapper-input"],
-    ] as const;
-
-    for (const [command, selector] of cases) {
+  it.each([
+    ["cat > README.md <<EOF\n# Title\nEOF", "semantic-shell-write"],
+    ["python - <<'PY'\nprint(\"hi\")\nPY", "semantic-shell-script"],
+    ["zsh -lc 'cat README.md'", "semantic-shell-wrapper-input"],
+    ["python3 -c 'print(1)'", null],
+  ] as const)(
+    "renders ready source tree selectors for %j",
+    async (command, selector) => {
       const root = roots.create();
-      await act(async () => {
-        await analyzeEmbedded("bash", command);
+      await analyzeEmbedded("bash", command);
+      await act(() => {
         mountedShellInput(root, command);
+      });
+      expect(
+        root.querySelector('[data-testid="source-tree-input"]'),
+      ).not.toBeNull();
+      if (selector === null) {
+        expect(
+          root.querySelector('[data-testid="semantic-shell-script"]'),
+        ).toBeNull();
+      } else {
         expect(
           root.querySelector(`[data-testid="${selector}"]`),
         ).not.toBeNull();
-      });
-    }
-  });
+      }
+    },
+  );
 
   it("renders CRLF heredoc prefix, rich body, and suffix as separate blocks", async () => {
     const command = "python3 - <<EOF\r\nprint(1)\r\nEOF";

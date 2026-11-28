@@ -16,7 +16,12 @@ import type {
 } from "./shellOutput";
 import { analyzeShellDocument, buildShellSourceTree } from "./shellSourceTree";
 import { isFileWriteFlow, resolveFlowLanguage } from "./contentFlow";
-import type { ShellScriptExecSemantic, ShellSemantic } from "./shellSemantic";
+import type { ShellSemantic } from "./shellSemantic";
+
+const unsupportedScript = (
+  reason = "only cat, nl, sed, head, tail, git, diff, and interpreters are recognized",
+) => ({ ok: false, code: "unsupported_command", reason });
+const unsupportedHeredoc = unsupportedScript("unsupported heredoc command");
 
 const all = { type: "all" } as const;
 const nl = {
@@ -148,15 +153,14 @@ it("returns an unsupported command result for a 4,000-command Python wrapper cha
   });
 });
 
-it("classifies a Python wrapper after 3,999 literal cd commands", async () => {
+it("rejects an unsupported Python command after 3,999 literal cd commands", async () => {
   const source = [
     ...Array<string>(3_999).fill("cd /tmp"),
     "python -c 'pass'",
   ].join(" && ");
-  await expect(parseShellSemantic(source)).resolves.toMatchObject({
-    ok: true,
-    value: { kind: "script-exec", language: "python", command: source },
-  });
+  await expect(parseShellSemantic(source)).resolves.toEqual(
+    unsupportedScript(),
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1071,15 +1075,15 @@ describe("redirect effects", () => {
   });
 
   it.each([
-    "python3 -c 'print(1)' >out",
-    "env FOO=bar python3 -c 'print(1)' >out",
-    "env FOO=bar python3 - 2>&1 <<'PY'\nprint(1)\nPY",
-  ])("preserves script execution metadata in %s", async (command) => {
-    await expect(parseShellSemantic(command)).resolves.toMatchObject({
-      ok: true,
-      value: { kind: "script-exec", command },
-    });
-  });
+    ["python3 -c 'print(1)' >out", unsupportedScript()],
+    ["env FOO=bar python3 -c 'print(1)' >out", unsupportedScript()],
+    ["env FOO=bar python3 - 2>&1 <<'PY'\nprint(1)\nPY", unsupportedHeredoc],
+  ])(
+    "rejects interpreter commands with redirects: %s",
+    async (command, rejection) => {
+      await expect(parseShellSemantic(command)).resolves.toEqual(rejection);
+    },
+  );
 
   it("rejects a stdout alias on fd 3 in a cat list member", async () => {
     await expect(
@@ -1983,49 +1987,16 @@ describe("shell -c/-lc wrapper unwrapping", () => {
 
 describe("wrapped inline script execution", () => {
   it.each([
-    [`bash -lc 'python3 -c "print(1)"'`, "python3", "python", "-c", "print(1)"],
-    [
-      `zsh -lc 'node -e "console.log(1)"'`,
-      "node",
-      "javascript",
-      "-e",
-      "console.log(1)",
-    ],
-    [
-      `bash -lc 'python3 -c "print(1)"' >/tmp/outer.log`,
-      "python3",
-      "python",
-      "-c",
-      "print(1)",
-    ],
-    [
-      `zsh -lc 'node -e "console.log(1)"' >/tmp/outer.log`,
-      "node",
-      "javascript",
-      "-e",
-      "console.log(1)",
-    ],
-  ] as const)(
-    "preserves exact outer command metadata for one shell wrapper: %s",
-    async (command, commandName, language, flag, content) => {
-      const result = await parseShellSemantic(command);
-      expect(result.ok, command).toBe(true);
-      assert(result.ok);
-      expect(result.value.kind, command).toBe("script-exec");
-      assert(result.value.kind === "script-exec");
-
-      expect(result.value).toMatchObject({
-        command,
-        commandName,
-        language,
-        scriptSource: {
-          type: "inline",
-          flag,
-          content,
-        },
-      });
-      expect(result.value).not.toHaveProperty("source");
-      expect(result.value).not.toHaveProperty("sourceTree");
+    `bash -lc 'python3 -c "print(1)"'`,
+    `zsh -lc 'node -e "console.log(1)"'`,
+    `bash -lc 'python3 -c "print(1)"' >/tmp/outer.log`,
+    `zsh -lc 'node -e "console.log(1)"' >/tmp/outer.log`,
+  ])(
+    "rejects an inline interpreter inside a shell wrapper: %s",
+    async (command) => {
+      await expect(parseShellSemantic(command)).resolves.toEqual(
+        unsupportedScript(),
+      );
     },
   );
 });
@@ -2342,142 +2313,30 @@ describe("shell wrapper with git/diff commands", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Script execution — heredoc
-// ---------------------------------------------------------------------------
-
-describe("script-exec: heredoc", () => {
-  it("python - <<'PY' → script-exec, language python", async () => {
-    const cmd = "python - <<'PY'\nimport json\nprint(\"hi\")\nPY";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("python");
-    expect(v.commandName).toBe("python");
-    expect(v.scriptSource.type).toBe("heredoc");
-    if (v.scriptSource.type === "heredoc") {
-      expect(v.scriptSource.content).toBe('import json\nprint("hi")');
-      expect(v.scriptSource.quoted).toBe(true);
-      expect(v.scriptSource.delimiter).toBe("PY");
-    }
+describe("unclassified interpreter scripts", () => {
+  it.each([
+    "python - <<'PY'\nimport json\nprint(\"hi\")\nPY",
+    "python3 - <<'PYTHON'\nprint(\"hello\")\nPYTHON",
+    "node - <<'JS'\nconsole.log(42)\nJS",
+    "ruby - <<'RUBY'\nputs \"hello\"\nRUBY",
+    'ruby - <<RUBY\nputs "hello"\nRUBY',
+    "python3 - <<'PY'\nprint(42)\nPY",
+    "unknown_interpreter - <<'EOF'\ncode\nEOF",
+  ])("rejects a heredoc without a file write: %j", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual(
+      unsupportedHeredoc,
+    );
   });
 
-  it("python3 - <<'PYTHON' → script-exec, language python", async () => {
-    const cmd = "python3 - <<'PYTHON'\nprint(\"hello\")\nPYTHON";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("python");
-    expect(v.commandName).toBe("python3");
-  });
-
-  it("node - <<'JS' → script-exec, language javascript", async () => {
-    const cmd = "node - <<'JS'\nconsole.log(42)\nJS";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("javascript");
-    expect(v.commandName).toBe("node");
-  });
-
-  it("ruby - <<'RUBY' → script-exec, language ruby", async () => {
-    const cmd = "ruby - <<'RUBY'\nputs \"hello\"\nRUBY";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("ruby");
-  });
-
-  it("ruby - <<RUBY (unquoted delimiter) → script-exec", async () => {
-    const cmd = 'ruby - <<RUBY\nputs "hello"\nRUBY';
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    if (v.scriptSource.type === "heredoc") {
-      expect(v.scriptSource.quoted).toBe(false);
-    }
-  });
-
-  it("segments concatenate back to original command", async () => {
-    const cmd = "python3 - <<'PY'\nprint(42)\nPY";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    const v = r.value as ShellScriptExecSemantic;
-    const joined = v.segments.map((s) => s.text).join("");
-    // header ends with \n, content is the body, footer starts with \n
-    expect(joined).toBe("python3 - <<'PY'\nprint(42)\nPY");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Script execution — inline -c/-e
-// ---------------------------------------------------------------------------
-
-describe("script-exec: inline", () => {
-  it("python3 -c '...' → script-exec, language python", async () => {
-    const cmd = "python3 -c 'import sys; print(sys.version)'";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("python");
-    expect(v.scriptSource.type).toBe("inline");
-    if (v.scriptSource.type === "inline") {
-      expect(v.scriptSource.flag).toBe("-c");
-      expect(v.scriptSource.content).toBe("import sys; print(sys.version)");
-    }
-  });
-
-  it("node -e 'console.log(42)' → script-exec, language javascript", async () => {
-    const cmd = "node -e 'console.log(42)'";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("javascript");
-    if (v.scriptSource.type === "inline") {
-      expect(v.scriptSource.flag).toBe("-e");
-    }
-  });
-
-  it("perl -e 'print \"hello\\n\"' → script-exec, language perl", async () => {
-    const cmd = "perl -e 'print \"hello\\n\"'";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    const v = r.value as ShellScriptExecSemantic;
-    expect(v.language).toBe("perl");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Script execution — rejections
-// ---------------------------------------------------------------------------
-
-describe("script-exec: rejections", () => {
-  it("python script.py → reject (running a file, not embedding code)", async () => {
-    const r = await parseShellSemantic("python script.py");
-    expect(r.ok).toBe(false);
-  });
-
-  it("unknown_interpreter - <<'EOF' → reject (not in INTERPRETER_LANG)", async () => {
-    const cmd = "unknown_interpreter - <<'EOF'\ncode\nEOF";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(false);
+  it.each([
+    "python3 -c 'import sys; print(sys.version)'",
+    "node -e 'console.log(42)'",
+    "perl -e 'print \"hello\\n\"'",
+    "python script.py",
+  ])("rejects an unsupported interpreter command: %s", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual(
+      unsupportedScript(),
+    );
   });
 });
 
@@ -2910,14 +2769,12 @@ describe("batch 1 wrapper quoting and heredoc source preservation", () => {
     },
   );
 
-  it("wrapped python heredoc preserves exact command and wrapper segments", async () => {
-    const cmd =
+  it("rejects semantic classification of a zsh-wrapped Python heredoc", async () => {
+    const command =
       "/run/current-system/sw/bin/zsh -lc \"python - <<'PY'\nprint('x')\nPY\"";
-    const r = await parseShellSemantic(cmd);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.kind).toBe("script-exec");
-    expect(r.value.command).toBe(cmd);
+    await expect(parseShellSemantic(command)).resolves.toEqual(
+      unsupportedHeredoc,
+    );
   });
 
   it("wrapped markdown heredoc with trailing ls -l && sed gets output plan", async () => {
@@ -3707,78 +3564,30 @@ describe("batch 1 rg/sed/structured output plans", () => {
 });
 
 describe("Unit 2 public shell semantic contracts", () => {
-  it("keeps the canonical mixed program exact and exposes its trailing pipeline", async () => {
-    const command =
-      "cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF\ngit diff | cat";
-    expect(command.length).toBe(56);
-
-    const result = await parseShellSemantic(command);
-    expect(result.ok).toBe(true);
-    assert(result.ok);
-
-    const value = result.value;
-    assert(value.kind === "script-exec");
-    expect(value.command).toBe(command);
-    expect(value.commandName).toBe("python3");
-    expect(value.language).toBe("python");
-    expect(value.scriptSource).toMatchObject({
-      type: "heredoc",
-      delimiter: "EOF",
-      quoted: true,
-      content: "print(1)",
-      commandLine: "cd /tmp && python3 - <<'EOF'",
-      terminator: "EOF",
-    });
-    expect(segmentsOf(value)).toBeUndefined();
-    expect(plan(value)).toBeUndefined();
-  });
-
   it.each([
+    "cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF\ngit diff | cat",
     "cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF",
-    "cd /tmp && python3 -c 'print(1)'",
-    "env FOO=bar python3 -c 'print(1)'",
-    "cd /tmp && env FOO=bar python3 -c 'print(1)'",
+    "env FOO=bar python3 - <<'PY'\nprint(1)\nPY",
+    "cd /tmp && env FOO=bar python3 - <<'PY'\nprint(1)\nPY",
+    "python3 - <<PY > out.json\nprint(1)\nPY",
   ])(
-    "recognizes cd-prefix and environment Python forms: %s",
+    "rejects a program-stdin heredoc as a semantic write: %j",
     async (command) => {
-      const result = await parseShellSemantic(command);
-      expect(result.ok, command).toBe(true);
-      if (!result.ok) return;
-      expect(result.value.kind, command).toBe("script-exec");
-      expect(result.value.command, command).toBe(command);
-      expect((result.value as ShellScriptExecSemantic).language, command).toBe(
-        "python",
+      await expect(parseShellSemantic(command)).resolves.toEqual(
+        unsupportedHeredoc,
       );
     },
   );
 
   it.each([
-    "env FOO=bar python3 - <<'PY'\nprint(1)\nPY",
-    "cd /tmp && env FOO=bar python3 - <<'PY'\nprint(1)\nPY",
-  ])(
-    "publishes exact Python heredoc metadata for environment-prefixed commands: %s",
-    async (command) => {
-      const result = await parseShellSemantic(command);
-      expect(result.ok, command).toBe(true);
-      assert(result.ok);
-      expect(result.value.kind, command).toBe("script-exec");
-      assert(result.value.kind === "script-exec");
-      expect(result.value).toMatchObject({
-        command,
-        commandName: "python3",
-        language: "python",
-        scriptSource: {
-          type: "heredoc",
-          delimiter: "PY",
-          quoted: true,
-          content: "print(1)",
-          commandLine: command.split("\n", 1)[0],
-          terminator: "PY",
-        },
-      });
-      expect(segmentsOf(result.value)).toBeUndefined();
-    },
-  );
+    "cd /tmp && python3 -c 'print(1)'",
+    "env FOO=bar python3 -c 'print(1)'",
+    "cd /tmp && env FOO=bar python3 -c 'print(1)'",
+  ])("rejects cd-prefix and environment Python forms: %s", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual(
+      unsupportedScript(),
+    );
+  });
 
   it.each(["cat foo\\ bar*", "cat foo\\ bar?", "cat ~/foo\\ bar"])(
     "rejects mixed escaped and dynamic path operands: %s",
@@ -3850,22 +3659,25 @@ describe("Unit 2 public shell semantic contracts", () => {
   );
 
   it.each([
-    "env -i python3 -c 'print(1)'",
-    "env FOO=$BAR python3 -c 'print(1)'",
-    "FOO=one python3 -c 'print(1)'",
-    "FOO=$BAR python3 -c 'print(1)'",
-    "env FOO=bar",
-    "env FOO=bar unknown-interpreter -c 'print(1)'",
-    "env FOO=bar python3 -c 'print(1)' extra",
-    "python3 -c 'print(1)' && python3 -c 'print(2)'",
-    "cd /tmp && python3 -c 'print(1)' | cat",
+    ["env -i python3 -c 'print(1)'", unsupportedScript()],
+    [
+      "env FOO=$BAR python3 -c 'print(1)'",
+      unsupportedScript("nonliteral command"),
+    ],
+    ["FOO=one python3 -c 'print(1)'", unsupportedScript("nonliteral command")],
+    ["FOO=$BAR python3 -c 'print(1)'", unsupportedScript("nonliteral command")],
+    ["env FOO=bar", unsupportedScript()],
+    ["env FOO=bar unknown-interpreter -c 'print(1)'", unsupportedScript()],
+    ["env FOO=bar python3 -c 'print(1)' extra", unsupportedScript()],
+    [
+      "python3 -c 'print(1)' && python3 -c 'print(2)'",
+      unsupportedScript("unsupported command in list: python3"),
+    ],
+    ["cd /tmp && python3 -c 'print(1)' | cat", unsupportedScript()],
   ])(
-    "does not false-positive unsupported environment or compound form: %s",
-    async (command) => {
-      const result = await parseShellSemantic(command);
-      expect(result.ok ? result.value.kind : undefined, command).not.toBe(
-        "script-exec",
-      );
+    "rejects unsupported environment or compound form: %s",
+    async (command, rejection) => {
+      await expect(parseShellSemantic(command)).resolves.toEqual(rejection);
     },
   );
 
@@ -3973,45 +3785,21 @@ describe("Unit 2 public shell semantic contracts", () => {
   );
 
   it.each([
-    ["python3 -c 'print(1)'", "python3", "python", "-c", "print(1)"],
-    ["node -e 'console.log(1)'", "node", "javascript", "-e", "console.log(1)"],
-    ["ruby -e 'puts 1'", "ruby", "ruby", "-e", "puts 1"],
-    ["perl -e 'print 1'", "perl", "perl", "-e", "print 1"],
-  ] as const)(
-    "publishes inline %s invocation metadata",
-    async (command, commandName, language, flag, content) => {
-      const result = await parseShellSemantic(command);
-      expect(result.ok, command).toBe(true);
-      assert(result.ok);
-      const value = result.value;
-      assert(value.kind === "script-exec");
-      expect(value).toMatchObject({
-        kind: "script-exec",
-        command,
-        commandName,
-        language,
-        scriptSource: { type: "inline", flag, content },
-      });
-      expect(plan(value)).toBeUndefined();
-    },
-  );
+    "python3 -c 'print(1)'",
+    "node -e 'console.log(1)'",
+    "ruby -e 'puts 1'",
+    "perl -e 'print 1'",
+  ])("rejects an unsupported inline interpreter: %s", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual(
+      unsupportedScript(),
+    );
+  });
 
-  it("unwraps one shell wrapper with trailing redirects", async () => {
+  it("rejects a wrapped Python heredoc with a trailing redirect", async () => {
     const command = "bash -lc \"python3 - <<'PY'\nprint(1)\nPY\" 2>/dev/null";
-    const result = await parseShellSemantic(command);
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.value).toMatchObject({
-      kind: "script-exec",
-      command,
-      commandName: "python3",
-      language: "python",
-      scriptSource: {
-        type: "heredoc",
-        delimiter: "PY",
-        content: "print(1)",
-      },
-    });
+    await expect(parseShellSemantic(command)).resolves.toEqual(
+      unsupportedHeredoc,
+    );
   });
 
   it("keeps direct multi-level wrappers unsupported while preserving nested source nodes", async () => {
@@ -4039,24 +3827,19 @@ describe("Unit 2 public shell semantic contracts", () => {
   });
 
   it.each(["\n", "\r\n"] as const)(
-    "preserves interpreter heredoc segments and the cat write command with %j line endings",
+    "rejects interpreter heredocs and recognizes cat writes with %j line endings",
     async (lineEnding) => {
       const body = 'print("$HOME | && <<")';
       const interpreterCommand = `python3 - <<'PY'${lineEnding}${body}${lineEnding}PY`;
-      const interpreter = await parseShellSemantic(interpreterCommand);
-      expect(interpreter.ok, interpreterCommand).toBe(true);
-      assert(interpreter.ok);
-      const script = interpreter.value;
-      assert(script.kind === "script-exec");
-      expect(script.scriptSource).toMatchObject({
-        type: "heredoc",
-        content: body,
-        terminator: "PY",
+      await expect(parseShellSemantic(interpreterCommand)).resolves.toEqual(
+        unsupportedHeredoc,
+      );
+      const tree = await buildLoadedShellSourceTree(interpreterCommand);
+      expect(tree.text).toBe(interpreterCommand);
+      expect(tree.segments.find(({ kind }) => kind === "embed")).toMatchObject({
+        presentation: { kind: "rich" },
+        content: { language: "python", text: body },
       });
-      expect(
-        script.segments.map((segment) => segment.text).join(""),
-        interpreterCommand,
-      ).toBe(interpreterCommand);
 
       const catCommand = `cat >output.py <<'EOF'${lineEnding}${body}${lineEnding}EOF`;
       await expect(parseShellSemantic(catCommand)).resolves.toEqual({

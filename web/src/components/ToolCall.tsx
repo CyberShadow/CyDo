@@ -65,13 +65,13 @@ import {
 } from "../lib/fileChanges";
 import { parsePatchTextFromInput, type PatchHunk } from "../lib/patches";
 import { shellOutputView } from "../lib/shellOutput";
-import {
-  useShellSemantic,
-  type ShellScriptExecSemantic,
-} from "../lib/shellSemantic";
+import { useShellSemantic } from "../lib/shellSemantic";
 import { splitOutputRows } from "../lib/outputPlan";
 import type { SourceNode } from "../lib/sourceTree";
-import { isShellCommandWrapperEmbed } from "../lib/shellSourceTree";
+import {
+  hasProgramStdinBlock,
+  isShellCommandWrapperEmbed,
+} from "../lib/shellSourceTree";
 import { useSourceTree } from "../useSourceTree";
 
 /**
@@ -471,7 +471,7 @@ function ApplyPatchInput({ input }: { input: Record<string, unknown> }) {
 
 function ExecInput({ input }: { input: Record<string, unknown> }) {
   const script = input.input as string;
-  const tree = useSourceTree("codex-code-mode", script);
+  const tree = useSourceTree("codex-code-mode", script)?.tree ?? null;
   const tokens = useHighlight(tree === null ? script : null, "javascript");
   const { input: _consumed, ...remaining } = input;
   return formatGenericInput(
@@ -524,8 +524,6 @@ function ShellCommandInput({
   const parsedSourceTree = useSourceTree("bash", displayCommand);
   const isHeredocWrite =
     semantic?.ok === true && semantic.value.kind === "write";
-  const isScriptExec =
-    semantic?.ok === true && semantic.value.kind === "script-exec";
   // All useHighlight calls must be unconditional (hooks rules).
   const tokens = useHighlight(displayCommand ?? "", "bash");
   const { command, cmd, ...remaining } = input;
@@ -534,39 +532,25 @@ function ShellCommandInput({
   if ("cmd" in input && (!displayCommand || cmd !== displayCommand))
     remaining.cmd = cmd;
 
-  // Heredoc write: render header/content/footer
-  if (isHeredocWrite) {
-    if (displayCommand && parsedSourceTree) {
+  if (displayCommand && parsedSourceTree) {
+    const rendered = renderSourceTreeCommand(parsedSourceTree.tree);
+    if (isHeredocWrite) {
       return formatGenericInput(
         remaining,
         <div class="semantic-shell-command" data-testid="semantic-shell-write">
-          {renderSourceTreeCommand(parsedSourceTree)}
+          {rendered}
         </div>,
       );
     }
-  }
-
-  // Heredoc script-exec: render header/script-content/footer
-  if (
-    isScriptExec &&
-    (semantic as { ok: true; value: ShellScriptExecSemantic }).value
-      .scriptSource.type === "heredoc"
-  ) {
-    if (displayCommand && parsedSourceTree) {
+    if (hasProgramStdinBlock(parsedSourceTree.flow)) {
       return formatGenericInput(
         remaining,
         <div class="semantic-shell-command" data-testid="semantic-shell-script">
-          {renderSourceTreeCommand(parsedSourceTree)}
+          {rendered}
         </div>,
       );
     }
-  }
-
-  if (displayCommand && parsedSourceTree) {
-    return formatGenericInput(
-      remaining,
-      renderSourceTreeCommand(parsedSourceTree),
-    );
+    return formatGenericInput(remaining, rendered);
   }
 
   return formatGenericInput(
@@ -3017,8 +3001,7 @@ export const ToolCall = memo(
       : null;
     const shellSemantic = useShellSemantic(semanticCommand);
     const semantic = shellSemantic?.ok === true ? shellSemantic.value : null;
-    const output =
-      semantic && semantic.kind !== "script-exec" ? semantic.output : undefined;
+    const output = semantic?.output;
     const viewResult = output ? shellOutputView(output) : undefined;
     if (viewResult && !viewResult.ok) throw new Error(viewResult.reason);
     const view = viewResult?.value;
