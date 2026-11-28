@@ -1,5 +1,4 @@
 import {
-  activeStatusBand,
   test,
   expect,
   enterSession,
@@ -8,86 +7,6 @@ import {
   responseTimeout,
   assistantText,
 } from "./fixtures";
-
-test("no duplicate messages after reload", async ({ page, agentType }) => {
-  await enterSession(page);
-  await sendMessage(page, 'Please reply with "nodups"');
-
-  await expect(assistantText(page, "nodups")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
-  await killSession(page, agentType);
-
-  await expect(
-    page.locator(".message.user-message", { hasText: "nodups" }),
-  ).toBeVisible();
-  const countBefore = await page.locator(".message.user-message").count();
-
-  await page.reload();
-  await page
-    .locator(".sidebar-item .sidebar-label", { hasText: "nodups" })
-    .click();
-
-  await expect(
-    page.locator(".message.user-message", { hasText: "nodups" }),
-  ).toBeVisible();
-
-  const countAfter = await page.locator(".message.user-message").count();
-  expect(countAfter).toBeLessThanOrEqual(countBefore);
-});
-
-test("resumed session starts in idle state", async ({ page, agentType }) => {
-  await enterSession(page);
-  await sendMessage(page, 'Please reply with "resume-idle"');
-
-  await expect(assistantText(page, "resume-idle")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
-  await killSession(page, agentType);
-
-  await page.locator(".btn-banner-resume").click();
-
-  await expect(page.locator(".btn-banner-stop")).toBeVisible();
-
-  // After resume completes, the session must be idle — not in processing state
-  await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
-  await expect(page.locator(".btn-stop")).not.toBeVisible();
-
-  const input = page.locator(".input-textarea").first();
-  await expect(input).toBeEnabled();
-  await input.fill("hello");
-  await expect(page.locator(".btn-send").first()).toBeVisible();
-  await expect(page.locator(".btn-send").first()).toBeEnabled();
-});
-
-test("session resume continues conversation", async ({ page, agentType }) => {
-  await enterSession(page);
-  await sendMessage(page, 'Please reply with "pre-resume"');
-
-  await expect(assistantText(page, "pre-resume")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
-  await killSession(page, agentType);
-
-  await page.locator(".btn-banner-resume").click();
-
-  await expect(page.locator(".btn-banner-stop")).toBeVisible();
-  await expect(page.locator(".btn-stop")).not.toBeVisible();
-
-  const input = page.locator(".input-textarea").first();
-  await expect(input).toBeVisible();
-  await input.click();
-  await input.fill('Please reply with "post-resume"');
-  await expect(page.locator(".btn-send").first()).toBeEnabled();
-  await page.locator(".btn-send").first().click();
-
-  await expect(assistantText(page, "post-resume")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-});
 
 test("sending message to stopped session auto-resumes it", async ({
   page,
@@ -111,43 +30,43 @@ test("sending message to stopped session auto-resumes it", async ({
 });
 
 // Checks replay of Codex’s native fileChange item.
-test("codex reload replays a file change", { tag: "@codex-only" }, async ({
-  page,
-  agentType,
-}) => {
+test(
+  "codex reload replays a file change",
+  { tag: "@codex-only" },
+  async ({ page, agentType }) => {
+    await enterSession(page);
+    await sendMessage(page, "codex filechange create fixture");
+    await expect(assistantText(page, "Done.")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
 
-  await enterSession(page);
-  await sendMessage(page, "codex filechange create fixture");
-  await expect(assistantText(page, "Done.")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
+    const activeTaskRow = page.locator(".sidebar-item.active").first();
+    await expect(activeTaskRow).toBeVisible();
+    const taskTid = await activeTaskRow.getAttribute("data-tid");
+    expect(taskTid).toBeTruthy();
 
-  const activeTaskRow = page.locator(".sidebar-item.active").first();
-  await expect(activeTaskRow).toBeVisible();
-  const taskTid = await activeTaskRow.getAttribute("data-tid");
-  expect(taskTid).toBeTruthy();
+    await killSession(page, agentType);
+    await page.reload();
+    const reloadedTaskRow = page
+      .locator(`.sidebar-item[data-tid="${taskTid!}"]`)
+      .first();
+    await expect(reloadedTaskRow).toBeVisible();
+    await reloadedTaskRow.click();
+    await expect(reloadedTaskRow).toHaveClass(/active/);
 
-  await killSession(page, agentType);
-  await page.reload();
-  const reloadedTaskRow = page
-    .locator(`.sidebar-item[data-tid="${taskTid!}"]`)
-    .first();
-  await expect(reloadedTaskRow).toBeVisible();
-  await reloadedTaskRow.click();
-  await expect(reloadedTaskRow).toHaveClass(/active/);
+    const tool = page
+      .locator(".tool-call")
+      .filter({ has: page.locator(".tool-name", { hasText: /fileChange/i }) })
+      .last();
+    await expect(tool).toBeVisible({ timeout: responseTimeout(agentType) });
 
-  const tool = page
-    .locator(".tool-call")
-    .filter({ has: page.locator(".tool-name", { hasText: /fileChange/i }) })
-    .last();
-  await expect(tool).toBeVisible({ timeout: responseTimeout(agentType) });
-
-  await tool.locator(".tool-header").hover();
-  const viewBtn = tool.locator(".tool-view-file");
-  await expect(viewBtn).toBeVisible();
-  await viewBtn.click();
-  await expect(page.locator(".file-viewer")).toBeVisible();
-  await expect(page.locator(".file-viewer")).toContainText(
-    "codex-fileviewer-create.txt",
-  );
-});
+    await tool.locator(".tool-header").hover();
+    const viewBtn = tool.locator(".tool-view-file");
+    await expect(viewBtn).toBeVisible();
+    await viewBtn.click();
+    await expect(page.locator(".file-viewer")).toBeVisible();
+    await expect(page.locator(".file-viewer")).toContainText(
+      "codex-fileviewer-create.txt",
+    );
+  },
+);

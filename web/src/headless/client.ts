@@ -263,6 +263,10 @@ export class HarnessClient {
     });
   }
 
+  saveDraft(tid: number, draft: string) {
+    this.send({ type: "set_draft", tid, content: draft });
+  }
+
   stopTask(tid: number) {
     this.send({ type: "stop", tid });
   }
