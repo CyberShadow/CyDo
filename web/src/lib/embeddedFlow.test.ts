@@ -110,7 +110,7 @@ it("keeps a plain Python leaf when only the Python grammar fails", async () => {
   );
 });
 
-it("renders exception-group scripts as a plain Python leaf", async () => {
+it("keeps unresolved exception-group writes as a plain Python leaf", async () => {
   const script = `handle = open("notes.md", "w")
 try:
     raise ExceptionGroup("group", [ValueError(), TypeError()])

@@ -327,23 +327,17 @@ async function markerLanguages(script: string, marker: string) {
   });
 }
 
-// The skipped starred handlers become precise in C3.
-const positiveCases = joins
-  .filter(
-    ({ name }) =>
-      name !== "skipped except*" && name !== "skipped except* alias",
-  )
-  .flatMap((join) =>
-    Object.entries(contexts).flatMap(([name, context]) =>
-      polarities.map((polarity) =>
-        makeCase("local", join.name, name, polarity, (fixture) =>
-          context(
-            `def write():\n    p = ${fixture.actual}\n${indent(pathJoin({ ...fixture, wrong: fixture.actual }, join))}\nwrite()`,
-          ),
+const positiveCases = joins.flatMap((join) =>
+  Object.entries(contexts).flatMap(([name, context]) =>
+    polarities.map((polarity) =>
+      makeCase("local", join.name, name, polarity, (fixture) =>
+        context(
+          `def write():\n    p = ${fixture.actual}\n${indent(pathJoin({ ...fixture, wrong: fixture.actual }, join))}\nwrite()`,
         ),
       ),
     ),
-  );
+  ),
+);
 
 export const binderCases = [...negativeCases, ...positiveCases];
 

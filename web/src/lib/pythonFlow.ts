@@ -17,6 +17,7 @@ import {
   field,
   importBindings,
   isReference,
+  isStarredExcept,
   modules,
   pythonName,
   semanticChildren,
@@ -1456,14 +1457,21 @@ class PythonAnalysis {
     this.block(field(node, "body"), body);
     const handlerEntry = this.exceptionEdge(state, since);
     const ends: State[] = [];
-    const exceptional = [handlerEntry];
+    const exceptional: State[] = [];
+    let starredExit: State | undefined;
     let normal = body;
     let finallyBody: Node | undefined;
     for (const clause of semanticChildren(node)) {
       if (clause.type === "except_clause") {
-        const [handler, edge] = this.exceptionHandler(clause, handlerEntry);
-        ends.push(handler);
-        exceptional.push(edge);
+        const entry = starredExit ?? handlerEntry;
+        const [handler, edge] = this.exceptionHandler(clause, entry);
+        if (isStarredExcept(clause)) {
+          starredExit = entry.fork();
+          starredExit.join([entry, handler, edge]);
+        } else {
+          ends.push(handler);
+          exceptional.push(edge);
+        }
       } else if (clause.type === "else_clause") {
         const elseSince = state.frame.log.length;
         normal = body.fork();
@@ -1473,6 +1481,8 @@ class PythonAnalysis {
         finallyBody = semanticChildren(clause)[0]!;
       }
     }
+    if (starredExit !== undefined) ends.push(starredExit);
+    else exceptional.unshift(handlerEntry);
     if (finallyBody === undefined) state.join([normal, ...ends]);
     else {
       const finalizer = state.fork();

@@ -35,6 +35,10 @@ export function semanticChildren(node: Node): Node[] {
   return node.namedChildren.filter((child) => child.type !== "comment");
 }
 
+export function isStarredExcept(clause: Node): boolean {
+  return clause.children.some((child) => child.type === "*");
+}
+
 export function unparenthesized(node: Node): Node {
   while (node.type === "parenthesized_expression") {
     node = semanticChildren(node)[0]!;
@@ -435,12 +439,18 @@ export function buildCensus(root: Node): Census {
     } = pending.pop()!;
     size++;
     if (node.type === "break_statement" && loop !== null) loopBreaks.add(loop);
-    // Starred clauses may run in sequence and share effects.
-    if (
-      node.type === "except_clause" &&
-      node.children.some((child) => child.type === "*")
-    )
-      throw unsupportedPython;
+    if (node.type === "try_statement") {
+      const clauses = semanticChildren(node).filter(
+        (clause) => clause.type === "except_clause",
+      );
+      const starred = clauses.filter(isStarredExcept);
+      if (
+        starred.length > 0 &&
+        (starred.length !== clauses.length ||
+          starred.some((clause) => clause.childForFieldName("value") === null))
+      )
+        throw unsupportedPython;
+    }
     legacy ??= legacySyntax(node);
     const error =
       inherited ||
