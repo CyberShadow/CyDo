@@ -234,6 +234,25 @@ static:
 		}
 	}
 
+	version (linux)
+	{
+		@(`Internal command that reads a file beneath a directory inside a task's sandbox.`)
+		void readContentFile(Parameter!(string, "Absolute directory path.") root,
+			Parameter!(string, "Relative file path.") relative)
+		{
+			import core.stdc.stdlib : exit;
+			import std.stdio : stdout;
+			import cydo.workflow.show : readContentFile;
+
+			try stdout.rawWrite(readContentFile(root, relative));
+			catch (Exception e)
+			{
+				stderr.writeln(e.msg);
+				exit(1);
+			}
+		}
+	}
+
 	@(`Install documented user configuration templates.`)
 	void init()
 	{

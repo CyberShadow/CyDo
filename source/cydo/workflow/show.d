@@ -24,6 +24,45 @@ immutable(ubyte)[] readShowableFile(string path)
 	errnoEnforce(fd >= 0, path);
 	scope (exit) close(fd);
 
+	return readShowableDescriptor(fd, path);
+}
+
+version (linux)
+{
+	private extern(C) long syscall(long number, ...);
+
+	immutable(ubyte)[] readContentFile(string root, string relative)
+	{
+		import core.sys.posix.fcntl : O_DIRECTORY, O_PATH;
+		import std.algorithm : all, splitter;
+
+		validateContentReadPaths(root, relative);
+		enforce(relative.length && relative.splitter('/').all!(part => part.length && part != "." && part != ".."),
+			relative ~ ": expected a normalized relative path");
+
+		auto rootFd = open(root.toStringz, O_PATH | O_DIRECTORY | O_CLOEXEC);
+		errnoEnforce(rootFd >= 0, root);
+		scope (exit) close(rootFd);
+
+		struct OpenHow
+		{
+			ulong flags, mode, resolve;
+		}
+
+		enum sysOpenat2 = 437;
+		enum resolveNoMagicLinks = 0x02;
+		enum resolveBeneath = 0x08;
+		auto how = OpenHow(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC,
+			0, resolveBeneath | resolveNoMagicLinks);
+		auto fd = cast(int) syscall(sysOpenat2, rootFd, relative.toStringz, &how, how.sizeof);
+		errnoEnforce(fd >= 0, "Cannot open " ~ relative ~ " beneath " ~ root);
+		scope (exit) close(fd);
+		return readShowableDescriptor(fd, relative);
+	}
+}
+
+private immutable(ubyte)[] readShowableDescriptor(int fd, string path)
+{
 	stat_t info;
 	errnoEnforce(fstat(fd, &info) == 0, path);
 	enforce(S_ISREG(info.st_mode), path ~ " is not a regular file");
@@ -63,6 +102,28 @@ Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, str
 		.then((SandboxedCommandResult result) {
 			enforce(result.status == 0, result.stderr.strip);
 			return classifyShownFile(path, result.stdout);
+		});
+}
+
+private void validateContentReadPaths(string root, string relative)
+{
+	import std.algorithm : canFind;
+
+	enforce(isAbsolute(root), "The content root must be absolute");
+	enforce(!isAbsolute(relative), "The content file path must be relative");
+	enforce(!root.canFind('\0') && !relative.canFind('\0'), "The content path contains a NUL character");
+}
+
+Promise!(immutable(ubyte)[]) readContentFileInSandbox(
+	Promise!SandboxedCommandResult delegate(int, string[]) run, int tid, string root, string relative)
+{
+	import std.string : strip;
+
+	validateContentReadPaths(root, relative);
+	return run(tid, [cydoBinaryPath, "read-content-file", "--", root, relative])
+		.then((SandboxedCommandResult result) {
+			enforce(result.status == 0, result.stderr.strip);
+			return result.stdout;
 		});
 }
 
@@ -135,4 +196,84 @@ unittest
 	assert(classifyShownFile("text.md", cast(immutable(ubyte)[]) "# Héading")
 		.mediaType == "text/plain; charset=utf-8");
 	assertThrown(classifyShownFile("text.txt", [0xFF]));
+}
+
+version (linux)
+unittest
+{
+	import core.stdc.errno : EXDEV;
+	import core.stdc.string : strerror;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import core.sys.posix.unistd : truncate;
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import std.file : mkdir, rmdirRecurse, symlink, tempDir, write;
+	import std.path : buildPath;
+	import std.string : fromStringz;
+	import std.uuid : randomUUID;
+
+	auto temp = buildPath(tempDir(), "cydo-content-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	auto root = buildPath(temp, "root");
+	auto sub = buildPath(root, "sub");
+	auto outside = buildPath(temp, "outside");
+	mkdir(root);
+	mkdir(sub);
+	mkdir(outside);
+
+	auto path = buildPath(sub, "a.png");
+	auto contents = cast(immutable(ubyte)[]) "\x89PNG";
+	write(path, contents);
+	assert(readContentFile(root, "sub/a.png") == contents);
+	symlink("sub/a.png", buildPath(root, "inside-link"));
+	assert(readContentFile(root, "inside-link") == contents);
+	auto rootLink = buildPath(temp, "root-link");
+	symlink("root", rootLink);
+	assert(readContentFile(rootLink, "sub/a.png") == contents);
+
+	foreach (relative; ["../outside/s", "sub//a.png", "./sub/a.png", "sub/../sub/a.png", ""])
+	{
+		auto failure = collectException(readContentFile(root, relative));
+		assert(failure !is null && failure.msg.canFind("expected a normalized relative path"), relative);
+	}
+	auto absoluteFailure = collectException(readContentFile(root, path));
+	assert(absoluteFailure !is null && absoluteFailure.msg == "The content file path must be relative");
+
+	auto outsideFile = buildPath(outside, "s");
+	write(outsideFile, "outside");
+	symlink("../outside/s", buildPath(root, "relative-escape"));
+	symlink(outsideFile, buildPath(root, "absolute-escape"));
+	foreach (relative; ["relative-escape", "absolute-escape"])
+	{
+		auto failure = collectException(readContentFile(root, relative));
+		assert(failure !is null && failure.msg.canFind(strerror(EXDEV).fromStringz), relative);
+	}
+
+	auto fifo = buildPath(root, "fifo");
+	errnoEnforce(mkfifo(fifo.toStringz, S_IRUSR | S_IWUSR) == 0, fifo);
+	foreach (relative; ["fifo", "sub"])
+	{
+		auto failure = collectException(readContentFile(root, relative));
+		assert(failure !is null && failure.msg.canFind("not a regular file"), relative);
+	}
+
+	errnoEnforce(truncate(path.toStringz, showMaxBytes) == 0, path);
+	assert(readContentFile(root, "sub/a.png").length == showMaxBytes);
+	errnoEnforce(truncate(path.toStringz, showMaxBytes + 1) == 0, path);
+	auto sizeFailure = collectException(readContentFile(root, "sub/a.png"));
+	assert(sizeFailure !is null && sizeFailure.msg.canFind("16777217 bytes"));
+}
+
+unittest
+{
+	import std.exception : collectException;
+
+	auto run = delegate Promise!SandboxedCommandResult(int, string[]) {
+		assert(0, "Invalid content paths must never reach the sandbox runner");
+	};
+	auto nulFailure = collectException(readContentFileInSandbox(run, 1, "/tmp", "first\0second"));
+	assert(nulFailure !is null && nulFailure.msg == "The content path contains a NUL character");
+	auto rootFailure = collectException(readContentFileInSandbox(run, 1, "relative", "file"));
+	assert(rootFailure !is null && rootFailure.msg == "The content root must be absolute");
 }
