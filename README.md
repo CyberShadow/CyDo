@@ -190,11 +190,35 @@ Task type definitions are customizable and extensible with per-project or global
 
 ## Running
 
+### Prebuilt binary
+
+On Linux x86-64:
+
+```bash
+curl -fsSL https://github.com/CyberShadow/CyDo/releases/latest/download/cydo-linux-x64.tar.gz | tar xz
+cydo/cydo init
+cydo/cydo
+```
+
+Make the runtime tools for the features you use available on the server's `PATH`.
+
+- `bwrap` (Bubblewrap) for sandboxed agents. On Ubuntu 24.04 and later, use the distro's system `bwrap`
+  with an active AppArmor profile that permits unprivileged user namespaces.
+- `git` for Git operations.
+- `claude`, `codex`, or `copilot` for the corresponding agent.
+- `heif-dec` and `jpegtran` for optional [HEIC conversion](#heic-attachments).
+
+Without a tool, the feature that needs it is unavailable.
+
 ### Via Nix
 
 1. Install Nix, e.g. using the [Determinate Nix Installer](https://determinate.systems/nix-installer/).
 2. Install the documented first-run configuration: `nix run github:CyberShadow/CyDo -- init`.
 3. Start CyDo: `nix run github:CyberShadow/CyDo`.
+
+For a persistent installation, run `nix profile add github:CyberShadow/CyDo`.
+Run `cydo init` on first use and `cydo` to start. To update, run
+`nix profile upgrade CyDo`.
 
 ### From source
 
