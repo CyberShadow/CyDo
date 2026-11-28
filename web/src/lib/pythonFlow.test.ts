@@ -677,27 +677,94 @@ const contract: readonly FlowCase[] = [
     script: setup + "\n" + writeFragment,
     sources: [{ raw: "fragment" }],
   })),
-  ...(
-    [
-      ["match", 'match value:\n    case 0: s = "changed"'],
-      [
-        "while/else",
-        'while condition:\n    s = "changed"\nelse:\n    s = "finished"',
-      ],
-      [
-        "for/else",
-        'for item in items:\n    s = "changed"\nelse:\n    s = "finished"',
-      ],
-    ] as const
-  ).map(([name, operation]) => ({
-    name: `joins text at the ${name} exit`,
-    script: [payload, operation, markdownPayload].join("\n"),
+  {
+    name: "joins text at the match exit",
+    script: [
+      payload,
+      'match value:\n    case 0: s = "changed"',
+      markdownPayload,
+    ].join("\n"),
+    sources: [{ raw: "payload" }, { raw: "changed" }],
+  },
+];
+
+const loopElseCases: readonly FlowCase[] = [
+  {
+    name: "uses only the else rebinding after a while loop without a break",
+    script: `while condition:
+    s = "changed"
+else:
+    s = "finished"`,
+    sources: [{ raw: "finished", path: "a.md" }],
+  },
+  {
+    name: "uses only the else rebinding after a for loop without a break",
+    script: `for item in items:
+    s = "changed"
+else:
+    s = "finished"`,
+    sources: [{ raw: "finished", path: "a.md" }],
+  },
+  {
+    name: "uses only the else rebinding after a break in a nested loop body",
+    script: `for item in items:
+    for inner in item:
+        s = "changed"
+        break
+else:
+    s = "finished"`,
+    sources: [{ raw: "finished", path: "a.md" }],
+  },
+  {
+    name: "joins text at the loop exit after a break in the outer loop body",
+    script: `for item in items:
+    s = "changed"
+    break
+else:
+    s = "finished"`,
     sources: [
-      { raw: "payload" },
-      { raw: "changed" },
-      ...(name === "match" ? [] : [{ raw: "finished" }]),
+      { raw: "payload", path: "a.md" },
+      { raw: "changed", path: "a.md" },
+      { raw: "finished", path: "a.md" },
     ],
-  })),
+  },
+  {
+    name: "joins text at the loop exit after a break in a nested loop else",
+    script: `for item in items:
+    for inner in item:
+        pass
+    else:
+        s = "changed"
+        break
+else:
+    s = "finished"`,
+    sources: [
+      { raw: "payload", path: "a.md" },
+      { raw: "changed", path: "a.md" },
+      { raw: "finished", path: "a.md" },
+    ],
+  },
+  {
+    name: "uses only the else rebinding after a break inside a nested function",
+    script: `for item in items:
+    def nested():
+        while condition:
+            break
+    s = "changed"
+else:
+    s = "finished"`,
+    sources: [{ raw: "finished", path: "a.md" }],
+  },
+  {
+    name: "prunes a nested function with a bare break in CPython-invalid input",
+    script: `for item in items:
+    def nested():
+        break
+    s = "changed"
+else:
+    s = "finished"`,
+    sources: [{ raw: "finished", path: "a.md" }],
+  },
 ];
 
 const reachingDefinitions: readonly FlowCase[] = [
@@ -981,6 +1048,51 @@ outer()`,
 
 export const pythonFlowCases: readonly FlowCase[] = [
   ...bindingModelCases,
+  ...loopElseCases.map(({ name, script, sources }) => ({
+    name,
+    script: [payload, script, markdownPayload].join("\n"),
+    sources,
+  })),
+  {
+    name: "joins the path before a loop else when the enclosing manager can suppress",
+    script: `from contextlib import suppress
+p = "actual.py"
+with suppress(ValueError):
+    while True:
+        raise ValueError()
+    else:
+        p = "wrong.md"
+open(p, "w").write("print(42)")`,
+    sources: [],
+  },
+
+  {
+    name: "keeps uncertainty when finally break overrides continue",
+    script: `p = "actual.py"
+for item in [1]:
+    try:
+        continue
+    finally:
+        break
+else:
+    p = "wrong.md"
+open(p, "w").write("WITNESS")`,
+    sources: [],
+  },
+  {
+    name: "keeps uncertainty when finally continue overrides break",
+    script: `p = "wrong.py"
+for item in [1]:
+    try:
+        break
+    finally:
+        continue
+else:
+    p = "actual.md"
+open(p, "w").write("WITNESS")`,
+    sources: [],
+  },
+
   ...reachingDefinitions,
   {
     name: "evaluates all subjects before entering a match arm",

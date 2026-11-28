@@ -1539,7 +1539,9 @@ class PythonAnalysis {
     } else {
       const afterElse = exit.fork();
       this.block(field(alternative, "body"), afterElse);
-      state.join([exit, afterElse]);
+      state.join(
+        this.census.loopBreaks.has(node.id) ? [exit, afterElse] : [afterElse],
+      );
     }
   }
 

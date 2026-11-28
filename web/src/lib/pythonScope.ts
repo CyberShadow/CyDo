@@ -329,6 +329,7 @@ export type Census = {
   modeledImports: ReadonlyMap<number, ReadonlyMap<string, Canonical>>;
   clobbered: ReadonlySet<string>;
   size: number;
+  loopBreaks: ReadonlySet<number>;
 };
 
 function importedName(node: Node, context: string | null): string {
@@ -394,6 +395,7 @@ export function buildCensus(root: Node): Census {
   const refs = new Map<ScopeInfo, Set<string>>();
   const targets = new Set<number>();
   const clearedAliases = new Set<number>();
+  const loopBreaks = new Set<number>();
   let disabled = root.type === "ERROR";
   let legacy: ReturnType<typeof legacySyntax> = null;
   let size = 0;
@@ -404,6 +406,7 @@ export function buildCensus(root: Node): Census {
     walrusOwner: ScopeInfo;
     annotations: ScopeInfo;
     level: number;
+    loop: number | null;
     error: boolean;
   };
   const pending: Visit[] = [
@@ -414,6 +417,7 @@ export function buildCensus(root: Node): Census {
       walrusOwner: module,
       annotations: module,
       level: 0,
+      loop: null,
       error: false,
     },
   ];
@@ -426,9 +430,11 @@ export function buildCensus(root: Node): Census {
       walrusOwner,
       annotations,
       level,
+      loop,
       error: inherited,
     } = pending.pop()!;
     size++;
+    if (node.type === "break_statement" && loop !== null) loopBreaks.add(loop);
     // Starred clauses may run in sequence and share effects.
     if (
       node.type === "except_clause" &&
@@ -673,6 +679,10 @@ export function buildCensus(root: Node): Census {
       }
     }
 
+    const loopBody =
+      node.type === "for_statement" || node.type === "while_statement"
+        ? node.childForFieldName("body")?.id
+        : undefined;
     const children = semanticChildren(node);
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i]!;
@@ -688,6 +698,11 @@ export function buildCensus(root: Node): Census {
           (node.type === "for_in_clause" ? scopes.get(child.id) : undefined) ??
           scope,
         level: level + Number(child.type === "block"),
+        loop: newFrames.has(child.id)
+          ? null
+          : child.id === loopBody
+            ? node.id
+            : loop,
         error,
       });
     }
@@ -750,6 +765,7 @@ export function buildCensus(root: Node): Census {
     gate: legacy ?? (disabled ? "disabled" : "ok"),
     scopes,
     size,
+    loopBreaks,
     clobbered,
     modeledImports,
     builtin(name) {
