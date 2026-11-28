@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  * @vitest-environment-options { "pretendToBeVisual": true }
  */
+import type { ConnectionStatus } from "../connection";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { actStep, ownedRoots } from "../test-support/preactAct";
 import { waitFor } from "../test-support/waitFor";
@@ -114,8 +115,11 @@ describe("DraftSessionView draft availability", () => {
   const mount = (
     draftView: DraftView,
     imageStore?: ReturnType<typeof createControlledImageStore>,
-    connection: { connected: boolean; tasksLoading: boolean } = {
-      connected: true,
+    connection: {
+      connectionStatus: ConnectionStatus;
+      tasksLoading: boolean;
+    } = {
+      connectionStatus: "connected",
       tasksLoading: false,
     },
   ) => {
@@ -166,12 +170,13 @@ describe("DraftSessionView draft availability", () => {
   });
 
   it.each([
-    [false, true, "disconnected", "Disconnected"],
-    [true, true, "loading", "Loading…"],
-    [true, false, "connected", "codex"],
+    ["connecting", true, "connecting", "Connecting…"],
+    ["disconnected", true, "disconnected", "Disconnected"],
+    ["connected", true, "loading", "Loading…"],
+    ["connected", false, "connected", "codex"],
   ] as const)(
     "shows the default agent on a %s/%s draft",
-    (connected, tasksLoading, status, tooltip) => {
+    (connectionStatus, tasksLoading, status, tooltip) => {
       mount(
         {
           kind: "unresolved",
@@ -190,7 +195,7 @@ describe("DraftSessionView draft availability", () => {
           composerResetToken: 0,
         },
         undefined,
-        { connected, tasksLoading },
+        { connectionStatus, tasksLoading },
       );
 
       const bar = container.querySelector(".task-bar")!;

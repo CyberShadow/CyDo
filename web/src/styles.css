@@ -577,6 +577,7 @@
   color: var(--agent-neutral);
 }
 
+.task-bar[data-connection="connecting"] .task-bar-agent,
 .task-bar[data-connection="loading"] .task-bar-agent {
   animation: task-bar-pulse 1.5s ease-in-out infinite alternate;
 }
@@ -588,6 +589,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .task-bar[data-connection="connecting"] .task-bar-agent,
   .task-bar[data-connection="loading"] .task-bar-agent {
     animation: none;
   }

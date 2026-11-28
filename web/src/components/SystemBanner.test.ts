@@ -33,7 +33,7 @@ describe("SystemBanner status helpers", () => {
 describe("task bar", () => {
   const roots = ownedRoots();
   const defaults = {
-    connected: true,
+    connectionStatus: "connected",
     tasksLoading: false,
     theme: "dark",
     onToggleTheme: () => {},
@@ -62,16 +62,17 @@ describe("task bar", () => {
   });
 
   it.each([
-    [false, true, "disconnected", "Disconnected"],
-    [true, true, "loading", "Loading…"],
-    [true, false, "connected", "Claude Code"],
+    ["connecting", true, "connecting", "Connecting…", "Connecting…"],
+    ["disconnected", true, "disconnected", "Disconnected", "Review task"],
+    ["connected", true, "loading", "Loading…", "Review task"],
+    ["connected", false, "connected", "Claude Code", "Review task"],
   ] as const)(
-    "exposes connection state %s/%s without connection or processing text",
-    (connected, tasksLoading, connection, tooltip) => {
+    "exposes connection state %s/%s in the task bar",
+    (connectionStatus, tasksLoading, connection, tooltip, title) => {
       const root = roots.create();
       roots.render(
         bar({
-          connected,
+          connectionStatus,
           tasksLoading,
           tid: 42,
           title: "Review task",
@@ -83,9 +84,7 @@ describe("task bar", () => {
 
       const taskBar = root.querySelector(".task-bar")!;
       expect(taskBar.getAttribute("data-connection")).toBe(connection);
-      expect(taskBar.querySelector(".task-bar-title")?.textContent).toBe(
-        "Review task",
-      );
+      expect(taskBar.querySelector(".task-bar-title")?.textContent).toBe(title);
       const agent = taskBar.querySelector(".task-bar-agent")!;
       expect(agent.getAttribute("title")).toBe(tooltip);
       expect(agent.textContent).toBe("claude");
@@ -112,7 +111,12 @@ describe("task bar", () => {
   it("uses the exported lifecycle slot and keeps the theme toggle last", () => {
     const root = roots.create();
     roots.render(
-      bar({ exportMode: true, alive: true, canStop: true, connected: false }),
+      bar({
+        exportMode: true,
+        alive: true,
+        canStop: true,
+        connectionStatus: "disconnected",
+      }),
       root,
     );
 

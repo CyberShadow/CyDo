@@ -49,7 +49,7 @@ function session(
       heicConversion={{ available: false }}
       getHeicConversion={() => ({ available: false })}
       task={{ ...makeTaskState(7), ...state }}
-      connected={true}
+      connectionStatus="connected"
       tasksLoading={false}
       isActive={true}
       exportMode={exportMode}

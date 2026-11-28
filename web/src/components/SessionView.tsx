@@ -26,6 +26,7 @@ import type {
 import type { HeicConversionStatus, Notice } from "../protocol";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { NoticeBar } from "./NoticeBar";
+import type { ConnectionStatus } from "../connection";
 import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
 import { MessageList } from "./MessageList";
@@ -47,7 +48,7 @@ import { LogoBanner } from "./LogoBanner";
 
 interface Props {
   task: TaskState;
-  connected: boolean;
+  connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   isActive: boolean;
   onSend: (uuid: string, text: string, images?: ImageAttachment[]) => void;
@@ -97,7 +98,7 @@ interface Props {
 
 function SessionViewInner({
   task,
-  connected,
+  connectionStatus,
   tasksLoading,
   isActive,
   onSend,
@@ -427,7 +428,7 @@ function SessionViewInner({
         trackedFileCount={task.trackedFiles.size}
         filesOpen={fileViewerState !== null}
         onToggleFiles={toggleTaskChanges}
-        connected={connected}
+        connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         cost={task.totalCost}
         stdinClosed={task.stdinClosed}
@@ -604,7 +605,7 @@ function SessionViewInner({
             }}
             isProcessing={task.isProcessing}
             stdinClosed={task.stdinClosed}
-            disabled={!connected}
+            disabled={connectionStatus !== "connected"}
             sessionId={task.uuid}
             inputDraft={task.inputDraft}
             onInputDraftConsumed={handleInputDraftConsumed}
@@ -642,7 +643,7 @@ interface DraftSessionViewProps {
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
   draftView: DraftView;
-  connected: boolean;
+  connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   entryPoints: EntryPointInfo[];
   agents: readonly AgentInfo[];
@@ -660,7 +661,7 @@ export function DraftSessionView({
   heicConversion,
   getHeicConversion,
   draftView,
-  connected,
+  connectionStatus,
   tasksLoading,
   entryPoints,
   agents,
@@ -766,7 +767,7 @@ export function DraftSessionView({
         agentName={agentName}
         agentDisplayName={agent?.display_name ?? agent?.driver}
         agentDriver={agent?.driver}
-        connected={connected}
+        connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         theme={theme}
         onToggleTheme={onToggleTheme}

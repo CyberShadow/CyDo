@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import type { Connection } from "./connection";
 import { DraftSessionView } from "./components/SessionView";
 import { actPoll } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
@@ -68,7 +69,7 @@ const testState = vi.hoisted(() => {
         | null;
       onAgentAck: ((tid: number, nonce: string) => void) | null;
       onControlMessage: ((message: ControlMessage) => void) | null;
-      onStatusChange: ((connected: boolean) => void) | null;
+      onStatusChange: Connection["onStatusChange"];
       createTask: ReturnType<typeof vi.fn>;
       deleteTask: ReturnType<typeof vi.fn>;
       saveDraft: ReturnType<typeof vi.fn>;
@@ -199,12 +200,14 @@ vi.mock("./connection", () => {
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
     onAgentAck: ((tid: number, nonce: string) => void) | null = null;
     onControlMessage: ((message: ControlMessage) => void) | null = null;
-    onStatusChange: ((connected: boolean) => void) | null = null;
+    onStatusChange: Connection["onStatusChange"] = null;
     onClientError: ((message: string) => void) | null = null;
 
-    readonly connect = vi.fn();
+    readonly connect = vi.fn(() => {
+      this.onStatusChange?.("connected");
+    });
     readonly disconnect = vi.fn(() => {
-      this.onStatusChange?.(false);
+      this.onStatusChange?.("disconnected");
     });
     readonly createTask = vi.fn();
     readonly deleteTask = vi.fn();
@@ -270,7 +273,7 @@ function ManagerProbe() {
     imageStore,
     heicConversion: manager.heicConversion,
     getHeicConversion: manager.getHeicConversion,
-    connected: manager.connected,
+    connectionStatus: manager.connectionStatus,
     tasksLoading: !manager.tasksLoaded,
     entryPoints: manager.entryPoints,
     agents: manager.agents,
@@ -867,14 +870,14 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.tasksLoaded).toBe(false);
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     let fresh = await renderManager();
     expect(fresh.tasks).toEqual(new Map());
     expect(fresh.tasksLoaded).toBe(false);
 
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(tasksList([], true));
     });
@@ -1015,7 +1018,7 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
 
     connection.onControlMessage?.(tasksList([activeSnapshot(24)]));
@@ -1037,12 +1040,12 @@ describe("submission acknowledgement routing", () => {
     expect((await renderManager()).getByTid(task.tid)).toBeDefined();
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     expect((await renderManager()).getByTid(task.tid)).toBeUndefined();
 
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(tasksList([task]));
     });
 
@@ -1055,7 +1058,7 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     const connection = testState.connection!;
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
     });
     testState.outboxEntries = [
@@ -2250,8 +2253,8 @@ describe("submission acknowledgement routing", () => {
     testState.route.tid = "91";
 
     await act(() => {
-      connection.onStatusChange?.(false);
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(globalTaskTypes("entry", "type"));
       connection.onControlMessage?.(projectTaskTypes("entry", "type"));
@@ -3024,8 +3027,8 @@ describe("submission acknowledgement routing", () => {
     expect(initialA.composerResetToken).toBe(0);
 
     await act(() => {
-      connection.onStatusChange?.(false);
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
     });
     await bootstrapProject();
 
@@ -3080,8 +3083,8 @@ describe("submission acknowledgement routing", () => {
     testState.route.workspace = "source";
     testState.route.project = "project";
     await act(() => {
-      connection.onStatusChange?.(false);
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
     });
     await bootstrapProject();
 
@@ -3137,7 +3140,7 @@ describe("submission acknowledgement routing", () => {
     expect(testState.animationFrames.size).toBe(1);
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     await flushAnimationFrames();
 
@@ -3151,7 +3154,7 @@ describe("submission acknowledgement routing", () => {
 
     testState.hidden = true;
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
     });
     await renderManager();
@@ -3192,13 +3195,13 @@ describe("submission acknowledgement routing", () => {
     testState.hidden = false;
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     emitGlobalDefaultProjectBootstrap("entry-a", "type-a", "agent-a");
     expect(testState.animationFrames.size).toBe(0);
 
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
     });
     await flushAnimationFrames();
 
@@ -3252,11 +3255,11 @@ describe("submission acknowledgement routing", () => {
     emitGlobalDefaultProjectBootstrap("entry-a", "type-a", "agent-a");
     expect(commitRouteWithoutPassiveEffects().activeWorkspace).toBe("source");
 
-    connection.onStatusChange?.(false);
+    connection.onStatusChange?.("disconnected");
     await act(() => {});
 
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
     });
     await renderManager();
@@ -4053,8 +4056,8 @@ describe("submission acknowledgement routing", () => {
       const connection = testState.connection!;
       testState.route.tid = null;
       await act(() => {
-        connection.onStatusChange?.(false);
-        connection.onStatusChange?.(true);
+        connection.onStatusChange?.("disconnected");
+        connection.onStatusChange?.("connected");
         emitGlobalDefaultProjectBootstrap("entry", "blank", "agent");
       });
       const fresh = (await renderManager()).draftView as DraftViewSnapshot;
@@ -4371,7 +4374,7 @@ describe("submission acknowledgement routing", () => {
           expect(testState.outboxEntries).toEqual([]);
           expect(testState.animationFrames.size).toBe(1);
         }
-        connection.onStatusChange?.(false);
+        connection.onStatusChange?.("disconnected");
       });
 
       expect(testState.outboxEntries).toMatchObject(
@@ -4379,7 +4382,7 @@ describe("submission acknowledgement routing", () => {
       );
       testState.hidden = true;
       await act(() => {
-        connection.onStatusChange?.(true);
+        connection.onStatusChange?.("connected");
         snapshot();
       });
 
@@ -4475,7 +4478,7 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     const connection = testState.connection!;
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "task_created",
@@ -4529,7 +4532,7 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     const connection = testState.connection!;
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "task_created",
@@ -4550,7 +4553,7 @@ describe("submission acknowledgement routing", () => {
     testState.outbox.all.mockClear();
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     expect(testState.outboxEntries).toEqual([
       expect.objectContaining({
@@ -4560,7 +4563,7 @@ describe("submission acknowledgement routing", () => {
       }),
     ]);
 
-    connection.onStatusChange?.(true);
+    connection.onStatusChange?.("connected");
     connection.onControlMessage?.(workspaceCatalog());
     connection.onControlMessage?.({
       type: "tasks_list",
@@ -4705,7 +4708,7 @@ describe("submission acknowledgement routing", () => {
     } satisfies ControlMessage);
     expect(commitRouteWithoutPassiveEffects().getByTid(903)).toBeDefined();
 
-    connection.onStatusChange?.(false);
+    connection.onStatusChange?.("disconnected");
     await act(() => {});
 
     expect(testState.outbox.remove).not.toHaveBeenCalled();
@@ -4720,7 +4723,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.sendMessage).not.toHaveBeenCalled();
 
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "tasks_list",
@@ -4778,13 +4781,13 @@ describe("submission acknowledgement routing", () => {
     ];
 
     await act(() => {
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     testState.outbox.all.mockClear();
     testState.outbox.remove.mockClear();
 
     await act(() => {
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "tasks_list",
@@ -4967,8 +4970,8 @@ describe("submission acknowledgement routing", () => {
 
     testState.navigateBrowser("/source/project");
     await act(() => {
-      connection.onStatusChange?.(false);
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "tasks_list",
@@ -5149,7 +5152,7 @@ describe("submission acknowledgement routing", () => {
     const fresh = manager!.getByTid(43);
     if (!fresh) throw new Error("Expected fresh ordinary task");
     manager!.ordinaryDraftStore.ensure(fresh.uuid, "local C");
-    connection.onStatusChange?.(false);
+    connection.onStatusChange?.("disconnected");
     expect(manager!.ordinaryDraftStore.read(fresh.uuid)).toBeUndefined();
   });
 
@@ -5296,7 +5299,7 @@ describe("submission acknowledgement routing", () => {
             });
             break;
           case "disconnect":
-            connection.onStatusChange?.(false);
+            connection.onStatusChange?.("disconnected");
             break;
         }
       });
@@ -5433,8 +5436,8 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     expect(connection.saveDraft).not.toHaveBeenCalled();
     await act(() => {
-      connection.onStatusChange?.(false);
-      connection.onStatusChange?.(true);
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(globalTaskTypes("entry", "blank"));
       connection.onControlMessage?.(agents("agent"));
@@ -6251,7 +6254,7 @@ describe("submission acknowledgement routing", () => {
         project_path: "/source-project",
         correlation_id: correlationId,
       });
-      connection.onStatusChange?.(false);
+      connection.onStatusChange?.("disconnected");
     });
     await flushAnimationFrames();
     expect(manager!.getByTid(93)).toBeUndefined();
@@ -6261,7 +6264,7 @@ describe("submission acknowledgement routing", () => {
 
     testState.hidden = true;
     testState.route.tid = null;
-    await act(() => connection.onStatusChange?.(true));
+    await act(() => connection.onStatusChange?.("connected"));
     await bootstrapProject();
     expect((await renderManager()).draftView).toMatchObject({
       text: "",

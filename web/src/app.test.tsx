@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import type { Connection, ConnectionStatus } from "./connection";
 import {
   h,
   options,
@@ -39,6 +40,7 @@ const state = vi.hoisted(() => ({
   setActiveTaskId: vi.fn(),
   navigateToProject: vi.fn(),
   connected: true,
+  connectionStatus: undefined as ConnectionStatus | undefined,
   tasksLoaded: true,
   getByTid: vi.fn(),
   ordinaryDraftStore: null as
@@ -85,10 +87,10 @@ const liveManager = vi.hoisted(() => ({
 vi.mock("./connection", () => ({
   Connection: class {
     onControlMessage?: (message: ControlMessage) => void;
-    onStatusChange?: (connected: boolean) => void;
+    onStatusChange?: Connection["onStatusChange"];
 
     connect() {
-      this.onStatusChange?.(true);
+      this.onStatusChange?.("connected");
       liveManager.receive = (message) => {
         this.onControlMessage?.(message);
       };
@@ -122,6 +124,9 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         getActiveTaskId: () => state.activeTaskId,
         setActiveTaskId: state.setActiveTaskId,
         connected: state.connected,
+        connectionStatus:
+          state.connectionStatus ??
+          (state.connected ? "connected" : "disconnected"),
         tasksLoaded: state.tasksLoaded,
         send: vi.fn(),
         interrupt: vi.fn(),
@@ -301,6 +306,7 @@ beforeEach(() => {
   state.entryPoints = [];
   state.agents = [];
   state.connected = true;
+  state.connectionStatus = undefined;
   state.tasksLoaded = true;
   state.ui = {};
   state.customCss = undefined;
@@ -354,7 +360,11 @@ function makeDraftView(): DraftViewSnapshot {
 
 function expectPlaceholderFrame(
   html: string,
-  connection: "connected" | "loading" | "disconnected" = "connected",
+  connection:
+    | "connecting"
+    | "connected"
+    | "loading"
+    | "disconnected" = "connected",
 ): void {
   const root = document.createElement("div");
   root.innerHTML = html;
@@ -363,13 +373,16 @@ function expectPlaceholderFrame(
   expect(bars[0]?.getAttribute("data-connection")).toBe(connection);
   expect(bars[0]?.querySelector(".task-bar-agent")).toBeNull();
   expect(bars[0]?.querySelector(".task-bar-title")?.textContent ?? "").toBe(
-    { connected: "", loading: "Loading…", disconnected: "Disconnected" }[
-      connection
-    ],
+    {
+      connecting: "Connecting…",
+      connected: "",
+      loading: "Loading…",
+      disconnected: "Disconnected",
+    }[connection],
   );
   expect(bars[0]?.lastElementChild?.matches(".theme-toggle")).toBe(true);
   expect(root.querySelectorAll(".session-empty")).toHaveLength(
-    connection === "disconnected" ? 0 : 1,
+    connection === "disconnected" || connection === "connecting" ? 0 : 1,
   );
 }
 
@@ -1881,6 +1894,15 @@ describe("missing numeric tasks", () => {
     expectPlaceholderFrame(html);
     expect(html).toContain(`Task ${tid} not found`);
     expect(html).not.toContain("Loading task…");
+  });
+
+  it("shows Connecting… on a fresh task deep link before workspace metadata arrives", () => {
+    state.activeTaskId = String(tid);
+    state.connected = false;
+    state.connectionStatus = "connecting";
+    state.tasksLoaded = false;
+
+    expectPlaceholderFrame(renderToString(h(App, {})), "connecting");
   });
 
   it("keeps loading while the tasks list has not loaded yet, even if connected", () => {

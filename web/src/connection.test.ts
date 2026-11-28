@@ -27,6 +27,10 @@ class MockWebSocket {
     );
   }
 
+  emitOpen() {
+    this.onopen?.call(this as unknown as WebSocket, new Event("open"));
+  }
+
   emitClose() {
     return this.onclose?.call(this as unknown as WebSocket, {} as CloseEvent);
   }
@@ -134,6 +138,49 @@ describe("Connection client behavior", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("reports the first open after an unsuccessful initial attempt", async () => {
+    vi.useFakeTimers();
+    const conn = new Connection();
+    const onStatusChange = vi.fn();
+    conn.onStatusChange = onStatusChange;
+
+    conn.connect();
+    await MockWebSocket.instances[0]!.emitClose();
+    await vi.runOnlyPendingTimersAsync();
+    expect(onStatusChange).not.toHaveBeenCalled();
+
+    MockWebSocket.instances[1]!.emitOpen();
+    expect(onStatusChange).toHaveBeenCalledExactlyOnceWith("connected");
+  });
+
+  it("reports connection loss once while retrying and reports recovery on open", async () => {
+    vi.useFakeTimers();
+    const conn = new Connection();
+    const onStatusChange = vi.fn();
+    conn.onStatusChange = onStatusChange;
+
+    conn.connect();
+    const firstSocket = MockWebSocket.instances[0]!;
+    firstSocket.emitOpen();
+    await firstSocket.emitClose();
+    expect(onStatusChange.mock.calls).toEqual([
+      ["connected"],
+      ["disconnected"],
+    ]);
+
+    await vi.runOnlyPendingTimersAsync();
+    await MockWebSocket.instances[1]!.emitClose();
+    await vi.runOnlyPendingTimersAsync();
+    expect(onStatusChange).toHaveBeenCalledTimes(2);
+
+    MockWebSocket.instances[2]!.emitOpen();
+    expect(onStatusChange.mock.calls).toEqual([
+      ["connected"],
+      ["disconnected"],
+      ["connected"],
+    ]);
   });
 
   it("reports an ended session once and stops reconnecting after a 401 probe", async () => {

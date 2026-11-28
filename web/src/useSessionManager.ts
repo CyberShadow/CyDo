@@ -13,7 +13,7 @@ import {
   useMemo,
 } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import { Connection } from "./connection";
+import { Connection, type ConnectionStatus } from "./connection";
 import type {
   AgentUsageMessage,
   AgnosticEvent,
@@ -194,6 +194,7 @@ export interface TaskManager {
   getActiveTaskId: () => string | null;
   setActiveTaskId: (id: string) => void;
   connected: boolean;
+  connectionStatus: ConnectionStatus;
   tasksLoaded: boolean;
   send: (uuid: string, text: string, images?: ImageAttachment[]) => void;
   interrupt: (uuid: string) => void;
@@ -737,7 +738,10 @@ export function useTaskManager(
   ) => void,
   controlledImageStore?: ControlledImageStore,
 ): TaskManager {
-  const [connected, setConnected] = useState(false);
+  const [workspacesReceived, setWorkspacesReceived] = useState(false);
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("connecting");
+  const connected = connectionStatus === "connected" && workspacesReceived;
   const {
     tasks,
     commitTask,
@@ -1762,7 +1766,7 @@ export function useTaskManager(
           workspacesRef.current = msg.workspaces;
           rememberRouteProject();
           setWorkspaces(msg.workspaces);
-          setConnected(true);
+          setWorkspacesReceived(true);
           executeDraftEffects(
             applyDraftEvent({
               type: "workspace-draft-defaults",
@@ -2668,14 +2672,15 @@ export function useTaskManager(
       }));
     };
 
-    conn.onStatusChange = (connected) => {
-      if (!connected) {
+    conn.onStatusChange = (status) => {
+      setConnectionStatus(status);
+      if (status === "disconnected") {
         connectionEpochRef.current++;
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
         buffer = [];
         pendingHistoryBoundaries.clear();
-        setConnected(false);
+        setWorkspacesReceived(false);
         clearTasks();
         tidToUuid.clear();
         ordinaryDraftStore.clear();
@@ -3509,6 +3514,7 @@ export function useTaskManager(
     getActiveTaskId,
     setActiveTaskId,
     connected,
+    connectionStatus,
     tasksLoaded,
     send,
     interrupt,

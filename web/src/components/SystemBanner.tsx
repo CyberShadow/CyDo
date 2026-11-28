@@ -1,5 +1,6 @@
 import type { GlobalAttention } from "./Sidebar";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import type { ConnectionStatus } from "../connection";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
 import filesIcon from "../icons/copy.svg?raw";
@@ -23,7 +24,7 @@ interface Props {
   entryPoint?: string;
   createdAt?: number;
   lastActive?: number;
-  connected: boolean;
+  connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   stdinClosed?: boolean;
   alive?: boolean;
@@ -69,7 +70,7 @@ export function SystemBanner({
   entryPoint,
   createdAt,
   lastActive,
-  connected,
+  connectionStatus,
   tasksLoading,
   stdinClosed,
   alive,
@@ -135,18 +136,21 @@ export function SystemBanner({
   }, [panelOpen, editingTitle]);
   const connection = exportMode
     ? undefined
-    : !connected
-      ? "disconnected"
-      : tasksLoading
-        ? "loading"
-        : "connected";
+    : connectionStatus === "connected" && tasksLoading
+      ? "loading"
+      : connectionStatus;
   const connectionLabel =
     connection === "disconnected"
       ? "Disconnected"
-      : connection === "loading"
-        ? "Loading…"
-        : undefined;
-  const barTitle = title || (tid === undefined ? connectionLabel : undefined);
+      : connection === "connecting"
+        ? "Connecting…"
+        : connection === "loading"
+          ? "Loading…"
+          : undefined;
+  const barTitle =
+    connection === "connecting"
+      ? connectionLabel
+      : title || (tid === undefined ? connectionLabel : undefined);
   const secondaryAction =
     !exportMode &&
     (alive

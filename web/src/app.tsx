@@ -50,6 +50,7 @@ function AppContent() {
     getActiveTaskId,
     setActiveTaskId,
     connected,
+    connectionStatus,
     tasksLoaded,
     send,
     interrupt,
@@ -501,8 +502,8 @@ function AppContent() {
 
   const placeholderBar = (
     <SystemBanner
-      connected={connected}
-      tasksLoading={tasksLoading}
+      connectionStatus={connectionStatus}
+      tasksLoading={!tasksLoaded}
       theme={theme}
       onToggleTheme={toggleTheme}
       onToggleSidebar={toggleSidebar}
@@ -567,7 +568,7 @@ function AppContent() {
                           ? getByTid(draftView.remoteTid)?.creatorTid
                           : undefined
                       }
-                      connected={connected}
+                      connectionStatus={connectionStatus}
                       tasksLoading={tasksLoading}
                       entryPoints={entryPoints}
                       agents={agents}
@@ -637,7 +638,7 @@ function AppContent() {
                           getHeicConversion={getHeicConversion}
                           task={task}
                           createdByTid={task.creatorTid}
-                          connected={connected}
+                          connectionStatus={connectionStatus}
                           tasksLoading={tasksLoading}
                           isActive={isActive}
                           onSend={send}

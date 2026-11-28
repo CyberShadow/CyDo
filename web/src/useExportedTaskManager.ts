@@ -227,6 +227,7 @@ export function useExportedTaskManager(): TaskManager {
     getActiveTaskId: () => activeTaskIdRef.current,
     setActiveTaskId,
     connected: false,
+    connectionStatus: "disconnected",
     tasksLoaded: true,
     send: noop,
     interrupt: noop,

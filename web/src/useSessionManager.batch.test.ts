@@ -80,11 +80,11 @@ const MockConnection = vi.hoisted(
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>();
 
       connect() {
-        this.onStatusChange(true);
+        this.onStatusChange("connected");
       }
 
       disconnect() {
-        this.onStatusChange(false);
+        this.onStatusChange("disconnected");
       }
     },
 );
@@ -600,7 +600,7 @@ describe("task event batches", () => {
         heicConversion: { available: false },
         getHeicConversion: () => ({ available: false }),
         task: currentTask(),
-        connected: true,
+        connectionStatus: "connected",
         tasksLoading: false,
         isActive: true,
         onSend: noop,
@@ -734,7 +734,7 @@ describe("task event batches", () => {
       disconnect.mockRestore();
       close.mockRestore();
       // Deliver the delayed close after checking synchronous teardown.
-      connection.onStatusChange(false);
+      connection.onStatusChange("disconnected");
     }
   });
 

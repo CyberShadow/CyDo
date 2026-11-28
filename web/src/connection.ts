@@ -38,7 +38,10 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
 // Force a full page reload when it changes.
 if (import.meta.hot) import.meta.hot.invalidate();
 
+export type ConnectionStatus = "connecting" | "connected" | "disconnected";
+
 export class Connection {
+  private status: ConnectionStatus = "connecting";
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -62,7 +65,7 @@ export class Connection {
   onAgentAck: ((tid: number, nonce: string) => void) | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
   onSessionEnded: (() => void) | null = null;
-  onStatusChange: ((connected: boolean) => void) | null = null;
+  onStatusChange: ((status: ConnectionStatus) => void) | null = null;
   onClientError: ((message: string) => void) | null = null;
 
   private reportClientError(message: string, detail?: unknown) {
@@ -265,13 +268,17 @@ export class Connection {
 
     ws.onopen = () => {
       if (!isCurrent()) return;
-      this.onStatusChange?.(true);
+      this.status = "connected";
+      this.onStatusChange?.(this.status);
     };
 
     ws.onclose = async () => {
       teardownRawFrameGate();
       if (!isCurrent()) return;
-      this.onStatusChange?.(false);
+      if (this.status === "connected") {
+        this.status = "disconnected";
+        this.onStatusChange?.(this.status);
+      }
       const status = await fetch("/auth/status", { cache: "no-store" })
         .then((response) => response.status)
         .catch(() => null);

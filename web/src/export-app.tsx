@@ -73,7 +73,7 @@ export function ExportApp() {
               heicConversion={heicConversion}
               getHeicConversion={getHeicConversion}
               task={active}
-              connected={false}
+              connectionStatus="disconnected"
               tasksLoading={false}
               isActive={true}
               onSend={noop}

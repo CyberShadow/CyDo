@@ -1,3 +1,4 @@
+import type { Connection } from "./connection";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -54,10 +55,12 @@ vi.mock("./connection", () => {
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
     onAgentAck: ((...args: unknown[]) => void) | null = null;
     onControlMessage: ((message: unknown) => void) | null = null;
-    onStatusChange: ((connected: boolean) => void) | null = null;
+    onStatusChange: Connection["onStatusChange"] = null;
     onClientError: ((message: string) => void) | null = null;
 
-    readonly connect = vi.fn();
+    readonly connect = vi.fn(() => {
+      this.onStatusChange?.("connected");
+    });
     readonly disconnect = vi.fn();
     readonly promoteTask = vi.fn();
     readonly undoTask = vi.fn();
