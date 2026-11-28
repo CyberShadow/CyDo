@@ -8,6 +8,10 @@ const tlsKey = process.env.CYDO_TLS_KEY;
 const backendPort = process.env.CYDO_LISTEN_PORT ?? "3940";
 
 const backendProto = tlsCert && tlsKey ? "https" : "http";
+const backendProxy = {
+  target: backendProto + "://localhost:" + backendPort,
+  secure: false,
+};
 
 const https: ServerOptions | undefined =
   tlsCert && tlsKey && existsSync(tlsCert) && existsSync(tlsKey)
@@ -31,18 +35,16 @@ export default defineConfig({
   server: {
     https,
     proxy: {
-      "/ws": {
-        target: `${backendProto}://localhost:${backendPort}`,
-        ws: true,
-        secure: false,
-      },
-      "/api": {
-        target: `${backendProto}://localhost:${backendPort}`,
-        secure: false,
-      },
-      "/auth": {
-        target: `${backendProto}://localhost:${backendPort}`,
-        secure: false,
+      "/ws": { ...backendProxy, ws: true },
+      "/api": backendProxy,
+      "/auth": backendProxy,
+      "/preview": backendProxy,
+      "^/": {
+        ...backendProxy,
+        bypass(request) {
+          const host = request.headers.host?.toLowerCase().split(":")[0];
+          if (host !== "cydo-content.localhost") return request.url;
+        },
       },
     },
   },

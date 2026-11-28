@@ -10,6 +10,10 @@ export function isSvgPath(filePath?: string | null): boolean {
   return /\.svg$/i.test(filePath);
 }
 
+export function isContentDocumentPath(filePath: string): boolean {
+  return /\.(html?|svg)$/i.test(filePath);
+}
+
 export function isPatchPath(filePath: string): boolean {
   return /\.(diff|patch)$/i.test(filePath);
 }

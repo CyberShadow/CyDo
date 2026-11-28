@@ -35,7 +35,11 @@ describe("LiveFilePreview", () => {
     return fetchMock;
   }
 
-  async function mountPreview(path: string, withContext = true) {
+  async function mountPreview(
+    path: string,
+    withContext = true,
+    linkImage = false,
+  ) {
     const root = roots.create();
     await act(() => {
       roots.render(
@@ -51,7 +55,7 @@ describe("LiveFilePreview", () => {
               : null
           }
         >
-          <LiveFilePreview path={path} />
+          <LiveFilePreview path={path} linkImage={linkImage} />
         </LocalFileContext.Provider>,
         root,
       );
@@ -99,6 +103,56 @@ describe("LiveFilePreview", () => {
     expect(
       root.querySelector("img.tool-result-image")?.getAttribute("src"),
     ).toBe("data:image/png;base64,iVBORw0KGgo=");
+  });
+
+  it("renders HTML in the trusted wrapper and toggles to highlighted source", async () => {
+    const source = "<h1>Local gallery</h1>";
+    const fetchMock = stubFetch().mockResolvedValue(new Response(source));
+    const root = await mountPreview("/x/gallery.html");
+    await reportIntersection();
+    const previewFrame = () => root.querySelector(".live-file-frame iframe");
+    await actPoll({
+      description: "HTML preview wrapper",
+      ready: () => previewFrame() !== null,
+    });
+    expect(previewFrame()?.getAttribute("src")).toBe(
+      "/preview?tid=7&path=%2Fx%2Fgallery.html",
+    );
+    expect(previewFrame()?.hasAttribute("sandbox")).toBe(false);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/live-file?tid=7&path=%2Fx%2Fgallery.html",
+    );
+
+    await act(() => {
+      root
+        .querySelector<HTMLButtonElement>('button[title="Show source"]')!
+        .click();
+    });
+    await actPoll({
+      description: "highlighted HTML source",
+      ready: () => root.querySelector("pre span[style*='color']") !== null,
+    });
+    expect(root.querySelector("pre")?.textContent).toBe(source);
+    expect(previewFrame()).toBeNull();
+  });
+
+  it("links an inline SVG image to the trusted wrapper", async () => {
+    stubFetch().mockResolvedValue(
+      new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+    );
+    const root = await mountPreview("/x/d.svg", true, true);
+    await reportIntersection();
+    await actPoll({
+      description: "linked SVG preview",
+      ready: () => root.querySelector("a img") !== null,
+    });
+    const image = root.querySelector("a img");
+    const link = image?.closest("a");
+    expect(image?.getAttribute("src")).toMatch(/^data:image\/svg\+xml,/);
+    expect(link?.getAttribute("href")).toBe("/preview?tid=7&path=%2Fx%2Fd.svg");
+    expect(link?.target).toBe("_blank");
+    expect(link?.rel).toBe("noopener noreferrer");
   });
 
   it("renders Markdown as a heading by default", async () => {
@@ -151,12 +205,13 @@ describe("LiveFilePreview", () => {
 
   it("displays the response body when the file is unavailable", async () => {
     stubFetch().mockResolvedValue(new Response("gone", { status: 422 }));
-    const root = await mountPreview("/x/a.txt");
+    const root = await mountPreview("/x/gallery.html");
     await reportIntersection();
     await actPoll({
       description: "unavailable response reason",
       ready: () => root.textContent.includes("Unavailable: gone"),
     });
+    expect(root.querySelector("iframe")).toBeNull();
   });
 
   it("displays an unavailable message when fetch rejects", async () => {

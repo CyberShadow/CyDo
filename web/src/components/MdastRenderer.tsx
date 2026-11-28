@@ -13,7 +13,7 @@ import { CopyButton, CodePre } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
 import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
 import { PathDisplay } from "./PathDisplay";
-import { LiveFilePreview, liveFileUrl } from "./file-preview/LiveFilePreview";
+import { LiveFilePreview, fileTabUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
   resolveWebLink,
@@ -485,7 +485,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       ) : (
         <a
           class="local-file-link-label"
-          href={liveFileUrl(access.tid, path)}
+          href={fileTabUrl(access.tid, path)}
           title={title}
           target="_blank"
           rel="noopener noreferrer"

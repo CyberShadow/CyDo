@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   detectRenderableFormat,
+  isContentDocumentPath,
   isMarkdownPath,
   isSvgPath,
   looksLikeSvg,
@@ -17,6 +18,23 @@ describe("fileFormats", () => {
     expect(isSvgPath("icons/logo.svg")).toBe(true);
     expect(isSvgPath("icons/logo.SVG")).toBe(true);
     expect(isSvgPath("icons/logo.png")).toBe(false);
+  });
+
+  it.each([
+    ["docs/page.html", true],
+    ["docs/page.HTM", true],
+    ["icons/logo.SVG", true],
+    [".html", true],
+    [".HTM", true],
+    [".svg", true],
+    ["docs/.html", true],
+    ["docs/page.xhtml", false],
+    ["docs/page.md", false],
+    ["icons/logo.png", false],
+    ["docs/page.html.bak", false],
+    ["docs.svg/README", false],
+  ])("classifies content document path %s as %s", (path, expected) => {
+    expect(isContentDocumentPath(path)).toBe(expected);
   });
 
   it("does not infer SVG from numbered content", () => {

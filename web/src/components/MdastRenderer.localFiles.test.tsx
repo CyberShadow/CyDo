@@ -148,32 +148,48 @@ describe("Markdown local file layout", () => {
     expect(label?.relList.contains("noreferrer")).toBe(true);
   });
 
-  it("prevents navigation and toggles the preview on a plain label click", async () => {
-    const root = await mount("[Report](/w/report.txt)");
-    const label = root.querySelector("p a")!;
-    expect(captions(root)).toEqual([]);
-
-    for (const expected of [["/w/report.txt"], []]) {
-      const event = new MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-      });
-      await act(() => {
-        label.dispatchEvent(event);
-      });
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(captions(root)).toEqual(expected);
-    }
+  it.each([
+    ["[r](docs/r.html)", "/preview?tid=7&path=%2Fw%2Fdocs%2Fr.html"],
+    ["[d](d.svg)", "/preview?tid=7&path=%2Fw%2Fd.svg"],
+    ["[p](p.png)", "/api/live-file?tid=7&path=%2Fw%2Fp.png"],
+  ])("gives %s the expected new-tab destination", async (text, href) => {
+    const root = await mount(text);
+    const label = root.querySelector<HTMLAnchorElement>("p a");
+    expect(label?.getAttribute("href")).toBe(href);
+    expect(label?.target).toBe("_blank");
   });
 
+  it.each(["/w/report.txt", "/w/report.html"])(
+    "prevents navigation and toggles the preview on a plain label click for %s",
+    async (path) => {
+      const root = await mount("[Report](" + path + ")");
+      const label = root.querySelector("p a")!;
+      expect(captions(root)).toEqual([]);
+
+      for (const expected of [[path], []]) {
+        const event = new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+        });
+        await act(() => {
+          label.dispatchEvent(event);
+        });
+
+        expect(event.defaultPrevented).toBe(true);
+        expect(captions(root)).toEqual(expected);
+      }
+    },
+  );
+
   it.each([
-    ["Ctrl-click", "click", { ctrlKey: true }],
-    ["middle click", "auxclick", { button: 1 }],
+    ["Ctrl-click", "/w/report.txt", "click", { ctrlKey: true }],
+    ["middle click", "/w/report.txt", "auxclick", { button: 1 }],
+    ["Ctrl-click", "/w/report.html", "click", { ctrlKey: true }],
+    ["middle click", "/w/report.html", "auxclick", { button: 1 }],
   ] as const)(
-    "leaves %s on the label to the browser",
-    async (_name, type, init) => {
-      const root = await mount("[Report](/w/report.txt)");
+    "leaves %s on the label for %s to the browser",
+    async (_name, path, type, init) => {
+      const root = await mount("[Report](" + path + ")");
       const label = root.querySelector("p a")!;
       const event = new MouseEvent(type, {
         ...init,

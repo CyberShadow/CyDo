@@ -1,3 +1,4 @@
+import type { JSX } from "preact";
 import {
   useHighlight,
   renderHighlightedSource,
@@ -10,11 +11,31 @@ import { Markdown } from "../Markdown";
 import { SourceRenderedToggle } from "./SourceRenderedToggle";
 
 /** Inline SVG rendered from raw SVG content string. */
-export function SvgPreview({ content }: { content: string }) {
+export function SvgPreview({
+  content,
+  link,
+}: {
+  content: string;
+  link?: string;
+}) {
   const dataUri = `data:image/svg+xml,${encodeURIComponent(content.trim())}`;
+  const image = (
+    <img src={dataUri} alt="SVG preview" class="tool-result-image" />
+  );
   return (
     <div class="tool-result-images">
-      <img src={dataUri} alt="SVG preview" class="tool-result-image" />
+      {link ? (
+        <a
+          class="live-file-image-link"
+          href={link}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {image}
+        </a>
+      ) : (
+        image
+      )}
     </div>
   );
 }
@@ -23,11 +44,15 @@ export function FileContentPreview({
   filePath,
   content,
   sourceContent,
+  renderedView,
+  svgLink,
   defaultSource = false,
 }: {
   filePath?: string;
   content: string;
   sourceContent?: string;
+  renderedView?: JSX.Element;
+  svgLink?: string;
   defaultSource?: boolean;
 }) {
   const format = detectRenderableFormat(filePath, content);
@@ -41,6 +66,16 @@ export function FileContentPreview({
       {renderHighlightedSource(sourceText, codeTokens)}
     </CodePre>
   );
+
+  if (renderedView) {
+    return (
+      <SourceRenderedToggle
+        defaultSource={defaultSource}
+        sourceView={sourceView}
+        renderedView={renderedView}
+      />
+    );
+  }
 
   if (format === "markdown") {
     const markdown = (
@@ -72,7 +107,7 @@ export function FileContentPreview({
       <SourceRenderedToggle
         defaultSource={defaultSource}
         sourceView={sourceView}
-        renderedView={<SvgPreview content={content} />}
+        renderedView={<SvgPreview content={content} link={svgLink} />}
       />
     );
   }

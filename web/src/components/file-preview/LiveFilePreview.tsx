@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { isPatchPath } from "../../lib/fileFormats";
+import {
+  isContentDocumentPath,
+  isPatchPath,
+  isSvgPath,
+} from "../../lib/fileFormats";
 import { useLiveFileAccess } from "../LocalFileContext";
 import { DiffResult } from "../diff/DiffResult";
 import { ResultImages } from "../ResultImages";
@@ -15,6 +19,16 @@ const loading: LiveFileState = { kind: "loading" };
 
 export function liveFileUrl(tid: number, path: string): string {
   return `/api/live-file?tid=${tid}&path=${encodeURIComponent(path)}`;
+}
+
+export function previewUrl(tid: number, path: string): string {
+  return `/preview?tid=${tid}&path=${encodeURIComponent(path)}`;
+}
+
+export function fileTabUrl(tid: number, path: string): string {
+  return isContentDocumentPath(path)
+    ? previewUrl(tid, path)
+    : liveFileUrl(tid, path);
 }
 
 function useLiveFile(tid: number, path: string) {
@@ -123,7 +137,20 @@ function LiveFileContent({
         (isPatchPath(path) ? (
           <DiffResult content={state.text} />
         ) : (
-          <FileContentPreview filePath={path} content={state.text} />
+          <FileContentPreview
+            filePath={path}
+            content={state.text}
+            renderedView={
+              isContentDocumentPath(path) && !isSvgPath(path) ? (
+                <div class="live-file-frame">
+                  <iframe src={previewUrl(tid, path)} title={path} />
+                </div>
+              ) : undefined
+            }
+            svgLink={
+              linkImage && isSvgPath(path) ? previewUrl(tid, path) : undefined
+            }
+          />
         ))}
     </div>
   );
