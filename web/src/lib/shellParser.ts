@@ -125,6 +125,11 @@ type ParsedShellHeaderUnit =
       operators: readonly ParsedShellOperator[];
     }>
   | Readonly<{
+      kind: "redirected_statement";
+      span: ParsedShellSpan;
+      body: ParsedShellHeaderUnit;
+    }>
+  | Readonly<{
       kind: "opaque";
       span: ParsedShellSpan;
       nodeType: string;
@@ -1438,6 +1443,15 @@ function headerUnit(
       operators,
     };
   }
+  if (node.type === "redirected_statement") {
+    const body = node.childForFieldName("body");
+    if (body !== null)
+      return {
+        kind: "redirected_statement",
+        span,
+        body: headerUnit(body, state),
+      };
+  }
   return { kind: "opaque", span, nodeType: node.type };
 }
 
@@ -1754,10 +1768,7 @@ function ensureRedirect(
   const rightNode = node.childForFieldName("right");
   const operatorField = node.childForFieldName("operator");
   let continuation: ParsedShellHeredocContinuation | null = null;
-  if (pipelineNode !== undefined) {
-    continuation = { kind: "pipeline", unit: headerUnit(pipelineNode, state) };
-    inspectHeaderContinuation(pipelineNode, state, publish);
-  } else if (rightNode !== null && operatorField !== null) {
+  if (rightNode !== null && operatorField !== null) {
     const operator = operatorFromNode(operatorField);
     if (operator === null) throw new Error("heredoc right has no operator");
     continuation = {
@@ -1772,6 +1783,9 @@ function ensureRedirect(
         issue: "right",
       });
     inspectHeaderContinuation(rightNode, state, publish);
+  } else if (pipelineNode !== undefined) {
+    continuation = { kind: "pipeline", unit: headerUnit(pipelineNode, state) };
+    inspectHeaderContinuation(pipelineNode, state, publish);
   }
   const nestedRedirectNodes = node.childrenForFieldName("redirect");
   const nestedTrailing = nestedRedirectNodes.flatMap((child) =>
@@ -3074,7 +3088,13 @@ function assertParsedHeredocRedirect(
     } else {
       if ((continuation.kind as unknown) !== "pipeline")
         parsedShellDocumentInvariant("heredoc continuation");
-      if ((continuation.unit.kind as unknown) !== "pipeline")
+      if (
+        continuation.unit.kind !== "pipeline" ||
+        continuation.unit.operators.length !==
+          continuation.unit.children.length ||
+        (continuation.unit.operators[0]?.kind !== "pipe" &&
+          continuation.unit.operators[0]?.kind !== "pipe_stderr")
+      )
         parsedShellDocumentInvariant("heredoc continuation");
       assertParsedHeaderUnit(
         source,
@@ -3460,6 +3480,15 @@ function assertParsedHeaderUnit(
   if (unit.kind === "opaque") {
     if (typeof unit.nodeType !== "string" || unit.nodeType.length === 0)
       parsedShellDocumentInvariant(field + " opaque");
+    return;
+  }
+  if (unit.kind === "redirected_statement") {
+    assertParsedHeaderUnit(source, unit.body, unit.span, field + " body");
+    if (
+      unit.body.span.start === unit.span.start &&
+      unit.body.span.end === unit.span.end
+    )
+      parsedShellDocumentInvariant(field + " redirects");
     return;
   }
   const kind: unknown = unit.kind;

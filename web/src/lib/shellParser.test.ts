@@ -206,6 +206,13 @@ function expectHeaderUnit(
     return;
   }
 
+  if (expected.kind === "redirected_statement") {
+    if (actual.kind !== "redirected_statement" || expected.body === undefined)
+      throw new Error("header redirected statement fixture is incomplete");
+    expectHeaderUnit(source, actual.body, expected.body);
+    return;
+  }
+
   throw new Error("header fixture contains an unsupported unit kind");
 }
 
@@ -3091,6 +3098,117 @@ describe.sequential("shell parser service", () => {
     });
   });
 
+  describe("heredoc header continuations", () => {
+    function command(start: number, value: string): ShellParserCorpusUnit {
+      const span = { start, end: start + value.length, text: value };
+      return {
+        kind: "command",
+        span,
+        name: {
+          kind: "literal",
+          syntax: "word",
+          value,
+          rawSpan: span,
+          projection: {
+            span,
+            points: [
+              { child: 0, parent: 0 },
+              { child: value.length, parent: value.length },
+            ],
+          },
+        },
+        arguments: [],
+      };
+    }
+
+    it.each([
+      [
+        "cat |& true >out",
+        {
+          kind: "pipeline",
+          span: { start: 12, end: 23, text: "cat |& true" },
+          children: [command(12, "cat"), command(19, "true")],
+          operators: [
+            {
+              kind: "pipe_stderr",
+              text: "|&",
+              span: { start: 16, end: 18, text: "|&" },
+            },
+          ],
+        },
+      ],
+      ["cat >o", command(12, "cat")],
+    ] as const)("publishes the redirected stage %s", async (stage, body) => {
+      const service = await freshRealByteService();
+      const source = `cat <<EOF | ${stage}\nx\nEOF`;
+      const document = await loadRealDocument(service, source);
+      const heredoc = document.redirects.find(
+        (redirect) => redirect.kind === "heredoc",
+      );
+      const continuation = heredoc?.header.continuation;
+      if (continuation?.kind !== "pipeline")
+        throw new Error("expected a heredoc pipeline continuation");
+
+      const end = 12 + stage.length;
+      expectHeaderUnit(source, continuation.unit, {
+        kind: "pipeline",
+        span: { start: 10, end, text: `| ${stage}` },
+        children: [
+          {
+            kind: "redirected_statement",
+            span: { start: 12, end, text: stage },
+            body,
+          },
+        ],
+        operators: [
+          { kind: "pipe", text: "|", span: { start: 10, end: 11, text: "|" } },
+        ],
+      });
+    });
+
+    it.each([
+      ["", "&&", "and"],
+      [" >o", "||", "or"],
+    ] as const)(
+      "publishes the right pipeline after %s %s",
+      async (redirect, operator, kind) => {
+        const service = await freshRealByteService();
+        const source = `cat <<EOF${redirect} ${operator} cat | cat\nx\nEOF`;
+        const document = await loadRealDocument(service, source);
+        const heredoc = document.redirects.find(
+          (redirect) => redirect.kind === "heredoc",
+        );
+        const continuation = heredoc?.header.continuation;
+        if (continuation?.kind !== "right")
+          throw new Error("expected a heredoc right continuation");
+
+        const operatorStart = 10 + redirect.length;
+        expectOperator(source, continuation.operator, {
+          kind,
+          text: operator,
+          span: {
+            start: operatorStart,
+            end: operatorStart + 2,
+            text: operator,
+          },
+        });
+        const start = operatorStart + 3;
+        expectHeaderUnit(source, continuation.unit, {
+          kind: "pipeline",
+          span: { start, end: start + 9, text: "cat | cat" },
+          children: [command(start, "cat"), command(start + 6, "cat")],
+          operators: [
+            {
+              kind: "pipe",
+              text: "|",
+              span: { start: start + 4, end: start + 5, text: "|" },
+            },
+          ],
+        });
+      },
+    );
+  });
+
   describe("parsed shell document validation", () => {
     it.each([
       ["if list", "if true; then echo x; fi && cat <<EOF\nbody\nEOF"],
@@ -4606,6 +4724,59 @@ describe.sequential("shell parser service", () => {
           "numeric descriptor corruption",
         );
       }
+    });
+
+    it.each([
+      [
+        "a redirected header stage with the same span as its body",
+        /heredoc continuation child redirects$/,
+      ],
+      ["a header pipeline without a leading pipe", /heredoc continuation$/],
+    ] as const)("rejects %s", async (label, invariant) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(
+        service,
+        "cat <<EOF | cat >o\nx\nEOF",
+      );
+      const heredoc = document.redirects[0];
+      if (heredoc?.kind !== "heredoc")
+        throw new Error("expected a heredoc redirect");
+      const continuation = heredoc.header.continuation;
+      if (
+        continuation?.kind !== "pipeline" ||
+        continuation.unit.kind !== "pipeline"
+      )
+        throw new Error("expected a heredoc pipeline continuation");
+      const unit = continuation.unit;
+      const stage = unit.children[0];
+      if (stage?.kind !== "redirected_statement")
+        throw new Error("expected a redirected header stage");
+
+      service.assertValidParsedShellDocument(document);
+      const corruptUnit =
+        label === "a header pipeline without a leading pipe"
+          ? { ...unit, operators: unit.operators.slice(1) }
+          : {
+              ...unit,
+              children: [
+                { ...stage, body: { ...stage.body, span: stage.span } },
+              ],
+            };
+      expect(() => {
+        service.assertValidParsedShellDocument({
+          ...document,
+          redirects: [
+            {
+              ...heredoc,
+              header: {
+                ...heredoc.header,
+                continuation: { ...continuation, unit: corruptUnit },
+              },
+            },
+            ...document.redirects.slice(1),
+          ],
+        });
+      }).toThrow(invariant);
     });
 
     it("rejects header operators placed inside either adjacent quoted child", async () => {
