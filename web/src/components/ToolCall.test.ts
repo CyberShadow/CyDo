@@ -291,6 +291,21 @@ describe("CyDo task result helpers", () => {
     expect(item.text).toBe('{"qid":3,"message":"**Summary**\\n\\nHello"}');
   });
 
+  it.each([
+    [
+      {
+        error: "task failed",
+        message: "other text",
+        summary: "expected marker",
+      },
+      "task failed",
+    ],
+    [{ message: "other text", summary: "expected marker" }, "other text"],
+    [{ summary: "expected marker", result: "fallback" }, "expected marker"],
+  ])("selects the displayed Task result text from %j", (fields, text) => {
+    expect(formatCydoTaskResultItem(fields).text).toBe(text);
+  });
+
   it("renders structured errors through the typed path", () => {
     const item = formatCydoTaskResultItem({
       status: "error",

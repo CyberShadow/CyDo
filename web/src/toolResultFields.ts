@@ -1,5 +1,5 @@
-import type { ToolResult, ToolResultContent } from "./types";
 import { qualifiedToolKey } from "./toolIdentity";
+import type { ToolResult, ToolResultContent } from "./types";
 
 // Map qualified tool key → set of known (ignored + consumed) toolResult field names.
 const knownResultFields: Record<string, Set<string>> = {

@@ -851,8 +851,6 @@ EOF
             "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
             "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
             "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
-            "harness-ui/project-memory.spec.ts" = [ "harness-ui/project-memory-helpers.ts" ];
-            "ui/project-memory.spec.ts" = [ "harness-ui/project-memory-helpers.ts" ];
             "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
             "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
           };
