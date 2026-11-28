@@ -59,12 +59,12 @@ async function mount(text: string) {
 function captions(root: ParentNode) {
   return Array.from(
     root.querySelectorAll(".local-file-expansion > figcaption"),
-    (caption) => caption.textContent,
+    (caption) => caption.textContent.trim(),
   );
 }
 
 function caption(panel: Element) {
-  return panel.querySelector(":scope > figcaption")?.textContent;
+  return panel.querySelector(":scope > figcaption")?.textContent.trim();
 }
 
 function controls(root: ParentNode) {
@@ -515,6 +515,19 @@ describe("Markdown local file layout", () => {
     );
     expect(root.querySelector("a, img, button, figure")).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("copies the full file path from the preview caption", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const root = await mount("![Report](<docs/my report.txt>)");
+    const copy = root.querySelector<HTMLButtonElement>(
+      'figcaption button[title="Copy to clipboard"]',
+    )!;
+
+    await click(copy);
+
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("/w/docs/my report.txt");
   });
 });
 

@@ -1534,7 +1534,9 @@ button.task-bar-title {
 .tool-path-wrap .btn-copy.copied,
 .tool-header:hover .tool-path-wrap .btn-copy,
 .filechange-meta:hover .tool-path-wrap .btn-copy,
-.filechange-meta:focus-within .tool-path-wrap .btn-copy {
+.filechange-meta:focus-within .tool-path-wrap .btn-copy,
+.local-file-expansion-caption:hover .tool-path-wrap .btn-copy,
+.local-file-expansion-caption:focus-within .tool-path-wrap .btn-copy {
   opacity: 1;
 }
 

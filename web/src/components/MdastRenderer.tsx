@@ -12,6 +12,7 @@ import { useCurrentTheme } from "../useTheme";
 import { CopyButton, CodePre } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
 import { LocalFileContext } from "./LocalFileContext";
+import { PathDisplay } from "./PathDisplay";
 import { LiveFilePreview, liveFileUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
@@ -363,7 +364,7 @@ function useLinkHost(
         panels.push(
           <figure key={key} class="local-file-expansion">
             <figcaption class="local-file-expansion-caption" title={path}>
-              {path}
+              <PathDisplay path={path} />
             </figcaption>
             <div class="local-file-expansion-body">
               <LiveFilePreview path={path} linkImage />
