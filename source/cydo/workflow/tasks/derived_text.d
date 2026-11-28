@@ -1,12 +1,12 @@
 module cydo.workflow.tasks.derived_text;
 
 import std.datetime : Clock;
-import std.file : mkdir, mkdirRecurse, write;
+import std.file : exists, mkdir, mkdirRecurse, write;
 import std.format : format;
 import std.logger : tracef, warningf;
 import std.path : buildPath;
-
 import std.random : uniform;
+import std.regex : ctRegex, matchFirst;
 
 import ae.utils.json : jsonParse, toJson;
 
@@ -193,6 +193,34 @@ public:
 		td.suggestGeneration++;
 		auto requested = td.suggestGeneration;
 		host_.whenHistoryLoaded(tid, () => generateSuggestionsFromHistory(tid, requested));
+	}
+
+	string recordSuggestionFeedback(int tid, string traceId, string note)
+	{
+		if (!host_.devMode())
+			return "Suggestion feedback requires dev_mode";
+
+		static immutable tracePattern = ctRegex!`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-(\d+)-[0-9a-f]{8}$`;
+		auto match = traceId.matchFirst(tracePattern);
+		if (match.empty || match.hit != traceId)
+			return "Invalid suggestion trace ID";
+		if (match[1] != format("%d", tid))
+			return "Suggestion trace belongs to a different task";
+
+		auto dir = buildPath(host_.suggestionDebugRoot(), traceId);
+		if (!exists(buildPath(dir, "output.txt")))
+			return "Unknown suggestion trace";
+		auto marker = buildPath(dir, "feedback.json");
+		if (exists(marker))
+			return "Suggestion trace already flagged";
+
+		static struct Feedback
+		{
+			string timestamp;
+			string note;
+		}
+		write(marker, toJson(Feedback(suggestionDebugTimestamp(), note)));
+		return null;
 	}
 
 	private void generateSuggestionsFromHistory(int tid, uint capturedGen)
@@ -498,4 +526,77 @@ unittest
 			assert(meta["historyGeneration"].integer == task.history.generation);
 		}
 	}
+}
+
+unittest
+{
+	import std.file : readText, rmdirRecurse, tempDir;
+	import std.json : parseJSON;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-suggestion-feedback-" ~ randomUUID().toString());
+	mkdir(root);
+	scope(exit) rmdirRecurse(root);
+	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		devMode: () => true,
+		suggestionDebugRoot: () => root,
+	));
+
+	foreach (index, note; ["bad", ""])
+	{
+		auto traceId = format("2026-11-28T12:00:00-7-%08x", index);
+		auto dir = buildPath(root, traceId);
+		mkdir(dir);
+		write(buildPath(dir, "output.txt"), `["Next step"]`);
+		assert(jobs.recordSuggestionFeedback(7, traceId, note) is null);
+		auto feedback = parseJSON(readText(buildPath(dir, "feedback.json")));
+		assert(feedback["note"].str == note);
+		assert(feedback["timestamp"].str.length > 0);
+	}
+}
+
+unittest
+{
+	import std.file : dirEntries, readText, rmdirRecurse, SpanMode, tempDir;
+	import std.uuid : randomUUID;
+
+	auto scratch = buildPath(tempDir(), "cydo-suggestion-rejections-" ~ randomUUID().toString());
+	auto root = buildPath(scratch, "suggestion-debug");
+	mkdirRecurse(root);
+	scope(exit) rmdirRecurse(scratch);
+	bool devMode = true;
+	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		devMode: () => devMode,
+		suggestionDebugRoot: () => root,
+	));
+
+	enum validId = "2026-11-28T12:00:00-7-1234abcd";
+	enum otherTid = "2026-11-28T12:00:00-8-1234abcd";
+	enum incompleteId = "2026-11-28T12:00:00-7-00000000";
+	foreach (id; [validId, otherTid, "../x", "nested/" ~ validId,
+		"2026-11-28T12:00:00-7-1234abcg"])
+	{
+		auto dir = buildPath(root, id);
+		mkdirRecurse(dir);
+		write(buildPath(dir, "output.txt"), `["Next step"]`);
+	}
+	write(buildPath(root, "output.txt"), `["Next step"]`);
+	auto incomplete = buildPath(root, incompleteId);
+	mkdir(incomplete);
+	write(buildPath(incomplete, "meta.json"), "{}");
+
+	devMode = false;
+	assert(jobs.recordSuggestionFeedback(7, validId, "bad") !is null);
+	devMode = true;
+	foreach (id; ["../x", "", "nested/" ~ validId, "2026-11-28T12:00:00-7-1234abcg",
+		"2026-11-28T12:00:00-7-ffffffff", otherTid, incompleteId])
+		assert(jobs.recordSuggestionFeedback(7, id, "bad") !is null, id);
+	foreach (entry; dirEntries(scratch, "feedback.json", SpanMode.depth))
+		assert(false, entry.name);
+
+	assert(jobs.recordSuggestionFeedback(7, validId, "original") is null);
+	auto marker = buildPath(root, validId, "feedback.json");
+	auto original = readText(marker);
+	assert(jobs.recordSuggestionFeedback(7, validId, "replacement") !is null);
+	assert(readText(marker) == original);
 }

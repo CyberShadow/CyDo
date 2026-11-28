@@ -1186,6 +1186,8 @@ struct WsMessage
 	@JSONOptional Nullable!uint expected_num_turns;
 	string correlation_id;
 	string tool_use_id;
+	string trace_id;
+	string note;
 }
 
 struct TaskCreatedMessage

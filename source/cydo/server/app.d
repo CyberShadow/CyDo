@@ -1519,6 +1519,7 @@ class App
 			case "edit_raw_event":    handleEditRawEvent(ws, json); break;
 			case "set_archived":      handleSetArchivedMsg(ws, json); break;
 			case "set_task_title":    handleSetTaskTitleMsg(ws, json); break;
+			case "suggestion_feedback": handleSuggestionFeedbackMsg(ws, json); break;
 			case "set_draft":         handleSetDraftMsg(ws, json); break;
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
@@ -2494,6 +2495,12 @@ class App
 		td.title = title;
 		persistence.setTitle(tid, title);
 		broadcastTitleUpdate(tid, title);
+	}
+
+	private void handleSuggestionFeedbackMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		if (auto error = derivedTextJobs.recordSuggestionFeedback(json.tid, json.trace_id, json.note))
+			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
 	private void handleSetDraftMsg(WebSocketAdapter senderWs, WsMessage json)
@@ -9850,4 +9857,22 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	assert(task.title == "First prompt");
 	assert(app.persistence.loadTasks()[0].title == task.title);
 	assert(fixture.titlePromptReads == 1);
+}
+
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto socket = fixture.socket;
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.config.dev_mode = false;
+	fixture.app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+		devMode: () => fixture.app.config.dev_mode,
+	));
+	auto before = socket.sent.length;
+	fixture.app.handleWsMessage(socket, toJson(WsMessage(
+		type: "suggestion_feedback", tid: fixture.tid, trace_id: "../x", note: "bad")));
+	assert(socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(error.type == "error" && error.tid == fixture.tid);
+	assert(error.message == "Suggestion feedback requires dev_mode");
 }
