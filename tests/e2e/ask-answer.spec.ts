@@ -344,7 +344,7 @@ async function createTopLevelTask(page: Page): Promise<number> {
   const marker = `top-level-ready-${Date.now()}`;
 
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   await sendMessage(page, `reply with "${marker}"`);
   await expect(
     page

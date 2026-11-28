@@ -297,7 +297,6 @@ function AppContent() {
                   attention={attention}
                   taskTypes={typeInfo}
                   notices={mergedNotices}
-                  onSelectTask={handleSearchSelect}
                   onNavigateToProject={navigateToProject}
                   getProjectHref={getProjectHref}
                   getTaskHref={getTaskHref}

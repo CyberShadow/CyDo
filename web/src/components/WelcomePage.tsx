@@ -4,7 +4,7 @@ import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
 import { TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
 import { computeStatusClass } from "./Sidebar";
-import { isInteractiveTarget, isPlainLeftClick, relativeTime } from "../utils";
+import { isInteractiveTarget, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
 import { LogoBanner } from "./LogoBanner";
 import { RefreshWorkspacesButton } from "./RefreshWorkspacesButton";
@@ -14,7 +14,6 @@ interface Props {
   tasks: Map<string, TaskState>;
   tasksLoaded: boolean;
   attention: Set<number>;
-  onSelectTask: (tid: number) => void;
   onNavigateToProject: (workspace: string, projectName: string) => void;
   getProjectHref: (workspace: string, projectName: string) => string;
   getTaskHref: (id: string) => string;
@@ -82,10 +81,6 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 
-function openInNewTab(href: string): void {
-  window.open(href, "_blank", "noopener");
-}
-
 type WelcomeFilterHistoryState = {
   cydoWelcomeFilter?: unknown;
 } & Record<string, unknown>;
@@ -121,7 +116,6 @@ function ActiveSessions({
   taskTypes,
   workspaces,
   getTaskHref,
-  onSelectTask,
   collapsed,
   onToggleCollapsed,
 }: {
@@ -130,13 +124,12 @@ function ActiveSessions({
   taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
   getTaskHref: (id: string) => string;
-  onSelectTask: (tid: number) => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
 }) {
   const filterLower = filter.toLowerCase();
   const activeTasks = useMemo(() => {
-    const result: TaskState[] = [];
+    const result: (TaskState & { tid: number })[] = [];
     for (const t of tasks.values()) {
       const includeInActiveSessions =
         t.alive ||
@@ -156,7 +149,9 @@ function ActiveSessions({
         )
           continue;
       }
-      result.push(t);
+      const { tid } = t;
+      if (tid === null) throw new Error(`Active task ${t.uuid} has no tid`);
+      result.push({ ...t, tid });
     }
     const priority = (task: TaskState) =>
       task.hasPendingQuestion ? 2 : task.needsAttention ? 1 : 0;
@@ -187,8 +182,9 @@ function ActiveSessions({
               t.projectPath ||
               "";
             return (
-              <div
+              <a
                 key={t.uuid}
+                href={getTaskHref(String(t.tid))}
                 class={`active-sessions-row${
                   t.hasPendingQuestion
                     ? " asking"
@@ -196,16 +192,6 @@ function ActiveSessions({
                       ? " attention"
                       : ""
                 }`}
-                onClick={(e: MouseEvent) => {
-                  if (!isPlainLeftClick(e)) return;
-                  e.preventDefault();
-                  if (t.tid !== null) onSelectTask(t.tid);
-                }}
-                onAuxClick={(e: MouseEvent) => {
-                  if (e.button !== 1) return;
-                  e.preventDefault();
-                  openInNewTab(getTaskHref(String(t.tid)));
-                }}
               >
                 <span class="active-sessions-icon">
                   {t.hasPendingQuestion ? (
@@ -234,7 +220,7 @@ function ActiveSessions({
                     {relativeTime(t.lastActive ?? Date.now())}
                   </span>
                 </span>
-              </div>
+              </a>
             );
           })}
         </div>
@@ -248,7 +234,6 @@ export function WelcomePage({
   tasks,
   tasksLoaded,
   attention,
-  onSelectTask,
   onNavigateToProject,
   getProjectHref,
   getTaskHref,
@@ -430,22 +415,6 @@ export function WelcomePage({
     );
   }
 
-  function handleProjectNewTaskClick(
-    e: MouseEvent,
-    workspace: string,
-    projectName: string,
-  ) {
-    const href = getProjectHref(workspace, projectName);
-    if (e.metaKey || e.ctrlKey) {
-      e.preventDefault();
-      openInNewTab(href);
-      return;
-    }
-    if (!isPlainLeftClick(e)) return;
-    e.preventDefault();
-    onNavigateToProject(workspace, projectName);
-  }
-
   return (
     <div class="welcome-page">
       <header class="welcome-page-header">
@@ -488,7 +457,6 @@ export function WelcomePage({
         taskTypes={taskTypes}
         workspaces={workspaces}
         getTaskHref={getTaskHref}
-        onSelectTask={onSelectTask}
         collapsed={collapsed.has("Active Sessions")}
         onToggleCollapsed={() => {
           toggleCollapsed("Active Sessions");
@@ -538,25 +506,23 @@ export function WelcomePage({
                             );
                           })()}
                         </a>
-                        <button
-                          class="sidebar-new-btn"
-                          disabled={proj.virtual && proj.exists === false}
-                          onClick={(e: MouseEvent) => {
-                            handleProjectNewTaskClick(e, ws.name, proj.name);
-                          }}
-                          onAuxClick={(e: MouseEvent) => {
-                            if (e.button !== 1) return;
-                            e.preventDefault();
-                            openInNewTab(getProjectHref(ws.name, proj.name));
-                          }}
-                          title={
-                            proj.virtual && proj.exists === false
-                              ? "Project directory no longer exists"
-                              : "New task"
-                          }
-                        >
-                          +
-                        </button>
+                        {proj.virtual && proj.exists === false ? (
+                          <span
+                            class="sidebar-new-btn"
+                            aria-disabled="true"
+                            title="Project directory no longer exists"
+                          >
+                            +
+                          </span>
+                        ) : (
+                          <a
+                            class="sidebar-new-btn"
+                            href={getProjectHref(ws.name, proj.name)}
+                            title="New task"
+                          >
+                            +
+                          </a>
+                        )}
                       </div>
                       <div class="project-card-sessions">
                         {projTasks.length === 0 ? (

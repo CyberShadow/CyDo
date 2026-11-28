@@ -125,7 +125,7 @@ export function readHistoryFile(historyPath: string): string {
 /** Navigate to the welcome page, click +, and wait for the InputBox to be ready. */
 export async function enterSession(page: Page) {
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   await expect(page.locator(".input-textarea:visible").first()).toBeEnabled({
     timeout: 15_000,
   });

@@ -135,10 +135,7 @@ describe("sortFilteredWorkspaceGroups", () => {
 describe("WelcomePage", () => {
   const roots = ownedRoots();
   let container: HTMLDivElement;
-  const workspace: WorkspaceInfo = {
-    name: "Workspace",
-    projects: [{ name: "Project", path: "/project" }],
-  };
+  let workspace: WorkspaceInfo;
 
   const mount = (
     tasks: Map<string, TaskState>,
@@ -151,7 +148,6 @@ describe("WelcomePage", () => {
         tasks,
         tasksLoaded,
         attention,
-        onSelectTask: () => {},
         onNavigateToProject: () => {},
         getProjectHref: () => "/workspace/project",
         getTaskHref: (id: string) => `/task/${id}`,
@@ -166,6 +162,10 @@ describe("WelcomePage", () => {
 
   beforeEach(() => {
     container = roots.create();
+    workspace = {
+      name: "Workspace",
+      projects: [{ name: "Project", path: "/project" }],
+    };
   });
 
   it("labels an empty project as loading while task discovery is partial", () => {
@@ -258,5 +258,46 @@ describe("WelcomePage", () => {
       getComputedStyle(row.querySelector(".task-type-icon-question.asking")!)
         .maskImage,
     ).toContain("data:image/svg+xml");
+  });
+
+  it("links active session rows to their tasks", () => {
+    const activeTask = makeTaskState(
+      7,
+      true,
+      false,
+      "Active task",
+      false,
+      "Workspace",
+      "/project",
+    );
+    mount(new Map([[activeTask.uuid, activeTask]]), true);
+
+    const row = container.querySelector("a.active-sessions-row");
+
+    expect(row?.textContent).toContain("Active task");
+    expect(row?.getAttribute("href")).toBe("/task/7");
+  });
+
+  it("links the new-task control to the project", () => {
+    mount(new Map(), true);
+
+    expect(
+      container.querySelector("a.sidebar-new-btn")?.getAttribute("href"),
+    ).toBe("/workspace/project");
+  });
+
+  it("renders no new-task link for a missing project directory", () => {
+    workspace = {
+      name: "Workspace",
+      projects: [
+        { name: "Project", path: "/project", virtual: true, exists: false },
+      ],
+    };
+    mount(new Map(), true);
+
+    const control = container.querySelector(".project-card .sidebar-new-btn");
+    expect(control?.tagName).toBe("SPAN");
+    expect(control?.getAttribute("aria-disabled")).toBe("true");
+    expect(container.querySelector("a.sidebar-new-btn")).toBeNull();
   });
 });

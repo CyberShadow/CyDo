@@ -499,7 +499,7 @@ test(
       await page.goto(BACKEND_URL + "/");
       await page
         .locator(".project-card", { hasText: "cydo-test-workspace" })
-        .locator('button[title="New task"]')
+        .locator('a[title="New task"]')
         .click();
       await expect(
         page.locator('.agent-picker option[value="work-claude"]'),

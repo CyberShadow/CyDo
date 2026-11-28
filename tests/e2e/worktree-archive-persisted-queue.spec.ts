@@ -67,7 +67,7 @@ async function killBackend(proc: ChildProcess): Promise<void> {
 
 async function openNewTask(page: Page): Promise<void> {
   await page.goto(`${BACKEND_URL}/`);
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   await expect(page.locator(".input-textarea:visible").first()).toBeEnabled();
 }
 

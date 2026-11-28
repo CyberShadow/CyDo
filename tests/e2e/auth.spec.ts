@@ -538,7 +538,7 @@ passwordTest(
     await page.goto("/");
     await submitPassword(page);
     await expect(accountTrigger(page)).toBeVisible();
-    await page.locator(`a[href="${projectPath}"]`).click();
+    await page.locator(`.project-card-title[href="${projectPath}"]`).click();
     await expect(page).toHaveURL(baseURL + projectPath);
     await page.getByRole("button", { name: "Toggle sidebar" }).click();
     await expect(newTask(page)).toBeVisible();

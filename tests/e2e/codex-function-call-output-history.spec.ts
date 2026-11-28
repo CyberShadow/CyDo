@@ -183,7 +183,7 @@ test(
   { tag: "@codex-only" },
   async ({ page, restartableBackend }) => {
     await page.goto("/");
-    await page.locator('button[title="New task"]').first().click();
+    await page.locator('a[title="New task"]').first().click();
 
     const input = page.locator(".input-textarea:visible").first();
     await expect(input).toBeEnabled();
@@ -218,7 +218,7 @@ test(
   { tag: "@codex-only" },
   async ({ page, restartableBackend }) => {
     await page.goto("/");
-    await page.locator('button[title="New task"]').first().click();
+    await page.locator('a[title="New task"]').first().click();
 
     const input = page.locator(".input-textarea:visible").first();
     await expect(input).toBeEnabled();

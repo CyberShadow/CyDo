@@ -8,5 +8,5 @@ test("auth-enabled startup handles empty notices list", { tag: "@claude-only" },
   await page.goto("/");
   await page.getByLabel("Password").fill("test-pass");
   await page.getByRole("button", { name: "Log in" }).click();
-  await expect(page.locator('button[title="New task"]').first()).toBeVisible();
+  await expect(page.locator('a[title="New task"]').first()).toBeVisible();
 });

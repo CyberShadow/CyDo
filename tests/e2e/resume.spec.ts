@@ -285,7 +285,7 @@ test("idle task is not nudged after resume + restart", { tag: "@no-codex" }, asy
 }, testInfo) => {
   // Create a task and let it become idle (alive)
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill('Please reply with "restart-alive"');
@@ -355,7 +355,7 @@ test("MCP tools work after backend restart", async ({
 }) => {
   // Create a task and let it become idle
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill('reply with "mcp-ready"');
@@ -442,7 +442,7 @@ test(
     });
 
     await page.goto("/");
-    await page.locator('button[title="New task"]').first().click();
+    await page.locator('a[title="New task"]').first().click();
     await sendMessage(
       page,
       "call task research call ask restart-interrupted-question",
@@ -503,7 +503,7 @@ test("active task receives nudge and continues after restart", { tag: "@claude-o
   // Commands in this file sleep at most 20s: Claude ≥2.1.3xx refuses a
   // foreground `sleep N` with N ≥ 25 before running it.
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill("run command sleep 20");
@@ -544,7 +544,7 @@ test("task waiting for a background command is nudged after restart", { tag: "@c
   const fifo = `/tmp/bgw-${Math.random().toString(36).slice(2, 10)}`;
   try {
     await page.goto("/");
-    await page.locator('button[title="New task"]').first().click();
+    await page.locator('a[title="New task"]').first().click();
     const input = page.locator(".input-textarea:visible").first();
     await expect(input).toBeEnabled();
     await input.fill(`run detached command mkfifo ${fifo} && read r < ${fifo}`);
@@ -582,7 +582,7 @@ test("sub-task result delivered to parent after backend restart", { tag: "@claud
   // Create a parent task that spawns a sub-task running a slow command,
   // so the sub-task is guaranteed to be in-flight when we kill the backend.
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill("call task research run command sleep 10");
@@ -620,7 +620,7 @@ test("waiting parent receives batch results after restart", { tag: "@claude-only
 
   // Create a parent that spawns 2 sub-tasks, both running slow commands.
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill("call 2 tasks research run command sleep 20");
@@ -661,7 +661,7 @@ test("waiting parent retains pre-restart completed child in batch results", { ta
   restartableBackend,
 }, testInfo) => {
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill("call partial-restart-batch");
@@ -826,7 +826,7 @@ test("waiting parent with completed children gets results after restart", async 
 
   // Create a task and let it complete a turn so it has an agent_session_id.
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill('reply with "parent-ready"');
@@ -874,7 +874,7 @@ test(
     // Create a Codex task and get one response so the JSONL has session_meta +
     // a completed turn.
     await page.goto("/");
-    await page.locator('button[title="New task"]').first().click();
+    await page.locator('a[title="New task"]').first().click();
     const input = page.locator(".input-textarea:visible").first();
     await expect(input).toBeEnabled();
     await input.fill('reply with "deferred-history-check"');
@@ -973,7 +973,7 @@ test("resumed waiting parent can create a sub-task after batch delivery", { tag:
   // pending|active -> waiting transition fails with "origin mismatch", so the
   // follow-up sub-task is never created.
   await page.goto("/");
-  await page.locator('button[title="New task"]').first().click();
+  await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
   await input.fill(
@@ -1043,7 +1043,7 @@ rejectedSteerTest(
     });
 
     await page.goto("/");
-    await page.locator('button[title="New task"]').first().click();
+    await page.locator('a[title="New task"]').first().click();
     const earlierReply = "FORK_BEFORE_DELAYED_STEER";
     await sendMessage(page, `Reply exactly with "${earlierReply}"`);
     const earlier = page.locator(".message-list:visible .message-wrapper", {
