@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { TaskLink } from "./TaskLink";
 import { TaskOrigin } from "./TaskOrigin";
 import { partitionTimeline } from "../lib/timeline";
@@ -21,6 +22,7 @@ import type { AgnosticEvent, TurnEndReason } from "../protocol";
 import { outbox, type OutboxEntry } from "../outbox";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
+import { ContextDisclosure } from "./ContextDisclosure";
 import { AssistantMessage } from "./AssistantMessage";
 import { UserImage, UserMessage } from "./UserMessage";
 import { MessageBadges } from "./MessageBadges";
@@ -914,6 +916,9 @@ const MessageView = memo(
           <>
             {badgeRow}
             {inner}
+            {msg.contextRecords?.length ? (
+              <ContextDisclosure records={msg.contextRecords} variant="line" />
+            ) : null}
           </>
         )}
         {uuid && onFork && (
@@ -1285,40 +1290,49 @@ export function MessageList({
               !!operationKind && !!historyOperations?.fork[operationKind];
             const isUndoable =
               !!operationKind && !!historyOperations?.undo[operationKind];
+            const setup = msg.setupContext?.length ? (
+              <ContextDisclosure records={msg.setupContext} variant="setup" />
+            ) : null;
+            const isCompaction = msg.type === "compact_boundary";
             return (
-              <MessageView
-                key={msg.id}
-                msg={msg}
-                tid={taskTid}
-                resolvedBlocks={resolvedBlocks}
-                childrenByParent={childrenByParent}
-                resolvedBlocksByMsg={resolvedBlocksByMsg}
-                onViewFile={onViewFile}
-                onFork={isForkable ? handleFork : undefined}
-                onUndo={isUndoable ? handleUndo : undefined}
-                undoMenu={
-                  isUndoable && undoPending && undoPending.anchor === actionUuid
-                    ? undoPending
-                    : undefined
-                }
-                onUndoSelect={handleUndoSelect}
-                onUndoDismiss={handleUndoDismiss}
-                onUnsend={isUnsendable(msg) ? handleUnsend : undefined}
-                onBackgroundToolCall={handleBackgroundToolCall}
-                onApproveRetry={handleApproveRetry}
-                onEdit={msg.type === "user" ? handleEditMessage : undefined}
-                onEditRaw={handleEditRawEvent}
-                actionUuid={actionUuid}
-                actionBoundary={
-                  boundary
-                    ? {
-                        kind: boundary.kind,
-                        checkpointUuid: boundary.checkpoint_uuid,
-                      }
-                    : undefined
-                }
-                itemEnrichments={itemEnrichments}
-              />
+              <Fragment key={msg.id}>
+                {!isCompaction && setup}
+                <MessageView
+                  msg={msg}
+                  tid={taskTid}
+                  resolvedBlocks={resolvedBlocks}
+                  childrenByParent={childrenByParent}
+                  resolvedBlocksByMsg={resolvedBlocksByMsg}
+                  onViewFile={onViewFile}
+                  onFork={isForkable ? handleFork : undefined}
+                  onUndo={isUndoable ? handleUndo : undefined}
+                  undoMenu={
+                    isUndoable &&
+                    undoPending &&
+                    undoPending.anchor === actionUuid
+                      ? undoPending
+                      : undefined
+                  }
+                  onUndoSelect={handleUndoSelect}
+                  onUndoDismiss={handleUndoDismiss}
+                  onUnsend={isUnsendable(msg) ? handleUnsend : undefined}
+                  onBackgroundToolCall={handleBackgroundToolCall}
+                  onApproveRetry={handleApproveRetry}
+                  onEdit={msg.type === "user" ? handleEditMessage : undefined}
+                  onEditRaw={handleEditRawEvent}
+                  actionUuid={actionUuid}
+                  actionBoundary={
+                    boundary
+                      ? {
+                          kind: boundary.kind,
+                          checkpointUuid: boundary.checkpoint_uuid,
+                        }
+                      : undefined
+                  }
+                  itemEnrichments={itemEnrichments}
+                />
+                {isCompaction && setup}
+              </Fragment>
             );
           })}
           {subtaskEnd && <SubtaskEndFooter end={subtaskEnd} />}

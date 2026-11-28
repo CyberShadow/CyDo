@@ -8,7 +8,7 @@ import { parseCreatedTaskResult } from "../cydoToolResults";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState, useEffect, useRef } from "preact/hooks";
-import type { ItemPermissionStage } from "../protocol";
+import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
 import type {
   ItemEnrichment,
   NativeTaskRun,
@@ -30,6 +30,7 @@ import {
   LocalFileDocument,
   useLocalFileAccess,
 } from "./LocalFileContext";
+import { ContextDisclosure } from "./ContextDisclosure";
 import { CodePre } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
@@ -237,6 +238,7 @@ interface Props {
   toolUseId?: string;
   input: Record<string, unknown>;
   result?: ToolResult;
+  contextRecords?: readonly AgentContextEvent[];
   nativeTask?: NativeTaskRun;
   onBackground?: (toolUseId: string) => void;
   /** Where the permission decision for this call stands, if reported. */
@@ -2522,6 +2524,7 @@ export const ToolCall = memo(
     toolUseId,
     input,
     result,
+    contextRecords,
     nativeTask,
     onBackground,
     permission,
@@ -3135,6 +3138,9 @@ export const ToolCall = memo(
             )}
           </div>
         )}
+        {contextRecords?.length ? (
+          <ContextDisclosure records={contextRecords} variant="footer" />
+        ) : null}
       </div>
     );
   },
@@ -3146,6 +3152,7 @@ export const ToolCall = memo(
     prev.toolUseId === next.toolUseId &&
     prev.input === next.input &&
     prev.result === next.result &&
+    prev.contextRecords === next.contextRecords &&
     prev.enrichment === next.enrichment &&
     prev.nativeTask === next.nativeTask &&
     prev.onBackground === next.onBackground &&

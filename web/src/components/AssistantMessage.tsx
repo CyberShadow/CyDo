@@ -359,6 +359,7 @@ export const AssistantMessage = memo(
                             | undefined) ?? tryParsePartialJson(block.text))
                     }
                     result={block.completed ? block.result : undefined}
+                    contextRecords={block.contextRecords}
                     nativeTask={
                       block.nativeTask?.foreground
                         ? undefined
