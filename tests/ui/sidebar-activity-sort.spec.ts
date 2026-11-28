@@ -9,8 +9,7 @@ import {
 } from "./fixtures";
 import { withTestAgentEnvironment, writeTestConfig } from "../lib/config";
 
-// Default agent only: the browser's sidebar sorting is agent-independent.
-test("reloading sidebar activity sort moves the selected task into view", { tag: "@claude-only" }, async ({
+test("reloading sidebar activity sort moves the selected task into view", async ({
   page,
   agentType,
 }) => {

@@ -6,7 +6,6 @@ import { test, expect } from "./fixtures";
 
 const password = "pw-auth-browser";
 const projectPath = "/local/cydo-test-workspace";
-const claudeOnly = { tag: "@claude-only" };
 
 const passwordTest = test.extend({ auth: { mode: "password", password } });
 // Let the unauthenticated upgrade reach the server through the login page CSP.
@@ -136,10 +135,8 @@ async function expectLoginPwaAssets(page: Page) {
   }
 }
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "login returns to the requested project and sets a Strict HTTP-only cookie",
-  claudeOnly,
   async ({ page, context, baseURL }) => {
     const target = projectPath + "?auth-test=1";
     await page.emulateMedia({ colorScheme: "dark" });
@@ -185,10 +182,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordWebSocketTest(
   "a visitor without a session cannot open a WebSocket",
-  claudeOnly,
   async ({ page, request }) => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/auth\/login\?/);
@@ -197,10 +192,8 @@ passwordWebSocketTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "a same-site page on another origin cannot open an authenticated WebSocket",
-  claudeOnly,
   async ({ page, baseURL }) => {
     await page.goto(projectPath);
     await submitPassword(page);
@@ -223,10 +216,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "login displays an error when the peer's attempt budget is exhausted",
-  claudeOnly,
   async ({ page }) => {
     await page.goto("/");
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -247,10 +238,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 lockedTest(
   "locked startup allows launcher login and enables password login after passwd",
-  claudeOnly,
   async ({ page, context, request, baseURL, backend }) => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/auth\/login\?/);
@@ -297,10 +286,8 @@ lockedTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 disabledTest(
   "explicit opt-out opens the app without a session",
-  claudeOnly,
   async ({ page, context, request, baseURL }) => {
     await page.goto(projectPath);
     await expect(page).toHaveURL(baseURL + projectPath);
@@ -310,10 +297,8 @@ disabledTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "Log out revokes the current session",
-  claudeOnly,
   async ({ page, context, baseURL }) => {
     await page.goto("/");
     await submitPassword(page);
@@ -334,10 +319,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "Log out everywhere signs out a second browser and preserves its return path",
-  claudeOnly,
   async ({ page, browser, baseURL }) => {
     const otherContext = await browser.newContext({ baseURL });
     try {
@@ -374,10 +357,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "changing the password signs out the open app and replaces the login password",
-  claudeOnly,
   async ({ page, baseURL, backend }) => {
     const newPassword = "pw-auth-rotated";
     await page.goto(projectPath);
@@ -396,10 +377,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "a launcher login link sets a Strict cookie on redirect and works only once",
-  claudeOnly,
   async ({ page, context, baseURL, backend }) => {
     const url = launcherURL(backend, projectPath);
     const response = await page.goto(url);
@@ -421,10 +400,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "Sessions revokes another browser while keeping this device signed in",
-  claudeOnly,
   async ({ page, context, browser, baseURL }) => {
     const otherContext = await browser.newContext({ baseURL });
     try {
@@ -484,10 +461,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "the welcome account menu supports keyboard navigation and dismissal on mobile",
-  claudeOnly,
   async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
@@ -542,10 +517,8 @@ passwordTest(
   },
 );
 
-// Default agent only: authenticates against CyDo without relying on an agent.
 passwordTest(
   "the mobile workspace sidebar omits the account strip when no usage is available",
-  claudeOnly,
   async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

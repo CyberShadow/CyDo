@@ -14,10 +14,8 @@ async function expectTaskTitle(page: Page, title: string) {
   );
 }
 
-// Default agent only: the browser title editor and backend restart are agent-independent.
 test(
   "edited task title syncs across tabs and survives a backend restart",
-  { tag: "@claude-only" },
   async ({ page, context, backend, agentType }) => {
     const generated = "Generated planning title";
     const edited = "Reviewed planning title";

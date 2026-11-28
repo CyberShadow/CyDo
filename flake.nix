@@ -918,7 +918,7 @@ EOF
               codex
               git
               sqlite
-            ] ++ lib.optional (kind == "harness-ui" && stem == "auth") pkgs.which
+            ] ++ lib.optional (kind == "ui" && stem == "auth") pkgs.which
               ++ testRunner.inputs ++ extraNativeBuildInputs;
 
             CYDO_TEST_AGENT = agentType;
@@ -1058,7 +1058,7 @@ EOF
               workspaces:
                 local:
                   root: /tmp/cydo-test-workspace
-              ${lib.optionalString (lib.hasPrefix "harness-ui/model-effort-reaches-api.spec.ts:" testMatch) ''
+              ${lib.optionalString (kind == "harness-ui" && stem == "model-effort-reaches-api") ''
               agents:
                 codex:
                   model_aliases:
@@ -1072,9 +1072,8 @@ EOF
               CYDO_CFG
 
               export CYDO_BIN="${cydoTest}/bin/cydo"
-              ${lib.optionalString (agentType == "codex" && (
-                  lib.hasPrefix "harness-ui/codex-compaction.spec.ts:" testMatch
-                  || lib.hasPrefix "harness-ui/undo-codex-compaction.spec.ts:" testMatch)) ''
+              ${lib.optionalString (kind == "harness-ui" && agentType == "codex"
+                  && builtins.elem stem [ "codex-compaction" "undo-codex-compaction" ]) ''
               export CYDO_CODEX_COMPACT_LIMIT=10000
               ''}
 
