@@ -22,7 +22,7 @@ import cydo.workflow.history.native_history : HistoryAccess;
 /// A bounded snapshot ends at the last complete record within maxBytes.
 /// finishReplay flushes translated events deferred beyond the last line.
 LoadedHistory loadTaskHistory(int tid, string jsonlPath,
-	TranslatedEvent[] delegate(string, int) translateLine = null,
+	TranslatedEvent[] delegate(string, int) translateLine,
 	ulong maxBytes = ulong.max,
 	TranslatedEvent[] delegate() finishReplay = null)
 {
@@ -62,11 +62,7 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 		if (line.length == 0)
 			continue;
 
-		TranslatedEvent[] translated = translateLine !is null
-			? translateLine(line, lineNum)
-			: [TranslatedEvent(line, line)];
-
-		appendTranslated(translated, lineNum);
+		appendTranslated(translateLine(line, lineNum), lineNum);
 	}
 	if (finishReplay !is null)
 	{
@@ -78,6 +74,13 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 	}
 	return move(result);
 }
+
+version (unittest) package(cydo) enum translateTestHistoryRow = delegate TranslatedEvent[](string line, int)
+{
+	import cydo.protocol : ProcessStderrEvent;
+	return [TranslatedEvent(toJson(ProcessStderrEvent.init), line)];
+};
+
 
 struct ForkResult
 {
@@ -598,12 +601,12 @@ unittest
 	// N bytes: just the first two lines (including both newlines).
 	ulong n = (line1 ~ "\n" ~ line2 ~ "\n").length;
 
-	// Null translateLine: each raw line becomes one event.
-	auto partial = loadTaskHistory(1, jsonlPath, null, n);
+	// The test translator emits one event per row with its original source.
+	auto partial = loadTaskHistory(1, jsonlPath, translateTestHistoryRow, n);
 	assert(partial.history.length == 2, "expected 2 events for partial read");
 	assert(partial.sourceLine == [1, 2], "expected source lines for partial read");
 
-	auto full = loadTaskHistory(1, jsonlPath, null, ulong.max);
+	auto full = loadTaskHistory(1, jsonlPath, translateTestHistoryRow, ulong.max);
 	assert(full.history.length == 3, "expected 3 events for full read");
 	assert(full.sourceLine == [1, 2, 3], "expected source lines for full read");
 }
@@ -701,7 +704,7 @@ unittest
 	write(path, first ~ "\r\n\r\n" ~ anchor ~ "\r\n" ~ last ~ "\n");
 	scope(exit) remove(path);
 
-	auto replay = loadTaskHistory(1, path);
+	auto replay = loadTaskHistory(1, path, translateTestHistoryRow);
 	assert(replay.rawSource == [first, anchor, last]);
 	assert(replay.sourceLine == [1, 3, 4]);
 

@@ -18,7 +18,7 @@ import cydo.agent.drivers.codex.rpc : ThreadItemEntry, ThreadItemsListParams,
 import cydo.agent.drivers.codex.thread_items : attachUserBoundary, translateThreadHistory;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent,
-	TranslatedEvent, TurnStopEvent;
+	TranslatedEvent, TurnStopEvent, translatedEventAs;
 
 package(cydo):
 
@@ -157,7 +157,7 @@ TranslatedEvent[] decodeLegacyRollout(string content, string systemKeyword,
 	{
 		if (turnId.length > 0 && lastStop >= 0)
 		{
-			auto stop = jsonParse!TurnStopEvent(events[lastStop].translated);
+			auto stop = translatedEventAs!TurnStopEvent(events[lastStop].translated);
 			stop.history_boundary = HistoryBoundary("through:" ~ turnId,
 				HistoryBoundaryKind.agent_turn);
 			events[lastStop].translated = toJson(stop);
@@ -195,7 +195,7 @@ TranslatedEvent[] decodeLegacyRollout(string content, string systemKeyword,
 			&& evidence.payloadType == "user_message" && evidence.eventMessageValid
 			&& evidence.eventMessage == pendingUserText)
 		{
-			auto user = jsonParse!ItemStartedEvent(events[pendingUser].translated);
+			auto user = translatedEventAs!ItemStartedEvent(events[pendingUser].translated);
 			attachUserBoundary(user, turnId,
 				user.is_meta || isSystemFramed(systemKeyword, pendingUserText), seenUserMessage);
 			events[pendingUser].translated = toJson(user);
@@ -208,7 +208,7 @@ TranslatedEvent[] decodeLegacyRollout(string content, string systemKeyword,
 				// The file replay named these events after their line.
 				if (evidence.probe.isUserMessage && evidence.user.kind != CodexUserItemKind.unrecognized)
 				{
-					auto user = jsonParse!ItemStartedEvent(event.translated);
+					auto user = translatedEventAs!ItemStartedEvent(event.translated);
 					user.uuid = null;
 					user.item_id = "codex-user-hist-" ~ lineNumber.to!string;
 					event.translated = toJson(user);
@@ -217,7 +217,7 @@ TranslatedEvent[] decodeLegacyRollout(string content, string systemKeyword,
 				}
 				else if (evidence.probe.isAssistantMessage && isTurnStop(event.translated))
 				{
-					auto stop = jsonParse!TurnStopEvent(event.translated);
+					auto stop = translatedEventAs!TurnStopEvent(event.translated);
 					stop.uuid = null;
 					event.translated = toJson(stop);
 					lastStop = events.length;
@@ -235,7 +235,7 @@ private bool isTurnStop(string translated)
 	import ae.utils.json : JSONPartial;
 
 	@JSONPartial static struct Probe { string type; }
-	return jsonParse!Probe(translated).type == "turn/stop";
+	return translatedEventAs!Probe(translated).type == "turn/stop";
 }
 
 version (unittest)

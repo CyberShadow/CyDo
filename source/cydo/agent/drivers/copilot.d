@@ -31,7 +31,7 @@ import cydo.foundation.system.framing : isSystemFramed;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind, OneShotHandle,
 	RewindResult, SessionConfig, SessionMeta;
-import cydo.protocol : ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
+import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnResultEvent,
 	TurnStopEvent, UsageInfo;
@@ -223,47 +223,18 @@ class CopilotAgent : Agent
 
 	string extractResultText(string line)
 	{
-		import std.algorithm : canFind;
-		if (!line.canFind(`"turn/result"`))
-			return "";
-
-		@JSONPartial
-		static struct ResultProbe
-		{
-			string type;
-			string result;
-		}
-
-		try
-		{
-			auto probe = jsonParse!ResultProbe(line);
-			if (probe.type == "turn/result")
-				return probe.result;
-		}
-		catch (Exception) {}
-		return "";
+		@JSONPartial static struct ResultProbe { string type; string result; }
+		auto probe = translatedEventAs!ResultProbe(line);
+		return probe.type == "turn/result" ? probe.result : "";
 	}
 
 	string extractAssistantText(string line)
 	{
-		import std.algorithm : canFind;
-		if (!line.canFind(`"item/started"`))
-			return "";
-
-		@JSONPartial
-		static struct ItemStartedProbe { string type; string item_type; string text; }
-
-		try
-		{
-			auto probe = jsonParse!ItemStartedProbe(line);
-			if (probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0)
-				return probe.text;
-		}
-		catch (Exception) {}
-		return "";
+		@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
+		auto probe = translatedEventAs!ItemStartedProbe(line);
+		return probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0
+			? probe.text : "";
 	}
-
-	string extractUserText(string line) { return ""; }
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
 	{
@@ -694,41 +665,9 @@ class CopilotAgent : Agent
 		return events;
 	}
 
-	TranslatedEvent[] translateLiveEvent(string rawLine)
+	bool isTurnResult(string translated)
 	{
-		// Copilot emits agnostic-format events natively (via CopilotSession);
-		// only stderr/exit need renaming.  Everything else passes through.
-		@JSONPartial static struct TypeProbe { string type; }
-		try
-		{
-			auto probe = jsonParse!TypeProbe(rawLine);
-			if (probe.type == "stderr")
-			{
-				@JSONPartial static struct RawStderr { string text; }
-				auto raw = jsonParse!RawStderr(rawLine);
-				ProcessStderrEvent ev;
-				ev.text = raw.text;
-				return [TranslatedEvent(toJson(ev), null)];
-			}
-			if (probe.type == "exit")
-			{
-				@JSONPartial static struct RawExit { int code; @JSONOptional bool is_continuation; }
-				auto raw = jsonParse!RawExit(rawLine);
-				ProcessExitEvent ev;
-				ev.code = raw.code;
-				ev.is_continuation = raw.is_continuation;
-				return [TranslatedEvent(toJson(ev), null)];
-			}
-		}
-		catch (Exception) {}
-		return [TranslatedEvent(rawLine, null)];
-	}
-
-	bool isTurnResult(string rawLine)
-	{
-		@JSONPartial static struct TypeProbe { string type; }
-		try { return jsonParse!TypeProbe(rawLine).type == "turn/result"; }
-		catch (Exception) { return false; }
+		return translatedEventHead(translated).type == "turn/result";
 	}
 
 	bool isHistoryPrompt(string rawLine)

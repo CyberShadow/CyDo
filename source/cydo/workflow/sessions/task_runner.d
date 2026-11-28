@@ -25,7 +25,7 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, TaskOverrides, TranslatedEvent;
+	ProcessStderrEvent, TaskOverrides, TranslatedEvent, translatedEventAs;
 import cydo.domain.usage.claude_usage : UsageSource;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
 	driverSupportsEffort, parseUnsandboxedCommandExecution;
@@ -199,10 +199,10 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 		string type;
 	}
 
-	auto eventType = jsonParse!EventType(ev.translated).type;
+	auto eventType = translatedEventAs!EventType(ev.translated).type;
 	if (eventType == "item/started")
 	{
-		auto started = jsonParse!ItemStartedEvent(ev.translated);
+		auto started = translatedEventAs!ItemStartedEvent(ev.translated);
 		if (started.is_replay || started.is_synthetic || started.is_meta)
 			return false;
 		// A call to one of CyDo's own tools reaches CyDo as the call itself,
@@ -219,7 +219,7 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 	}
 	if (eventType == "item/delta")
 	{
-		auto delta = jsonParse!ItemDeltaEvent(ev.translated);
+		auto delta = translatedEventAs!ItemDeltaEvent(ev.translated);
 		return delta.delta_type == "text_delta"
 			|| delta.delta_type == "thinking_delta"
 			|| delta.delta_type == "input_json_delta";
@@ -265,7 +265,8 @@ unittest
 
 unittest
 {
-	assertThrown!Exception(isAssistantTurnWork(
+	import core.exception : AssertError;
+	assertThrown!AssertError(isAssistantTurnWork(
 		TranslatedEvent(`{"type":"item/started"`, null)));
 }
 
@@ -278,7 +279,7 @@ private bool isErrorTurnResult(string translated)
 		@JSONOptional bool is_error;
 	}
 
-	return jsonParse!ResultProbe(translated).is_error;
+	return translatedEventAs!ResultProbe(translated).is_error;
 }
 
 unittest
@@ -574,7 +575,7 @@ class TaskSessionRunner
 			@JSONOptional string[] errors;
 		}
 
-		auto details = jsonParse!ErrorDetails(translated);
+		auto details = translatedEventAs!ErrorDetails(translated);
 		return failureNote(details.errors.join("\n"),
 			failureNote(turnText, failureNote(details.subtype, failedTurnSubject)));
 	}

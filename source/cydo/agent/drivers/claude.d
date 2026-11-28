@@ -125,88 +125,21 @@ class ClaudeCodeAgent : Agent
 
 	string extractResultText(string line)
 	{
-		import ae.utils.json : jsonParse, JSONPartial;
+		import ae.utils.json : JSONPartial;
 
-		@JSONPartial
-		static struct ResultProbe
-		{
-			string type;
-			string result;
-		}
-
-		try
-		{
-			auto probe = jsonParse!ResultProbe(line);
-			// ClaudeCodeSession emits translated turn/result events.
-			if (probe.type == "turn/result" || probe.type == "result")
-				return probe.result;
-			return "";
-		}
-		catch (Exception e)
-		{ tracef("extractResultText: parse error: %s", e.msg); return ""; }
+		@JSONPartial static struct ResultProbe { string type; string result; }
+		auto probe = translatedEventAs!ResultProbe(line);
+		return probe.type == "turn/result" || probe.type == "result" ? probe.result : "";
 	}
 
 	string extractAssistantText(string line)
 	{
-		import ae.utils.json : jsonParse, JSONPartial;
-		import std.algorithm : canFind;
+		import ae.utils.json : JSONPartial;
 
-		// New format: item/started with item_type=text carries the full text
-		// (present in history-translated events from translateAssistantHistory).
-		if (line.canFind(`"item/started"`))
-		{
-			@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
-			try
-			{
-				auto probe = jsonParse!ItemStartedProbe(line);
-				if (probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0)
-					return probe.text;
-			}
-			catch (Exception) {}
-		}
-
-		return "";
-	}
-
-	string extractUserText(string line)
-	{
-		import ae.utils.json : jsonParse, JSONPartial;
-
-		// Try parsing with string content first
-		@JSONPartial
-		static struct StringMessage { string content; }
-		@JSONPartial
-		static struct StringProbe { string type; StringMessage message; }
-
-		try
-		{
-			auto probe = jsonParse!StringProbe(line);
-			if ((probe.type == "user" || probe.type == "message/user") && probe.message.content.length > 0)
-				return probe.message.content;
-		}
-		catch (Exception) {}
-
-		// Try parsing with array content
-		@JSONPartial
-		static struct ContentBlock { string type; string text; }
-		@JSONPartial
-		static struct ArrayMessage { ContentBlock[] content; }
-		@JSONPartial
-		static struct ArrayProbe { string type; ArrayMessage message; }
-
-		try
-		{
-			auto probe = jsonParse!ArrayProbe(line);
-			if (probe.type != "user" && probe.type != "message/user")
-				return "";
-			string result;
-			foreach (ref block; probe.message.content)
-				if (block.type == "text")
-					result ~= block.text;
-			return result;
-		}
-		catch (Exception e)
-		{ tracef("extractUserContent: all parse attempts failed: %s", e.msg); return ""; }
+		@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
+		auto probe = translatedEventAs!ItemStartedProbe(line);
+		return probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0
+			? probe.text : "";
 	}
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
@@ -886,7 +819,7 @@ class ClaudeCodeAgent : Agent
 						assert(row.messageId.length, "Claude assistant message ID is required");
 						break;
 				}
-				assert(jsonParse!EventType(events[$ - 1].translated).type == "turn/stop");
+				assert(translatedEventAs!EventType(events[$ - 1].translated).type == "turn/stop");
 				auto items = events[0 .. $ - 1];
 				assert(items.length % 2 == 0);
 				TranslatedEvent[] previous;
@@ -921,18 +854,9 @@ class ClaudeCodeAgent : Agent
 		}
 	}
 
-	TranslatedEvent[] translateLiveEvent(string rawLine)
+	bool isTurnResult(string translated)
 	{
-		// ClaudeCodeSession handles translation statefully inline.
-		// This is an identity pass-through for pre-translated events.
-		return [TranslatedEvent(rawLine, null)];
-	}
-
-	bool isTurnResult(string rawLine)
-	{
-		import std.algorithm : canFind;
-		// ClaudeCodeSession emits translated turn/result events.
-		return rawLine.canFind(`"type":"turn/result"`);
+		return translatedEventHead(translated).type == "turn/result";
 	}
 
 	bool isHistoryPrompt(string line)
@@ -2669,7 +2593,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		@JSONPartial static struct LiveProbe
 		{
 			string type, subtype;
-			JSONFragment event, abandoned_blocks;
+			JSONFragment event, operation, content, abandoned_blocks;
 		}
 		LiveProbe probe;
 		try
@@ -2682,6 +2606,23 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			return;
 		}
 
+		// Broadcast consumes these records by type. Serialize only queue fields.
+		import cydo.domain.tasks.model : isQueueOperationType;
+		if (isQueueOperationType(probe.type))
+		{
+			if (completeMessage_.id.length > 0)
+				stopCompleteMessage();
+
+			static struct QueueEvent
+			{
+				string type;
+				@JSONOptional JSONFragment operation, content;
+			}
+
+			auto queue = QueueEvent(probe.type, probe.operation, probe.content);
+			emitEvent(TranslatedEvent(toJson(queue), null));
+			return;
+		}
 		if (probe.type == "stream_event")
 		{
 			translateStreamEventLive(rawLine, probe.event, probe.abandoned_blocks);
@@ -2697,13 +2638,6 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				stopCompleteMessage();
 		}
 
-		// Queue operations must pass through raw so broadcastTask can intercept them.
-		import cydo.domain.tasks.model : isQueueOperationType;
-		if (isQueueOperationType(probe.type))
-		{
-			emitEvent(TranslatedEvent(rawLine, null));
-			return;
-		}
 
 		if (probe.type == "system" && probe.subtype == "init")
 		{
@@ -4545,22 +4479,38 @@ unittest
 	}
 }
 
-@("Claude stdout preserves a top-level slash-spelled queue operation")
+@("Claude stdout serializes a canonical queue operation")
 unittest
 {
-	import cydo.domain.tasks.model : isQueueOperation;
-
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) stopAndAwaitExit(session);
 	TranslatedEvent[] events;
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
 
-	enum enqueue = `{"type":"queue/operation","operation":"enqueue","content":"queue-operation test"}`;
+	enum enqueue = `{"item_id":[],"status":[],"operation":"enqueue","content":"queued","type":"queue\/operation"}`;
 	session.translateLiveLine(enqueue);
-	assert(events.length == 1, "stdout queue operation must emit one event");
-	assert(events[0].translated == enqueue && events[0].raw is null,
-		"stdout queue operation must pass through unchanged");
-	assert(isQueueOperation(events[0].translated));
+	assert(events.length == 1 && events[0].raw is null);
+	assert(events[0].translated == `{"type":"queue/operation","operation":"enqueue","content":"queued"}`);
+	assert(!(new ClaudeCodeAgent).isTurnResult(events[0].translated));
+
+	foreach (row; [
+		`{"type":"queue-operation"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":[]}`,
+	])
+	{
+		events = null;
+		session.translateLiveLine(row);
+		assert(events.length == 1 && events[0].translated == row && events[0].raw is null);
+		assert(translateClaudeHistoryEvent(row).length == 0);
+	}
+
+	events = null;
+	session.translateLiveLine(
+		`{"type":"queue-operation","ignored":18446744073709551616,"operation":18446744073709551616,"content":1e400}`);
+	assert(events.length == 1 && events[0].raw is null);
+	assert(events[0].translated ==
+		`{"type":"queue-operation","operation":18446744073709551616,"content":1e400}`);
+	assert(translatedEventHead(events[0].translated).type == "queue-operation");
 }
 
 @("Claude translates Grep input containing queue-operation as a tool call")
@@ -5110,7 +5060,7 @@ private ClaudeHistoryProjection projectClaudeHistoryEvent(string raw, const ref 
 	projection.events = translateClaudeHistoryEvent(raw, row, blockIndexBase, &projection.error);
 	@JSONPartial static struct EventType { string type; }
 	if (projection.events.length == 1 &&
-		jsonParse!EventType(projection.events[0].translated).type == "agent/unrecognized")
+		translatedEventAs!EventType(projection.events[0].translated).type == "agent/unrecognized")
 		projection.kind = ClaudeHistoryProjectionKind.diagnostic;
 	return projection;
 }
@@ -5144,7 +5094,7 @@ package(cydo) ContextOwner historyContextOwner(string raw, const ref ClaudeCodeA
 	ContextOwner message, tool;
 	foreach (ref event; projected)
 	{
-		auto identity = jsonParse!Identity(event.translated);
+		auto identity = translatedEventAs!Identity(event.translated);
 		auto type = ClaudeCodeAgent.transcriptUuid(identity.type);
 		enforce(type.length, "Translated Claude event requires a string type");
 		switch (type)
@@ -5827,6 +5777,44 @@ unittest
 	assert(translateClaudeEvent(heartbeat, "claude") == TranslatedEvent.init);
 }
 
+private string translateStopHookSummary(string rawLine)
+{
+	@JSONPartial static struct HookInfo
+	{
+		@JSONOptional JSONFragment command, durationMs;
+	}
+
+	@JSONPartial static struct StopHookSummary
+	{
+		string type;
+		string subtype;
+		JSONFragment hookInfos;
+		@JSONOptional JSONFragment hookCount, hookErrors, preventedContinuation, hasOutput;
+	}
+
+	try
+	{
+		auto summary = jsonParse!StopHookSummary(rawLine);
+		// The frontend iterates hookInfos and interpolates each entry's fields.
+		auto infos = summary.hookInfos.json;
+		enforce(infos.length > 0);
+		if (infos[0] == '"')
+			return toJson(summary);
+		enforce(infos[0] == '[', "Expected iterable stop hook info");
+
+		HookInfo[] hooks;
+		foreach (hook; jsonParse!(JSONFragment[])(infos))
+		{
+			enforce(hook.json[0] != 'n', "Null stop hook info");
+			hooks ~= hook.json[0] == '{' ? jsonParse!HookInfo(hook.json) : HookInfo.init;
+		}
+		summary.hookInfos = JSONFragment(toJson(hooks));
+		return toJson(summary);
+	}
+	catch (Exception e)
+		return makeUnrecognizedEvent("stop_hook_summary parse error: " ~ e.msg);
+}
+
 /// Translate system events by mapping subtype to the agnostic type string.
 private string translateSystemEvent(string rawLine, string subtype, string agentName)
 {
@@ -5860,7 +5848,7 @@ private string translateSystemEvent(string rawLine, string subtype, string agent
 		case "background_tasks_changed":
 			return null;
 		case "stop_hook_summary":
-			return rawLine; // Rendered by the frontend's system reducer.
+			return translateStopHookSummary(rawLine);
 		case "informational":
 			// Some notices are also written to the session transcript.
 			return translateInformational(rawLine);
@@ -8062,14 +8050,75 @@ unittest
 		`{"type":"system","subtype":"local_command","content":"<local-command-stderr>\n \t</local-command-stderr>"}`).length == 0);
 }
 
+@("Claude stop-hook summaries isolate agent fields from translated heads")
 unittest
 {
-	// The frontend's legacy system reducer renders this raw hook summary.
-	enum line = `{"type":"system","subtype":"stop_hook_summary","hookCount":1,"hookInfos":[{"command":"hook","durationMs":15}],`
-		~ `"hookErrors":[],"preventedContinuation":false,"hasOutput":false}`;
-	auto translated = translateClaudeHistoryEvent(line);
-	assert(translated.length == 1 && translated[0].translated == line);
-	assert(translated[0].ts == AbsTime.init);
+	import std.json : parseJSON;
+
+	enum line = `{"subtype":"stop_hook_summary","item_id":[],"unknown":"native extra","hookCount":1,`
+		~ `"hookInfos":[{"command":"hook","durationMs":15.5,"extra":true}],"hookErrors":[{"reason":"error"}],`
+		~ `"preventedContinuation":true,"hasOutput":false,"type":"system"}`;
+	void verify(TranslatedEvent event)
+	{
+		assert(event.raw == line);
+		assert(translatedEventHead(event.translated).type == "system");
+		auto canonical = parseJSON(event.translated);
+		assert(canonical.objectNoRef.length == 7);
+		assert(canonical["subtype"].str == "stop_hook_summary" && canonical["hookCount"].integer == 1);
+		assert(canonical["hookInfos"][0].objectNoRef.length == 2);
+		assert(canonical["hookInfos"][0]["command"].str == "hook");
+		assert(canonical["hookInfos"][0]["durationMs"].floating == 15.5);
+		assert(canonical["hookErrors"][0]["reason"].str == "error");
+		assert(canonical["preventedContinuation"].boolean && !canonical["hasOutput"].boolean);
+	}
+	auto history = translateClaudeHistoryEvent(line);
+	assert(history.length == 1 && history[0].ts == AbsTime.init);
+	verify(history[0]);
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+	session.translateLiveLine(line);
+	assert(events.length == 1);
+	verify(events[0]);
+
+	foreach (row; [
+		`{"type":"system","subtype":"stop_hook_summary","hookInfos":[{"command":"hook","durationMs":15}],"hookCount":1,"preventedContinuation":false}`,
+		`{"type":"system","subtype":"stop_hook_summary","hookInfos":[{}]}`,
+		`{"type":"system","subtype":"stop_hook_summary","hookInfos":"hook"}`,
+	])
+	{
+		events = null;
+		session.translateLiveLine(row);
+		history = translateClaudeHistoryEvent(row);
+		assert(events.length == 1 && history.length == 1);
+		foreach (event; [events[0], history[0]])
+		{
+			assert(event.raw == row);
+			assert(translatedEventHead(event.translated).type == "system");
+			assert(parseJSON(event.translated) == parseJSON(row));
+		}
+	}
+
+	enum large = `{"ignored":18446744073709551616,"hookCount":18446744073709551616,`
+		~ `"hookInfos":[{"durationMs":1e400,"extra":18446744073709551616},18446744073709551616,false],"subtype":"stop_hook_summary","type":"system"}`;
+	events = null;
+	session.translateLiveLine(large);
+	history = translateClaudeHistoryEvent(large);
+	assert(events.length == 1 && history.length == 1);
+	foreach (event; [events[0], history[0]])
+	{
+		assert(event.raw == large);
+		assert(event.translated == `{"type":"system","subtype":"stop_hook_summary",`
+			~ `"hookInfos":[{"durationMs":1e400},{},{}],"hookCount":18446744073709551616}`);
+		assert(translatedEventHead(event.translated).type == "system");
+	}
+
+	enum malformed = `{"type":"system","subtype":"stop_hook_summary","hookCount":1,"hookInfos":{}}`;
+	auto diagnostic = translateClaudeHistoryEvent(malformed);
+	assert(diagnostic.length == 1 && diagnostic[0].raw == malformed);
+	assert(translatedEventHead(diagnostic[0].translated).type == "agent/unrecognized");
 }
 
 unittest
@@ -9106,4 +9155,50 @@ unittest
 	assert(meta.title == "42" && meta.projectPath == "/project");
 	meta = readTestSessionMeta(`{"type":"user","cwd":[],"message":{"content":"bad path"}}`, metaTestHello);
 	assert(!meta.hasMessages);
+}
+
+@("Claude queue frames close the complete message without a history probe")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	string[] types;
+	session.onOutput = (TranslatedEvent event) {
+		@JSONPartial static struct Head { string type; }
+		types ~= jsonParse!Head(event.translated).type;
+	};
+	session.translateLiveLine(`{"type":"assistant","message":{"id":"first","content":[{"type":"text","text":"First"}]}}`);
+	auto before = ClaudeCodeAgent.historyRowClassifications;
+	types = null;
+	session.translateLiveLine(`{"type":"queue-operation","operation":"enqueue","content":"queued"}`);
+	assert(ClaudeCodeAgent.historyRowClassifications == before);
+	assert(types == ["turn/stop", "queue-operation"]);
+
+	foreach (type; ["queue-operation", "queue/operation"])
+	{
+		foreach (operation; ["enqueue", "dequeue"])
+		{
+			auto row = ClaudeCodeAgent.parseHistoryRow(
+				`{"type":` ~ toJson(type) ~ `,"operation":` ~ toJson(operation) ~ "}");
+			assert(row.kind == (operation == "enqueue"
+				? ClaudeCodeAgent.HistoryRowKind.enqueue : ClaudeCodeAgent.HistoryRowKind.end));
+		}
+	}
+}
+
+@("Claude stop hook classification uses the validated fragment kinds")
+unittest
+{
+	enum prefix = `{"type":"system","subtype":"stop_hook_summary","hookInfos":`;
+	foreach (input, expected; [
+		`"hook"`: `"hook"`,
+		`[{"command":"first"},1,[],"hook"]`: `[{"command":"first"},{},{},{}]`,
+	])
+	{
+		@JSONPartial static struct Probe { JSONFragment hookInfos; }
+		auto result = translateStopHookSummary(prefix ~ input ~ "}");
+		assert(jsonParse!Probe(result).hookInfos.json == expected);
+	}
+	foreach (input; ["[null]", "{}"])
+		assert(translatedEventHead(translateStopHookSummary(prefix ~ input ~ "}")).type == "agent/unrecognized");
 }

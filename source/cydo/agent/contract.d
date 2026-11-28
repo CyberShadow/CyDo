@@ -244,12 +244,8 @@ interface Agent
 	/// Used for counting messages in undo preview.
 	bool isForkableLine(string line);
 
-	/// Translate a raw output line to agnostic protocol JSON.
-	/// Returns zero or more translated event pairs (empty = consume event).
-	TranslatedEvent[] translateLiveEvent(string rawLine);
-
-	/// Whether a raw output line represents a completed turn.
-	bool isTurnResult(string rawLine);
+	/// Whether a translated event represents a completed turn.
+	bool isTurnResult(string translated);
 
 	/// Whether a persisted row represents a user prompt for steering bookkeeping.
 	bool isHistoryPrompt(string rawLine);
@@ -277,9 +273,6 @@ interface Agent
 	/// Only called when supportsFileRevert is true.
 	/// The rewind subprocess runs in launch.workDir.
 	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch);
-
-	/// Extract user message text from a raw event line.
-	string extractUserText(string line);
 
 	/// Enumerate all persisted sessions for this agent type.
 	/// Each session ID appears at most once per profile. Drivers whose storage
@@ -331,4 +324,85 @@ struct OneShotHandle
 {
 	Promise!string promise;
 	void delegate() cancel;
+}
+
+@("Translated assistant text comes from the top-level text item")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.agent.resolver : createAgentByDriver;
+	import cydo.runtime.config : AgentDriver;
+
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	{
+		auto agent = createAgentByDriver(driver);
+		assertThrown!AssertError(agent.extractAssistantText(
+			`{"type":"item/started","item_type":"text","text":"assistant reply"`));
+		assert(agent.extractAssistantText(
+			`{"item_id":"text-1","item_type":"text","text":"assistant reply","type":"item\/started"}`)
+			== "assistant reply");
+		assert(agent.extractAssistantText(
+			`{"item_id":"tool-1","item_type":"tool_use","text":"observable if misclassified","input":{"type":"item/started","item_type":"text","text":"decoy"},"type":"item/started"}`)
+			== "");
+		assert(agent.extractAssistantText(
+			`{"item_type":"text","text":"observable if misclassified","input":{"type":"item/started"},"type":"item/completed"}`)
+			== "");
+	}
+}
+
+@("Translated result text comes from the top-level turn result")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.agent.resolver : createAgentByDriver;
+	import cydo.runtime.config : AgentDriver;
+
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	{
+		auto agent = createAgentByDriver(driver);
+		assertThrown!AssertError(agent.extractResultText(
+			`{"type":"turn/result","result":"turn summary"`));
+		assert(agent.extractResultText(
+			`{"result":"turn summary","type":"turn\/result"}`) == "turn summary");
+		assert(agent.extractResultText(
+			`{"item_id":"tool-1","item_type":"tool_use","result":"observable if misclassified","input":{"type":"turn/result","result":"decoy"},"type":"item/started"}`)
+			== "");
+	}
+}
+
+@("Only Claude accepts the legacy result type")
+unittest
+{
+	import cydo.agent.resolver : createAgentByDriver;
+	import cydo.runtime.config : AgentDriver;
+
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	{
+		auto agent = createAgentByDriver(driver);
+		assert(agent.extractResultText(`{"result":"legacy reply","type":"result"}`)
+			== (driver == AgentDriver.claude ? "legacy reply" : ""));
+		assert(agent.extractResultText(
+			`{"item_type":"tool_use","result":"decoy","input":{"type":"result"},"type":"item/started"}`) == "");
+	}
+}
+
+@("Only a top-level translated turn result completes the turn")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.agent.resolver : createAgentByDriver;
+	import cydo.runtime.config : AgentDriver;
+
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	{
+		auto agent = createAgentByDriver(driver);
+		assertThrown!AssertError(agent.isTurnResult(
+			`{"type":"turn/result","result":"turn summary"`));
+		assert(!agent.isTurnResult(
+			`{"item_id":"tool-1","item_type":"tool_use","input":{"type":"turn/result","result":"decoy"},"type":"item/started"}`));
+		assert(agent.isTurnResult(`{"result":"turn summary","type":"turn\/result"}`));
+	}
 }

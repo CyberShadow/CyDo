@@ -38,7 +38,7 @@ import cydo.agent.drivers.codex.user_message : isCodexContextualFragment, isCode
 public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
-import cydo.protocol : ContentBlock, HistoryBoundary, HistoryBoundaryKind,
+import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TranslatedEvent;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, SubmissionHistoryCancelled;
@@ -637,51 +637,17 @@ class CodexAgent : DriverServedHistoryAgent
 
 	string extractResultText(string line)
 	{
-		import std.algorithm : canFind;
-		if (!line.canFind(`"turn/result"`))
-			return "";
-
-		@JSONPartial
-		static struct ResultProbe
-		{
-			string type;
-			string result;
-		}
-
-		try
-		{
-			auto probe = jsonParse!ResultProbe(line);
-			if (probe.type == "turn/result")
-				return probe.result;
-
-			warningf("Unexpected turn/result event: %s", line);
-			return "";
-		}
-		catch (Exception e)
-		{
-			warningf("Error parsing result: %s", e.msg);
-			return "";
-		}
+		@JSONPartial static struct ResultProbe { string type; string result; }
+		auto probe = translatedEventAs!ResultProbe(line);
+		return probe.type == "turn/result" ? probe.result : "";
 	}
 
 	string extractAssistantText(string line)
 	{
-		import std.algorithm : canFind;
-
-		// New format: item/started with item_type=text
-		if (line.canFind(`"item/started"`))
-		{
-			@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
-			try
-			{
-				auto probe = jsonParse!ItemStartedProbe(line);
-				if (probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0)
-					return probe.text;
-			}
-			catch (Exception) {}
-		}
-
-		return "";
+		@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
+		auto probe = translatedEventAs!ItemStartedProbe(line);
+		return probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0
+			? probe.text : "";
 	}
 
 	void setSystemKeyword(string keyword)
@@ -849,17 +815,9 @@ class CodexAgent : DriverServedHistoryAgent
 		return [];
 	}
 
-	TranslatedEvent[] translateLiveEvent(string rawLine)
+	bool isTurnResult(string translated)
 	{
-		// CodexSession emits new-format events natively; pass through unchanged.
-		import std.datetime : Clock;
-		return [TranslatedEvent(rawLine, null, AbsTime(Clock.currStdTime))];
-	}
-
-	bool isTurnResult(string rawLine)
-	{
-		import std.algorithm : canFind;
-		return rawLine.canFind(`"type":"turn/result"`);
+		return translatedEventHead(translated).type == "turn/result";
 	}
 
 	bool isHistoryPrompt(string rawLine) { assert(false); }
@@ -896,9 +854,6 @@ class CodexAgent : DriverServedHistoryAgent
 	{
 		return RewindResult(false, "File revert is not supported for Codex sessions");
 	}
-
-	/// Currently unused — no callers in the codebase. Implement if a caller is added.
-	string extractUserText(string line) { return ""; }
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
 	{

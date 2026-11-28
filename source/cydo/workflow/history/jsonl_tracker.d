@@ -187,13 +187,14 @@ struct JsonlTracker
 		string raw = null, int sourceLine = 0,
 		bool registeredLocal = false)
 	{
-		import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+		import ae.utils.json : JSONFragment, JSONOptional, JSONPartial;
+		import cydo.protocol : translatedEventAs;
 		@JSONPartial static struct Probe { string type; @JSONOptional string item_type;
 			@JSONOptional JSONFragment uuid; @JSONOptional string item_id;
 			@JSONOptional bool is_meta; @JSONOptional bool is_synthetic; @JSONOptional bool pending; @JSONOptional bool is_sidechain;
 			@JSONOptional string parent_tool_use_id;
 			@JSONOptional int api_block_count = -1; }
-		auto p = jsonParse!Probe(event);
+		auto p = translatedEventAs!Probe(event);
 		PersistedHistoryBoundaryKind kind;
 		if (p.type == "item/started" && p.item_type == "user_message"
 			&& !p.is_synthetic && !p.pending && !p.is_sidechain
@@ -1342,7 +1343,7 @@ unittest
 unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-	import cydo.workflow.history.jsonl_store : loadTaskHistory;
+	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 	import std.file : remove, write;
 
 	auto path = "/tmp/cydo-jsonl-tracker-reload-watermark.jsonl";
@@ -1363,7 +1364,7 @@ unittest
 	startTestClaudeFeed(tracker, 1, path);
 	assert(publishedRows == [user]);
 	task.history.load((ulong maxBytes) {
-		auto loaded = loadTaskHistory(1, path, null, maxBytes);
+		auto loaded = loadTaskHistory(1, path, translateTestHistoryRow, maxBytes);
 		assert(loaded.rawSource == [persisted[0 .. $ - 2]]);
 		return loaded;
 	});
@@ -1445,7 +1446,7 @@ unittest
 @("Deferred load excludes a record whose newline falls beyond the watermark")
 unittest
 {
-	import cydo.workflow.history.jsonl_store : loadTaskHistory;
+	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 	import std.file : remove, write;
 
 	auto path = "/tmp/cydo-jsonl-tracker-deferred-partial.jsonl";
@@ -1458,7 +1459,7 @@ unittest
 	TaskData task = TaskData(1, "", "");
 	task.history.reset(Watermark.atBytes(prefix.length));
 	task.history.load((ulong maxBytes) {
-		auto loaded = loadTaskHistory(1, path, null, maxBytes);
+		auto loaded = loadTaskHistory(1, path, translateTestHistoryRow, maxBytes);
 		assert(loaded.rawSource == [first]);
 		return loaded;
 	});

@@ -10462,7 +10462,7 @@ unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.jsonl_store : loadTaskHistory;
+	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 
 	auto fixture = new GatedSubmissionFixture(":memory:");
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
@@ -10484,7 +10484,7 @@ unittest
 	scope(exit) remove(path);
 	scope(exit) tracker.stopJsonlWatch(tid);
 	td.history.reset(watermarkFromPath(path));
-	td.history.load(maxBytes => loadTaskHistory(tid, path, null, maxBytes));
+	td.history.load(maxBytes => loadTaskHistory(tid, path, translateTestHistoryRow, maxBytes));
 	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path));
 
@@ -13278,7 +13278,7 @@ unittest
 unittest
 {
 	import std.uuid : randomUUID;
-	import cydo.workflow.history.jsonl_store : loadTaskHistory;
+	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 
 	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
 	static struct Scenario
@@ -13323,7 +13323,7 @@ unittest
 			path = buildPath(tempDir(), "cydo-claude-identity-" ~ randomUUID().toString() ~ ".jsonl");
 			write(path, baseline);
 			td.history.reset(Watermark.atBytes(baseline.length));
-			td.history.load(maxBytes => loadTaskHistory(tid, path, null, maxBytes));
+			td.history.load(maxBytes => loadTaskHistory(tid, path, translateTestHistoryRow, maxBytes));
 		}
 		scope(exit) if (path !is null) remove(path);
 		fixture.attachClaudeMirror(tid, path);

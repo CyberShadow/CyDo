@@ -1,8 +1,32 @@
 module cydo.protocol;
 
 import std.typecons : Nullable;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras, jsonParse, toJson;
+import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
+
+version (unittest) size_t translatedEventParses;
+
+T translatedEventAs(T, C)(C[] translated) if (is(immutable C == immutable char))
+{
+	version (unittest) translatedEventParses++;
+	try
+		return jsonParse!T(translated);
+	catch (Exception e)
+		assert(false, "Invalid translated event: " ~ e.msg);
+}
+
+@JSONPartial
+struct TranslatedEventHead
+{
+	string type;
+	@JSONOptional string item_type, delta_type, item_id, uuid;
+	@JSONOptional JSONFragment meta;
+}
+
+TranslatedEventHead translatedEventHead(C)(C[] translated)
+{
+	return translatedEventAs!TranslatedEventHead(translated);
+}
 
 struct TaskOverrides
 {

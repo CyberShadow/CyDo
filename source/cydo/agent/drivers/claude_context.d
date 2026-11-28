@@ -10,7 +10,7 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeHistoryProjection, historyContextOwner;
 import cydo.protocol : AgentContextEvent, ContextOwner, ContextOwnerKind, ContextRecordKind,
-	TranslatedEvent, makeUnrecognizedEvent, parseIso8601Timestamp;
+	TranslatedEvent, makeUnrecognizedEvent, parseIso8601Timestamp, translatedEventAs;
 
 package(cydo) enum contextDiagnosticPrefix = "Claude context parse error: ";
 
@@ -83,7 +83,7 @@ package(cydo) struct ClaudeContextEmissionLedger
 		size_t count;
 		foreach (ref event; events)
 		{
-			auto identity = jsonParse!Identity(event.translated);
+			auto identity = translatedEventAs!Identity(event.translated);
 			if (identity.type == "agent/context")
 			{
 				if (identity.uuid in records)

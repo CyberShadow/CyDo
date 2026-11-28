@@ -3,14 +3,13 @@ module cydo.workflow.usage.service;
 import core.time : Duration, MonoTime;
 import std.algorithm : startsWith;
 import std.exception : enforce;
-import std.json : parseJSON;
 import std.logger : errorf, tracef;
 
-import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource;
 import cydo.domain.usage.tracker : AgentUsageTracker;
-import cydo.protocol : SessionRateLimitEvent;
+import cydo.protocol : SessionRateLimitEvent, translatedEventAs;
 import cydo.runtime.config : CydoConfig, UsagePollingPeriod;
 
 private struct RefreshSchedule
@@ -111,25 +110,25 @@ class ClaudeUsageService
 		if (registration is null)
 			return;
 
-		@JSONPartial static struct TypeProbe { string type; }
+		@JSONPartial static struct TypeProbe { string type; JSONFragment rate_limit_info; }
 		@JSONPartial static struct CredentialProbe { @JSONOptional string credential_expires_at; }
 
 		string payload;
-		auto probe = jsonParse!TypeProbe(translated);
+		auto probe = translatedEventAs!TypeProbe(translated);
 		enforce(probe.type !is null, "Usage event requires a type");
 		switch (probe.type)
 		{
 			case "session/rate_limit":
-				enforce("rate_limit_info" in parseJSON(translated).object,
+				enforce(probe.rate_limit_info.json !is null,
 					"Usage event requires rate_limit_info");
 				if (tracker_.applyPush(registration.profile,
-					jsonParse!SessionRateLimitEvent(translated).rate_limit_info,
+					translatedEventAs!SessionRateLimitEvent(translated).rate_limit_info,
 					now_(), payload))
 					broadcast_(payload);
 				break;
 			case "turn/result":
 				if (tracker_.applyCredentialExpiry(registration.profile,
-					jsonParse!CredentialProbe(translated).credential_expires_at, payload))
+					translatedEventAs!CredentialProbe(translated).credential_expires_at, payload))
 					broadcast_(payload);
 				auto schedule = schedules_[registration.profile];
 				auto period = effectivePeriod(registration.profile);
@@ -477,13 +476,33 @@ unittest
 
 unittest
 {
+	import std.exception : collectException;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	auto failure = collectException(fixture.service.observeEvent(1, `{"type":"session/rate_limit"}`));
+	assert(failure !is null);
+	assert(failure.msg == "Usage event requires rate_limit_info");
+}
+
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	assertThrown!AssertError(fixture.service.observeEvent(1, `{"type":"session/rate_limit"`));
+}
+
+unittest
+{
 	import std.exception : assertThrown;
 	import std.algorithm : canFind;
 
 	auto fixture = new UsageTestFixture;
 	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
 	assertThrown!Exception(fixture.service.observeEvent(1, `{}`));
-	assertThrown!Exception(fixture.service.observeEvent(1, `{"type":"session/rate_limit"}`));
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
 	assert(fixture.service.snapshotMessages().length == 0);
 
@@ -508,6 +527,7 @@ unittest
 	fixture.now += 1.seconds;
 	source.settle();
 
+	import std.json : parseJSON;
 	auto message = parseJSON(fixture.service.snapshotMessages()[0]);
 	assert(to!double(message["limits"]["five_hour"]["utilization"].toString()) == 42);
 	assert(fixture.broadcasts.length == 1);
