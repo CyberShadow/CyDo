@@ -5331,14 +5331,12 @@ class App
 	{
 		foreach_reverse (ref d; tasks[tid].history)
 		{
-			auto envelope = cast(string) d.toGC();
-			auto event = extractEventFromEnvelope(envelope);
-			if (event.length > 0)
-			{
-				auto text = agentForTask(tid).extractAssistantText(event);
-				if (text.length > 0)
-					return truncateTitle(text, 200);
-			}
+			auto view = parseRawTaskEnvelope(cast(string) d.toGC());
+			if (view.isUnconfirmed)
+				continue;
+			auto text = agentForTask(tid).extractAssistantText(view.event);
+			if (text.length > 0)
+				return truncateTitle(text, 200);
 		}
 		return "";
 	}
@@ -12543,6 +12541,34 @@ unittest
 	drainNextTicks();
 	assert(td.notificationBody == "last words");
 	assert(fixture.base.publicationOrder[updates .. $] == ["task_update"]);
+}
+
+@("Notification text skips an unconfirmed user envelope")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	auto task = &fixture.app.tasks[fixture.tid];
+	enum assistant = `{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`;
+	task.history.appendLive(Data(toJson(TaskEventEnvelope(fixture.tid, 0,
+		JSONFragment(assistant))).representation), null);
+	fixture.app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
+		[ContentBlock("text", "provisional")], null, null, "nonce");
+	assert(task.history.length == 2);
+
+	assert(fixture.app.extractLastAssistantText(fixture.tid) == "last words");
+}
+
+@("Notification text rejects an envelope without either event key")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "claude";
+	fixture.app.tasks[fixture.tid].history.appendLive(Data(`{"tid":7,"ts":0}`), null);
+
+	assertThrown!AssertError(fixture.app.extractLastAssistantText(fixture.tid));
 }
 
 // A configured singleton finishes its turn without raising a notification.

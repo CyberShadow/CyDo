@@ -6163,7 +6163,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 
 	import ae.utils.statequeue : StateQueue;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
-	import cydo.domain.tasks.model : Watermark, extractEventFromEnvelope;
+	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
@@ -6317,7 +6317,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	}
 	assert(liveDiagnostics.length == 1);
 	assert(task.history.length == 1);
-	auto replayEvent = extractEventFromEnvelope(cast(string) task.history[0].toGC());
+	auto replayEvent = parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event;
 	assert(replayEvent == liveDiagnostics[0]);
 	static struct Diagnostic
 	{

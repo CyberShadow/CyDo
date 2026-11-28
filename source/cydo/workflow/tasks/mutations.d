@@ -11,7 +11,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 import ae.utils.statequeue : StateQueue;
 
@@ -23,7 +23,7 @@ import cydo.agent.session : AgentSession;
 import cydo.domain.storage.persistence : Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, ErrorMessage,
-	extractEventFromEnvelope,
+	TaskEnvelope, parseTaskEnvelope,
 	ProcessState, TaskCreatedMessage, TaskData, TaskStatus, UndoPreviewMessage,
 	UndoResultMessage, Watermark, WsMessage, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -904,29 +904,28 @@ private:
 	/// `userBoundariesFrom`: the user boundaries from it on, itself included.
 	static bool resolveLoadedBoundary(ref HistoryStore history, string anchor,
 		out HistoryBoundary boundary, out bool opensConversation, out int userBoundariesFrom,
-		out string matchedEvent)
+		out size_t matchedSeq)
 	{
 		import ae.utils.array : as;
 
 		if (anchor.length == 0)
 			return false;
 		bool found, userBefore;
-		foreach (ref entry; history)
+		foreach (seq, ref entry; history)
 		{
-			HistoryBoundaryEvent probe;
+			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {
-				auto event = extractEventFromEnvelope(bytes.as!(char[]));
-				if (event.length == 0)
-					return;
-				probe = jsonParse!HistoryBoundaryEvent(event);
-				if (!found && probe.history_boundary.anchor == anchor)
-					matchedEvent = event.idup;
+				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
 			});
+			if (view.isUnconfirmed)
+				continue;
+			auto probe = view.event;
 			auto current = probe.history_boundary;
 			if (!found && current.anchor == anchor)
 			{
 				found = true;
 				boundary = current;
+				matchedSeq = seq;
 				opensConversation = current.kind == HistoryBoundaryKind.user && !userBefore;
 			}
 			userBefore = userBefore || probe.isConversationUser;
@@ -960,9 +959,9 @@ private:
 			HistoryBoundary boundary;
 			bool opensConversation;
 			int userBoundariesFrom;
-			string matchedEvent;
+			size_t matchedSeq;
 			if (!resolveLoadedBoundary(td.history, anchor, boundary, opensConversation,
-				userBoundariesFrom, matchedEvent))
+				userBoundariesFrom, matchedSeq))
 				return refuse();
 			auto operations = selectHistoryOperations(ca.driver,
 				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
@@ -976,8 +975,11 @@ private:
 					@JSONOptional ContentBlock[] content;
 					@JSONOptional string text;
 				}
-				auto item = jsonParse!UserPrompt(matchedEvent);
-				prompt = item.content.length > 0 ? extractContentText(item.content) : item.text;
+				import ae.utils.array : as;
+				td.history[matchedSeq].enter((scope const(ubyte)[] bytes) {
+					auto item = parseTaskEnvelope!UserPrompt(bytes.as!(const(char)[])).event;
+					prompt = item.content.length > 0 ? extractContentText(item.content) : item.text;
+				});
 			}
 			if (auto owner = cast(CodexSession) host_.sessionForTask(tid))
 			{
@@ -1010,9 +1012,9 @@ private:
 			HistoryBoundary boundary;
 			bool opensConversation;
 			int userBoundariesFrom;
-			string matchedEvent;
+			size_t matchedSeq;
 			if (!resolveLoadedBoundary(td.history, json.anchor, boundary, opensConversation,
-				userBoundariesFrom, matchedEvent))
+				userBoundariesFrom, matchedSeq))
 				return fail("UUID not found in task history");
 			auto operations = selectHistoryOperations(access.agent.driver,
 				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
@@ -2026,11 +2028,12 @@ unittest
 	HistoryBoundary boundary;
 	bool opensConversation;
 	int userBoundariesFrom;
-	string matchedEvent;
+	size_t matchedSeq;
 	assert(TaskMutationService.resolveLoadedBoundary(history, "before:t1", boundary,
-		opensConversation, userBoundariesFrom, matchedEvent));
+		opensConversation, userBoundariesFrom, matchedSeq));
 	assert(boundary.anchor == "before:t1" && boundary.kind == HistoryBoundaryKind.user);
 	assert(opensConversation);
+	assert(matchedSeq == 1);
 }
 
 // Codex fork and undo address the boundaries of the task's loaded history.
@@ -2125,24 +2128,24 @@ unittest
 	HistoryBoundary boundary;
 	bool opensConversation;
 	int userBoundariesFrom;
-	string matchedEvent;
+	size_t matchedSeq;
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t1", boundary,
-		opensConversation, userBoundariesFrom, matchedEvent));
+		opensConversation, userBoundariesFrom, matchedSeq));
 	assert(boundary.kind == HistoryBoundaryKind.user && opensConversation
 		&& userBoundariesFrom == 2);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t2", boundary,
-		opensConversation, userBoundariesFrom, matchedEvent));
+		opensConversation, userBoundariesFrom, matchedSeq));
 	assert(!opensConversation && userBoundariesFrom == 1);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "through:t2", boundary,
-		opensConversation, userBoundariesFrom, matchedEvent));
+		opensConversation, userBoundariesFrom, matchedSeq));
 	assert(boundary.kind == HistoryBoundaryKind.agent_turn && userBoundariesFrom == 0);
 	foreach (forged; ["", "before:t3", "through:t", "line:2"])
 		assert(!TaskMutationService.resolveLoadedBoundary(task.history, forged, boundary,
-			opensConversation, userBoundariesFrom, matchedEvent));
+			opensConversation, userBoundariesFrom, matchedSeq));
 
 	loadHistory(false);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t2", boundary,
-		opensConversation, userBoundariesFrom, matchedEvent));
+		opensConversation, userBoundariesFrom, matchedSeq));
 	assert(!opensConversation && userBoundariesFrom == 1);
 	loadHistory();
 
@@ -2357,4 +2360,22 @@ unittest
 			assert(privateSession.closed);
 		assertThrown!AssertError(transaction.settle(null));
 	}
+}
+
+@("Loaded boundary resolution rejects an envelope without either event key")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	HistoryStore history;
+	history.reset(Watermark.none());
+	history.appendLive(Data(`{"tid":1,"ts":0}`), null);
+
+	HistoryBoundary boundary;
+	bool opensConversation;
+	int userBoundariesFrom;
+	size_t matchedSeq;
+	assertThrown!AssertError(TaskMutationService.resolveLoadedBoundary(history, "before:t1",
+		boundary, opensConversation, userBoundariesFrom, matchedSeq));
 }

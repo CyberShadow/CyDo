@@ -344,7 +344,7 @@ unittest
 
 	auto task = TaskData(1, "local", "/tmp");
 	task.history.reset(Watermark.none());
-	task.history.appendLive(Data((`{"tid":1,"timestamp":0,"event":{"type":"item/started",`
+	task.history.appendLive(Data((`{"tid":1,"ts":0,"event":{"type":"item/started",`
 		~ `"item_type":"user_message","text":"hello"}}`).representation), null);
 	void delegate()[] ready;
 	size_t promptReads;
@@ -465,7 +465,7 @@ unittest
 		auto root = buildPath(scratch, "suggestion-debug");
 		auto task = TaskData(tid, "local", scratch);
 		task.history.reset(Watermark.none());
-		task.history.appendLive(Data((`{"tid":1,"timestamp":0,"event":{"type":"item/started",`
+		task.history.appendLive(Data((`{"tid":1,"ts":0,"event":{"type":"item/started",`
 			~ `"item_type":"user_message","text":"hello"}}`).representation), null);
 
 		auto agent = new SuggestionAgent;

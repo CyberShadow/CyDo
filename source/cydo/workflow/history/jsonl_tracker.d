@@ -25,8 +25,7 @@ import cydo.agent.contract : Agent, PersistedHistoryBoundary,
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
 import cydo.foundation.platform.inotify : RefCountedINotify;
-import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark,
-	extractEventFromEnvelope;
+import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows;
 import cydo.workflow.history.native_history : LiveHistoryContext,
 	HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,

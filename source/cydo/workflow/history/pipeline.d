@@ -17,7 +17,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
-import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundaryKind;
+import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeQueueHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
@@ -26,9 +26,9 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	HistoryBoundaryKind, extractContentText, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
 import cydo.domain.storage.persistence : LoadedHistory;
-import cydo.domain.tasks.model : PendingSubmission, QueueOperationProbe, TaskData, TaskStatus, TaskHistoryEndMessage,
-	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent, extractEventFromEnvelope,
-	extractTsFromEnvelope, parseQueueOperation, watermarkFromPath;
+import cydo.domain.tasks.model : PendingSubmission, QueueOperationProbe, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
+	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
+	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, parseQueueOperation, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind;
@@ -164,9 +164,9 @@ class HistoryEventPipeline
 			IdentityProbe event;
 			entry.enter((scope ubyte[] bytes) {
 				// Provisional unconfirmed receipts use a separate envelope field.
-				auto translated = extractEventFromEnvelope(bytes.as!(char[]));
-				if (translated !is null)
-					event = jsonParse!IdentityProbe(translated);
+				auto view = parseTaskEnvelope!IdentityProbe(bytes.as!(const(char)[]));
+				if (!view.isUnconfirmed)
+					event = view.event;
 			});
 			switch (event.type)
 			{
@@ -531,8 +531,6 @@ class HistoryEventPipeline
 		rebuildVisibleTurnAnchors(tid);
 		foreach (i, ref entry; td.history)
 		{
-			import ae.utils.array : as;
-			import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
 			auto raw = td.history.rawAt(i);
 			auto line = td.history.sourceLineAt(i);
 			if (raw.length == 0 || line == 0)
@@ -540,47 +538,62 @@ class HistoryEventPipeline
 			auto boundaries = ta.extractPersistedHistoryBoundaries(raw, line - 1);
 			if (boundaries.length != 1)
 				continue;
-			HistoryBoundaryEvent probe;
-			entry.enter((scope const(ubyte)[] bytes) {
-				auto event = extractEventFromEnvelope(bytes.as!(char[]));
-				probe = jsonParse!HistoryBoundaryEvent(event);
-			});
+			replayHistoryBoundary(td, i, boundaries[0], ta.driver, queueClassification.outcomes);
+		}
+		if (ta !is null)
+			host_.broadcastHistoryOperations(tid);
+	}
+
+	private void replayHistoryBoundary(TaskData* td, size_t seq,
+		const ref PersistedHistoryBoundary candidate, AgentDriver driver,
+		const ClaudeQueueOutcome[int] queueOutcomes)
+	{
+		JSONFragment event;
+		long ts;
+		td.history[seq].enter((scope const(ubyte)[] bytes) {
+			auto envelope = bytes.as!(const(char)[]);
+			auto view = parseRawTaskEnvelope(envelope);
+			if (view.isUnconfirmed)
+				return;
+			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
 			// A turn opener's boundary belongs to its canonical echo; a
 			// withdrawn message has left the conversation.
-			if (boundaries[0].kind == PersistedHistoryBoundaryKind.provisional_user
-				&& boundaries[0].sourceLine in queueClassification.outcomes
-				&& (queueClassification.outcomes[boundaries[0].sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
-					|| queueClassification.outcomes[boundaries[0].sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
+			if (candidate.kind == PersistedHistoryBoundaryKind.provisional_user
+				&& candidate.sourceLine in queueOutcomes
+				&& (queueOutcomes[candidate.sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
+					|| queueOutcomes[candidate.sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
 			{
-				tracef("queue replay: suppressing boundary %s", boundaries[0].anchor);
-				continue;
+				tracef("queue replay: suppressing boundary %s", candidate.anchor);
+				return;
 			}
 			auto isProvisionalUser = probe.type == "item/started"
 				&& probe.item_type == "user_message" && probe.pending
 				&& !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
 				&& probe.parent_tool_use_id.length == 0
-				&& boundaries[0].anchor.startsWith("enqueue-");
+				&& candidate.anchor.startsWith("enqueue-");
 			auto isTurn = probe.type == "turn/stop" && !probe.is_sidechain
 				&& probe.parent_tool_use_id.length == 0;
-			if ((boundaries[0].kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
-				|| (boundaries[0].kind == PersistedHistoryBoundaryKind.provisional_user
+			if ((candidate.kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
+				|| (candidate.kind == PersistedHistoryBoundaryKind.provisional_user
 					&& !isProvisionalUser)
-				|| (boundaries[0].kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
-				continue;
-			assertReplayNativeIdentity(ta.driver,
-				probe.uuid.length > 0 ? probe.uuid : probe.item_id, boundaries[0].anchor);
-			if (ta.driver == AgentDriver.claude
-				&& boundaries[0].kind == PersistedHistoryBoundaryKind.user)
-				boundaries[0].checkpointUuid = td.checkpointUuidForAnchor(boundaries[0].anchor);
-			backfillHistoryBoundary(tid, i, HistoryBoundary(boundaries[0].anchor,
-				boundaries[0].kind == PersistedHistoryBoundaryKind.user
+				|| (candidate.kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
+				return;
+			assertReplayNativeIdentity(driver,
+				probe.uuid.length > 0 ? probe.uuid : probe.item_id, candidate.anchor);
+			string checkpointUuid = candidate.checkpointUuid;
+			if (driver == AgentDriver.claude
+				&& candidate.kind == PersistedHistoryBoundaryKind.user)
+				checkpointUuid = td.checkpointUuidForAnchor(candidate.anchor);
+			event = validatedHistoryBoundary(view.event, probe, HistoryBoundary(candidate.anchor,
+				candidate.kind == PersistedHistoryBoundaryKind.user
 					? HistoryBoundaryKind.user
-					: boundaries[0].kind == PersistedHistoryBoundaryKind.provisional_user
+					: candidate.kind == PersistedHistoryBoundaryKind.provisional_user
 						? HistoryBoundaryKind.provisional_user : HistoryBoundaryKind.agent_turn,
-				boundaries[0].checkpointUuid), false);
-		}
-		if (ta !is null)
-			host_.broadcastHistoryOperations(tid);
+				checkpointUuid));
+			ts = view.ts;
+		});
+		if (event.json !is null)
+			replaceHistoryBoundary(td, seq, ts, event, false);
 	}
 
 	/// Find the boundary `requestedAnchor` names in the task's session file
@@ -610,13 +623,22 @@ class HistoryEventPipeline
 		auto pipeline = new HistoryEventPipeline(snapshotHost);
 		pipeline.ensureHistoryLoaded(tid);
 
+		return lookupPersistedBoundary(snapshot.history, requestedAnchor, boundary, opensConversation);
+	}
+
+	private static bool lookupPersistedBoundary(ref HistoryStore history,
+		string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation)
+	{
 		bool found, userBefore;
-		foreach (ref entry; snapshot.history)
+		foreach (ref entry; history)
 		{
-			HistoryBoundaryEvent event;
+			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {
-				event = jsonParse!HistoryBoundaryEvent(extractEventFromEnvelope(bytes.as!(char[])));
+				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
 			});
+			if (view.isUnconfirmed)
+				continue;
+			auto event = view.event;
 			auto candidate = event.history_boundary;
 			if (candidate.anchor != requestedAnchor)
 			{
@@ -664,24 +686,15 @@ class HistoryEventPipeline
 
 		foreach (i, ref msg; td.history)
 		{
-			Data outgoing;
-			msg.enter((scope ubyte[] bytes) {
-				auto envelope = bytes.as!(char[]);
-				auto event = extractEventFromEnvelope(envelope);
-				if (event.length == 0)
-					return;
-				auto normalized = host_.normalizeKnownSystemMessageMeta(event.idup, tid);
-				auto clientEnvelope = toJson(TaskEventSeqEnvelope(
-					tid,
-					cast(int) i,
-					extractTsFromEnvelope(envelope),
-					JSONFragment(normalized)));
-				outgoing = Data(clientEnvelope.representation);
-			});
-			if (outgoing.length > 0)
-				ws.send(outgoing);
-			else
+			auto view = readHistoryEnvelope(msg);
+			if (view.isUnconfirmed)
+			{
 				ws.send(msg);
+				continue;
+			}
+			auto normalized = host_.normalizeKnownSystemMessageMeta(view.event, tid);
+			ws.send(Data(toJson(TaskEventSeqEnvelope(tid, cast(int) i, view.ts,
+				JSONFragment(normalized))).representation));
 		}
 		Nullable!HistoryOperations operations;
 		auto resolution = host_.resolveTaskHistory(tid);
@@ -756,8 +769,8 @@ class HistoryEventPipeline
 
 	private static bool envelopeHasSessionInit(const(char)[] envelope)
 	{
-		auto event = extractEventFromEnvelope(envelope);
-		return event.length > 0 && isSessionInit(event);
+		auto view = parseRawTaskEnvelope(envelope);
+		return !view.isUnconfirmed && isSessionInit(view.event);
 	}
 
 	@JSONPartial private static struct LiveEventProbe
@@ -828,18 +841,8 @@ class HistoryEventPipeline
 
 	private enum TurnEvent { other, stop, result }
 
-	private static TurnEvent turnEventOf(scope const(char)[] envelope)
+	private static TurnEvent turnEventOf(const ref HistoryBoundaryEvent probe)
 	{
-		@JSONPartial static struct Probe
-		{
-			string type;
-			@JSONOptional bool is_sidechain;
-			@JSONOptional string parent_tool_use_id;
-		}
-		auto event = extractEventFromEnvelope(envelope);
-		if (event.length == 0)
-			return TurnEvent.other;
-		auto probe = jsonParse!Probe(event);
 		if (probe.is_sidechain || probe.parent_tool_use_id.length > 0)
 			return TurnEvent.other;
 		return probe.type == "turn/stop" ? TurnEvent.stop
@@ -863,9 +866,20 @@ class HistoryEventPipeline
 					return false;
 				}
 				TurnEvent kind;
-				event.enter((scope const(ubyte)[] bytes) { kind = turnEventOf(bytes.as!(char[])); });
+				Data replacement;
+				event.enter((scope const(ubyte)[] bytes) {
+					auto envelope = bytes.as!(const(char)[]);
+					auto view = parseRawTaskEnvelope(envelope);
+					if (view.isUnconfirmed)
+						return;
+					auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+					kind = turnEventOf(probe);
+					if (kind == TurnEvent.stop)
+						replacement = Data(toJson(TaskEventEnvelope(tid, view.ts,
+							withHistoryBoundary(view.event, boundary))).representation);
+				});
 				if (kind == TurnEvent.stop)
-					event = withHistoryBoundary(tid, event, boundary);
+					event = replacement;
 				return kind != TurnEvent.other;
 			});
 			return;
@@ -873,28 +887,43 @@ class HistoryEventPipeline
 		foreach_reverse (seq; 0 .. td.history.length - 1)
 		{
 			TurnEvent kind;
+			JSONFragment event;
+			long ts;
 			td.history[seq].enter((scope const(ubyte)[] bytes) {
-				kind = turnEventOf(bytes.as!(char[]));
+				auto envelope = bytes.as!(const(char)[]);
+				auto view = parseRawTaskEnvelope(envelope);
+				if (view.isUnconfirmed)
+					return;
+				auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+				kind = turnEventOf(probe);
+				if (kind == TurnEvent.stop)
+				{
+					event = validatedHistoryBoundary(view.event, probe, boundary);
+					ts = view.ts;
+				}
 			});
-			if (kind == TurnEvent.stop)
-				backfillHistoryBoundary(tid, seq, boundary);
+			if (event.json !is null)
+				replaceHistoryBoundary(td, seq, ts, event, true);
 			if (kind != TurnEvent.other)
 				return;
 		}
 	}
 
-	private static Data withHistoryBoundary(int tid, ref const Data envelopeData,
+	private static RawTaskEnvelope readHistoryEnvelope(ref const Data data)
+	{
+		RawTaskEnvelope view;
+		data.enter((scope const(ubyte)[] bytes) {
+			view = parseRawTaskEnvelope(bytes.as!(const(char)[]));
+		});
+		return view;
+	}
+
+	private static JSONFragment withHistoryBoundary(scope const(char)[] event,
 		HistoryBoundary boundary)
 	{
-		Data replacement;
-		envelopeData.enter((scope const(ubyte)[] bytes) {
-			auto envelope = bytes.as!(char[]);
-			auto event = extractEventFromEnvelope(envelope);
-			auto enriched = event[0 .. $ - 1] ~ `,"history_boundary":` ~ toJson(boundary) ~ `}`;
-			replacement = Data(toJson(TaskEventEnvelope(tid, extractTsFromEnvelope(envelope),
-				JSONFragment(enriched.idup))).representation);
-		});
-		return replacement;
+		import std.exception : assumeUnique;
+		return JSONFragment(assumeUnique(event[0 .. $ - 1] ~
+			`,"history_boundary":` ~ toJson(boundary) ~ `}`));
 	}
 
 	void broadcastTask(int tid, TranslatedEvent ev)
@@ -919,50 +948,50 @@ class HistoryEventPipeline
 	void backfillHistoryBoundary(int tid, size_t seq, HistoryBoundary boundary,
 		bool publish = true)
 	{
-		import cydo.protocol : ItemStartedEvent, TurnStopEvent;
-
 		auto td = host_.getTask(tid);
 		assert(td !is null, "history boundary resolved for missing task");
-		assert(boundary.anchor.length > 0, "history boundary anchor must be non-empty");
 		assert(seq < td.history.length, "history boundary sequence is out of range");
+		auto view = readHistoryEnvelope(td.history[seq]);
+		if (view.isUnconfirmed)
+			assert(false, "history boundary target is an unconfirmed user event");
+		auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+		auto event = validatedHistoryBoundary(view.event, probe, boundary);
+		if (event.json !is null)
+			replaceHistoryBoundary(td, seq, view.ts, event, publish);
+	}
 
-		Data replacement;
-		bool alreadyResolved;
-		td.history[seq].enter((scope const(ubyte)[] bytes) {
-			auto envelope = bytes.as!(char[]);
-			auto event = extractEventFromEnvelope(envelope);
-			assert(event.length > 0, "history boundary target has no event");
-			auto probe = jsonParse!HistoryBoundaryEvent(event);
-			bool isUser = boundary.kind == HistoryBoundaryKind.user && probe.isConversationUser;
-			bool isProvisionalUser = boundary.kind == HistoryBoundaryKind.provisional_user
-				&& boundary.anchor.startsWith("enqueue-")
-				&& probe.type == "item/started" && probe.item_type == "user_message"
-				&& probe.pending && !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
-				&& probe.parent_tool_use_id.length == 0;
-			bool isTurn = boundary.kind == HistoryBoundaryKind.agent_turn && probe.type == "turn/stop"
-				&& !probe.is_sidechain && probe.parent_tool_use_id.length == 0;
-			assert(isUser || isProvisionalUser || isTurn,
-				"history boundary target is ineligible");
-			if (probe.history_boundary.anchor.length > 0)
-			{
-				assert(toJson(probe.history_boundary) == toJson(boundary),
-					"history boundary resolution conflicts with canonical event");
-				alreadyResolved = true;
-				return;
-			}
-		});
-		if (alreadyResolved)
-			return;
-		td.history.replaceAt(seq, withHistoryBoundary(tid, td.history[seq], boundary));
+	private static JSONFragment validatedHistoryBoundary(scope const(char)[] event,
+		const ref HistoryBoundaryEvent probe, HistoryBoundary boundary)
+	{
+		assert(boundary.anchor.length > 0, "history boundary anchor must be non-empty");
+		bool isUser = boundary.kind == HistoryBoundaryKind.user && probe.isConversationUser;
+		bool isProvisionalUser = boundary.kind == HistoryBoundaryKind.provisional_user
+			&& boundary.anchor.startsWith("enqueue-")
+			&& probe.type == "item/started" && probe.item_type == "user_message"
+			&& probe.pending && !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
+			&& probe.parent_tool_use_id.length == 0;
+		bool isTurn = boundary.kind == HistoryBoundaryKind.agent_turn && probe.type == "turn/stop"
+			&& !probe.is_sidechain && probe.parent_tool_use_id.length == 0;
+		assert(isUser || isProvisionalUser || isTurn,
+			"history boundary target is ineligible");
+		if (probe.history_boundary.anchor.length > 0)
+		{
+			assert(toJson(probe.history_boundary) == toJson(boundary),
+				"history boundary resolution conflicts with canonical event");
+			return JSONFragment.init;
+		}
+		return withHistoryBoundary(event, boundary);
+	}
+
+	private void replaceHistoryBoundary(TaskData* td, size_t seq, long ts,
+		JSONFragment event, bool publish)
+	{
+		td.history.replaceAt(seq, Data(toJson(TaskEventEnvelope(td.tid, ts, event)).representation));
 		if (!publish)
 			return;
-		td.history[seq].enter((scope const(ubyte)[] bytes) {
-			auto envelope = bytes.as!(char[]);
-			host_.sendToSubscribed(tid, Data(toJson(TaskHistoryBoundaryReplacedEnvelope(
-				"task_history_boundary_replaced", tid, cast(int) seq, extractTsFromEnvelope(envelope),
-			JSONFragment(extractEventFromEnvelope(envelope).idup))).representation));
-		});
-		host_.broadcastHistoryOperations(tid);
+		host_.sendToSubscribed(td.tid, Data(toJson(TaskHistoryBoundaryReplacedEnvelope(
+			"task_history_boundary_replaced", td.tid, cast(int) seq, ts, event)).representation));
+		host_.broadcastHistoryOperations(td.tid);
 	}
 
 private:
@@ -1042,14 +1071,11 @@ private:
 		foreach (i, ref entry; td.history)
 		{
 			entry.enter((scope ubyte[] bytes) {
-				auto event = extractEventFromEnvelope(bytes.as!(char[]));
-				if (event.length == 0)
+				auto view = parseTaskEnvelope!AnchorProbe(bytes.as!(char[]));
+				if (view.isUnconfirmed)
 					return;
-				if (event.length)
-				{
-					auto probe = translatedEventAs!AnchorProbe(event);
-					registerVisibleTurnAnchor(td, i, probe, td.history.rawAt(i));
-				}
+				auto probe = view.event;
+				registerVisibleTurnAnchor(td, i, probe, td.history.rawAt(i));
 			});
 		}
 	}
@@ -1079,46 +1105,43 @@ private:
 
 	private bool mergeStreamingDelta(ref TaskData td, string itemId, JSONFragment content)
 	{
+		import std.json : parseJSON;
+
 		auto lastEntry = td.history.lastEventContents();
 		if (lastEntry.length == 0 || lastEntry.length > 64 * 1024)
 			return false;
 
-		TaskEventEnvelope previous;
-		try
-			previous = jsonParse!TaskEventEnvelope(lastEntry);
-		catch (Exception)
-			return false; // History also stores unconfirmed-user envelopes.
-
-		auto last = jsonParse!HistoryBoundaryEvent(previous.event.json);
-		if (last.type != "item/delta" || itemId.length == 0 || last.item_id != itemId)
+		@JSONPartial static struct DeltaHead
+		{
+			string type;
+			@JSONOptional string item_id;
+		}
+		auto previous = parseTaskEnvelope!DeltaHead(lastEntry);
+		if (previous.isUnconfirmed)
+			return false;
+		auto head = previous.event;
+		if (head.type != "item/delta" || itemId.length == 0 || head.item_id != itemId)
 			return false;
 
-		auto merged = mergeItemDeltas(previous.event.json, content);
-		if (merged is null)
-			return false;
-
-		previous.event = JSONFragment(merged);
-		td.history.replaceLastEvent(Data(toJson(previous).representation));
-		return true;
-	}
-
-	private string mergeItemDeltas(string lastTranslated, JSONFragment content)
-	{
-		import std.json : parseJSON;
-
+		string merged;
 		try
 		{
-			auto last = parseJSON(lastTranslated);
-			auto lastContent = "content" in last.objectNoRef;
+			auto last = parseJSON(parseRawTaskEnvelope(lastEntry).event);
+			auto fields = last.objectNoRef;
+			auto lastContent = "content" in fields;
 			if (lastContent is null || content.json is null)
-				return null;
+				return false;
 			if (content.json[0] != '"')
 				assert(false, "Streaming delta content must be a string");
 			lastContent.str = lastContent.str ~ jsonParse!string(content.json);
-			return last.toString();
+			merged = last.toString();
 		}
 		catch (Exception e)
 			assert(false, "Invalid translated event: " ~ e.msg);
+
+		td.history.replaceLastEvent(Data(toJson(TaskEventEnvelope(previous.tid, previous.ts,
+			JSONFragment(merged))).representation));
+		return true;
 	}
 
 	string toJsonWithSyntheticUserMeta(string text, ItemStartedEvent ev, int tid = -1)
@@ -1540,7 +1563,7 @@ unittest
 			foreach (i, ref entry; td.history)
 			{
 				auto envelope = cast(string) entry.toGC();
-				auto event = jsonParse!ReplayEvent(extractEventFromEnvelope(envelope));
+				auto event = jsonParse!ReplayEvent(parseRawTaskEnvelope(envelope).event);
 				switch (event.type)
 				{
 					case "turn/stop":
@@ -1602,7 +1625,7 @@ unittest
 		string[] order;
 		foreach (i, ref entry; td.history)
 		{
-			auto event = jsonParse!Event(extractEventFromEnvelope(cast(string) entry.toGC()));
+			auto event = jsonParse!Event(parseRawTaskEnvelope(cast(string) entry.toGC()).event);
 			if (event.type == "turn/stop" && event.uuid == "msg-1")
 				order ~= "stop";
 			if (event.type == "item/started" && event.item_type == "user_message"
@@ -1634,7 +1657,7 @@ unittest
 		bool confirmed;
 		foreach (ref entry; td.history)
 		{
-			auto event = extractEventFromEnvelope(cast(string) entry.toGC());
+			auto event = parseRawTaskEnvelope(cast(string) entry.toGC()).event;
 			confirmed |= event.canFind(`"type":"user_message/consumed"`)
 				&& event.canFind(`"uuid":"enqueue-1"`)
 				&& event.canFind(`"native_uuid":"` ~ secondPromptUuid ~ `"`)
@@ -1741,9 +1764,9 @@ unittest
 	assert(td.history.sourceLineAt(0) == 0, "synthesized diagnostic must not claim a JSONL line");
 
 	auto persisted = cast(string) td.history[0].toGC();
-	assert(extractTsFromEnvelope(persisted) > 0,
+	assert(parseRawTaskEnvelope(persisted).ts > 0,
 		"synthesized diagnostic must receive an append timestamp");
-	auto persistedEvent = extractEventFromEnvelope(persisted);
+	auto persistedEvent = parseRawTaskEnvelope(persisted).event;
 
 	@JSONPartial static struct DiagnosticProbe
 	{
@@ -1766,7 +1789,7 @@ unittest
 	assert(replayed.severity == "error");
 
 	auto later = cast(string) td.history[1].toGC();
-	assert(extractTsFromEnvelope(later) == 4242,
+	assert(parseRawTaskEnvelope(later).ts == 4242,
 		"later task event must retain its producer timestamp");
 	assert(sent.length == 1, "only the ordinary task event is broadcast here");
 	assert(cast(string) sent[0].toGC() == toJson(TaskEventSeqEnvelope(tid, 1,
@@ -2032,7 +2055,7 @@ unittest
 		bool sawLegacy, sawLegacyConfirmation;
 		foreach (i, ref frame; td.history)
 		{
-			auto event = extractEventFromEnvelope(cast(string) frame.toGC());
+			auto event = parseRawTaskEnvelope(cast(string) frame.toGC()).event;
 			auto type = jsonParse!EventType(event).type;
 			if (type == "user_message/consumed")
 			{
@@ -2114,7 +2137,7 @@ unittest
 		bool sawRetainedReply, sawPendingY;
 		foreach (i, ref entry; td.history)
 		{
-			auto event = jsonParse!ReplayItem(extractEventFromEnvelope(cast(string) entry.toGC()));
+			auto event = jsonParse!ReplayItem(parseRawTaskEnvelope(cast(string) entry.toGC()).event);
 			if (event.type == "user_message/consumed")
 				replayMismatches ~= mechanism ~ " replay confirmed a removed prompt or consumed pending Y";
 			if (event.type != "item/started")
@@ -2273,6 +2296,8 @@ unittest
 
 		string[] types(string[] frames)
 		{
+			import cydo.domain.tasks.model : extractEventFromEnvelope;
+
 			string[] result;
 			foreach (frame; frames)
 			{
@@ -2843,6 +2868,64 @@ unittest
 	f.assertHistory([start, delta]);
 }
 
+version (unittest) private DriverHistoryPipelineFixture loadedReplayFixture()
+{
+	auto fixture = new DriverHistoryPipelineFixture;
+	fixture.task.history.reset(Watermark.none());
+	fixture.resolution = TaskHistoryResolution.noSession();
+	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter ws, int tid) {};
+	fixture.pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations) {};
+	fixture.pipeline.host_.onHistorySubscribed = (int tid) {};
+	return fixture;
+}
+
+@("History replay sends an unconfirmed user envelope verbatim")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = loadedReplayFixture();
+	auto ws = new StubWebSocketAdapter;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	fixture.pipeline.appendUnconfirmedUserMessage(fixture.tid,
+		[ContentBlock("text", "provisional")], null, null, "nonce");
+	auto envelope = fixture.task.history.lastEventContents().idup;
+
+	fixture.pipeline.sendHistory(ws, fixture.tid);
+
+	assert(ws.sent.length == 3);
+	assert(ws.sent[1] == envelope);
+}
+
+@("History replay rejects an envelope without either event key")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto fixture = loadedReplayFixture();
+	auto ws = new StubWebSocketAdapter;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
+
+	assertThrown!AssertError(fixture.pipeline.sendHistory(ws, fixture.tid));
+}
+
+@("Merging a streaming delta rejects an envelope without either event key")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	enum delta = `{"type":"item/delta","item_id":"x","content":"live"}`;
+	auto fixture = new DriverHistoryPipelineFixture;
+	fixture.task.history.reset(Watermark.none());
+	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
+
+	assertThrown!AssertError(fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid, TranslatedEvent(delta, null)));
+}
+
 // A delta inside unconfirmed user content cannot absorb the next live delta.
 unittest
 {
@@ -2869,6 +2952,9 @@ unittest
 	assert(message.content[0].extras.json == extras);
 	auto live = jsonParse!TaskEventEnvelope(cast(string) f.task.history[1].toGC());
 	assert(live.tid == f.tid && live.event.json == delta);
+
+	f.pipeline.rebuildVisibleTurnAnchors(f.tid);
+	assert(f.task.visibleTurnAnchors.length == 0);
 }
 
 // Nested event metadata in pending user records does not affect turn boundaries.
@@ -2966,7 +3052,7 @@ unittest
 	size_t canonicalIndex;
 	foreach (i, ref event; task.history)
 	{
-		auto json = extractEventFromEnvelope(cast(string) event.toGC());
+		auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
 		auto probe = jsonParse!EventProbe(json);
 		if (probe.type == "item/started" && probe.item_type == "user_message")
 		{
@@ -3020,7 +3106,7 @@ unittest
 		size_t mergeSeq = size_t.max;
 		foreach (i, ref event; task.history)
 		{
-			auto json = extractEventFromEnvelope(cast(string) event.toGC());
+			auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
 			auto probe = jsonParse!EventProbe(json);
 			if (probe.type == "item/started" && probe.item_type == "user_message")
 			{
@@ -3138,7 +3224,7 @@ JSONL");
 	size_t confirmationIndex;
 	foreach (i, ref event; task.history)
 	{
-		auto json = extractEventFromEnvelope(cast(string) event.toGC());
+		auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
 		auto probe = jsonParse!EventProbe(json);
 		if (probe.type == "item/started" && probe.item_type == "user_message")
 		{
@@ -3565,7 +3651,7 @@ unittest
 		string[] events;
 		foreach (ref entry; task.history)
 		{
-			auto json = extractEventFromEnvelope(cast(string) entry.toGC());
+			auto json = parseRawTaskEnvelope(cast(string) entry.toGC()).event;
 			if (jsonParse!EventProbe(json).type == "turn/stop")
 			{
 				// Assistant stops retain unknown native fields as diagnostic extras.
@@ -3957,6 +4043,123 @@ unittest
 		[TranslatedEvent(`{"type":"session/status"`, null)]));
 }
 
+@("Persisted boundary lookup rejects an envelope without either event key")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	import cydo.domain.tasks.model : HistoryStore;
+
+	HistoryStore history;
+	history.reset(Watermark.none());
+	history.appendLive(Data(`{"tid":1,"ts":0}`), null);
+
+	HistoryBoundary boundary;
+	bool opensConversation;
+	assertThrown!AssertError(HistoryEventPipeline.lookupPersistedBoundary(
+		history, "before:t1", boundary, opensConversation));
+}
+
+@("Persisted boundary lookup skips unconfirmed user rows")
+unittest
+{
+	import cydo.domain.tasks.model : HistoryStore;
+
+	HistoryStore history;
+	history.reset(Watermark.none());
+	history.appendLive(Data(`{"tid":1,"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true}}`), null);
+	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:t1","kind":"user"}}}`), null);
+
+	HistoryBoundary boundary;
+	bool opensConversation;
+	assert(HistoryEventPipeline.lookupPersistedBoundary(
+		history, "before:t1", boundary, opensConversation));
+	assert(boundary == HistoryBoundary("before:t1", HistoryBoundaryKind.user));
+	assert(opensConversation);
+}
+
+@("Replaying a boundary rejects an envelope without either event key")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.agent.contract : PersistedHistoryBoundary;
+
+	auto fixture = loadedReplayFixture();
+	fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null);
+	auto candidate = PersistedHistoryBoundary("before:t1", PersistedHistoryBoundaryKind.user);
+
+	assertThrown!AssertError(fixture.pipeline.replayHistoryBoundary(
+		&fixture.task, 0, candidate, AgentDriver.codex, null));
+	assertThrown!AssertError(fixture.pipeline.backfillHistoryBoundary(fixture.tid, 0,
+		HistoryBoundary("before:t1", HistoryBoundaryKind.user)));
+}
+
+@("Replaying a boundary leaves an unconfirmed user row intact")
+unittest
+{
+	import cydo.agent.contract : PersistedHistoryBoundary;
+
+	auto fixture = loadedReplayFixture();
+	fixture.pipeline.appendUnconfirmedUserMessage(fixture.tid,
+		[ContentBlock("text", "provisional")], null, null, "nonce");
+	auto envelope = fixture.task.history.lastEventContents().idup;
+	auto candidate = PersistedHistoryBoundary("before:t1", PersistedHistoryBoundaryKind.user);
+
+	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.codex, null);
+
+	assert(fixture.task.history.length == 1);
+	assert(fixture.task.history.lastEventContents() == envelope);
+}
+
+@("Rebuilding visible turn anchors rejects an envelope without either event key")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto fixture = loadedReplayFixture();
+	fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null);
+
+	assertThrown!AssertError(fixture.pipeline.rebuildVisibleTurnAnchors(fixture.tid));
+}
+
+@("Attaching a turn boundary rejects an envelope without either event key")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	foreach (watermark; [Watermark.none(), Watermark.driverServed()])
+	{
+		auto fixture = new DriverHistoryPipelineFixture;
+		fixture.task.history.reset(watermark);
+		fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null);
+		fixture.task.history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"turn/result","subtype":"success"}}`), null);
+
+		assertThrown!AssertError(fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task,
+			HistoryBoundary("through:turn", HistoryBoundaryKind.agent_turn)));
+	}
+}
+
+@("A tool start with a large integer remains separate from its delta")
+unittest
+{
+	enum start = `{"type":"item/started","item_type":"tool_use","item_id":"x",`
+		~ `"input":{"n":18446744073709551616}}`;
+	enum delta = `{"type":"item/delta","delta_type":"input_json_delta","item_id":"x","content":"{}"}`;
+	auto f = new DriverHistoryPipelineFixture;
+	f.pipeline.whenHistoryLoaded(f.tid, () {});
+	finishEnrichmentHistoryRead(f, []);
+	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(start, null));
+	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(delta, null));
+
+	assert(f.task.history.length == 2);
+	assert(historyEvent(f.task.history[0]) == start);
+	assert(historyEvent(f.task.history[1]) == delta);
+}
+
 @("Live history append uses one translated parse for status, deltas, anchors and results")
 unittest
 {
@@ -3990,4 +4193,52 @@ unittest
 	assert(td.checkpointUuidForAnchor("enqueue-1") == "native");
 	append(`{"type":"turn/result"}`);
 	assert(td.history.length == 3);
+}
+
+@("Boundary replay parses a matching task envelope once")
+unittest
+{
+	import cydo.domain.tasks.model : taskEnvelopeParses;
+	auto fixture = loadedReplayFixture();
+	enum event = `{"tid":1,"ts":0,"event":{"type":"turn/stop","uuid":"turn"}}`;
+	fixture.task.history.appendLive(Data(event), null);
+	auto candidate = PersistedHistoryBoundary("turn", PersistedHistoryBoundaryKind.agent_turn);
+	auto before = taskEnvelopeParses;
+	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.claude, null);
+	assert(taskEnvelopeParses == before + 1);
+	assert(historyEvent(fixture.task.history[0]).canFind(`"history_boundary"`));
+}
+
+@("Turn boundary attachment parses each walked envelope once")
+unittest
+{
+	import cydo.domain.tasks.model : taskEnvelopeParses;
+	foreach (watermark; [Watermark.none(), Watermark.driverServed()])
+	{
+		auto fixture = new DriverHistoryPipelineFixture;
+		fixture.task.history.reset(watermark);
+		fixture.pipeline.host_.broadcastHistoryOperations = (int) {};
+		foreach (event; [
+			`{"tid":1,"ts":0,"event":{"type":"turn/stop","uuid":"turn"}}`,
+			`{"tid":1,"ts":0,"event":{"type":"item/completed","item_id":"item"}}`,
+			`{"tid":1,"ts":0,"event":{"type":"turn/result"}}`,
+		])
+			fixture.task.history.appendLive(Data(event), null);
+
+		auto boundary = HistoryBoundary("through:turn", HistoryBoundaryKind.agent_turn);
+		auto before = taskEnvelopeParses;
+		fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task, boundary);
+		assert(taskEnvelopeParses == before + 2);
+		if (!fixture.task.history.isLoaded)
+			fixture.task.history.amendPending((ref Data row) {
+				if (historyEvent(row).canFind(`"type":"turn/stop"`))
+				{
+					assert(historyEvent(row).canFind(`"history_boundary"`));
+					return true;
+				}
+				return false;
+			});
+		else
+			assert(historyEvent(fixture.task.history[0]).canFind(`"history_boundary"`));
+	}
 }

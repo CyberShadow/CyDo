@@ -4,7 +4,7 @@ import std.logger : tracef;
 
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
-import cydo.domain.tasks.model : extractEventFromEnvelope;
+import cydo.domain.tasks.model : extractEventFromEnvelope, parseRawTaskEnvelope;
 import cydo.protocol : translatedEventAs;
 
 /// Fields used to extract message text after the site's outer parse.
@@ -117,20 +117,25 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes, stri
 
 		string event;
 		HistoryEventHead head;
-		try
+		if (sourcePath is null)
 		{
-			event = extractEventFromEnvelope(envelope);
-			if (event.length == 0)
+			auto view = parseRawTaskEnvelope(envelope);
+			if (view.isUnconfirmed)
 				continue;
-			head = sourcePath is null
-				? translatedEventAs!HistoryEventHead(event)
-				: jsonParse!HistoryEventHead(event);
+			event = view.event;
+			head = translatedEventAs!HistoryEventHead(event);
 		}
-		catch (Exception e)
+		else
 		{
-			if (sourcePath is null)
-				throw e;
-			throw new Exception(format!"%s:%d: %s"(sourcePath, i + 1, e.msg));
+			try
+			{
+				event = extractEventFromEnvelope(envelope);
+				if (event.length == 0)
+					continue;
+				head = jsonParse!HistoryEventHead(event);
+			}
+			catch (Exception e)
+				throw new Exception(format!"%s:%d: %s"(sourcePath, i + 1, e.msg));
 		}
 		history ~= head;
 		if (head.type == "item/started" && head.item_type == "user_message")
@@ -294,7 +299,7 @@ unittest
 {
 	string envelope(string event)
 	{
-		return `{"sid":1,"timestamp":0,"event":` ~ event ~ `}`;
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
 	}
 
 	auto history = buildAbbreviatedHistoryFromStrings([
@@ -308,7 +313,7 @@ unittest
 {
 	string envelope(string event)
 	{
-		return `{"sid":1,"timestamp":0,"event":` ~ event ~ `}`;
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
 	}
 
 	auto history = buildAbbreviatedHistoryFromStrings([
@@ -322,7 +327,7 @@ unittest
 {
 	string envelope(string event)
 	{
-		return `{"sid":1,"timestamp":0,"event":` ~ event ~ `}`;
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
 	}
 
 	auto history = buildAbbreviatedHistoryFromStrings([
@@ -377,8 +382,8 @@ unittest
 unittest
 {
 	auto history = buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":"user_message","text":"Run the command"}}`,
-		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":"tool_use","text":"shell","input":{"query":"user_message"}}}`,
+		`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message","text":"Run the command"}}`,
+		`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"tool_use","text":"shell","input":{"query":"user_message"}}}`,
 	]);
 
 	assert(history == "[Session: 1 user messages, 1 tool uses]\n\nUSER: Run the command");
@@ -387,7 +392,7 @@ unittest
 unittest
 {
 	auto history = buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"timestamp":0,"event":{"item_type":"user_message","text":"hello from user","type":"item\/started"}}`,
+		`{"tid":1,"ts":0,"event":{"item_type":"user_message","text":"hello from user","type":"item\/started"}}`,
 	]);
 
 	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello from user");
@@ -398,8 +403,8 @@ unittest
 	string historyWithResult(string result)
 	{
 		return buildAbbreviatedHistoryFromStrings([
-			`{"sid":1,"timestamp":0,"event":` ~ result ~ `}`,
-			`{"sid":1,"timestamp":0,"event":{"type":"turn/result","result":"Command finished."}}`,
+			`{"tid":1,"ts":0,"event":` ~ result ~ `}`,
+			`{"tid":1,"ts":0,"event":{"type":"turn/result","result":"Command finished."}}`,
 		]);
 	}
 
@@ -415,9 +420,9 @@ unittest
 @("Abbreviated history counts and collapses only outer tool starts")
 unittest
 {
-	enum tool = `{"sid":1,"event":{"item_type":"tool_use","type":"item\/started"}}`;
-	enum decoy = `{"sid":1,"event":{"item_type":"text","input":{"item_type":"tool_use"},"type":"item/started"}}`;
-	enum reply = `{"sid":1,"event":{"result":"reply","type":"turn/result"}}`;
+	enum tool = `{"tid":1,"event":{"item_type":"tool_use","type":"item\/started"}}`;
+	enum decoy = `{"tid":1,"event":{"item_type":"text","input":{"item_type":"tool_use"},"type":"item/started"}}`;
+	enum reply = `{"tid":1,"event":{"result":"reply","type":"turn/result"}}`;
 	enum oneTool = "[Session: 0 user messages, 1 tool uses]\n\n";
 	enum noTools = "[Session: 0 user messages, 0 tool uses]\n\n";
 
@@ -431,7 +436,7 @@ unittest
 unittest
 {
 	assert(buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"event":{"text":"observable if misclassified","delta_type":"thinking_delta",`
+		`{"tid":1,"event":{"text":"observable if misclassified","delta_type":"thinking_delta",`
 			~ `"input":{"delta_type":"text_delta"},"type":"item/delta"}}`,
 	]) == "[Session: 0 user messages, 0 tool uses]\n\n");
 }
@@ -441,13 +446,13 @@ unittest
 {
 	enum header = "[Session: 0 user messages, 0 tool uses]\n\n";
 	assert(buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"timestamp":0,"event":{"result":"turn reply","type":"turn\/result"}}`,
+		`{"tid":1,"ts":0,"event":{"result":"turn reply","type":"turn\/result"}}`,
 	]) == header ~ "A: turn reply");
 	assert(buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"timestamp":0,"event":{"item_type":"text","text":"completed reply","type":"item\/completed"}}`,
+		`{"tid":1,"ts":0,"event":{"item_type":"text","text":"completed reply","type":"item\/completed"}}`,
 	]) == header ~ "A: completed reply");
 	assert(buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"timestamp":0,"event":{"content":"streamed reply","delta_type":"text_delta","type":"item\/delta"}}`,
+		`{"tid":1,"ts":0,"event":{"content":"streamed reply","delta_type":"text_delta","type":"item\/delta"}}`,
 	]) == header ~ "A: streamed reply");
 }
 
@@ -461,10 +466,34 @@ unittest
 		`{"type":"item/delta","delta_type":"text_delta","content":"nested reply"}`,
 	])
 	{
-		auto envelope = `{"sid":1,"timestamp":0,"event":{"item_type":"tool_use","text":"tool label","input":`
+		auto envelope = `{"tid":1,"ts":0,"event":{"item_type":"tool_use","text":"tool label","input":`
 			~ input ~ `,"type":"item/started"}}`;
 		assert(buildAbbreviatedHistoryFromStrings([envelope]) == header);
 	}
+}
+
+@("Abbreviated live history skips unconfirmed user messages")
+unittest
+{
+	import ae.utils.json : JSONFragment, toJson;
+	import cydo.protocol : TaskEventEnvelope, UnconfirmedUserEventEnvelope;
+
+	auto unconfirmed = UnconfirmedUserEventEnvelope(1, JSONFragment(
+		`{"type":"item/started","item_type":"user_message","text":"queued"}`), "nonce");
+	auto canonical = TaskEventEnvelope(1, 0, JSONFragment(
+		`{"type":"item/started","item_type":"user_message","text":"confirmed"}`));
+	auto history = buildAbbreviatedHistoryFromStrings([toJson(unconfirmed), toJson(canonical)]);
+
+	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: confirmed");
+}
+
+@("Abbreviated live history rejects envelopes without a history event")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	assertThrown!AssertError(buildAbbreviatedHistoryFromStrings([`{"tid":1,"ts":0}`]));
 }
 
 @("Abbreviated live history rejects a malformed translated event")
@@ -473,10 +502,8 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
-	// Truncation fails during envelope extraction. A wrong field type in a
-	// valid envelope reaches translated event classification.
 	assertThrown!AssertError(buildAbbreviatedHistoryFromStrings([
-		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":[]}}`,
+		`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":[]}}`,
 	]));
 }
 
@@ -519,11 +546,14 @@ unittest
 unittest
 {
 	import cydo.protocol : translatedEventParses;
+	import cydo.domain.tasks.model : taskEnvelopeParses;
+	auto envelopesBefore = taskEnvelopeParses;
 	auto before = translatedEventParses;
 	auto text = buildAbbreviatedHistoryFromStrings([
 		`{"tid":7,"event":{"type":"item/started","item_type":"user_message","text":"hello"}}`,
 		`{"tid":7,"event":{"type":"turn/result","result":"reply"}}`,
 	]);
 	assert(translatedEventParses == before + 2);
+	assert(taskEnvelopeParses == envelopesBefore + 2);
 	assert(text == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello\n\nA: reply");
 }

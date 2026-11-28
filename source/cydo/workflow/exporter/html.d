@@ -4,6 +4,7 @@ import std.conv : to;
 import std.logger : infof;
 import std.typecons : Nullable;
 
+import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
@@ -13,7 +14,7 @@ import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
 import cydo.runtime.launch.types : AgentScopeHost, TaskIsolationOverrides;
 import cydo.protocol : TaskEventSeqEnvelope, TaskOverrides, TranslatedEvent;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.domain.tasks.model : TaskData, TypeInfoEntry, stdTimeToUnixMillis;
+import cydo.domain.tasks.model : TaskData, TypeInfoEntry, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.workflow.history.jsonl_store : loadTaskHistory;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	HistoryAccess, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
@@ -108,7 +109,6 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 {
 	import std.format : format;
 
-	import cydo.domain.tasks.model : extractEventFromEnvelope, extractTsFromEnvelope;
 
 	if (memoryLimitingInUse(config))
 		infof("Memory limits are not applied to agents launched by `cydo %s`", "export-html");
@@ -209,18 +209,9 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 		string[] evList;
 		foreach (i, ref msg; loaded.history)
 		{
-			import ae.utils.array : as;
-			msg.enter((scope ubyte[] bytes) {
-				// `as!(char[])` is a no-copy view; `as!string` would hard-cast to immutable.
-				auto envelope = bytes.as!(char[]);
-				auto event = extractEventFromEnvelope(envelope);
-				if (event.length == 0)
-					return;
-				auto ts = extractTsFromEnvelope(envelope);
-				// idup so the JSONFragment slice doesn't reference scope-bound bytes.
-				evList ~= toJson(TaskEventSeqEnvelope(t.tid, cast(int) i, ts,
-					JSONFragment(event.idup)));
-			});
+			auto event = exportHistoryEvent(msg, t.tid, i);
+			if (event !is null)
+				evList ~= event;
 		}
 		eventsMap[format!"%d"(t.tid)] = evList;
 	}
@@ -240,6 +231,19 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 
 	return `{"tasks":` ~ toJson(taskExports) ~ `,"events":` ~ eventsJson
 		~ `,"typeInfo":` ~ toJson(typeInfo) ~ `}`;
+}
+
+private string exportHistoryEvent(ref const Data msg, int tid, size_t seq)
+{
+	import ae.utils.array : as;
+
+	string event;
+	msg.enter((scope const(ubyte)[] bytes) {
+		auto view = parseRawTaskEnvelope(bytes.as!(const(char)[]));
+		if (!view.isUnconfirmed)
+			event = toJson(TaskEventSeqEnvelope(tid, cast(int) seq, view.ts, JSONFragment(view.event)));
+	});
+	return event;
 }
 
 unittest
@@ -314,4 +318,24 @@ unittest // Export locates history in the profile inherited by a task's environm
 		overrides: `{"isolate_environment":false}`);
 	auto events = parseJSON(exportTaskData([row], config, &tasks, null))["events"]["1"].array;
 	assert(events.length == 1);
+}
+
+@("Export rejects an envelope without either event key")
+unittest
+{
+	import ae.sys.data : Data;
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto row = Data(`{"tid":1,"ts":0}`);
+	assertThrown!AssertError(exportHistoryEvent(row, 1, 0));
+}
+
+@("Export omits unconfirmed user rows")
+unittest
+{
+	import ae.sys.data : Data;
+
+	auto row = Data(`{"tid":1,"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true}}`);
+	assert(exportHistoryEvent(row, 1, 0).length == 0);
 }

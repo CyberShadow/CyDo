@@ -12,7 +12,7 @@ import std.datetime.systime : SysTime;
 
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial;
+import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
 import ae.utils.promise : Promise, PromiseQueue;
 import ae.utils.statequeue : StateQueue;
 
@@ -314,11 +314,11 @@ public:
     long lastEventTs() const
     {
         assertInitialized();
-        import cydo.domain.tasks.model : extractTsFromEnvelope;
         auto contents = lastEventContents();
         if (contents.length == 0)
             return 0;
-        return extractTsFromEnvelope(cast(string) contents);
+        auto view = parseTaskEnvelope!TaskEnvelopeObject(contents);
+        return view.isUnconfirmed ? 0 : view.ts;
     }
 
     // -------- queries (loaded state only — asserted) --------
@@ -1751,67 +1751,82 @@ long stdTimeToUnixMillis(long stdTime)
 	return (stdTime - unixEpochStdTime) / 10_000;
 }
 
-/// Extract the "ts" field from a task envelope JSON string.
-/// Returns 0 if not present (envelope predates timestamp support).
-long extractTsFromEnvelope(const(char)[] envelope)
+struct TaskEnvelope(T)
 {
-	import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
-	@JSONPartial static struct TsProbe { @JSONOptional long ts; }
-	try { return jsonParse!TsProbe(envelope).ts; }
-	catch (Exception) { return 0; }
+	int tid;
+	long ts;
+	bool isUnconfirmed;
+	private T eventValue;
+
+	@property T event()
+	{
+		if (isUnconfirmed)
+			assert(false, "Expected a canonical task envelope");
+		return eventValue;
+	}
 }
 
-/// Borrow the raw value of the top-level "event" field, if present.
-inout(char)[] extractEventFromEnvelope(inout(char)[] envelope)
+@JSONPartial private struct TaskEnvelopeObject {}
+
+@JSONPartial private struct TaskEnvelopeProbe(T)
 {
-	import ae.utils.serialization.json : JsonParser, jsonCustomDeserializer;
-	import ae.utils.serialization.serialization : isProtocolField, isProtocolMap;
+	int tid;
+	long ts;
+	Nullable!TaskEnvelopeObject unconfirmedUserEvent;
+	// Capturing a JSONFragment copies the event only for non-immutable input.
+	static if (is(T == JSONFragment))
+		JSONFragment event;
+	else
+		Nullable!T event;
+}
 
-	static struct EventValue
+version (unittest) size_t taskEnvelopeParses;
+
+TaskEnvelope!T parseTaskEnvelope(T, C)(scope C[] envelope)
+{
+	version (unittest) taskEnvelopeParses++;
+	try
 	{
-		const(char)[]* result;
-
-		void putRawJson(const(char)[] raw)
+		auto probe = jsonParse!(TaskEnvelopeProbe!T)(envelope);
+		static if (is(T == JSONFragment))
 		{
-			*result = raw;
-		}
-
-		// JsonParser instantiates its ordinary sink path even for raw sinks.
-		void handle(V)(V value)
-		{
-			assert(0, "Expected a raw history event");
-		}
-	}
-
-	static struct EnvelopeProbe
-	{
-		const(char)[]* event;
-
-		void handle(V)(V value)
-		{
-			static if (isProtocolMap!V)
-				value.reader(this);
-			else static if (isProtocolField!V)
+			auto event = probe.event;
+			if (event.json.length)
 			{
-				string name;
-				value.nameReader(jsonCustomDeserializer(&name));
-				if (name == "event")
-					value.valueReader(EventValue(event));
+				if (event.json[0] != '{')
+					assert(false, "Task envelope event must be an object");
+				return TaskEnvelope!T(probe.tid, probe.ts, false, event);
 			}
-			else
-				throw new Exception("Expected a history envelope object");
 		}
+		else if (!probe.event.isNull)
+			return TaskEnvelope!T(probe.tid, probe.ts, false, probe.event.get);
+		if (probe.unconfirmedUserEvent.isNull)
+			assert(false, "Task envelope has no event");
+		return TaskEnvelope!T(probe.tid, probe.ts, true);
 	}
+	catch (Exception e)
+		assert(false, "Invalid task envelope: " ~ e.msg);
+}
 
-	const(char)[] event;
-	auto parser = JsonParser!(const char)(envelope, 0);
-	parser.read(EnvelopeProbe(&event));
-	parser.skipWhitespace();
-	enforce(parser.eof, "Unexpected trailing data after a history envelope");
-	if (event is null)
-		return null;
-	auto start = event.ptr - envelope.ptr;
-	return envelope[start .. start + event.length];
+package(cydo) struct RawTaskEnvelope
+{
+	int tid;
+	long ts;
+	bool isUnconfirmed;
+	string event;
+}
+
+package(cydo) RawTaskEnvelope parseRawTaskEnvelope(C)(scope C[] envelope)
+{
+	auto view = parseTaskEnvelope!JSONFragment(envelope);
+	return RawTaskEnvelope(view.tid, view.ts, view.isUnconfirmed, view.eventValue.json);
+}
+
+/// Read an optional event from replay input, which may come from outside CyDo.
+string extractEventFromEnvelope(string envelope)
+{
+	@JSONPartial static struct Envelope { JSONFragment event; }
+	return jsonParse!Envelope(envelope).event.json;
 }
 
 unittest
@@ -2148,4 +2163,80 @@ unittest
 	assert(parseQueueOperation(enqueue, probe));
 	foreach (line; ["", `"queue-operation"`, enqueue ~ " garbage"])
 		assert(!parseQueueOperation(line, probe), line);
+}
+
+@("Task envelopes parse the top-level event before trailing fields")
+unittest
+{
+	import cydo.protocol : ProcessStderrEvent;
+
+	enum rawEvent = `{"type":"process/stderr","text":"line 1\n\"line 2\"\\tail"}`;
+	enum envelope = `{"tid":7,"unconfirmedUserEvent":{"type":"process/stderr","text":"decoy"},"event":`
+		~ rawEvent ~ `,"ts":638900000000000000}`;
+
+	auto parsed = parseTaskEnvelope!ProcessStderrEvent(envelope);
+	assert(parsed.event.type == "process/stderr");
+	assert(parsed.event.text == "line 1\n\"line 2\"\\tail");
+	assert(parsed.ts == 638900000000000000L);
+	assert(parseRawTaskEnvelope(envelope).event == rawEvent);
+}
+
+@("Typed and raw task envelopes ignore unknown fields and use the last duplicate")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import ae.utils.json : toJson;
+	import cydo.protocol : TaskEventEnvelope, UnconfirmedUserEventEnvelope;
+
+	@JSONPartial static struct Head { string type, item_id; }
+	enum stop = `{"type":"turn/stop"}`;
+	enum duplicate = `{"tid":1,"tid":7,"ts":9,"ts":123,"future":{"note":true},`
+		~ `"event":{"type":"ignored","item_id":"decoy"},"ev\u0065nt":` ~ stop ~ "}";
+
+	void check(C)(C[] input)
+	{
+		auto typed = parseTaskEnvelope!Head(input);
+		auto raw = parseRawTaskEnvelope(input);
+		assert(typed.tid == 7 && raw.tid == 7 && typed.ts == 123 && raw.ts == 123);
+		assert(!typed.isUnconfirmed && !raw.isUnconfirmed);
+		assert(typed.event.type == "turn/stop" && typed.event.item_id is null && raw.event == stop);
+	}
+	check(duplicate);
+	check(duplicate.dup);
+	check(cast(const(char)[]) duplicate.dup);
+
+	auto mutableInput = duplicate.dup;
+	auto detached = parseRawTaskEnvelope(mutableInput);
+	mutableInput[] = ' ';
+	assert(detached.event == stop);
+
+	auto canonical = toJson(TaskEventEnvelope(7, 123, JSONFragment(stop)));
+	check(canonical);
+	auto receipt = toJson(UnconfirmedUserEventEnvelope(8, JSONFragment("{}"),
+		"correlation", "browser-nonce", "native-uuid"));
+	auto typed = parseTaskEnvelope!Head(receipt);
+	auto raw = parseRawTaskEnvelope(receipt);
+	assert(typed.isUnconfirmed && raw.isUnconfirmed && typed.tid == 8 && raw.tid == 8);
+	assert(raw.event is null);
+
+	foreach (malformed; ["", "[]", `{"tid":7,"event":{"type":"turn/stop"`, canonical ~ " []"])
+	{
+		assertThrown!AssertError(parseTaskEnvelope!Head(malformed), malformed);
+		assertThrown!AssertError(parseRawTaskEnvelope(malformed), malformed);
+	}
+}
+
+@("History timestamp lookup handles unconfirmed and rejects a missing event")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	HistoryStore history;
+	history.reset(Watermark.none());
+	history.appendLive(Data(`{"tid":7,"unconfirmedUserEvent":{}}`), null);
+	assert(history.lastEventTs() == 0);
+	history.appendLive(Data(`{"tid":7,"ts":0}`), null);
+	assertThrown!AssertError(history.lastEventTs());
 }
