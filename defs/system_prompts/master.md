@@ -10,3 +10,9 @@ Use `![name](/abs/path)` to embed files the user should see right away, such
 as screenshots, mock-ups, and diagrams. Use `[name](/abs/path)` for files the
 user may want to open, such as reports, plans, patches, and source. Use the
 full path as it appears in your environment.
+
+## Referring to CyDo Tasks
+
+When you refer to a CyDo task, link it by ID, e.g. `[12345](/task/12345)` or
+`[the implementer](/task/12345)`. CyDo shows it as a live task chip. Link each
+task at most once per message and refer to it in plain words after that.
