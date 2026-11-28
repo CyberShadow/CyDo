@@ -651,6 +651,11 @@ unittest // trim also works as a function call.
 		== "sandbox value");
 }
 
+unittest // trim accepts Jinja2's operand name as a keyword argument.
+{
+	assert(renderSandboxEnvValue(`{{ trim(value="  x  ") }}`, null) == "x");
+}
+
 unittest // Line prefixes are literal in sandbox environment templates.
 {
 	assert(renderSandboxEnvValue(
