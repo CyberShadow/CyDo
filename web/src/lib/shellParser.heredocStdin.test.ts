@@ -1,7 +1,8 @@
 import { beforeAll, expect, it } from "vitest";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { loadParsedShellDocument } from "./shellParser";
-import { buildShellSourceTree } from "./shellSourceTree";
+import { buildFlowSourceTree } from "./contentFlow";
+import { shellFlowDocument } from "./shellSourceTree";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 
 beforeAll(() => {
@@ -27,11 +28,8 @@ it.each([
       word: { kind: "literal", syntax, value: "-" },
     },
   ]);
-  expect(document.embeddedInvocations).toMatchObject([
-    { kind: "heredoc", stdinArgumentIndex: args.length - 1 },
-  ]);
 
-  const tree = buildShellSourceTree(document);
+  const tree = buildFlowSourceTree(shellFlowDocument(document));
 
   const body = tree.segments.find(
     (segment) =>

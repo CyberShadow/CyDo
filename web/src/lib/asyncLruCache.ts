@@ -16,20 +16,18 @@ export class AsyncLruCache<Result> {
   load(source: string, compute: () => Promise<Result>): Promise<Result> {
     const cached = this.entries.get(source);
     if (cached !== undefined) {
-      if (cached.kind === "settled") {
-        this.entries.delete(source);
-        this.entries.set(source, cached);
-        return Promise.resolve(cached.result);
-      }
       this.entries.delete(source);
       this.entries.set(source, cached);
-      return cached.promise;
+      return cached.kind === "settled"
+        ? Promise.resolve(cached.result)
+        : cached.promise;
     }
 
     const promise = compute().then(
       (result) => {
         const entry = this.entries.get(source);
         if (entry?.kind === "pending" && entry.promise === promise) {
+          this.entries.delete(source);
           this.entries.set(source, {
             kind: "settled",
             result,
@@ -52,10 +50,9 @@ export class AsyncLruCache<Result> {
   peek(source: string): Result | undefined {
     const cached = this.entries.get(source);
     if (cached === undefined) return undefined;
-    if (cached.kind === "pending") return undefined;
     this.entries.delete(source);
     this.entries.set(source, cached);
-    return cached.result;
+    return cached.kind === "settled" ? cached.result : undefined;
   }
 
   private evictSettledEntries(): void {

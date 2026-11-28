@@ -1,5 +1,4 @@
 import {
-  buildFlowSourceTree,
   type FlowDocument,
   type StreamSink,
   type FlowSource,
@@ -7,12 +6,15 @@ import {
 import {
   assertValidParsedShellDocument,
   type ParsedShellDocument,
-  type ParsedShellEmbeddedInvocation,
   type ParsedShellHeredocRedirect,
 } from "./shellParser";
 import { fileSink, shellArgumentWords, shellFdTable } from "./shellFdTable";
-import { ownsWholeCommand } from "./shellInvocationOwnership";
-import type { SourceNode, SourceSegment } from "./sourceTree";
+import {
+  ownsWholeCommand,
+  shellInvocations,
+  type ShellInvocation,
+} from "./shellCommandModel";
+import type { SourceSegment } from "./sourceTree";
 
 type SourceEmbedSegment = Extract<SourceSegment, { kind: "embed" }>;
 
@@ -87,9 +89,9 @@ function heredocOrigin(
 
 function invocationSource(
   document: ParsedShellDocument,
-  invocation: ParsedShellEmbeddedInvocation,
+  invocation: ShellInvocation,
 ): FlowSource {
-  const { payload, interpreter, child } = invocation;
+  const { payload, interpreter } = invocation;
   const inline = invocation.kind === "inline";
   const redirect = inline
     ? null
@@ -119,7 +121,7 @@ function invocationSource(
         channel: inline ? "argv" : "stdin",
       },
     ],
-    child: child === null ? null : analyzeShellDocument(child),
+    child: null,
   };
 }
 
@@ -128,7 +130,7 @@ export function analyzeShellDocument(
 ): FlowDocument {
   const sources: FlowSource[] = [];
   const heredocInvocationIds = new Set<number>();
-  for (const invocation of document.embeddedInvocations) {
+  for (const invocation of shellInvocations(document)) {
     sources.push(invocationSource(document, invocation));
     if (invocation.kind === "heredoc")
       heredocInvocationIds.add(invocation.heredocRedirectId);
@@ -156,12 +158,6 @@ export function analyzeShellDocument(
 export function shellFlowDocument(document: ParsedShellDocument): FlowDocument {
   assertValidParsedShellDocument(document);
   return analyzeShellDocument(document);
-}
-
-export function buildShellSourceTree(
-  document: ParsedShellDocument,
-): SourceNode {
-  return buildFlowSourceTree(shellFlowDocument(document));
 }
 
 export function hasProgramStdinBlock(flow: FlowDocument): boolean {

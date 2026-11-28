@@ -122,41 +122,6 @@ export type ShellParserCorpusDescriptor = Readonly<{
   nameSpan?: ShellParserCorpusSpan;
 }> | null;
 
-export type ShellParserCorpusInvocation = Readonly<{
-  kind: "inline" | "heredoc";
-  id: number;
-  commandId: number;
-  prefix:
-    | Readonly<{ kind: "direct" }>
-    | Readonly<{
-        kind: "env";
-        assignments: readonly Readonly<{
-          argumentIndex: number;
-          name: string;
-          value: string;
-        }>[];
-      }>;
-  interpreter: Readonly<{
-    location:
-      | Readonly<{ kind: "command_name" }>
-      | Readonly<{ kind: "argument"; index: number }>;
-    basename: string;
-    language: string;
-  }>;
-  optionArgumentIndices: readonly number[];
-  payload: Readonly<{
-    text: string;
-    rawSpan: ShellParserCorpusSpan;
-    contentSpan: ShellParserCorpusSpan;
-    projection: ShellParserCorpusProjection;
-  }>;
-  flagArgumentIndex?: number;
-  payloadArgumentIndex?: number;
-  heredocRedirectId?: number;
-  stdinArgumentIndex?: number | null;
-  child?: ShellParserCorpusDocument | null;
-}>;
-
 export type ShellParserCorpusDiagnostic = Readonly<{
   kind: ParsedShellDiagnostic["kind"];
   span: ShellParserCorpusSpan;
@@ -170,7 +135,6 @@ export type ShellParserCorpusDocument = Readonly<{
   program: ShellParserCorpusUnit;
   commands: readonly ShellParserCorpusCommand[];
   redirects: readonly ShellParserCorpusRedirect[];
-  embeddedInvocations: readonly ShellParserCorpusInvocation[];
   diagnostics: readonly ShellParserCorpusDiagnostic[];
 }>;
 
@@ -451,29 +415,13 @@ const document = (
   programUnit: ShellParserCorpusUnit,
   commands: readonly ShellParserCorpusCommand[],
   redirects: readonly ShellParserCorpusRedirect[] = [],
-  embeddedInvocations: readonly ShellParserCorpusInvocation[] = [],
   diagnostics: readonly ShellParserCorpusDiagnostic[] = [],
 ): ShellParserCorpusDocument => ({
   source,
   program: programUnit,
   commands,
   redirects,
-  embeddedInvocations,
   diagnostics,
-});
-
-const direct = { kind: "direct" as const };
-
-const inlinePayload = (
-  text: string,
-  rawSpan: ShellParserCorpusSpan,
-  contentSpan: ShellParserCorpusSpan,
-  points: readonly Readonly<{ child: number; parent: number }>[],
-): ShellParserCorpusInvocation["payload"] => ({
-  text,
-  rawSpan,
-  contentSpan,
-  projection: projection(rawSpan, points, contentSpan),
 });
 
 const canonicalSource =
@@ -555,32 +503,6 @@ const canonicalDocument = document(
       "EOF",
       true,
     ),
-  ],
-  [
-    {
-      kind: "heredoc",
-      id: 0,
-      commandId: 1,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "python3",
-        language: "python",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload(
-        "print(1)",
-        span(29, 38, "print(1)\n"),
-        span(29, 37, "print(1)"),
-        [
-          { child: 0, parent: 0 },
-          { child: 8, parent: 8 },
-        ],
-      ),
-      heredocRedirectId: 0,
-      stdinArgumentIndex: 0,
-      child: null,
-    },
   ],
 );
 
@@ -817,7 +739,6 @@ const heredocArgsDocument = document(
       ],
     ),
   ],
-  [],
   [
     {
       kind: "unsupported_heredoc_header",
@@ -869,7 +790,6 @@ const heredocRightDocument = document(
       operator("and", "&&", 10, 12),
     ),
   ],
-  [],
   [
     {
       kind: "unsupported_heredoc_header",
@@ -913,7 +833,6 @@ const controlsDocument = document(
     command(3, 22, 23, "b", literal(22, 23, "b", "b")),
   ],
   [],
-  [],
   [
     { kind: "unsupported_control", span: span(7, 9, "||"), operator: "||" },
     { kind: "unsupported_control", span: span(19, 21, "|&"), operator: "|&" },
@@ -944,32 +863,6 @@ const pythonInlineDocument = document(
     ]),
   ],
   [],
-  [
-    {
-      kind: "inline",
-      id: 0,
-      commandId: 0,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "python3",
-        language: "python",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload(
-        "print(☃)",
-        span(11, 21, "'print(☃)'"),
-        span(12, 20, "print(☃)"),
-        [
-          { child: 0, parent: 0 },
-          { child: 8, parent: 8 },
-        ],
-      ),
-      flagArgumentIndex: 0,
-      payloadArgumentIndex: 1,
-      child: null,
-    },
-  ],
 );
 
 const nestedGrandchild: ShellParserCorpusDocument = document(
@@ -1005,32 +898,6 @@ const nestedChild: ShellParserCorpusDocument = document(
     ]),
   ],
   [],
-  [
-    {
-      kind: "inline",
-      id: 0,
-      commandId: 0,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "bash",
-        language: "bash",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload(
-        "echo hi",
-        span(8, 17, '"echo hi"'),
-        span(9, 16, "echo hi"),
-        [
-          { child: 0, parent: 0 },
-          { child: 7, parent: 7 },
-        ],
-      ),
-      flagArgumentIndex: 0,
-      payloadArgumentIndex: 1,
-      child: nestedGrandchild,
-    },
-  ],
 );
 
 const nestedSource = "bash -c 'bash -c \"echo hi\"'";
@@ -1057,32 +924,6 @@ const nestedDocument = document(
     ]),
   ],
   [],
-  [
-    {
-      kind: "inline",
-      id: 0,
-      commandId: 0,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "bash",
-        language: "bash",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload(
-        'bash -c "echo hi"',
-        span(8, 27, "'bash -c \"echo hi\"'"),
-        span(9, 26, 'bash -c "echo hi"'),
-        [
-          { child: 0, parent: 0 },
-          { child: 17, parent: 17 },
-        ],
-      ),
-      flagArgumentIndex: 0,
-      payloadArgumentIndex: 1,
-      child: nestedChild,
-    },
-  ],
 );
 
 const emptyWrapperSource = 'zsh -lc ""';
@@ -1106,26 +947,6 @@ const emptyWrapperDocument = document(
     ]),
   ],
   [],
-  [
-    {
-      kind: "inline",
-      id: 0,
-      commandId: 0,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "zsh",
-        language: "bash",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload("", span(8, 10, '""'), span(9, 9, ""), [
-        { child: 0, parent: 0 },
-      ]),
-      flagArgumentIndex: 0,
-      payloadArgumentIndex: 1,
-      child: document("", program("", []), []),
-    },
-  ],
 );
 
 const concatenationSource = "echo a'b'\"c\"d";
@@ -1204,30 +1025,6 @@ const envLiteralDocument = document(
       false,
     ),
   ],
-  [
-    {
-      kind: "heredoc",
-      id: 0,
-      commandId: 0,
-      prefix: {
-        kind: "env",
-        assignments: [{ argumentIndex: 0, name: "FOO", value: "1" }],
-      },
-      interpreter: {
-        location: { kind: "argument", index: 1 },
-        basename: "python3",
-        language: "python",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload("x", span(26, 28, "x\n"), span(26, 27, "x"), [
-        { child: 0, parent: 0 },
-        { child: 1, parent: 1 },
-      ]),
-      heredocRedirectId: 0,
-      stdinArgumentIndex: 2,
-      child: null,
-    },
-  ],
 );
 
 const envOptionSource = "env -i python3 - <<EOF\nx\nEOF";
@@ -1252,6 +1049,7 @@ const envOptionDocument = document(
       [
         argument(literal(4, 6, "-i", "-i")),
         argument(literal(7, 14, "python3", "python3")),
+        argument(literal(15, 16, "-", "-", "synthetic"), true),
       ],
       [0],
     ),
@@ -1286,8 +1084,6 @@ const envOptionDocument = document(
       false,
     ),
   ],
-  [],
-  [{ kind: "unsupported_env", span: span(4, 6, "-i"), issue: "option" }],
 );
 
 const envDynamicSource = 'env FOO="$x" python3 - <<EOF\nx\nEOF';
@@ -1316,6 +1112,7 @@ const envDynamicDocument = document(
           ]),
         ),
         argument(literal(13, 20, "python3", "python3")),
+        argument(literal(21, 22, "-", "-", "synthetic"), true),
       ],
       [0],
     ),
@@ -1349,14 +1146,6 @@ const envDynamicDocument = document(
       "EOF",
       false,
     ),
-  ],
-  [],
-  [
-    {
-      kind: "unsupported_env",
-      span: span(4, 12, 'FOO="$x"'),
-      issue: "dynamic_assignment",
-    },
   ],
 );
 
@@ -1407,14 +1196,6 @@ const envMissingDocument = document(
       false,
     ),
   ],
-  [],
-  [
-    {
-      kind: "unsupported_env",
-      span: span(0, 9, "env FOO=1"),
-      issue: "missing_interpreter",
-    },
-  ],
 );
 
 const envUnknownSource = "env FOO=1 mystic - <<EOF\nx\nEOF";
@@ -1439,6 +1220,7 @@ const envUnknownDocument = document(
       [
         argument(literal(4, 9, "FOO=1", "FOO=1")),
         argument(literal(10, 16, "mystic", "mystic")),
+        argument(literal(17, 18, "-", "-", "synthetic"), true),
       ],
       [0],
     ),
@@ -1472,14 +1254,6 @@ const envUnknownDocument = document(
       "EOF",
       false,
     ),
-  ],
-  [],
-  [
-    {
-      kind: "unsupported_env",
-      span: span(10, 16, "mystic"),
-      issue: "unknown_interpreter",
-    },
   ],
 );
 
@@ -1529,27 +1303,6 @@ const dashPositiveDocument = document(
       "EOF",
       false,
     ),
-  ],
-  [
-    {
-      kind: "heredoc",
-      id: 0,
-      commandId: 0,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "python3",
-        language: "python",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload("x", span(18, 20, "x\n"), span(18, 19, "x"), [
-        { child: 0, parent: 0 },
-        { child: 1, parent: 1 },
-      ]),
-      heredocRedirectId: 0,
-      stdinArgumentIndex: 0,
-      child: null,
-    },
   ],
 );
 
@@ -1616,27 +1369,6 @@ const dashRedirectDocument = document(
       "EOF",
       false,
     ),
-  ],
-  [
-    {
-      kind: "heredoc",
-      id: 0,
-      commandId: 0,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "python3",
-        language: "python",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload("x", span(20, 22, "x\n"), span(20, 21, "x"), [
-        { child: 0, parent: 0 },
-        { child: 1, parent: 1 },
-      ]),
-      heredocRedirectId: 1,
-      stdinArgumentIndex: null,
-      child: null,
-    },
   ],
 );
 
@@ -1727,32 +1459,6 @@ const bodyOpacityDocument = document(
       false,
     ),
   ],
-  [
-    {
-      kind: "inline",
-      id: 0,
-      commandId: 1,
-      prefix: direct,
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: "python3",
-        language: "python",
-      },
-      optionArgumentIndices: [],
-      payload: inlinePayload(
-        "print(☃)",
-        span(37, 47, "'print(☃)'"),
-        span(38, 46, "print(☃)"),
-        [
-          { child: 0, parent: 0 },
-          { child: 8, parent: 8 },
-        ],
-      ),
-      flagArgumentIndex: 0,
-      payloadArgumentIndex: 1,
-      child: null,
-    },
-  ],
 );
 
 const dynamicWrapperSource = 'bash -c "echo $HOME"';
@@ -1770,15 +1476,9 @@ const dynamicWrapperDocument = document(
     ]),
   ],
   [],
-  [],
-  [
-    {
-      kind: "unsupported_wrapper",
-      span: span(8, 20, '"echo $HOME"'),
-      issue: "dynamic_payload",
-    },
-  ],
 );
+
+export const nestedShellParserDocuments = [nestedChild, nestedGrandchild];
 
 export const shellParserCorpus: readonly ShellParserCorpusCase[] = [
   {

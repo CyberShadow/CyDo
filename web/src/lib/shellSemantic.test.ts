@@ -14,8 +14,13 @@ import type {
   ReadRange,
   RowsSegment,
 } from "./shellOutput";
-import { analyzeShellDocument, buildShellSourceTree } from "./shellSourceTree";
-import { isFileWriteFlow, resolveFlowLanguage } from "./contentFlow";
+import { analyzeShellDocument } from "./shellSourceTree";
+import { analyzeEmbedded } from "./embeddedFlow";
+import {
+  buildFlowSourceTree,
+  isFileWriteFlow,
+  resolveFlowLanguage,
+} from "./contentFlow";
 import type { ShellSemantic } from "./shellSemantic";
 
 const unsupportedScript = (
@@ -100,10 +105,9 @@ beforeAll(() => {
 });
 
 async function buildLoadedShellSourceTree(source: string) {
-  const parsed = await loadParsedShellDocument(source);
-  expect(parsed.ok, source).toBe(true);
-  if (!parsed.ok) throw new Error(`shell parser rejected: ${parsed.reason}`);
-  return buildShellSourceTree(parsed.document);
+  const flow = await analyzeEmbedded("bash", source);
+  assert(flow, source);
+  return buildFlowSourceTree(flow);
 }
 
 it("returns an unsupported command result for a 4,000-command && chain", async () => {
@@ -1673,7 +1677,9 @@ describe("heredoc writes", () => {
     });
     const parsed = await loadParsedShellDocument(command);
     assert(parsed.ok);
-    expect(buildShellSourceTree(parsed.document)).toMatchObject({
+    expect(
+      buildFlowSourceTree(analyzeShellDocument(parsed.document)),
+    ).toMatchObject({
       text: command,
       segments: [
         { kind: "text" },
@@ -1869,7 +1875,7 @@ describe("plain-context heredoc flow", () => {
       );
       assert(source);
 
-      const tree = buildShellSourceTree(parsed.document);
+      const tree = buildFlowSourceTree(analyzeShellDocument(parsed.document));
       const embed = tree.segments.find(
         (segment) =>
           segment.kind === "embed" &&
@@ -2630,7 +2636,7 @@ describe("source tree parsing and invariants", () => {
     );
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    const tree = buildShellSourceTree(parsed.document);
+    const tree = buildFlowSourceTree(analyzeShellDocument(parsed.document));
     expect(tree.segments).toEqual([
       { kind: "text", span: { start: 0, end: tree.text.length } },
     ]);
@@ -3779,7 +3785,7 @@ describe("Unit 2 public shell semantic contracts", () => {
       await expect(parseShellSemantic(command)).resolves.toEqual({
         ok: false,
         code: "unsupported_command",
-        reason: "unsupported shell wrapper structure",
+        reason: "shell wrapper payload failed to parse",
       });
     },
   );
@@ -3945,33 +3951,6 @@ describe("Unit 2 public shell semantic contracts", () => {
     assert(result.ok);
     assert(result.value.kind === "write");
     expect(segmentsOf(result.value)).toBeUndefined();
-  });
-
-  it("fails fast on a corrupted direct Python invocation command ID", async () => {
-    const command = "python3 -c 'print(1)'";
-    const loaded = await loadParsedShellDocument(command);
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
-    const invocation = loaded.document.embeddedInvocations[0];
-    expect(invocation?.kind).toBe("inline");
-    if (!invocation || invocation.kind !== "inline") return;
-
-    const load = vi
-      .spyOn(shellParser, "loadParsedShellDocument")
-      .mockResolvedValue({
-        ok: true,
-        document: {
-          ...loaded.document,
-          embeddedInvocations: [{ ...invocation, commandId: 99 }],
-        },
-      });
-    try {
-      await expect(parseShellSemantic(command)).rejects.toThrow(
-        "parsed shell document invariant: command id",
-      );
-    } finally {
-      load.mockRestore();
-    }
   });
 
   it("fails fast when a loader shortens the sole command unit", async () => {
@@ -4152,150 +4131,6 @@ describe("Unit 2 public shell semantic contracts", () => {
     } finally {
       load.mockRestore();
     }
-  });
-
-  it("fails fast before inline semantic fallback on invalid invocation metadata", async () => {
-    const command = "python3 -c 'print(3)' >/tmp/out3";
-    const loaded = await loadParsedShellDocument(command);
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
-    const invocation = loaded.document.embeddedInvocations[0];
-    expect(invocation?.kind).toBe("inline");
-    if (invocation?.kind !== "inline") return;
-    const load = vi
-      .spyOn(shellParser, "loadParsedShellDocument")
-      .mockResolvedValue({
-        ok: true,
-        document: {
-          ...loaded.document,
-          embeddedInvocations: [{ ...invocation, flagArgumentIndex: 99 }],
-        },
-      });
-    try {
-      await expect(parseShellSemantic(command)).rejects.toThrow(
-        "parsed shell document invariant: inline argument indices",
-      );
-    } finally {
-      load.mockRestore();
-    }
-  });
-
-  it("validates parser provenance before semantic policy selects an invocation", async () => {
-    const expectInvariant = async (
-      command: string,
-      document: ParsedShellDocument,
-    ): Promise<void> => {
-      const load = vi
-        .spyOn(shellParser, "loadParsedShellDocument")
-        .mockResolvedValue({ ok: true, document });
-      try {
-        await expect(parseShellSemantic(command)).rejects.toThrow(
-          "parsed shell document invariant:",
-        );
-      } finally {
-        load.mockRestore();
-      }
-    };
-
-    const inlineCommand = "python3 -c 'print(3)' >/tmp/out3";
-    const inline = await loadParsedShellDocument(inlineCommand);
-    expect(inline.ok).toBe(true);
-    if (!inline.ok) return;
-    const inlineInvocation = inline.document.embeddedInvocations[0];
-    const inlineRedirect = inline.document.redirects[0];
-    expect(inlineInvocation?.kind).toBe("inline");
-    if (inlineInvocation?.kind !== "inline" || inlineRedirect === undefined)
-      return;
-    await expectInvariant(inlineCommand, {
-      ...inline.document,
-      redirects: [{ ...inlineRedirect, id: 99 }],
-    });
-    await expectInvariant(inlineCommand, {
-      ...inline.document,
-      embeddedInvocations: [
-        {
-          ...inlineInvocation,
-          payload: {
-            ...inlineInvocation.payload,
-            projection: {
-              ...inlineInvocation.payload.projection,
-              span: {
-                ...inlineInvocation.payload.projection.span,
-                end: inlineInvocation.payload.projection.span.end - 1,
-              },
-            },
-          },
-        },
-      ],
-    });
-    await expectInvariant(inlineCommand, {
-      ...inline.document,
-      embeddedInvocations: [{ ...inlineInvocation, child: inline.document }],
-    });
-
-    const envCommand = "env FOO=bar python3 -c 'print(3)'";
-    const env = await loadParsedShellDocument(envCommand);
-    expect(env.ok).toBe(true);
-    if (!env.ok) return;
-    const envInvocation = env.document.embeddedInvocations[0];
-    expect(envInvocation?.prefix.kind).toBe("env");
-    if (envInvocation?.prefix.kind !== "env") return;
-    const assignment = envInvocation.prefix.assignments[0];
-    if (assignment === undefined) return;
-    await expectInvariant(envCommand, {
-      ...env.document,
-      embeddedInvocations: [
-        {
-          ...envInvocation,
-          prefix: {
-            ...envInvocation.prefix,
-            assignments: [{ ...assignment, value: "different" }],
-          },
-        },
-      ],
-    });
-
-    const heredocCommand = "python3 -u - <<EOF\nprint(3)\nEOF";
-    const heredoc = await loadParsedShellDocument(heredocCommand);
-    expect(heredoc.ok).toBe(true);
-    if (!heredoc.ok) return;
-    const heredocInvocation = heredoc.document.embeddedInvocations[0];
-    const heredocRedirect = heredoc.document.redirects.find(
-      (redirect) => redirect.kind === "heredoc",
-    );
-    expect(heredocInvocation?.kind).toBe("heredoc");
-    if (heredocInvocation?.kind !== "heredoc" || heredocRedirect === undefined)
-      return;
-    await expectInvariant(heredocCommand, {
-      ...heredoc.document,
-      embeddedInvocations: [{ ...heredocInvocation, stdinArgumentIndex: 0 }],
-    });
-    await expectInvariant(heredocCommand, {
-      ...heredoc.document,
-      redirects: heredoc.document.redirects.map((redirect) =>
-        redirect.id === heredocRedirect.id
-          ? {
-              ...heredocRedirect,
-              rawBodySpan: {
-                ...heredocRedirect.rawBodySpan,
-                end: heredocRedirect.rawBodySpan.end - 1,
-              },
-            }
-          : redirect,
-      ),
-    });
-
-    const bashCommand = "bash -c 'cat README.md'";
-    const bash = await loadParsedShellDocument(bashCommand);
-    expect(bash.ok).toBe(true);
-    if (!bash.ok) return;
-    const bashInvocation = bash.document.embeddedInvocations[0];
-    if (bashInvocation?.kind !== "inline" || bashInvocation.child === null)
-      return;
-    await expectInvariant(bashCommand, {
-      ...bash.document,
-      embeddedInvocations: [{ ...bashInvocation, child: inline.document }],
-    });
   });
 
   it("fails fast for command, member, and descriptor provenance before semantic policy", async () => {
@@ -4644,11 +4479,11 @@ describe("Unit 2 public shell semantic contracts", () => {
     });
   });
 
-  it("preserves a genuine nested Bash child parse diagnostic", async () => {
+  it("rejects an unterminated quote inside a Bash wrapper", async () => {
     await expect(parseShellSemantic('bash -c "cat \'"')).resolves.toEqual({
       ok: false,
       code: "unsupported_command",
-      reason: "unsupported shell wrapper structure",
+      reason: "shell wrapper payload failed to parse",
     });
   });
 
@@ -4715,5 +4550,31 @@ describe("Unit 2 public shell semantic contracts", () => {
         code: "invalid_heredoc",
       });
     }
+  });
+});
+
+it("classifies a recovered tee dash as a file write", async () => {
+  const command = "tee - <<EOF >/dev/null\nprint(7)\nEOF";
+  const parsed = await loadParsedShellDocument(command);
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed));
+  expect(
+    analyzeShellDocument(parsed.document).sources[0]?.sinks,
+  ).toContainEqual({
+    kind: "file",
+    path: "-",
+    mode: "overwrite",
+  });
+  expect(await parseShellSemantic(command)).toMatchObject({
+    ok: true,
+    value: { kind: "write" },
+  });
+});
+
+it("rejects a Bash wrapper with an overflowing descriptor operand", async () => {
+  expect(
+    await parseShellSemantic("bash -c 'cat f.md' 2147483648>out"),
+  ).toMatchObject({
+    ok: false,
+    code: "unsupported_command",
   });
 });

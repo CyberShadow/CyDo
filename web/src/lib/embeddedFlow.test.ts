@@ -251,14 +251,6 @@ it("keeps Bash analysis when a nested Bash payload cannot parse", async () => {
     ],
   });
   expect(getCachedEmbeddedAnalysis("bash", source)).toEqual(analysis);
-  await expect(
-    shellParser.loadParsedShellDocument(source),
-  ).resolves.toMatchObject({
-    ok: true,
-    document: {
-      diagnostics: [{ kind: "child_parse_failed", reason: "invalid_heredoc" }],
-    },
-  });
 });
 
 it("starts loading the Bash parse before returning", async () => {
@@ -271,4 +263,55 @@ it("starts loading the Bash parse before returning", async () => {
   } finally {
     load.mockRestore();
   }
+});
+
+it("peeks a complete Bash parent after its child's parsed document is evicted", async () => {
+  const child = "ruby -e 'puts 8675309'";
+  const parent = `bash -c "${child}"`;
+  const analysis = await analyzeEmbedded("bash", parent);
+  expect(analysis?.sources[0]?.child?.sources[0]?.value.text).toBe(
+    "puts 8675309",
+  );
+
+  for (let index = 0; index < 8; index++) {
+    await shellParser.loadParsedShellDocument(parent);
+    await shellParser.loadParsedShellDocument(`echo ast_cache_probe_${index}`);
+  }
+  expect(shellParser.getCachedParsedShellDocument(parent)?.ok).toBe(true);
+  expect(shellParser.getCachedParsedShellDocument(child)).toBeUndefined();
+  expect(getCachedEmbeddedAnalysis("bash", parent)).toEqual(analysis);
+});
+
+it("evicts the least recently analyzed Bash flow after eight entries", async () => {
+  const oldest = "echo flow-cache-oldest";
+  const recent = "echo flow-cache-recent";
+  const fillers = Array.from(
+    { length: 6 },
+    (_, index) => `echo flow-cache-fill-${index}`,
+  );
+  for (const source of [recent, oldest, ...fillers]) {
+    await analyzeEmbedded("bash", source);
+  }
+  await analyzeEmbedded("bash", recent);
+  const overflow = "echo flow-cache-overflow";
+  await analyzeEmbedded("bash", overflow);
+
+  expect(getCachedEmbeddedAnalysis("bash", oldest)).toBeUndefined();
+  for (const source of [recent, ...fillers, overflow]) {
+    expect(getCachedEmbeddedAnalysis("bash", source)?.text).toBe(source);
+  }
+});
+
+it("peeks a newly settled Bash parent after its nested payloads fill the cache", async () => {
+  const bodies = Array.from({ length: 13 }, (_, index) => `puts ${index}`);
+  const parent = bodies
+    .map((body) => "bash -c " + JSON.stringify(`bash -c 'ruby -e "${body}"'`))
+    .join("; ");
+  const flow = await analyzeEmbedded("bash", parent);
+  expect(
+    flow?.sources.map(
+      (source) => source.child?.sources[0]?.child?.sources[0]?.value.text,
+    ),
+  ).toEqual(bodies);
+  expect(getCachedEmbeddedAnalysis("bash", parent)).toBe(flow);
 });

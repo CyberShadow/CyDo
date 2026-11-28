@@ -1,9 +1,10 @@
+import { loadParsedShellDocument } from "./shellParser";
 import { beforeAll, describe, it, expect } from "vitest";
 import type { SourceNode, SourceSegment } from "./sourceTree";
-import { loadParsedShellDocument } from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
-import { buildShellSourceTree } from "./shellSourceTree";
+import { analyzeEmbedded } from "./embeddedFlow";
+import { buildFlowSourceTree } from "./contentFlow";
 import {
   buildSourceRenderPieces,
   type SourceRenderPiece,
@@ -45,10 +46,9 @@ beforeAll(() => {
 });
 
 async function buildLoadedShellSourceTree(source: string) {
-  const parsed = await loadParsedShellDocument(source);
-  expect(parsed.ok, source).toBe(true);
-  if (!parsed.ok) throw new Error(`shell parser rejected: ${parsed.reason}`);
-  return buildShellSourceTree(parsed.document);
+  const flow = await analyzeEmbedded("bash", source);
+  if (!flow) throw new Error(source);
+  return buildFlowSourceTree(flow);
 }
 
 describe("source tree render plan", () => {

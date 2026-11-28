@@ -57,8 +57,8 @@ describe("AsyncLruCache", () => {
     resolve("pending result");
     await pending;
 
-    expect(cache.peek("pending")).toBeUndefined();
-    expect(cache.peek("settled")).toBe("settled result");
+    expect(cache.peek("pending")).toBe("pending result");
+    expect(cache.peek("settled")).toBeUndefined();
   });
 
   it("retries a computation after rejection", async () => {

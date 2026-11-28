@@ -74,7 +74,6 @@ function successfulParse(source: string): ParseResult {
       },
       commands: [],
       redirects: [],
-      embeddedInvocations: [],
       diagnostics: [],
     },
   };
@@ -1607,19 +1606,24 @@ describe("ToolCall asynchronous shell source tree", () => {
         ).toEqual(expectedPieces);
       };
 
-      await act(async () => {
+      await act(() => {
         mountedShellInput(root, command);
-        await loadParsedShellDocument(command);
+      });
+      await actPoll({
+        description: "structured shell source",
+        ready: () =>
+          root.querySelector('[data-testid="source-tree-input"]') !== null,
       });
       expectSourceTree();
-      expect(load).toHaveBeenCalledExactlyOnceWith(command);
+      expect(load).toHaveBeenCalledWith(command);
+      const initialLoads = load.mock.calls.length;
 
       await act(() => {
         roots.render(null, root);
         mountedShellInput(root, command);
         expectSourceTree();
       });
-      expect(load).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(initialLoads);
     },
   );
 });

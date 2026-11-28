@@ -14,11 +14,14 @@ import {
   loadParsedShellDocument,
   type ParsedShellCommand,
   type ParsedShellDocument,
-  type ParsedShellEmbeddedInvocation,
   type ParsedShellRedirect,
   type ParsedShellUnit,
 } from "./shellParser";
-import { ownsWholeCommand } from "./shellInvocationOwnership";
+import {
+  ownsWholeCommand,
+  shellInvocations,
+  type ShellInvocation,
+} from "./shellCommandModel";
 import { redirectEffect, shellArgumentWords } from "./shellFdTable";
 import { isFileWriteFlow } from "./contentFlow";
 import { analyzeShellDocument } from "./shellSourceTree";
@@ -1419,7 +1422,7 @@ function parseCdArgs(command: SimpleCommand): ParseResult<string> {
 
 function oneEligibleInvocation(
   document: ParsedShellDocument,
-): Extract<ParsedShellEmbeddedInvocation, { kind: "inline" }> | null {
+): Extract<ShellInvocation, { kind: "inline" }> | null {
   if (document.program.children.length !== 1) return null;
   const soleCommand = directCommandId(document.program.children[0]!);
   if (
@@ -1428,13 +1431,10 @@ function oneEligibleInvocation(
   )
     return null;
   return (
-    document.embeddedInvocations.find(
+    shellInvocations(document).find(
       (
         invocation,
-      ): invocation is Extract<
-        ParsedShellEmbeddedInvocation,
-        { kind: "inline" }
-      > =>
+      ): invocation is Extract<ShellInvocation, { kind: "inline" }> =>
         invocation.kind === "inline" &&
         invocation.interpreter.language === "bash" &&
         invocation.commandId === soleCommand,
@@ -1722,11 +1722,11 @@ function classifyHeredocWrite(
   };
 }
 
-function classifyInlineInvocation(
+async function classifyInlineInvocation(
   document: ParsedShellDocument,
-  invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "inline" }>,
+  invocation: Extract<ShellInvocation, { kind: "inline" }>,
   originalCommand: string,
-): ShellSemanticResult {
+): Promise<ShellSemanticResult> {
   const command = commandForId(document, invocation.commandId);
   const wrapperRejection = rejectRedirectEffect({
     name:
@@ -1735,8 +1735,14 @@ function classifyInlineInvocation(
         : invocation.interpreter.basename,
     redirects: command.redirectIds.map((id) => redirectForId(document, id)),
   });
+  const child = await loadParsedShellDocument(invocation.payload.text);
+  if (!child.ok)
+    return reject(
+      "unsupported_command",
+      "shell wrapper payload failed to parse",
+    );
   return classifyNormalizedDocument(
-    invocation.child!,
+    child.document,
     originalCommand,
     false,
     wrapperRejection,
@@ -1774,12 +1780,12 @@ function classifyNormalizedAST(
   );
 }
 
-function classifyNormalizedDocument(
+async function classifyNormalizedDocument(
   document: ParsedShellDocument,
   originalCommand: string,
   allowWholeCommand: boolean,
   wrapperRejection: ReturnType<typeof rejectRedirectEffect> = null,
-): ShellSemanticResult {
+): Promise<ShellSemanticResult> {
   assertValidParsedShellDocument(document);
   const invocation = allowWholeCommand ? oneEligibleInvocation(document) : null;
   if (invocation !== null) {
@@ -1880,7 +1886,11 @@ export async function parseShellSemantic(
       );
     return reject("unsafe_shell_syntax", "shell parser initialization failed");
   }
-  const result = classifyNormalizedDocument(parsed.document, command, true);
+  const result = await classifyNormalizedDocument(
+    parsed.document,
+    command,
+    true,
+  );
   if (result.ok && result.value.output) {
     const view = shellOutputView(result.value.output);
     if (!view.ok) return reject("unsupported_command", view.reason);

@@ -666,11 +666,12 @@ it("keeps spaced continuation arguments structured", (context) =>
         await act(async () => {
           await result;
         });
+        await poll({
+          description: "structured shell source",
+          ready: () => root.querySelector(treeSelector) !== null,
+        });
         await poll(coloredPre(root, "pre.write-content"));
         expectHighlightedPre(root, "pre.write-content");
-        expect(
-          root.querySelector('[data-testid="source-tree-input"]'),
-        ).not.toBe(null);
         expect(root.querySelector('[data-testid^="semantic-shell-"]')).toBe(
           null,
         );
@@ -1139,15 +1140,18 @@ it.for([
 ] as const)(
   "renders plain shell source when the wrapper expands %s",
   ([, expansion], context) =>
-    run(context, async ({ root }) => {
+    run(context, async ({ root, poll }) => {
       const command = wrappedHeredoc(
         " && ",
         markdownTee,
         `${markdownBody}\n${expansion}`,
       );
-      await act(async () => {
+      await act(() => {
         render(toolInput(command, "dark"), root);
-        await parser.loadParsedShellDocument(command);
+      });
+      await poll({
+        description: "structured shell source",
+        ready: () => root.querySelector(treeSelector) !== null,
       });
       expect(root.querySelector(".source-tree-rich-block")).toBeNull();
       expect(
@@ -1158,12 +1162,15 @@ it.for([
 );
 
 it("keeps a rich sibling when a nested Bash payload fails to parse", (context) =>
-  run(context, async ({ root }) => {
+  run(context, async ({ root, poll }) => {
     const command = `bash -c 'echo "unterminated'; cat > g.md <<'EOF'\n# Sibling\nEOF`;
     const heading = `${treeSelector} .source-tree-rich-block h1`;
-    await act(async () => {
+    await act(() => {
       render(toolInput(command, "dark"), root);
-      await parser.loadParsedShellDocument(command);
+    });
+    await poll({
+      description: "rendered sibling heading",
+      ready: () => root.querySelector(heading) !== null,
     });
     expect(root.querySelector(heading)?.textContent).toBe("Sibling");
     expect(

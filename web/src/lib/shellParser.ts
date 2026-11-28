@@ -29,6 +29,8 @@ type ParsedShellNonLiteralReason =
   | "unsupported_node"
   | "invalid_quoting";
 
+type ParsedShellPayloadQuoteKind = "single" | "double" | "projected";
+
 type ParsedShellWord =
   | Readonly<{
       kind: "literal";
@@ -36,6 +38,7 @@ type ParsedShellWord =
       rawSpan: ParsedShellSpan;
       value: string;
       projection: ParsedShellProjection;
+      quoteKind: ParsedShellPayloadQuoteKind | null;
     }>
   | Readonly<{
       kind: "nonliteral";
@@ -64,10 +67,9 @@ type ParsedShellAssignment = Readonly<{
 }>;
 
 export type ParsedShellCommandId = number;
-type ParsedShellRedirectId = number;
-type ParsedShellInvocationId = number;
+export type ParsedShellRedirectId = number;
 
-type ParsedShellOperator = Readonly<{
+export type ParsedShellOperator = Readonly<{
   kind: "and" | "or" | "pipe" | "pipe_stderr";
   text: "&&" | "||" | "|" | "|&";
   span: ParsedShellSpan;
@@ -216,61 +218,6 @@ export type ParsedShellUnit =
       reason: "unsupported_construct" | "control_body";
     }>;
 
-type ParsedShellEnvironmentAssignment = Readonly<{
-  argumentIndex: number;
-  name: string;
-  value: string;
-}>;
-
-type ParsedShellInvocationPrefix =
-  | Readonly<{ kind: "direct" }>
-  | Readonly<{
-      kind: "env";
-      assignments: readonly ParsedShellEnvironmentAssignment[];
-    }>;
-
-type ParsedShellInterpreter = Readonly<{
-  location:
-    | Readonly<{ kind: "command_name" }>
-    | Readonly<{ kind: "argument"; index: number }>;
-  basename: string;
-  language: string;
-}>;
-
-type ParsedShellPayloadQuoteKind = "single" | "double" | "projected";
-
-type ParsedShellPayload = Readonly<{
-  text: string;
-  rawSpan: ParsedShellSpan;
-  contentSpan: ParsedShellSpan;
-  projection: ParsedShellProjection;
-  quoteKind: ParsedShellPayloadQuoteKind | null;
-}>;
-
-type ParsedShellInvocationBase = Readonly<{
-  id: ParsedShellInvocationId;
-  commandId: ParsedShellCommandId;
-  prefix: ParsedShellInvocationPrefix;
-  interpreter: ParsedShellInterpreter;
-  optionArgumentIndices: readonly number[];
-  payload: ParsedShellPayload;
-  child: ParsedShellDocument | null;
-}>;
-
-export type ParsedShellEmbeddedInvocation =
-  | (ParsedShellInvocationBase &
-      Readonly<{
-        kind: "inline";
-        flagArgumentIndex: number;
-        payloadArgumentIndex: number;
-      }>)
-  | (ParsedShellInvocationBase &
-      Readonly<{
-        kind: "heredoc";
-        heredocRedirectId: ParsedShellRedirectId;
-        stdinArgumentIndex: number | null;
-      }>);
-
 type ParsedShellDiagnostic =
   | Readonly<{
       kind: "unsupported_control";
@@ -283,33 +230,9 @@ type ParsedShellDiagnostic =
       nodeType: string;
     }>
   | Readonly<{
-      kind: "unsupported_env";
-      span: ParsedShellSpan;
-      issue:
-        | "option"
-        | "dynamic_assignment"
-        | "missing_interpreter"
-        | "unknown_interpreter";
-    }>
-  | Readonly<{
-      kind: "unsupported_wrapper";
-      span: ParsedShellSpan;
-      issue:
-        | "wrong_flag"
-        | "missing_payload"
-        | "dynamic_payload"
-        | "extra_argument"
-        | "unsupported_stdin_arguments";
-    }>
-  | Readonly<{
       kind: "unsupported_heredoc_header";
       span: ParsedShellSpan;
       issue: "arguments" | "right" | "pipe_stderr";
-    }>
-  | Readonly<{
-      kind: "child_parse_failed";
-      span: ParsedShellSpan;
-      reason: "unsafe_shell_syntax" | "invalid_heredoc";
     }>;
 
 export type ParsedShellDocument = Readonly<{
@@ -317,7 +240,6 @@ export type ParsedShellDocument = Readonly<{
   program: Extract<ParsedShellUnit, { kind: "program" }>;
   commands: readonly ParsedShellCommand[];
   redirects: readonly ParsedShellRedirect[];
-  embeddedInvocations: readonly ParsedShellEmbeddedInvocation[];
   diagnostics: readonly ParsedShellDiagnostic[];
 }>;
 
@@ -363,24 +285,6 @@ export function getCachedParsedShellDocument(
   requireTreeSitterAssets();
   return parsedDocumentCache.peek(source);
 }
-
-const INTERPRETERS: Readonly<
-  Record<string, Readonly<{ flags: readonly string[]; language: string }>>
-> = {
-  sh: { flags: ["-c", "-lc", "-cl"], language: "bash" },
-  bash: { flags: ["-c", "-lc", "-cl"], language: "bash" },
-  zsh: { flags: ["-c", "-lc", "-cl"], language: "bash" },
-  python: { flags: ["-c"], language: "python" },
-  python3: { flags: ["-c"], language: "python" },
-  node: { flags: ["-e"], language: "javascript" },
-  nodejs: { flags: ["-e"], language: "javascript" },
-  ruby: { flags: ["-e"], language: "ruby" },
-  perl: { flags: ["-e"], language: "perl" },
-  lua: { flags: ["-e"], language: "lua" },
-  php: { flags: ["-r"], language: "php" },
-  Rscript: { flags: ["-e"], language: "r" },
-  R: { flags: ["-e"], language: "r" },
-};
 
 const parsedDocumentCache = new AsyncLruCache<ParseResult>(8);
 let initializationPromise: Promise<void> | undefined;
@@ -443,9 +347,7 @@ function assertProjection(
     throw new Error("shell projection exceeds source span");
 }
 
-type LiteralWord = Extract<ParsedShellWord, { kind: "literal" }> & {
-  quoteKind: ParsedShellPayloadQuoteKind | null;
-};
+type LiteralWord = Extract<ParsedShellWord, { kind: "literal" }>;
 
 type WordDecode =
   | LiteralWord
@@ -1325,7 +1227,6 @@ type NormalizationState = {
   redirects: RedirectTemp[];
   redirectByNativeId: Map<number, RedirectTemp>;
   diagnostics: ParsedShellDiagnostic[];
-  suppressedSpans: ParsedShellSpan[];
 };
 
 function normalizedCommandSpan(
@@ -1459,37 +1360,6 @@ function redirectOperator(node: Node): Node {
   const operator = node.children.find((child) => !child.isNamed);
   if (operator === undefined) throw new Error("redirect has no operator");
   return operator;
-}
-
-function suppressCompoundOperators(
-  span: ParsedShellSpan,
-  operators: readonly ParsedShellOperator[],
-  suppressedSpans: ParsedShellSpan[],
-): void {
-  let pipelineStart = span.start;
-  let suppressPipeline = false;
-  let suppressListPrefix = false;
-  let listEnd = span.start;
-  for (const operator of operators) {
-    if (operator.kind === "and" || operator.kind === "or") {
-      if (suppressPipeline)
-        suppressedSpans.push({
-          start: pipelineStart,
-          end: operator.span.start,
-        });
-      if (suppressListPrefix) listEnd = operator.span.start;
-      pipelineStart = operator.span.end;
-      suppressPipeline = false;
-      suppressListPrefix = operator.kind === "or";
-    } else if (operator.kind === "pipe_stderr") {
-      suppressPipeline = true;
-    }
-  }
-  if (suppressPipeline)
-    suppressedSpans.push({ start: pipelineStart, end: span.end });
-  if (suppressListPrefix) listEnd = span.end;
-  if (listEnd > span.start)
-    suppressedSpans.push({ start: span.start, end: listEnd });
 }
 
 function heredocPipeline(node: Node): Node | undefined {
@@ -1900,22 +1770,9 @@ function normalizeUnitFromChildren(
   state: NormalizationState,
 ): ParsedShellUnit {
   if (node.type === "program") {
-    // Redirects and heredoc continuations can obscure Bash precedence in
-    // the native tree. Recover operator scope over each program statement.
-    for (const statement of commandUnitChildren(node)) {
-      const operators = [...statementOperators(statement)].sort(
-        (a, b) => a.span.start - b.span.start,
-      );
-      suppressCompoundOperators(
-        nodeSpan(statement),
-        operators,
-        state.suppressedSpans,
-      );
-    }
     const boundaries: ParsedShellBoundary[] = node.children
       .map((child) => boundaryFromNode(child))
       .filter((boundary): boundary is ParsedShellBoundary => boundary !== null);
-    let precedingIndex = -1;
     for (const boundary of boundaries) {
       if (boundary.kind === "background" || boundary.kind === "case") {
         state.diagnostics.push({
@@ -1923,13 +1780,6 @@ function normalizeUnitFromChildren(
           span: boundary.span,
           operator: boundary.kind === "background" ? "&" : ";;",
         });
-        while (
-          precedingIndex + 1 < children.length &&
-          children[precedingIndex + 1]!.span.end <= boundary.span.start
-        )
-          precedingIndex++;
-        const affected = children[precedingIndex];
-        if (affected !== undefined) state.suppressedSpans.push(affected.span);
       }
     }
     for (let i = 0; i + 1 < children.length; i++) {
@@ -2029,149 +1879,39 @@ function commandNameNode(node: Node): Node {
   return commandName.namedChildren[0] ?? commandName;
 }
 
-function basename(value: string): string {
-  const parts = value.split("/");
-  return parts[parts.length - 1] ?? value;
-}
-
-type ResolvedInterpreter = Readonly<{
-  prefix: ParsedShellInvocationPrefix;
-  interpreter: ParsedShellInterpreter;
-  interpreterIndex: number | null;
-  effectiveArguments: readonly ParsedShellArgument[];
-}>;
-
-function unsupportedEnv(
-  state: NormalizationState,
-  issue:
-    | "option"
-    | "dynamic_assignment"
-    | "missing_interpreter"
-    | "unknown_interpreter",
-  span: ParsedShellSpan,
-): null {
-  state.diagnostics.push({ kind: "unsupported_env", span, issue });
-  return null;
-}
-
-function resolveInterpreter(
-  command: CommandTemp,
-  state: NormalizationState,
-): ResolvedInterpreter | null {
-  if (command.name.kind !== "literal") return null;
-  const commandBasename = basename(command.name.value);
-  if (commandBasename !== "env") {
-    const info = INTERPRETERS[commandBasename];
-    if (info === undefined) return null;
-    return {
-      prefix: { kind: "direct" },
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: commandBasename,
-        language: info.language,
-      },
-      interpreterIndex: null,
-      effectiveArguments: command.arguments,
-    };
+function recoveredDashStart(
+  source: string,
+  command: Pick<ParsedShellCommand, "name" | "arguments">,
+  redirects: readonly ParsedShellRedirect[],
+): number | null {
+  const heredoc = redirects.find((redirect) => redirect.kind === "heredoc");
+  if (heredoc === undefined) return null;
+  const before = heredoc.span.start;
+  let after = command.name.rawSpan.end;
+  for (const argument of command.arguments) {
+    if (!argument.synthetic && argument.word.rawSpan.end <= before)
+      after = Math.max(after, argument.word.rawSpan.end);
   }
-
-  const assignments: ParsedShellEnvironmentAssignment[] = [];
-  let index = 0;
-  while (index < command.arguments.length) {
-    const argument = command.arguments[index]!;
-    if (argument.word.kind !== "literal") {
-      const raw = state.source.slice(
-        argument.word.rawSpan.start,
-        argument.word.rawSpan.end,
-      );
-      if (/^(?:['"])?[A-Za-z_][A-Za-z0-9_]*=.*$/.test(raw))
-        return unsupportedEnv(
-          state,
-          "dynamic_assignment",
-          argument.word.rawSpan,
-        );
-      break;
-    }
-    const assignmentName = argument.word.value.match(
-      /^([A-Za-z_][A-Za-z0-9_]*)=.*$/,
-    )?.[1];
-    if (assignmentName === undefined) break;
-    assignments.push({
-      argumentIndex: index,
-      name: assignmentName,
-      value: argument.word.value.slice(assignmentName.length + 1),
-    });
-    index++;
+  for (const redirect of redirects) {
+    if (redirect.span.end <= before) after = Math.max(after, redirect.span.end);
   }
-  if (index === 0) {
-    const first = command.arguments[0];
-    if (
-      first !== undefined &&
-      first.word.kind === "literal" &&
-      first.word.value.startsWith("-")
-    ) {
-      return unsupportedEnv(state, "option", first.word.rawSpan);
-    }
-    return unsupportedEnv(state, "missing_interpreter", nodeSpan(command.node));
-  }
-  const interpreterArgument = command.arguments[index];
-  if (interpreterArgument === undefined)
-    return unsupportedEnv(state, "missing_interpreter", nodeSpan(command.node));
-  if (interpreterArgument.word.kind !== "literal")
-    return unsupportedEnv(
-      state,
-      "dynamic_assignment",
-      interpreterArgument.word.rawSpan,
-    );
-  if (interpreterArgument.word.value.startsWith("-"))
-    return unsupportedEnv(state, "option", interpreterArgument.word.rawSpan);
-  const interpreterBasename = basename(interpreterArgument.word.value);
-  const info = INTERPRETERS[interpreterBasename];
-  if (info === undefined)
-    return unsupportedEnv(
-      state,
-      "unknown_interpreter",
-      interpreterArgument.word.rawSpan,
-    );
-  return {
-    prefix: { kind: "env", assignments },
-    interpreter: {
-      location: { kind: "argument", index },
-      basename: interpreterBasename,
-      language: info.language,
-    },
-    interpreterIndex: index,
-    effectiveArguments: command.arguments.slice(index + 1),
-  };
+  const gap = source.slice(after, before);
+  return /^\s+-\s*$/.test(gap) ? after + gap.indexOf("-") : null;
 }
 
 function addSyntheticDash(
   command: CommandTemp,
-  resolved: ResolvedInterpreter,
-  heredoc: RedirectTemp,
-  state: NormalizationState,
+  redirects: readonly ParsedShellRedirect[],
+  source: string,
 ): void {
-  if (heredoc.kind !== "heredoc") return;
-  if (resolved.prefix.kind === "env" && resolved.interpreterIndex === null)
-    throw new Error("env interpreter has no argument index");
-  const effective = resolved.effectiveArguments;
-  const parsedEnd =
-    effective.length > 0
-      ? effective[effective.length - 1]!.word.rawSpan.end
-      : resolved.interpreterIndex === null
-        ? command.name.rawSpan.end
-        : command.arguments[resolved.interpreterIndex]!.word.rawSpan.end;
-  const gap = state.source.slice(parsedEnd, heredoc.span.start);
-  if (!/^\s+-\s*$/.test(gap)) return;
-  const dashOffset = gap.indexOf("-");
-  if (dashOffset < 0) throw new Error("dash recovery invariant");
-  const start = parsedEnd + dashOffset;
+  const start = recoveredDashStart(source, command, redirects);
+  if (start === null) return;
   command.arguments.push({
     word: literalWord(
       "synthetic",
-      sourceSpan(state.source, start, start + 1),
+      sourceSpan(source, start, start + 1),
       "-",
-      sourceSpan(state.source, start, start + 1),
+      sourceSpan(source, start, start + 1),
       [
         { child: 0, parent: 0 },
         { child: 1, parent: 1 },
@@ -2250,48 +1990,6 @@ function redirectRecords(state: NormalizationState): {
   return { redirects, idByNativeId };
 }
 
-function redirectAffectsStdin(redirect: ParsedShellRedirect): boolean {
-  const descriptor = redirect.descriptor;
-  if (descriptor?.kind === "number") return descriptor.value === "0";
-  if (redirect.kind === "heredoc" || redirect.kind === "herestring")
-    return true;
-  return redirect.operator === "<" || redirect.operator === "<&";
-}
-
-function invocationPayload(word: LiteralWord): ParsedShellPayload {
-  return {
-    text: word.value,
-    rawSpan: word.rawSpan,
-    contentSpan: word.projection.span,
-    projection: word.projection,
-    quoteKind: word.quoteKind,
-  };
-}
-
-function plainBodyPayload(
-  redirect: ParsedShellHeredocRedirect,
-  source: string,
-): ParsedShellPayload {
-  const text = source.slice(
-    redirect.contentSpan.start,
-    redirect.contentSpan.end,
-  );
-  const points: SourceProjectionPoint[] = [{ child: 0, parent: 0 }];
-  for (let i = 0; i < text.length; i++)
-    points.push({ child: i + 1, parent: i + 1 });
-  return {
-    text,
-    rawSpan: redirect.rawBodySpan,
-    contentSpan: redirect.contentSpan,
-    projection: projection(
-      redirect.contentSpan,
-      simplifyProjectionPoints(points),
-      text.length,
-    ),
-    quoteKind: null,
-  };
-}
-
 const PARSED_SHELL_DOCUMENT_INVARIANT = "parsed shell document invariant:";
 
 type ParsedUnitProvenance = {
@@ -2314,7 +2012,7 @@ type ParsedUnitStarts = {
 export function assertValidParsedShellDocument(
   document: ParsedShellDocument,
 ): void {
-  assertParsedShellDocument(document, new Set());
+  assertParsedShellDocument(document);
 }
 
 function parsedShellDocumentInvariant(field: string): never {
@@ -2325,18 +2023,11 @@ function isParsedArray(value: unknown): boolean {
   return Array.isArray(value);
 }
 
-function assertParsedShellDocument(
-  document: ParsedShellDocument,
-  ancestors: ReadonlySet<ParsedShellDocument>,
-): void {
-  if (ancestors.has(document))
-    parsedShellDocumentInvariant("shell document child cycle");
+function assertParsedShellDocument(document: ParsedShellDocument): void {
   if (typeof document.source !== "string")
     parsedShellDocumentInvariant("shell document source");
   if ((document.program as ParsedShellUnit).kind !== "program")
     parsedShellDocumentInvariant("program root");
-  const nextAncestors = new Set(ancestors);
-  nextAncestors.add(document);
 
   assertParsedSpan(document.source, document.program.span, "program span");
   assertParsedCommands(document);
@@ -2370,10 +2061,8 @@ function assertParsedShellDocument(
     document,
     parsedRedirectUnitEnvelopes(document, unitStarts),
   );
-  assertParsedInvocations(document);
   assertParsedDiagnostics(document);
   assertParsedOpaqueDiagnosticProvenance(document, unitProvenance.opaqueUnits);
-  assertParsedChildRelationships(document, nextAncestors);
 }
 
 function assertParsedSpan(
@@ -2459,26 +2148,11 @@ function assertParsedProjection(
   assertProjection(value, childLength);
 }
 
-function sameParsedProjection(
-  left: ParsedShellProjection,
-  right: ParsedShellProjection,
-): boolean {
-  return (
-    sameParsedSpan(left.span, right.span) &&
-    left.points.length === right.points.length &&
-    left.points.every(
-      (point, index) =>
-        point.child === right.points[index]!.child &&
-        point.parent === right.points[index]!.parent,
-    )
-  );
-}
-
 function literalParsedWord(word: ParsedShellWord, field: string): LiteralWord {
   if (word.kind !== "literal") parsedShellDocumentInvariant(field + " literal");
   if (!Object.prototype.hasOwnProperty.call(word, "quoteKind"))
     parsedShellDocumentInvariant(field + " quote kind");
-  return word as LiteralWord;
+  return word;
 }
 
 function assertParsedQuoteKind(word: LiteralWord, field: string): void {
@@ -2545,11 +2219,13 @@ function assertParsedArgument(
   source: string,
   argument: ParsedShellArgument,
   field: string,
+  allowSynthetic = false,
 ): void {
   if (typeof argument.synthetic !== "boolean")
     parsedShellDocumentInvariant(field + " synthetic");
   assertParsedWord(source, argument.word, field + " word");
   if (argument.synthetic) {
+    if (!allowSynthetic) parsedShellDocumentInvariant(field + " synthetic");
     assertParsedSyntheticStdinArgument(source, argument);
   } else if (argument.word.syntax === "synthetic") {
     parsedShellDocumentInvariant(field + " synthetic");
@@ -2786,9 +2462,13 @@ function assertParsedCommands(document: ParsedShellDocument): void {
       memberSpans.push(assignment.span);
     }
     memberSpans.push(command.name.rawSpan);
-    for (const argument of command.arguments) {
-      assertParsedArgument(document.source, argument, "command argument");
-      if (argument.synthetic) continue;
+    for (const [index, argument] of command.arguments.entries()) {
+      assertParsedArgument(document.source, argument, "command argument", true);
+      if (argument.synthetic) {
+        if (index !== command.arguments.length - 1)
+          parsedShellDocumentInvariant("heredoc stdin argument gap");
+        continue;
+      }
       assertParsedContains(
         command.span,
         argument.word.rawSpan,
@@ -3131,6 +2811,7 @@ function assertParsedRedirectMembership(document: ParsedShellDocument): void {
   const counts = new Array<number>(document.redirects.length).fill(0);
   for (const command of document.commands) {
     const ids = new Set<number>();
+    const owned: ParsedShellRedirect[] = [];
     for (const redirectId of command.redirectIds) {
       if (ids.has(redirectId))
         parsedShellDocumentInvariant("redirect owner membership");
@@ -3138,8 +2819,13 @@ function assertParsedRedirectMembership(document: ParsedShellDocument): void {
       const redirect = parsedRedirectForId(document, redirectId);
       if (redirect.ownerId !== command.id)
         parsedShellDocumentInvariant("redirect owner");
+      owned.push(redirect);
       counts[redirectId] = (counts[redirectId] ?? 0) + 1;
     }
+    const dash = command.arguments.at(-1);
+    const recorded = dash?.synthetic ? dash.word.rawSpan.start : null;
+    if (recorded !== recoveredDashStart(document.source, command, owned))
+      parsedShellDocumentInvariant("heredoc stdin argument gap");
   }
   for (let index = 0; index < counts.length; index++)
     if (counts[index] !== 1)
@@ -3231,8 +2917,8 @@ function assertParsedUnitNode(
   if (unit.kind === "program") {
     if (!isParsedArray(unit.boundaries))
       parsedShellDocumentInvariant(field + " boundaries");
-    let previousEnd = -1;
     let precedingIndex = -1;
+    let previousEnd = -1;
     for (const boundary of unit.boundaries) {
       assertParsedBoundary(source, boundary, field + " boundary");
       assertParsedContains(unit.span, boundary.span, field + " boundary span");
@@ -3520,215 +3206,6 @@ function assertParsedHeaderUnit(
   }
 }
 
-function assertParsedPayload(
-  source: string,
-  payload: ParsedShellPayload,
-  field: string,
-): void {
-  if (typeof payload.text !== "string")
-    parsedShellDocumentInvariant(field + " text");
-  assertParsedSpan(source, payload.rawSpan, field + " raw span");
-  assertParsedSpan(source, payload.contentSpan, field + " content span");
-  assertParsedProjection(
-    source,
-    payload.projection,
-    payload.text.length,
-    field + " projection",
-  );
-  const quoteKind: unknown = payload.quoteKind;
-  if (
-    quoteKind !== null &&
-    quoteKind !== "single" &&
-    quoteKind !== "double" &&
-    quoteKind !== "projected"
-  )
-    parsedShellDocumentInvariant(field + " quote kind");
-}
-
-function sameParsedPayload(
-  left: ParsedShellPayload,
-  right: ParsedShellPayload,
-): boolean {
-  return (
-    left.text === right.text &&
-    sameParsedSpan(left.rawSpan, right.rawSpan) &&
-    sameParsedSpan(left.contentSpan, right.contentSpan) &&
-    sameParsedProjection(left.projection, right.projection) &&
-    left.quoteKind === right.quoteKind
-  );
-}
-
-function assertParsedIndexArray(
-  indices: readonly number[],
-  command: ParsedShellCommand,
-  field: string,
-): void {
-  if (!isParsedArray(indices)) parsedShellDocumentInvariant(field);
-  let previous = -1;
-  for (const index of indices) {
-    if (
-      !Number.isInteger(index) ||
-      index < 0 ||
-      index >= command.arguments.length ||
-      index <= previous
-    )
-      parsedShellDocumentInvariant(field);
-    previous = index;
-  }
-}
-
-type ParsedInterpreterValidation = Readonly<{
-  effectiveStart: number;
-  flags: readonly string[];
-}>;
-
-function assertParsedInterpreter(
-  invocation: ParsedShellEmbeddedInvocation,
-  command: ParsedShellCommand,
-): ParsedInterpreterValidation {
-  const spec = INTERPRETERS[invocation.interpreter.basename];
-  if (spec === undefined || spec.language !== invocation.interpreter.language)
-    parsedShellDocumentInvariant("interpreter specification");
-  const location = invocation.interpreter.location;
-  if (invocation.prefix.kind === "direct") {
-    if (location.kind !== "command_name")
-      parsedShellDocumentInvariant("direct interpreter location");
-    const name = literalParsedWord(command.name, "direct interpreter name");
-    if (name.syntax === "synthetic")
-      parsedShellDocumentInvariant("direct interpreter name");
-    if (basename(name.value) !== invocation.interpreter.basename)
-      parsedShellDocumentInvariant("direct interpreter basename");
-    return { effectiveStart: 0, flags: spec.flags };
-  }
-  if ((invocation.prefix.kind as unknown) !== "env")
-    parsedShellDocumentInvariant("invocation prefix");
-  if (!isParsedArray(invocation.prefix.assignments))
-    parsedShellDocumentInvariant("env assignments");
-  if (
-    location.kind !== "argument" ||
-    !Number.isInteger(location.index) ||
-    location.index < 1 ||
-    location.index >= command.arguments.length ||
-    invocation.prefix.assignments.length !== location.index
-  )
-    parsedShellDocumentInvariant("env interpreter index");
-  const commandName = literalParsedWord(
-    command.name,
-    "env interpreter command",
-  );
-  if (basename(commandName.value) !== "env")
-    parsedShellDocumentInvariant("env interpreter command");
-  for (let index = 0; index < invocation.prefix.assignments.length; index++) {
-    const assignment = invocation.prefix.assignments[index]!;
-    const argument = command.arguments[index];
-    if (
-      assignment.argumentIndex !== index ||
-      typeof assignment.name !== "string" ||
-      typeof assignment.value !== "string" ||
-      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(assignment.name) ||
-      argument === undefined ||
-      argument.synthetic
-    )
-      parsedShellDocumentInvariant("env assignment");
-    const word = literalParsedWord(argument.word, "env assignment argument");
-    if (
-      word.syntax === "synthetic" ||
-      word.value !== assignment.name + "=" + assignment.value
-    )
-      parsedShellDocumentInvariant("env assignment");
-  }
-  const interpreterArgument = command.arguments[location.index];
-  if (interpreterArgument === undefined || interpreterArgument.synthetic)
-    parsedShellDocumentInvariant("env interpreter argument");
-  const interpreter = literalParsedWord(
-    interpreterArgument.word,
-    "env interpreter argument",
-  );
-  if (
-    interpreter.syntax === "synthetic" ||
-    interpreter.value.startsWith("-") ||
-    basename(interpreter.value) !== invocation.interpreter.basename
-  )
-    parsedShellDocumentInvariant("env interpreter basename");
-  return { effectiveStart: location.index + 1, flags: spec.flags };
-}
-
-function assertParsedInvocations(document: ParsedShellDocument): void {
-  if (!isParsedArray(document.embeddedInvocations))
-    parsedShellDocumentInvariant("embedded invocations");
-  const owners = new Set<number>();
-  for (let index = 0; index < document.embeddedInvocations.length; index++) {
-    const invocation = document.embeddedInvocations[index];
-    if (invocation === undefined || invocation.id !== index)
-      parsedShellDocumentInvariant("invocation id");
-    const command = parsedCommandForId(document, invocation.commandId);
-    if (owners.has(command.id))
-      parsedShellDocumentInvariant("duplicate invocation owner");
-    owners.add(command.id);
-    const interpreter = assertParsedInterpreter(invocation, command);
-    assertParsedIndexArray(
-      invocation.optionArgumentIndices,
-      command,
-      "invocation option indices",
-    );
-    assertParsedPayload(
-      document.source,
-      invocation.payload,
-      "invocation payload",
-    );
-    if (invocation.kind === "inline")
-      assertParsedInlineInvocation(document, invocation, command, interpreter);
-    else {
-      if ((invocation.kind as unknown) !== "heredoc")
-        parsedShellDocumentInvariant("invocation kind");
-      assertParsedHeredocInvocation(document, invocation, command, interpreter);
-    }
-    if (invocation.interpreter.language !== "bash" && invocation.child !== null)
-      parsedShellDocumentInvariant("non-bash invocation child");
-  }
-}
-
-function assertParsedInlineInvocation(
-  document: ParsedShellDocument,
-  invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "inline" }>,
-  command: ParsedShellCommand,
-  interpreter: ParsedInterpreterValidation,
-): void {
-  if (
-    invocation.optionArgumentIndices.length !== 0 ||
-    !Number.isInteger(invocation.flagArgumentIndex) ||
-    !Number.isInteger(invocation.payloadArgumentIndex) ||
-    invocation.flagArgumentIndex !== interpreter.effectiveStart ||
-    invocation.payloadArgumentIndex !== interpreter.effectiveStart + 1 ||
-    command.arguments.length !== interpreter.effectiveStart + 2
-  )
-    parsedShellDocumentInvariant("inline argument indices");
-  const flagArgument = command.arguments[invocation.flagArgumentIndex];
-  const payloadArgument = command.arguments[invocation.payloadArgumentIndex];
-  if (
-    flagArgument === undefined ||
-    payloadArgument === undefined ||
-    flagArgument.synthetic ||
-    payloadArgument.synthetic
-  )
-    parsedShellDocumentInvariant("inline argument");
-  const flag = literalParsedWord(flagArgument.word, "inline flag");
-  const payload = literalParsedWord(payloadArgument.word, "inline payload");
-  if (flag.syntax === "synthetic" || payload.syntax === "synthetic")
-    parsedShellDocumentInvariant("inline argument");
-  if (!interpreter.flags.includes(flag.value))
-    parsedShellDocumentInvariant("inline flag");
-  if (
-    command.redirectIds.some(
-      (redirectId) => parsedRedirectForId(document, redirectId).kind !== "file",
-    )
-  )
-    parsedShellDocumentInvariant("inline redirect");
-  const expectedPayload = invocationPayload(payload);
-  if (!sameParsedPayload(invocation.payload, expectedPayload))
-    parsedShellDocumentInvariant("inline payload");
-}
-
 function assertParsedSyntheticStdinArgument(
   source: string,
   argument: ParsedShellArgument,
@@ -3749,82 +3226,6 @@ function assertParsedSyntheticStdinArgument(
     word.projection.points[1]!.parent !== 1
   )
     parsedShellDocumentInvariant("heredoc stdin argument");
-}
-
-function assertParsedHeredocInvocation(
-  document: ParsedShellDocument,
-  invocation: Extract<ParsedShellEmbeddedInvocation, { kind: "heredoc" }>,
-  command: ParsedShellCommand,
-  interpreter: ParsedInterpreterValidation,
-): void {
-  const redirect = parsedRedirectForId(document, invocation.heredocRedirectId);
-  if (
-    redirect.kind !== "heredoc" ||
-    redirect.ownerId !== command.id ||
-    !command.redirectIds.includes(redirect.id)
-  )
-    parsedShellDocumentInvariant("heredoc invocation ownership");
-  if (redirect.header.arguments.length !== 0)
-    parsedShellDocumentInvariant("heredoc invocation header");
-  const effectiveStdin = command.redirectIds
-    .map((redirectId) => parsedRedirectForId(document, redirectId))
-    .filter((candidate) => redirectAffectsStdin(candidate))
-    .sort(
-      (left, right) =>
-        left.span.start - right.span.start || left.span.end - right.span.end,
-    )
-    .at(-1);
-  if (effectiveStdin !== redirect)
-    parsedShellDocumentInvariant("heredoc effective stdin");
-
-  const expectedOptions: number[] = [];
-  let expectedStdin: number | null = null;
-  for (
-    let index = interpreter.effectiveStart;
-    index < command.arguments.length;
-    index++
-  ) {
-    const argument = command.arguments[index]!;
-    const word = literalParsedWord(argument.word, "heredoc argument");
-    if (
-      (invocation.interpreter.basename === "python" ||
-        invocation.interpreter.basename === "python3") &&
-      !argument.synthetic &&
-      word.syntax !== "synthetic" &&
-      word.value === "-u" &&
-      expectedOptions.length === 0
-    ) {
-      expectedOptions.push(index);
-      continue;
-    }
-    if (word.value === "-") {
-      if (expectedStdin !== null || index !== command.arguments.length - 1)
-        parsedShellDocumentInvariant("heredoc stdin index");
-      if (argument.synthetic)
-        assertParsedSyntheticStdinArgument(document.source, argument);
-      expectedStdin = index;
-      continue;
-    }
-    parsedShellDocumentInvariant("heredoc argument");
-  }
-  if (
-    invocation.optionArgumentIndices.length !== expectedOptions.length ||
-    invocation.optionArgumentIndices.some(
-      (option, index) => option !== expectedOptions[index],
-    ) ||
-    invocation.stdinArgumentIndex !== expectedStdin
-  )
-    parsedShellDocumentInvariant("heredoc argument indices");
-  if (
-    invocation.stdinArgumentIndex !== null &&
-    (!Number.isInteger(invocation.stdinArgumentIndex) ||
-      invocation.stdinArgumentIndex < interpreter.effectiveStart ||
-      invocation.stdinArgumentIndex >= command.arguments.length)
-  )
-    parsedShellDocumentInvariant("heredoc stdin index");
-  const expectedPayload = plainBodyPayload(redirect, document.source);
-  if (!sameParsedPayload(invocation.payload, expectedPayload))
-    parsedShellDocumentInvariant("heredoc payload");
 }
 
 function assertParsedDiagnostics(document: ParsedShellDocument): void {
@@ -3864,29 +3265,6 @@ function assertParsedDiagnostics(document: ParsedShellDocument): void {
         )
           parsedShellDocumentInvariant("diagnostic construct");
         break;
-      case "unsupported_env": {
-        const issue: unknown = diagnostic.issue;
-        if (
-          issue !== "option" &&
-          issue !== "dynamic_assignment" &&
-          issue !== "missing_interpreter" &&
-          issue !== "unknown_interpreter"
-        )
-          parsedShellDocumentInvariant("diagnostic env");
-        break;
-      }
-      case "unsupported_wrapper": {
-        const issue: unknown = diagnostic.issue;
-        if (
-          issue !== "wrong_flag" &&
-          issue !== "missing_payload" &&
-          issue !== "dynamic_payload" &&
-          issue !== "extra_argument" &&
-          issue !== "unsupported_stdin_arguments"
-        )
-          parsedShellDocumentInvariant("diagnostic wrapper");
-        break;
-      }
       case "unsupported_heredoc_header": {
         const issue: unknown = diagnostic.issue;
         if (
@@ -3895,12 +3273,6 @@ function assertParsedDiagnostics(document: ParsedShellDocument): void {
           issue !== "pipe_stderr"
         )
           parsedShellDocumentInvariant("diagnostic heredoc header");
-        break;
-      }
-      case "child_parse_failed": {
-        const reason: unknown = diagnostic.reason;
-        if (reason !== "unsafe_shell_syntax" && reason !== "invalid_heredoc")
-          parsedShellDocumentInvariant("child parse diagnostic");
         break;
       }
       default:
@@ -3933,58 +3305,6 @@ function assertParsedOpaqueDiagnosticProvenance(
     parsedShellDocumentInvariant("opaque diagnostic provenance");
 }
 
-function assertParsedChildRelationships(
-  document: ParsedShellDocument,
-  ancestors: ReadonlySet<ParsedShellDocument>,
-): void {
-  const key = (span: ParsedShellSpan) => `${span.start}:${span.end}`;
-  const diagnostics = new Map<string, number>();
-  for (const diagnostic of document.diagnostics) {
-    if (diagnostic.kind !== "child_parse_failed") continue;
-    const id = key(diagnostic.span);
-    diagnostics.set(id, (diagnostics.get(id) ?? 0) + 1);
-  }
-  const failedChildren = new Set<string>();
-  for (const invocation of document.embeddedInvocations) {
-    const id = key(invocation.payload.rawSpan);
-    const matches = diagnostics.get(id) ?? 0;
-    if (invocation.interpreter.language !== "bash") {
-      if (invocation.child !== null || matches !== 0)
-        parsedShellDocumentInvariant("non-bash invocation child");
-      continue;
-    }
-    if (invocation.child === null) {
-      if (matches !== 1) parsedShellDocumentInvariant("bash invocation child");
-      if (failedChildren.has(id))
-        parsedShellDocumentInvariant("child parse diagnostic");
-      failedChildren.add(id);
-      continue;
-    }
-    if (ancestors.has(invocation.child))
-      parsedShellDocumentInvariant("shell document child cycle");
-    if (matches !== 0)
-      parsedShellDocumentInvariant("bash invocation child diagnostic");
-    if (invocation.child.source !== invocation.payload.text)
-      parsedShellDocumentInvariant("bash invocation child source");
-    assertParsedShellDocument(invocation.child, ancestors);
-  }
-  if (failedChildren.size !== diagnostics.size)
-    parsedShellDocumentInvariant("child parse diagnostic");
-}
-
-function addWrapperDiagnostic(
-  state: NormalizationState,
-  span: ParsedShellSpan,
-  issue:
-    | "wrong_flag"
-    | "missing_payload"
-    | "dynamic_payload"
-    | "extra_argument"
-    | "unsupported_stdin_arguments",
-): void {
-  state.diagnostics.push({ kind: "unsupported_wrapper", span, issue });
-}
-
 function sortDiagnostics(
   diagnostics: readonly ParsedShellDiagnostic[],
 ): ParsedShellDiagnostic[] {
@@ -3997,205 +3317,17 @@ function sortDiagnostics(
   });
 }
 
-function discoverInvocations(
-  state: NormalizationState,
-  redirectsByOwner: ReadonlyMap<number, readonly ParsedShellRedirect[]>,
-): {
-  invocations: ParsedShellEmbeddedInvocation[];
-  childSources: Array<{ invocationIndex: number; source: string }>;
-} {
-  const drafts: ParsedShellEmbeddedInvocation[] = [];
-  const childSources: Array<{ invocationIndex: number; source: string }> = [];
-  state.suppressedSpans.sort((a, b) => a.start - b.start);
-  let suppressedIndex = 0;
-  let suppressedEnd = -1;
-  for (const command of state.commands) {
-    while (
-      suppressedIndex < state.suppressedSpans.length &&
-      state.suppressedSpans[suppressedIndex]!.start <= command.node.startIndex
-    ) {
-      suppressedEnd = Math.max(
-        suppressedEnd,
-        state.suppressedSpans[suppressedIndex]!.end,
-      );
-      suppressedIndex++;
-    }
-    if (command.node.startIndex < suppressedEnd) continue;
-    const resolved = resolveInterpreter(command, state);
-    if (resolved === null) continue;
-    const commandRedirectRecords = redirectsByOwner.get(command.id) ?? [];
-    const heredoc = commandRedirectRecords.find(
-      (redirect) => redirect.kind === "heredoc",
-    );
-    const effectiveStdin = commandRedirectRecords
-      .filter((redirect) => redirectAffectsStdin(redirect))
-      .at(-1);
-    if (heredoc !== undefined && effectiveStdin === heredoc) {
-      const tempHeredoc = state.redirects.find(
-        (redirect) =>
-          redirect.kind === "heredoc" &&
-          redirect.span.start === heredoc.span.start,
-      );
-      if (tempHeredoc === undefined || tempHeredoc.kind !== "heredoc")
-        throw new Error("heredoc lookup invariant");
-      if (heredoc.header.arguments.length > 0) continue;
-      addSyntheticDash(command, resolved, tempHeredoc, state);
-      const optionArgumentIndices: number[] = [];
-      let stdinArgumentIndex: number | null = null;
-      let unsupported = false;
-      const effectiveAfterRecovery = command.arguments.slice(
-        resolved.interpreterIndex === null ? 0 : resolved.interpreterIndex + 1,
-      );
-      for (const argument of effectiveAfterRecovery) {
-        const index = command.arguments.indexOf(argument);
-        if (argument.word.kind === "literal" && argument.word.value === "-") {
-          if (
-            stdinArgumentIndex !== null ||
-            index !== command.arguments.length - 1
-          ) {
-            addWrapperDiagnostic(
-              state,
-              argument.word.rawSpan,
-              "unsupported_stdin_arguments",
-            );
-            stdinArgumentIndex = null;
-            unsupported = true;
-            break;
-          }
-          stdinArgumentIndex = index;
-        } else if (
-          resolved.interpreter.basename === "python" ||
-          resolved.interpreter.basename === "python3"
-        ) {
-          if (
-            argument.word.kind === "literal" &&
-            argument.word.value === "-u" &&
-            optionArgumentIndices.length === 0
-          )
-            optionArgumentIndices.push(index);
-          else {
-            addWrapperDiagnostic(
-              state,
-              argument.word.rawSpan,
-              "unsupported_stdin_arguments",
-            );
-            stdinArgumentIndex = null;
-            unsupported = true;
-            break;
-          }
-        } else {
-          addWrapperDiagnostic(
-            state,
-            argument.word.rawSpan,
-            "unsupported_stdin_arguments",
-          );
-          stdinArgumentIndex = null;
-          unsupported = true;
-          break;
-        }
-      }
-      if (unsupported) continue;
-      const payload = plainBodyPayload(heredoc, state.source);
-      const invocation: ParsedShellEmbeddedInvocation = {
-        kind: "heredoc",
-        id: drafts.length,
-        commandId: command.id,
-        prefix: resolved.prefix,
-        interpreter: resolved.interpreter,
-        optionArgumentIndices,
-        payload,
-        child: null,
-        heredocRedirectId: heredoc.id,
-        stdinArgumentIndex,
-      };
-      drafts.push(invocation);
-      if (resolved.interpreter.language === "bash")
-        childSources.push({
-          invocationIndex: drafts.length - 1,
-          source: payload.text,
-        });
-      continue;
-    }
-
-    const args = resolved.effectiveArguments;
-    if (args.length === 0) {
-      addWrapperDiagnostic(state, nodeSpan(command.node), "missing_payload");
-      continue;
-    }
-    const flag = args[0]!;
-    if (
-      flag.word.kind !== "literal" ||
-      !INTERPRETERS[resolved.interpreter.basename]!.flags.includes(
-        flag.word.value,
-      )
-    ) {
-      addWrapperDiagnostic(state, flag.word.rawSpan, "wrong_flag");
-      continue;
-    }
-    if (args.length < 2) {
-      addWrapperDiagnostic(state, nodeSpan(command.node), "missing_payload");
-      continue;
-    }
-    const payloadArgument = args[1]!;
-    if (payloadArgument.word.kind !== "literal") {
-      addWrapperDiagnostic(
-        state,
-        payloadArgument.word.rawSpan,
-        "dynamic_payload",
-      );
-      continue;
-    }
-    const payloadWord = payloadArgument.word as LiteralWord;
-    if (args.length > 2) {
-      addWrapperDiagnostic(state, args[2]!.word.rawSpan, "extra_argument");
-      continue;
-    }
-    if (commandRedirectRecords.some((redirect) => redirect.kind !== "file")) {
-      addWrapperDiagnostic(state, nodeSpan(command.node), "extra_argument");
-      continue;
-    }
-    const payload = invocationPayload(payloadWord);
-    const flagIndex = command.arguments.indexOf(flag);
-    const payloadIndex = command.arguments.indexOf(payloadArgument);
-    const invocation: ParsedShellEmbeddedInvocation = {
-      kind: "inline",
-      id: drafts.length,
-      commandId: command.id,
-      prefix: resolved.prefix,
-      interpreter: resolved.interpreter,
-      optionArgumentIndices: [],
-      payload,
-      child: null,
-      flagArgumentIndex: flagIndex,
-      payloadArgumentIndex: payloadIndex,
-    };
-    drafts.push(invocation);
-    if (resolved.interpreter.language === "bash")
-      childSources.push({
-        invocationIndex: drafts.length - 1,
-        source: payload.text,
-      });
-  }
-  return { invocations: drafts, childSources };
-}
-
 function finalizeDocument(
   source: string,
   root: Node,
   nativeRedirects: readonly NativeRedirect[],
-): {
-  result: ParseResult;
-  childSources: Array<{ invocationIndex: number; source: string }>;
-} {
+): ParseResult {
   if (root.type !== "program")
     return {
-      result: {
-        ok: false,
-        reason: "unsafe_shell_syntax",
-        issue: "error_node",
-        span: nodeSpan(root),
-      },
-      childSources: [],
+      ok: false,
+      reason: "unsafe_shell_syntax",
+      issue: "error_node",
+      span: nodeSpan(root),
     };
   const commandNodes: Node[] = [];
   collectCommandNodes(root, commandNodes);
@@ -4222,7 +3354,6 @@ function finalizeDocument(
     redirects: [],
     redirectByNativeId: new Map(),
     diagnostics: [],
-    suppressedSpans: [],
   };
   commandNodes.forEach((node, id) => {
     const nameNode = commandNameNode(node);
@@ -4296,37 +3427,31 @@ function finalizeDocument(
       owned.push(redirect);
       redirectsByOwner.set(redirect.ownerId, owned);
     }
-    const invocations = discoverInvocations(state, redirectsByOwner);
     const commands = state.commands.map((command) => {
-      const redirectIds = (redirectsByOwner.get(command.id) ?? []).map(
-        (redirect) => redirect.id,
-      );
-      const wrapperArgs = command.arguments;
+      const owned = redirectsByOwner.get(command.id) ?? [];
+      addSyntheticDash(command, owned, source);
       return {
         id: command.id,
         span: command.span,
         name: command.name,
         assignments: command.assignments,
-        arguments: wrapperArgs,
-        redirectIds,
+        arguments: command.arguments,
+        redirectIds: owned.map((redirect) => redirect.id),
       } satisfies ParsedShellCommand;
     });
     const mappedProgram = mapRedirectedUnitIds(program, redirectIdByNativeId);
-    const result: ParseResult = {
+    return {
       ok: true,
       document: {
         source,
         program: mappedProgram,
         commands,
         redirects: redirectResult.redirects,
-        embeddedInvocations: invocations.invocations,
         diagnostics: sortDiagnostics(state.diagnostics),
       },
     };
-    return { result, childSources: invocations.childSources };
   } catch (error: unknown) {
-    if (error instanceof TypedNormalizationFailure)
-      return { result: error.result, childSources: [] };
+    if (error instanceof TypedNormalizationFailure) return error.result;
     throw error;
   }
 }
@@ -4629,10 +3754,6 @@ async function parseSource(source: string): Promise<ParseResult> {
   const parser = initializedParser;
   if (parser === undefined) throw new Error("initialized parser invariant");
   let tree: Tree | null = null;
-  let normalized: {
-    result: ParseResult;
-    childSources: Array<{ invocationIndex: number; source: string }>;
-  };
   try {
     tree = parser.parse(source);
     if (tree === null)
@@ -4646,49 +3767,8 @@ async function parseSource(source: string): Promise<ParseResult> {
     const redirects = collectRedirectNodes(root);
     const syntaxFailure = scanSyntax(root, source, redirects);
     if (syntaxFailure !== null) return syntaxFailure;
-    normalized = finalizeDocument(source, root, redirects);
+    return finalizeDocument(source, root, redirects);
   } finally {
     if (tree !== null) tree.delete();
   }
-  if (!normalized.result.ok) return normalized.result;
-  if (normalized.childSources.length === 0) return normalized.result;
-  const children = await Promise.all(
-    normalized.childSources.map(
-      async ({ invocationIndex, source: childSource }) => ({
-        invocationIndex,
-        result: await loadParsedShellDocument(childSource),
-      }),
-    ),
-  );
-  const invocations = [...normalized.result.document.embeddedInvocations];
-  const diagnostics = [...normalized.result.document.diagnostics];
-  for (const child of children) {
-    const invocation = invocations[child.invocationIndex];
-    if (invocation === undefined)
-      throw new Error("child invocation index invariant");
-    if (child.result.ok) {
-      invocations[child.invocationIndex] = {
-        ...invocation,
-        child: child.result.document,
-      };
-    } else if (
-      child.result.reason === "unsafe_shell_syntax" ||
-      child.result.reason === "invalid_heredoc"
-    ) {
-      diagnostics.push({
-        kind: "child_parse_failed",
-        span: invocation.payload.rawSpan,
-        reason: child.result.reason,
-      });
-    }
-  }
-  const sortedDiagnostics = sortDiagnostics(diagnostics);
-  return {
-    ok: true,
-    document: {
-      ...normalized.result.document,
-      embeddedInvocations: invocations,
-      diagnostics: sortedDiagnostics,
-    },
-  };
 }

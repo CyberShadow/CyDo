@@ -229,6 +229,11 @@ export async function lifecycle(
     await firstLoad;
   });
 
+  await poll({
+    description: "structured shell source",
+    ready: () =>
+      root.querySelector('[data-testid="source-tree-input"]') !== null,
+  });
   expect(parse).toHaveBeenCalledTimes(1);
   expect(parse).toHaveBeenCalledWith(command);
   expect(load).toHaveBeenCalledTimes(1);

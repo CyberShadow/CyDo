@@ -7,13 +7,16 @@ import {
   type SourceNode,
   type SourceSegment,
 } from "./sourceTree";
-import { loadParsedShellDocument } from "./shellParser";
+import {
+  loadParsedShellDocument,
+  type ParsedShellDocument,
+} from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
-import { ownsWholeCommand } from "./shellInvocationOwnership";
+import { shellInvocations } from "./shellCommandModel";
 import {
   analyzeShellDocument,
-  buildShellSourceTree,
+  shellFlowDocument,
   hasProgramStdinBlock,
   isShellCommandWrapperEmbed,
 } from "./shellSourceTree";
@@ -57,11 +60,14 @@ function findFirstEmbed(
   );
 }
 
+function buildValidatedTree(document: ParsedShellDocument) {
+  return buildFlowSourceTree(shellFlowDocument(document));
+}
+
 async function buildLoadedShellSourceTree(source: string) {
-  const parsed = await loadParsedShellDocument(source);
-  expect(parsed.ok, source).toBe(true);
-  if (!parsed.ok) throw new Error(`shell parser rejected: ${parsed.reason}`);
-  return buildShellSourceTree(parsed.document);
+  const flow = await analyzeEmbedded("bash", source);
+  assert(flow, source);
+  return buildFlowSourceTree(flow);
 }
 
 function reconstructSource(node: {
@@ -299,7 +305,7 @@ describe("sourceTree projection parser", () => {
     ["trailing space on the delimiter line", ":<<E\n$x\nE "],
   ])("rejects an incomplete heredoc with %s", async (_label, source) => {
     const parsed = await loadParsedShellDocument(source);
-    if (parsed.ok) buildShellSourceTree(parsed.document);
+    if (parsed.ok) buildValidatedTree(parsed.document);
     expect(parsed).toMatchObject({
       ok: false,
       reason: "invalid_heredoc",
@@ -547,7 +553,7 @@ describe("sourceTree projection parser", () => {
     const shellDocument = await loadParsedShellDocument(shellCommand);
     expect(shellDocument.ok).toBe(true);
     if (shellDocument.ok)
-      expect(shellDocument.document.embeddedInvocations).toHaveLength(0);
+      expect(shellInvocations(shellDocument.document)).toHaveLength(0);
 
     const markdownCommand = "cat > /tmp/a/output.md <<'EOF'\n# Title\nEOF";
     const markdownParsed = await buildLoadedShellSourceTree(markdownCommand);
@@ -949,21 +955,9 @@ describe("sourceTree projection parser", () => {
     expect(tree.text).toBe(command);
   });
 
-  it("adapts recursive documents without flattening their local invocation IDs", async () => {
+  it("renders a Python wrapper inside a Bash wrapper", async () => {
     const command = "bash -lc \"python3 -c 'print(1)'\"";
-    const result = await loadParsedShellDocument(command);
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-
-    const rootInvocation = result.document.embeddedInvocations[0];
-    assert(rootInvocation?.child);
-    const childInvocation = rootInvocation.child.embeddedInvocations[0];
-    expect(childInvocation).toBeDefined();
-    if (!childInvocation) return;
-    expect(rootInvocation.id).toBe(0);
-    expect(childInvocation.id).toBe(0);
-
-    const tree = buildShellSourceTree(result.document);
+    const tree = await buildLoadedShellSourceTree(command);
     expect(tree.text).toBe(command);
     const outer = findFirstEmbed(tree.segments);
     expect(outer?.content.text).toBe("python3 -c 'print(1)'");
@@ -1048,63 +1042,18 @@ describe("sourceTree projection parser", () => {
     }
   });
 
-  it.each([
-    ["bash -c 'if'", "unsafe_shell_syntax"],
-    ["bash -c 'cat <<EOF'", "invalid_heredoc"],
-  ] as const)(
-    "does not mark a failed Bash child as owning its command: %s",
-    async (source, code) => {
-      const loaded = await loadParsedShellDocument(source);
-      expect(loaded.ok, source).toBe(true);
-      if (!loaded.ok) return;
-      const invocation = loaded.document.embeddedInvocations[0];
-      if (invocation?.kind !== "inline")
-        throw new Error("test Bash invocation is incomplete");
-
-      expect(invocation.child).toBeNull();
-      expect(loaded.document.diagnostics).toContainEqual({
-        kind: "child_parse_failed",
-        span: invocation.payload.rawSpan,
-        reason: code,
-      });
-      expect(ownsWholeCommand(loaded.document, invocation)).toBe(false);
-
-      const tree = buildShellSourceTree(loaded.document);
-      expectBashLeaf(tree, invocation.payload.text);
-      expect(reconstructSource(tree)).toBe(source);
-    },
-  );
-
   it("keeps a parsed Bash child with a dynamic wrapper and preserves its sibling", async () => {
     const command = "bash -c 'zsh -lc \"cat $HOME/README.md\"'";
     const siblingCommand = `${command} && python3 -c 'print(1)'`;
     for (const source of [command, siblingCommand]) {
-      const loaded = await loadParsedShellDocument(source);
-      assert(loaded.ok);
-      const invocation = loaded.document.embeddedInvocations[0];
-      assert(invocation?.child);
+      const tree = await buildLoadedShellSourceTree(source);
+      expectBashLeaf(tree, 'zsh -lc "cat $HOME/README.md"');
       expect(
-        invocation.child.diagnostics.some(
-          (diagnostic) =>
-            diagnostic.kind === "unsupported_wrapper" &&
-            diagnostic.issue === "dynamic_payload",
+        tree.segments.flatMap((segment) =>
+          segment.kind === "embed" ? [segment.content.language] : [],
         ),
-      ).toBe(true);
-
-      const flow = await analyzeEmbedded("bash", source);
-      assert(flow);
-      for (const tree of [
-        buildShellSourceTree(loaded.document),
-        buildFlowSourceTree(flow),
-      ]) {
-        expectBashLeaf(tree, 'zsh -lc "cat $HOME/README.md"');
-        expect(
-          tree.segments.flatMap((segment) =>
-            segment.kind === "embed" ? [segment.content.language] : [],
-          ),
-        ).toEqual(source === command ? ["bash"] : ["bash", "python"]);
-        expect(reconstructSource(tree)).toBe(source);
-      }
+      ).toEqual(source === command ? ["bash"] : ["bash", "python"]);
+      expect(reconstructSource(tree)).toBe(source);
     }
   });
 
@@ -1154,44 +1103,12 @@ describe("sourceTree projection parser", () => {
     ] as const)
       expect(
         () =>
-          buildShellSourceTree({
+          buildValidatedTree({
             ...loaded.document,
             program: { ...loaded.document.program, children: [unit] },
           }),
         label,
       ).toThrow("parsed shell document invariant:");
-  });
-
-  it("throws when a normalized Bash invocation is missing its child", async () => {
-    const loaded = await loadParsedShellDocument("bash -c 'printf ok'");
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
-    const invocation = loaded.document.embeddedInvocations[0];
-    expect(invocation?.kind).toBe("inline");
-    if (!invocation || invocation.kind !== "inline") return;
-    const missingChild = {
-      ...loaded.document,
-      embeddedInvocations: [{ ...invocation, child: null }],
-    };
-    expect(() => buildShellSourceTree(missingChild)).toThrow(
-      "parsed shell document invariant: bash invocation child",
-    );
-  });
-
-  it("throws when a non-Bash invocation has a mismatched stored ID", async () => {
-    const loaded = await loadParsedShellDocument("python3 -c 'print(1)'");
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
-    const invocation = loaded.document.embeddedInvocations[0];
-    expect(invocation?.kind).toBe("inline");
-    if (!invocation || invocation.kind !== "inline") return;
-
-    expect(() =>
-      buildShellSourceTree({
-        ...loaded.document,
-        embeddedInvocations: [{ ...invocation, id: 99 }],
-      }),
-    ).toThrow("parsed shell document invariant: invocation id");
   });
 
   it("throws when a trailing wrapper redirect is missing from owner forward IDs", async () => {
@@ -1207,7 +1124,7 @@ describe("sourceTree projection parser", () => {
     if (!redirect) return;
 
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...loaded.document,
         commands: loaded.document.commands.map((command) =>
           command.id === redirect.ownerId
@@ -1218,23 +1135,12 @@ describe("sourceTree projection parser", () => {
     ).toThrow("parsed shell document invariant: redirect owner membership");
   });
 
-  it("throws on impossible normalized invocation and redirect identities", async () => {
+  it("throws on impossible normalized redirect identities", async () => {
     const wrapperLoaded = await loadParsedShellDocument(
       "zsh -lc 'cat README.md' 2>/dev/null",
     );
     expect(wrapperLoaded.ok).toBe(true);
     if (!wrapperLoaded.ok) return;
-    const wrapperInvocation = wrapperLoaded.document.embeddedInvocations[0];
-    expect(wrapperInvocation?.kind).toBe("inline");
-    if (!wrapperInvocation || wrapperInvocation.kind !== "inline") return;
-
-    expect(() =>
-      buildShellSourceTree({
-        ...wrapperLoaded.document,
-        embeddedInvocations: [{ ...wrapperInvocation, commandId: 99 }],
-      }),
-    ).toThrow("parsed shell document invariant: command id");
-
     const wrapperRedirect = wrapperLoaded.document.redirects.find(
       (redirect) => redirect.kind === "file",
     );
@@ -1242,13 +1148,13 @@ describe("sourceTree projection parser", () => {
     if (!wrapperRedirect) return;
 
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...wrapperLoaded.document,
         redirects: [{ ...wrapperRedirect, ownerId: 99 }],
       }),
     ).toThrow("parsed shell document invariant: command id");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...wrapperLoaded.document,
         redirects: [{ ...wrapperRedirect, id: 99 }],
       }),
@@ -1259,9 +1165,6 @@ describe("sourceTree projection parser", () => {
     );
     expect(heredocLoaded.ok).toBe(true);
     if (!heredocLoaded.ok) return;
-    const heredocInvocation = heredocLoaded.document.embeddedInvocations[0];
-    expect(heredocInvocation?.kind).toBe("heredoc");
-    if (!heredocInvocation || heredocInvocation.kind !== "heredoc") return;
     const heredocRedirect = heredocLoaded.document.redirects.find(
       (redirect) => redirect.kind === "heredoc",
     );
@@ -1269,19 +1172,13 @@ describe("sourceTree projection parser", () => {
     if (!heredocRedirect) return;
 
     expect(() =>
-      buildShellSourceTree({
-        ...heredocLoaded.document,
-        embeddedInvocations: [{ ...heredocInvocation, heredocRedirectId: 99 }],
-      }),
-    ).toThrow("parsed shell document invariant: redirect id");
-    expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...heredocLoaded.document,
         redirects: [{ ...heredocRedirect, ownerId: 99 }],
       }),
     ).toThrow("parsed shell document invariant: command id");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...heredocLoaded.document,
         redirects: [{ ...heredocRedirect, id: 99 }],
       }),
@@ -1298,7 +1195,7 @@ describe("sourceTree projection parser", () => {
     expect(catRedirect?.kind).toBe("heredoc");
     if (!catRedirect) return;
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...catLoaded.document,
         redirects: catLoaded.document.redirects.map((redirect) =>
           redirect.id === catRedirect.id
@@ -1308,7 +1205,7 @@ describe("sourceTree projection parser", () => {
       }),
     ).toThrow("parsed shell document invariant: command id");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...catLoaded.document,
         redirects: catLoaded.document.redirects.map((redirect) =>
           redirect.id === catRedirect.id
@@ -1326,13 +1223,13 @@ describe("sourceTree projection parser", () => {
     expect(loaded.ok).toBe(true);
     if (!loaded.ok) return;
     expectPlainShell(
-      buildShellSourceTree(loaded.document),
+      buildValidatedTree(loaded.document),
       loaded.document.source,
     );
     const redirect = loaded.document.redirects[0];
     if (redirect === undefined) throw new Error("test redirect missing");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...loaded.document,
         commands: loaded.document.commands.map((command) =>
           command.id === redirect.ownerId
@@ -1343,7 +1240,7 @@ describe("sourceTree projection parser", () => {
     ).toThrow("parsed shell document invariant: redirect owner membership");
   });
 
-  it("validates invocation provenance before SourceTree candidate selection", async () => {
+  it("validates redirect provenance before SourceTree candidate selection", async () => {
     const ordinaryLoaded = await loadParsedShellDocument(
       "cat README.md >/tmp/out4",
     );
@@ -1353,7 +1250,7 @@ describe("sourceTree projection parser", () => {
     if (ordinaryRedirect === undefined)
       throw new Error("test ordinary redirect missing");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...ordinaryLoaded.document,
         commands: ordinaryLoaded.document.commands.map((command) =>
           command.id === ordinaryRedirect.ownerId
@@ -1368,88 +1265,12 @@ describe("sourceTree projection parser", () => {
     );
     expect(inlineLoaded.ok).toBe(true);
     if (!inlineLoaded.ok) return;
-    const inlineInvocation = inlineLoaded.document.embeddedInvocations[0];
     const inlineRedirect = inlineLoaded.document.redirects[0];
-    expect(inlineInvocation?.kind).toBe("inline");
-    if (inlineInvocation?.kind !== "inline" || inlineRedirect === undefined)
-      return;
-
+    assert(inlineRedirect);
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...inlineLoaded.document,
         redirects: [{ ...inlineRedirect, id: 99 }],
-      }),
-    ).toThrow("parsed shell document invariant: redirect id");
-    expect(() =>
-      buildShellSourceTree({
-        ...inlineLoaded.document,
-        embeddedInvocations: [{ ...inlineInvocation, flagArgumentIndex: 99 }],
-      }),
-    ).toThrow("parsed shell document invariant: inline argument indices");
-    expect(() =>
-      buildShellSourceTree({
-        ...inlineLoaded.document,
-        embeddedInvocations: [
-          {
-            ...inlineInvocation,
-            payload: {
-              ...inlineInvocation.payload,
-              projection: {
-                ...inlineInvocation.payload.projection,
-                span: {
-                  ...inlineInvocation.payload.projection.span,
-                  end: inlineInvocation.payload.projection.span.end - 1,
-                },
-              },
-            },
-          },
-        ],
-      }),
-    ).toThrow("parsed shell document invariant:");
-    expect(() =>
-      buildShellSourceTree({
-        ...inlineLoaded.document,
-        embeddedInvocations: [
-          { ...inlineInvocation, child: inlineLoaded.document },
-        ],
-      }),
-    ).toThrow("parsed shell document invariant: non-bash invocation child");
-
-    const envLoaded = await loadParsedShellDocument(
-      "env FOO=bar python3 -c 'print(1)'",
-    );
-    expect(envLoaded.ok).toBe(true);
-    if (!envLoaded.ok) return;
-    const envInvocation = envLoaded.document.embeddedInvocations[0];
-    expect(envInvocation?.prefix.kind).toBe("env");
-    if (envInvocation?.prefix.kind !== "env") return;
-    expect(() =>
-      buildShellSourceTree({
-        ...envLoaded.document,
-        embeddedInvocations: [
-          {
-            ...envInvocation,
-            interpreter: {
-              ...envInvocation.interpreter,
-              location: { kind: "command_name" },
-            },
-          },
-        ],
-      }),
-    ).toThrow("parsed shell document invariant: env interpreter index");
-
-    const heredocLoaded = await loadParsedShellDocument(
-      "python3 - <<EOF\nprint(1)\nEOF",
-    );
-    expect(heredocLoaded.ok).toBe(true);
-    if (!heredocLoaded.ok) return;
-    const heredocInvocation = heredocLoaded.document.embeddedInvocations[0];
-    expect(heredocInvocation?.kind).toBe("heredoc");
-    if (heredocInvocation?.kind !== "heredoc") return;
-    expect(() =>
-      buildShellSourceTree({
-        ...heredocLoaded.document,
-        embeddedInvocations: [{ ...heredocInvocation, heredocRedirectId: 99 }],
       }),
     ).toThrow("parsed shell document invariant: redirect id");
   });
@@ -1569,7 +1390,7 @@ describe("sourceTree projection parser", () => {
     )
       throw new Error("test command units are incomplete");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...multiCommand.document,
         program: {
           ...multiCommand.document.program,
@@ -1581,13 +1402,13 @@ describe("sourceTree projection parser", () => {
       }),
     ).toThrow("parsed shell document invariant: command unit references");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...multiCommand.document,
         commands: [{ ...echoCommand, name: catCommand.name }, catCommand],
       }),
     ).toThrow("parsed shell document invariant: command name span");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...multiCommand.document,
         commands: [
           { ...echoCommand, arguments: [catCommand.arguments[0]!] },
@@ -1603,7 +1424,7 @@ describe("sourceTree projection parser", () => {
     if (narrowedCommand === undefined)
       throw new Error("test narrowed command is incomplete");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...narrowed.document,
         commands: [
           {
@@ -1629,7 +1450,7 @@ describe("sourceTree projection parser", () => {
     )
       throw new Error("test numeric descriptor is incomplete");
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...numeric.document,
         redirects: [
           {
@@ -1656,7 +1477,7 @@ describe("sourceTree projection parser", () => {
       throw new Error("test sole command unit is incomplete");
 
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...loaded.document,
         program: {
           ...loaded.document.program,
@@ -1720,7 +1541,7 @@ describe("sourceTree projection parser", () => {
     ];
     for (const corruption of corruptions)
       expect(
-        () => buildShellSourceTree(corruption.document),
+        () => buildValidatedTree(corruption.document),
         corruption.label,
       ).toThrow("parsed shell document invariant:");
   });
@@ -1738,7 +1559,7 @@ describe("sourceTree projection parser", () => {
     const expectInvariant = (
       document: Awaited<ReturnType<typeof loadDocument>>,
     ) => {
-      expect(() => buildShellSourceTree(document)).toThrow(
+      expect(() => buildValidatedTree(document)).toThrow(
         "parsed shell document invariant:",
       );
     };
@@ -1859,7 +1680,7 @@ describe("sourceTree projection parser", () => {
     const secondDestination = secondRedirect.destination;
 
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...loaded.document,
         redirects: loaded.document.redirects.map((redirect) =>
           redirect.id === firstRedirect.id
@@ -1900,7 +1721,7 @@ describe("sourceTree projection parser", () => {
       throw new Error("test redirected statement header is incomplete");
 
     expect(() =>
-      buildShellSourceTree({
+      buildValidatedTree({
         ...loaded.document,
         program: {
           ...loaded.document.program,
@@ -1953,17 +1774,10 @@ describe("sourceTree projection parser", () => {
       });
     }
 
-    const wrapped = await loadParsedShellDocument(
-      "bash -c 'cat >a 0>/tmp/output.py'",
-    );
-    expect(wrapped.ok).toBe(true);
-    if (!wrapped.ok) return;
-    expect(wrapped.document.diagnostics).toMatchObject([
-      { kind: "child_parse_failed", reason: "unsafe_shell_syntax" },
-    ]);
-    const tree = buildShellSourceTree(wrapped.document);
+    const source = "bash -c 'cat >a 0>/tmp/output.py'";
+    const tree = await buildLoadedShellSourceTree(source);
     expectBashLeaf(tree, "cat >a 0>/tmp/output.py");
-    expect(reconstructSource(tree)).toBe(wrapped.document.source);
+    expect(reconstructSource(tree)).toBe(source);
   });
 
   it("rejects adjacent numeric descriptors across line continuations", async () => {
@@ -2088,7 +1902,7 @@ describe("heredoc routing", () => {
         ],
       },
     ]);
-    const tree = buildShellSourceTree(parsed.document);
+    const tree = buildValidatedTree(parsed.document);
     expect(findFirstEmbed(tree.segments)).toMatchObject({
       content: { language: "markdown" },
       presentation: { kind: "rich" },

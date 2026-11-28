@@ -2,14 +2,13 @@ import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import type { TreeSitterAssets } from "./treeSitterRuntime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "../test-support/waitFor";
-import { shellParserCorpus } from "./fixtures/shellParserCorpus";
+import {
+  nestedShellParserDocuments,
+  shellParserCorpus,
+} from "./fixtures/shellParserCorpus";
 import type * as ShellParserTypes from "./shellParser";
 import type * as TreeSitterTypes from "web-tree-sitter";
-import type {
-  ParseResult,
-  ParsedShellDocument,
-  ParsedShellEmbeddedInvocation,
-} from "./shellParser";
+import type { ParseResult, ParsedShellDocument } from "./shellParser";
 
 type ParsedShellWord = ParsedShellDocument["commands"][number]["name"];
 type ParsedShellProjection = Extract<
@@ -31,7 +30,6 @@ import type {
   ShellParserCorpusCommand,
   ShellParserCorpusDiagnostic,
   ShellParserCorpusDocument,
-  ShellParserCorpusInvocation,
   ShellParserCorpusProjection,
   ShellParserCorpusRedirect,
   ShellParserCorpusSpan,
@@ -414,52 +412,6 @@ function expectRedirect(
   }
 }
 
-function expectInvocation(
-  source: string,
-  actual: ParsedShellDocument["embeddedInvocations"][number],
-  expected: ShellParserCorpusInvocation,
-): void {
-  expect(actual.kind).toBe(expected.kind);
-  expect(actual.id).toBe(expected.id);
-  expect(actual.commandId).toBe(expected.commandId);
-  expect(actual.prefix).toEqual(expected.prefix);
-  expect(actual.interpreter).toEqual(expected.interpreter);
-  expect(actual.optionArgumentIndices).toEqual(expected.optionArgumentIndices);
-  expect(actual.payload.text).toBe(expected.payload.text);
-  expectSpan(source, actual.payload.rawSpan, expected.payload.rawSpan);
-  expectSpan(source, actual.payload.contentSpan, expected.payload.contentSpan);
-  expectProjection(
-    source,
-    actual.payload.projection,
-    expected.payload.projection,
-  );
-
-  if (expected.flagArgumentIndex !== undefined) {
-    expect(actual.kind).toBe("inline");
-    if (actual.kind !== "inline") return;
-    expect(actual.flagArgumentIndex).toBe(expected.flagArgumentIndex);
-  }
-  if (expected.payloadArgumentIndex !== undefined) {
-    expect(actual.kind).toBe("inline");
-    if (actual.kind !== "inline") return;
-    expect(actual.payloadArgumentIndex).toBe(expected.payloadArgumentIndex);
-  }
-  if (expected.heredocRedirectId !== undefined) {
-    expect(actual.kind).toBe("heredoc");
-    if (actual.kind !== "heredoc") return;
-    expect(actual.heredocRedirectId).toBe(expected.heredocRedirectId);
-    expect(actual.stdinArgumentIndex).toBe(expected.stdinArgumentIndex);
-  }
-  if (expected.child !== undefined) {
-    if (expected.child === null) {
-      expect(actual.child).toBeNull();
-    } else {
-      expect(actual.child).not.toBeNull();
-      expectDocument(actual.child!, expected.child);
-    }
-  }
-}
-
 function expectDiagnostic(
   source: string,
   actual: ParsedShellDocument["diagnostics"][number],
@@ -497,16 +449,6 @@ function expectDocument(
   expect(actual.redirects).toHaveLength(expected.redirects.length);
   for (let i = 0; i < expected.redirects.length; i++) {
     expectRedirect(actual.source, actual.redirects[i]!, expected.redirects[i]!);
-  }
-  expect(actual.embeddedInvocations).toHaveLength(
-    expected.embeddedInvocations.length,
-  );
-  for (let i = 0; i < expected.embeddedInvocations.length; i++) {
-    expectInvocation(
-      actual.source,
-      actual.embeddedInvocations[i]!,
-      expected.embeddedInvocations[i]!,
-    );
   }
   expect(actual.diagnostics).toHaveLength(expected.diagnostics.length);
   for (let i = 0; i < expected.diagnostics.length; i++) {
@@ -1367,11 +1309,14 @@ describe.sequential("shell parser service", () => {
     expect(parse).toHaveBeenCalledTimes(9);
     expect(
       secondService.service.getCachedParsedShellDocument("echo pending-0"),
+    ).toBeUndefined();
+    expect(
+      secondService.service.getCachedParsedShellDocument("echo pending-8"),
     ).toBeDefined();
     expect(init).toHaveBeenCalledTimes(1);
   });
 
-  it("deletes every tree, including fatal trees, before recursive child parsing", async () => {
+  it("deletes native trees without parsing wrapper payloads", async () => {
     const fresh = await freshShellParser();
     const { service, treeSitter } = fresh;
     configureUrlService(fresh);
@@ -1385,17 +1330,9 @@ describe.sequential("shell parser service", () => {
       "bash -c 'bash -c \"echo hi\"'",
     );
 
-    expect(parse).toHaveBeenCalledTimes(6);
-    expect(deleteTree).toHaveBeenCalledTimes(6);
-    expect(parse.mock.calls.slice(-3).map(([source]) => source)).toEqual([
-      "bash -c 'bash -c \"echo hi\"'",
-      'bash -c "echo hi"',
-      "echo hi",
-    ]);
-    const parseOrder = parse.mock.invocationCallOrder;
-    const deleteOrder = deleteTree.mock.invocationCallOrder;
-    expect(deleteOrder[3]).toBeLessThan(parseOrder[4]!);
-    expect(deleteOrder[4]).toBeLessThan(parseOrder[5]!);
+    expect(parse).toHaveBeenCalledTimes(4);
+    expect(deleteTree).toHaveBeenCalledTimes(4);
+    expect(parse.mock.calls.at(-1)?.[0]).toBe("bash -c 'bash -c \"echo hi\"'");
     expect(nested.ok).toBe(true);
     if (nested.ok) expectPlainRepositoryData(nested.document);
   });
@@ -1493,9 +1430,11 @@ describe.sequential("shell parser service", () => {
     const empty = await service.loadParsedShellDocument('zsh -lc ""');
     expect(empty.ok).toBe(true);
     if (empty.ok) {
-      const payload = empty.document.embeddedInvocations[0]!.payload;
-      expect(payload.text).toBe("");
-      expectSpan(empty.document.source, payload.contentSpan, {
+      const payload = empty.document.commands[0]!.arguments[1]!.word;
+      expect(payload.kind).toBe("literal");
+      if (payload.kind !== "literal") return;
+      expect(payload.value).toBe("");
+      expectSpan(empty.document.source, payload.projection.span, {
         start: 9,
         end: 9,
         text: "",
@@ -1588,27 +1527,6 @@ describe.sequential("shell parser service", () => {
     }
   });
 
-  it("records normalized payload quote ownership", async () => {
-    const service = await freshRealByteService();
-    const cases = [
-      ["python -c 'print(1)'", "single"],
-      ['python -c "print(1)"', "double"],
-      ["zsh -lc cat", "projected"],
-      ["zsh -lc 'cat README.md''x'", "projected"],
-      ["zsh -lc 'printf '\\''hi'\\'''", "single"],
-      ["zsh -lc \"cat\"'suffix'", "projected"],
-    ] as const;
-
-    for (const [source, quoteKind] of cases) {
-      const result = await service.loadParsedShellDocument(source);
-      expect(result.ok).toBe(true);
-      if (!result.ok) continue;
-      expect(result.document.embeddedInvocations[0]?.payload.quoteKind).toBe(
-        quoteKind,
-      );
-    }
-  });
-
   it("normalizes literal command arguments and escaped wrapper paths", async () => {
     const service = await freshRealByteService();
     const cases = [
@@ -1698,14 +1616,17 @@ describe.sequential("shell parser service", () => {
     }
 
     const escapedWrapper =
-      "/run/current-system/sw/bin/zsh -lc \"cat > /tmp/a\\\\b.md <<'EOF'\\n# T\\nEOF\"";
+      "/run/current-system/sw/bin/zsh -lc \"cat > /tmp/a\\\\b.md <<'EOF'\n# T\nEOF\"";
     const escapedResult = await service.loadParsedShellDocument(escapedWrapper);
     expect(escapedResult.ok).toBe(true);
     if (escapedResult.ok) {
-      const invocation = escapedResult.document.embeddedInvocations[0];
-      expect(invocation?.kind).toBe("inline");
-      if (invocation?.kind !== "inline" || invocation.child === null) return;
-      const redirect = invocation.child.redirects.find(
+      const payload = escapedResult.document.commands[0]!.arguments[1]!.word;
+      expect(payload.kind).toBe("literal");
+      if (payload.kind !== "literal") return;
+      const child = await service.loadParsedShellDocument(payload.value);
+      expect(child.ok).toBe(true);
+      if (!child.ok) return;
+      const redirect = child.document.redirects.find(
         (candidate) => candidate.kind === "file",
       );
       expect(redirect?.kind).toBe("file");
@@ -1716,7 +1637,7 @@ describe.sequential("shell parser service", () => {
         value: "/tmp/ab.md",
       });
       if (destination.kind === "literal") {
-        const childSource = invocation.child.source;
+        const childSource = child.document.source;
         expect(childSource).toBe("cat > /tmp/a\\b.md <<'EOF'\n# T\nEOF");
         expectSpan(childSource, destination.rawSpan, {
           start: 6,
@@ -2168,10 +2089,12 @@ describe.sequential("shell parser service", () => {
       "bash -c 'echo {fd}>out'",
     );
     expect(wrapper).toMatchObject({ ok: true });
-    if (!wrapper.ok) return;
-    expect(wrapper.document.diagnostics).toContainEqual(
-      expect.objectContaining({ kind: "child_parse_failed" }),
-    );
+    await expect(
+      service.loadParsedShellDocument("echo {fd}>out"),
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "unsafe_shell_syntax",
+    });
   });
 
   it("keeps static numeric concatenation fragments in mixed wrapper payloads", async () => {
@@ -2186,9 +2109,10 @@ describe.sequential("shell parser service", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.document.diagnostics).toEqual([]);
-    expect(result.document.embeddedInvocations).toHaveLength(1);
-    const invocation = result.document.embeddedInvocations[0]!;
-    expect(invocation.payload.text).toBe(
+    const word = result.document.commands[0]?.arguments[1]?.word;
+    expect(word?.kind).toBe("literal");
+    if (word?.kind !== "literal") return;
+    expect(word.value).toBe(
       [
         "cat > /tmp/cydo-heredoc-render.svg <<'EOF'",
         "<svg xmlns=http://www.w3.org/2000/svg width=32 height=32><text y=20>$literal</text></svg>",
@@ -2196,23 +2120,16 @@ describe.sequential("shell parser service", () => {
       ].join("\n"),
     );
     expect(
-      source.slice(
-        invocation.payload.projection.span.start,
-        invocation.payload.projection.span.end,
-      ),
+      source.slice(word.projection.span.start, word.projection.span.end),
     ).toContain('width="32"');
-    expect(invocation.child).not.toBeNull();
-    if (!invocation.child) return;
-    const heredoc = invocation.child.redirects.find(
+    const child = await loadRealDocument(service, word.value);
+    const heredoc = child.redirects.find(
       (redirect) => redirect.kind === "heredoc",
     );
     expect(heredoc?.kind).toBe("heredoc");
     if (heredoc?.kind === "heredoc")
       expect(
-        invocation.child.source.slice(
-          heredoc.contentSpan.start,
-          heredoc.contentSpan.end,
-        ),
+        child.source.slice(heredoc.contentSpan.start, heredoc.contentSpan.end),
       ).toContain("<svg");
   });
 
@@ -2225,34 +2142,50 @@ describe.sequential("shell parser service", () => {
       boundary: ";;" as const,
       source: 'bash -c "echo left" ;; bash -c "echo right"',
     },
-  ])(
-    "suppresses only the wrapper before an unsupported $boundary boundary",
-    async ({ boundary, source }) => {
-      const service = await freshRealByteService();
-      const result = await service.loadParsedShellDocument(source);
+  ])("records unsupported $boundary boundary", async ({ boundary, source }) => {
+    const service = await freshRealByteService();
+    const result = await service.loadParsedShellDocument(source);
 
-      expect(result.ok).toBe(true);
-      if (!result.ok) return;
-      expect(result.document.commands).toHaveLength(2);
-      expect(result.document.embeddedInvocations).toHaveLength(1);
-      expect(result.document.embeddedInvocations[0]).toMatchObject({
-        commandId: 1,
-        payload: { text: "echo right" },
-      });
-      expect(result.document.diagnostics).toEqual([
-        {
-          kind: "unsupported_control",
-          span: {
-            start: source.indexOf(boundary),
-            end: source.indexOf(boundary) + boundary.length,
-          },
-          operator: boundary,
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.document.commands).toHaveLength(2);
+    expect(result.document.diagnostics).toEqual([
+      {
+        kind: "unsupported_control",
+        span: {
+          start: source.indexOf(boundary),
+          end: source.indexOf(boundary) + boundary.length,
         },
-      ]);
+        operator: boundary,
+      },
+    ]);
+  });
+
+  it.each([
+    ["cat - <<EOF", [true]],
+    ["tee - <<EOF", [true]],
+    ["cat - > f.md <<EOF", [false]],
+    ["tee >out - <<EOF", [true]],
+    ["tee - >out - <<EOF", [false, true]],
+  ] as const)(
+    "normalizes the standalone dashes in %s",
+    async (header, syntheticFlags) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, header + "\nbody\nEOF");
+      const spans = [...header.matchAll(/-/g)].map(({ index }) => ({
+        start: index,
+        end: index + 1,
+      }));
+      expect(document.commands[0]?.arguments).toMatchObject(
+        syntheticFlags.map((synthetic, index) => ({
+          synthetic,
+          word: { kind: "literal", value: "-", rawSpan: spans[index] },
+        })),
+      );
     },
   );
 
-  it("does not discover a wrapper when its heredoc header has arguments", async () => {
+  it("records arguments in a heredoc header", async () => {
     const service = await freshRealByteService();
     const source = "python3 <<EOF echo a b\nbody\nEOF";
     const result = await service.loadParsedShellDocument(source);
@@ -2269,7 +2202,6 @@ describe.sequential("shell parser service", () => {
       { kind: "literal", value: "a" },
       { kind: "literal", value: "b" },
     ]);
-    expect(result.document.embeddedInvocations).toEqual([]);
     expect(result.document.diagnostics).toEqual([
       {
         kind: "unsupported_heredoc_header",
@@ -2509,65 +2441,20 @@ describe.sequential("shell parser service", () => {
     },
   );
 
-  it("decodes quoted env assignments before resolving the interpreter", async () => {
-    const service = await freshRealByteService();
-    const source = 'env "FOO=bar baz" BAR=two python3 -u - <<EOF\nx\nEOF';
-    const result = await service.loadParsedShellDocument(source);
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.document.embeddedInvocations).toHaveLength(1);
-    expect(result.document.embeddedInvocations[0]).toMatchObject({
-      prefix: {
-        kind: "env",
-        assignments: [
-          { argumentIndex: 0, name: "FOO", value: "bar baz" },
-          { argumentIndex: 1, name: "BAR", value: "two" },
-        ],
-      },
-      interpreter: {
-        location: { kind: "argument", index: 2 },
-        basename: "python3",
-      },
-      optionArgumentIndices: [3],
-      stdinArgumentIndex: 4,
-    });
-  });
-
-  it("reports -- after env assignments as an unsupported option", async () => {
-    const service = await freshRealByteService();
-    const source = "env FOO=bar -- python3 - <<EOF\nx\nEOF";
-    const result = await service.loadParsedShellDocument(source);
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.document.embeddedInvocations).toEqual([]);
-    expect(result.document.diagnostics).toEqual([
-      {
-        kind: "unsupported_env",
-        span: {
-          start: source.indexOf("--"),
-          end: source.indexOf("--") + 2,
-        },
-        issue: "option",
-      },
-    ]);
-  });
-
   it("orders diagnostics by their source spans", async () => {
     const service = await freshRealByteService();
-    const source = "env -i python3 - <<EOF\nx\nEOF\necho a || echo b";
+    const source = "echo x |& cat\necho a || echo b";
     const result = await service.loadParsedShellDocument(source);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const optionStart = source.indexOf("-i");
+    const pipeStart = source.indexOf("|&");
     const controlStart = source.indexOf("||");
     expect(result.document.diagnostics).toEqual([
       {
-        kind: "unsupported_env",
-        span: { start: optionStart, end: optionStart + 2 },
-        issue: "option",
+        kind: "unsupported_control",
+        span: { start: pipeStart, end: pipeStart + 2 },
+        operator: "|&",
       },
       {
         kind: "unsupported_control",
@@ -2611,7 +2498,6 @@ describe.sequential("shell parser service", () => {
       );
       expect(result.document.commands).toEqual([]);
       expect(result.document.redirects).toEqual([]);
-      expect(result.document.embeddedInvocations).toEqual([]);
       expect(result.document.diagnostics).toEqual(
         source === ">out"
           ? [
@@ -2665,7 +2551,6 @@ describe.sequential("shell parser service", () => {
       if (!result.ok) continue;
       expect(result.document.commands).toHaveLength(1);
       expect(result.document.redirects).toHaveLength(1);
-      expect(result.document.embeddedInvocations).toEqual([]);
       expect(result.document.diagnostics).toEqual([]);
 
       const redirect = result.document.redirects[0];
@@ -2698,7 +2583,6 @@ describe.sequential("shell parser service", () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       expect(result.document.redirects).toEqual([]);
-      expect(result.document.embeddedInvocations).toEqual([]);
 
       if (nodeType === "command") {
         expect(result.document.commands).toHaveLength(1);
@@ -2764,6 +2648,7 @@ describe.sequential("shell parser service", () => {
       "cat 0>out",
       "cat 0>&1",
       "cat 0<&1",
+      "python3 <<EOF 0<&0\nprint(1)\nEOF",
       "cat 0<<EOF\nbody\nEOF",
       "cat 01>out",
       "cat 02>out",
@@ -2782,16 +2667,6 @@ describe.sequential("shell parser service", () => {
         issue: "error_node",
       });
     }
-    const nested = await service.loadParsedShellDocument(
-      "bash -c 'cat >a 0>/tmp/output.py'",
-    );
-    expect(nested.ok).toBe(true);
-    if (!nested.ok) return;
-    expect(nested.document.diagnostics).toContainEqual({
-      kind: "child_parse_failed",
-      span: { start: 8, end: 33 },
-      reason: "unsafe_shell_syntax",
-    });
   });
 
   it("rejects adjacent numeric descriptors across line continuations", async () => {
@@ -2861,13 +2736,6 @@ describe.sequential("shell parser service", () => {
       span: { start: 24, end: 28 },
       destination: { kind: "literal", value: "out" },
     });
-    expect(wrapper.document.embeddedInvocations).toEqual([]);
-    expect(wrapper.document.diagnostics).toContainEqual({
-      kind: "unsupported_wrapper",
-      span: { start: 29, end: 39 },
-      issue: "extra_argument",
-    });
-
     const destination = await service.loadParsedShellDocument('cat >out"put"');
     expect(destination.ok).toBe(true);
     if (!destination.ok) return;
@@ -3059,7 +2927,6 @@ describe.sequential("shell parser service", () => {
     ]);
     expect(result.document.commands).toEqual([]);
     expect(result.document.redirects).toEqual([]);
-    expect(result.document.embeddedInvocations).toEqual([]);
     expect(result.document.diagnostics).toEqual([
       {
         kind: "unsupported_construct",
@@ -3210,6 +3077,95 @@ describe.sequential("shell parser service", () => {
   });
 
   describe("parsed shell document validation", () => {
+    it("rejects deletion of the synthetic dash from an owned heredoc", async () => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(
+        service,
+        "tee - <<EOF >/dev/null\nx\nEOF",
+      );
+      const command = document.commands[0]!;
+      expect(command.arguments).toMatchObject([{ synthetic: true }]);
+      expect(() => {
+        service.assertValidParsedShellDocument({
+          ...document,
+          commands: [{ ...command, arguments: [] }],
+        });
+      }).toThrow(/heredoc stdin argument gap$/);
+    });
+
+    it.each(["cat -", "cat - >f <<EOF\nx\nEOF"])(
+      "rejects a well-formed synthetic dash outside the recovery gap for %s",
+      async (source) => {
+        const service = await freshRealByteService();
+        const recovered = await loadRealDocument(
+          service,
+          "cat - <<EOF\nx\nEOF",
+        );
+        const plain = await loadRealDocument(service, source);
+        const dash = recovered.commands[0]!.arguments[0]!;
+        expect(dash.synthetic).toBe(true);
+        expect(() => {
+          service.assertValidParsedShellDocument({
+            ...plain,
+            commands: [{ ...plain.commands[0]!, arguments: [dash] }],
+          });
+        }).toThrow(/heredoc stdin argument gap$/);
+      },
+    );
+
+    it.each(["header argument", "continuation argument"] as const)(
+      "rejects a synthetic dash in a %s",
+      async (location) => {
+        const service = await freshRealByteService();
+        const recovery = await loadRealDocument(service, "cat - <<EOF\nx\nEOF");
+        const dash = recovery.commands[0]!.arguments[0]!;
+        if (dash.word.kind !== "literal")
+          throw new Error("expected literal dash");
+        const source =
+          location === "header argument"
+            ? "cat <<EOF -\nx\nEOF"
+            : "cat <<EOF && cat -\nx\nEOF";
+        const document = await loadRealDocument(service, source);
+        const heredoc = document.redirects.find(
+          (redirect) => redirect.kind === "heredoc",
+        )!;
+        const start = source.indexOf("-");
+        const span = { start, end: start + 1 };
+        const forged = {
+          ...dash,
+          word: {
+            ...dash.word,
+            rawSpan: span,
+            projection: { ...dash.word.projection, span },
+          },
+        };
+        const continuation = heredoc.header.continuation;
+        const header =
+          location === "header argument"
+            ? { ...heredoc.header, arguments: [forged] }
+            : {
+                ...heredoc.header,
+                continuation: (() => {
+                  if (
+                    continuation?.kind !== "right" ||
+                    continuation.unit.kind !== "command"
+                  )
+                    throw new Error("expected command continuation");
+                  return {
+                    ...continuation,
+                    unit: { ...continuation.unit, arguments: [forged] },
+                  };
+                })(),
+              };
+        expect(() => {
+          service.assertValidParsedShellDocument({
+            ...document,
+            redirects: [{ ...heredoc, header }],
+          });
+        }).toThrow(/argument synthetic$/);
+      },
+    );
+
     it.each([
       ["if list", "if true; then echo x; fi && cat <<EOF\nbody\nEOF"],
       ["for list", "for x in x; do echo x; done && cat <<EOF\nbody\nEOF"],
@@ -3462,49 +3418,25 @@ describe.sequential("shell parser service", () => {
       }
     });
 
-    it("accepts synthetic dash records without requiring an invocation", async () => {
+    it("accepts synthetic dash records for a non-interpreter", async () => {
       const service = await freshRealByteService();
       const recorded = await loadRealDocument(
         service,
-        "python3 - <<EOF\nprint(1)\nEOF",
+        "cat - <<EOF\nprint(1)\nEOF",
       );
       const recordedCommand = recorded.commands[0];
       const recordedDash = recordedCommand?.arguments[0];
-      const recordedInvocation = recorded.embeddedInvocations[0];
       if (
         recordedCommand === undefined ||
         recordedDash === undefined ||
         !recordedDash.synthetic ||
         recordedDash.word.kind !== "literal" ||
         recordedDash.word.syntax !== "synthetic" ||
-        recordedDash.word.value !== "-" ||
-        recordedInvocation?.kind !== "heredoc"
+        recordedDash.word.value !== "-"
       )
         throw new Error("test recorded synthetic dash is incomplete");
       expect(() => {
         service.assertValidParsedShellDocument(recorded);
-      }).not.toThrow();
-
-      const diagnosticProducer = await loadRealDocument(
-        service,
-        "python3 foo - <<EOF\nprint(1)\nEOF",
-      );
-      const diagnosticCommand = diagnosticProducer.commands[0];
-      const diagnosticDash = diagnosticCommand?.arguments.find(
-        (argument) =>
-          argument.synthetic &&
-          argument.word.kind === "literal" &&
-          argument.word.syntax === "synthetic" &&
-          argument.word.value === "-",
-      );
-      if (
-        diagnosticProducer.diagnostics.length === 0 ||
-        diagnosticProducer.embeddedInvocations.length !== 0 ||
-        diagnosticDash === undefined
-      )
-        throw new Error("test diagnostic synthetic dash record is incomplete");
-      expect(() => {
-        service.assertValidParsedShellDocument(diagnosticProducer);
       }).not.toThrow();
     });
 
@@ -3585,8 +3517,6 @@ describe.sequential("shell parser service", () => {
           argument.word.value === "-",
       );
       if (
-        document.diagnostics.length === 0 ||
-        document.embeddedInvocations.length !== 0 ||
         command === undefined ||
         dash === undefined ||
         !dash.synthetic ||
@@ -3623,15 +3553,6 @@ describe.sequential("shell parser service", () => {
       const redirect = document.redirects[0];
       if (command === undefined || redirect === undefined)
         throw new Error("test inline redirect document is incomplete");
-
-      const twoInvocations = await loadRealDocument(
-        service,
-        "python3 -c 'print(1)'; node -e 'console.log(1)'",
-      );
-      const firstInvocation = twoInvocations.embeddedInvocations[0];
-      const secondInvocation = twoInvocations.embeddedInvocations[1];
-      if (firstInvocation === undefined || secondInvocation === undefined)
-        throw new Error("test multiple invocation document is incomplete");
 
       const corruptions: readonly Readonly<{
         label: string;
@@ -3684,29 +3605,6 @@ describe.sequential("shell parser service", () => {
             redirects: [{ ...redirect, ownerId: command.id + 1 }],
           },
         },
-        {
-          label: "stored invocation ID",
-          document: {
-            ...twoInvocations,
-            embeddedInvocations: [
-              { ...firstInvocation, id: firstInvocation.id + 2 },
-              secondInvocation,
-            ],
-          },
-        },
-        {
-          label: "duplicate invocation owner",
-          document: {
-            ...twoInvocations,
-            embeddedInvocations: [
-              firstInvocation,
-              {
-                ...secondInvocation,
-                commandId: firstInvocation.commandId,
-              },
-            ],
-          },
-        },
       ];
 
       for (const corruption of corruptions)
@@ -3717,414 +3615,16 @@ describe.sequential("shell parser service", () => {
         );
     });
 
-    it("rejects one-field direct and env interpreter provenance corruptions", async () => {
+    it("rejects one-field heredoc redirect corruptions", async () => {
       const service = await freshRealByteService();
-      const directDocument = await loadRealDocument(
-        service,
-        "python3 -c 'print(1)'",
-      );
-      const directInvocation = directDocument.embeddedInvocations[0];
-      if (directInvocation?.kind !== "inline")
-        throw new Error("test direct invocation is incomplete");
-
-      const envDocument = await loadRealDocument(
-        service,
-        "env FOO=one BAR=two python3 -c 'print(1)'",
-      );
-      const envInvocation = envDocument.embeddedInvocations[0];
-      if (
-        envInvocation?.kind !== "inline" ||
-        envInvocation.prefix.kind !== "env"
-      )
-        throw new Error("test env invocation is incomplete");
-      const [firstAssignment, secondAssignment] =
-        envInvocation.prefix.assignments;
-      if (firstAssignment === undefined || secondAssignment === undefined)
-        throw new Error("test env assignments are incomplete");
-
-      const corruptions: readonly Readonly<{
-        label: string;
-        document: ParsedShellDocument;
-      }>[] = [
-        {
-          label: "direct prefix",
-          document: {
-            ...directDocument,
-            embeddedInvocations: [
-              {
-                ...directInvocation,
-                prefix: { kind: "env", assignments: [] },
-              },
-            ],
-          },
-        },
-        {
-          label: "direct interpreter location",
-          document: {
-            ...directDocument,
-            embeddedInvocations: [
-              {
-                ...directInvocation,
-                interpreter: {
-                  ...directInvocation.interpreter,
-                  location: { kind: "argument", index: 0 },
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "direct interpreter basename",
-          document: {
-            ...directDocument,
-            embeddedInvocations: [
-              {
-                ...directInvocation,
-                interpreter: {
-                  ...directInvocation.interpreter,
-                  basename: "node",
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "direct interpreter language",
-          document: {
-            ...directDocument,
-            embeddedInvocations: [
-              {
-                ...directInvocation,
-                interpreter: {
-                  ...directInvocation.interpreter,
-                  language: "javascript",
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "env prefix",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              { ...envInvocation, prefix: { kind: "direct" } },
-            ],
-          },
-        },
-        {
-          label: "env interpreter location",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                interpreter: {
-                  ...envInvocation.interpreter,
-                  location: { kind: "argument", index: 0 },
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "env interpreter basename",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                interpreter: { ...envInvocation.interpreter, basename: "node" },
-              },
-            ],
-          },
-        },
-        {
-          label: "env interpreter language",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                interpreter: {
-                  ...envInvocation.interpreter,
-                  language: "javascript",
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "env assignment index",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                prefix: {
-                  ...envInvocation.prefix,
-                  assignments: [
-                    {
-                      ...firstAssignment,
-                      argumentIndex: firstAssignment.argumentIndex + 1,
-                    },
-                    secondAssignment,
-                  ],
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "env assignment name",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                prefix: {
-                  ...envInvocation.prefix,
-                  assignments: [
-                    { ...firstAssignment, name: "OTHER" },
-                    secondAssignment,
-                  ],
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "env assignment value",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                prefix: {
-                  ...envInvocation.prefix,
-                  assignments: [
-                    { ...firstAssignment, value: "different" },
-                    secondAssignment,
-                  ],
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "env assignment order",
-          document: {
-            ...envDocument,
-            embeddedInvocations: [
-              {
-                ...envInvocation,
-                prefix: {
-                  ...envInvocation.prefix,
-                  assignments: [secondAssignment, firstAssignment],
-                },
-              },
-            ],
-          },
-        },
-      ];
-
-      for (const corruption of corruptions)
-        expectParsedShellDocumentInvariant(
-          service,
-          corruption.document,
-          corruption.label,
-        );
-    });
-
-    it("rejects one-field inline argument and payload corruptions", async () => {
-      const service = await freshRealByteService();
-      const document = await loadRealDocument(
-        service,
-        "python3 -c 'print(1)' >/tmp/out3",
-      );
-      const invocation = document.embeddedInvocations[0];
-      const redirect = document.redirects[0];
-      if (invocation?.kind !== "inline" || redirect?.kind !== "file")
-        throw new Error("test inline payload document is incomplete");
-      const lastProjectionPoint = invocation.payload.projection.points.at(-1);
-      if (lastProjectionPoint === undefined)
-        throw new Error("test inline payload projection is incomplete");
-
-      const corruptions: readonly Readonly<{
-        label: string;
-        document: ParsedShellDocument;
-      }>[] = [
-        {
-          label: "inline option index",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              { ...invocation, optionArgumentIndices: [0] },
-            ],
-          },
-        },
-        {
-          label: "inline flag index",
-          document: {
-            ...document,
-            embeddedInvocations: [{ ...invocation, flagArgumentIndex: 99 }],
-          },
-        },
-        {
-          label: "inline payload index",
-          document: {
-            ...document,
-            embeddedInvocations: [{ ...invocation, payloadArgumentIndex: 99 }],
-          },
-        },
-        {
-          label: "inline payload text",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              {
-                ...invocation,
-                payload: { ...invocation.payload, text: "print(2)" },
-              },
-            ],
-          },
-        },
-        {
-          label: "inline payload raw span",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              {
-                ...invocation,
-                payload: {
-                  ...invocation.payload,
-                  rawSpan: {
-                    ...invocation.payload.rawSpan,
-                    end: invocation.payload.rawSpan.end - 1,
-                  },
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "inline payload content span",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              {
-                ...invocation,
-                payload: {
-                  ...invocation.payload,
-                  contentSpan: {
-                    ...invocation.payload.contentSpan,
-                    end: invocation.payload.contentSpan.end - 1,
-                  },
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "inline payload projection span",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              {
-                ...invocation,
-                payload: {
-                  ...invocation.payload,
-                  projection: {
-                    ...invocation.payload.projection,
-                    span: {
-                      ...invocation.payload.projection.span,
-                      end: invocation.payload.projection.span.end - 1,
-                    },
-                  },
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "inline payload projection points",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              {
-                ...invocation,
-                payload: {
-                  ...invocation.payload,
-                  projection: {
-                    ...invocation.payload.projection,
-                    points: [
-                      ...invocation.payload.projection.points.slice(0, -1),
-                      {
-                        ...lastProjectionPoint,
-                        parent: lastProjectionPoint.parent + 1,
-                      },
-                    ],
-                  },
-                },
-              },
-            ],
-          },
-        },
-        {
-          label: "inline payload quote kind",
-          document: {
-            ...document,
-            embeddedInvocations: [
-              {
-                ...invocation,
-                payload: { ...invocation.payload, quoteKind: "double" },
-              },
-            ],
-          },
-        },
-        {
-          label: "inline non-file redirect",
-          document: {
-            ...document,
-            redirects: [{ ...redirect, kind: "herestring" }],
-          } as unknown as ParsedShellDocument,
-        },
-      ];
-
-      for (const corruption of corruptions)
-        expectParsedShellDocumentInvariant(
-          service,
-          corruption.document,
-          corruption.label,
-        );
-    });
-
-    it("rejects one-field heredoc invocation and redirect corruptions", async () => {
-      const service = await freshRealByteService();
-      const stdinDocument = await loadRealDocument(
-        service,
-        "python3 -u - <<'EOF'\nx\nEOF",
-      );
-      const stdinInvocation = stdinDocument.embeddedInvocations[0];
-      const stdinHeredoc = stdinDocument.redirects.find(
-        (redirect) => redirect.kind === "heredoc",
-      );
-      if (
-        stdinInvocation?.kind !== "heredoc" ||
-        stdinHeredoc === undefined ||
-        stdinInvocation.stdinArgumentIndex === null
-      )
-        throw new Error("test stdin heredoc invocation is incomplete");
-
       const nestedDocument = await loadRealDocument(
         service,
         "python3 - <<EOF >out\nx\nEOF",
       );
-      const nestedInvocation = nestedDocument.embeddedInvocations[0];
       const nestedHeredoc = nestedDocument.redirects.find(
         (redirect) => redirect.kind === "heredoc",
       );
-      if (nestedInvocation?.kind !== "heredoc" || nestedHeredoc === undefined)
+      if (nestedHeredoc === undefined)
         throw new Error("test nested heredoc invocation is incomplete");
       const nestedRedirectId = nestedHeredoc.nestedRedirectIds[0];
       const nestedRedirect =
@@ -4133,90 +3633,10 @@ describe.sequential("shell parser service", () => {
           : nestedDocument.redirects[nestedRedirectId];
       if (nestedRedirect?.kind !== "file")
         throw new Error("test nested heredoc redirect is incomplete");
-      const wrongStdinArgumentIndex =
-        stdinInvocation.stdinArgumentIndex === 0 ? 1 : 0;
-
       const corruptions: readonly Readonly<{
         label: string;
         document: ParsedShellDocument;
       }>[] = [
-        {
-          label: "heredoc option index",
-          document: {
-            ...stdinDocument,
-            embeddedInvocations: [
-              { ...stdinInvocation, optionArgumentIndices: [1] },
-            ],
-          },
-        },
-        {
-          label: "heredoc stdin index",
-          document: {
-            ...stdinDocument,
-            embeddedInvocations: [
-              {
-                ...stdinInvocation,
-                stdinArgumentIndex: wrongStdinArgumentIndex,
-              },
-            ],
-          },
-        },
-        {
-          label: "heredoc payload quote kind",
-          document: {
-            ...stdinDocument,
-            embeddedInvocations: [
-              {
-                ...stdinInvocation,
-                payload: { ...stdinInvocation.payload, quoteKind: "single" },
-              },
-            ],
-          },
-        },
-        {
-          label: "missing heredoc payload quote kind",
-          document: {
-            ...stdinDocument,
-            embeddedInvocations: [
-              {
-                ...stdinInvocation,
-                payload: { ...stdinInvocation.payload, quoteKind: undefined },
-              },
-            ],
-          } as unknown as ParsedShellDocument,
-        },
-        {
-          label: "unknown heredoc redirect ID",
-          document: {
-            ...stdinDocument,
-            embeddedInvocations: [
-              { ...stdinInvocation, heredocRedirectId: 999 },
-            ],
-          },
-        },
-        {
-          label: "non-heredoc effective stdin redirect",
-          document: {
-            ...nestedDocument,
-            embeddedInvocations: [
-              {
-                ...nestedInvocation,
-                heredocRedirectId: nestedRedirect.id,
-              },
-            ],
-          },
-        },
-        {
-          label: "heredoc no longer effective stdin",
-          document: {
-            ...nestedDocument,
-            redirects: nestedDocument.redirects.map((redirect) =>
-              redirect.id === nestedRedirect.id
-                ? { ...nestedRedirect, operator: "<" }
-                : redirect,
-            ),
-          },
-        },
         {
           label: "heredoc owner",
           document: {
@@ -4281,122 +3701,6 @@ describe.sequential("shell parser service", () => {
           corruption.document,
           corruption.label,
         );
-    });
-
-    it("rejects one-field child-document and child-failure corruptions", async () => {
-      const service = await freshRealByteService();
-      const unrelatedChild = await loadRealDocument(service, "cat LICENSE");
-      const pythonDocument = await loadRealDocument(
-        service,
-        "python3 -c 'print(1)'",
-      );
-      const pythonInvocation = pythonDocument.embeddedInvocations[0];
-      if (pythonInvocation?.kind !== "inline")
-        throw new Error("test non-Bash invocation is incomplete");
-
-      const bashDocument = await loadRealDocument(
-        service,
-        "bash -c 'cat README.md'",
-      );
-      const bashInvocation = bashDocument.embeddedInvocations[0];
-      if (bashInvocation?.kind !== "inline" || bashInvocation.child === null)
-        throw new Error("test Bash child invocation is incomplete");
-
-      const failedChildSource = `bash -c "cat '"`;
-      const failedChildDocument = await loadRealDocument(
-        service,
-        failedChildSource,
-      );
-      const failedChildInvocation = failedChildDocument.embeddedInvocations[0];
-      const childFailureDiagnostic = failedChildDocument.diagnostics.find(
-        (diagnostic) => diagnostic.kind === "child_parse_failed",
-      );
-      if (
-        failedChildInvocation?.kind !== "inline" ||
-        failedChildInvocation.child !== null ||
-        childFailureDiagnostic === undefined
-      )
-        throw new Error("test child parse failure document is incomplete");
-
-      const cyclicDocument: {
-        source: string;
-        program: ParsedShellDocument["program"];
-        commands: ParsedShellDocument["commands"];
-        redirects: ParsedShellDocument["redirects"];
-        embeddedInvocations: ParsedShellEmbeddedInvocation[];
-        diagnostics: ParsedShellDocument["diagnostics"];
-      } = {
-        ...bashDocument,
-        embeddedInvocations: [...bashDocument.embeddedInvocations],
-      };
-      cyclicDocument.embeddedInvocations[0] = {
-        ...bashInvocation,
-        child: cyclicDocument,
-      };
-
-      const corruptions: readonly Readonly<{
-        label: string;
-        document: ParsedShellDocument;
-      }>[] = [
-        {
-          label: "non-Bash child",
-          document: {
-            ...pythonDocument,
-            embeddedInvocations: [
-              { ...pythonInvocation, child: unrelatedChild },
-            ],
-          },
-        },
-        {
-          label: "Bash child source",
-          document: {
-            ...bashDocument,
-            embeddedInvocations: [{ ...bashInvocation, child: unrelatedChild }],
-          },
-        },
-        {
-          label: "child parse failure span",
-          document: {
-            ...failedChildDocument,
-            diagnostics: failedChildDocument.diagnostics.map((diagnostic) =>
-              diagnostic === childFailureDiagnostic
-                ? {
-                    ...diagnostic,
-                    span: {
-                      ...diagnostic.span,
-                      end: diagnostic.span.end - 1,
-                    },
-                  }
-                : diagnostic,
-            ),
-          },
-        },
-        {
-          label: "child parse failure paired with a child",
-          document: {
-            ...bashDocument,
-            diagnostics: [
-              ...bashDocument.diagnostics,
-              {
-                kind: "child_parse_failed",
-                span: bashInvocation.payload.rawSpan,
-                reason: "unsafe_shell_syntax",
-              },
-            ],
-          },
-        },
-      ];
-
-      for (const corruption of corruptions)
-        expectParsedShellDocumentInvariant(
-          service,
-          corruption.document,
-          corruption.label,
-        );
-
-      expect(() => {
-        service.assertValidParsedShellDocument(cyclicDocument);
-      }, "Bash child cycle").toThrow(/parsed shell document invariant:.*cycle/);
     });
 
     it("rejects one-field malformed program boundary records", async () => {
@@ -5124,20 +4428,17 @@ describe.sequential("shell parser service", () => {
         result,
       );
       expect(parse.mock.calls.length).toBe(parseCount);
-
-      if (fixture.name === "nested-bash-wrapper") {
-        if (!fixture.expected.ok || !result.ok)
-          throw new Error("nested fixture did not parse");
-        const childSource =
-          fixture.expected.document.embeddedInvocations[0]!.child!.source;
-        const child = result.document.embeddedInvocations[0]!.child;
-        expect(child?.source).toBe(childSource);
-        const childParseCount = parse.mock.calls.length;
-        const cachedChild = await service.loadParsedShellDocument(childSource);
-        expect(cachedChild.ok).toBe(true);
-        if (cachedChild.ok) expect(cachedChild.document).toBe(child);
-        expect(parse.mock.calls.length).toBe(childParseCount);
-      }
     }
   });
+
+  it.each(nestedShellParserDocuments)(
+    "parses the wrapper payload independently: $source",
+    async (expected) => {
+      const service = await freshRealByteService();
+      expectDocument(
+        await loadRealDocument(service, expected.source),
+        expected,
+      );
+    },
+  );
 });

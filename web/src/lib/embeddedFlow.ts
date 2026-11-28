@@ -6,11 +6,7 @@ import {
   type FlowSource,
 } from "./contentFlow";
 import { analyzePythonScript } from "./pythonFlow";
-import {
-  getCachedParsedShellDocument,
-  loadParsedShellDocument,
-  type ParseResult,
-} from "./shellParser";
+import { loadParsedShellDocument, type ParseResult } from "./shellParser";
 import { shellFlowDocument } from "./shellSourceTree";
 import { loadTreeSitterLanguage } from "./treeSitterRuntime";
 import { withTreeSitterTree } from "./treeSitterTree";
@@ -91,14 +87,30 @@ async function attachChildren(
   return withChildren(document, children);
 }
 
-function peekChildren(document: FlowDocument): FlowDocument | undefined {
-  const children = new Map<FlowSource, FlowDocument>();
-  for (const { source, language } of pendingChildren(document)) {
-    const child = getCachedEmbeddedAnalysis(language, source.value.text);
-    if (child === undefined) return undefined;
-    if (child !== null) children.set(source, child);
-  }
-  return withChildren(document, children);
+const bashCache = new AsyncLruCache<FlowDocument | null>(8);
+
+async function loadBash(text: string): Promise<FlowDocument | null> {
+  const flow = await loadParsedShellDocument(text).then(
+    parsedShellFlow,
+    () => null,
+  );
+  if (flow === null) return null;
+  const document = await attachChildren(flow, pendingChildren(flow));
+  const sources = document.sources.map((source) => {
+    if (
+      source.child !== null ||
+      source.origin.attributes?.ownsWholeCommand !== true
+    )
+      return source;
+    return {
+      ...source,
+      origin: {
+        ...source.origin,
+        attributes: { ...source.origin.attributes, ownsWholeCommand: false },
+      },
+    };
+  });
+  return { ...document, sources };
 }
 
 const codeModeCache = new AsyncLruCache<FlowDocument>(8);
@@ -126,21 +138,10 @@ async function loadPython(text: string): Promise<FlowDocument | null> {
 const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
   bash: {
     peek(text) {
-      const parsed = getCachedParsedShellDocument(text);
-      if (parsed === undefined) return undefined;
-      const flow = parsedShellFlow(parsed);
-      return flow === null ? null : peekChildren(flow);
+      return bashCache.peek(text);
     },
     load(text) {
-      return loadParsedShellDocument(text).then(
-        (parsed) => {
-          const flow = parsedShellFlow(parsed);
-          if (flow === null) return null;
-          const sources = [...pendingChildren(flow)];
-          return sources.length === 0 ? flow : attachChildren(flow, sources);
-        },
-        () => null,
-      );
+      return bashCache.load(text, () => loadBash(text));
     },
   },
   "codex-code-mode": {
