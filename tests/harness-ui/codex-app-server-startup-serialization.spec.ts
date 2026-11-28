@@ -1,7 +1,7 @@
+import { withBackendProcess } from "../lib/backend";
 import { test, expect } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
-import { execFileSync, spawn } from "child_process";
-import type { ChildProcess } from "child_process";
+import { execFileSync } from "child_process";
 import {
   cpSync,
   existsSync,
@@ -66,34 +66,6 @@ function waitForMessage(
 
     ws.addEventListener("message", onMessage);
   });
-}
-
-async function waitForBackend(proc: ChildProcess): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    if (proc.exitCode !== null)
-      throw new Error(`Backend exited with code ${proc.exitCode}`);
-    try {
-      const response = await fetch("http://localhost:3940");
-      if (response.ok || response.status < 500) return;
-    } catch {
-      // The backend is still starting.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error("Backend did not become ready within 30000ms");
-}
-
-async function stopBackend(proc: ChildProcess): Promise<void> {
-  const exited = new Promise<void>((resolve) =>
-    proc.once("exit", () => resolve()),
-  );
-  try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch {
-    // The backend has already exited.
-  }
-  if (proc.exitCode === null) await exited;
 }
 
 function readStartupRecords(logPath: string): StartupRecord[] {
@@ -213,122 +185,123 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
       ].join("\n"),
     );
 
-    const backend = spawn(process.env.CYDO_BIN!, [], {
-      detached: true,
-      cwd: workDir,
-      env: {
-        ...process.env,
-        CYDO_AUTH: "disabled",
-        HOME: workerHome,
-        CODEX_HOME: sharedHome,
-        CYDO_CODEX_BIN: wrapperPath,
-        CYDO_REAL_CODEX_BIN: realCodexBin,
-        CYDO_APP_SERVER_STARTUP_LOG: logPath,
-        XDG_DATA_HOME: `${workDir}/data`,
-      },
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-
     try {
-      await waitForBackend(backend);
-      const ws = new WebSocket("ws://localhost:3940/ws");
-      await waitForOpen(ws);
+      await withBackendProcess(
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            CYDO_AUTH: "disabled",
+            HOME: workerHome,
+            CODEX_HOME: sharedHome,
+            CYDO_CODEX_BIN: wrapperPath,
+            CYDO_REAL_CODEX_BIN: realCodexBin,
+            CYDO_APP_SERVER_STARTUP_LOG: logPath,
+            XDG_DATA_HOME: `${workDir}/data`,
+          },
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+        async () => {
+          const ws = new WebSocket("ws://localhost:3940/ws");
+          await waitForOpen(ws);
 
-      async function createTask(
-        workspace: string,
-        projectPath: string,
-        agentName: string,
-      ): Promise<number> {
-        const correlationId = `startup-serialization-${agentName}-${workspace}`;
-        const created = waitForMessage(
-          ws,
-          (data) =>
-            data.type === "task_created" &&
-            data.correlation_id === correlationId &&
-            typeof data.tid === "number",
-          540_000,
-        );
-        ws.send(
-          JSON.stringify({
-            type: "create_task",
-            workspace,
-            project_path: projectPath,
-            entry_point: "agentic",
-            agent_name: agentName,
-            correlation_id: correlationId,
-          }),
-        );
-        return (await created).tid;
-      }
+          async function createTask(
+            workspace: string,
+            projectPath: string,
+            agentName: string,
+          ): Promise<number> {
+            const correlationId = `startup-serialization-${agentName}-${workspace}`;
+            const created = waitForMessage(
+              ws,
+              (data) =>
+                data.type === "task_created" &&
+                data.correlation_id === correlationId &&
+                typeof data.tid === "number",
+              540_000,
+            );
+            ws.send(
+              JSON.stringify({
+                type: "create_task",
+                workspace,
+                project_path: projectPath,
+                entry_point: "agentic",
+                agent_name: agentName,
+                correlation_id: correlationId,
+              }),
+            );
+            return (await created).tid;
+          }
 
-      async function completeTurn(tid: number): Promise<void> {
-        const completed = waitForMessage(
-          ws,
-          (data) =>
-            data.tid === tid &&
-            data.event?.type === "turn/result" &&
-            data.event?.subtype === "success",
-          540_000,
-        );
-        ws.send(
-          JSON.stringify({
-            type: "message",
-            correlation_id: randomUUID(),
-            tid,
-            content: [{ type: "text", text: 'Please reply with "done"' }],
-          }),
-        );
-        await completed;
-      }
+          async function completeTurn(tid: number): Promise<void> {
+            const completed = waitForMessage(
+              ws,
+              (data) =>
+                data.tid === tid &&
+                data.event?.type === "turn/result" &&
+                data.event?.subtype === "success",
+              540_000,
+            );
+            ws.send(
+              JSON.stringify({
+                type: "message",
+                correlation_id: randomUUID(),
+                tid,
+                content: [{ type: "text", text: 'Please reply with "done"' }],
+              }),
+            );
+            await completed;
+          }
 
-      async function subscribeTask(tid: number): Promise<void> {
-        const historyEnd = waitForMessage(
-          ws,
-          (data) => data.type === "task_history_end" && data.tid === tid,
-          540_000,
-        );
-        ws.send(JSON.stringify({ type: "request_history", tid }));
-        await historyEnd;
-      }
+          async function subscribeTask(tid: number): Promise<void> {
+            const historyEnd = waitForMessage(
+              ws,
+              (data) => data.type === "task_history_end" && data.tid === tid,
+              540_000,
+            );
+            ws.send(JSON.stringify({ type: "request_history", tid }));
+            await historyEnd;
+          }
 
-      const sharedTasks = await Promise.all([
-        createTask("alpha", alphaProject, "shared-alpha"),
-        createTask("beta", betaProject, "shared-alpha"),
-      ]);
-      await Promise.all(sharedTasks.map(subscribeTask));
-      await Promise.all(sharedTasks.map(completeTurn));
+          const sharedTasks = await Promise.all([
+            createTask("alpha", alphaProject, "shared-alpha"),
+            createTask("beta", betaProject, "shared-alpha"),
+          ]);
+          await Promise.all(sharedTasks.map(subscribeTask));
+          await Promise.all(sharedTasks.map(completeTurn));
 
-      const separateTasks = await Promise.all([
-        createTask("alpha", alphaProject, "separate-first"),
-        createTask("beta", betaProject, "separate-second"),
-      ]);
-      await Promise.all(separateTasks.map(subscribeTask));
-      await Promise.all(separateTasks.map(completeTurn));
-      ws.close();
+          const separateTasks = await Promise.all([
+            createTask("alpha", alphaProject, "separate-first"),
+            createTask("beta", betaProject, "separate-second"),
+          ]);
+          await Promise.all(separateTasks.map(subscribeTask));
+          await Promise.all(separateTasks.map(completeTurn));
+          ws.close();
 
-      const records = readStartupRecords(logPath);
-      const sharedWindows = windowFor(records, sharedHome);
-      expect(sharedWindows).toHaveLength(2);
-      sharedWindows.sort((a, b) =>
-        BigInt(a.start.timestampNs) < BigInt(b.start.timestampNs) ? -1 : 1,
-      );
-      expect(BigInt(sharedWindows[1].start.timestampNs)).toBeGreaterThanOrEqual(
-        BigInt(sharedWindows[0].handoff.timestampNs),
-      );
+          const records = readStartupRecords(logPath);
+          const sharedWindows = windowFor(records, sharedHome);
+          expect(sharedWindows).toHaveLength(2);
+          sharedWindows.sort((a, b) =>
+            BigInt(a.start.timestampNs) < BigInt(b.start.timestampNs) ? -1 : 1,
+          );
+          expect(BigInt(sharedWindows[1].start.timestampNs)).toBeGreaterThanOrEqual(
+            BigInt(sharedWindows[0].handoff.timestampNs),
+          );
 
-      const firstWindows = windowFor(records, firstHome);
-      const secondWindows = windowFor(records, secondHome);
-      expect(firstWindows).toHaveLength(1);
-      expect(secondWindows).toHaveLength(1);
-      const [first, second] = [firstWindows[0], secondWindows[0]].sort(
-        (a, b) =>
-          BigInt(a.start.timestampNs) < BigInt(b.start.timestampNs) ? -1 : 1,
-      );
-      expect(BigInt(second.start.timestampNs)).toBeLessThan(
-        BigInt(first.handoff.timestampNs),
+          const firstWindows = windowFor(records, firstHome);
+          const secondWindows = windowFor(records, secondHome);
+          expect(firstWindows).toHaveLength(1);
+          expect(secondWindows).toHaveLength(1);
+          const [first, second] = [firstWindows[0], secondWindows[0]].sort(
+            (a, b) =>
+              BigInt(a.start.timestampNs) < BigInt(b.start.timestampNs) ? -1 : 1,
+          );
+          expect(BigInt(second.start.timestampNs)).toBeLessThan(
+            BigInt(first.handoff.timestampNs),
+          );
+        },
+        { baseURL: "http://localhost:3940", readinessTimeout: 30_000, requireCleanExit: true },
       );
     } finally {
-      await stopBackend(backend);
       rmSync(workDir, { recursive: true, force: true });
     }
   },
@@ -391,81 +364,82 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
       ].join("\n"),
     );
 
-    const backend = spawn(process.env.CYDO_BIN!, [], {
-      detached: true,
-      cwd: workDir,
-      env: {
-        ...process.env,
-        CYDO_AUTH: "disabled",
-        HOME: workerHome,
-        CODEX_HOME: codexHome,
-        CYDO_CODEX_BIN: wrapperPath,
-        CYDO_REAL_CODEX_BIN: realCodexBin,
-        CYDO_APP_SERVER_STARTUP_LOG: logPath,
-        XDG_DATA_HOME: `${workDir}/data`,
-      },
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-
     try {
-      await waitForBackend(backend);
-      const ws = new WebSocket("ws://localhost:3940/ws");
-      await waitForOpen(ws);
-      const correlationId = "startup-timeout";
-      const created = waitForMessage(
-        ws,
-        (data) =>
-          data.type === "task_created" &&
-          data.correlation_id === correlationId &&
-          typeof data.tid === "number",
-        540_000,
-      );
-      ws.send(
-        JSON.stringify({
-          type: "create_task",
-          workspace: "delayed",
-          project_path: project,
-          entry_point: "agentic",
-          agent_name: "delayed-codex",
-          correlation_id: correlationId,
-        }),
-      );
-      const tid = (await created).tid;
-      const historyEnd = waitForMessage(
-        ws,
-        (data) => data.type === "task_history_end" && data.tid === tid,
-        540_000,
-      );
-      ws.send(JSON.stringify({ type: "request_history", tid }));
-      await historyEnd;
-      ws.send(
-        JSON.stringify({
-          type: "message",
-          correlation_id: randomUUID(),
-          tid,
-          content: [{ type: "text", text: 'Please reply with "done"' }],
-        }),
-      );
+      await withBackendProcess(
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            CYDO_AUTH: "disabled",
+            HOME: workerHome,
+            CODEX_HOME: codexHome,
+            CYDO_CODEX_BIN: wrapperPath,
+            CYDO_REAL_CODEX_BIN: realCodexBin,
+            CYDO_APP_SERVER_STARTUP_LOG: logPath,
+            XDG_DATA_HOME: `${workDir}/data`,
+          },
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+        async (backend) => {
+          const ws = new WebSocket("ws://localhost:3940/ws");
+          await waitForOpen(ws);
+          const correlationId = "startup-timeout";
+          const created = waitForMessage(
+            ws,
+            (data) =>
+              data.type === "task_created" &&
+              data.correlation_id === correlationId &&
+              typeof data.tid === "number",
+            540_000,
+          );
+          ws.send(
+            JSON.stringify({
+              type: "create_task",
+              workspace: "delayed",
+              project_path: project,
+              entry_point: "agentic",
+              agent_name: "delayed-codex",
+              correlation_id: correlationId,
+            }),
+          );
+          const tid = (await created).tid;
+          const historyEnd = waitForMessage(
+            ws,
+            (data) => data.type === "task_history_end" && data.tid === tid,
+            540_000,
+          );
+          ws.send(JSON.stringify({ type: "request_history", tid }));
+          await historyEnd;
+          ws.send(
+            JSON.stringify({
+              type: "message",
+              correlation_id: randomUUID(),
+              tid,
+              content: [{ type: "text", text: 'Please reply with "done"' }],
+            }),
+          );
 
-      await expect
-        .poll(
-          () =>
-            existsSync(logPath) &&
-            readStartupRecords(logPath).some((record) => record.event === "start"),
-        )
-        .toBe(true);
-      await expect
-        .poll(
-          () =>
-            existsSync(logPath) &&
-            readStartupRecords(logPath).some((record) => record.event === "handoff"),
-        )
-        .toBe(true);
-      expect(backend.exitCode).toBeNull();
-      expect((await fetch("http://localhost:3940")).status).toBeLessThan(500);
-      ws.close();
+          await expect
+            .poll(
+              () =>
+                existsSync(logPath) &&
+                readStartupRecords(logPath).some((record) => record.event === "start"),
+            )
+            .toBe(true);
+          await expect
+            .poll(
+              () =>
+                existsSync(logPath) &&
+                readStartupRecords(logPath).some((record) => record.event === "handoff"),
+            )
+            .toBe(true);
+          expect(backend.exitCode).toBeNull();
+          expect((await fetch("http://localhost:3940")).status).toBeLessThan(500);
+          ws.close();
+        },
+        { baseURL: "http://localhost:3940", readinessTimeout: 30_000, requireCleanExit: true },
+      );
     } finally {
-      await stopBackend(backend);
       rmSync(workDir, { recursive: true, force: true });
     }
   },

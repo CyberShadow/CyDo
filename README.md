@@ -248,6 +248,16 @@ original `Host` header. Make sure your TLS certificates cover both names.
 Start CyDo with `CYDO_CONTENT_HOST=cydo-content.example.net`. Without a configured
 content host, remote HTML and SVG are available as source.
 
+### Running under systemd
+
+Set `KillMode=mixed` and `TimeoutStopSec=infinity` in the service's
+`[Service]` section. On stop, systemd sends SIGTERM to the CyDo backend,
+which asks its agents to exit and waits for them. If an agent stalls during
+shutdown, run `systemctl kill --kill-whom=main --signal=SIGTERM cydo.service`
+to send the second signal and have CyDo force-kill the remaining agents.
+
+When signalling CyDo directly, send SIGTERM to the backend PID only.
+
 ### HEIC attachments
 
 On Linux, CyDo discovers `heif-dec` with the libde265 decoder, `jpegtran`,

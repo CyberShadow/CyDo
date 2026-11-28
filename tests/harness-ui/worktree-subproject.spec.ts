@@ -1,49 +1,14 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 import { test, expect, type AgentType } from "../playwright-fixtures";
-import { spawn, execFileSync } from "child_process";
-import type { ChildProcess } from "child_process";
+import { execFileSync } from "child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { writeTestConfig } from "../lib/config";
 
 const BACKEND_URL = "http://localhost:3940";
 
-async function waitForBackend(
-  proc: ChildProcess,
-  timeoutMs = 30_000,
-): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(new Error(`Backend already exited with code ${proc.exitCode}`));
-      return;
-    }
-    proc.on("exit", (code, signal) =>
-      reject(
-        new Error(
-          `Backend exited with ${code}${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      ),
-    );
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(BACKEND_URL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        /* not ready yet */
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(`Backend at ${BACKEND_URL} did not start within ${timeoutMs}ms`);
-  })();
-
-  await Promise.race([polling, processExited]);
-}
-
-function spawnBackend(workDir: string, workerHome: string): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+function backendOptions(workDir: string, workerHome: string): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -52,16 +17,7 @@ function spawnBackend(workDir: string, workerHome: string): ChildProcess {
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function killBackend(proc: ChildProcess): Promise<void> {
-  try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch {
-    /* already gone */
-  }
-  await new Promise<void>((r) => proc.on("exit", () => r()));
+  };
 }
 
 function createWorkDir(suffix: string): { workDir: string; workerHome: string } {
@@ -159,77 +115,80 @@ test(
       relation_type?: string;
     }> = [];
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
 
-      page.on("websocket", (ws) => {
-        ws.on("framereceived", (event) => {
-          try {
-            const data = JSON.parse(event.payload.toString());
-            if (data.type === "task_created") {
-              taskCreatedEvents.push({
-                tid: data.tid,
-                parent_tid: data.parent_tid,
-                relation_type: data.relation_type,
-              });
-            }
-          } catch {
-            /* ignore non-JSON frames */
-          }
-        });
-      });
+          page.on("websocket", (ws) => {
+            ws.on("framereceived", (event) => {
+              try {
+                const data = JSON.parse(event.payload.toString());
+                if (data.type === "task_created") {
+                  taskCreatedEvents.push({
+                    tid: data.tid,
+                    parent_tid: data.parent_tid,
+                    relation_type: data.relation_type,
+                  });
+                }
+              } catch {
+                /* ignore non-JSON frames */
+              }
+            });
+          });
 
-      await page.goto(BACKEND_URL + "/");
+          await page.goto(BACKEND_URL + "/");
 
-      await expect(
-        page.locator(".project-card-title[title='monorepo/project']"),
-      ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title[title='monorepo/project']"),
+          ).toBeVisible();
 
-      await page.locator(".project-card-title[title='monorepo/project']").click();
-      await expect(
-        page.locator(".input-textarea:visible").first(),
-      ).toBeEnabled();
-      await expect(page).toHaveTitle("project — CyDo");
+          await page.locator(".project-card-title[title='monorepo/project']").click();
+          await expect(
+            page.locator(".input-textarea:visible").first(),
+          ).toBeEnabled();
+          await expect(page).toHaveTitle("project — CyDo");
 
-      await page.locator(".input-textarea:visible").first().fill(
-        "call task spike verify current directory",
+          await page.locator(".input-textarea:visible").first().fill(
+            "call task spike verify current directory",
+          );
+          await page.locator(".btn-send:visible").first().click();
+
+          const tasksDir = `${wsRoot}/.cydo/tasks`;
+          let spikeTid: number | null = null;
+          await expect(async () => {
+            spikeTid = taskCreatedEvents.find(
+              (e) => e.relation_type === "subtask",
+            )?.tid ?? null;
+            if (spikeTid !== null) return;
+            const derived = listNumericTaskIds(tasksDir).filter((tid) => tid > 1);
+            spikeTid = derived.length > 0 ? Math.min(...derived) : null;
+            expect(spikeTid).not.toBeNull();
+          }).toPass();
+
+          const workspaceScopedWorktree = `${wsRoot}/.cydo/tasks/${spikeTid!}/worktree`;
+          const repoScopedWorktree = `${repoDir}/.cydo/tasks/${spikeTid!}/worktree`;
+
+          await expect
+            .poll(() => existsSync(workspaceScopedWorktree))
+            .toBe(true);
+          expect(existsSync(repoScopedWorktree)).toBe(false);
+
+          const expectedCwd = `${workspaceScopedWorktree}/project`;
+
+          const expectedHistoryDir = `${claudeDir}/projects/${mangleClaudePath(expectedCwd)}`;
+          await expect
+            .poll(
+              () =>
+                listFilesRecursive(expectedHistoryDir).filter((path) =>
+                  path.endsWith(".jsonl"),
+                ).length,
+            )
+            .toBeGreaterThan(0);
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
       );
-      await page.locator(".btn-send:visible").first().click();
-
-      const tasksDir = `${wsRoot}/.cydo/tasks`;
-      let spikeTid: number | null = null;
-      await expect(async () => {
-        spikeTid = taskCreatedEvents.find(
-          (e) => e.relation_type === "subtask",
-        )?.tid ?? null;
-        if (spikeTid !== null) return;
-        const derived = listNumericTaskIds(tasksDir).filter((tid) => tid > 1);
-        spikeTid = derived.length > 0 ? Math.min(...derived) : null;
-        expect(spikeTid).not.toBeNull();
-      }).toPass();
-
-      const workspaceScopedWorktree = `${wsRoot}/.cydo/tasks/${spikeTid!}/worktree`;
-      const repoScopedWorktree = `${repoDir}/.cydo/tasks/${spikeTid!}/worktree`;
-
-      await expect
-        .poll(() => existsSync(workspaceScopedWorktree))
-        .toBe(true);
-      expect(existsSync(repoScopedWorktree)).toBe(false);
-
-      const expectedCwd = `${workspaceScopedWorktree}/project`;
-
-      const expectedHistoryDir = `${claudeDir}/projects/${mangleClaudePath(expectedCwd)}`;
-      await expect
-        .poll(
-          () =>
-            listFilesRecursive(expectedHistoryDir).filter((path) =>
-              path.endsWith(".jsonl"),
-            ).length,
-        )
-        .toBeGreaterThan(0);
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }
@@ -244,31 +203,34 @@ test(
     const { repoDir } = setupMonorepo(workerHome, wsRoot, agentType);
     const repoRootFile = `${repoDir}/repo-root-write.txt`;
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      await expect(
-        page.locator(".project-card-title[title='monorepo/project']"),
-      ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title[title='monorepo/project']"),
+          ).toBeVisible();
 
-      await page.locator(".project-card-title[title='monorepo/project']").click();
-      await expect(
-        page.locator(".input-textarea:visible").first(),
-      ).toBeEnabled();
+          await page.locator(".project-card-title[title='monorepo/project']").click();
+          await expect(
+            page.locator(".input-textarea:visible").first(),
+          ).toBeEnabled();
 
-      await page.locator(".input-textarea:visible").first().fill(
-        "Please run command sh -lc 'printf sandbox-root-ok > ../repo-root-write.txt && cat ../repo-root-write.txt'",
+          await page.locator(".input-textarea:visible").first().fill(
+            "Please run command sh -lc 'printf sandbox-root-ok > ../repo-root-write.txt && cat ../repo-root-write.txt'",
+          );
+          await page.locator(".btn-send:visible").first().click();
+
+          await expect
+            .poll(() => existsSync(repoRootFile))
+            .toBe(true);
+          expect(readFileSync(repoRootFile, "utf8")).toBe("sandbox-root-ok");
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
       );
-      await page.locator(".btn-send:visible").first().click();
-
-      await expect
-        .poll(() => existsSync(repoRootFile))
-        .toBe(true);
-      expect(readFileSync(repoRootFile, "utf8")).toBe("sandbox-root-ok");
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }

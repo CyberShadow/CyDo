@@ -1,6 +1,7 @@
+import { withBackendProcess } from "../lib/backend";
 import { test as base } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
-import { execFileSync, spawn } from "child_process";
+import { execFileSync } from "child_process";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
 import { join } from "path";
 import { writeTestConfig } from "../lib/config";
@@ -102,36 +103,24 @@ const test = base.extend<WorkerFixtures>({
         encoding: "utf8",
       }).trim();
 
-      const proc = spawn(process.env.CYDO_BIN!, [], {
-        detached: true,
-        cwd: workDir,
-        env: {
-          ...process.env,
-          CYDO_AUTH: "disabled",
-          HOME: workerHome,
-          CYDO_CLAUDE_BIN: wrapperPath,
-          CYDO_REAL_CLAUDE_BIN: realClaudeBin,
-          CYDO_TEST_SECRET_SOURCE: "42",
-          XDG_DATA_HOME: `${workDir}/data`,
-        },
-        stdio: ["ignore", "inherit", "inherit"],
-      });
-
       const baseURL = "http://localhost:3940";
-      for (let i = 0; i < 60; i++) {
-        try {
-          const res = await fetch(baseURL);
-          if (res.ok || res.status < 500) break;
-        } catch {}
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-
-      await use({ baseURL });
-
-      try {
-        process.kill(-proc.pid!, "SIGTERM");
-      } catch {}
-      await new Promise<void>((resolve) => proc.on("exit", resolve));
+      await withBackendProcess(
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            CYDO_AUTH: "disabled",
+            HOME: workerHome,
+            CYDO_CLAUDE_BIN: wrapperPath,
+            CYDO_REAL_CLAUDE_BIN: realClaudeBin,
+            CYDO_TEST_SECRET_SOURCE: "42",
+            XDG_DATA_HOME: `${workDir}/data`,
+          },
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+        () => use({ baseURL }),
+        { baseURL },
+      );
     },
     { scope: "worker" },
   ],

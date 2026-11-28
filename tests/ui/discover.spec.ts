@@ -1,3 +1,4 @@
+import { withBackendProcess } from "../lib/backend";
 import { test } from "../playwright-fixtures";
 import { expect } from "./fixtures";
 import { spawnSync } from "child_process";
@@ -13,9 +14,7 @@ import {
 import { writeTestConfig } from "../lib/config";
 import {
   BACKEND_URL,
-  waitForBackend,
-  spawnBackend,
-  killBackend,
+  backendOptions,
   createWorkDir,
   initGitRepo,
 } from "./discover-helpers";
@@ -44,45 +43,48 @@ test(
       ) + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      // Initial workspace project is visible.
-      await expect(
-        page.locator(".project-card-title", {
-          hasText: "cydo-test-workspace",
-        }),
-      ).toBeVisible();
+          // Initial workspace project is visible.
+          await expect(
+            page.locator(".project-card-title", {
+              hasText: "cydo-test-workspace",
+            }),
+          ).toBeVisible();
 
-      // Update config to add a second workspace.
-      // The backend watches config.yaml via inotify (closeWrite event) and
-      // calls discoverAllWorkspaces() + broadcasts workspaces_list on change.
-      writeTestConfig(
-        configPath,
-        [
-          "workspaces:",
-          "  ws1:",
-          "    root: /tmp/cydo-test-workspace",
-          "  ws2:",
-          `    root: ${wsRoot2}`,
-        ].join("\n") + "\n",
+          // Update config to add a second workspace.
+          // The backend watches config.yaml via inotify (closeWrite event) and
+          // calls discoverAllWorkspaces() + broadcasts workspaces_list on change.
+          writeTestConfig(
+            configPath,
+            [
+              "workspaces:",
+              "  ws1:",
+              "    root: /tmp/cydo-test-workspace",
+              "  ws2:",
+              `    root: ${wsRoot2}`,
+            ].join("\n") + "\n",
+          );
+
+          // The new workspace's project appears after the reload-triggered broadcast.
+          await expect(
+            page.locator(".project-card-title", { hasText: "new-project" }),
+          ).toBeVisible();
+
+          // Original workspace still present.
+          await expect(
+            page.locator(".project-card-title", {
+              hasText: "cydo-test-workspace",
+            }),
+          ).toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
       );
-
-      // The new workspace's project appears after the reload-triggered broadcast.
-      await expect(
-        page.locator(".project-card-title", { hasText: "new-project" }),
-      ).toBeVisible();
-
-      // Original workspace still present.
-      await expect(
-        page.locator(".project-card-title", {
-          hasText: "cydo-test-workspace",
-        }),
-      ).toBeVisible();
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot2, { recursive: true, force: true });
     }
@@ -111,31 +113,34 @@ test(
       ].join("\n") + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
       // The backend must start successfully — discovery failure must not crash it.
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      // Page loads: the backend is alive after the failed discovery.
-      await expect(
-        page.locator(".welcome-page-header .logo-banner"),
-      ).toBeVisible();
+          // Page loads: the backend is alive after the failed discovery.
+          await expect(
+            page.locator(".welcome-page-header .logo-banner"),
+          ).toBeVisible();
 
-      // The good workspace still shows its project.
-      await expect(
-        page.locator(".project-card-title", {
-          hasText: "cydo-test-workspace",
-        }),
-      ).toBeVisible();
+          // The good workspace still shows its project.
+          await expect(
+            page.locator(".project-card-title", {
+              hasText: "cydo-test-workspace",
+            }),
+          ).toBeVisible();
 
-      // The failing workspace is NOT rendered: zero projects → no workspace
-      // group element in the DOM (WelcomePage returns null when projects=[]).
-      await expect(
-        page.locator(".workspace-group-title", { hasText: "badws" }),
-      ).not.toBeVisible();
+          // The failing workspace is NOT rendered: zero projects → no workspace
+          // group element in the DOM (WelcomePage returns null when projects=[]).
+          await expect(
+            page.locator(".workspace-group-title", { hasText: "badws" }),
+          ).not.toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
     }
   },
@@ -209,22 +214,25 @@ test(
       ].join("\n") + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      // project-alpha should appear (not masked)
-      await expect(
-        page.locator(".project-card-title", { hasText: "project-alpha" }),
-      ).toBeVisible();
+          // project-alpha should appear (not masked)
+          await expect(
+            page.locator(".project-card-title", { hasText: "project-alpha" }),
+          ).toBeVisible();
 
-      // project-beta must NOT appear (masked by empty_dir overlay)
-      await expect(
-        page.locator(".project-card-title", { hasText: "project-beta" }),
-      ).not.toBeVisible();
+          // project-beta must NOT appear (masked by empty_dir overlay)
+          await expect(
+            page.locator(".project-card-title", { hasText: "project-beta" }),
+          ).not.toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }
@@ -364,25 +372,28 @@ test(
       ].join("\n") + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      await expect(
-        page.locator(".project-card-title", { hasText: "project-git" }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".project-card-title", { hasText: "project-marker" }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".project-card-title", { hasText: "project-both" }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".project-card-title", { hasText: "plain-dir" }),
-      ).not.toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "project-git" }),
+          ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "project-marker" }),
+          ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "project-both" }),
+          ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "plain-dir" }),
+          ).not.toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }
@@ -417,20 +428,23 @@ test(
       ].join("\n") + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      // Both the outer and inner repos must appear
-      await expect(
-        page.locator(".project-card-title[title='mono']"),
-      ).toBeVisible();
-      await expect(
-        page.locator(".project-card-title[title='mono/sub']"),
-      ).toBeVisible();
+          // Both the outer and inner repos must appear
+          await expect(
+            page.locator(".project-card-title[title='mono']"),
+          ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title[title='mono/sub']"),
+          ).toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }
@@ -465,22 +479,25 @@ test(
       ].join("\n") + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      await expect(
-        page.locator(".project-card-title", { hasText: "alpha" }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".project-card-title", { hasText: "gamma" }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".project-card-title", { hasText: "beta" }),
-      ).not.toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "alpha" }),
+          ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "gamma" }),
+          ).toBeVisible();
+          await expect(
+            page.locator(".project-card-title", { hasText: "beta" }),
+          ).not.toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }
@@ -517,34 +534,37 @@ test(
       ].join("\n") + "\n",
     );
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      // d is too deep — must not appear
-      await expect(
-        page.locator(".project-card-title", { hasText: "d" }),
-      ).not.toBeVisible();
+          // d is too deep — must not appear
+          await expect(
+            page.locator(".project-card-title", { hasText: "d" }),
+          ).not.toBeVisible();
 
-      // Increase depth limit to 4: d IS reachable now
-      writeTestConfig(
-        configPath,
-        [
-          "workspaces:",
-          "  deep:",
-          `    root: ${wsRoot}`,
-          "    project_discovery:",
-          "      is_project: \"{{ has_entry('.git') }}\"",
-          "      recurse_when: \"{{ depth < 4 }}\"",
-        ].join("\n") + "\n",
+          // Increase depth limit to 4: d IS reachable now
+          writeTestConfig(
+            configPath,
+            [
+              "workspaces:",
+              "  deep:",
+              `    root: ${wsRoot}`,
+              "    project_discovery:",
+              "      is_project: \"{{ has_entry('.git') }}\"",
+              "      recurse_when: \"{{ depth < 4 }}\"",
+            ].join("\n") + "\n",
+          );
+
+          await expect(
+            page.locator(".project-card-title", { hasText: "d" }),
+          ).toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
       );
-
-      await expect(
-        page.locator(".project-card-title", { hasText: "d" }),
-      ).toBeVisible();
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(wsRoot, { recursive: true, force: true });
     }

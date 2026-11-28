@@ -1,5 +1,5 @@
+import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
-import { spawn } from "child_process";
 import { mkdirSync, rmSync, symlinkSync } from "fs";
 
 import { assistantText, enterSession, sendMessage } from "./fixtures";
@@ -74,32 +74,20 @@ const test = base.extend<WorkerFixtures>({
       mkdirSync(`${workDir}/data`, { recursive: true });
       symlinkSync("/tmp/cydo-test-workspace/defs", `${workDir}/defs`);
 
-      const proc = spawn(process.env.CYDO_BIN!, [], {
-        detached: true,
-        cwd: workDir,
-        env: {
-          ...process.env,
-          CYDO_AUTH: "disabled",
-          XDG_DATA_HOME: `${workDir}/data`,
-        },
-        stdio: ["ignore", "inherit", "inherit"],
-      });
-
       const baseURL = "http://localhost:3940";
-      for (let i = 0; i < 60; i++) {
-        try {
-          const res = await fetch(baseURL);
-          if (res.ok || res.status < 500) break;
-        } catch {}
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-
-      await use({ baseURL });
-
-      try {
-        process.kill(-proc.pid!, "SIGTERM");
-      } catch {}
-      await new Promise<void>((resolve) => proc.on("exit", resolve));
+      await withBackendProcess(
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            CYDO_AUTH: "disabled",
+            XDG_DATA_HOME: `${workDir}/data`,
+          },
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+        () => use({ baseURL }),
+        { baseURL },
+      );
     },
     { scope: "worker" },
   ],

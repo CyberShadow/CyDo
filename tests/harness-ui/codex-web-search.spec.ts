@@ -1,6 +1,6 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 import { test as base, expect } from "../playwright-fixtures";
-import { spawn } from "child_process";
-import type { ChildProcess } from "child_process";
 import {
   cpSync,
   mkdirSync,
@@ -13,7 +13,6 @@ import {
   sendMessage,
   killSession,
   responseTimeout,
-  killBackend,
 } from "./fixtures";
 
 type RestartableBackend = {
@@ -22,56 +21,12 @@ type RestartableBackend = {
   restart: () => Promise<void>;
 };
 
-async function waitForHttp(
-  baseURL: string,
-  proc?: ChildProcess,
-  timeoutMs = 30_000,
-) {
-  const processExited = proc
-    ? new Promise<never>((_, reject) => {
-        if (proc.exitCode !== null) {
-          reject(
-            new Error(
-              `Backend process already exited with code ${proc.exitCode}`,
-            ),
-          );
-          return;
-        }
-        proc.on("exit", (code, signal) => {
-          reject(
-            new Error(
-              `Backend process exited with code ${code}` +
-                `${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-            ),
-          );
-        });
-      })
-    : new Promise<never>(() => {});
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(baseURL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        // not ready yet
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(`Backend at ${baseURL} did not start in time`);
-  })();
-
-  await Promise.race([polling, processExited]);
-}
-
-function spawnBackend(
+function backendOptions(
   workDir: string,
   workerHome: string,
   codexHome: string,
-): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -81,7 +36,7 @@ function spawnBackend(
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
+  };
 }
 
 const test = base.extend<{ restartableBackend: RestartableBackend }>({
@@ -117,24 +72,11 @@ supports_websockets = false
     );
 
     const baseURL = "http://localhost:3940";
-    let proc = spawnBackend(workDir, workerHome, codexHome);
-    await waitForHttp(baseURL, proc);
-
-    const stop = async () => {
-      await killBackend(proc);
-      // Brief drain for codex to finish writing rollout JSONL
-      await new Promise((r) => setTimeout(r, 5000));
-    };
-
-    const restart = async () => {
-      await stop();
-      proc = spawnBackend(workDir, workerHome, codexHome);
-      await waitForHttp(baseURL, proc);
-    };
-
-    await use({ baseURL, codexHome, restart });
-
-    await killBackend(proc);
+    await withBackendProcess(
+      backendOptions(workDir, workerHome, codexHome),
+      ({ restart }) => use({ baseURL, codexHome, restart }),
+      { baseURL, readinessTimeout: 30_000, drainMs: 5_000 },
+    );
   },
 
   baseURL: async ({ restartableBackend }, use) => {

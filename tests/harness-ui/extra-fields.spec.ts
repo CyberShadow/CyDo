@@ -1,6 +1,7 @@
+import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
 import type { Page } from "@playwright/test";
-import { spawn } from "child_process";
+
 import { mkdirSync, cpSync, symlinkSync } from "fs";
 import * as path from "path";
 import { enterSession, sendMessage, responseTimeout } from "./fixtures";
@@ -31,35 +32,22 @@ const test = base.extend<{}, WorkerFixtures>({
 
       const wrapperPath = path.join(__dirname, "..", "extra-fields-wrapper.sh");
 
-      const proc = spawn(process.env.CYDO_BIN!, [], {
-        detached: true,
-        cwd: workDir,
-        env: {
-          ...process.env,
-          CYDO_AUTH: "disabled",
-          CYDO_CLAUDE_BIN: wrapperPath,
-          CYDO_REAL_CLAUDE_BIN: "claude",
-          XDG_DATA_HOME: `${workDir}/data`,
-        },
-        stdio: ["ignore", "inherit", "inherit"],
-      });
-
-      // Poll for readiness
       const baseURL = "http://localhost:3940";
-      for (let i = 0; i < 60; i++) {
-        try {
-          const res = await fetch(baseURL);
-          if (res.ok || res.status < 500) break;
-        } catch {}
-        await new Promise((r) => setTimeout(r, 500));
-      }
-
-      await use({ port: 3940, baseURL });
-
-      try {
-        process.kill(-proc.pid!, "SIGTERM");
-      } catch {}
-      await new Promise<void>((r) => proc.on("exit", r));
+      await withBackendProcess(
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            CYDO_AUTH: "disabled",
+            CYDO_CLAUDE_BIN: wrapperPath,
+            CYDO_REAL_CLAUDE_BIN: "claude",
+            XDG_DATA_HOME: `${workDir}/data`,
+          },
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+        () => use({ port: 3940, baseURL }),
+        { baseURL },
+      );
     },
     { scope: "worker" },
   ],

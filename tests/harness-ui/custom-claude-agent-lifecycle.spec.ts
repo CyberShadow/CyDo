@@ -1,6 +1,7 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 import { test as base } from "../playwright-fixtures";
-import { spawn, execFileSync, spawnSync } from "child_process";
-import type { ChildProcess } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import {
   mkdirSync,
   symlinkSync,
@@ -26,7 +27,6 @@ import {
   responseTimeout,
   assistantText,
   lastAssistantText,
-  killBackend,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 
@@ -291,13 +291,12 @@ workspaces:
   );
 }
 
-function spawnProfiledBackend(
+function profiledBackendOptions(
   workDir: string,
   workerHome: string,
   backendProfileA: string,
-): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -307,46 +306,7 @@ function spawnProfiledBackend(
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function waitForProfiledBackend(
-  baseURL: string,
-  proc: ChildProcess,
-  timeoutMs = 540_000,
-): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(
-        new Error(`Backend process already exited with code ${proc.exitCode}`),
-      );
-      return;
-    }
-    proc.on("exit", (code, signal) => {
-      reject(
-        new Error(
-          `Backend process exited with code ${code}` +
-            `${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      );
-    });
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(baseURL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        // not ready yet
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(`Backend at ${baseURL} did not start in time`);
-  })();
-
-  await Promise.race([polling, processExited]);
+  };
 }
 
 /**
@@ -372,48 +332,22 @@ const profiledTest = base.extend<{ profileBackend: ProfiledClaudeBackend }>({
     initClaudeProfileDir(profileB);
     writeProfileConfig(configPath, profileB, "Profile B");
 
-    let proc = spawnProfiledBackend(workDir, workerHome, backendProfileA);
-    try {
-      await waitForProfiledBackend(PROFILE_BASE_URL, proc);
-    } catch (e) {
-      try {
-        process.kill(-proc.pid!, "SIGTERM");
-      } catch {
-        // already gone
-      }
-      throw e;
-    }
-
-    let running = true;
-    const stop = async () => {
-      if (!running) return;
-      await killBackend(proc);
-      running = false;
-    };
-    const start = async () => {
-      proc = spawnProfiledBackend(workDir, workerHome, backendProfileA);
-      await waitForProfiledBackend(PROFILE_BASE_URL, proc);
-      running = true;
-    };
-    const restart = async () => {
-      await stop();
-      await start();
-    };
-
-    await use({
-      baseURL: PROFILE_BASE_URL,
-      workDir,
-      workerHome,
-      configPath,
-      backendProfileA,
-      profileB,
-      profileC,
-      stop,
-      start,
-      restart,
-    });
-
-    if (running) await killBackend(proc);
+    await withBackendProcess(
+      profiledBackendOptions(workDir, workerHome, backendProfileA),
+      ({ start, stop, restart }) => use({
+        baseURL: PROFILE_BASE_URL,
+        workDir,
+        workerHome,
+        configPath,
+        backendProfileA,
+        profileB,
+        profileC,
+        stop,
+        start,
+        restart,
+      }),
+      { baseURL: PROFILE_BASE_URL, readinessTimeout: 540_000 },
+    );
   },
   baseURL: async ({ profileBackend }, use) => {
     await use(profileBackend.baseURL);

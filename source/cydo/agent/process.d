@@ -1,7 +1,7 @@
 module cydo.agent.process;
 
 import core.sys.posix.signal : SIGKILL;
-import core.sys.posix.unistd : close, dup;
+import core.sys.posix.unistd : close, dup, setsid;
 import core.time : Duration, MonoTime, seconds;
 
 import std.exception : enforce;
@@ -437,27 +437,25 @@ class AgentProcess
 		tracef("Environment: %s", env);
 		version (Posix)
 		{
-			if (resourceLimits != ProcessResourceLimits.init)
-			{
-				auto preExec = config.preExecDelegate;
-				config.preExecDelegate = delegate() nothrow @nogc @trusted {
-					import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
-						rlimit, setrlimit;
+			auto preExec = config.preExecDelegate;
+			config.preExecDelegate = delegate() nothrow @nogc @trusted {
+				import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
+					rlimit, setrlimit;
 
-					bool apply(int resource, ulong value) nothrow @nogc
-					{
-						if (!value)
-							return true;
-						auto limit = rlimit(value, value);
-						return setrlimit(resource, &limit) == 0;
-					}
+				bool apply(int resource, ulong value) nothrow @nogc
+				{
+					if (!value)
+						return true;
+					auto limit = rlimit(value, value);
+					return setrlimit(resource, &limit) == 0;
+				}
 
-					return (preExec is null || preExec())
-						&& apply(RLIMIT_AS, resourceLimits.addressSpace)
-						&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
-						&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
-				};
-			}
+				return setsid() != -1
+					&& (preExec is null || preExec())
+					&& apply(RLIMIT_AS, resourceLimits.addressSpace)
+					&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
+					&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
+			};
 		}
 		pid = spawnProcess(
 			args,
@@ -1441,4 +1439,30 @@ unittest
 		socketManager.loop();
 		assert(drained && firstExited && lastExited);
 	});
+}
+
+@("AgentProcess starts the child in its own session and reaps it")
+unittest
+{
+	import core.sys.posix.unistd : getsid;
+
+	// Keep the child alive until its session has been observed.
+	auto child = new AgentProcess(["cat"]);
+	auto childPid = child.processId.processID;
+	auto childSession = getsid(childPid);
+	auto parentSession = getsid(0);
+
+	int[] statuses;
+	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	child.onExit = (int status) {
+		watchdog.cancel();
+		statuses ~= status;
+	};
+	child.closeInput();
+	socketManager.loop();
+
+	assert(statuses == [0], "The child must be reaped with a successful exit");
+	assert(parentSession > 0, "Unable to read the parent session ID");
+	assert(childSession == childPid, "The child must lead its own session");
+	assert(childSession != parentSession, "The child must leave the parent session");
 }

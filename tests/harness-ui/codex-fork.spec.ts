@@ -1,6 +1,6 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 import { test as base } from "../playwright-fixtures";
-import { spawn } from "child_process";
-import type { ChildProcess } from "child_process";
 import {
   existsSync,
   mkdirSync,
@@ -21,7 +21,6 @@ import {
   sendMessage,
   killSession,
   endSession,
-  killBackend,
   responseTimeout,
   visibleHistory,
   installCydoE2eBridge,
@@ -713,13 +712,12 @@ workspaces:
   );
 }
 
-function spawnCodexProfiledBackend(
+function codexProfiledBackendOptions(
   workDir: string,
   workerHome: string,
   backendProfileA: string,
-): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -729,46 +727,7 @@ function spawnCodexProfiledBackend(
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function waitForCodexProfiledBackend(
-  baseURL: string,
-  proc: ChildProcess,
-  timeoutMs = 540_000,
-): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(
-        new Error(`Backend process already exited with code ${proc.exitCode}`),
-      );
-      return;
-    }
-    proc.on("exit", (code, signal) => {
-      reject(
-        new Error(
-          `Backend process exited with code ${code}` +
-            `${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      );
-    });
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(baseURL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        // not ready yet
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(`Backend at ${baseURL} did not start in time`);
-  })();
-
-  await Promise.race([polling, processExited]);
+  };
 }
 
 /**
@@ -795,33 +754,26 @@ const codexProfileTest = base.extend<{ profileBackend: ProfiledCodexBackend }>({
     initCodexProfileDir(profileB);
     writeCodexProfileConfig(configPath, profileB, "Profile B");
 
-    const proc = spawnCodexProfiledBackend(
-      workDir,
-      workerHome,
-      backendProfileA,
+    await withBackendProcess(
+      codexProfiledBackendOptions(
+        workDir,
+        workerHome,
+        backendProfileA,
+      ),
+      async () => {
+
+        await use({
+          baseURL: CODEX_PROFILE_BASE_URL,
+          workDir,
+          workerHome,
+          configPath,
+          backendProfileA,
+          profileB,
+          profileC,
+        });
+      },
+      { baseURL: CODEX_PROFILE_BASE_URL, readinessTimeout: 540_000 },
     );
-    try {
-      await waitForCodexProfiledBackend(CODEX_PROFILE_BASE_URL, proc);
-    } catch (e) {
-      try {
-        process.kill(-proc.pid!, "SIGTERM");
-      } catch {
-        // already gone
-      }
-      throw e;
-    }
-
-    await use({
-      baseURL: CODEX_PROFILE_BASE_URL,
-      workDir,
-      workerHome,
-      configPath,
-      backendProfileA,
-      profileB,
-      profileC,
-    });
-
-    await killBackend(proc);
   },
   baseURL: async ({ profileBackend }, use) => {
     await use(profileBackend.baseURL);

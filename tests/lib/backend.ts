@@ -1,5 +1,7 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeTestConfig } from "./config";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,17 +21,50 @@ export interface TestBackend {
   wsDir: string;
 }
 
-/** Stop the leader and kill leftover group members. Return cleanup details on budget expiry. */
-export async function killBackend(
+const trackedBackends = new WeakMap<ChildProcess, string>();
+
+function spawnTrackedBackend(options: SpawnOptions): ChildProcess {
+  const marker = randomUUID();
+  const proc = spawn(process.env.CYDO_BIN!, [], {
+    ...options,
+    detached: true,
+    env: { ...(options.env ?? process.env), CYDO_TEST_BACKEND_ID: marker },
+  });
+  trackedBackends.set(proc, marker);
+  return proc;
+}
+
+function backendStragglers(marker: string): number[] {
+  const pids: number[] = [];
+  const uid = process.getuid!();
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    const path = `/proc/${entry}`;
+    try {
+      if (statSync(path).uid !== uid) continue;
+      const env = readFileSync(`${path}/environ`, "utf8");
+      if (env.split("\0").includes(`CYDO_TEST_BACKEND_ID=${marker}`))
+        pids.push(Number(entry));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH" && code !== "EACCES")
+        throw error;
+    }
+  }
+  return pids;
+}
+
+/** Stop the leader and kill leftover group members. Reject after an expired graceful wait. */
+async function killBackend(
   proc: ChildProcess,
-  budget?: AbortSignal,
   shutdownHangTimeout = 540_000,
   escalationWait = 5_000,
-): Promise<false | { cleanupError?: unknown }> {
-  const pgid = proc.pid!;
-  const signalGroup = (signal: NodeJS.Signals) => {
+): Promise<void> {
+  const pgid = proc.pid;
+  if (pgid === undefined) return;
+  const kill = (pid: number) => {
     try {
-      process.kill(-pgid, signal);
+      process.kill(pid, "SIGKILL");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
@@ -60,35 +95,48 @@ export async function killBackend(
     const gracefulDeadline = AbortSignal.timeout(shutdownHangTimeout);
     if (proc.exitCode === null && proc.signalCode === null)
       proc.kill("SIGTERM");
-    const expired = await waitForExit(
-      budget ? AbortSignal.any([gracefulDeadline, budget]) : gracefulDeadline,
-    );
-    if (!expired) {
-      signalGroup("SIGKILL");
-      return false;
-    }
-
+    const expired = await waitForExit(gracefulDeadline);
+    let cleanupError: unknown;
     try {
-      if (proc.exitCode === null && proc.signalCode === null)
-        proc.kill("SIGTERM");
-      const forcedTimeout = await waitForExit(AbortSignal.timeout(escalationWait));
-      if (forcedTimeout) proc.kill("SIGKILL");
-      signalGroup("SIGKILL");
-      if (forcedTimeout && await waitForExit(AbortSignal.timeout(escalationWait)))
+      let hardKill = false;
+      if (expired) {
+        if (proc.exitCode === null && proc.signalCode === null)
+          proc.kill("SIGTERM");
+        hardKill = await waitForExit(AbortSignal.timeout(escalationWait));
+        if (hardKill) kill(pgid);
+      }
+      kill(-pgid);
+      if (hardKill && await waitForExit(AbortSignal.timeout(escalationWait)))
         throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
-      return {};
-    } catch (cleanupError) {
-      return { cleanupError };
+      const marker = trackedBackends.get(proc);
+      if (marker !== undefined) {
+        const cleanupDeadline = performance.now() + escalationWait;
+        // A child that forks during enumeration only appears in the next scan.
+        let emptyScan = false;
+        for (;;) {
+          const pids = backendStragglers(marker);
+          if (emptyScan && pids.length === 0) break;
+          emptyScan = pids.length === 0;
+          for (const pid of pids) kill(pid);
+          const remaining = cleanupDeadline - performance.now();
+          if (remaining <= 0)
+            throw new Error(`Backend descendants still present at teardown deadline: ${pids.join(", ")}`);
+          await delay(Math.min(50, remaining));
+        }
+      }
+    } catch (error) {
+      cleanupError = error;
     }
+    if (expired) {
+      throw new Error(
+        `Backend ${pgid} exceeded the ${shutdownHangTimeout / 1000}s shutdown timeout`,
+        { cause: cleanupError },
+      );
+    }
+    if (cleanupError !== undefined) throw cleanupError;
   } finally {
     proc.removeListener("exit", onExit!);
   }
-}
-
-function teardownTimeout(pgid: number) {
-  return new Error(
-    `Backend teardown exceeded the shutdown timeout; cleaned process group ${pgid}`,
-  );
 }
 
 export type BackendAuth =
@@ -131,6 +179,80 @@ export async function withBackend<T>(
   if (auth.mode === "password")
     execFileSync(cydo, ["passwd"], { cwd: workDir, env, input: `${auth.password}\n` });
 
+  return withBackendProcess(
+    {
+      cwd: workDir,
+      env,
+      stdio: ["ignore", "inherit", logPath ? "pipe" : "inherit"],
+    },
+    (backend) => run({
+      start: backend.start,
+      stop: backend.stop,
+      restart: backend.restart,
+      get pid() {
+        return backend.pid;
+      },
+      port,
+      baseURL,
+      wsDir,
+      workDir,
+      cwd: workDir,
+      env,
+      executable: cydo,
+      controlSocket,
+    }),
+    {
+      baseURL,
+      budget,
+      readinessRequest,
+      drainMs: budget ? 5_000 : 0,
+      requireCleanExit: true,
+      onSpawn(proc) {
+        if (logPath)
+          proc.stderr!.on("data", (chunk: Buffer) => {
+            appendFileSync(logPath, chunk);
+            process.stderr.write(chunk);
+          });
+      },
+    },
+  );
+}
+
+interface BackendLifecycle {
+  readonly pid: number;
+  readonly exitCode: number | null;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  restart(): Promise<void>;
+}
+
+/** Scope a backend with custom launch options to the fixture callback. */
+export async function withBackendProcess<T>(
+  spawnOptions: SpawnOptions,
+  run: (backend: BackendLifecycle) => Promise<T>,
+  {
+    baseURL,
+    budget,
+    readinessRequest,
+    readinessTimeout = 60_000,
+    drainMs = 0,
+    requireCleanExit = false,
+    onSpawn,
+    shutdownHangTimeout,
+    escalationWait,
+  }: {
+    baseURL?: string;
+    budget?: AbortSignal;
+    readinessRequest?: { path: "/ws"; connection: "close" };
+    readinessTimeout?: number;
+    drainMs?: number;
+    requireCleanExit?: boolean;
+    onSpawn?: (proc: ChildProcess) => void;
+    shutdownHangTimeout?: number;
+    escalationWait?: number;
+  } = {},
+): Promise<T> {
+  budget?.throwIfAborted();
   let onDeadline: (() => void) | undefined;
   const deadline =
     budget &&
@@ -155,17 +277,7 @@ export async function withBackend<T>(
     budget?.throwIfAborted();
     if (closed) throw new Error("Backend fixture has closed");
     if (current) throw new Error("Backend is already running");
-    const proc = spawn(cydo, [], {
-      detached: true,
-      cwd: workDir,
-      env,
-      stdio: ["ignore", "inherit", logPath ? "pipe" : "inherit"],
-    });
-    if (logPath)
-      proc.stderr!.on("data", (chunk: Buffer) => {
-        appendFileSync(logPath, chunk);
-        process.stderr.write(chunk);
-      });
+    const proc = spawnTrackedBackend(spawnOptions);
     const exited = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
@@ -173,10 +285,12 @@ export async function withBackend<T>(
       proc.once("error", reject);
       proc.once("exit", (code, signal) => resolve({ code, signal }));
     });
-    current = { proc, exited };
+    const owned = { proc, exited };
+    current = owned;
     const readiness = new AbortController();
     const waitUntilReady = async () => {
-      for (let attempt = 0; attempt < 120; attempt++) {
+      if (!baseURL) return;
+      for (let elapsed = 0; elapsed < readinessTimeout; elapsed += 500) {
         const response = await fetch(baseURL + (readinessRequest?.path ?? ""), {
           signal: readiness.signal,
           headers: readinessRequest && {
@@ -187,66 +301,60 @@ export async function withBackend<T>(
         if (response && response.status < 500) return;
         await delay(500, undefined, { signal: readiness.signal });
       }
-      throw new Error("Backend did not become ready within 60000ms");
+      throw new Error(`Backend did not become ready within ${readinessTimeout}ms`);
     };
     try {
+      const spawned = once(proc, "spawn");
+      onSpawn?.(proc);
       await Promise.race([
         ...(deadline ? [deadline] : []),
-        waitUntilReady(),
+        spawned.then(waitUntilReady),
         exited.then(({ code, signal }) => {
           throw new Error(`Backend exited before readiness: ${code}/${signal}`);
         }),
       ]);
+    } catch (error) {
+      await terminate(owned).catch((cleanupError) => {
+        console.error("Backend teardown failed:", cleanupError);
+      });
+      throw error;
     } finally {
       readiness.abort();
     }
   };
 
-  const terminate = async (limit: AbortSignal | undefined, final: boolean) => {
-    const process = current;
-    if (!process) return;
-    const { proc, exited } = process;
-    process.shutdown ??= (async () => {
-      const expired =
-        proc.pid === undefined ? false : await killBackend(proc, limit);
-      if (expired) {
+  const terminate = async (owned = current) => {
+    if (!owned) return;
+    const { proc, exited } = owned;
+    owned.shutdown ??= (async () => {
+      try {
+        await killBackend(proc, shutdownHangTimeout, escalationWait);
+        const { code, signal } = await exited;
+        if (requireCleanExit && (code !== 0 || signal !== null))
+          throw new Error(`Backend exited abnormally: ${code}/${signal}`);
+      } finally {
         current = undefined;
-        const timeout: Error = !final && limit?.aborted
-          ? limit.reason
-          : teardownTimeout(proc.pid!);
-        if (expired.cleanupError !== undefined)
-          timeout.cause = expired.cleanupError;
-        throw timeout;
       }
-      const { code, signal } = await exited;
-      current = undefined;
-      if (code !== 0 || signal !== null)
-        throw new Error(`Backend exited abnormally: ${code}/${signal}`);
     })();
-    await process.shutdown;
+    await owned.shutdown;
   };
 
   const stop = async () => {
-    await terminate(budget, false);
+    await terminate();
     // Give agent children time to finish writing JSONL before the backend replays it.
-    if (budget) await delay(5_000, undefined, { signal: budget });
+    if (drainMs) await delay(drainMs, undefined, { signal: budget });
   };
 
   let failed = false;
   try {
     await start();
     const result = run({
-      port,
-      baseURL,
       get pid() {
         return current!.proc.pid!;
       },
-      wsDir,
-      workDir,
-      cwd: workDir,
-      env,
-      executable: cydo,
-      controlSocket,
+      get exitCode() {
+        return current!.proc.exitCode;
+      },
       start,
       stop,
       async restart() {
@@ -262,7 +370,7 @@ export async function withBackend<T>(
     closed = true;
     if (onDeadline) budget?.removeEventListener("abort", onDeadline);
     try {
-      await terminate(budget && AbortSignal.timeout(600_000), true);
+      await terminate();
     } catch (error) {
       if (!failed) throw error;
       console.error("Backend teardown failed:", error);

@@ -1,3 +1,5 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 /**
  * E2E test: workspace pinning for tasks vs. multi-workspace for importable sessions.
  *
@@ -12,8 +14,7 @@
  * independent of the worker-scoped backend fixture.
  */
 import { test, expect } from "../playwright-fixtures";
-import { spawn, execFileSync } from "child_process";
-import type { ChildProcess } from "child_process";
+import { execFileSync } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { writeTestConfig } from "../lib/config";
 
@@ -23,46 +24,8 @@ import { writeTestConfig } from "../lib/config";
 
 const BACKEND_URL = "http://localhost:3940";
 
-async function waitForBackend(
-  proc: ChildProcess,
-  timeoutMs = 30_000,
-): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(new Error(`Backend already exited with code ${proc.exitCode}`));
-      return;
-    }
-    proc.on("exit", (code, signal) =>
-      reject(
-        new Error(
-          `Backend exited with ${code}${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      ),
-    );
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(BACKEND_URL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        /* not ready yet */
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(
-      `Backend at ${BACKEND_URL} did not start within ${timeoutMs}ms`,
-    );
-  })();
-
-  await Promise.race([polling, processExited]);
-}
-
-function spawnBackend(workDir: string, workerHome: string): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+function backendOptions(workDir: string, workerHome: string): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -72,14 +35,7 @@ function spawnBackend(workDir: string, workerHome: string): ChildProcess {
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function killBackend(proc: ChildProcess): Promise<void> {
-  try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch {}
-  await new Promise<void>((r) => proc.on("exit", () => r()));
+  };
 }
 
 function createWorkDir(suffix: string): { workDir: string; workerHome: string } {
@@ -242,44 +198,47 @@ test(
     const dbPath = `${workDir}/data/cydo.db`;
     seedDatabase(dbPath, "alpha", sharedProject, "pinned alpha task");
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      await page.goto(BACKEND_URL + "/");
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async () => {
+          await page.goto(BACKEND_URL + "/");
 
-      // Both workspace sections must appear (both discover "shared-project").
-      await expect(
-        page.locator(".workspace-group-title", { hasText: "alpha" }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".workspace-group-title", { hasText: "beta" }),
-      ).toBeVisible();
+          // Both workspace sections must appear (both discover "shared-project").
+          await expect(
+            page.locator(".workspace-group-title", { hasText: "alpha" }),
+          ).toBeVisible();
+          await expect(
+            page.locator(".workspace-group-title", { hasText: "beta" }),
+          ).toBeVisible();
 
-      const alphaSection = page.locator("section.workspace-group").filter({
-        has: page.locator(".workspace-group-title", { hasText: "alpha" }),
-      });
-      const betaSection = page.locator("section.workspace-group").filter({
-        has: page.locator(".workspace-group-title", { hasText: "beta" }),
-      });
+          const alphaSection = page.locator("section.workspace-group").filter({
+            has: page.locator(".workspace-group-title", { hasText: "alpha" }),
+          });
+          const betaSection = page.locator("section.workspace-group").filter({
+            has: page.locator(".workspace-group-title", { hasText: "beta" }),
+          });
 
-      // Assertion 1: importable task (workspace="") appears in BOTH sections.
-      // enumerateSessions() is async, so wait for it to land.
-      await expect(
-        alphaSection.locator(".sidebar-label", { hasText: "importable shared task" }),
-      ).toBeVisible();
-      await expect(
-        betaSection.locator(".sidebar-label", { hasText: "importable shared task" }),
-      ).toBeVisible();
+          // Assertion 1: importable task (workspace="") appears in BOTH sections.
+          // enumerateSessions() is async, so wait for it to land.
+          await expect(
+            alphaSection.locator(".sidebar-label", { hasText: "importable shared task" }),
+          ).toBeVisible();
+          await expect(
+            betaSection.locator(".sidebar-label", { hasText: "importable shared task" }),
+          ).toBeVisible();
 
-      // Assertion 2: pinned task (workspace="alpha") appears ONLY in alpha.
-      await expect(
-        alphaSection.locator(".sidebar-label", { hasText: "pinned alpha task" }),
-      ).toBeVisible();
-      await expect(
-        betaSection.locator(".sidebar-label", { hasText: "pinned alpha task" }),
-      ).not.toBeVisible();
+          // Assertion 2: pinned task (workspace="alpha") appears ONLY in alpha.
+          await expect(
+            alphaSection.locator(".sidebar-label", { hasText: "pinned alpha task" }),
+          ).toBeVisible();
+          await expect(
+            betaSection.locator(".sidebar-label", { hasText: "pinned alpha task" }),
+          ).not.toBeVisible();
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(sharedRoot, { recursive: true, force: true });
     }

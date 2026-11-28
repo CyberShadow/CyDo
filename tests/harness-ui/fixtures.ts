@@ -3,7 +3,6 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 import { test as base, type AgentType } from "../playwright-fixtures";
 import { withBackend, type BackendAuth, type TestBackend } from "../lib/backend";
 
-export { killBackend } from "../lib/backend";
 export {
   codexRolloutRecords,
   findFileRecursive,

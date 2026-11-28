@@ -1,6 +1,7 @@
+import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
-import { execFileSync, spawn } from "child_process";
+import { execFileSync } from "child_process";
 import { mkdirSync, cpSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 
@@ -108,37 +109,24 @@ supports_websockets = false
         encoding: "utf8",
       }).trim();
 
-      const proc = spawn(process.env.CYDO_BIN!, [], {
-        detached: true,
-        cwd: workDir,
-        env: {
-          ...process.env,
-          CYDO_AUTH: "disabled",
-          HOME: workerHome,
-          CYDO_CLAUDE_BIN: wrapperPath,
-          CYDO_REAL_CLAUDE_BIN: realClaudeBin,
-          CODEX_HOME: codexHome,
-          XDG_DATA_HOME: `${workDir}/data`,
-        },
-        stdio: ["ignore", "inherit", "inherit"],
-      });
-
-      // Poll for readiness on fixed port
       const baseURL = "http://localhost:3940";
-      for (let i = 0; i < 60; i++) {
-        try {
-          const res = await fetch(baseURL);
-          if (res.ok || res.status < 500) break;
-        } catch {}
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-
-      await use({ baseURL });
-
-      try {
-        process.kill(-proc.pid!, "SIGTERM");
-      } catch {}
-      await new Promise<void>((resolve) => proc.on("exit", resolve));
+      await withBackendProcess(
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            CYDO_AUTH: "disabled",
+            HOME: workerHome,
+            CYDO_CLAUDE_BIN: wrapperPath,
+            CYDO_REAL_CLAUDE_BIN: realClaudeBin,
+            CODEX_HOME: codexHome,
+            XDG_DATA_HOME: `${workDir}/data`,
+          },
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+        () => use({ baseURL }),
+        { baseURL },
+      );
     },
     { scope: "worker" },
   ],

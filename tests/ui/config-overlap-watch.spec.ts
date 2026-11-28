@@ -1,6 +1,7 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 import { test, expect } from "../playwright-fixtures";
-import { execFileSync, spawn } from "child_process";
-import type { ChildProcess } from "child_process";
+import { execFileSync } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { writeTestConfig } from "../lib/config";
 
@@ -8,46 +9,8 @@ const BACKEND_PORT =
   process.env.CYDO_TEST_PORT ?? process.env.CYDO_LISTEN_PORT ?? "3940";
 const BACKEND_URL = `http://localhost:${BACKEND_PORT}`;
 
-async function waitForBackend(
-  proc: ChildProcess,
-  timeoutMs = 30_000,
-): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(new Error(`Backend already exited with code ${proc.exitCode}`));
-      return;
-    }
-    proc.on("exit", (code, signal) =>
-      reject(
-        new Error(
-          `Backend exited with ${code}${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      ),
-    );
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(BACKEND_URL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        /* not ready yet */
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(
-      `Backend at ${BACKEND_URL} did not start within ${timeoutMs}ms`,
-    );
-  })();
-
-  await Promise.race([polling, processExited]);
-}
-
-function spawnBackend(workDir: string, workerHome: string): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+function backendOptions(workDir: string, workerHome: string): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -56,16 +19,7 @@ function spawnBackend(workDir: string, workerHome: string): ChildProcess {
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function killBackend(proc: ChildProcess): Promise<void> {
-  try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch {
-    /* already gone */
-  }
-  await new Promise<void>((r) => proc.on("exit", () => r()));
+  };
 }
 
 function createWorkDir(suffix: string): {
@@ -344,9 +298,9 @@ async function rewriteConfigAndWaitForReload(
   });
 }
 
-async function expectBackendAlive(proc: ChildProcess): Promise<void> {
+async function expectBackendAlive(backend: { readonly exitCode: number | null }): Promise<void> {
   await new Promise((r) => setTimeout(r, 500));
-  expect(proc.exitCode, "CyDo backend should still be running").toBeNull();
+  expect(backend.exitCode, "CyDo backend should still be running").toBeNull();
 }
 
 test(
@@ -364,18 +318,21 @@ test(
     mkdirSync(`${repoPath}/.cydo`, { recursive: true });
     writeConfig(configPath, workspaceRoot);
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async (backend) => {
 
-      await requestProjectTaskTypes(`${repoPath}/`);
-      await expectBackendAlive(proc);
+          await requestProjectTaskTypes(`${repoPath}/`);
+          await expectBackendAlive(backend);
 
-      await rewriteConfigAndWaitForReload(configPath, workspaceRoot);
-      await requestProjectTaskTypes(repoPath);
-      await expectBackendAlive(proc);
+          await rewriteConfigAndWaitForReload(configPath, workspaceRoot);
+          await requestProjectTaskTypes(repoPath);
+          await expectBackendAlive(backend);
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      if (proc.exitCode === null) await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -400,19 +357,22 @@ test(
     symlinkSync(realWorkspaceRoot, symlinkWorkspaceRoot);
     writeConfig(configPath, realWorkspaceRoot);
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async (backend) => {
 
-      const symlinkResponsePath = await requestProjectTaskTypes(symlinkRepoPath);
-      expect(symlinkResponsePath).toBe(realRepoPath);
-      await expectBackendAlive(proc);
+          const symlinkResponsePath = await requestProjectTaskTypes(symlinkRepoPath);
+          expect(symlinkResponsePath).toBe(realRepoPath);
+          await expectBackendAlive(backend);
 
-      const realResponsePath = await requestProjectTaskTypes(realRepoPath);
-      expect(realResponsePath).toBe(symlinkResponsePath);
-      await expectBackendAlive(proc);
+          const realResponsePath = await requestProjectTaskTypes(realRepoPath);
+          expect(realResponsePath).toBe(symlinkResponsePath);
+          await expectBackendAlive(backend);
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      if (proc.exitCode === null) await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(symlinkWorkspaceRoot, { recursive: true, force: true });
       rmSync(realWorkspaceRoot, { recursive: true, force: true });
@@ -438,94 +398,90 @@ test(
     symlinkSync(realWorkspaceRoot, symlinkWorkspaceRoot);
     writeConfig(configPath, realWorkspaceRoot);
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
-      const tid = await new Promise<number>((resolve, reject) => {
-        const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
-        ws.binaryType = "arraybuffer";
-        let createdTid: number | undefined;
-        const timeout = setTimeout(() => {
-          ws.close();
-          reject(new Error("Timed out waiting for task_created"));
-        }, 10_000);
-        ws.addEventListener("open", () => {
-          ws.send(
-            JSON.stringify({
-              type: "create_task",
-              workspace: "parent",
-              project_path: symlinkRepoPath,
-              entry_point: "agentic",
-              correlation_id: "symlink-create",
-            }),
-          );
-        });
-        ws.addEventListener("message", (ev) => {
-          const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-            type?: string;
-            tid?: number;
-            task?: { tid?: number; project_path?: string };
-          };
-          if (msg.type === "task_created" && msg.tid !== undefined) {
-            createdTid = msg.tid;
-            return;
-          }
-          if (msg.type === "task_updated" && msg.task?.tid === createdTid) {
-            clearTimeout(timeout);
-            ws.close();
-            expect(msg.task.project_path).toBe(realRepoPath);
-            resolve(msg.task.tid);
-          }
-        });
-        ws.addEventListener("error", () => {
-          clearTimeout(timeout);
-          reject(new Error("WebSocket error while creating task"));
-        });
-      });
-      expect(tid).toBeGreaterThan(0);
-      await expectBackendAlive(proc);
-      await killBackend(proc);
-
-      const restarted = spawnBackend(workDir, workerHome);
-      try {
-        await waitForBackend(restarted);
-        const projectPath = await new Promise<string>((resolve, reject) => {
-          const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
-          ws.binaryType = "arraybuffer";
-          const timeout = setTimeout(() => {
-            ws.close();
-            reject(new Error("Timed out waiting for persisted tasks_list"));
-          }, 10_000);
-          ws.addEventListener("message", (ev) => {
-            const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-              type?: string;
-              complete?: boolean;
-              tasks?: { tid: number; project_path: string }[];
-            };
-            const task = msg.tasks?.find((entry) => entry.tid === tid);
-            if (msg.type === "tasks_list" && task) {
-              clearTimeout(timeout);
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async (backend) => {
+          const tid = await new Promise<number>((resolve, reject) => {
+            const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
+            ws.binaryType = "arraybuffer";
+            let createdTid: number | undefined;
+            const timeout = setTimeout(() => {
               ws.close();
-              resolve(task.project_path);
-              return;
-            }
-            if (msg.type === "tasks_list" && msg.complete === true) {
+              reject(new Error("Timed out waiting for task_created"));
+            }, 10_000);
+            ws.addEventListener("open", () => {
+              ws.send(
+                JSON.stringify({
+                  type: "create_task",
+                  workspace: "parent",
+                  project_path: symlinkRepoPath,
+                  entry_point: "agentic",
+                  correlation_id: "symlink-create",
+                }),
+              );
+            });
+            ws.addEventListener("message", (ev) => {
+              const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
+                type?: string;
+                tid?: number;
+                task?: { tid?: number; project_path?: string };
+              };
+              if (msg.type === "task_created" && msg.tid !== undefined) {
+                createdTid = msg.tid;
+                return;
+              }
+              if (msg.type === "task_updated" && msg.task?.tid === createdTid) {
+                clearTimeout(timeout);
+                ws.close();
+                expect(msg.task.project_path).toBe(realRepoPath);
+                resolve(msg.task.tid);
+              }
+            });
+            ws.addEventListener("error", () => {
               clearTimeout(timeout);
+              reject(new Error("WebSocket error while creating task"));
+            });
+          });
+          expect(tid).toBeGreaterThan(0);
+          await expectBackendAlive(backend);
+          await backend.restart();
+          const projectPath = await new Promise<string>((resolve, reject) => {
+            const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
+            ws.binaryType = "arraybuffer";
+            const timeout = setTimeout(() => {
               ws.close();
-              reject(new Error(`Persisted task ${tid} was absent from tasks_list`));
-            }
+              reject(new Error("Timed out waiting for persisted tasks_list"));
+            }, 10_000);
+            ws.addEventListener("message", (ev) => {
+              const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
+                type?: string;
+                complete?: boolean;
+                tasks?: { tid: number; project_path: string }[];
+              };
+              const task = msg.tasks?.find((entry) => entry.tid === tid);
+              if (msg.type === "tasks_list" && task) {
+                clearTimeout(timeout);
+                ws.close();
+                resolve(task.project_path);
+                return;
+              }
+              if (msg.type === "tasks_list" && msg.complete === true) {
+                clearTimeout(timeout);
+                ws.close();
+                reject(new Error(`Persisted task ${tid} was absent from tasks_list`));
+              }
+            });
+            ws.addEventListener("error", () => {
+              clearTimeout(timeout);
+              reject(new Error("WebSocket error while loading persisted task"));
+            });
           });
-          ws.addEventListener("error", () => {
-            clearTimeout(timeout);
-            reject(new Error("WebSocket error while loading persisted task"));
-          });
-        });
-        expect(projectPath).toBe(realRepoPath);
-      } finally {
-        if (restarted.exitCode === null) await killBackend(restarted);
-      }
+          expect(projectPath).toBe(realRepoPath);
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      if (proc.exitCode === null) await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(symlinkWorkspaceRoot, { recursive: true, force: true });
       rmSync(realWorkspaceRoot, { recursive: true, force: true });
@@ -548,18 +504,21 @@ test(
     writeFileSync(regularFilePath, "file\n");
     writeConfig(configPath, workspaceRoot);
 
-    const proc = spawnBackend(workDir, workerHome);
     try {
-      await waitForBackend(proc);
+      await withBackendProcess(
+        backendOptions(workDir, workerHome),
+        async (backend) => {
 
-      await requestInvalidProjectTaskTypes(missingProjectPath);
-      await expectBackendAlive(proc);
-      await requestInvalidTaskCreation(missingProjectPath);
-      await expectBackendAlive(proc);
-      await requestInvalidProjectTaskTypes(regularFilePath);
-      await expectBackendAlive(proc);
+          await requestInvalidProjectTaskTypes(missingProjectPath);
+          await expectBackendAlive(backend);
+          await requestInvalidTaskCreation(missingProjectPath);
+          await expectBackendAlive(backend);
+          await requestInvalidProjectTaskTypes(regularFilePath);
+          await expectBackendAlive(backend);
+        },
+        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      );
     } finally {
-      if (proc.exitCode === null) await killBackend(proc);
       rmSync(workDir, { recursive: true, force: true });
       rmSync(workspaceRoot, { recursive: true, force: true });
     }

@@ -1,7 +1,8 @@
+import { withBackendProcess } from "../lib/backend";
+import type { SpawnOptions } from "node:child_process";
 import { test as isolatedTest } from "../playwright-fixtures";
 import type { Locator } from "@playwright/test";
-import type { ChildProcess } from "child_process";
-import { spawn } from "child_process";
+
 import {
   mkdirSync,
   rmSync,
@@ -11,6 +12,7 @@ import {
 import { writeTestConfig } from "../lib/config";
 
 import type { AgentType, Page } from "./fixtures";
+
 import {
   test,
   expect,
@@ -138,41 +140,8 @@ async function createEditableStoppedSession(page: Page, agentType: AgentType) {
   return { historyPath };
 }
 
-async function waitForBackend(proc: ChildProcess, timeoutMs = 30_000): Promise<void> {
-  const processExited = new Promise<never>((_, reject) => {
-    if (proc.exitCode !== null) {
-      reject(new Error(`Backend already exited with code ${proc.exitCode}`));
-      return;
-    }
-    proc.on("exit", (code, signal) =>
-      reject(
-        new Error(
-          `Backend exited with ${code}${signal ? ` (signal ${signal})` : ""} before becoming ready`,
-        ),
-      ),
-    );
-  });
-
-  const polling = (async () => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(BACKEND_URL);
-        if (res.ok || res.status < 500) return;
-      } catch {
-        // not ready yet
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    throw new Error(`Backend at ${BACKEND_URL} did not start within ${timeoutMs}ms`);
-  })();
-
-  await Promise.race([polling, processExited]);
-}
-
-function spawnBackend(workDir: string, workerHome: string): ChildProcess {
-  return spawn(process.env.CYDO_BIN!, [], {
-    detached: true,
+function backendOptions(workDir: string, workerHome: string): SpawnOptions {
+  return {
     cwd: workDir,
     env: {
       ...process.env,
@@ -182,14 +151,7 @@ function spawnBackend(workDir: string, workerHome: string): ChildProcess {
       XDG_DATA_HOME: `${workDir}/data`,
     },
     stdio: ["ignore", "inherit", "inherit"],
-  });
-}
-
-async function killBackend(proc: ChildProcess): Promise<void> {
-  try {
-    process.kill(-proc.pid!, "SIGTERM");
-  } catch {}
-  await new Promise<void>((r) => proc.on("exit", () => r()));
+  };
 }
 
 function createImportWorkDir(suffix: string): { workDir: string; workerHome: string } {
@@ -328,53 +290,56 @@ isolatedTest("editing the second identical raw line rewrites that physical JSONL
     ["workspaces:", "  testws:", `    root: ${projectPath}`].join("\n") + "\n",
   );
 
-  const proc = spawnBackend(workDir, workerHome);
   try {
-    await waitForBackend(proc);
-    await page.goto(BACKEND_URL + "/");
+    await withBackendProcess(
+      backendOptions(workDir, workerHome),
+      async () => {
+        await page.goto(BACKEND_URL + "/");
 
-    const importableLabel = page.locator(
-      ".project-card-sessions .sidebar-item .sidebar-label",
-      { hasText: duplicatePrompt },
+        const importableLabel = page.locator(
+          ".project-card-sessions .sidebar-item .sidebar-label",
+          { hasText: duplicatePrompt },
+        );
+        await expect(importableLabel).toBeVisible();
+        await importableLabel.click();
+
+        await expect(duplicatePromptText(page)).toHaveCount(2);
+
+        await page.getByRole("button", { name: "Import Session" }).click();
+        await expect(page.locator(".btn-banner-resume")).toBeVisible();
+
+        const duplicateValue = await openRawEditorForUserMessage(page, duplicatePrompt);
+        const rawLinesBefore = readHistoryFile(historyPath)
+          .split("\n")
+          .filter((line) => line.trim().length > 0);
+        expect(rawLinesBefore.filter((line) => line === duplicateRawLine)).toHaveLength(2);
+
+        const replacement = `duplicate imported line fixed ${Date.now()}`;
+        const rewrittenValue = rewriteVisibleText(duplicateValue, duplicatePrompt, replacement);
+
+        await page.locator(".raw-edit-textarea").fill(rewrittenValue);
+        await page.locator(".edit-actions .btn-primary").click();
+
+        await expect(duplicatePromptText(page)).toHaveCount(1);
+        await expect(
+          page.locator(".message.user-message .user-text").getByText(replacement, {
+            exact: true,
+          }),
+        ).toBeVisible();
+
+        const rewrittenLines = readHistoryFile(historyPath)
+          .split("\n")
+          .filter((line) => line.trim().length > 0);
+        const originalIndex = rewrittenLines.indexOf(duplicateRawLine);
+        const replacementIndex = rewrittenLines.findIndex((line) => line.includes(replacement));
+        expect(rewrittenLines.filter((line) => line === duplicateRawLine)).toHaveLength(1);
+        expect(originalIndex).toBeGreaterThanOrEqual(0);
+        expect(replacementIndex).toBeGreaterThanOrEqual(0);
+        expect(originalIndex).toBeLessThan(replacementIndex);
+      },
+      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
     );
-    await expect(importableLabel).toBeVisible();
-    await importableLabel.click();
-
-    await expect(duplicatePromptText(page)).toHaveCount(2);
-
-    await page.getByRole("button", { name: "Import Session" }).click();
-    await expect(page.locator(".btn-banner-resume")).toBeVisible();
-
-    const duplicateValue = await openRawEditorForUserMessage(page, duplicatePrompt);
-    const rawLinesBefore = readHistoryFile(historyPath)
-      .split("\n")
-      .filter((line) => line.trim().length > 0);
-    expect(rawLinesBefore.filter((line) => line === duplicateRawLine)).toHaveLength(2);
-
-    const replacement = `duplicate imported line fixed ${Date.now()}`;
-    const rewrittenValue = rewriteVisibleText(duplicateValue, duplicatePrompt, replacement);
-
-    await page.locator(".raw-edit-textarea").fill(rewrittenValue);
-    await page.locator(".edit-actions .btn-primary").click();
-
-    await expect(duplicatePromptText(page)).toHaveCount(1);
-    await expect(
-      page.locator(".message.user-message .user-text").getByText(replacement, {
-        exact: true,
-      }),
-    ).toBeVisible();
-
-    const rewrittenLines = readHistoryFile(historyPath)
-      .split("\n")
-      .filter((line) => line.trim().length > 0);
-    const originalIndex = rewrittenLines.indexOf(duplicateRawLine);
-    const replacementIndex = rewrittenLines.findIndex((line) => line.includes(replacement));
-    expect(rewrittenLines.filter((line) => line === duplicateRawLine)).toHaveLength(1);
-    expect(originalIndex).toBeGreaterThanOrEqual(0);
-    expect(replacementIndex).toBeGreaterThanOrEqual(0);
-    expect(originalIndex).toBeLessThan(replacementIndex);
   } finally {
-    await killBackend(proc);
     rmSync(workDir, { recursive: true, force: true });
   }
 });
@@ -438,55 +403,58 @@ isolatedTest("editing replayed steering raw JSON rewrites the earlier enqueue li
     ["workspaces:", "  testws:", `    root: ${projectPath}`].join("\n") + "\n",
   );
 
-  const proc = spawnBackend(workDir, workerHome);
   try {
-    await waitForBackend(proc);
-    await page.goto(BACKEND_URL + "/");
+    await withBackendProcess(
+      backendOptions(workDir, workerHome),
+      async () => {
+        await page.goto(BACKEND_URL + "/");
 
-    const importableLabel = page.locator(".project-card-sessions .sidebar-item .sidebar-label").first();
-    await expect(importableLabel).toBeVisible();
-    await importableLabel.click();
+        const importableLabel = page.locator(".project-card-sessions .sidebar-item .sidebar-label").first();
+        await expect(importableLabel).toBeVisible();
+        await importableLabel.click();
 
-    await expect(
-      page.locator(".message.user-message", { hasText: steeringPrompt }),
-    ).toBeVisible();
-    await expect(
-      page.locator(".message.assistant-message", { hasText: assistantReply }),
-    ).toBeVisible();
+        await expect(
+          page.locator(".message.user-message", { hasText: steeringPrompt }),
+        ).toBeVisible();
+        await expect(
+          page.locator(".message.assistant-message", { hasText: assistantReply }),
+        ).toBeVisible();
 
-    await page.getByRole("button", { name: "Import Session" }).click();
-    await expect(page.locator(".btn-banner-resume")).toBeVisible();
+        await page.getByRole("button", { name: "Import Session" }).click();
+        await expect(page.locator(".btn-banner-resume")).toBeVisible();
 
-    const currentValue = await openRawEditorForUserMessage(page, steeringPrompt);
-    expect(currentValue).toContain('"operation": "enqueue"');
+        const currentValue = await openRawEditorForUserMessage(page, steeringPrompt);
+        expect(currentValue).toContain('"operation": "enqueue"');
 
-    const replacement = `queued steering fixed ${Date.now()}`;
-    const rewrittenValue = rewriteVisibleText(currentValue, steeringPrompt, replacement);
+        const replacement = `queued steering fixed ${Date.now()}`;
+        const rewrittenValue = rewriteVisibleText(currentValue, steeringPrompt, replacement);
 
-    await page.locator(".raw-edit-textarea").fill(rewrittenValue);
-    await page.locator(".edit-actions .btn-primary").click();
+        await page.locator(".raw-edit-textarea").fill(rewrittenValue);
+        await page.locator(".edit-actions .btn-primary").click();
 
-    await expect(
-      page.locator(".message.user-message", { hasText: steeringPrompt }),
-    ).not.toBeVisible();
-    await expect(
-      page.locator(".message.user-message", { hasText: replacement }),
-    ).toBeVisible();
-    await expect(
-      page.locator(".message.assistant-message", { hasText: assistantReply }),
-    ).toBeVisible();
+        await expect(
+          page.locator(".message.user-message", { hasText: steeringPrompt }),
+        ).not.toBeVisible();
+        await expect(
+          page.locator(".message.user-message", { hasText: replacement }),
+        ).toBeVisible();
+        await expect(
+          page.locator(".message.assistant-message", { hasText: assistantReply }),
+        ).toBeVisible();
 
-    const rewrittenLines = readHistoryFile(historyPath)
-      .split("\n")
-      .filter((line) => line.trim().length > 0);
-    expect(rewrittenLines).toHaveLength(5);
-    expect(rewrittenLines[1]).toContain(replacement);
-    expect(rewrittenLines[1]).toContain('"operation":"enqueue"');
-    expect(rewrittenLines[2]).toBe(dequeueRawLine);
-    expect(rewrittenLines[3]).toBe(assistantRawLine);
-    expect(rewrittenLines[4]).toBe(discoverabilityRawLine);
+        const rewrittenLines = readHistoryFile(historyPath)
+          .split("\n")
+          .filter((line) => line.trim().length > 0);
+        expect(rewrittenLines).toHaveLength(5);
+        expect(rewrittenLines[1]).toContain(replacement);
+        expect(rewrittenLines[1]).toContain('"operation":"enqueue"');
+        expect(rewrittenLines[2]).toBe(dequeueRawLine);
+        expect(rewrittenLines[3]).toBe(assistantRawLine);
+        expect(rewrittenLines[4]).toBe(discoverabilityRawLine);
+      },
+      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+    );
   } finally {
-    await killBackend(proc);
     rmSync(workDir, { recursive: true, force: true });
   }
 });
