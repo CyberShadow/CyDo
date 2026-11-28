@@ -1,4 +1,5 @@
 // Vendored from https://github.com/github/quote-selection (MIT license)
+// CyDo extension: use source annotations for fully selected Markdown.
 
 function indexInList(li: Element): number {
   const parent = li.parentNode;
@@ -193,13 +194,172 @@ for (let level = 2; level <= 6; ++level) {
   filters[`H${level}`] = filters.H1!;
 }
 
+const sourceAttribute = "data-markdown";
+
+// Legacy filters flatten ancestors to text and prefix its lines. Carry each
+// source through them as one private code point per source line, chosen
+// absent from the fragment so no text join can form one. The filters still
+// see the line breaks, so they add their prefixes between the lines.
+function replaceMarkdownSource(root: DocumentFragment): Map<string, string[]> {
+  const markup = new XMLSerializer().serializeToString(root);
+  const occupied = new Set<string>();
+  for (const character of markup) occupied.add(character);
+  const sources = new Map<string, string[]>();
+  let code = 0xe000;
+  for (const el of root.querySelectorAll<HTMLElement>(`[${sourceAttribute}]`)) {
+    if (!root.contains(el)) continue; // An outer annotation already won.
+    const source = el.getAttribute(sourceAttribute)!;
+    if (!source) {
+      el.remove();
+      continue;
+    }
+
+    let marker: string;
+    do {
+      if (code === 0xf900) code = 0xf0000;
+      if (code === 0xffffe) code = 0x100000;
+      if (code > 0x10fffd) throw new Error("No private code point is free");
+      marker = String.fromCodePoint(code++);
+    } while (occupied.has(marker));
+    const lines = source.split("\n");
+    sources.set(marker, lines);
+    const text = lines.map(() => marker).join("\n");
+    if (el.tagName === "SPAN") {
+      el.replaceWith(text);
+    } else {
+      const block = document.createElement("p");
+      block.textContent = text;
+      el.replaceWith(block);
+    }
+  }
+  return sources;
+}
+
+// Each source run lies in one text node: filters flatten a whole subtree.
+function restoreMarkdownSource(
+  root: DocumentFragment,
+  sources: Map<string, string[]>,
+): void {
+  if (sources.size === 0) return;
+  const markers = new RegExp(`[${[...sources.keys()].join("")}]`, "u");
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const texts: Text[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    texts.push(node as Text);
+  }
+  for (const text of texts) {
+    const nodes: (string | Node)[] = [];
+    let rest = text.data;
+    for (let match = markers.exec(rest); match; match = markers.exec(rest)) {
+      const marker = match[0];
+      const lines = sources.get(marker);
+      if (!lines) throw new Error("A quote source was split");
+      sources.delete(marker);
+      const end = rest.lastIndexOf(marker) + marker.length;
+      const separators = rest.slice(match.index, end).split(marker);
+      if (separators.length !== lines.length + 1) {
+        throw new Error("A quote source lost its line structure");
+      }
+      const span = document.createElement("span");
+      span.style.whiteSpace = "pre-wrap";
+      span.textContent = lines.map((line, i) => separators[i] + line).join("");
+      nodes.push(rest.slice(0, match.index), span);
+      rest = rest.slice(end);
+    }
+    if (nodes.length > 0) text.replaceWith(...nodes, rest);
+  }
+  if (sources.size > 0) throw new Error("A quote source was dropped");
+}
+
+// A browser selection of all the visible text of an element usually ends
+// inside text nodes. Extend coincident edges so cloneContents includes the
+// annotation even when both selection endpoints are inside that element.
+// Excluded renderer UI and task checkboxes do not block a text edge.
+function markdownAncestorsAtEdge(
+  node: Node,
+  offset: number,
+  start: boolean,
+): HTMLElement[] {
+  const length =
+    node instanceof CharacterData ? node.length : node.childNodes.length;
+  if (offset !== (start ? 0 : length)) return [];
+
+  const ancestors: HTMLElement[] = [];
+  for (
+    let current: Node | null = node;
+    current?.parentNode;
+    current = current.parentNode
+  ) {
+    if (
+      current instanceof HTMLElement &&
+      current.hasAttribute(sourceAttribute)
+    ) {
+      ancestors.push(current);
+    }
+    let sibling = start ? current.previousSibling : current.nextSibling;
+    while (
+      sibling instanceof Element &&
+      (sibling.getAttribute(sourceAttribute) === "" || isCheckbox(sibling))
+    ) {
+      sibling = start ? sibling.previousSibling : sibling.nextSibling;
+    }
+    if (sibling) break;
+  }
+  return ancestors.reverse();
+}
+
+function includeMarkdownAncestors(range: Range): void {
+  const { startContainer, startOffset, endContainer, endOffset } = range;
+  const starts = markdownAncestorsAtEdge(startContainer, startOffset, true);
+  const ends = markdownAncestorsAtEdge(endContainer, endOffset, false);
+  const first = starts.find(
+    (el) => !el.contains(endContainer) || ends.includes(el),
+  );
+  const last = ends.find(
+    (el) => !el.contains(startContainer) || starts.includes(el),
+  );
+  if (first) range.setStartBefore(first);
+  if (last) range.setEndAfter(last);
+}
+
+// cloneContents copies attributes even on the ancestors it only partly
+// selected. Follow the original and cloned boundary paths to clear those.
+function partialCloneAncestors(
+  range: Range,
+  clone: DocumentFragment,
+  start: boolean,
+): Element[] {
+  const common = range.commonAncestorContainer;
+  let node: Node | null = start ? range.startContainer : range.endContainer;
+  const path: Node[] = [];
+  while (node && node !== common) {
+    path.push(node);
+    node = node.parentNode;
+  }
+  const ancestors: Element[] = [];
+  let copy: Node = clone;
+  for (const original of path.reverse()) {
+    copy = (start ? copy.firstChild : copy.lastChild)!;
+    if (
+      original instanceof Element &&
+      original.hasAttribute(sourceAttribute) &&
+      copy instanceof Element
+    ) {
+      ancestors.push(copy);
+    }
+  }
+  return ancestors;
+}
+
 export function insertMarkdownSyntax(root: DocumentFragment): void {
+  const sources = replaceMarkdownSource(root);
   const nodeIterator = document.createNodeIterator(
     root,
     NodeFilter.SHOW_ELEMENT,
     {
       acceptNode(node: Node) {
         if (
+          node instanceof HTMLElement &&
           node.nodeName in filters &&
           !skipNode(node) &&
           (hasContent(node) || isCheckbox(node))
@@ -227,23 +387,33 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
   for (const el of results) {
     el.replaceWith(filters[el.nodeName]!(el));
   }
+
+  restoreMarkdownSource(root, sources);
 }
 
 export function extractFragment(
   range: Range,
   selector: string,
 ): DocumentFragment {
+  range = range.cloneRange();
+  includeMarkdownAncestors(range);
   const startNode = range.startContainer;
   if (
     !startNode ||
     !startNode.parentNode ||
-    !(startNode.parentNode instanceof HTMLElement)
+    !(startNode.parentNode instanceof Element)
   ) {
-    throw new Error("the range must start within an HTMLElement");
+    throw new Error("the range must start within an Element");
   }
   const parent = startNode.parentNode;
 
   let fragment = range.cloneContents();
+  for (const ancestor of [
+    ...partialCloneAncestors(range, fragment, true),
+    ...partialCloneAncestors(range, fragment, false),
+  ]) {
+    ancestor.removeAttribute(sourceAttribute);
+  }
   if (selector) {
     const contentElement = fragment.querySelector(selector);
     if (contentElement) {
