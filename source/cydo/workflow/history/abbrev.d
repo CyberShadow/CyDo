@@ -5,6 +5,7 @@ import std.logger : tracef;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.domain.tasks.model : extractEventFromEnvelope;
+import cydo.protocol : translatedEventAs;
 
 /// Fields used to extract message text after the site's outer parse.
 package(cydo) mixin template MessageTextFields()
@@ -78,122 +79,6 @@ package(cydo) string messageText(P)(const ref P event)
 	return "";
 }
 
-/// Extract text content from a translated protocol event. Handles agnostic
-/// protocol (item/started user_message, item/completed) and legacy formats.
-package(cydo) string extractMessageText(string event)
-{
-	import ae.utils.json : jsonParse, JSONOptional, JSONPartial;
-
-	// Try top-level text field first (item/started user_message, item/completed text items)
-	@JSONPartial
-	static struct TopTextProbe
-	{
-		@JSONOptional string type;
-		string text;
-		bool pending;
-	}
-
-	try
-	{
-		auto probe = jsonParse!TopTextProbe(event);
-		if (probe.type == "agent/context")
-			return null;
-		if (probe.text.length > 0 && !probe.pending)
-			return probe.text;
-	}
-	catch (Exception) {}
-
-	// Try result field (turn/result events — Codex emits the assistant text here)
-	@JSONPartial
-	static struct ResultFieldProbe { string result; }
-
-	try
-	{
-		auto probe = jsonParse!ResultFieldProbe(event);
-		if (probe.result.length > 0)
-			return probe.result;
-	}
-	catch (Exception) {}
-
-	// Try top-level string content (item/delta text_delta merged events)
-	@JSONPartial
-	static struct FlatStringProbe { string content; string delta_type; }
-
-	try
-	{
-		auto probe = jsonParse!FlatStringProbe(event);
-		if (probe.delta_type == "text_delta" && probe.content.length > 0)
-			return probe.content;
-	}
-	catch (Exception) {}
-
-	// Try string content (legacy user messages)
-	@JSONPartial
-	static struct StringMsg { string content; }
-	@JSONPartial
-	static struct StringProbe { StringMsg message; bool pending; }
-
-	try
-	{
-		auto probe = jsonParse!StringProbe(event);
-		if (probe.message.content.length > 0 && !probe.pending)
-			return probe.message.content;
-	}
-	catch (Exception) {}
-
-	// Try nested params.item.text (Codex item/completed agentMessage events)
-	@JSONPartial
-	static struct ParamsItemTextInner { string text; }
-	@JSONPartial
-	static struct ParamsItemParamsInner { ParamsItemTextInner item; }
-	@JSONPartial
-	static struct ParamsItemProbe { ParamsItemParamsInner params; }
-
-	try
-	{
-		auto probe = jsonParse!ParamsItemProbe(event);
-		if (probe.params.item.text.length > 0)
-			return probe.params.item.text;
-	}
-	catch (Exception) {}
-
-	// Try flat array content (agnostic assistant messages: content at top level)
-	@JSONPartial
-	static struct Block { string type; string text; }
-	@JSONPartial
-	static struct FlatProbe { Block[] content; }
-
-	try
-	{
-		auto probe = jsonParse!FlatProbe(event);
-		string result;
-		foreach (ref block; probe.content)
-			if (block.type == "text")
-				result ~= block.text;
-		if (result.length > 0)
-			return result;
-	}
-	catch (Exception) {}
-
-	// Try wrapped array content (legacy format with message wrapper)
-	@JSONPartial
-	static struct ArrayMsg { Block[] content; }
-	@JSONPartial
-	static struct ArrayProbe { ArrayMsg message; }
-
-	try
-	{
-		auto probe = jsonParse!ArrayProbe(event);
-		string result;
-		foreach (ref block; probe.message.content)
-			if (block.type == "text")
-				result ~= block.text;
-		return result;
-	}
-	catch (Exception e)
-	{ tracef("extractAssistantText: all parse attempts failed: %s", e.msg); return ""; }
-}
-
 private string abbreviateText(string text, size_t threshold)
 {
 	import std.regex : replaceAll;
@@ -209,27 +94,48 @@ private string abbreviateText(string text, size_t threshold)
 /// Build an abbreviated conversation history string from raw history envelope strings.
 /// Performs two passes: first counting stats for the header, then building abbreviated
 /// entries walking history in reverse.
-package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
+package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes, string sourcePath = null)
 {
-	import ae.utils.json : jsonParse, JSONOptional, JSONPartial;
+	// First pass: classify events and count stats for the header.
+	import std.format : format;
+	import std.string : strip;
 
-	@JSONPartial static struct TypeProbe { @JSONOptional string type; }
-
-	// First pass: keep conversation events and count stats for the header.
-	string[] events;
-	events.reserve(envelopes.length);
+	@JSONPartial static struct HistoryEventHead
+	{
+		string type;
+		@JSONOptional string item_type;
+		@JSONOptional JSONFragment tool_result;
+		mixin MessageTextFields;
+	}
+	HistoryEventHead[] history;
 	int userMsgCount = 0;
 	int toolUseCount = 0;
-	foreach (envelope; envelopes)
+	foreach (i, envelope; envelopes)
 	{
-		auto event = extractEventFromEnvelope(envelope);
-		if (event.length == 0 || jsonParse!TypeProbe(event).type == "agent/context")
+		if (sourcePath !is null && envelope.strip.length == 0)
 			continue;
-		events ~= event;
-		import std.algorithm : canFind;
-		if (event.canFind(`"user_message"`))
+
+		string event;
+		HistoryEventHead head;
+		try
+		{
+			event = extractEventFromEnvelope(envelope);
+			if (event.length == 0)
+				continue;
+			head = sourcePath is null
+				? translatedEventAs!HistoryEventHead(event)
+				: jsonParse!HistoryEventHead(event);
+		}
+		catch (Exception e)
+		{
+			if (sourcePath is null)
+				throw e;
+			throw new Exception(format!"%s:%d: %s"(sourcePath, i + 1, e.msg));
+		}
+		history ~= head;
+		if (head.type == "item/started" && head.item_type == "user_message")
 			userMsgCount++;
-		if (event.canFind(`"tool_use"`))
+		if (head.type == "item/started" && head.item_type == "tool_use")
 			toolUseCount++;
 	}
 
@@ -251,15 +157,13 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 	//   Copilot:       turn/result (set) -> item/completed (replace) -> item/delta (replace)
 	bool lastEntryFromNonDelta = false;
 
-	foreach_reverse (event; events)
+	foreach_reverse (ref head; history)
 	{
-		import std.algorithm : canFind;
-
 		string entry;
 
-		if (event.canFind(`"user_message"`))
+		if (head.type == "item/started" && head.item_type == "user_message")
 		{
-			auto text = extractMessageText(event);
+			auto text = messageText(head);
 			if (text.length > 0)
 			{
 				seenAssistantText = false;
@@ -270,7 +174,7 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 			else
 				continue;
 		}
-		else if (event.canFind(`"turn/result"`))
+		else if (head.type == "turn/result")
 		{
 			// turn/result echoes the full assistant response. Used as a fallback source
 			// when no item/delta text_delta events are present (e.g. Codex). For Claude
@@ -278,30 +182,30 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 			// replaces this entry, so we mark it as supersedable (lastEntryFromNonDelta).
 			if (seenAssistantText)
 				continue;
-			auto text = extractMessageText(event);
+			auto text = messageText(head);
 			if (text.length == 0)
 				continue;
 			seenAssistantText = true;
 			lastEntryFromNonDelta = true;
 			entry = "A: " ~ abbreviateText(text, truncThreshold);
 		}
-		else if (event.canFind(`"item/completed"`) ||
-		         (event.canFind(`"item/delta"`) && event.canFind(`"text_delta"`)))
+		else if (head.type == "item/completed" ||
+		         (head.type == "item/delta" && head.delta_type == "text_delta"))
 		{
-			auto text = extractMessageText(event);
+			auto text = messageText(head);
 			if (text.length == 0)
 				continue;
 
 			if (!seenAssistantText)
 			{
 				seenAssistantText = true;
-				lastEntryFromNonDelta = event.canFind(`"item/completed"`);
+				lastEntryFromNonDelta = head.type == "item/completed";
 				entry = "A: " ~ abbreviateText(text, truncThreshold);
 			}
 			else if (lastEntryFromNonDelta && !turnCollapsed)
 			{
 				entries[$ - 1] = "A: " ~ abbreviateText(text, truncThreshold);
-				lastEntryFromNonDelta = event.canFind(`"item/completed"`);
+				lastEntryFromNonDelta = head.type == "item/completed";
 				continue;
 			}
 			else
@@ -315,7 +219,8 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 					continue;
 			}
 		}
-		else if (event.canFind(`"tool_use"`) || event.canFind(`"tool_result"`))
+		else if ((head.type == "item/started" && head.item_type == "tool_use")
+			|| (head.type == "item/result" && head.tool_result.json !is null))
 		{
 			if (seenAssistantText)
 			{
@@ -383,7 +288,6 @@ unittest
 		prompt, envelope(promptContext), reply, envelope(toolContext),
 	]);
 	assert(history == buildAbbreviatedHistoryFromStrings([prompt, reply]), history);
-	assert(extractMessageText(toolContext).length == 0);
 }
 
 unittest
@@ -468,4 +372,158 @@ unittest
 		auto probe = jsonParse!Probe(event);
 		assert(messageText(probe) == expected, event);
 	}
+}
+
+unittest
+{
+	auto history = buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":"user_message","text":"Run the command"}}`,
+		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":"tool_use","text":"shell","input":{"query":"user_message"}}}`,
+	]);
+
+	assert(history == "[Session: 1 user messages, 1 tool uses]\n\nUSER: Run the command");
+}
+
+unittest
+{
+	auto history = buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0,"event":{"item_type":"user_message","text":"hello from user","type":"item\/started"}}`,
+	]);
+
+	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello from user");
+}
+
+unittest
+{
+	string historyWithResult(string result)
+	{
+		return buildAbbreviatedHistoryFromStrings([
+			`{"sid":1,"timestamp":0,"event":` ~ result ~ `}`,
+			`{"sid":1,"timestamp":0,"event":{"type":"turn/result","result":"Command finished."}}`,
+		]);
+	}
+
+	enum header = "[Session: 0 user messages, 0 tool uses]\n\n";
+	assert(historyWithResult(`{"tool_result":{"ok":true},"type":"item\/result"}`)
+		== header ~ "[...]\n\nA: Command finished.");
+	assert(historyWithResult(`{"type":"item/result"}`)
+		== header ~ "A: Command finished.");
+	assert(historyWithResult(`{"type":"item/result","metadata":{"tool_result":{"ok":true}}}`)
+		== header ~ "A: Command finished.");
+}
+
+@("Abbreviated history counts and collapses only outer tool starts")
+unittest
+{
+	enum tool = `{"sid":1,"event":{"item_type":"tool_use","type":"item\/started"}}`;
+	enum decoy = `{"sid":1,"event":{"item_type":"text","input":{"item_type":"tool_use"},"type":"item/started"}}`;
+	enum reply = `{"sid":1,"event":{"result":"reply","type":"turn/result"}}`;
+	enum oneTool = "[Session: 0 user messages, 1 tool uses]\n\n";
+	enum noTools = "[Session: 0 user messages, 0 tool uses]\n\n";
+
+	assert(buildAbbreviatedHistoryFromStrings([tool]) == oneTool);
+	assert(buildAbbreviatedHistoryFromStrings([decoy]) == noTools);
+	assert(buildAbbreviatedHistoryFromStrings([tool, reply]) == oneTool ~ "[...]\n\nA: reply");
+	assert(buildAbbreviatedHistoryFromStrings([decoy, reply]) == noTools ~ "A: reply");
+}
+
+@("Abbreviated history ignores nested text_delta on a non-text delta")
+unittest
+{
+	assert(buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"event":{"text":"observable if misclassified","delta_type":"thinking_delta",`
+			~ `"input":{"delta_type":"text_delta"},"type":"item/delta"}}`,
+	]) == "[Session: 0 user messages, 0 tool uses]\n\n");
+}
+
+@("Abbreviated history recognizes escaped assistant event types")
+unittest
+{
+	enum header = "[Session: 0 user messages, 0 tool uses]\n\n";
+	assert(buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0,"event":{"result":"turn reply","type":"turn\/result"}}`,
+	]) == header ~ "A: turn reply");
+	assert(buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0,"event":{"item_type":"text","text":"completed reply","type":"item\/completed"}}`,
+	]) == header ~ "A: completed reply");
+	assert(buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0,"event":{"content":"streamed reply","delta_type":"text_delta","type":"item\/delta"}}`,
+	]) == header ~ "A: streamed reply");
+}
+
+@("Abbreviated history ignores assistant event types in tool inputs")
+unittest
+{
+	enum header = "[Session: 0 user messages, 1 tool uses]\n\n";
+	foreach (input; [
+		`{"type":"turn/result","result":"nested reply"}`,
+		`{"type":"item/completed","item_type":"text","text":"nested reply"}`,
+		`{"type":"item/delta","delta_type":"text_delta","content":"nested reply"}`,
+	])
+	{
+		auto envelope = `{"sid":1,"timestamp":0,"event":{"item_type":"tool_use","text":"tool label","input":`
+			~ input ~ `,"type":"item/started"}}`;
+		assert(buildAbbreviatedHistoryFromStrings([envelope]) == header);
+	}
+}
+
+@("Abbreviated live history rejects a malformed translated event")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	// Truncation fails during envelope extraction. A wrong field type in a
+	// valid envelope reaches translated event classification.
+	assertThrown!AssertError(buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":[]}}`,
+	]));
+}
+
+@("replay history reports malformed rows at their physical line")
+unittest
+{
+	import std.algorithm : startsWith;
+	import std.exception : collectExceptionMsg;
+
+	enum path = "/replay/context.jsonl";
+	foreach (badRow; [
+		`{"sid":1,"timestamp":0,`,
+		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":[]}}`,
+	])
+	{
+		auto message = collectExceptionMsg(buildAbbreviatedHistoryFromStrings([
+			`{"sid":1,"timestamp":0}`,
+			" \t",
+			badRow,
+		], path));
+		assert(message.startsWith(path ~ ":3: "), message);
+	}
+}
+
+@("replay history skips blank lines and valid envelopes without events")
+unittest
+{
+	auto history = buildAbbreviatedHistoryFromStrings([
+		`{"sid":1,"timestamp":0}`,
+		"",
+		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":"user_message","text":"hello"}}`,
+		" \t",
+		`{"sid":1,"timestamp":0,"metadata":{"event":{"type":"turn/result","result":"hidden"}}}`,
+	], "/replay/context.jsonl");
+
+	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello");
+}
+
+@("Abbreviated history parses one translated event per live envelope")
+unittest
+{
+	import cydo.protocol : translatedEventParses;
+	auto before = translatedEventParses;
+	auto text = buildAbbreviatedHistoryFromStrings([
+		`{"tid":7,"event":{"type":"item/started","item_type":"user_message","text":"hello"}}`,
+		`{"tid":7,"event":{"type":"turn/result","result":"reply"}}`,
+	]);
+	assert(translatedEventParses == before + 2);
+	assert(text == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello\n\nA: reply");
 }

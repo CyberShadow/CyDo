@@ -42,7 +42,7 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 	buildTaskTypesListForProject, buildWorkspacesList;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost;
-import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings, extractMessageText;
+import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings;
 import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.questions.router : makeQuestionMessage;
@@ -100,6 +100,28 @@ private struct ReplayMeta
 {
 	@JSONOptional string agentName;
 	@JSONOptional string agentType;
+}
+
+private string replaySuggestionHistory(string context, string sourcePath)
+{
+	import std.string : splitLines;
+
+	return buildAbbreviatedHistoryFromStrings(context.splitLines(), sourcePath);
+}
+
+@("Suggestion replay splits CR-separated context and counts physical rows")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	enum first = `{"event":{"type":"item/started","item_type":"user_message","text":"First prompt"}}`;
+	enum second = `{"event":{"type":"item/started","item_type":"user_message","text":"Second prompt"}}`;
+	auto history = replaySuggestionHistory(first ~ "\r" ~ second, "context.jsonl");
+	assert(history.canFind("First prompt") && history.canFind("Second prompt"), history);
+	auto error = collectException(replaySuggestionHistory(
+		first ~ "\r\r" ~ second ~ "\r{", "context.jsonl"));
+	assert(error && error.msg.canFind("context.jsonl:4:"), error ? error.msg : "expected a parse error");
 }
 
 private string replayConfiguredAgentName(ReplayMeta meta, ref CydoConfig config)
@@ -562,7 +584,6 @@ static:
 
 		import std.file : exists, readText;
 		import std.path : buildPath;
-		import std.string : strip, splitLines;
 		import ae.utils.json : jsonParse;
 		import cydo.agent.contract : Agent;
 		import cydo.domain.task_types.definition : substituteVars;
@@ -598,17 +619,7 @@ static:
 		// Parse meta.json
 		auto meta = jsonParse!ReplayMeta(readText(metaPath));
 
-		// Parse context.jsonl — one envelope per non-empty line
-		string[] envelopes;
-		foreach (line; readText(contextPath).splitLines())
-		{
-			auto s = line.strip();
-			if (s.length > 0)
-				envelopes ~= s;
-		}
-
-		// Build abbreviated history and prompt
-		auto history = buildAbbreviatedHistoryFromStrings(envelopes);
+		auto history = replaySuggestionHistory(readText(contextPath), contextPath);
 		stderr.writeln("=== Abbreviated Context ===");
 		stderr.writeln(history);
 		stderr.writeln("===========================");
