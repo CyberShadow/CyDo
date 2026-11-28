@@ -1689,7 +1689,12 @@ function findContextOwnerIndex(
   }
 
   for (let i = s.messages.length - 1; i >= 0; i--) {
-    if (s.messages[i]!.nativeId === owner.id) return i;
+    const message = s.messages[i]!;
+    if (
+      message.nativeId === owner.id ||
+      message.noticeNativeIds?.includes(owner.id)
+    )
+      return i;
   }
   return -1;
 }
@@ -1714,7 +1719,33 @@ function applyContextOperation(
     return;
   }
 
-  appendRawSource(b, msg, event, op.seq);
+  const source = b.array(msg.contextSourceOrder ?? []);
+  msg.contextSourceOrder = source;
+  let index = source.length;
+  while (index > 0 && source[index - 1]!.order > op.order) index--;
+  if (index === source.length) {
+    appendRawSource(b, msg, event, op.seq);
+  } else {
+    // A pending owner became known after a later record already reached this message.
+    const raw = b.array(msg.rawSource as unknown[]);
+    raw.splice(raw.indexOf(source[index]!.event), 0, event);
+    msg.rawSource = raw;
+    if (op.seq != null) {
+      const seqs = b.array(
+        Array.isArray(msg.seq) ? msg.seq : msg.seq == null ? [] : [msg.seq],
+      );
+      const nextSeq = source
+        .slice(index)
+        .find((entry) => entry.seq != null)?.seq;
+      seqs.splice(
+        nextSeq == null ? seqs.length : seqs.indexOf(nextSeq),
+        0,
+        op.seq,
+      );
+      msg.seq = seqs;
+    }
+  }
+  source.splice(index, 0, op);
   if (!isDisplayedContext(event) || event.setup_anchor) return;
 
   if (event.owner.kind === "tool") {
@@ -1729,7 +1760,21 @@ function applyContextOperation(
     block.contextRecords.push(event);
   } else {
     msg.contextRecords = b.array(msg.contextRecords ?? []);
-    msg.contextRecords.push(event);
+    const next = source
+      .slice(index + 1)
+      .find(
+        ({ event: later }) =>
+          later.owner.kind === "message" &&
+          isDisplayedContext(later) &&
+          !later.setup_anchor,
+      );
+    if (next)
+      msg.contextRecords.splice(
+        msg.contextRecords.indexOf(next.event),
+        0,
+        event,
+      );
+    else msg.contextRecords.push(event);
   }
 }
 
@@ -1756,7 +1801,12 @@ function reduceAgentContext(
     t.pendingContext.set(key, pending);
   };
 
-  applyOrHold(event.owner, { kind: "owner", event, seq });
+  applyOrHold(event.owner, {
+    kind: "owner",
+    event,
+    seq,
+    order: t.nextContextOrder++,
+  });
   if (event.setup_anchor && isDisplayedContext(event)) {
     applyOrHold(
       { kind: "message", id: event.setup_anchor },
@@ -1985,6 +2035,7 @@ function reduceTaskDiagnostic(
   seq?: number,
   ts?: number,
 ): SessionState {
+  const noticeUuid = msg.type === "agent/notice" ? msg.uuid : undefined;
   const hookOutput =
     msg.type === "agent/notice" && msg.collapsible
       ? { stdout: msg.stdout, stderr: msg.stderr, output: msg.output }
@@ -1997,6 +2048,11 @@ function reduceTaskDiagnostic(
     const updated = b.object(messages[i]!);
     messages[i] = updated;
     appendRawSource(b, updated, msg, seq);
+    if (noticeUuid)
+      updated.noticeNativeIds = [
+        ...(updated.noticeNativeIds ?? []),
+        noticeUuid,
+      ];
     const creationOrder = updated.nextCreationOrder ?? 0;
     updated.nextCreationOrder = creationOrder + 1;
     const itemId = `diagnostic-${++t.msgIdCounter}`;
@@ -2032,6 +2088,7 @@ function reduceTaskDiagnostic(
         subject: msg.subject,
         hookOutput,
       },
+      nativeId: noticeUuid,
       rawSource: msg,
       seq,
       ts,
@@ -2065,6 +2122,7 @@ export function reduceMessageIn(
       break;
     case "turn/stop":
     case "session/compacted":
+    case "agent/notice":
     case "agent/command_output":
       if (msg.uuid) established = { kind: "message", id: msg.uuid };
       break;

@@ -116,6 +116,7 @@ function resetTaskTimeline(
     ...task,
     messages: [],
     pendingContext: new Map(),
+    nextContextOrder: 0,
     streamingMessageCount: 0,
     replacementEvents: new Map(),
     sessionInfo: null,

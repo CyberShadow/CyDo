@@ -46,20 +46,141 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 	@JSONOptional JSONFragment toolUseResult;
 	@JSONOptional JSONFragment tool_use_result;
 
-	static ClaudeHistoryUser parse(string line, out Item[] items)
+	// The generic JSONFragment[] decoder can reserialize object elements and
+	// collapse repeated keys. Borrow each element's original bytes instead.
+	private static struct ContentSplit
 	{
-		auto raw = jsonParse!ClaudeHistoryUser(line);
-		auto content = raw.message.content.json;
-		if (content.length && content[0] == '[')
-			items = jsonParse!(Item[])(content);
-		else if (content.length && content[0] == '"')
+		string[] fragments;
+
+		void handle(V)(V value)
 		{
-			string text;
-			try text = jsonParse!string(content);
-			catch (Exception) {}
-			items = [Item(type: "text", text: text)];
+			import ae.utils.serialization.serialization : isProtocolArray;
+
+			static if (isProtocolArray!V)
+			{
+				static struct BlockSliceSink
+				{
+					string[]* fragments;
+
+					void putRawJson(string raw) { *fragments ~= raw; }
+					void handle(V)(V value) { assert(0, "Expected a raw Claude content block"); }
+				}
+
+				value.reader(BlockSliceSink(&fragments));
+			}
+			else
+				assert(0, "Expected a Claude content array");
 		}
-		return raw;
+	}
+
+	private static struct BlockHeaderProbe
+	{
+		BlockHeader header;
+		bool promptTypeDecoded = true;
+		string promptType;
+
+		void handle(V)(V value)
+		{
+			import ae.utils.serialization.json : jsonCustomDeserializer;
+			import ae.utils.serialization.serialization : isProtocolField, isProtocolMap;
+
+			static if (isProtocolMap!V)
+				value.reader(&this);
+			else static if (isProtocolField!V)
+			{
+				string name;
+				value.nameReader(jsonCustomDeserializer(&name));
+				if (name == "type")
+				{
+					value.valueReader(jsonCustomDeserializer(&header.type));
+					promptType = null;
+					try promptType = jsonParse!string(header.type.json);
+					catch (Exception error)
+					{
+						if (header.type.json[0] == '"')
+							throw error;
+						promptTypeDecoded = false;
+					}
+				}
+				else if (name == "tool_use_id")
+					value.valueReader(jsonCustomDeserializer(&header.tool_use_id));
+			}
+		}
+	}
+
+	static struct BlockHeader
+	{
+		JSONFragment type, tool_use_id;
+	}
+
+	static struct Decoded
+	{
+		ClaudeHistoryUser user;
+		Item[] items;
+		BlockHeader[] blocks;
+		size_t toolResultCount;
+		bool promptContent, userDecoded;
+		string displayDecodeError;
+	}
+
+	static Decoded parse(string line, JSONFragment message)
+	{
+		Decoded decoded;
+		string content;
+		if (message.json.length && message.json[0] == '{')
+		{
+			@JSONPartial static struct MessageHeader { @JSONOptional JSONFragment content; }
+			content = jsonParse!MessageHeader(message.json).content.json;
+		}
+
+		ContentSplit split;
+		if (content.length && content[0] == '[')
+		{
+			JSONFragment(content).read(&split);
+			decoded.blocks = new BlockHeader[split.fragments.length];
+			bool allTypesDecoded = true;
+			bool hasUserBlock;
+			foreach (i, fragment; split.fragments)
+			{
+				if (fragment[0] != '{')
+				{
+					allTypesDecoded = false;
+					continue;
+				}
+				BlockHeaderProbe probe;
+				JSONFragment(fragment).read(&probe);
+				decoded.blocks[i] = probe.header;
+				allTypesDecoded = allTypesDecoded && probe.promptTypeDecoded;
+				hasUserBlock = hasUserBlock || probe.promptType == "text" || probe.promptType == "image";
+				if (probe.promptType == "tool_result")
+					++decoded.toolResultCount;
+			}
+			decoded.promptContent = allTypesDecoded && hasUserBlock;
+		}
+		else
+			decoded.promptContent = content.length && content[0] == '"';
+
+		try
+		{
+			decoded.user = jsonParse!ClaudeHistoryUser(line);
+			if (content.length && content[0] == '[')
+			{
+				decoded.items = new Item[split.fragments.length];
+				foreach (i, fragment; split.fragments)
+					decoded.items[i] = jsonParse!Item(fragment);
+			}
+			else if (decoded.promptContent)
+			{
+				string text;
+				try text = jsonParse!string(content);
+				catch (Exception) {}
+				decoded.items = [Item(type: "text", text: text)];
+			}
+			decoded.userDecoded = true;
+		}
+		catch (Exception error)
+			decoded.displayDecodeError = error.msg;
+		return decoded;
 	}
 
 	struct QueueEcho
@@ -230,5 +351,115 @@ package(cydo) struct ClaudeIdentityReservations
 			used[uuid] = members.length > 0;
 		foreach (member; members)
 			used[member] = true;
+	}
+}
+
+@("Claude shared prompt and display decoders match their array oracles")
+unittest
+{
+	static bool oracle(JSONFragment contentFragment)
+	{
+		auto content = contentFragment.json;
+		if (content is null || content.length == 0)
+			return false;
+		if (content[0] == '"')
+			return true;
+		if (content[0] != '[')
+			return false;
+
+		@JSONPartial static struct ContentItem { string type; }
+		ContentItem[] items;
+		try
+			items = jsonParse!(ContentItem[])(content);
+		catch (Exception)
+			return false;
+		foreach (item; items)
+			if (item.type == "text" || item.type == "image")
+				return true;
+		return false;
+	}
+
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	string[] scalars = [`null`, `42`, `true`, `false`, `"text"`, `""`,
+		`"te\u0078t"`, `{}`, `{"type":"text"}`, `[]`];
+	string[] elements = [
+		`null`, `42`, `true`, `"text"`, `[]`, `["text"]`, `{}`,
+		`{"unexpected":"value"}`, `{"type":null}`, `{"type":42}`, `{"type":true}`,
+		`{"type":false}`, `{"type":[]}`, `{"type":{}}`, `{"type":""}`,
+		`{"type":"tool_result"}`, `{"type":"text"}`, `{"type":"image"}`,
+		`{"type":"te\u0078t"}`, `{"ty\u0070e":"image"}`,
+		`{"type":"text","type":"image"}`, `{"type":"text","type":"unknown"}`,
+		`{"type":1,"type":"text"}`, `{"type":"text","type":1}`,
+		`{"type":null,"type":"text"}`, `{"type":"text","type":null}`,
+		`{"type":false,"type":"text"}`, `{"type":"text","type":false}`,
+		`{"type":"tool_result","tool_use_id":{},"tool_use_id":"valid"}`,
+		`{"type":"tool_result","tool_use_id":"valid","tool_use_id":[]}`,
+		`{"type":"tool_result","tool_use_id":"first","tool_use_id":"last"}`,
+		`{"type":"text","text":42}`, `{"type":"text","text":null}`,
+		`{"type":"image","source":[]}`, `{"type":"image","source":null}`,
+		`{"type":"image","source":{"data":false}}`,
+		`{"type":"tool_result","tool_use_id":42}`,
+		`{"type":"tool_result","is_error":"x"}`,
+		`{"type":"tool_result","is_error":null}`,
+		`{"type":"tool_result","content":{"x":true}}`,
+	];
+	auto matrix = scalars.dup;
+	foreach (element; elements)
+		matrix ~= ["[" ~ element ~ "]", `[{"type":"text"},` ~ element ~ "]",
+			"[" ~ element ~ `,{"type":"image"}]`];
+
+	foreach (content; matrix)
+	{
+		auto message = `{"content":` ~ content ~ "}";
+		auto raw = `{"type":"user","uuid":"prompt","message":` ~ message;
+		auto user = ClaudeHistoryUser.parse(raw ~ "}", JSONFragment(message));
+		foreach (meta; [false, true])
+		{
+			auto row = ClaudeCodeAgent.parseHistoryRow(raw ~ (meta ? `,"isMeta":true}` : "}"));
+			assert((row.kind == ClaudeCodeAgent.HistoryRowKind.prompt) ==
+				(!meta && oracle(JSONFragment(content))), content);
+		}
+
+		if (content[0] != '[')
+			continue;
+		ClaudeHistoryUser.Item[] expected;
+		auto error = collectException(expected = jsonParse!(ClaudeHistoryUser.Item[])(content));
+		if (error is null)
+			assert(user.userDecoded && user.items == expected, content);
+		else
+			assert(!user.userDecoded && user.displayDecodeError == error.msg, content);
+	}
+}
+
+@("Claude display and queue preserve their duplicate block key rules")
+unittest
+{
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude_queue : decodeClaudeQueueUser;
+
+	static struct Case
+	{
+		string block;
+		bool prompt, display, queue;
+		string lastType, lastId;
+	}
+	foreach (test; [
+		Case(`"type":false,"type":"text"`, false, false, true, `"text"`),
+		Case(`"type":"text","type":false`, false, false, false, "false"),
+		Case(`"type":"image","type":"text"`, true, true, true, `"text"`),
+		Case(`"type":"text","tool_use_id":{},"tool_use_id":"last"`, true, false, true, `"text"`, `"last"`),
+		Case(`"type":"text","tool_use_id":"first","tool_use_id":[]`, true, false, false, `"text"`, "[]"),
+		Case(`"type":"text","tool_use_id":"first","tool_use_id":"last"`, true, true, true, `"text"`, `"last"`),
+	])
+	{
+		auto message = `{"content":[{"text":"ok",` ~ test.block ~ "}]}";
+		auto row = `{"type":"user","uuid":"00000000-0000-4000-8000-000000000002",`
+			~ `"mergedSendUuids":["00000000-0000-4000-8000-000000000001"],"message":` ~ message ~ "}";
+		auto decoded = ClaudeHistoryUser.parse(row, JSONFragment(message));
+		assert(decoded.promptContent == test.prompt && decoded.userDecoded == test.display, row);
+		assert(decoded.blocks[0].type.json == test.lastType && decoded.blocks[0].tool_use_id.json == test.lastId, row);
+		assert((collectException(decodeClaudeQueueUser(row, 1)) is null) == test.queue, row);
 	}
 }

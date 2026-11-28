@@ -8,15 +8,22 @@ import cydo.domain.tasks.model : extractEventFromEnvelope;
 /// protocol (item/started user_message, item/completed) and legacy formats.
 package(cydo) string extractMessageText(string event)
 {
-	import ae.utils.json : jsonParse, JSONPartial;
+	import ae.utils.json : jsonParse, JSONOptional, JSONPartial;
 
 	// Try top-level text field first (item/started user_message, item/completed text items)
 	@JSONPartial
-	static struct TopTextProbe { string text; bool pending; }
+	static struct TopTextProbe
+	{
+		@JSONOptional string type;
+		string text;
+		bool pending;
+	}
 
 	try
 	{
 		auto probe = jsonParse!TopTextProbe(event);
+		if (probe.type == "agent/context")
+			return null;
 		if (probe.text.length > 0 && !probe.pending)
 			return probe.text;
 	}
@@ -130,14 +137,21 @@ private string abbreviateText(string text, size_t threshold)
 /// entries walking history in reverse.
 package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 {
-	// First pass: count stats for structured header
+	import ae.utils.json : jsonParse, JSONOptional, JSONPartial;
+
+	@JSONPartial static struct TypeProbe { @JSONOptional string type; }
+
+	// First pass: keep conversation events and count stats for the header.
+	string[] events;
+	events.reserve(envelopes.length);
 	int userMsgCount = 0;
 	int toolUseCount = 0;
 	foreach (envelope; envelopes)
 	{
 		auto event = extractEventFromEnvelope(envelope);
-		if (event.length == 0)
+		if (event.length == 0 || jsonParse!TypeProbe(event).type == "agent/context")
 			continue;
+		events ~= event;
 		import std.algorithm : canFind;
 		if (event.canFind(`"user_message"`))
 			userMsgCount++;
@@ -163,12 +177,8 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 	//   Copilot:       turn/result (set) -> item/completed (replace) -> item/delta (replace)
 	bool lastEntryFromNonDelta = false;
 
-	foreach_reverse (envelope; envelopes)
+	foreach_reverse (event; events)
 	{
-		auto event = extractEventFromEnvelope(envelope);
-		if (event.length == 0)
-			continue;
-
 		import std.algorithm : canFind;
 
 		string entry;
@@ -281,6 +291,25 @@ package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes)
 		~ toolUseCount.to!string ~ " tool uses]\n\n";
 
 	return header ~ entries.join("\n\n");
+}
+
+@("Claude context is excluded from the abbreviated conversation")
+unittest
+{
+	string envelope(string event)
+	{
+		return `{"sid":1,"timestamp":0,"event":` ~ event ~ `}`;
+	}
+
+	enum promptContext = `{"type":"agent/context","anchor_kind":"user_message","text":"prompt hook"}`;
+	enum toolContext = `{"type":"agent/context","anchor_kind":"tool_result","text":"tool hook","extras":{"type":"item/started","item_type":"user_message"}}`;
+	auto prompt = envelope(`{"type":"item/started","item_type":"user_message","text":"prompt"}`);
+	auto reply = envelope(`{"type":"turn/result","result":"reply"}`);
+	auto history = buildAbbreviatedHistoryFromStrings([
+		prompt, envelope(promptContext), reply, envelope(toolContext),
+	]);
+	assert(history == buildAbbreviatedHistoryFromStrings([prompt, reply]), history);
+	assert(extractMessageText(toolContext).length == 0);
 }
 
 unittest

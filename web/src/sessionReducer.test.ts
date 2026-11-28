@@ -3146,6 +3146,128 @@ describe("agent context ownership", () => {
     },
   );
 
+  it.each(["before", "after"] as const)(
+    "attaches context arriving %s a standalone notice",
+    (arrival) => {
+      const notice = {
+        type: "agent/notice",
+        uuid: "notice",
+        severity: "info",
+        subject: "Claude",
+        body: "Informational notice",
+      } satisfies AgnosticEvent;
+      const record = {
+        ...reminder,
+        owner: { kind: "message", id: notice.uuid },
+      } satisfies AgentContextEvent;
+      const events = arrival === "before" ? [record, notice] : [notice, record];
+      const state = replay(events);
+
+      expect(state.messages).toHaveLength(1);
+      expect(state.messages[0]).toMatchObject({
+        type: "diagnostic",
+        nativeId: notice.uuid,
+        rawSource: [notice, record],
+        seq: [events.indexOf(notice), events.indexOf(record)],
+        contextRecords: [record],
+      });
+      expect(state.pendingContext.size).toBe(0);
+    },
+  );
+
+  it.each(["before", "after"] as const)(
+    "attaches context arriving %s a notice folded into the assistant",
+    (arrival) => {
+      const notice = {
+        type: "agent/notice",
+        uuid: "notice",
+        severity: "info",
+        subject: "Claude",
+        body: "Informational notice",
+      } satisfies AgnosticEvent;
+      const noticeRecord = {
+        ...reminder,
+        uuid: "notice-context",
+        owner: { kind: "message", id: notice.uuid },
+      } satisfies AgentContextEvent;
+      const stop = {
+        type: "turn/stop",
+        uuid: "assistant",
+      } satisfies AgnosticEvent;
+      const replyRecord = {
+        ...reminder,
+        uuid: "reply-context",
+        owner: { kind: "message", id: stop.uuid },
+      } satisfies AgentContextEvent;
+
+      const pair =
+        arrival === "before" ? [noticeRecord, notice] : [notice, noticeRecord];
+      const streaming = replay([user, reply, ...pair, replyRecord]);
+      expect(streaming.messages).toHaveLength(2);
+      expect(streaming.messages[1]).toMatchObject({
+        rawSource: [reply, notice, noticeRecord],
+        contextRecords: [noticeRecord],
+      });
+
+      const stopped = reduceMessage(streaming, stop, 5);
+      expect(stopped.messages[1]).toMatchObject({
+        nativeId: stop.uuid,
+        rawSource: [reply, notice, noticeRecord, stop, replyRecord],
+        contextRecords: [noticeRecord, replyRecord],
+      });
+      expect(stopped.pendingContext.size).toBe(0);
+
+      const lateRecord = { ...noticeRecord, uuid: "late-notice-context" };
+      const completed = reduceMessage(stopped, lateRecord, 6);
+      expect(completed.messages[1]).toMatchObject({
+        nativeId: stop.uuid,
+        rawSource: [reply, notice, noticeRecord, stop, replyRecord, lateRecord],
+        contextRecords: [noticeRecord, replyRecord, lateRecord],
+      });
+      expect(completed.pendingContext.size).toBe(0);
+    },
+  );
+
+  it.each([true, false])(
+    "keeps folded notice and assistant context in arrival order (assistant first: %s)",
+    (assistantFirst) => {
+      const notice = {
+        type: "agent/notice",
+        uuid: "folded-notice",
+        severity: "info",
+        subject: "Claude",
+        body: "Informational notice",
+      } satisfies AgnosticEvent;
+      const stop = {
+        type: "turn/stop",
+        uuid: "assistant",
+      } satisfies AgnosticEvent;
+      const assistantRecord = {
+        ...reminder,
+        uuid: "assistant-record",
+        owner: { kind: "message", id: stop.uuid },
+      } satisfies AgentContextEvent;
+      const noticeRecord = {
+        ...reminder,
+        uuid: "notice-record",
+        owner: { kind: "message", id: notice.uuid },
+      } satisfies AgentContextEvent;
+      const ordered = assistantFirst
+        ? [assistantRecord, noticeRecord]
+        : [noticeRecord, assistantRecord];
+      const events: AgnosticEvent[] = [user, reply, notice, ...ordered, stop];
+      const state = replay(events);
+      const message = state.messages[1]!;
+      expect(message.contextRecords).toEqual(ordered);
+      const raw = message.rawSource as AgnosticEvent[];
+      expect(raw.filter((event) => event.type === "agent/context")).toEqual(
+        ordered,
+      );
+      expect(raw.map((event) => events.indexOf(event))).toEqual(message.seq);
+      expect(state.pendingContext.size).toBe(0);
+    },
+  );
+
   it("puts tool context on the tool block and in its assistant message's source", () => {
     const record = toolRecord;
     const before = replay([user, tool]);
@@ -3320,8 +3442,14 @@ describe("agent context ownership", () => {
   it("preserves messages and blocks outside the source and context fields", () => {
     const shape = (state: ReturnType<typeof replay>) => ({
       messages: state.messages.map(
-        ({ rawSource, seq, contextRecords, setupContext, ...message }) =>
-          message,
+        ({
+          rawSource,
+          seq,
+          contextRecords,
+          setupContext,
+          contextSourceOrder,
+          ...message
+        }) => message,
       ),
       blocks: [...state.blocks].map(([key, block]) => {
         if (block.type !== "tool_use") return [key, block];

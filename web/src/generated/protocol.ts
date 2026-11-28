@@ -246,6 +246,7 @@ export interface TaskDiagnosticEvent {
 
 export interface AgentNoticeEvent {
   type: "agent/notice";
+  uuid?: string;
   severity: TaskDiagnosticSeverity;
   subject: string;
   body: string;

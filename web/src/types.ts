@@ -130,6 +130,8 @@ export interface DisplayMessage {
   uuid?: string;
   /** Owner identity for transcript context. History actions use uuid. */
   nativeId?: string;
+  noticeNativeIds?: string[];
+  contextSourceOrder?: Extract<ContextOperation, { kind: "owner" }>[];
   contextRecords?: AgentContextEvent[];
   setupContext?: AgentContextEvent[];
   /** Timestamp of the first event that built this message (AbsTime stdTime units). */
@@ -336,7 +338,7 @@ export interface ItemEnrichment {
 }
 
 export type ContextOperation =
-  | { kind: "owner"; event: AgentContextEvent; seq?: number }
+  | { kind: "owner"; event: AgentContextEvent; seq?: number; order: number }
   | { kind: "setup"; event: AgentContextEvent };
 
 export interface TaskState {
@@ -346,6 +348,7 @@ export interface TaskState {
   status: TaskStatus;
   messages: DisplayMessage[];
   pendingContext: Map<string, ContextOperation[]>;
+  nextContextOrder: number;
   streamingMessageCount: number;
   mayHaveEchoPending: boolean;
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
@@ -468,6 +471,7 @@ export function makeTaskState(
     status,
     messages: [],
     pendingContext: new Map(),
+    nextContextOrder: 0,
     streamingMessageCount: 0,
     mayHaveEchoPending: false,
     replacementEvents: new Map(),

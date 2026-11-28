@@ -317,6 +317,7 @@ struct TaskDiagnosticEvent
 struct AgentNoticeEvent
 {
 	string type = "agent/notice";
+	@JSONOptional string uuid; /// transcript row uuid (Claude informational notice)
 	TaskDiagnosticSeverity severity;
 	string subject;
 	string body;
