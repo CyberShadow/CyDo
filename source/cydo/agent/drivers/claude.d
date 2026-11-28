@@ -4525,6 +4525,26 @@ unittest
 	assert(isQueueOperation(events[0].translated));
 }
 
+@("Claude translates Grep input containing queue-operation as a tool call")
+unittest
+{
+	import cydo.domain.tasks.model : isQueueOperation;
+	import cydo.protocol : ItemStartedEvent;
+
+	foreach (input; [`{"pattern":"queue-operation"}`, `{"type":"queue-operation"}`])
+	{
+		auto test = new ClaudeLiveReplyTest;
+		scope(exit) stopAndAwaitExit(test.session);
+
+		test.assistant("grep-message", `{"type":"tool_use","id":"grep-tool","name":"Grep","input":`
+			~ input ~ "}");
+		auto tool = test.expect("item/started", "item/completed", "turn/delta");
+		auto start = jsonParse!ItemStartedEvent(tool[0].translated);
+		assert(start.item_type == "tool_use" && start.name == "Grep");
+		assert(!isQueueOperation(tool[0].translated));
+	}
+}
+
 // The history path registrar receives the init event's session ID and cwd
 // before the native-ID callback fires, so the live binding created in that
 // callback can already resolve the session's history path.
@@ -8310,6 +8330,38 @@ unittest
 	assert(agent.forkIdMatchesLine(`{"type":"queue-operation","operation":"enqueue"}`, 4, "enqueue-4"));
 	assert(!agent.forkIdMatchesLine(assistant, 5, "line:5"));
 	assert(agent.forkIdMatchesLine(`{"type":"user","message":{"content":"hi"}}`, 5, "line:5"));
+}
+
+@("Claude progress rows ignore nested message identities")
+unittest
+{
+	auto agent = new ClaudeCodeAgent();
+	enum progress = `{"data":{"message":{"type":"assistant","id":"nested-id","uuid":"nested-uuid","message":{"id":"nested-id"}}},`
+		~ `"type":"progress","uuid":"progress-uuid"}`;
+	assert(agent.extractPersistedHistoryBoundaries(progress).length == 0);
+	assert(!agent.isForkableLine(progress));
+	assert(!agent.isHistoryPrompt(progress));
+	assert(!agent.forkIdMatchesLine(progress, 1, "nested-uuid"));
+	assert(!agent.forkIdMatchesLine(progress, 1, "nested-id"));
+
+	enum userProgress = `{"data":{"message":{"type":"user","uuid":"nested-user",`
+		~ `"message":{"role":"user","content":"hello"}}},"type":"progress","uuid":"progress-user"}`;
+	assert(!agent.isHistoryPrompt(userProgress));
+	assert(!agent.isForkableLine(userProgress));
+	assert(!agent.forkIdMatchesLine(userProgress, 1, "nested-user"));
+	assert(agent.extractPersistedHistoryBoundaries(userProgress).length == 0);
+}
+
+@("Claude persists an agent turn for a Grep pattern containing queue-operation")
+unittest
+{
+	auto agent = new ClaudeCodeAgent();
+	enum grep = `{"type":"assistant","uuid":"grep-record","message":{"id":"grep-message","content":[`
+		~ `{"type":"tool_use","id":"grep-tool","name":"Grep","input":{"pattern":"queue-operation"}}]}}`;
+	auto boundaries = agent.extractPersistedHistoryBoundaries(grep);
+	assert(boundaries.length == 1);
+	assert(boundaries[0].kind == PersistedHistoryBoundaryKind.agent_turn);
+	assert(boundaries[0].anchor == "grep-message");
 }
 
 version (unittest)

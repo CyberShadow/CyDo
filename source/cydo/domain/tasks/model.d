@@ -1293,6 +1293,18 @@ bool isQueueOperation(string line)
 	catch (Exception) return false;
 }
 
+@("queue operation classification accepts both spellings and JSON layout variations")
+unittest
+{
+	foreach (row; [
+		`{"type":"queue-operation","operation":"enqueue"}`,
+		`{"type":"queue/operation","operation":"enqueue"}`,
+		`{"operation":"enqueue","type":"queue-operation"}`,
+		`{ "operation" : "enqueue", "type" : "queue-operation" }`,
+	])
+		assert(isQueueOperation(row), row);
+}
+
 /// Parsed queue-operation fields.
 @JSONPartial
 struct QueueOperationProbe
