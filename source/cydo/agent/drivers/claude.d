@@ -612,57 +612,51 @@ class ClaudeCodeAgent : Agent
 	/// different root assistant ID end an open API message. Its stop precedes
 	/// the ending row's events. Inside rows do not render relative to the open
 	/// assistant; same-ID root assistant rows extend it.
-	private enum HistoryRowKind { inside, assistant, prompt, enqueue, end, detachedSidechain }
+	package(cydo) enum HistoryRowKind { inside, assistant, prompt, enqueue, end, detachedSidechain, attachment }
 
-	@JSONPartial private static struct HistoryRow
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
+
+	package(cydo) struct HistoryRow
 	{
 		@JSONPartial static struct Message
 		{
-			@JSONOptional string id;
+			@JSONOptional JSONFragment id;
 			@JSONOptional JSONFragment content;
 		}
+
+		HistoryRowKind kind;
 		string type;
-		@JSONOptional string subtype;
-		@JSONOptional string operation;
-		@JSONOptional string uuid;
-		@JSONOptional int apiBlockIndex = -1;
-		@JSONOptional bool joinedApiReply;
-		@JSONOptional Message message;
-		@JSONOptional string parent_tool_use_id;
-		@JSONOptional bool isSidechain;
-		@JSONOptional bool isMeta;
-		@JSONOptional bool isApiErrorMessage;
-		@JSONOptional bool is_api_error_message;
+		string subtype;
+		string uuid;
+		JSONFragment timestamp;
+		JSONFragment attachment;
+		JSONFragment parentUuid;
+		string structuralError;
+		Message message;
+		string messageId;
+		ClaudeHistoryUser user;
+		ClaudeHistoryUser.Item[] items;
+		string displayDecodeError;
+		bool userDecoded;
+		int apiBlockIndex = -1;
+		bool joinedApiReply;
+		string parent_tool_use_id;
+		bool isSidechain;
+		bool isMeta;
 
-		@property HistoryRowKind kind() const
+		private static bool isStringOrAbsent(JSONFragment value)
 		{
-			import cydo.domain.tasks.model : isQueueOperationType;
+			auto json = value.json;
+			return json.length == 0 || json == "null" || json[0] == '"';
+		}
 
-			// CLI queue rows are root bookkeeping. The root captures in
-			// task 42281 contain no parent-linked queue rows.
-			if (isQueueOperationType(type))
-				return operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.end;
+		Nullable!string timestampText() const
+		{
+			import std.exception : enforce;
 
-			// Detached sidechains belong to separate subagent transcripts.
-			if (isSidechain && parent_tool_use_id.length == 0)
-				return HistoryRowKind.detachedSidechain;
-			if (parent_tool_use_id.length > 0)
-				return HistoryRowKind.inside;
-			switch (type)
-			{
-				case "assistant":
-					return isApiErrorMessage || is_api_error_message ? HistoryRowKind.end : HistoryRowKind.assistant;
-				case "user":
-					return !isMeta && hasPromptContent(message.content)
-						? HistoryRowKind.prompt : HistoryRowKind.inside;
-				case "system":
-					return subtype == "compact_boundary" || subtype == "model_refusal_fallback"
-						? HistoryRowKind.end : HistoryRowKind.inside;
-				case "summary", "result", "exit", "cost-state":
-					return HistoryRowKind.end;
-				default:
-					return HistoryRowKind.inside;
-			}
+			enforce(isStringOrAbsent(timestamp), "Claude history timestamp must be a string");
+			return timestamp.json.length && timestamp.json != "null"
+				? Nullable!string(jsonParse!string(timestamp.json)) : Nullable!string.init;
 		}
 	}
 
@@ -672,10 +666,132 @@ class ClaudeCodeAgent : Agent
 			|| kind == HistoryRowKind.enqueue;
 	}
 
-	private static HistoryRow parseHistoryRow(string line)
+	package(cydo) static HistoryRow parseHistoryRow(string line)
 	{
-		try return jsonParse!HistoryRow(line);
-		catch (Exception) return HistoryRow.init;
+		import cydo.domain.tasks.model : isQueueOperationType;
+
+		// Keep wire fields as fragments so an invalid field cannot hide the row type.
+		@JSONPartial static struct WireRow
+		{
+			string type;
+			@JSONOptional JSONFragment uuid, timestamp, attachment, parentUuid;
+			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id;
+			@JSONOptional JSONFragment isSidechain, isMeta, isApiErrorMessage, is_api_error_message;
+			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply;
+		}
+
+		static T read(T)(JSONFragment field, T fallback = T.init)
+		{
+			return field.json.length ? jsonParse!T(field.json) : fallback;
+		}
+
+		HistoryRow row;
+		WireRow wire;
+		try
+		{
+			wire = jsonParse!WireRow(line);
+			row.type = wire.type;
+			row.timestamp = wire.timestamp;
+			row.attachment = wire.attachment;
+			row.parentUuid = wire.parentUuid;
+			row.subtype = read!string(wire.subtype);
+		}
+		catch (Exception e)
+		{
+			row.structuralError = e.msg;
+			return row;
+		}
+
+		try
+		{
+			row.uuid = read!string(wire.uuid);
+			row.message = read!(HistoryRow.Message)(wire.message);
+			row.parent_tool_use_id = read!string(wire.parent_tool_use_id);
+			row.isSidechain = read!bool(wire.isSidechain);
+			row.isMeta = read!bool(wire.isMeta);
+		}
+		catch (Exception)
+		{
+			row.uuid = null;
+			return row;
+		}
+
+		// Replay boundaries and user rendering validate different fields.
+		if (row.type == "user")
+		{
+			try
+			{
+				row.user = ClaudeHistoryUser.parse(line, row.items);
+				row.userDecoded = true;
+			}
+			catch (Exception e)
+				row.displayDecodeError = e.msg;
+		}
+
+		try
+		{
+			// The original boundary probe validates these fields on every row.
+			auto operation = read!string(wire.operation);
+			row.messageId = read!string(row.message.id);
+			row.apiBlockIndex = read!int(wire.apiBlockIndex, -1);
+			row.joinedApiReply = read!bool(wire.joinedApiReply);
+			auto isApiErrorMessage = read!bool(wire.isApiErrorMessage);
+			auto isApiErrorMessageSnakeCase = read!bool(wire.is_api_error_message);
+			if (isQueueOperationType(row.type))
+				row.kind = operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.end;
+			else if (row.isSidechain && row.parent_tool_use_id.length == 0)
+				row.kind = HistoryRowKind.detachedSidechain;
+			else if (row.type == "attachment")
+				row.kind = HistoryRowKind.attachment;
+			else if (row.parent_tool_use_id.length == 0)
+			{
+				switch (row.type)
+				{
+					case "user":
+						if (!row.isMeta && hasPromptContent(row.message.content))
+							row.kind = HistoryRowKind.prompt;
+						break;
+					case "assistant":
+						row.kind = isApiErrorMessage || isApiErrorMessageSnakeCase
+							? HistoryRowKind.end : HistoryRowKind.assistant;
+						break;
+					case "system":
+						if (row.subtype == "compact_boundary" || row.subtype == "model_refusal_fallback")
+							row.kind = HistoryRowKind.end;
+						break;
+					case "summary", "result", "exit", "cost-state":
+						row.kind = HistoryRowKind.end;
+						break;
+					default:
+						break;
+				}
+			}
+		}
+		catch (Exception)
+			row.uuid = null;
+		return row;
+	}
+
+	private static bool hasPromptContent(JSONFragment contentFragment)
+	{
+		auto content = contentFragment.json;
+		if (content is null || content.length == 0)
+			return false;
+		if (content[0] == '"')
+			return true;
+		if (content[0] != '[')
+			return false;
+
+		@JSONPartial static struct ContentItem { string type; }
+		ContentItem[] items;
+		try
+			items = jsonParse!(ContentItem[])(content);
+		catch (Exception)
+			return false;
+		foreach (item; items)
+			if (item.type == "text" || item.type == "image")
+				return true;
+		return false;
 	}
 
 	HistoryReplay createHistoryReplay()
@@ -703,9 +819,9 @@ class ClaudeCodeAgent : Agent
 				return [];
 			bool continuation = kind == HistoryRowKind.assistant
 				&& pendingHistoryMessage_.stop.translated !is null
-				&& row.message.id == pendingHistoryMessage_.id;
+				&& row.messageId == pendingHistoryMessage_.id;
 			auto base = continuation ? pendingHistoryMessage_.blockCount : 0;
-			auto events = translateClaudeHistoryEvent(line, base);
+			auto events = translateClaudeHistoryEvent(line, row, base);
 			if (events.length == 0 && kind == HistoryRowKind.assistant)
 				return events;
 
@@ -716,21 +832,21 @@ class ClaudeCodeAgent : Agent
 				// Parse diagnostics are standalone events, not assistant fragments.
 				if (events.length == 1 && end.type == "agent/unrecognized")
 					return events;
-				assert(row.message.id.length > 0, "Claude assistant message ID is required");
+				assert(row.messageId.length > 0, "Claude assistant message ID is required");
 				assert(end.type == "turn/stop");
 				auto items = events[0 .. $ - 1];
 				assert(items.length % 2 == 0);
 				TranslatedEvent[] previous;
 				if (!continuation)
 				{
-					assert(row.message.id !in seenMessageIds_,
+					assert(row.messageId !in seenMessageIds_,
 						"Claude API message records must be contiguous among boundaries");
 					previous = finishPendingHistoryMessage();
-					seenMessageIds_[row.message.id] = true;
+					seenMessageIds_[row.messageId] = true;
 				}
 				auto stop = events[$ - 1];
 				stop.sourceLine = lineNum;
-				pendingHistoryMessage_ = HistoryMessage(row.message.id, base + items.length / 2, stop);
+				pendingHistoryMessage_ = HistoryMessage(row.messageId, base + items.length / 2, stop);
 				return previous ~ items;
 			}
 
@@ -775,13 +891,13 @@ class ClaudeCodeAgent : Agent
 	{
 		import cydo.protocol : parseIso8601Timestamp;
 
-		import cydo.agent.drivers.claude_history_user : ClaudeHistoryRecord;
-		auto record = ClaudeHistoryRecord.parse(rawLine);
-		enforce(record.type.length != 0, "Claude history record has no type");
-		auto rawTimestamp = record.timestampText();
+		auto row = parseHistoryRow(rawLine);
+		enforce(!row.structuralError.length, row.structuralError);
+		enforce(row.type.length != 0, "Claude history record has no type");
+		auto rawTimestamp = row.timestampText();
 		auto timestamp = rawTimestamp.isNull ? Nullable!AbsTime.init
 			: Nullable!AbsTime(parseIso8601Timestamp(rawTimestamp.get));
-		if (record.type != "user" && record.type != "assistant")
+		if (row.type != "user" && row.type != "assistant")
 			return Nullable!AbsTime.init;
 		enforce(!timestamp.isNull, "Claude work record has no timestamp");
 		return timestamp;
@@ -892,9 +1008,9 @@ class ClaudeCodeAgent : Agent
 		switch (kind)
 		{
 			case HistoryRowKind.assistant:
-				assert(row.message.id.length > 0, "Claude assistant record without message.id");
+				assert(row.messageId.length > 0, "Claude assistant record without message.id");
 				return Nullable!PersistedHistoryBoundary(PersistedHistoryBoundary(
-					row.message.id, PersistedHistoryBoundaryKind.agent_turn, null, lineNum));
+					row.messageId, PersistedHistoryBoundaryKind.agent_turn, null, lineNum));
 			case HistoryRowKind.prompt:
 				enforce(lineNum != 0 || row.uuid.length > 0, "Claude mirrored prompt without uuid");
 				auto anchor = row.uuid.length > 0 ? row.uuid : format!"line:%d"(lineNum);
@@ -908,28 +1024,6 @@ class ClaudeCodeAgent : Agent
 			default:
 				return Nullable!PersistedHistoryBoundary.init;
 		}
-	}
-
-	private static bool hasPromptContent(JSONFragment contentFragment)
-	{
-		auto content = contentFragment.json;
-		if (content is null || content.length == 0)
-			return false;
-		if (content[0] == '"')
-			return true;
-		if (content[0] != '[')
-			return false;
-
-		@JSONPartial static struct ContentItem { string type; }
-		ContentItem[] items;
-		try
-			items = jsonParse!(ContentItem[])(content);
-		catch (Exception)
-			return false;
-		foreach (item; items)
-			if (item.type == "text" || item.type == "image")
-				return true;
-		return false;
 	}
 
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
@@ -2533,7 +2627,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			auto row = ClaudeCodeAgent.parseHistoryRow(rawLine);
 			auto kind = row.kind;
 			if (ClaudeCodeAgent.endsHistoryMessage(kind)
-				|| (kind == ClaudeCodeAgent.HistoryRowKind.assistant && row.message.id != completeMessage_.id))
+				|| (kind == ClaudeCodeAgent.HistoryRowKind.assistant && row.messageId != completeMessage_.id))
 				stopCompleteMessage();
 		}
 
@@ -4850,36 +4944,35 @@ unittest
 
 /// Route a raw Claude JSONL history line to the appropriate translator.
 /// Returns zero or more agnostic event pairs.
-private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine, size_t blockIndexBase = 0)
+private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine)
 {
-	import cydo.protocol : parseIso8601Timestamp;
+	auto row = ClaudeCodeAgent.parseHistoryRow(rawLine);
+	return translateClaudeHistoryEvent(rawLine, row, 0);
+}
 
-	import cydo.agent.drivers.claude_history_user : ClaudeHistoryRecord;
+private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine,
+	const ref ClaudeCodeAgent.HistoryRow row, size_t blockIndexBase)
+{
+	if (row.structuralError.length)
+		return [TranslatedEvent(makeUnrecognizedEvent("history parse error: " ~ row.structuralError), rawLine)];
 
-	ClaudeHistoryRecord probe;
-	Nullable!string rawTimestamp;
+	Nullable!string timestamp;
 	try
 	{
-		probe = ClaudeHistoryRecord.parse(rawLine);
-		rawTimestamp = probe.timestampText();
+		timestamp = row.timestampText();
 	}
 	catch (Exception e)
-	{
-		import cydo.protocol : makeUnrecognizedEvent;
-		tracef("translateClaudeHistoryEvent: type probe parse error: %s", e.msg);
 		return [TranslatedEvent(makeUnrecognizedEvent("history parse error: " ~ e.msg), rawLine)];
-	}
-
-	auto ts = rawTimestamp.isNull ? AbsTime.init : parseIso8601Timestamp(rawTimestamp.get);
+	auto ts = timestamp.isNull ? AbsTime.init : parseIso8601Timestamp(timestamp.get);
 
 	TranslatedEvent[] result;
-	switch (probe.type)
+	switch (row.type)
 	{
 		case "assistant":
 			result = translateAssistantHistory(rawLine, blockIndexBase);
 			break;
 		case "user":
-			result = normalizeUserHistory(rawLine);
+			result = normalizeUserHistory(rawLine, row);
 			break;
 		case "stream_event":
 			return []; // not stored in JSONL history
@@ -5211,27 +5304,80 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 	return events;
 }
 
-/// Translate a Claude history user message to item/result + item/started events.
-private TranslatedEvent[] normalizeUserHistory(string rawLine)
+@("Claude replay diagnoses a non-string timestamp")
+unittest
 {
-	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
+	import std.algorithm : canFind;
+
+	auto events = translateClaudeHistoryEvent(
+		`{"type":"user","timestamp":42,"message":{"content":"prompt"}}`);
+	assert(events.length == 1);
+	auto event = parseJSON(events[0].translated);
+	assert(event["type"].str == "agent/unrecognized");
+	assert(event["reason"].str.canFind("timestamp must be a string"));
+}
+
+@("Claude replay ignores unsupported user structures")
+unittest
+{
+	foreach (fields; [
+		`"message":{"content":[42]}`,
+		`"message":42`,
+		`"message":{"content":[{"type":"image","source":[]}]}`,
+		`"message":{"content":[{"type":"tool_result","tool_use_id":{}}]}`,
+		`"message":{"content":"prompt"},"pending":[]`,
+	])
+	{
+		auto row = `{"type":"user","uuid":"unsupported",` ~ fields ~ "}";
+		auto replay = (new ClaudeCodeAgent).createHistoryReplay();
+		assert(replay.translateHistoryLine(row, 1).length == 0, row);
+	}
+}
+
+@("Claude recognizes prompt boundaries when user rendering fails")
+unittest
+{
+	auto agent = new ClaudeCodeAgent();
+	enum assistant = `{"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"answer"}]}}`;
+	foreach (fields; [
+		`"message":{"content":[{"type":"image","source":[]}]}`,
+		`"message":{"content":"prompt"},"pending":[]`,
+	])
+	{
+		auto row = `{"type":"user","uuid":"prompt",` ~ fields ~ "}";
+		auto replay = agent.createHistoryReplay();
+		assert(replay.translateHistoryLine(assistant, 1).length == 2);
+		auto events = replay.translateHistoryLine(row, 2);
+		assert(events.length == 1 && events[0].raw == assistant);
+		assert(parseJSON(events[0].translated)["type"].str == "turn/stop");
+		assert(replay.finishHistoryReplay().length == 0);
+		auto boundaries = agent.extractPersistedHistoryBoundaries(row ~ "\n");
+		assert(boundaries.length == 1 && boundaries[0].anchor == "prompt");
+		assert(boundaries[0].kind == PersistedHistoryBoundaryKind.user);
+		assert(agent.isHistoryPrompt(row) && agent.isForkableLine(row));
+		assert(agent.forkIdMatchesLine(row, 1, "prompt"));
+		assert(agent.historyRecordIdMatchesLine(row, 1, "prompt"));
+	}
+}
+
+/// Translate a Claude history user message to item/result + item/started events.
+private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeCodeAgent.HistoryRow row)
+{
 	import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent;
 
-	ClaudeHistoryUser.Item[] items;
-	ClaudeHistoryUser raw;
-	try raw = ClaudeHistoryUser.parse(rawLine, items);
-	catch (Exception error)
-	{ tracef("normalizeUserHistory: parse error: %s", error.msg); return []; }
+	if (!row.userDecoded)
+	{ tracef("normalizeUserHistory: parse error: %s", row.displayDecodeError); return []; }
+
 	// Claude hides string caveats but renders caveat blocks in an array.
-	auto content = raw.message.content.json;
-	if (raw.isMeta && content.length && content[0] == '"' && items[0].isCaveat)
+	auto content = row.user.message.content.json;
+	if (row.user.isMeta && content.length && content[0] == '"' && row.items[0].isCaveat)
 		return [];
 
 	TranslatedEvent[] events;
 
 	// Collect user content blocks (text + image); emit tool_results separately.
 	ContentBlock[] userBlocks;
-	foreach (ref item; items)
+	foreach (ref item; row.items)
 	{
 		if (item.type == "tool_result")
 		{
@@ -5245,10 +5391,10 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine)
 			else
 				ev.content = item.content;
 			ev.is_error = item.is_error;
-			if (raw.toolUseResult.json !is null && raw.toolUseResult.json.length > 0)
-				ev.tool_result = raw.toolUseResult;
-			else if (raw.tool_use_result.json !is null && raw.tool_use_result.json.length > 0)
-				ev.tool_result = raw.tool_use_result;
+			if (row.user.toolUseResult.json !is null && row.user.toolUseResult.json.length > 0)
+				ev.tool_result = row.user.toolUseResult;
+			else if (row.user.tool_use_result.json !is null && row.user.tool_use_result.json.length > 0)
+				ev.tool_result = row.user.tool_use_result;
 			events ~= TranslatedEvent(toJson(ev), rawLine);
 		}
 		else if (item.isUserBlock)
@@ -5272,14 +5418,14 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine)
 		ev.item_id     = "cc-user-msg";
 		ev.item_type   = "user_message";
 		ev.content     = userBlocks;
-		ev.is_replay   = raw.isReplay;
-		ev.is_synthetic = raw.isSynthetic;
-		ev.is_meta     = raw.isMeta;
-		ev.is_steering        = raw.isSteering;
-		ev.pending            = raw.pending;
-		ev.uuid               = raw.uuid;
-		ev.parent_tool_use_id = raw.parent_tool_use_id;
-		ev.is_sidechain       = raw.isSidechain;
+		ev.is_replay   = row.user.isReplay;
+		ev.is_synthetic = row.user.isSynthetic;
+		ev.is_meta     = row.user.isMeta;
+		ev.is_steering        = row.user.isSteering;
+		ev.pending            = row.user.pending;
+		ev.uuid               = row.user.uuid;
+		ev.parent_tool_use_id = row.user.parent_tool_use_id;
+		ev.is_sidechain       = row.user.isSidechain;
 		events ~= TranslatedEvent(toJson(ev), rawLine);
 	}
 

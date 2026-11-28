@@ -3,37 +3,7 @@ module cydo.agent.drivers.claude_history_user;
 
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
-
-/// Fields interpreted before routing a Claude transcript record.
-@JSONPartial struct ClaudeHistoryRecord
-{
-	string type;
-	string subtype;
-	@JSONOptional @JSONName("version") JSONFragment version_;
-	@JSONOptional JSONFragment timestamp;
-	@JSONOptional JSONFragment apiBlockIndex;
-
-	static ClaudeHistoryRecord parse(string line)
-	{
-		return jsonParse!ClaudeHistoryRecord(line);
-	}
-
-	static bool isStringOrAbsent(JSONFragment value)
-	{
-		auto json = value.json;
-		return json.length == 0 || json == "null" || json[0] == '"';
-	}
-
-	Nullable!string timestampText() const
-	{
-		import std.exception : enforce;
-
-		enforce(isStringOrAbsent(timestamp), "Claude history timestamp must be a string");
-		return timestamp.json.length && timestamp.json != "null"
-			? Nullable!string(jsonParse!string(timestamp.json)) : Nullable!string.init;
-	}
-}
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 @JSONPartial struct ClaudeHistoryUser
 {
