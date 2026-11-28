@@ -460,6 +460,33 @@ describe("task event batches", () => {
     expect(currentTask()).toEqual(expected);
   });
 
+  it("keeps the trace ID paired with the current suggestions", async () => {
+    await flush(() => {
+      connection.onControlMessage({
+        type: "suggestions_update",
+        tid,
+        suggestions: ["First suggestion"],
+        trace_id: "id-1",
+      });
+    });
+    expect(currentTask().suggestions).toStrictEqual({
+      items: ["First suggestion"],
+      traceId: "id-1",
+    });
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "suggestions_update",
+        tid,
+        suggestions: ["Replacement suggestion"],
+      });
+    });
+    expect(currentTask().suggestions).toStrictEqual({
+      items: ["Replacement suggestion"],
+      traceId: undefined,
+    });
+  });
+
   it("publishes a mid-replay title update immediately and resumes replay", async () => {
     await flush(startHistory);
     const start = currentTask();

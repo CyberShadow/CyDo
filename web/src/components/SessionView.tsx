@@ -84,6 +84,7 @@ interface Props {
   onSetTaskTitle?: (tid: number, title: string) => void;
   onSetArchived?: (tid: number, archived: boolean) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
+  onSuggestionFeedback?: (tid: number, traceId: string, note: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   agentDisplayName?: string;
   exportMode?: boolean;
@@ -124,6 +125,7 @@ function SessionViewInner({
   onSetTaskTitle,
   onSetArchived,
   onEditMessage,
+  onSuggestionFeedback,
   onEditRawEvent,
   agentDisplayName,
   exportMode,
@@ -605,7 +607,14 @@ function SessionViewInner({
             inputRef={inputRef}
             insertTextRef={insertTextRef}
             pasteTextRef={pasteTextRef}
-            suggestions={task.suggestions}
+            suggestions={task.suggestions?.items}
+            suggestionsTraceId={task.suggestions?.traceId}
+            onSuggestionFeedback={
+              onSuggestionFeedback &&
+              ((traceId, note) => {
+                onSuggestionFeedback(tid, traceId, note);
+              })
+            }
           />
         </>
       )}

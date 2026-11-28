@@ -481,6 +481,17 @@ export class Connection {
     this.send(JSON.stringify({ type: "edit_message", tid, anchor, content }));
   }
 
+  sendSuggestionFeedback(tid: number, traceId: string, note: string) {
+    this.send(
+      JSON.stringify({
+        type: "suggestion_feedback",
+        tid,
+        trace_id: traceId,
+        note,
+      }),
+    );
+  }
+
   editRawEvent(tid: number, seq: number, content: string) {
     this.send(JSON.stringify({ type: "edit_raw_event", tid, seq, content }));
   }

@@ -74,6 +74,7 @@ function AppContent() {
     sendPermissionPromptResponse,
     sendPermissionPromptCancelTimeout,
     editMessage,
+    sendSuggestionFeedback,
     editRawEvent,
     draftView,
     sidebarTasks,
@@ -650,6 +651,7 @@ function AppContent() {
                             sendPermissionPromptCancelTimeout
                           }
                           onEditMessage={editMessage}
+                          onSuggestionFeedback={sendSuggestionFeedback}
                           onEditRawEvent={editRawEvent}
                           agentDisplayName={
                             agent?.display_name ?? agent?.driver

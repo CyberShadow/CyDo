@@ -173,6 +173,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         getByTid: state.getByTid,
         refreshWorkspaces: vi.fn(),
         scanState: "idle",
+        sendSuggestionFeedback: vi.fn(),
       } satisfies TaskManager;
     },
   };

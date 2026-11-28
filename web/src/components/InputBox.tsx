@@ -7,6 +7,7 @@ import {
   useMemo,
   useCallback,
 } from "preact/hooks";
+import { useDevMode } from "../devMode";
 import type { ImageAttachment } from "../draftReconciler";
 import { isHeicType, sniffImageType } from "../imageSniff";
 import type { HeicConversionStatus } from "../protocol";
@@ -44,6 +45,8 @@ interface OrdinaryProps extends CommonProps {
   ordinaryDraftStore: OrdinaryDraftStore;
   onSaveDraft?: (text: string) => void;
   suggestions?: string[];
+  suggestionsTraceId?: string;
+  onSuggestionFeedback?: (traceId: string, note: string) => void;
 }
 
 interface ControlledProps extends CommonProps {
@@ -507,7 +510,11 @@ function OrdinaryInputBox({
   pasteTextRef,
   onEscape,
   suggestions,
+  suggestionsTraceId,
+  onSuggestionFeedback,
 }: OrdinaryProps) {
+  const devMode = useDevMode();
+  const [flaggedTraceId, setFlaggedTraceId] = useState<string | null>(null);
   const [text, setText] = useState(
     () => ordinaryDraftStore.read(sessionId) ?? serverDraft ?? "",
   );
@@ -722,6 +729,27 @@ function OrdinaryInputBox({
                 {suggestion}
               </button>
             ))}
+            {devMode && suggestionsTraceId && onSuggestionFeedback && (
+              <button
+                class="btn btn-suggestion-flag"
+                disabled={flaggedTraceId === suggestionsTraceId}
+                title={
+                  flaggedTraceId === suggestionsTraceId
+                    ? "Flagged"
+                    : "Flag these suggestions as bad (dev mode)"
+                }
+                onClick={() => {
+                  const note = window.prompt(
+                    "What was wrong with these suggestions? (optional)",
+                  );
+                  if (note === null) return;
+                  onSuggestionFeedback(suggestionsTraceId, note);
+                  setFlaggedTraceId(suggestionsTraceId);
+                }}
+              >
+                👎
+              </button>
+            )}
           </div>
         )}
       <ImagePreviews

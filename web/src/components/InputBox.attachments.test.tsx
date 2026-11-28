@@ -10,6 +10,7 @@ import {
   retireControlledImage,
 } from "../controlledImageStore";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
+import { DevModeContext } from "../devMode";
 import * as imageSniff from "../imageSniff";
 import type { HeicConversionStatus } from "../protocol";
 import { InputBox } from "./InputBox";
@@ -804,4 +805,86 @@ it("keeps a published refusal when returning to its editor with a different rese
   expect(status()).toBeNull();
   mount("controlled", a);
   expect(status()?.textContent).toContain("photo.heic");
+});
+
+function mountSuggestionFlag(
+  devMode: boolean,
+  traceId: string | undefined,
+  onSuggestionFeedback = vi.fn(),
+) {
+  void act(() => {
+    render(
+      <DevModeContext.Provider value={devMode}>
+        <InputBox
+          heicConversion={unavailable}
+          getHeicConversion={() => unavailable}
+          disabled={false}
+          isProcessing={false}
+          onInterrupt={() => {}}
+          sessionId="session"
+          ordinaryDraftStore={createOrdinaryDraftStore()}
+          onSend={() => {}}
+          suggestions={["Describe the project", "Review the changes"]}
+          suggestionsTraceId={traceId}
+          onSuggestionFeedback={onSuggestionFeedback}
+        />
+      </DevModeContext.Provider>,
+      container,
+    );
+  });
+}
+
+const suggestionFlag = () =>
+  container.querySelector<HTMLButtonElement>(".btn-suggestion-flag")!;
+
+it.each([
+  { devMode: false, traceId: "trace-1", reason: "dev mode is off" },
+  { devMode: true, traceId: undefined, reason: "the trace ID is absent" },
+])("hides suggestion feedback when $reason", ({ devMode, traceId }) => {
+  mountSuggestionFlag(devMode, traceId);
+  expect(suggestionFlag()).toBeNull();
+  expect(container.querySelectorAll(".btn-suggestion")).toHaveLength(2);
+});
+
+it("renders one feedback button alongside the suggestions", () => {
+  mountSuggestionFlag(true, "trace-1");
+  expect(container.querySelectorAll(".btn-suggestion-flag")).toHaveLength(1);
+  expect(container.querySelectorAll(".btn-suggestion")).toHaveLength(2);
+  expect(suggestionFlag().disabled).toBe(false);
+});
+
+it("leaves the feedback button enabled when the prompt is cancelled", async () => {
+  const prompt = vi.spyOn(window, "prompt").mockReturnValue(null);
+  const onFeedback = vi.fn();
+  mountSuggestionFlag(true, "trace-1", onFeedback);
+  await act(() => {
+    suggestionFlag().click();
+  });
+  expect(prompt).toHaveBeenCalledOnce();
+  expect(onFeedback).not.toHaveBeenCalled();
+  expect(suggestionFlag().disabled).toBe(false);
+});
+
+it.each(["note", ""])("submits a feedback note of %j once", async (note) => {
+  vi.spyOn(window, "prompt").mockReturnValue(note);
+  const onFeedback = vi.fn();
+  mountSuggestionFlag(true, "trace-1", onFeedback);
+  await act(() => {
+    suggestionFlag().click();
+  });
+  expect(onFeedback).toHaveBeenCalledExactlyOnceWith("trace-1", note);
+  expect(suggestionFlag().disabled).toBe(true);
+});
+
+it("enables feedback again when a new suggestion trace is shown", async () => {
+  vi.spyOn(window, "prompt").mockReturnValue("note");
+  const onFeedback = vi.fn();
+  mountSuggestionFlag(true, "trace-1", onFeedback);
+  await act(() => {
+    suggestionFlag().click();
+  });
+  expect(suggestionFlag().disabled).toBe(true);
+
+  mountSuggestionFlag(true, "trace-2", onFeedback);
+  expect(suggestionFlag().disabled).toBe(false);
 });

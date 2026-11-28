@@ -2008,7 +2008,8 @@ button.task-bar-title {
   padding-bottom: 4px;
 }
 
-.btn.btn-suggestion {
+.btn.btn-suggestion,
+.btn.btn-suggestion-flag {
   background: transparent;
   color: var(--text-dim);
   border: 1px solid var(--border);
@@ -2019,13 +2020,15 @@ button.task-bar-title {
   white-space: nowrap;
 }
 
-.btn.btn-suggestion:hover {
+.btn.btn-suggestion:hover,
+.btn.btn-suggestion-flag:hover {
   color: var(--text);
   background: var(--bg-secondary);
   border-color: var(--accent);
 }
 
-.btn.btn-suggestion:focus {
+.btn.btn-suggestion:focus,
+.btn.btn-suggestion-flag:focus {
   outline: none;
 }
 

@@ -834,6 +834,10 @@ workspaces: {}
 
 ## dev_mode
 ## Purpose: Enables development behavior in the server and UI.
+## Each suggestion generation writes a trace to
+## `<data dir>/cydo/suggestion-debug/<id>/`. A 👎 next to the suggestions
+## marks that trace with `feedback.json`. Find flagged traces with
+## `ls suggestion-debug/*/feedback.json`.
 ## Type: Boolean.
 ## Default: False.
 # dev_mode: false

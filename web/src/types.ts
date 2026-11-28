@@ -398,8 +398,8 @@ export interface TaskState {
   undoPending?: UndoPending | null;
   /** Undo result output to display as a transient banner (null when not showing). */
   undoResult?: string | null;
-  /** Auto-generated reply suggestions, shown when it's the user's turn. */
-  suggestions?: string[];
+  /** Auto-generated replies and the trace for the generation shown to the user. */
+  suggestions?: { items: string[]; traceId?: string };
   /** Server-provided draft for initial hydration on page load. */
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;

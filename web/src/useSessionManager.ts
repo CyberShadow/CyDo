@@ -233,6 +233,7 @@ export interface TaskManager {
     content: string,
   ) => void;
   editMessage: (tid: number, uuid: string, content: string) => void;
+  sendSuggestionFeedback: (tid: number, traceId: string, note: string) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftView: DraftView | null;
   sidebarTasks: Array<{
@@ -2205,10 +2206,13 @@ export function useTaskManager(
           break;
         }
         case "suggestions_update": {
-          const { tid, suggestions } = msg;
+          const { tid, suggestions, trace_id } = msg;
           const t = findByTid(tid);
           if (!t) break;
-          const updated = { ...t, suggestions };
+          const updated = {
+            ...t,
+            suggestions: { items: suggestions, traceId: trace_id },
+          };
           commitTask(t.uuid, updated, "if-present");
           break;
         }
@@ -3265,6 +3269,13 @@ export function useTaskManager(
     [],
   );
 
+  const sendSuggestionFeedback = useCallback(
+    (tid: number, traceId: string, note: string) => {
+      connRef.current?.sendSuggestionFeedback(tid, traceId, note);
+    },
+    [],
+  );
+
   const editRawEvent = useCallback(
     (tid: number, seq: number, content: string) => {
       connRef.current?.editRawEvent(tid, seq, content);
@@ -3506,6 +3517,7 @@ export function useTaskManager(
     sendPermissionPromptResponse,
     sendPermissionPromptCancelTimeout,
     editMessage,
+    sendSuggestionFeedback,
     editRawEvent,
     draftView,
     sidebarTasks,

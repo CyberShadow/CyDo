@@ -102,7 +102,7 @@ function makeRichState(): TaskState {
       },
     },
     undoResult: "undo-ok",
-    suggestions: ["next step"],
+    suggestions: { items: ["next step"], traceId: "t" },
     serverDraft: "server draft",
     pendingAskUser: { toolUseId: "ask-1", questions: [] },
     pendingPermission: {
