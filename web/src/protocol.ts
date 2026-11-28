@@ -372,6 +372,7 @@ export interface SuggestionsUpdateMessage {
   type: "suggestions_update";
   tid: number;
   suggestions: string[];
+  trace_id?: string;
 }
 export interface AskUserQuestionOption {
   label: string;

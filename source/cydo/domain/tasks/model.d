@@ -566,6 +566,12 @@ private struct NativeSubmission
 	string text;
 }
 
+struct GeneratedSuggestions
+{
+	string[] items;
+	string traceId;
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -667,7 +673,7 @@ struct TaskData
 	Promise!string suggestGenHandle; // prevent GC while running
 	void delegate() suggestGenKill;  // cancel one-shot subprocess; null if not running
 	uint suggestGeneration;  // incremented each time generateSuggestions is called
-	string[] lastSuggestions; // most recent suggestions, sent on subscribe
+	GeneratedSuggestions lastSuggestions; // most recent suggestions, sent on subscribe
 	VisibleTurnAnchor[] visibleTurnAnchors;
 	bool compactionReminderInFlight;
 
@@ -1390,6 +1396,18 @@ struct SuggestionsUpdateMessage
 	string type = "suggestions_update";
 	int tid;
 	string[] suggestions;
+	@JSONOptional string trace_id;
+}
+
+unittest
+{
+	import ae.utils.json : toJson;
+	import std.json : parseJSON;
+
+	auto message = SuggestionsUpdateMessage("suggestions_update", 7, ["Next step"]);
+	assert("trace_id" !in parseJSON(toJson(message)).object);
+	message.trace_id = "2026-11-28T12:00:00-7-1234abcd";
+	assert(parseJSON(toJson(message))["trace_id"].str == message.trace_id);
 }
 
 struct HistoryOperationsMessage

@@ -727,6 +727,11 @@ class App
 				historyPipeline.broadcastTask(tid, TranslatedEvent(toJson(ev), null));
 			},
 			devMode: () => config.dev_mode,
+			suggestionDebugRoot: () {
+				import ae.sys.paths : getDataDir;
+				import std.path : buildPath;
+				return buildPath(getDataDir("cydo"), "suggestion-debug");
+			},
 		));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			usageSessionStarted: &claudeUsageService.sessionStarted,
@@ -1919,9 +1924,9 @@ class App
 				JSONFragment(td.lastSessionStatus))).representation));
 		}
 
-		if (td.lastSuggestions.length > 0)
+		if (td.lastSuggestions.items.length > 0)
 			ws.send(Data(toJson(SuggestionsUpdateMessage("suggestions_update", tid,
-				td.lastSuggestions)).representation));
+				td.lastSuggestions.items, td.lastSuggestions.traceId)).representation));
 
 		workflowTools.replayPendingClientPrompts(tid, (string payload) {
 			ws.send(Data(payload.representation));
@@ -3889,11 +3894,12 @@ class App
 		clientHub.broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));
 	}
 
-	private void broadcastSuggestionsUpdate(int tid, string[] suggestions)
+	private void broadcastSuggestionsUpdate(int tid, GeneratedSuggestions suggestions)
 	{
 		import ae.utils.json : toJson;
 		clientHub.sendToSubscribed(tid, Data(toJson(
-			SuggestionsUpdateMessage("suggestions_update", tid, suggestions)).representation));
+			SuggestionsUpdateMessage("suggestions_update", tid, suggestions.items,
+				suggestions.traceId)).representation));
 	}
 
 	private void handlePromoteTaskMsg(WebSocketAdapter ws, WsMessage json)
@@ -5929,7 +5935,7 @@ unittest
 	td.title = "";
 	td.draft = "saved retry draft";
 	fixture.app.persistence.setDraft(fixture.tid, td.draft);
-	td.lastSuggestions = ["pending suggestion"];
+	td.lastSuggestions = GeneratedSuggestions(["pending suggestion"]);
 	auto suggestionHandle = new Promise!string;
 	td.suggestGenHandle = suggestionHandle;
 	td.suggestGeneration = 41;
@@ -5955,7 +5961,7 @@ unittest
 		&& td.pendingSteeringTexts.length == 0);
 	assert(fixture.submissionMessages.length == 0 && fixture.socket.sent.length == 0
 		&& fixture.titlePromptReads == 0);
-	assert(td.lastSuggestions == ["pending suggestion"]
+	assert(td.lastSuggestions.items == ["pending suggestion"]
 		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	assert(readPersistedTask().draft == "saved retry draft");
 
@@ -5976,7 +5982,7 @@ unittest
 		&& ("first-browser-nonce" in td.inFlightUiNonceGeneration) is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 0);
-	assert(td.lastSuggestions == ["pending suggestion"]
+	assert(td.lastSuggestions.items == ["pending suggestion"]
 		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	assert(readPersistedTask().draft == "saved retry draft");
 	assert(fixture.socket.sent.length == 3);
@@ -6023,7 +6029,7 @@ unittest
 	assert(("first-browser-nonce" in td.recentNonces) !is null);
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 1);
-	assert(td.lastSuggestions.length == 0 && td.suggestGenHandle is null
+	assert(td.lastSuggestions.items.length == 0 && td.suggestGenHandle is null
 		&& td.suggestGeneration == 42);
 	assert(readPersistedTask().draft.length == 0);
 	assert(fixture.publicationOrder == ["title_update", "draft_updated",
@@ -6585,7 +6591,7 @@ unittest
 	assert(rejected.status == TaskStatus.active && rejected.history.length == 0
 		&& rejected.nativeSubmissionCount == 1
 		&& rejected.pendingSteeringTexts.length == 0 && rejected.recentNonces.length == 0
-		&& !rejected.isProcessing && rejected.lastSuggestions.length == 0
+		&& !rejected.isProcessing && rejected.lastSuggestions.items.length == 0
 		&& fixture.titlePromptReads == 0 && fixture.socket.sent.length == 0
 		&& fixture.submissionMessages.length == 0 && fixture.publicationOrder.length == 0);
 
@@ -6664,7 +6670,7 @@ unittest
 	assert(accepted.history.length == 0 && accepted.nativeSubmissionCount == 1
 		&& accepted.recentNonces.length == 0
 		&& accepted.pendingSteeringTexts.length == 0 && !accepted.isProcessing
-		&& accepted.lastSuggestions.length == 0 && fixture.titlePromptReads == 0
+		&& accepted.lastSuggestions.items.length == 0 && fixture.titlePromptReads == 0
 		&& fixture.socket.sent.length == 0 && fixture.submissionMessages.length == 0
 		&& fixture.publicationOrder.length == 0);
 	fixture.session.accept(3, AgentSubmissionReceipt.appServerAccepted);

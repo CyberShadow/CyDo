@@ -1,16 +1,17 @@
 module cydo.workflow.tasks.derived_text;
 
 import std.datetime : Clock;
-import std.file : mkdirRecurse, write;
+import std.file : mkdir, mkdirRecurse, write;
 import std.format : format;
 import std.logger : tracef, warningf;
 import std.path : buildPath;
 
-import ae.sys.paths : getDataDir;
+import std.random : uniform;
+
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : GeneratedSuggestions, TaskData;
 import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings;
 
 struct DerivedTextJobsHost
@@ -26,9 +27,10 @@ struct DerivedTextJobsHost
 	string delegate(int tid, string relativePath, string[string] vars) readPromptFile;
 	void delegate(int tid, string title) persistTitle;
 	void delegate(int tid, string title) broadcastTitleUpdate;
-	void delegate(int tid, string[] suggestions) broadcastSuggestionsUpdate;
+	void delegate(int tid, GeneratedSuggestions suggestions) broadcastSuggestionsUpdate;
 	void delegate(int tid, string text) emitTitleGenerationFailure;
 	bool delegate() devMode;
+	string delegate() suggestionDebugRoot;
 }
 
 class DerivedTextJobs
@@ -90,7 +92,7 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
-		td.lastSuggestions = null;
+		td.lastSuggestions = GeneratedSuggestions.init;
 	}
 
 	void discardInFlightSuggestions(int tid)
@@ -107,7 +109,7 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
-		td.lastSuggestions = null;
+		td.lastSuggestions = GeneratedSuggestions.init;
 		td.suggestGeneration++;
 		if (td.suggestGenKill !is null)
 			td.suggestGenKill();
@@ -119,7 +121,7 @@ public:
 	{
 		auto td = host_.getTask(tid);
 		assert(td !is null, format!"History subscribe callback for missing task %d"(tid));
-		if (td.suggestGenHandle is null && td.lastSuggestions.length == 0 && td.status == "alive")
+		if (td.suggestGenHandle is null && td.lastSuggestions.items.length == 0 && td.status == "alive")
 			generateSuggestions(tid);
 	}
 
@@ -219,14 +221,15 @@ public:
 		tracef("generateSuggestions[%d]: spawning one-shot (history.length=%d)", tid, history.length);
 
 		string debugDir;
+		string traceId;
 		if (host_.devMode())
 		{
-			auto now = Clock.currTime;
-			debugDir = buildPath(getDataDir("cydo"),
-				format("suggestion-debug/%04d-%02d-%02dT%02d:%02d:%02d-%d",
-					now.year, cast(int) now.month, now.day,
-					now.hour, now.minute, now.second, tid));
-			mkdirRecurse(debugDir);
+			auto timestamp = suggestionDebugTimestamp();
+			traceId = format("%s-%d-%08x", timestamp, tid, uniform!uint());
+			auto root = host_.suggestionDebugRoot();
+			mkdirRecurse(root);
+			debugDir = buildPath(root, traceId);
+			mkdir(debugDir);
 
 			string jsonlContent;
 			foreach (ref d; td.history)
@@ -239,13 +242,14 @@ public:
 				string agentName;
 				string taskType;
 				string timestamp;
+				string traceId;
+				size_t historyLength;
+				ulong historyGeneration;
 			}
 
-			auto timestamp = format("%04d-%02d-%02dT%02d:%02d:%02d",
-				now.year, cast(int) now.month, now.day,
-				now.hour, now.minute, now.second);
 			write(debugDir ~ "/meta.json",
-				toJson(DebugMeta(tid, td.agentName, td.taskType, timestamp)));
+				toJson(DebugMeta(tid, td.agentName, td.taskType, timestamp,
+					traceId, td.history.length, td.history.generation)));
 		}
 
 		auto suggestHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch);
@@ -273,12 +277,12 @@ public:
 			{
 				warningf("generateSuggestions: failed to parse result: %s\n---\n%s\n---",
 					e.msg, result);
-				host_.broadcastSuggestionsUpdate(tid, []);
+				host_.broadcastSuggestionsUpdate(tid, GeneratedSuggestions.init);
 				return;
 			}
 
-			task.lastSuggestions = suggestionList;
-			host_.broadcastSuggestionsUpdate(tid, suggestionList);
+			task.lastSuggestions = GeneratedSuggestions(suggestionList, traceId);
+			host_.broadcastSuggestionsUpdate(tid, task.lastSuggestions);
 		}).except((Exception e) {
 			warningf("generateSuggestions[%d]: one-shot failed: %s", tid, e.msg);
 			auto task = host_.getTask(tid);
@@ -293,6 +297,13 @@ public:
 			}
 		}).ignoreResult();
 	}
+}
+
+private string suggestionDebugTimestamp()
+{
+	auto now = Clock.currTime;
+	return format("%04d-%02d-%02dT%02d:%02d:%02d",
+		now.year, cast(int) now.month, now.day, now.hour, now.minute, now.second);
 }
 
 // A suggestion request is the job from the moment it is made: discarding
@@ -387,4 +398,104 @@ unittest
 
 	assert(task.title == "Generated draft title");
 	assert(persisted == [task.title] && broadcast == [task.title]);
+}
+
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.sys.data : Data;
+	import ae.utils.promise : Promise;
+	import std.file : dirEntries, exists, readText, rmdirRecurse, SpanMode, tempDir;
+	import std.json : parseJSON;
+	import std.path : baseName;
+	import std.regex : matchFirst, regex;
+	import std.string : representation;
+	import std.uuid : randomUUID;
+	import cydo.agent.contract : OneShotHandle;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.runtime.launch.types : ProcessLaunch;
+
+	static class SuggestionAgent : ClaudeCodeAgent
+	{
+		Promise!string completion;
+
+		override OneShotHandle completeOneShot(string prompt, string modelClass,
+			ProcessLaunch launch)
+		{
+			completion = new Promise!string;
+			return OneShotHandle(completion, () {});
+		}
+	}
+
+	enum tid = 1;
+	foreach (devMode; [true, false])
+	{
+		auto scratch = buildPath(tempDir(), "cydo-suggestion-traces-" ~ randomUUID().toString());
+		mkdir(scratch);
+		scope(exit) rmdirRecurse(scratch);
+		auto root = buildPath(scratch, "suggestion-debug");
+		auto task = TaskData(tid, "local", scratch);
+		task.history.reset(Watermark.none());
+		task.history.appendLive(Data((`{"tid":1,"timestamp":0,"event":{"type":"item/started",`
+			~ `"item_type":"user_message","text":"hello"}}`).representation), null);
+
+		auto agent = new SuggestionAgent;
+		GeneratedSuggestions[] broadcasts;
+		auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int id) => id == tid ? &task : null,
+			suggestionsEnabled: () => true,
+			hasSubscribers: (int id) => true,
+			whenHistoryLoaded: (int id, void delegate() ready) { ready(); },
+			readPromptFile: (int id, string path, string[string] vars) => vars["conversation"],
+			agentForTask: (int id) => agent,
+			broadcastSuggestionsUpdate: (int id, GeneratedSuggestions suggestions) {
+				assert(id == tid);
+				broadcasts ~= suggestions;
+			},
+			devMode: () => devMode,
+			suggestionDebugRoot: () => root,
+		));
+
+		foreach (item; devMode ? ["First suggestion", "Second suggestion"] : ["Suggestion"])
+		{
+			jobs.generateSuggestions(tid);
+			agent.completion.fulfill(toJson([item]));
+			socketManager.loop();
+			assert(task.lastSuggestions == broadcasts[$ - 1]);
+			assert(task.lastSuggestions.items == [item]);
+		}
+
+		if (!devMode)
+		{
+			assert(broadcasts.length == 1 && broadcasts[0].traceId.length == 0);
+			assert(task.lastSuggestions.traceId.length == 0);
+			assert(!exists(root));
+			continue;
+		}
+
+		assert(broadcasts.length == 2 && broadcasts[0].traceId != broadcasts[1].traceId);
+		string[] traces;
+		foreach (entry; dirEntries(root, SpanMode.shallow))
+		{
+			assert(entry.isDir);
+			traces ~= entry.name.baseName;
+		}
+		assert(traces.length == 2);
+		foreach (suggestions; broadcasts)
+		{
+			import std.algorithm : canFind;
+			auto traceId = suggestions.traceId;
+			assert(traces.canFind(traceId));
+			assert(!traceId.matchFirst(regex(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-1-[0-9a-f]{8}$`)).empty);
+			auto dir = buildPath(root, traceId);
+			assert(exists(buildPath(dir, "context.jsonl")));
+			assert(exists(buildPath(dir, "input.txt")));
+			assert(jsonParse!(string[])(readText(buildPath(dir, "output.txt"))) == suggestions.items);
+			auto meta = parseJSON(readText(buildPath(dir, "meta.json")));
+			assert(meta["traceId"].str == traceId);
+			assert(meta["historyLength"].integer == 1);
+			assert(meta["historyGeneration"].integer == task.history.generation);
+		}
+	}
 }
