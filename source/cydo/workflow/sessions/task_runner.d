@@ -6306,7 +6306,9 @@ unittest
 				return LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(context, path));
 			};
 			string[] received;
-			tracker.onClaudeTranscriptRow = (int tid, string row) { received ~= row; };
+			tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
+				received ~= row;
+			};
 			int[] stoppedWatches;
 			with (runner.host_)
 			{

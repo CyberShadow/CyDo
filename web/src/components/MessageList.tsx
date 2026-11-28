@@ -801,6 +801,7 @@ const MessageView = memo(
     return (
       <div
         id={`msg-${msg.id}`}
+        data-native-id={msg.nativeId}
         class={`message-wrapper${showSource ? " show-source" : ""}${undoMenu ? " undo-menu-open" : ""}`}
       >
         <div class="message-actions">

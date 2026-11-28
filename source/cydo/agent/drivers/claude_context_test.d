@@ -300,7 +300,7 @@ unittest
 		auto parsed = ClaudeCodeAgent.parseHistoryRow(first);
 		chain.observe(first, parsed, 1);
 		parsed = ClaudeCodeAgent.parseHistoryRow(raw);
-		assert(chain.translate(raw, parsed, 2).events == batch, raw);
+		assert(chain.translate(raw, parsed, 2) == batch, raw);
 	}
 	foreach (raw; [
 		"{" ~ base ~ `,"attachment":[]}`,
@@ -358,7 +358,7 @@ unittest
 			foreach (i; split .. rows.length)
 			{
 				auto row = ClaudeCodeAgent.parseHistoryRow(rows[i]);
-				auto actual = chain.translate(rows[i], row, cast(int) i + 1).events;
+				auto actual = chain.translate(rows[i], row, cast(int) i + 1);
 				TranslatedEvent[] expected;
 				foreach (event; batches[i])
 					if (parseJSON(event.translated)["type"].str == "agent/context")
@@ -396,7 +396,7 @@ unittest
 					chain.observe(raw, row, cast(int) i + 1);
 				else
 				{
-					auto events = chain.translate(raw, row, cast(int) i + 1).events;
+					auto events = chain.translate(raw, row, cast(int) i + 1);
 					if (i > 0)
 					{
 						assert(events.length == 1);
@@ -429,7 +429,7 @@ unittest
 			chain.observe(raw, parsed, cast(int) i + 1);
 		}
 		auto parsed = ClaudeCodeAgent.parseHistoryRow(child);
-		assert(bodies(chain.translate(child, parsed, 3).events, "agent/context")
+		assert(bodies(chain.translate(child, parsed, 3), "agent/context")
 			== bodies(batches[2], "agent/context"));
 	}
 }
@@ -455,7 +455,7 @@ unittest
 	foreach (i, raw; rows)
 	{
 		auto row = ClaudeCodeAgent.parseHistoryRow(raw);
-		assert(bodies(chain.translate(raw, row, cast(int) i + 1).events, "agent/context")
+		assert(bodies(chain.translate(raw, row, cast(int) i + 1), "agent/context")
 			== bodies(batches[i], "agent/context"));
 	}
 	foreach (ids; [[`"first"`, `"second"`], ["42", `"second"`], [`"first"`, "42"]])
@@ -563,7 +563,7 @@ unittest
 			foreach (i, raw; rows)
 			{
 				auto parsed = ClaudeCodeAgent.parseHistoryRow(raw);
-				auto events = chain.translate(raw, parsed, cast(int) i + 1).events;
+				auto events = chain.translate(raw, parsed, cast(int) i + 1);
 				assert(bodies(events, "agent/context") == bodies(batches[i], "agent/context"), hidden);
 			}
 		}
@@ -584,7 +584,7 @@ unittest
 		assert(bodies(replay([raw])[0], "item/started") == bodies(base, "item/started"), raw);
 		ClaudeContextChains chain;
 		auto live = chain.translate(raw, parsed, 1);
-		assert(!live.promptUuid.length && live.events.length == 0, raw);
+		assert(live.length == 0, raw);
 		assert(replay([raw])[0].length == base.length, raw);
 	}
 }
@@ -618,7 +618,7 @@ unittest
 				else
 				{
 					auto live = chain.translate(line, parsed, cast(int) i + 1);
-					assert(chainEvents(live.events) == chainEvents(batches[i]), line);
+					assert(chainEvents(live) == chainEvents(batches[i]), line);
 				}
 			}
 		}
@@ -651,9 +651,9 @@ unittest
 			auto row = ClaudeCodeAgent.parseHistoryRow(line);
 			auto live = chain.translate(line, row, cast(int) i + 1);
 			if (i < rows.length - 1)
-				assert(live.events.length == 0, line);
+				assert(live.length == 0, line);
 			else
-				expectRecord(live.events, child, "message", "next");
+				expectRecord(live, child, "message", "next");
 		}
 	}
 }
@@ -890,11 +890,8 @@ unittest
 					else
 					{
 						auto actual = chain.translate(line, parsed, lineNumber);
-						if (chainEvents(actual.events) != chainEvents(expected[i]))
+						if (chainEvents(actual) != chainEvents(expected[i]))
 							errors ~= format("P1 split %s row %s", splitAt, i);
-						if (i == 2 && spec[1].length &&
-							(actual.promptUuid.length || actual.queuedCommandSourceUuid.length))
-							errors ~= format("P2 live metadata split %s", splitAt);
 					}
 				}
 			}
@@ -944,9 +941,9 @@ unittest
 			else
 			{
 				auto actual = chain.translate(raw, parsed, sourceLine);
-				assert(chainEvents(actual.events) == chainEvents(expected[i]), raw);
+				assert(chainEvents(actual) == chainEvents(expected[i]), raw);
 				if (i == 3)
-					expectRecord(actual.events, child, "message", "assistant-id");
+					expectRecord(actual, child, "message", "assistant-id");
 			}
 		}
 	}
@@ -975,7 +972,7 @@ unittest
 		{
 			auto liveRow = ClaudeCodeAgent.parseHistoryRow(line);
 			auto live = chain.translate(line, liveRow, cast(int) i + 1);
-			assert(chainEvents(live.events) == chainEvents(batches[i]), line);
+			assert(chainEvents(live) == chainEvents(batches[i]), line);
 		}
 	}
 }

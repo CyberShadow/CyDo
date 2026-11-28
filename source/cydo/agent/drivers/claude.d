@@ -622,9 +622,9 @@ class ClaudeCodeAgent : Agent
 		@JSONPartial static struct Wire
 		{
 			@JSONOptional JSONFragment type, uuid, timestamp, attachment, parentUuid, rendered;
-			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id;
+			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id, reason, commandUuid;
 			@JSONOptional JSONFragment isSidechain, isMeta, isCompactSummary, isApiErrorMessage, is_api_error_message;
-			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply;
+			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound;
 		}
 
 		@JSONPartial static struct Message
@@ -839,13 +839,13 @@ class ClaudeCodeAgent : Agent
 			ClaudeContextChains.validateToolResultCardinality(row);
 			auto kind = row.kind;
 			if (kind == HistoryRowKind.detachedSidechain)
-				return context_.translate(line, row, lineNum).events;
+				return context_.translate(line, row, lineNum);
 			bool continuation = kind == HistoryRowKind.assistant
 				&& pendingHistoryMessage_.stop.translated !is null
 				&& row.messageId == pendingHistoryMessage_.id;
 			auto base = continuation ? pendingHistoryMessage_.blockCount : 0;
 			auto projection = projectClaudeHistoryEvent(line, row, base);
-			auto context = context_.translate(line, row, lineNum, &projection).events;
+			auto context = context_.translate(line, row, lineNum, &projection);
 			auto events = projection.events;
 			@JSONPartial static struct EventType { string type; }
 			if (row.type == "attachment")

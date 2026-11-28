@@ -961,6 +961,7 @@ class App
 			jsonlTracker.startJsonlWatch(tid);
 		};
 		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
+		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
 		// Discover projects in all workspaces
 		discoveryService.discoverAllWorkspaces(config);
 
@@ -3528,6 +3529,15 @@ class App
 		clientHub.sendToSubscribed(tid, Data(toJson(ackEnv).representation));
 	}
 
+	/// Publish context already translated by the feed.
+	private void onClaudeTranscriptRow(int tid, string, TranslatedEvent[] events)
+	{
+		if (tid !in tasks)
+			return;
+		foreach (event; events)
+			historyPipeline.appendAndBroadcastTaskEvent(tid, event);
+	}
+
 	/// PR #28 hook for the single lineage-scoped stream of persisted Claude
 	/// main-transcript rows from the attach catch-up (a file read at attach),
 	/// live mirror frames, and the exit catch-up. Within a generation,
@@ -5412,7 +5422,7 @@ version (unittest) private final class GatedSubmissionFixture
 	Exception submissionPublicationFailure;
 	int tid;
 
-	void attachClaudeMirror(int tid, string path = null)
+	void attachClaudeMirror(int tid, string path = null, bool resuming = false)
 	{
 		import cydo.runtime.launch.types : NativeHistoryProfile;
 		import cydo.workflow.history.native_history : LiveHistoryContext;
@@ -5420,15 +5430,24 @@ version (unittest) private final class GatedSubmissionFixture
 		auto agent = app.agentsByName["claude"];
 		auto context = LiveHistoryContext(agent,
 			NativeHistoryProfile(agent.driver, "/tmp/cydo-app-attachment-profile"),
-			"attachment-session");
+			"attachment-session", resuming);
 		auto target = LiveHistoryWatchTarget(context, path is null
 			? buildPath(context.profile.root, "attachment-session.jsonl") : path);
 		app.jsonlTracker.admitClaudeQueueRow = &app.admitClaudeQueueRow;
+		app.jsonlTracker.onClaudeTranscriptRow = &app.onClaudeTranscriptRow;
 		app.jsonlTracker.resolveLiveHistoryWatch = (int lookupTid) {
 			assert(lookupTid == tid);
 			return LiveHistoryWatchResolution.target(target);
 		};
 		app.jsonlTracker.startJsonlWatch(tid);
+	}
+
+	/// Resolves history for both the tracker and the history pipeline.
+	void resolveHistoryWith(TaskHistoryResolution delegate(int tid) resolve)
+	{
+		app.jsonlTracker.resolveTaskHistory = resolve;
+		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+		runner.resolveTaskHistoryOverride = resolve;
 	}
 
 	this(string dbPath)
@@ -5517,6 +5536,7 @@ version (unittest) private final class GatedSubmissionFixture
 			},
 			resolveTaskHistory: &app.resolveTaskHistory,
 			reportUnavailableHistory: &app.reportUnavailableHistory,
+			injectAgentNameIntoSessionInit: (string event, string) => event,
 			makeTaskDiagnosticEventJson: (string subject, string body) {
 				TaskDiagnosticEvent event;
 				event.severity = TaskDiagnosticSeverity.error;
@@ -8091,7 +8111,7 @@ unittest
 	// Attachments carry the only native identity for absorption. Their order is
 	// independent from queue presentation, so each retires only its exact UUID.
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-two","attachment":{"type":"queued_command","source_uuid":"` ~ localTwo ~ `"}}`]);
+		`{"type":"attachment","uuid":"attach-two","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"queued_command","source_uuid":"` ~ localTwo ~ `"}}`]);
 	assert(td.nativeSubmissionCount == 2
 		&& td.nativeSubmission(localTwo).tailState == SubmissionTailState.absorbed
 		&& td.nativeSubmission(localOne).tailState == SubmissionTailState.pending);
@@ -8100,18 +8120,401 @@ unittest
 	assert(td.nativeSubmissionCount == 1 && td.nativeSubmission(localOne).tailState
 		== SubmissionTailState.pending);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-one","attachment":{"type":"queued_command","source_uuid":"` ~ localOne ~ `"}}`]);
+		`{"type":"attachment","uuid":"attach-one","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"queued_command","source_uuid":"` ~ localOne ~ `"}}`]);
 	assert(td.nativeSubmissionCount == 1
 		&& td.nativeSubmission(localOne).tailState == SubmissionTailState.absorbed);
 	fixture.app.planHistoryBroadcast(fixture.tid,
 		fixture.session.nativeUserEcho("one", null, localOne));
 	assert(td.nativeSubmissionCount == 0);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-unknown","attachment":{"type":"queued_command","source_uuid":"` ~ unknown ~ `"}}`]);
+		`{"type":"attachment","uuid":"attach-unknown","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"queued_command","source_uuid":"` ~ unknown ~ `"}}`]);
 	assert(td.nativeSubmissionCount == 0);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
-		`{"type":"attachment","uuid":"attach-no-source","attachment":{"type":"queued_command"}}`]);
+		`{"type":"attachment","uuid":"attach-no-source","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"queued_command"}}`]);
 	assert(td.nativeSubmissionCount == 0);
+}
+
+version (unittest) private string[] collectClaudeContext(GatedSubmissionFixture fixture)
+{
+	import std.algorithm : sort;
+	import std.array : array;
+
+	fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
+	auto td = &fixture.app.tasks[fixture.tid];
+	string[] context;
+	foreach (ref entry; td.history)
+	{
+		auto envelope = cast(string) entry.toGC();
+		auto event = extractEventFromEnvelope(envelope);
+		if (parseJSON(event)["type"].str == "agent/context")
+			context ~= event;
+	}
+	return context.sort.array;
+}
+
+@("Claude live malformed attachments retain queue diagnostics alongside context diagnostics")
+unittest
+{
+	verifyClaudeAttachmentDiagnostics(true);
+}
+
+@("Claude disk catch-up retains queue diagnostics alongside context diagnostics")
+unittest
+{
+	verifyClaudeAttachmentDiagnostics(false);
+}
+
+version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
+{
+	import std.array : join;
+	import std.string : startsWith;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_context : ClaudeContextChains, contextDiagnosticPrefix;
+
+	enum fields = ["attachment", "attachment.type", "attachment.source_uuid"];
+	enum payloads = ["[]", `{"type":{}}`, `{"type":"queued_command","source_uuid":88}`];
+	string[] rows;
+	foreach (i, payload; payloads)
+		rows ~= format(`{"type":"attachment","uuid":"bad-%s","timestamp":"2026-11-25T15:44:37.685Z","attachment":%s}`,
+			i, payload);
+	auto content = rows.join("\n") ~ "\n";
+	auto path = buildPath(tempDir(), "cydo-app-context-attachment-diagnostics.jsonl");
+	write(path, content);
+	scope(exit) remove(path);
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+	ClaudeContextChains chains;
+	string[] replayReasons;
+	foreach (i, row; rows)
+	{
+		// Replay rejects the two malformed attachment shapes before it reaches
+		// the context classifier. Use that classifier directly for those rows.
+		auto line = cast(int) i + 1;
+		string translated;
+		if (fields[i] == "attachment.source_uuid")
+		{
+			auto events = replay.translateHistoryLine(row, line);
+			assert(events.length == 1);
+			translated = events[0].translated;
+		}
+		else
+		{
+			auto probe = ClaudeCodeAgent.parseHistoryRow(row);
+			auto result = chains.translate(row, probe, line);
+			assert(result.length == 1);
+			translated = result[0].translated;
+		}
+		auto event = parseJSON(translated);
+		assert(event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix));
+		replayReasons ~= event["reason"].str;
+	}
+
+	fixture.app.historyPipeline.ensureHistoryLoaded(tid);
+	assert(td.history.isLoaded);
+	auto firstBroadcast = fixture.socket.sent.length;
+	write(path, mirror ? "" : content);
+	fixture.attachClaudeMirror(tid, path);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+	if (mirror)
+	{
+		write(path, content);
+		fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
+	}
+
+	string[] queueBodies;
+	foreach (envelope; fixture.socket.sent[firstBroadcast .. $])
+	{
+		auto event = parseJSON(extractEventFromEnvelope(envelope));
+		if (event["type"].str == "cydo/task_diagnostic" && event["subject"].str == "Invalid Claude transcript merge")
+			queueBodies ~= event["body"].str;
+	}
+	assert(queueBodies.length == rows.length, format("queue diagnostic count with mirror=%s", mirror));
+	foreach (i, field; fields)
+		assert(queueBodies[i].canFind("field " ~ field ~ "]"), queueBodies[i]);
+	string[] contextReasons;
+	foreach (payload; fixture.submissionMessages)
+	{
+		auto event = parseJSON(extractEventFromEnvelope(payload));
+		if (event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix))
+			contextReasons ~= event["reason"].str;
+	}
+	assert(contextReasons == replayReasons, format("broadcast context diagnostics with mirror=%s: %s", mirror, contextReasons));
+
+	contextReasons.length = 0;
+	foreach (ref entry; td.history)
+	{
+		auto event = parseJSON(extractEventFromEnvelope(cast(string) entry.toGC()));
+		if (event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix))
+			contextReasons ~= event["reason"].str;
+	}
+	assert(contextReasons == replayReasons, format("stored context diagnostics with mirror=%s: %s", mirror, contextReasons));
+}
+
+@("Claude exit reattaches the context chain across a lineage change")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto path = buildPath(tempDir(), "cydo-app-context-baseline.jsonl");
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"Run the hook"}}`;
+	enum mirrored = `{"type":"attachment","uuid":"hook","parentUuid":"prompt","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_additional_context","content":"hook output"}}`;
+	enum unmirrored = `{"type":"attachment","uuid":"exit-hook","parentUuid":"hook","timestamp":"2026-11-25T15:44:37.686Z","attachment":{"type":"hook_success","stdout":"exit output"}}`;
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int lookupTid) {
+		assert(lookupTid == tid);
+		return TaskHistoryResolution.access(HistoryAccess(agent,
+			NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path));
+	});
+	foreach (resuming; [false, true])
+	{
+		write(path, prompt ~ "\n");
+		scope(exit) remove(path);
+		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+		td.history.reset(Watermark.none());
+		fixture.attachClaudeMirror(tid, path, resuming);
+		write(path, prompt ~ "\n" ~ mirrored ~ "\n");
+		fixture.app.jsonlTracker.ingestMirrorRows(tid, [mirrored]);
+		assert(td.history.length == 1);
+
+		auto generation = td.history.generation;
+		fixture.app.emitTaskReload(tid, "continuation");
+		assert(td.history.generation == generation);
+		write(path, prompt ~ "\n" ~ mirrored ~ "\n" ~ unmirrored ~ "\n");
+		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
+		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
+		assert(td.history.length == 2);
+
+		auto live = collectClaudeContext(fixture);
+		fixture.app.jsonlTracker.invalidateLineage(tid);
+		td.history.reset(watermarkFromPath(path));
+		assert(live.length == 2 && live == collectClaudeContext(fixture));
+
+	}
+}
+
+@("Claude context after native rewind matches pipeline replay at every captured split")
+unittest
+{
+	import std.array : array, join;
+	import std.json : JSONType;
+	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto path = buildPath(tempDir(), "cydo-app-context-native-rewind.jsonl");
+	scope(exit) remove(path);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
+
+	auto rows = nativeRewind.jsonlRows.array;
+	enum marker = 28;
+	auto cutParent = parseJSON(rows[18])["uuid"].str;
+	assert(parseJSON(rows[marker - 1])["rewound"].type == JSONType.true_);
+	foreach (split; marker .. rows.length + 1)
+	{
+		auto prefix = rows[0 .. split].join("\n") ~ "\n";
+		write(path, prefix);
+		fixture.app.jsonlTracker.invalidateLineage(tid);
+		td.history.reset(watermarkFromPath(path));
+		auto catchUpEnd = split + (rows.length - split) / 2;
+		write(path, rows[0 .. catchUpEnd].join("\n") ~ "\n");
+		fixture.attachClaudeMirror(tid, path);
+		write(path, nativeRewind);
+		fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[catchUpEnd .. $]);
+
+		auto live = collectClaudeContext(fixture);
+		fixture.app.jsonlTracker.invalidateLineage(tid);
+		td.history.reset(watermarkFromPath(path));
+		assert(live == collectClaudeContext(fixture),
+			format("context mismatch after rewind at split %s", split));
+		assert(live.count!(entry => parseJSON(entry)["uuid"].str == cutParent) == 1);
+	}
+}
+
+@("Claude exit catch-up excludes rewound attachments and their ownership")
+unittest
+{
+	verifyClaudeRewindCatchUp(false);
+}
+
+@("Claude fresh attach excludes rewound ownership when the marker follows the watermark")
+unittest
+{
+	verifyClaudeRewindCatchUp(true);
+}
+
+version (unittest) private void verifyClaudeRewindCatchUp(bool withPrefix)
+{
+	import std.array : array, join;
+	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto rows = nativeRewind.jsonlRows.array;
+	enum marker = 27;
+	auto cut = parseJSON(rows[marker])["cutUuid"].str;
+	enum abandoned = "abandoned-hook";
+	enum surviving = "surviving-hook";
+	string hook(string uuid, string parent)
+	{
+		return format(`{"type":"attachment","uuid":"%s","parentUuid":"%s","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`,
+			uuid, parent);
+	}
+
+	// Keep the captured final leaf. The later hook refers back to an abandoned
+	// attachment, so replay binds it to the next prompt instead.
+	auto prefix = (rows[0 .. marker] ~ hook(abandoned, cut)).join("\n") ~ "\n";
+	auto content = prefix ~ (rows[marker .. marker + 1] ~ hook(surviving, abandoned)
+		~ rows[marker + 1 .. $]).join("\n") ~ "\n";
+	auto nextPrompt = parseJSON(rows[30])["uuid"].str;
+	auto path = buildPath(tempDir(), "cydo-app-context-rewind-attach.jsonl");
+	write(path, content);
+	scope(exit) remove(path);
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
+	if (withPrefix)
+	{
+		write(path, prefix);
+		td.history.reset(watermarkFromPath(path));
+	}
+	write(path, withPrefix ? content : "");
+	fixture.attachClaudeMirror(tid, path);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+	if (!withPrefix)
+	{
+		write(path, content);
+		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
+	}
+
+	string[] survivingOwners;
+	foreach (context; collectClaudeContext(fixture))
+	{
+		auto event = parseJSON(context);
+		if (!withPrefix)
+			assert(event["uuid"].str != abandoned, "catch-up published an abandoned attachment");
+		if (event["uuid"].str == surviving)
+			survivingOwners ~= event["owner"]["id"].str;
+	}
+	assert(survivingOwners == [nextPrompt], format("catch-up owner with watermark prefix=%s: %s",
+		withPrefix, survivingOwners));
+}
+
+@("Claude continuation reattach retains deferred context in the history pipeline")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto path = buildPath(tempDir(), "cydo-app-context-partial-mirror.jsonl");
+	enum unread = `{"type":"attachment","uuid":"deferred","parentUuid":null,"timestamp":"2026-11-25T15:44:37.684Z","attachment":{"type":"hook_success"}}`;
+	enum prior = `{"type":"user","uuid":"prior","message":{"content":"prior"}}`;
+	enum child = `{"type":"attachment","uuid":"child","parentUuid":"prior","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	write(path, "");
+	scope(exit) remove(path);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
+	fixture.attachClaudeMirror(tid, path);
+	write(path, unread ~ "\n");
+	fixture.app.jsonlTracker.ingestMirrorRows(tid, [unread]);
+	fixture.app.emitTaskReload(tid, "continuation");
+	fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
+	write(path, unread ~ "\n" ~ prior ~ "\n" ~ child ~ "\n");
+	fixture.app.jsonlTracker.ingestMirrorRows(tid, [prior, child]);
+
+	auto live = collectClaudeContext(fixture);
+	assert(live.length == 2);
+	foreach (entry; live)
+	{
+		auto event = parseJSON(entry);
+		assert(event["owner"]["id"].str == "prior" && event["setup_anchor"].str == "prior");
+	}
+	fixture.app.jsonlTracker.invalidateLineage(tid);
+	td.history.reset(watermarkFromPath(path));
+	assert(live == collectClaudeContext(fixture));
+}
+
+@("Claude file catch-up diagnoses an invalid attachment identity and keeps a following prompt")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	td.agentName = "claude";
+	auto path = buildPath(tempDir(), "cydo-app-invalid-attachment-identity.jsonl");
+	enum malformed = `{"type":"attachment","uuid":{},"timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"prompt"}}`;
+	write(path, malformed ~ "\n" ~ prompt ~ "\n");
+	scope(exit) remove(path);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+	fixture.attachClaudeMirror(tid, path);
+	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+	assert(td.history.length == 1);
+	auto envelope = cast(string) td.history[0].toGC();
+	assert(extractEventFromEnvelope(envelope) == replay.translateHistoryLine(malformed, 1)[0].translated);
+	fixture.app.jsonlTracker.ingestMirrorRows(tid, [
+		`{"type":"attachment","uuid":"child","parentUuid":"prompt","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`,
+	]);
+	auto context = collectClaudeContext(fixture);
+	assert(context.length == 1);
+	auto event = parseJSON(context[0]);
+	assert(event["uuid"].str == "child" && event["owner"]["id"].str == "prompt"
+		&& event["setup_anchor"].str == "prompt");
+}
+
+@("Claude absorbs a queued command independently of its context timestamp")
+unittest
+{
+	enum sourceUuid = "f96f6388-129f-4963-baed-e7e948ad324e";
+	foreach (timestamp; ["", `"timestamp":"now",`])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto tid = fixture.tid;
+		auto td = &fixture.app.tasks[tid];
+		td.agentName = "claude";
+		fixture.attachClaudeMirror(tid);
+		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+
+		td.reserveNativeSubmission(sourceUuid, true, td.history.generation);
+		auto row = `{"type":"attachment","uuid":"rejected",` ~ timestamp
+			~ `"attachment":{"type":"queued_command","source_uuid":"` ~ sourceUuid ~ `"}}`;
+		fixture.app.jsonlTracker.ingestMirrorRows(tid, [row]);
+		assert(td.nativeSubmission(sourceUuid).tailState == SubmissionTailState.absorbed);
+		assert(td.history.length == 1);
+		auto event = extractEventFromEnvelope(cast(string) td.history.lastEventContents());
+		assert(parseJSON(event)["type"].str == "agent/unrecognized");
+	}
 }
 
 @("Claude tracker classifies each file or mirror row once with queue admission wired")
@@ -8199,6 +8602,7 @@ unittest
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [row]);
 
 	assert(td.nativeSubmission(nativeUuid).tailState == SubmissionTailState.absorbed);
+	assert(td.history.length == 0);
 	// The tracker rejects a canonical identity it has already recorded as absorbed.
 	assertThrown!AssertError(fixture.app.jsonlTracker.noteQueueCanonicalIdentity(
 		tid, nativeUuid, generation));
@@ -8247,8 +8651,8 @@ unittest
 			`{"type":"assistant","uuid":"asst-1","apiBlockIndex":0,"message":{"id":"asst-1","content":[{"type":"text","text":"after steer"}],"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}`,
 			`{"type":"queue-operation","operation":"enqueue","content":"one"}`,
 			`{"type":"queue-operation","operation":"enqueue","content":"two"}`,
-			`{"type":"attachment","uuid":"attachment-two","attachment":{"type":"queued_command","source_uuid":"` ~ nativeTwo ~ `"}}`,
-			`{"type":"attachment","uuid":"attachment-one","attachment":{"type":"queued_command","source_uuid":"` ~ nativeOne ~ `"}}`,
+			`{"type":"attachment","uuid":"attachment-two","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"queued_command","source_uuid":"` ~ nativeTwo ~ `"}}`,
+			`{"type":"attachment","uuid":"attachment-one","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"queued_command","source_uuid":"` ~ nativeOne ~ `"}}`,
 			`{"type":"queue-operation","operation":"remove"}`,
 			`{"type":"queue-operation","operation":"remove"}`,
 		];

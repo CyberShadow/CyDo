@@ -4,7 +4,6 @@ import std.exception : enforce;
 import std.algorithm : canFind;
 import std.string : startsWith;
 import std.sumtype : SumType, match;
-import std.typecons : Nullable;
 
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
@@ -34,7 +33,7 @@ private struct ContextFields
 	string type, uuid, parent, subtype;
 	AbsTime ts;
 	bool sidechain, compactSummary;
-	string toolId, content, category, sourceUuid;
+	string toolId, content, category;
 	string[] modelText;
 }
 
@@ -68,19 +67,42 @@ private struct ValidContextRow
 	ContextOwner owner;
 	SetupTransition setup;
 	DeferredRecord record;
-	string promptUuid;
-	string queuedCommandSourceUuid;
 }
 
 private alias ContextClassification = SumType!(ValidContextRow, TranslatedEvent);
 
-package(cydo) struct ClaudeLiveContextRow
+/// The generation-scoped live publication state is independent of replay
+/// translation and of the active rows in the current fold.
+package(cydo) struct ClaudeContextEmissionLedger
 {
-	string raw;
-	TranslatedEvent[] events;
-	Nullable!AbsTime attachmentTime;
-	string promptUuid;
-	string queuedCommandSourceUuid;
+	private bool[string] records, diagnostics;
+
+	TranslatedEvent[] take(TranslatedEvent[] events, string rowUuid, bool deliverUuidless)
+	{
+		@JSONPartial static struct Identity { string type; @JSONOptional string uuid; }
+		size_t count;
+		foreach (ref event; events)
+		{
+			auto identity = jsonParse!Identity(event.translated);
+			if (identity.type == "agent/context")
+			{
+				if (identity.uuid in records)
+					continue;
+				records[identity.uuid] = true;
+			}
+			else if (rowUuid.length)
+			{
+				if (rowUuid in diagnostics)
+					continue;
+				diagnostics[rowUuid] = true;
+			}
+			else if (!deliverUuidless)
+				continue;
+
+			events[count++] = event;
+		}
+		return events[0 .. count];
+	}
 }
 
 struct ClaudeContextChains
@@ -96,31 +118,19 @@ struct ClaudeContextChains
 		process(raw, row, sourceLine, false, null);
 	}
 
-	package(cydo) ClaudeLiveContextRow translate(string raw, const ref HistoryRow row, int sourceLine = 0,
+	package(cydo) TranslatedEvent[] translate(string raw, const ref HistoryRow row, int sourceLine = 0,
 		const(ClaudeHistoryProjection)* projection = null)
 	{
 		return process(raw, row, sourceLine, true, projection);
 	}
 
-	private ClaudeLiveContextRow process(string raw, const ref HistoryRow row, int sourceLine, bool emit,
+	private TranslatedEvent[] process(string raw, const ref HistoryRow row, int sourceLine, bool emit,
 		const(ClaudeHistoryProjection)* projection)
 	{
-		ClaudeLiveContextRow result;
-		result.raw = raw;
-		classify(raw, row, sourceLine, projection).match!(
-			(ValidContextRow valid) {
-				result.promptUuid = valid.promptUuid;
-				result.queuedCommandSourceUuid = valid.queuedCommandSourceUuid;
-				if (valid.record.event.uuid.length)
-					result.attachmentTime = Nullable!AbsTime(valid.record.ts);
-				result.events = apply(valid, emit);
-			},
-			(TranslatedEvent diagnostic) {
-				if (emit)
-					result.events = [diagnostic];
-			},
+		return classify(raw, row, sourceLine, projection).match!(
+			(ValidContextRow valid) => apply(valid, emit),
+			(TranslatedEvent diagnostic) => emit ? [diagnostic] : null,
 		);
-		return result;
 	}
 
 	private ContextClassification classify(string raw, const ref HistoryRow row, int sourceLine,
@@ -151,14 +161,10 @@ struct ClaudeContextChains
 				event.model_text = fields.modelText;
 				event.kind = fields.modelText.length ? ContextRecordKind.model_context : ContextRecordKind.bookkeeping;
 				valid.record = DeferredRecord(event, raw, fields.ts, sourceLine);
-				if (fields.category == "queued_command")
-					valid.queuedCommandSourceUuid = fields.sourceUuid;
 			}
 			else
 			{
 				valid.owner = historyContextOwner(raw, row, projection, fields.toolId);
-				if (row.kind == HistoryRowKind.prompt)
-					valid.promptUuid = fields.uuid;
 				if (valid.owner.id.length)
 				{
 					if (fields.type == "system" && fields.subtype == "compact_boundary")
@@ -238,7 +244,7 @@ struct ClaudeContextChains
 		{
 			attachment = jsonParse!Attachment(wire.attachment.json);
 			fields.category = strictString(attachment.type, "attachment.type");
-			fields.sourceUuid = strictString(attachment.source_uuid, "attachment.source_uuid");
+			strictString(attachment.source_uuid, "attachment.source_uuid");
 		}
 		if (fields.type == "attachment")
 		{

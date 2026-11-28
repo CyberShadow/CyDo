@@ -491,35 +491,39 @@ export const test = base.extend<TestFixtures>({
     // does not understand. Dev mode (on in every e2e config) renders such
     // data; collect all of it so one failing run lists everything an agent
     // upgrade introduced.
-    const unknownData: string[] = [];
-    const collect = async (label: string, selector: string, hasText?: RegExp) => {
-      const nodes = page.locator(selector, hasText ? { hasText } : {});
-      const texts = new Set(
-        (await nodes.allInnerTexts()).map((text) =>
-          text.replace(/\s+/g, " ").trim().slice(0, 400),
-        ),
-      );
-      for (const text of texts) unknownData.push(`${label}: ${text}`);
-    };
-    await collect(
-      "Protocol error",
-      ".message.system-message",
-      /Unknown message type/,
-    );
-    await collect(
-      "Unrecognized",
-      ".message.system-message",
-      /Unrecognized agent data|Unknown system subtype/,
-    );
-    await collect("Unknown block", ".unknown-block");
-    await collect("Unknown tool result fields", ".unknown-result-fields");
-    await collect("Unknown extra fields", ".unknown-extra-fields");
-    expect(
-      unknownData,
-      `Unknown agent data rendered in DOM:\n${unknownData.join("\n---\n")}`,
-    ).toEqual([]);
+    await expectNoUnknownAgentData(page);
   },
 });
+
+export async function expectNoUnknownAgentData(page: Page) {
+  const unknownData: string[] = [];
+  const collect = async (label: string, selector: string, hasText?: RegExp) => {
+    const nodes = page.locator(selector, hasText ? { hasText } : {});
+    const texts = new Set(
+      (await nodes.allInnerTexts()).map((text) =>
+        text.replace(/\s+/g, " ").trim().slice(0, 400),
+      ),
+    );
+    for (const text of texts) unknownData.push(`${label}: ${text}`);
+  };
+  await collect(
+    "Protocol error",
+    ".message.system-message",
+    /Unknown message type/,
+  );
+  await collect(
+    "Unrecognized",
+    ".message.system-message",
+    /Unrecognized agent data|Unknown system subtype/,
+  );
+  await collect("Unknown block", ".unknown-block");
+  await collect("Unknown tool result fields", ".unknown-result-fields");
+  await collect("Unknown extra fields", ".unknown-extra-fields");
+  expect(
+    unknownData,
+    `Unknown agent data rendered in DOM:\n${unknownData.join("\n---\n")}`,
+  ).toEqual([]);
+}
 
 test.beforeEach(async ({}, testInfo) => {
   // Tag-based agent gating. testInfo.tags preserves the leading "@" at runtime

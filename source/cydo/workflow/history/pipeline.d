@@ -3449,3 +3449,229 @@ unittest
 		}
 	assert(mismatches.length == 0, "replay diverged for " ~ mismatches.join(", "));
 }
+
+@("Claude pipeline replay preserves the master timeline and C3 context records")
+unittest
+{
+	import std.digest : toHexString;
+	import std.digest.sha : SHA256;
+	import std.json : parseJSON;
+	import std.file : getSize, remove, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind, mirrorCombined, manualCompaction;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto path = buildPath(tempDir(), "cydo-claude-replay-" ~ randomUUID().toString() ~ ".jsonl");
+	scope(exit) remove(path);
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, tempDir());
+
+	void checkReplay(string name, string transcript, string expectedContext,
+		string expectedDisplay, string expectedDisplayDigest = null)
+	{
+		write(path, transcript);
+		auto task = TaskData(1, "local", tempDir());
+		task.agentName = "claude";
+		task.agentSessionId = "verify";
+		task.history.reset(Watermark.atBytes(getSize(path)));
+		HistoryEventPipelineHost host;
+		host.getTask = (int) => &task;
+		host.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, profile, "verify", path));
+		host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
+		host.broadcastHistoryOperations = (int) {};
+		host.makeTaskDiagnosticEventJson = delegate string(string subject, string body) {
+			assert(false, name ~ ": " ~ subject ~ ": " ~ body);
+		};
+		auto pipeline = new HistoryEventPipeline(host);
+		pipeline.ensureHistoryLoaded(1);
+
+		auto context = parseJSON(expectedContext).array;
+		auto display = parseJSON(expectedDisplay).array;
+		SHA256 digest;
+		digest.start();
+		size_t contextIndex, displayIndex;
+		foreach (i, ref entry; task.history)
+		{
+			auto raw = cast(string) entry.toGC();
+			auto envelope = parseJSON(raw);
+			auto line = task.history.sourceLineAt(i);
+			auto event = envelope["event"];
+			auto type = event["type"].str;
+			auto where = format("%s: event %s (%s), source line %s", name, i, type, line);
+			auto reason = "reason" in event.object;
+			if (type == "agent/context" || (type == "agent/unrecognized" && reason
+				&& reason.str.startsWith("Claude context parse error: ")))
+			{
+				assert(contextIndex < context.length, where ~ ": unexpected context event");
+				auto expected = context[contextIndex++].array;
+				assert(expected[0].integer == i && expected[1].integer == line
+					&& expected[2] == envelope, where ~ ": context differs: " ~ raw);
+			}
+			else if (expectedDisplayDigest.length)
+			{
+				// X adds native compaction metadata to the master event.
+				if (name == "manual-compaction" && type == "session/compacted")
+				{
+					assert(line == 38 && envelope == parseJSON(
+						`{"tid":1,"ts":639312740117540000,"event":{"type":"session/compacted","uuid":"6bba4846-a14c-4df9-bc55-ccabfb88fabf","compact_metadata":{"trigger":"manual","pre_tokens":15}}}`),
+						where ~ ": compaction metadata differs");
+					raw = `{"tid":1,"ts":639312740117540000,"event":{"type":"session/compacted"}}`;
+				}
+				digest.put(format("%s %s\n", line, raw).representation);
+			}
+			else
+			{
+				assert(displayIndex < display.length, where ~ ": unexpected display event");
+				auto expected = display[displayIndex++].array;
+				assert(expected[0].integer == line && expected[1] == envelope,
+					where ~ ": display differs: " ~ raw);
+			}
+		}
+		assert(contextIndex == context.length, name ~ ": missing context events");
+		assert(displayIndex == display.length, name ~ ": missing display events");
+		if (expectedDisplayDigest.length)
+			assert(toHexString(digest.finish()) == expectedDisplayDigest,
+				name ~ ": ordered display replay differs from master");
+	}
+
+	// Display digests hash the ordered physical line and envelope bytes from
+	// expanded-master.log (413fa4d90). Context expectations are indexed
+	// [event index, physical line, envelope] from replay-c3.log (9a41282fd).
+	checkReplay("native-rewind", nativeRewind, q"JSON
+	[
+		[3,4,{"tid":1,"ts":639312955302680000,"event":{"type":"agent/context","uuid":"64945c7a-605e-4cbc-be1a-3a7e1434c678","category":"environment","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[4,5,{"tid":1,"ts":639312955302680000,"event":{"type":"agent/context","uuid":"47325b7c-26b8-4459-a96c-3c43e7361acb","category":"model","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[5,6,{"tid":1,"ts":639312955302680000,"event":{"type":"agent/context","uuid":"c92e667f-4cb7-4ae6-aad3-a97581918859","category":"deferred_tools_delta","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[6,7,{"tid":1,"ts":639312955302680000,"event":{"type":"agent/context","uuid":"ca0af045-fd0f-4818-ba91-8666359c88bc","category":"skill_listing","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[7,10,{"tid":1,"ts":639312955303090000,"event":{"type":"agent/context","uuid":"30a41d1d-826e-4eb1-848c-8576867068b8","category":"session_context","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[8,11,{"tid":1,"ts":639312955303090000,"event":{"type":"agent/context","uuid":"da707782-cb21-4850-9c8e-b75797838d17","category":"date","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[9,12,{"tid":1,"ts":639312955303110000,"event":{"type":"agent/context","uuid":"dd367144-4f4c-4787-80d7-98a1844ce38f","category":"remote_session_change","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[10,13,{"tid":1,"ts":639312955303120000,"event":{"type":"agent/context","uuid":"4ffbc572-f40d-4052-96f2-e283ef6ffe41","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"43ec5b67-687f-4a03-9855-d576d502d5be"},"setup_anchor":"43ec5b67-687f-4a03-9855-d576d502d5be"}}],
+		[13,19,{"tid":1,"ts":639312955304670000,"event":{"type":"agent/context","uuid":"e53224d5-3b7c-4b1f-a93c-89db7f3f8b80","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"msg_mock_00002"}}}]
+	]
+JSON", "[]",
+		"E7386213FDBA9FE069E577F85259E289DB6C3A413FE8D3B8AF2127F31B43B497");
+	checkReplay("mirror-combined", mirrorCombined, q"JSON
+	[
+		[3,3,{"tid":1,"ts":639312182755370000,"event":{"type":"agent/context","uuid":"2eac79f7-fd9e-4b3f-81fc-417e1ddc5d8e","category":"hook_success","kind":"bookkeeping","owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[4,4,{"tid":1,"ts":639312182755430000,"event":{"type":"agent/context","uuid":"f71b7c23-ff13-4215-ad41-50999fd5f3a8","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nSessionStart hook additional context: PROBE_START\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[5,6,{"tid":1,"ts":639312182757030000,"event":{"type":"agent/context","uuid":"23649c9b-6182-4f23-b365-38fe7d831fd3","category":"environment","kind":"model_context","model_text":["<system-reminder>\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49282/v2-mirror-combined/project\n - Is a git repository: false\n - Platform: linux\n - Shell: bash\n - OS Version: Linux 7.3.4\n - Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run.\n - In `curl`, send untrusted values with `--form-string`, not `-F`.\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[6,7,{"tid":1,"ts":639312182757040000,"event":{"type":"agent/context","uuid":"f37e6d54-2c6f-49c3-a8e1-1719f2f1f01e","category":"model","kind":"model_context","model_text":["<system-reminder>\nYou are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[7,8,{"tid":1,"ts":639312182757040000,"event":{"type":"agent/context","uuid":"d2f9ada7-8384-43ed-857b-4a58ba965ef0","category":"deferred_tools_delta","kind":"model_context","model_text":["<system-reminder>\nThe following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nCronCreate\nCronDelete\nCronList\nEnterWorktree\nExitWorktree\nMonitor\nNotebookEdit\nSendMessage\nTaskStop\nWebFetch\nWebSearch\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[8,9,{"tid":1,"ts":639312182757040000,"event":{"type":"agent/context","uuid":"7bb48dd0-c3b5-4b06-9ba1-c8fa4586ed45","category":"agent_listing_delta","kind":"model_context","model_text":["<system-reminder>\nAvailable agent types for the Agent tool:\n- claude: Catch-all for any task that doesn't fit a more specific agent. FleetView's default when no agent name is typed. (Tools: *)\n- Explore: Read-only search agent for broad fan-out searches — when answering means sweeping many files, directories, or naming conventions and you only need the conclusion, not the file dumps. It reads excerpts rather than whole files, so it locates code; it doesn't review or audit it. Specify search breadth: \"medium\" for moderate exploration, \"very thorough\" for multiple locations and naming conventions. (Tools: All tools except Agent, Artifact, ArtifactComments, ArtifactData, ArtifactCheck, ExitPlanMode, Edit, Write, NotebookEdit)\n- general-purpose: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries use this agent to perform the search for you. (Tools: *)\n- Plan: Software architect agent for designing implementation plans. Use this when you need to plan the implementation strategy for a task. Returns step-by-step plans, identifies critical files, and considers architectural trade-offs. (Tools: All tools except Agent, Artifact, ArtifactComments, ArtifactData, ArtifactCheck, ExitPlanMode, Edit, Write, NotebookEdit)\n- statusline-setup: Use this agent to configure the user's Claude Code status line setting. (Tools: Read, Edit)\n\nWhen you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently.\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[9,10,{"tid":1,"ts":639312182757040000,"event":{"type":"agent/context","uuid":"40a97368-1c17-42b0-a795-dc0ae6a4275c","category":"skill_listing","kind":"model_context","model_text":["<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- dataviz: Use this skill whenever you are about to create ANY chart, graph, plot, dashboard, or data visualization, in ANY output medium — an HTML or React artifact, inline SVG, plotting code in any library (matplotlib, plotly, d3, Recharts, …), an image/PNG you will render and upload, or a chart shared into Slack. Read it BEFORE writing the first line of chart code, choosing chart colors, building a stat tile / meter / KPI row, or laying out a dashboard. When the destination is a first-party document connector (host-designated, never self-described) that renders live charts, hand it the rows (inline, or as an uploaded data file the chart cites) rather than a rendered PNG/SVG — a picture of a chart loses hover, data inspection and per-value comments. Produces visualizations that read as one system — elegant, accessible, consistent in light and dark — using a brand-neutral placeholder palette you swap for your own. Teaches a design-system-agnostic method: a form heuristic, a color formula with a runnable validator, mark specs, and interaction rules. A validated default palette is documented in `references/palette.md` — swap that file's values for your brand's. Triggers on: \"chart\", \"graph\", \"plot\", \"data viz\", \"visualization\", \"dashboard\", \"analytics\", \"visualize data\", \"categorical colors\", \"sequential / diverging palette\", \"stat tile\", \"sparkline\", \"heatmap\", \"legend\", \"axis\", \"tooltip\", \"chart colors\", \"color by series\".\n- update-config: Use this skill to configure the Claude Code harness via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not Claude, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: \"allow npm commands\", \"add bq permission to global settings\", \"move permission to user settings\", \"set DEBUG=true\", \"when claude stops show X\". For simple settings like theme/model, suggest the /config command.\n- keybindings-help: Use when the user wants to customize keyboard shortcuts, rebind keys, add chord bindings, or modify ~/.claude/keybindings.json. Examples: \"rebind ctrl+s\", \"add a chord shortcut\", \"change the submit key\", \"customize keybindings\".\n- code-review: Review the current diff, or a PR number/branch/path target, for correctness bugs (plus broken CLAUDE.md rules and cleanups where the model's recipe covers them; see /simplify) at the effort level given first, before any target (low|medium|high|xhigh|max: from few high-confidence findings to many, some uncertain); with no level given, it reuses the level you typed last. Pass --comment to post findings as inline PR comments, or --fix to apply them to the working tree after the review. Pass --max-findings <n> to report up to n findings, or --max-findings all for every finding. The choice stays until you pass --max-findings default. - Use the max level only when the user, or instructions such as CLAUDE.md or a skill, explicitly ask for it, never on your own judgment: it is the costliest level and starts many reviewer subagents.\n- simplify: Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only — it does not hunt for bugs; use /code-review for that.\n- fewer-permission-prompts: Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts.\n- loop: Run a prompt or slash command on a recurring interval (e.g. /loop 5m /foo). Omit the interval to let the model self-pace. - When the user wants to set up a recurring task, poll for status, or run something repeatedly on an interval (e.g. \"check the deploy every 5 minutes\", \"keep running /babysit-prs\"). Do NOT invoke for one-off tasks.\n- claude-api: Reference for the Claude API / Anthropic SDK — model ids, pricing, params, streaming, tool use, MCP, agents, caching, token counting, model migration.\nTRIGGER — read FIRST, before you answer, run a command or open a file (already started? read it now); don't skip because it \"looks like a one-liner\" — whenever: the prompt names Claude/Anthropic in any form (Claude, Anthropic, Fable, Opus, Sonnet, Haiku, `anthropic`, `@anthropic-ai`, `claude-*`, `us.anthropic.*`, `[1m]`); the user asks about an LLM (pricing/model choice/limits/caching) — never answer from memory; OR the task is LLM-shaped with provider unstated (agent/MCP/tool-definition/multi-agent/RAG/LLM-judge/computer-use; generate/summarize/extract/classify/rewrite/converse over NL; debugging refusals/cutoffs/streaming/tool-calls/tokens).\nSKIP only when another provider is being worked on (overrides all triggers): OpenAI/GPT/Gemini/Llama/Mistral/Cohere/Ollama named in the query; OR `grep -rE 'openai|langchain_openai|google.generativeai|genai|mistralai|cohere|ollama'` over the project hits (run this grep FIRST if no provider named — don't Read the file; if nothing hits, load this skill).\n- workflow-authoring: Reference for writing a Workflow tool script (script API and gotchas, resume, quality patterns, worked examples). Load before authoring a script for a workflow the user already opted into; it does not itself authorize running one.\n- run: Launch and drive this project's app to see a change working. Use when asked to run, start, or screenshot the app, or to confirm a change works in the real app (not just tests). First looks for a project skill that already covers launching the app; otherwise falls back to built-in patterns per project type (CLI, server, TUI, Electron, browser-driven, library).\n- plugin-authoring: Make a mod: a change to Claude's own interface or behaviour, such as a theme, a panel or pane that stays beside the chat and updates, a band, status line, toast, slash command, or hook on tool calls. Use to make, change or debug a mod or its hooks module.\n- init: Initialize a new CLAUDE.md file with codebase documentation\n- security-review: Complete a security review of the pending changes on the current branch\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[10,11,{"tid":1,"ts":639312182757040000,"event":{"type":"agent/context","uuid":"d796a350-b1f1-42bc-8696-5d20eeed9e2e","category":"auto_mode","kind":"model_context","model_text":["<system-reminder>\nWhile bypass permissions mode is active:\n\nYou can do much of your work through the Bash tool when it is the simpler route: read files with cat, head, or sed -n, search with grep and find, and make small, mechanical file changes with sed, heredocs, or short scripts instead of the dedicated Read, Edit, or Write tools. The choice is yours: prefer Edit or Write when a shell edit would be fragile, such as exact or multi-line replacements, or sed/awk flags that differ between GNU and BSD/macOS.\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[11,12,{"tid":1,"ts":639312182757450000,"event":{"type":"agent/context","uuid":"936928fc-1473-4fcf-ba11-813ca50ed71b","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook additional context: PROBE_SUBMIT_JSON\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[12,13,{"tid":1,"ts":639312182757460000,"event":{"type":"agent/context","uuid":"aebfe4e4-4d90-4326-8d62-3e891969c9a2","category":"hook_success","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook success: PROBE_SUBMIT_PLAIN\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[13,15,{"tid":1,"ts":639312182758290000,"event":{"type":"agent/context","uuid":"c8f1014a-4c5d-4740-a345-184919f7dec7","category":"instructions","kind":"model_context","model_text":["<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of /mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49282/v2-mirror-combined/project/CLAUDE.md (project instructions, checked into the codebase):\n\nPROBE_MEMORY_MARKER\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[14,16,{"tid":1,"ts":639312182758290000,"event":{"type":"agent/context","uuid":"91e88c4a-6e16-499a-b985-b8b18913e820","category":"session_context","kind":"bookkeeping","owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[15,17,{"tid":1,"ts":639312182758290000,"event":{"type":"agent/context","uuid":"b9d4fcda-3c83-40bf-821d-3e95beb57a83","category":"date","kind":"model_context","model_text":["<system-reminder>\nToday's date is 2026-11-25.\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[16,18,{"tid":1,"ts":639312182758360000,"event":{"type":"agent/context","uuid":"39e87a80-6e65-4fe1-82c0-5fba1676d4f0","category":"remote_session_change","kind":"model_context","model_text":["<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n- End git commit messages with:\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n- End pull request descriptions with:\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n</system-reminder>"],"owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[17,19,{"tid":1,"ts":639312182758410000,"event":{"type":"agent/context","uuid":"c1b821fe-b4a8-40e8-8de7-3c272fdc0062","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"},"setup_anchor":"f83cfabe-4cf6-4ace-8b39-4c6b908a0ed0"}}],
+		[21,31,{"tid":1,"ts":639312182763780000,"event":{"type":"agent/context","uuid":"8aa61c61-a9f7-4bca-8428-c2e2d535d20a","category":"hook_success","kind":"bookkeeping","owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[22,32,{"tid":1,"ts":639312182763780000,"event":{"type":"agent/context","uuid":"224b599c-7f34-464a-a1d0-75f94f95cbae","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nPostToolUse:Read hook additional context: PROBE_POST\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[23,33,{"tid":1,"ts":639312182763970000,"event":{"type":"agent/context","uuid":"46e24e93-0a13-4adf-a809-e1af8d03c740","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[32,43,{"tid":1,"ts":639312182776880000,"event":{"type":"agent/context","uuid":"cf907e3f-fa45-43c9-83ac-1689296931af","category":"hook_success","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook success: PROBE_SUBMIT_PLAIN\n</system-reminder>"],"owner":{"kind":"message","id":"abb7d461-2560-4d63-8670-a3ea9010e9df"}}}],
+		[33,44,{"tid":1,"ts":639312182776890000,"event":{"type":"agent/context","uuid":"3f711ec6-4523-496f-8c39-3328531d35bf","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook additional context: PROBE_SUBMIT_JSON\n</system-reminder>"],"owner":{"kind":"message","id":"abb7d461-2560-4d63-8670-a3ea9010e9df"}}}],
+		[37,50,{"tid":1,"ts":639312182798800000,"event":{"type":"agent/context","uuid":"1cf10798-8be7-4544-82fb-e9c048790000","category":"hook_success","kind":"bookkeeping","owner":{"kind":"tool","id":"toolu_mock_00002"}}}],
+		[38,51,{"tid":1,"ts":639312182798810000,"event":{"type":"agent/context","uuid":"289afce4-cadb-49fa-a850-205c12a295d7","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nPostToolUse:Bash hook additional context: PROBE_POST\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00002"}}}],
+		[39,52,{"tid":1,"ts":639312182776850000,"event":{"type":"agent/context","uuid":"d2b2bf68-3899-49e2-ae1e-75e74e8688e0","category":"queued_command","kind":"model_context","model_text":["<system-reminder>\nThe user sent a new message while you were working:\nreply with \"PROBE_QUEUED\"\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00002"}}}],
+		[42,54,{"tid":1,"ts":639312182799110000,"event":{"type":"agent/context","uuid":"5cb664d6-d6f3-424a-838d-10c2aa46f2b2","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook additional context: PROBE_SUBMIT_JSON\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00002"}}}],
+		[43,55,{"tid":1,"ts":639312182799110000,"event":{"type":"agent/context","uuid":"372a65cd-917f-4fc7-81de-65ffb0baa834","category":"hook_success","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook success: PROBE_SUBMIT_PLAIN\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00002"}}}]
+	]
+JSON", "[]",
+		"150B3FC86889C7DC928E35DFA10483A99ED651691C8249759A1B8CB2BC445733");
+	checkReplay("manual-compaction", manualCompaction, q"JSON
+	[
+		[3,3,{"tid":1,"ts":639312740114400000,"event":{"type":"agent/context","uuid":"d4a136ee-a4f0-4332-8f13-b662d1b6b8f6","category":"hook_success","kind":"bookkeeping","owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[4,4,{"tid":1,"ts":639312740114420000,"event":{"type":"agent/context","uuid":"bad47f12-baa7-47e7-ad79-fae2ff512d5e","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nSessionStart hook additional context: PROBE_START\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[5,6,{"tid":1,"ts":639312740114950000,"event":{"type":"agent/context","uuid":"470b111e-b4e1-48f7-8dac-08450d3897c1","category":"environment","kind":"model_context","model_text":["<system-reminder>\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49885/compact-manual/project\n - Is a git repository: false\n - Platform: linux\n - Shell: zsh\n - OS Version: Linux 7.3.4\n - Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run.\n - In `curl`, send untrusted values with `--form-string`, not `-F`.\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[6,7,{"tid":1,"ts":639312740114960000,"event":{"type":"agent/context","uuid":"4eedc3ea-042e-4514-8195-db0f5f86defd","category":"model","kind":"model_context","model_text":["<system-reminder>\nYou are powered by the model named Sonnet 4.6. The exact model ID is claude-sonnet-4-6. Assistant knowledge cutoff is August 2025.\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[7,8,{"tid":1,"ts":639312740114960000,"event":{"type":"agent/context","uuid":"7b8cf98b-c92d-435c-8d9c-624e179383ab","category":"total_tokens_reminder","kind":"model_context","model_text":["<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[8,9,{"tid":1,"ts":639312740115050000,"event":{"type":"agent/context","uuid":"10043069-e4b0-4c92-a529-1571d5dee50b","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook additional context: PROBE_SUBMIT_JSON\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[9,10,{"tid":1,"ts":639312740115050000,"event":{"type":"agent/context","uuid":"19905fb9-a196-4fa2-b58e-5c0216e9de2b","category":"hook_success","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook success: PROBE_SUBMIT_PLAIN\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[10,12,{"tid":1,"ts":639312740115280000,"event":{"type":"agent/context","uuid":"e36390bb-d6ae-4ed1-b6ce-75e9620cbc79","category":"instructions","kind":"model_context","model_text":["<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of /mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49885/compact-manual/project/CLAUDE.md (project instructions, checked into the codebase):\n\nPROBE_MEMORY_MARKER\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[11,13,{"tid":1,"ts":639312740115280000,"event":{"type":"agent/context","uuid":"25461620-be04-4bfd-9faf-c079ca876d00","category":"session_context","kind":"bookkeeping","owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[12,14,{"tid":1,"ts":639312740115280000,"event":{"type":"agent/context","uuid":"fb33a8a1-1749-4ffe-b201-0e2fce2afb87","category":"date","kind":"model_context","model_text":["<system-reminder>\nToday's date is 2026-11-26.\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[13,15,{"tid":1,"ts":639312740115300000,"event":{"type":"agent/context","uuid":"7b696bf1-74b5-48b1-9913-f99b11a6af10","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000001"},"setup_anchor":"00000000-0000-0000-0000-000000000001"}}],
+		[17,24,{"tid":1,"ts":639312740116410000,"event":{"type":"agent/context","uuid":"b4f1f199-0ccc-447b-876c-d22174dc7a6e","category":"hook_success","kind":"bookkeeping","owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[18,25,{"tid":1,"ts":639312740116410000,"event":{"type":"agent/context","uuid":"51485b19-5c58-4e67-abf5-f9d9ff4b8600","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nPostToolUse:Read hook additional context: PROBE_POST\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[19,26,{"tid":1,"ts":639312740116470000,"event":{"type":"agent/context","uuid":"3e4e11fb-6f2d-408f-900b-81ee57ca58f1","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[20,27,{"tid":1,"ts":639312740116510000,"event":{"type":"agent/context","uuid":"7329a1a8-b13c-4862-b514-f27ddc792570","category":"total_tokens_reminder","kind":"model_context","model_text":["<system-reminder>\n<total_tokens>14999970 tokens left</total_tokens>\n</system-reminder>"],"owner":{"kind":"tool","id":"toolu_mock_00001"}}}],
+		[31,43,{"tid":1,"ts":639312740117570000,"event":{"type":"agent/context","uuid":"bf4d00f7-ca60-4097-aea3-5090f1515015","category":"file","kind":"model_context","model_text":["<system-reminder>\nCalled the Read tool with the following input: {\"file_path\":\"/home/vladimir/work/cydo/.cydo/tasks/49885/compact-manual/project/sample.txt\"}\n</system-reminder>","<system-reminder>\nResult of calling the Read tool:\n1\tPROBE_FILE_ORIGINAL\n2\t\n</system-reminder>"],"owner":{"kind":"message","id":"795af0ed-6de6-4a64-a46d-b1c785197c2c"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[32,44,{"tid":1,"ts":639312740117580000,"event":{"type":"agent/context","uuid":"aa792bf9-4abc-41dc-be0a-f55e1e9d8577","category":"environment","kind":"model_context","model_text":["<system-reminder>\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49885/compact-manual/project\n - Is a git repository: false\n - Platform: linux\n - Shell: zsh\n - OS Version: Linux 7.3.4\n - Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run.\n - In `curl`, send untrusted values with `--form-string`, not `-F`.\n</system-reminder>"],"owner":{"kind":"message","id":"795af0ed-6de6-4a64-a46d-b1c785197c2c"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[33,45,{"tid":1,"ts":639312740117580000,"event":{"type":"agent/context","uuid":"ac391069-2d03-4adf-b184-535725fdb7b9","category":"model","kind":"model_context","model_text":["<system-reminder>\nYou are powered by the model named Sonnet 4.6. The exact model ID is claude-sonnet-4-6. Assistant knowledge cutoff is August 2025.\n</system-reminder>"],"owner":{"kind":"message","id":"795af0ed-6de6-4a64-a46d-b1c785197c2c"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[34,46,{"tid":1,"ts":639312740117620000,"event":{"type":"agent/context","uuid":"c592e222-4215-463e-8d35-af32954da2db","category":"hook_success","kind":"bookkeeping","owner":{"kind":"message","id":"795af0ed-6de6-4a64-a46d-b1c785197c2c"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[35,47,{"tid":1,"ts":639312740117630000,"event":{"type":"agent/context","uuid":"7373e85f-d12e-4f91-9559-f87ccd511cb6","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nSessionStart hook additional context: PROBE_START\n</system-reminder>"],"owner":{"kind":"message","id":"795af0ed-6de6-4a64-a46d-b1c785197c2c"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[39,51,{"tid":1,"ts":639312740118330000,"event":{"type":"agent/context","uuid":"5fab2848-13a9-4b43-a40a-0b044d3d3dca","category":"total_tokens_reminder","kind":"model_context","model_text":["<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[40,52,{"tid":1,"ts":639312740118380000,"event":{"type":"agent/context","uuid":"a9f111a5-aff7-41c4-8bbf-de859f02bd37","category":"hook_additional_context","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook additional context: PROBE_SUBMIT_JSON\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[41,53,{"tid":1,"ts":639312740118390000,"event":{"type":"agent/context","uuid":"0c1738fe-d8e3-44fc-ae73-ff6d5949603c","category":"hook_success","kind":"model_context","model_text":["<system-reminder>\nUserPromptSubmit hook success: PROBE_SUBMIT_PLAIN\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[42,54,{"tid":1,"ts":639312740118460000,"event":{"type":"agent/context","uuid":"7a34ec2b-ea6d-409e-879f-36cbf34b63ca","category":"instructions","kind":"model_context","model_text":["<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of /mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49885/compact-manual/project/CLAUDE.md (project instructions, checked into the codebase):\n\nPROBE_MEMORY_MARKER\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[43,55,{"tid":1,"ts":639312740118460000,"event":{"type":"agent/context","uuid":"0ef22fff-cb2b-4d53-95a9-2f55173678ed","category":"session_context","kind":"bookkeeping","owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[44,56,{"tid":1,"ts":639312740118460000,"event":{"type":"agent/context","uuid":"7e096fa2-769d-4a06-87f9-c01d1ad075fa","category":"date","kind":"model_context","model_text":["<system-reminder>\nToday's date is 2026-11-26.\n</system-reminder>"],"owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[45,57,{"tid":1,"ts":639312740118480000,"event":{"type":"agent/context","uuid":"200b37a9-875b-4fe9-b7f5-8ec10c7d427d","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"00000000-0000-0000-0000-000000000003"},"setup_anchor":"6bba4846-a14c-4df9-bc55-ccabfb88fabf"}}],
+		[48,65,{"tid":1,"ts":639312740119100000,"event":{"type":"agent/context","uuid":"5e703d3a-f482-473d-91c4-b018a91d0ff4","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"msg_mock_00004"}}}]
+	]
+JSON", "[]",
+		"4504F39E7F6DA77795F5D7F97A1C32408DD88F33FE735ACF1E6E19F50610CA9D");
+
+	enum prompt = `{"type":"user","uuid":"p","message":{"content":"prompt"}}`;
+	enum attachment = `{"type":"attachment","uuid":"at","parentUuid":"p","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-25T15:44:37.685Z","content":"steer"}`;
+	enum removal = `{"type":"queue-operation","operation":"remove","timestamp":"2026-11-25T15:44:37.685Z","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-000000000001","content":"steer"}`;
+	enum malformed = `{"type":"attachment","uuid":"at","parentUuid":"p","attachment":{"type":"hook_success"}}`;
+	enum uuidless = `{"type":"attachment","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	enum numeric = `{"type":"user","uuid":42,"message":{"content":"numeric"}}`;
+	enum promptDisplay = q"JSON
+	[
+		[1,{"tid":1,"ts":0,"event":{"type":"item/started","item_id":"cc-user-msg","item_type":"user_message","content":[{"type":"text","text":"prompt"}],"uuid":"p","history_boundary":{"anchor":"p","kind":"user","checkpoint_uuid":"p"}}}]
+	]
+JSON";
+
+	checkReplay("duplicate prompt and legacy remove",
+		prompt ~ "\n\n" ~ prompt ~ "\n" ~ enqueue ~ "\n" ~ removal ~ "\n" ~ removal ~ "\n",
+		"[]", q"JSON
+	[
+		[1,{"tid":1,"ts":0,"event":{"type":"item/started","item_id":"cc-user-msg","item_type":"user_message","content":[{"type":"text","text":"prompt"}],"uuid":"p","history_boundary":{"anchor":"p","kind":"user","checkpoint_uuid":"p"}}}],
+		[4,{"tid":1,"ts":0,"event":{"type":"item/started","item_id":"synthetic-user","item_type":"user_message","content":[{"type":"text","text":"steer"}],"pending":true,"uuid":"enqueue-4","history_boundary":{"anchor":"enqueue-4","kind":"provisional_user"}}}],
+		[0,{"tid":1,"ts":0,"event":{"type":"user_message/consumed","uuid":"enqueue-4","consumed_as":"steering","native_uuid":"00000000-0000-4000-8000-000000000001"}}]
+	]
+JSON");
+	checkReplay("repeated attachment", prompt ~ "\n" ~ attachment ~ "\n" ~ attachment ~ "\n",
+		q"JSON
+	[
+		[1,2,{"tid":1,"ts":639312182776850000,"event":{"type":"agent/context","uuid":"at","category":"hook_success","kind":"bookkeeping","owner":{"kind":"message","id":"p"},"setup_anchor":"p"}}],
+		[2,3,{"tid":1,"ts":0,"event":{"type":"agent/unrecognized","reason":"Claude context parse error: duplicate Claude attachment uuid: at"}}]
+	]
+JSON", promptDisplay);
+	checkReplay("malformed then valid attachment", prompt ~ "\n" ~ malformed ~ "\n" ~ attachment ~ "\n",
+		q"JSON
+	[
+		[1,2,{"tid":1,"ts":0,"event":{"type":"agent/unrecognized","reason":"Claude context parse error: attachment requires a timestamp"}}],
+		[2,3,{"tid":1,"ts":639312182776850000,"event":{"type":"agent/context","uuid":"at","category":"hook_success","kind":"bookkeeping","owner":{"kind":"message","id":"p"},"setup_anchor":"p"}}]
+	]
+JSON", promptDisplay);
+	checkReplay("valid then malformed attachment", prompt ~ "\n" ~ attachment ~ "\n" ~ malformed ~ "\n",
+		q"JSON
+	[
+		[1,2,{"tid":1,"ts":639312182776850000,"event":{"type":"agent/context","uuid":"at","category":"hook_success","kind":"bookkeeping","owner":{"kind":"message","id":"p"},"setup_anchor":"p"}}],
+		[2,3,{"tid":1,"ts":0,"event":{"type":"agent/unrecognized","reason":"Claude context parse error: attachment requires a timestamp"}}]
+	]
+JSON", promptDisplay);
+	checkReplay("UUID-less malformed attachment", prompt ~ "\n" ~ uuidless ~ "\n",
+		q"JSON
+	[
+		[1,2,{"tid":1,"ts":0,"event":{"type":"agent/unrecognized","reason":"Claude context parse error: attachment requires a non-empty string uuid"}}]
+	]
+JSON", promptDisplay);
+	// F assigns a fallback line boundary to a non-string user UUID.
+	checkReplay("numeric user UUID", numeric ~ "\n", "[]",
+		q"JSON
+	[
+		[1,{"tid":1,"ts":0,"event":{"type":"item/started","item_id":"cc-user-msg","item_type":"user_message","content":[{"type":"text","text":"numeric"}],"history_boundary":{"anchor":"line:1","kind":"user"}}}]
+	]
+JSON");
+}
