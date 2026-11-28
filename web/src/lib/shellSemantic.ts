@@ -1422,7 +1422,7 @@ function parseCdArgs(command: SimpleCommand): ParseResult<string> {
 
 function oneEligibleInvocation(
   document: ParsedShellDocument,
-): Extract<ShellInvocation, { kind: "inline" }> | null {
+): ShellInvocation | null {
   if (document.program.children.length !== 1) return null;
   const soleCommand = directCommandId(document.program.children[0]!);
   if (
@@ -1432,10 +1432,7 @@ function oneEligibleInvocation(
     return null;
   return (
     shellInvocations(document).find(
-      (
-        invocation,
-      ): invocation is Extract<ShellInvocation, { kind: "inline" }> =>
-        invocation.kind === "inline" &&
+      (invocation) =>
         invocation.interpreter.language === "bash" &&
         invocation.commandId === soleCommand,
     ) ?? null
@@ -1724,7 +1721,7 @@ function classifyHeredocWrite(
 
 async function classifyInlineInvocation(
   document: ParsedShellDocument,
-  invocation: Extract<ShellInvocation, { kind: "inline" }>,
+  invocation: ShellInvocation,
   originalCommand: string,
 ): Promise<ShellSemanticResult> {
   const command = commandForId(document, invocation.commandId);

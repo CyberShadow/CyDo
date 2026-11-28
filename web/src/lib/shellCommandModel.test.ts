@@ -1,5 +1,10 @@
+import {
+  ownsWholeCommand,
+  shellInvocations,
+  stdinConsumerSinks,
+} from "./shellCommandModel";
+import type { StreamSink } from "./contentFlow";
 import { analyzeShellDocument, hasProgramStdinBlock } from "./shellSourceTree";
-import { ownsWholeCommand, shellInvocations } from "./shellCommandModel";
 import { beforeAll, expect, it } from "vitest";
 import {
   loadParsedShellDocument,
@@ -18,15 +23,29 @@ const quote = (source: string) => "'" + source.replaceAll("'", "'\"'\"'") + "'";
 const heredocBody = "\ntext || true |& cat; false &\nEOF";
 
 function documentMarkers(document: ParsedShellDocument, before: number) {
-  return shellInvocations(document)
-    .filter(
-      (invocation) =>
-        document.commands[invocation.commandId]!.span.start < before,
-    )
-    .flatMap(({ payload }) => {
-      const match = payload.text.match(/^echo (\d+)$|\bprint\((\d+)\)/);
-      return match ? [Number(match[1] ?? match[2])] : [];
-    });
+  const payloads = [
+    ...shellInvocations(document)
+      .filter(
+        ({ commandId }) => document.commands[commandId]!.span.start < before,
+      )
+      .map(({ payload }) => payload.text),
+    ...document.redirects.flatMap((redirect) => {
+      if (
+        redirect.kind !== "heredoc" ||
+        document.commands[redirect.ownerId]!.span.start >= before ||
+        !stdinConsumerSinks(document, redirect.ownerId).some(
+          (sink) => sink.kind === "program" && sink.channel === "stdin",
+        )
+      )
+        return [];
+      const { start, end } = redirect.contentSpan;
+      return [document.source.slice(start, end)];
+    }),
+  ];
+  return payloads.flatMap((text) => {
+    const match = text.match(/^echo (\d+)$|\bprint\((\d+)\)/);
+    return match ? [Number(match[1] ?? match[2])] : [];
+  });
 }
 
 async function markers(source: string, before = Number.POSITIVE_INFINITY) {
@@ -151,27 +170,29 @@ async function loadDocument(source: string) {
   return parsed.document;
 }
 
-it("decodes env assignments before resolving the interpreter", async () => {
-  const document = await loadDocument(
-    'env "FOO=bar baz" BAR=two python3 -u - <<EOF\nx\nEOF',
-  );
-  expect(shellInvocations(document)).toMatchObject([
-    {
-      kind: "heredoc",
-      prefix: {
-        kind: "env",
-        assignments: [
-          { argumentIndex: 0, name: "FOO", value: "bar baz" },
-          { argumentIndex: 1, name: "BAR", value: "two" },
-        ],
-      },
-      interpreter: {
-        location: { kind: "argument", index: 2 },
-        basename: "python3",
-      },
-      optionArgumentIndices: [3],
-      stdinArgumentIndex: 4,
-    },
+const pythonStdin = {
+  kind: "program",
+  language: "python",
+  channel: "stdin",
+} as const;
+const unknown = { kind: "unknown" } as const;
+
+it("routes the literal heredoc body through an env-prefixed interpreter", async () => {
+  const body = 'print("$HOME")';
+  const source = `env "FOO=bar baz" BAR=two python3 -u - <<'EOF'\n${body}\nEOF`;
+  const document = await loadDocument(source);
+  const [heredoc] = document.redirects;
+  if (heredoc?.kind !== "heredoc") throw new Error("expected a heredoc");
+  expect(shellInvocations(document)).toEqual([]);
+  expect(stdinConsumerSinks(document, heredoc.ownerId)).toEqual([pythonStdin]);
+  const { start, end } = heredoc.contentSpan;
+  expect(source.slice(start, end)).toBe(body);
+});
+
+it("keeps a heredoc off fd 0 out of the interpreter's stdin", async () => {
+  const document = await loadDocument("python3 2<<'PY'\nprint(1)\nPY");
+  expect(analyzeShellDocument(document).sources).toMatchObject([
+    { value: { text: "print(1)" }, sinks: [unknown] },
   ]);
 });
 
@@ -181,10 +202,11 @@ it.each([
   'env FOO="$x" python3 -',
   "env FOO=1",
   "env FOO=1 mystic -",
-])("does not discover interpreter stdin for %s", async (header) => {
-  expect(
-    shellInvocations(await loadDocument(header + " <<EOF\nx\nEOF")),
-  ).toEqual([]);
+])("treats stdin as unknown for %s", async (header) => {
+  const document = await loadDocument(header + " <<EOF\nx\nEOF");
+  expect(stdinConsumerSinks(document, document.commands[0]!.id)).toEqual([
+    unknown,
+  ]);
 });
 
 it.each([
@@ -224,35 +246,53 @@ it.each([
 });
 
 it.each([
-  ["python3 <<PY", null, []],
-  ["python3 '-' <<PY", 0, []],
-  ['python3 "-" <<PY', 0, []],
-  ["python3 - <<PY", 0, []],
-  ["python3 -u - <<PY", 1, [0]],
-  ["python3 <<PY <&0", null, []],
+  ["python3 <<PY", pythonStdin],
+  ["python3 '-' <<PY", pythonStdin],
+  ['python3 "-" <<PY', pythonStdin],
+  ["python3 - <<PY", pythonStdin],
+  ["python3 -u - <<PY", pythonStdin],
+  ["python3 <<PY echo a b", unknown],
+  ["python3 script.py <<PY", unknown],
 ] as const)(
-  "discovers Python stdin for %s",
-  async (header, stdinArgumentIndex, optionArgumentIndices) => {
-    expect(
-      shellInvocations(await loadDocument(header + "\nprint(1)\nPY")),
-    ).toMatchObject([
-      {
-        kind: "heredoc",
-        interpreter: { language: "python" },
-        payload: { text: "print(1)" },
-        stdinArgumentIndex,
-        optionArgumentIndices,
-      },
-    ]);
+  "classifies the heredoc stdin consumer for %s",
+  async (header, sink) => {
+    const document = await loadDocument(header + "\nprint(1)\nPY");
+    expect(analyzeShellDocument(document).sources[0]?.sinks).toEqual([sink]);
   },
 );
 
-it.each(["python3 <<PY echo a b", "python3 script.py <<PY"])(
-  "does not discover Python stdin for %s",
-  async (header) => {
-    expect(
-      shellInvocations(await loadDocument(header + "\nprint(1)\nPY")),
-    ).toEqual([]);
+const note = { kind: "file", path: "note.md", mode: "overwrite" } as const;
+const output = { kind: "tool-output" } as const;
+
+it.each([
+  ["python3 -u >out.json", [pythonStdin]],
+  ["bash -", [{ kind: "program", language: "bash", channel: "stdin" }]],
+  ["node", [{ kind: "program", language: "javascript", channel: "stdin" }]],
+  ["node -u", [unknown]],
+  ["python3 - -u", [unknown]],
+  ["cat -", [output]],
+  ["cat input >note.md", [unknown]],
+  ["cat 2>note.md 1>&2", [note]],
+  ["cat 1>&2 2>note.md", [output]],
+  ["tee note.md", [note, output]],
+  [
+    "tee -a note.md other.md >/dev/null",
+    [
+      { ...note, mode: "append" },
+      { kind: "file", path: "other.md", mode: "append" },
+      { kind: "discard" },
+    ],
+  ],
+  ["tee note.md >other.md", [note, { ...note, path: "other.md" }]],
+  ['tee note.md "$TARGET"', [note, unknown, output]],
+  ["tee --unknown note.md", [unknown]],
+  ["mystic >note.md", [unknown]],
+  ['"$COMMAND" >note.md', [unknown]],
+] satisfies [string, readonly StreamSink[]][])(
+  "routes bytes arriving on stdin for %s",
+  async (source, sinks) => {
+    const document = await loadDocument(source + " <<EOF\nbody\nEOF");
+    expect(analyzeShellDocument(document).sources[0]?.sinks).toEqual(sinks);
   },
 );
 
@@ -284,6 +324,7 @@ it.each([
 it.each([
   ["python3 2147483648<<EOF", { kind: "unknown" }],
   ["python3 2147483648>out.md <<EOF", { kind: "unknown" }],
+  ["python3 -u <<EOF <in >out.json", { kind: "unknown" }],
   ["env X=1 2147483648<input python3 <<EOF", { kind: "unknown" }],
   [
     "python3 <<EOF <&0",

@@ -1,15 +1,15 @@
+import type { StreamSink } from "./contentFlow";
 import type { SourceProjection, SourceSpan } from "./sourceTree";
 import {
   foldParsedShellUnit,
   type ParsedShellCommand,
   type ParsedShellCommandId,
   type ParsedShellDocument,
-  type ParsedShellHeredocRedirect,
   type ParsedShellRedirectId,
   type ParsedShellOperator,
   type ParsedShellUnit,
 } from "./shellParser";
-import { shellArgumentWords, shellFdTable } from "./shellFdTable";
+import { fileSink, shellArgumentWords, shellFdTable } from "./shellFdTable";
 
 type ParsedShellEnvironmentAssignment = Readonly<{
   argumentIndex: number;
@@ -42,28 +42,16 @@ type ParsedShellPayload = Readonly<{
   quoteKind: ParsedShellPayloadQuoteKind | null;
 }>;
 
-type ParsedShellInvocationBase = Readonly<{
+export type ShellInvocation = Readonly<{
+  kind: "inline";
   id: number;
   commandId: ParsedShellCommandId;
   prefix: ParsedShellInvocationPrefix;
   interpreter: ParsedShellInterpreter;
-  optionArgumentIndices: readonly number[];
   payload: ParsedShellPayload;
+  flagArgumentIndex: number;
+  payloadArgumentIndex: number;
 }>;
-
-export type ShellInvocation =
-  | (ParsedShellInvocationBase &
-      Readonly<{
-        kind: "inline";
-        flagArgumentIndex: number;
-        payloadArgumentIndex: number;
-      }>)
-  | (ParsedShellInvocationBase &
-      Readonly<{
-        kind: "heredoc";
-        heredocRedirectId: ParsedShellRedirectId;
-        stdinArgumentIndex: number | null;
-      }>);
 
 const INTERPRETERS: Readonly<
   Record<string, Readonly<{ flags: readonly string[]; language: string }>>
@@ -165,25 +153,6 @@ function invocationPayload(
     contentSpan: word.projection.span,
     projection: word.projection,
     quoteKind: word.quoteKind,
-  };
-}
-
-function plainBodyPayload(
-  redirect: ParsedShellHeredocRedirect,
-  source: string,
-): ParsedShellPayload {
-  const text = source.slice(
-    redirect.contentSpan.start,
-    redirect.contentSpan.end,
-  );
-  const points = [{ child: 0, parent: 0 }];
-  if (text.length > 0) points.push({ child: text.length, parent: text.length });
-  return {
-    text,
-    rawSpan: redirect.rawBodySpan,
-    contentSpan: redirect.contentSpan,
-    projection: { span: redirect.contentSpan, points },
-    quoteKind: null,
   };
 }
 
@@ -309,61 +278,6 @@ export function shellInvocations(
     if (resolved === null) continue;
     const firstArgumentIndex = (resolved.interpreterIndex ?? -1) + 1;
     const effectiveArguments = argv.slice(firstArgumentIndex);
-    const stdin = commandRedirectRecords.some(({ kind }) => kind === "heredoc")
-      ? shellFdTable(document, command.id).get(0)!
-      : null;
-    const heredoc =
-      stdin?.kind === "source" ? document.redirects[stdin.redirectId]! : null;
-    if (heredoc?.kind === "heredoc") {
-      if (heredoc.header.arguments.length > 0) continue;
-      const optionArgumentIndices: number[] = [];
-      let stdinArgumentIndex: number | null = null;
-      let unsupported = false;
-      for (const [offset, argument] of effectiveArguments.entries()) {
-        const index = firstArgumentIndex + offset;
-        if (argument.kind === "literal" && argument.value === "-") {
-          if (stdinArgumentIndex !== null || index !== argv.length - 1) {
-            unsupported = true;
-            break;
-          }
-          stdinArgumentIndex = index;
-        } else if (
-          resolved.interpreter.basename === "python" ||
-          resolved.interpreter.basename === "python3"
-        ) {
-          if (
-            argument.kind === "literal" &&
-            argument.value === "-u" &&
-            optionArgumentIndices.length === 0
-          )
-            optionArgumentIndices.push(index);
-          else {
-            unsupported = true;
-            break;
-          }
-        } else {
-          unsupported = true;
-          break;
-        }
-      }
-      if (unsupported) continue;
-      const payload = plainBodyPayload(heredoc, document.source);
-      const invocation: ShellInvocation = {
-        kind: "heredoc",
-        id: drafts.length,
-        commandId: command.id,
-        prefix: resolved.prefix,
-        interpreter: resolved.interpreter,
-        optionArgumentIndices,
-        payload,
-        heredocRedirectId: heredoc.id,
-        stdinArgumentIndex,
-      };
-      drafts.push(invocation);
-
-      continue;
-    }
-
     const args = effectiveArguments;
     if (args.length === 0) continue;
     const flag = args[0]!;
@@ -390,7 +304,6 @@ export function shellInvocations(
       commandId: command.id,
       prefix: resolved.prefix,
       interpreter: resolved.interpreter,
-      optionArgumentIndices: [],
       payload,
       flagArgumentIndex: firstArgumentIndex,
       payloadArgumentIndex: firstArgumentIndex + 1,
@@ -409,7 +322,7 @@ function directCommandId(unit: ParsedShellUnit): number | null {
 
 export function ownsWholeCommand(
   document: ParsedShellDocument,
-  invocation: Extract<ShellInvocation, { kind: "inline" }>,
+  invocation: ShellInvocation,
 ): boolean {
   if (invocation.interpreter.language !== "bash") return false;
   const command = document.commands[invocation.commandId]!;
@@ -428,4 +341,96 @@ export function ownsWholeCommand(
       redirect.span.start >= invocation.payload.rawSpan.end
     );
   });
+}
+
+const unknownSink = { kind: "unknown" } as const;
+
+function usesInterpreterStdin(
+  argv: ArgumentWords,
+  resolved: ResolvedInterpreter,
+): boolean {
+  let args = argv.slice((resolved.interpreterIndex ?? -1) + 1);
+  const last = args.at(-1);
+  if (last?.kind === "literal" && last.value === "-") args = args.slice(0, -1);
+  if (args.length === 0) return true;
+  const word = args[0]!;
+  return (
+    args.length === 1 &&
+    (resolved.interpreter.basename === "python" ||
+      resolved.interpreter.basename === "python3") &&
+    word.kind === "literal" &&
+    word.value === "-u"
+  );
+}
+
+export function stdinConsumerSinks(
+  document: ParsedShellDocument,
+  commandId: ParsedShellCommandId,
+): readonly StreamSink[] {
+  const owner = document.commands[commandId]!;
+  if (owner.name.kind !== "literal") return [unknownSink];
+  const fds = shellFdTable(document, commandId);
+  const stdin = fds.get(0)!;
+  const source =
+    stdin.kind === "source" ? document.redirects[stdin.redirectId]! : null;
+  const heredoc = source?.kind === "heredoc" ? source : null;
+  const redirects = owner.redirectIds.map((id) => document.redirects[id]!);
+  const argv = shellArgumentWords(owner.arguments, redirects);
+  const resolved = resolveInterpreter(owner, argv, document.source);
+  if (resolved !== null) {
+    return (heredoc?.header.arguments.length ?? 0) === 0 &&
+      usesInterpreterStdin(argv, resolved) &&
+      !suppressedCommands(document).has(commandId)
+      ? [
+          {
+            kind: "program",
+            language: resolved.interpreter.language,
+            channel: "stdin",
+          },
+        ]
+      : [unknownSink];
+  }
+  const executable = basename(owner.name.value);
+  if (
+    heredoc?.header.continuation ||
+    (executable !== "cat" && executable !== "tee")
+  )
+    return [unknownSink];
+  const output = fds.get(1)!;
+  const stdout =
+    output.kind === "source" || output.kind === "inherited-stdin"
+      ? unknownSink
+      : output;
+  const args = shellArgumentWords(
+    [...owner.arguments, ...(heredoc?.header.arguments ?? [])],
+    redirects,
+  );
+  if (executable === "cat") {
+    return args.every((word) => word.kind === "literal" && word.value === "-")
+      ? [stdout]
+      : [unknownSink];
+  }
+
+  let mode: "overwrite" | "append" = "overwrite";
+  let options = true;
+  const paths: (string | null)[] = [];
+  for (const word of args) {
+    if (word.kind !== "literal") {
+      paths.push(null);
+    } else if (options && word.value === "--") {
+      options = false;
+    } else if (options && (word.value === "-a" || word.value === "--append")) {
+      mode = "append";
+    } else if (options && word.value.startsWith("-") && word.value !== "-") {
+      return [unknownSink];
+    } else {
+      paths.push(word.value);
+    }
+  }
+  return [
+    ...paths.map((path) =>
+      path === null ? unknownSink : fileSink(path, mode),
+    ),
+    stdout,
+  ];
 }
