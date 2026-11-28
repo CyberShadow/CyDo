@@ -23,7 +23,7 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeQueueH
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, HistoryBoundary,
-	HistoryBoundaryKind, extractContentText;
+	HistoryBoundaryKind, extractContentText, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.domain.tasks.model : PendingSubmission, QueueOperationProbe, TaskData, TaskStatus, TaskHistoryEndMessage,
@@ -435,12 +435,12 @@ class HistoryEventPipeline
 					}
 					foreach (i, ref event; events)
 					{
-						auto echo = jsonParse!EchoProbe(event.translated);
+						auto echo = translatedEventAs!EchoProbe(event.translated);
 						if (echo.type != "item/started" || echo.item_type != "user_message")
 							continue;
 						foreach (ref confirmation; confirmations)
 						{
-							auto consumed = jsonParse!UserMessageConsumedEvent(confirmation.translated);
+							auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmation.translated);
 							assert(consumed.consumed_as == "turn_start",
 								"queue echo can only confirm turn starts");
 							import cydo.agent.drivers.claude_history_user : isCanonicalClaudeQueueUuid;
@@ -455,7 +455,7 @@ class HistoryEventPipeline
 						if (echo.uuid.length == 0)
 						{
 							assert(confirmations.length == 1);
-							auto consumed = jsonParse!UserMessageConsumedEvent(confirmations[0].translated);
+							auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmations[0].translated);
 							event.translated = event.translated[0 .. $ - 1]
 								~ `,"native_submission_uuid":` ~ toJson(consumed.uuid) ~ "}";
 						}
@@ -752,7 +752,7 @@ class HistoryEventPipeline
 
 	private static bool isSessionInit(const(char)[] event)
 	{
-		return jsonParse!HistoryBoundaryEvent(event).type == "session/init";
+		return translatedEventAs!HistoryBoundaryEvent(event).type == "session/init";
 	}
 
 	private static bool envelopeHasSessionInit(const(char)[] envelope)
@@ -761,13 +761,21 @@ class HistoryEventPipeline
 		return event.length > 0 && isSessionInit(event);
 	}
 
+	@JSONPartial private static struct LiveEventProbe
+	{
+		string type;
+		@JSONOptional string item_type, item_id, uuid, parent_tool_use_id, status;
+		@JSONOptional bool is_meta, is_steering, pending, is_sidechain;
+		@JSONOptional JSONFragment content;
+	}
+
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
 		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary)
 	{
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return 0;
-		auto event = jsonParse!HistoryBoundaryEvent(ev.translated);
+		auto event = translatedEventAs!LiveEventProbe(ev.translated);
 		if (event.type == "session/init" && td.history.isDriverServed
 			&& td.history.anyEvent(envelope => envelopeHasSessionInit(envelope)))
 			return cast(size_t) -1;
@@ -777,7 +785,7 @@ class HistoryEventPipeline
 
 		if (event.type == "session/status")
 		{
-			cacheSessionStatusEvent(tid, ev.translated, ev.ts.stdTime);
+			cacheSessionStatus(td, event.status, ev.translated, ev.ts.stdTime);
 			host_.sendToSubscribed(tid, Data(
 				toJson(TaskEventEnvelope(tid, ev.ts.stdTime,
 					JSONFragment(ev.translated))).representation));
@@ -787,7 +795,7 @@ class HistoryEventPipeline
 		auto historyData = Data(toJson(TaskEventEnvelope(tid, ev.ts.stdTime,
 			JSONFragment(ev.translated))).representation);
 		auto merged = event.type == "item/delta"
-			&& mergeStreamingDelta(*td, ev.translated, event.item_id);
+			&& mergeStreamingDelta(*td, event.item_id, event.content);
 		auto generation = td.history.generation;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
@@ -796,7 +804,7 @@ class HistoryEventPipeline
 		if (seq != cast(size_t) -1)
 		{
 			if (!merged)
-				registerVisibleTurnAnchorFromEvent(tid, seq, ev.translated, ev.raw);
+				registerVisibleTurnAnchor(td, seq, event, ev.raw);
 			host_.sendToSubscribed(tid, Data(
 				toJson(TaskEventSeqEnvelope(tid, cast(int) seq, ev.ts.stdTime,
 					JSONFragment(ev.translated))).representation));
@@ -968,34 +976,22 @@ private:
 			~ "The currently available agents are: " ~ knownNames ~ ".";
 	}
 
-	void registerVisibleTurnAnchorFromEvent(int tid, size_t seq,
-		const(char)[] translated, const(char)[] rawLine = null)
+	@JSONPartial
+	private static struct AnchorProbe
 	{
-		auto td = host_.getTask(tid);
-		if (td is null || translated.length == 0)
-			return;
+		string type;
+		@JSONOptional string item_type;
+		@JSONOptional bool is_meta;
+		@JSONOptional bool is_steering;
+		@JSONOptional bool pending;
+		@JSONOptional string uuid;
+	}
 
-		if (translated.canFind(`"type":"item/started"`) && translated.canFind(`"item_type":"user_message"`))
+	private static void registerVisibleTurnAnchor(P)(TaskData* td, size_t seq,
+		const ref P probe, const(char)[] rawLine)
+	{
+		if (probe.type == "item/started" && probe.item_type == "user_message")
 		{
-			@JSONPartial
-			static struct UserAnchorProbe
-			{
-				string type;
-				string item_type;
-				@JSONOptional bool is_meta;
-				@JSONOptional bool is_steering;
-				@JSONOptional bool pending;
-				@JSONOptional string uuid;
-			}
-
-			UserAnchorProbe probe;
-			try
-				probe = jsonParse!UserAnchorProbe(translated);
-			catch (Exception)
-				return;
-
-			if (probe.type != "item/started" || probe.item_type != "user_message")
-				return;
 			if (probe.is_meta || probe.pending)
 				return;
 
@@ -1031,47 +1027,10 @@ private:
 			return;
 		}
 
-		if (translated.canFind(`"type":"turn/stop"`))
+		if ((probe.type == "turn/stop" || probe.type == "turn/delta") && probe.uuid.length > 0)
 		{
-			@JSONPartial static struct TurnStopAnchorProbe
-			{
-				string type;
-				@JSONOptional string uuid;
-			}
-			try
-			{
-				auto probe = jsonParse!TurnStopAnchorProbe(translated);
-				if (probe.type == "turn/stop" && probe.uuid.length > 0)
-				{
-					auto uuid = probe.uuid.idup;
-					td.registerVisibleTurnAnchor(seq, false, false, uuid, uuid, false);
-				}
-			}
-			catch (Exception)
-			{
-			}
-			return;
-		}
-
-		if (translated.canFind(`"type":"turn/delta"`))
-		{
-			@JSONPartial static struct TurnDeltaAnchorProbe
-			{
-				string type;
-				@JSONOptional string uuid;
-			}
-			try
-			{
-				auto probe = jsonParse!TurnDeltaAnchorProbe(translated);
-				if (probe.type == "turn/delta" && probe.uuid.length > 0)
-				{
-					auto uuid = probe.uuid.idup;
-					td.registerVisibleTurnAnchor(seq, false, false, uuid, uuid, false);
-				}
-			}
-			catch (Exception)
-			{
-			}
+			auto uuid = probe.uuid.idup;
+			td.registerVisibleTurnAnchor(seq, false, false, uuid, uuid, false);
 		}
 	}
 
@@ -1087,40 +1046,24 @@ private:
 				auto event = extractEventFromEnvelope(bytes.as!(char[]));
 				if (event.length == 0)
 					return;
-				registerVisibleTurnAnchorFromEvent(tid, i, event, td.history.rawAt(i));
+				if (event.length)
+				{
+					auto probe = translatedEventAs!AnchorProbe(event);
+					registerVisibleTurnAnchor(td, i, probe, td.history.rawAt(i));
+				}
 			});
 		}
 	}
 
-	void cacheSessionStatusEvent(int tid, string translated, long ts)
+	private void cacheSessionStatus(TaskData* td, string status, string translated, long ts)
 	{
-		auto td = host_.getTask(tid);
-		if (td is null)
-			return;
-
-		@JSONPartial static struct StatusProbe
-		{
-			string type;
-			@JSONOptional string status;
-		}
-
-		try
-		{
-			auto probe = jsonParse!StatusProbe(translated);
-			if (probe.type != "session/status")
-				return;
-			import std.string : strip;
-			if (probe.status.strip.length == 0)
-			{
-				td.clearLastSessionStatus();
-				return;
-			}
-			td.setLastSessionStatus(translated, ts);
-		}
-		catch (Exception)
+		import std.string : strip;
+		if (status.strip.length == 0)
 		{
 			td.clearLastSessionStatus();
+			return;
 		}
+		td.setLastSessionStatus(translated, ts);
 	}
 
 	static TranslatedEvent[] filterTransientSessionStatusEvents(TranslatedEvent[] events)
@@ -1130,12 +1073,12 @@ private:
 
 		TranslatedEvent[] filtered;
 		foreach (ev; events)
-			if (jsonParse!HistoryBoundaryEvent(ev.translated).type != "session/status")
+			if (translatedEventAs!HistoryBoundaryEvent(ev.translated).type != "session/status")
 				filtered ~= ev;
 		return filtered;
 	}
 
-	private bool mergeStreamingDelta(ref TaskData td, string translated, string itemId)
+	private bool mergeStreamingDelta(ref TaskData td, string itemId, JSONFragment content)
 	{
 		auto lastEntry = td.history.lastEventContents();
 		if (lastEntry.length == 0 || lastEntry.length > 64 * 1024)
@@ -1151,7 +1094,7 @@ private:
 		if (last.type != "item/delta" || itemId.length == 0 || last.item_id != itemId)
 			return false;
 
-		auto merged = mergeItemDeltas(previous.event.json, translated);
+		auto merged = mergeItemDeltas(previous.event.json, content);
 		if (merged is null)
 			return false;
 
@@ -1160,32 +1103,23 @@ private:
 		return true;
 	}
 
-	private string mergeItemDeltas(string lastTranslated, string newTranslated)
+	private string mergeItemDeltas(string lastTranslated, JSONFragment content)
 	{
-		import std.json : JSONValue, parseJSON;
+		import std.json : parseJSON;
 
-		JSONValue lastEvent, newEvent;
 		try
 		{
-			lastEvent = parseJSON(lastTranslated);
-			newEvent = parseJSON(newTranslated);
+			auto last = parseJSON(lastTranslated);
+			auto lastContent = "content" in last.objectNoRef;
+			if (lastContent is null || content.json is null)
+				return null;
+			if (content.json[0] != '"')
+				assert(false, "Streaming delta content must be a string");
+			lastContent.str = lastContent.str ~ jsonParse!string(content.json);
+			return last.toString();
 		}
 		catch (Exception e)
-		{
-			tracef("mergeItemDeltas: JSON parse error: %s", e.msg);
-			return null;
-		}
-
-		if (auto lastContent = "content" in lastEvent.objectNoRef)
-		{
-			if (auto newContent = "content" in newEvent.objectNoRef)
-			{
-				(*lastContent).str = (*lastContent).str ~ (*newContent).str;
-				return lastEvent.toString();
-			}
-		}
-
-		return null;
+			assert(false, "Invalid translated event: " ~ e.msg);
 	}
 
 	string toJsonWithSyntheticUserMeta(string text, ItemStartedEvent ev, int tid = -1)
@@ -3909,20 +3843,152 @@ JSON");
 unittest
 {
 	enum tid = 1;
-	auto td = TaskData(tid, "local", "/tmp");
-	HistoryEventPipelineHost host;
-	host.getTask = (int t) => t == tid ? &td : null;
-	auto pipeline = new HistoryEventPipeline(host);
 	enum queued = `{"type":"item/started","item_type":"user_message","uuid":"enqueue-1"}`;
 	enum nativeUser = `{"type":"user","uuid":"native-user","message":{"role":"user","content":"hello"}}`;
 
-	foreach (line; ["", `"user"`, nativeUser ~ " garbage"])
+	foreach (line; ["", `"user"`, nativeUser ~ " garbage", nativeUser])
 	{
-		pipeline.registerVisibleTurnAnchorFromEvent(tid, 0, queued, line);
-		assert(td.resolvedEnqueueAnchors() == ["enqueue-1"]);
-		assert(td.checkpointUuidForAnchor("enqueue-1").length == 0, line);
+		auto td = TaskData(tid, "local", "/tmp");
+		td.history.reset(Watermark.none());
+		HistoryEventPipelineHost host;
+		host.sendToSubscribed = (int, Data) {};
+		host.getTask = (int t) => t == tid ? &td : null;
+		auto pipeline = new HistoryEventPipeline(host);
+
+		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(queued, line));
+		assert(td.resolvedEnqueueAnchors() == ["enqueue-1"], line);
+		assert(td.checkpointUuidForAnchor("enqueue-1") == (line == nativeUser ? "native-user" : ""), line);
+	}
+}
+
+@("User anchors use the top-level fields of an escaped item/started event")
+unittest
+{
+	enum tid = 1;
+	auto td = TaskData(tid, "local", "/tmp");
+	td.history.reset(Watermark.none());
+	HistoryEventPipelineHost host;
+	host.sendToSubscribed = (int, Data) {};
+	host.getTask = (int t) => t == tid ? &td : null;
+	auto pipeline = new HistoryEventPipeline(host);
+
+	enum event = `{"input":{"type":"turn/stop","item_type":"tool_use","uuid":"decoy","is_meta":true,"pending":true},`
+		~ `"item_type":"user_message","uuid":"user-1","type":"item\/started"}`;
+	pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(event, null));
+
+	assert(td.checkpointUuidForAnchor("user-1") == "user-1");
+	assert(td.checkpointUuidForAnchor("decoy").length == 0);
+}
+
+@("Turn anchors use the top-level type despite nested tool input decoys")
+unittest
+{
+	enum tid = 1;
+	auto td = TaskData(tid, "local", "/tmp");
+	td.history.reset(Watermark.none());
+	HistoryEventPipelineHost host;
+	host.sendToSubscribed = (int, Data) {};
+	host.getTask = (int t) => t == tid ? &td : null;
+	auto pipeline = new HistoryEventPipeline(host);
+
+	enum stop = `{"input":{"type":"item/started","item_type":"user_message","uuid":"decoy"},`
+		~ `"uuid":"stop-1","type":"turn\/stop"}`;
+	enum delta = `{"input":{"type":"turn/stop","uuid":"decoy"},`
+		~ `"uuid":"delta-1","type":"turn\/delta"}`;
+	foreach (seq, event; [stop, delta])
+	{
+		auto uuid = ["stop-1", "delta-1"][seq];
+		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(event, null));
+		assert(td.checkpointUuidForAnchor(uuid) == uuid, event);
+		assert(td.checkpointUuidForAnchor("decoy").length == 0, event);
 	}
 
-	pipeline.registerVisibleTurnAnchorFromEvent(tid, 0, queued, nativeUser);
-	assert(td.checkpointUuidForAnchor("enqueue-1") == "native-user");
+	// A top-level UUID makes an incorrectly classified tool event observable.
+	foreach (input; [
+		`{"type":"item/started","item_type":"user_message"}`,
+		`{"type":"turn/stop"}`,
+		`{"type":"turn/delta"}`,
+	])
+	{
+		auto tool = `{"uuid":"tool","item_type":"tool_use","input":` ~ input ~ `,"type":"item/started"}`;
+		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(tool, null));
+		assert(td.checkpointUuidForAnchor("tool").length == 0, tool);
+	}
+}
+
+@("Session status caching uses the outer status and rejects truncation")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	enum tid = 1;
+	auto td = TaskData(tid, "local", "/tmp");
+	td.history.reset(Watermark.none());
+	HistoryEventPipelineHost host;
+	host.sendToSubscribed = (int, Data) {};
+	host.getTask = (int t) => t == tid ? &td : null;
+	auto pipeline = new HistoryEventPipeline(host);
+	enum status = `{"status":"Ready","type":"session\/status"}`;
+	pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(status, null, AbsTime(1)));
+	assert(td.lastSessionStatus == status);
+	pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(
+		`{"item_type":"tool_use","status":"observable if misclassified","input":{"type":"session/status","status":"decoy"},"type":"item/started"}`, null));
+	assert(td.lastSessionStatus == status);
+	assertThrown!AssertError(pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(
+		`{"type":"session/status","status":"Ready"`, null)));
+}
+
+@("Turn anchor registration rejects a truncated translated event")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	enum tid = 1;
+	auto td = TaskData(tid, "local", "/tmp");
+	td.history.reset(Watermark.none());
+	HistoryEventPipelineHost host;
+	host.sendToSubscribed = (int, Data) {};
+	host.getTask = (int t) => t == tid ? &td : null;
+	auto pipeline = new HistoryEventPipeline(host);
+	foreach (bad; [`{"type":"turn/stop","uuid":"stop-1"`, `{"type":"item/delta"`])
+		assertThrown!AssertError(pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(bad, null)));
+	assertThrown!AssertError(HistoryEventPipeline.filterTransientSessionStatusEvents(
+		[TranslatedEvent(`{"type":"session/status"`, null)]));
+}
+
+@("Live history append uses one translated parse for status, deltas, anchors and results")
+unittest
+{
+	import cydo.protocol : translatedEventParses;
+	enum tid = 1;
+	auto td = TaskData(tid, "local", "/tmp");
+	td.history.reset(Watermark.none());
+	HistoryEventPipelineHost host;
+	host.getTask = (int) => &td;
+	host.sendToSubscribed = (int, Data) {};
+	auto pipeline = new HistoryEventPipeline(host);
+	void append(string json, string raw = null)
+	{
+		auto before = translatedEventParses;
+		pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(json, raw));
+		assert(translatedEventParses == before + 1, json);
+	}
+	enum status = `{"type":"session/status","status":"Ready"}`;
+	append(status);
+	assert(td.lastSessionStatus == status);
+	append(`{"type":"session/status","status":" "}`);
+	assert(td.lastSessionStatus.length == 0);
+	append(`{"type":"item/delta","item_id":"x","content":"first"}`);
+	append(`{"type":"item/delta","item_id":"x","content":" second"}`);
+	assert(td.history.length == 1);
+	auto stored = jsonParse!TaskEventEnvelope(td.history.lastEventContents());
+	@JSONPartial static struct Delta { string content; }
+	assert(jsonParse!Delta(stored.event.json).content == "first second");
+	append(`{"type":"item/started","item_type":"user_message","uuid":"enqueue-1"}`,
+		`{"type":"user","uuid":"native"}`);
+	assert(td.checkpointUuidForAnchor("enqueue-1") == "native");
+	append(`{"type":"turn/result"}`);
+	assert(td.history.length == 3);
 }
