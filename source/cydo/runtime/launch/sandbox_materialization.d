@@ -314,26 +314,6 @@ string writeTempFile(string prefix, string content)
 
 version (unittest)
 {
-	// tempDir caches its result process-wide. Select /tmp before unit tests so
-	// the shared base and runtimeDir()'s no-XDG fallback are sibling paths.
-	private string originalTmpDir;
-	private bool hadOriginalTmpDir;
-
-	static this()
-	{
-		originalTmpDir = environment.get("TMPDIR");
-		hadOriginalTmpDir = originalTmpDir !is null;
-		environment["TMPDIR"] = "/tmp";
-	}
-
-	static ~this()
-	{
-		if (hadOriginalTmpDir)
-			environment["TMPDIR"] = originalTmpDir;
-		else
-			environment.remove("TMPDIR");
-	}
-
 	private void removeSandboxMaterializationTestPath(string path)
 	{
 		import std.file : isSymlink;

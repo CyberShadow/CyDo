@@ -696,7 +696,7 @@ unittest
 	import cydo.agent.drivers.codex : CodexAgent;
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.runtime.config : AgentConfig, AgentDriver;
-	import cydo.runtime.launch.sandbox : cydoBinaryDir, prepareProcessLaunch;
+	import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, prepareProcessLaunch;
 	import cydo.runtime.launch.types : ProcessLaunch;
 
 	struct LaunchGolden
@@ -804,6 +804,9 @@ unittest
 		// preserve its runtime iteration order in the emitted argv.
 		foreach (key, value; launch.sandbox.env)
 			expected ~= key ~ "=" ~ value;
+		assert(launch.wrapperPrefix == expected);
+		version (linux)
+			expected ~= [cydoBinaryPath, "sandbox-init", "--"];
 		assert(launch.cmdPrefix == expected);
 	}
 

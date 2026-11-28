@@ -7,6 +7,7 @@ import std.logger : tracef;
 import std.path : buildPath, dirName, expandTilde, isAbsolute;
 import std.process : environment;
 import std.string : toStringz;
+import std.typecons : Nullable;
 
 import core.sys.posix.unistd : X_OK, access;
 
@@ -91,8 +92,29 @@ string[] executableMountPaths(string executablePath)
 /// Append the inner command after the returned prefix.
 string[] buildCommandPrefix(ref ResolvedSandbox sandbox, string workDir)
 {
+	return buildWrapperPrefix(sandbox, workDir) ~ sandboxInitArgs(Nullable!int.init);
+}
+
+/// Build the memory scope and sandbox wrappers for a per-process launch.
+string[] buildWrapperPrefix(ref ResolvedSandbox sandbox, string workDir)
+{
 	auto scopePrefix = buildScopePrefix(sandbox);
 	return scopePrefix ~ buildSandboxPrefix(sandbox, workDir, resolveNixCurrentSystem());
+}
+
+string[] sandboxInitArgs(Nullable!int execStatusFd)
+{
+	version (linux)
+	{
+		import std.conv : to;
+
+		string[] args = [cydoBinaryPath, "sandbox-init"];
+		if (!execStatusFd.isNull)
+			args ~= ["--exec-status-fd", execStatusFd.get.to!string];
+		return args ~ "--";
+	}
+	else
+		return null;
 }
 
 private string[] buildScopePrefix(const ref ResolvedSandbox sandbox)
@@ -298,8 +320,6 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 
 	// Separator
 	args ~= "--";
-	if (sandbox.isolate_processes)
-		args ~= [cydoBinaryPath, "sandbox-init", "--"];
 
 	return args;
 }
@@ -355,8 +375,11 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	materializeNativeHistoryProfile(launch.sandbox, rule, profile);
 	launch.executablePath = resolveExecutablePath(executable, launch.sandbox.env);
 	auto scopePrefix = buildScopePrefix(launch.sandbox);
-	launch.sandboxPrefix = buildSandboxPrefix(launch.sandbox, workDir, resolveNixCurrentSystem());
-	launch.cmdPrefix = scopePrefix ~ launch.sandboxPrefix;
+	auto sandboxWrapper = buildSandboxPrefix(launch.sandbox, workDir, resolveNixCurrentSystem());
+	auto initArgs = sandboxInitArgs(Nullable!int.init);
+	launch.wrapperPrefix = scopePrefix ~ sandboxWrapper;
+	launch.sandboxPrefix = sandboxWrapper ~ initArgs;
+	launch.cmdPrefix = launch.wrapperPrefix ~ initArgs;
 	return launch;
 }
 
@@ -1438,19 +1461,27 @@ unittest
 	assert(rendererSequenceCount(configuredArgs, nixMount) == 1);
 
 	assert(withoutNixArgs[$ - 1] == "--");
-	assert(!withoutNixArgs.canFind("sandbox-init"));
 
 	AgentSandboxConfig agent;
 	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
 	auto isolated = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 		SandboxConfig.init, agent, "");
-	auto isolatedArgs = buildSandboxPrefix(isolated, "", "");
+	auto isolatedArgs = buildCommandPrefix(isolated, "");
 	assert(isolatedArgs.canFind(["--unshare-pid", "--as-pid-1"]));
 	assert(isolatedArgs[$ - 4 .. $] == ["--", cydoBinaryPath, "sandbox-init", "--"]);
 	assert(isolatedArgs.canFind(["--ro-bind", cydoBinaryDir(), cydoBinaryDir()]));
 	assert(isolated.paths.exact(cydoBinaryDir()).get.requirement.get.access == PathAccess.ro);
 
-	foreach (sandbox; [required, withoutNix, configured, isolated])
+	import configy.attributes : SetInfo;
+	SandboxConfig fsConfig;
+	fsConfig.isolate_processes = SetInfo!bool(false);
+	auto fsOnly = resolveSandbox(fsConfig, SandboxConfig.init, SandboxConfig.init, agent, "");
+	auto fsArgs = buildCommandPrefix(fsOnly, "");
+	assert(!fsArgs.canFind("--unshare-pid"));
+	assert(fsArgs[$ - 4 .. $] == ["--", cydoBinaryPath, "sandbox-init", "--"]);
+	assert(fsArgs.canFind(["--ro-bind", cydoBinaryDir(), cydoBinaryDir()]));
+
+	foreach (sandbox; [required, withoutNix, configured, isolated, fsOnly])
 		foreach (tempFile; sandbox.tempFiles)
 			if (exists(tempFile))
 				remove(tempFile);
@@ -1578,6 +1609,22 @@ unittest
 	}
 }
 
+version (linux) unittest // Env and direct launches execute the rendered sandbox-init stanza.
+{
+	import std.process : execute;
+
+	ResolvedSandbox sandbox;
+	auto direct = buildCommandPrefix(sandbox, "");
+	assert(direct == [cydoBinaryPath, "sandbox-init", "--"]);
+
+	sandbox.env["CYDO_TEST_MARK"] = "value";
+	auto env = buildCommandPrefix(sandbox, "");
+	assert(env == ["env", "CYDO_TEST_MARK=value", cydoBinaryPath, "sandbox-init", "--"]);
+
+	foreach (prefix; [direct, env])
+		assert(execute(prefix ~ ["/bin/sh", "-c", "exit 7"]).status == 7);
+}
+
 version (linux) unittest // Scope wrapping preserves the sandbox command and survives launch cloning.
 {
 	import cydo.runtime.config : MemorySize;
@@ -1627,11 +1674,14 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	scope (exit) cleanup(launch.sandbox);
 	assert(launch.sandboxPrefix == envPrefix);
 	assert(launch.cmdPrefix == scopePart ~ launch.sandboxPrefix);
+	assert(launch.cmdPrefix == launch.wrapperPrefix ~ [cydoBinaryPath, "sandbox-init", "--"]);
 	auto clone = withProcessLaunchEnv(launch, "MARK", "clone");
 	scope (exit) cleanup(clone.sandbox);
 	assert(clone.sandboxPrefix.canFind("MARK=clone"));
 	assert(!clone.sandboxPrefix.canFind(systemdRun));
 	assert(clone.cmdPrefix == scopePart ~ clone.sandboxPrefix);
+	assert(clone.cmdPrefix == clone.wrapperPrefix ~ [cydoBinaryPath, "sandbox-init", "--"]);
+	assert(!clone.cmdPrefix.canFind("--exec-status-fd"));
 
 	foreach (unit, propertyValue; ["_cydo.service": "_cydo.service", "-cydo.service": "-cydo.service",
 		`cydo@a\x2db.service`: `cydo@a\\x2db.service`])
@@ -1806,10 +1856,6 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 			assert(!args.canFind(["--tmpfs", control]));
 		if (skipBwrap)
 			continue;
-
-		// Probe the mount namespace directly. The unit test executable has no sandbox-init subcommand.
-		if (unrestrictedProfile)
-			args = args[0 .. $ - 3];
 
 		auto listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
 		scope (exit) listener.close();

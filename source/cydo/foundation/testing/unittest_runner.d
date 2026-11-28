@@ -6,6 +6,7 @@ import ae.sys.timing : mainTimer;
 import core.exception : AssertError;
 import core.runtime : Runtime, UnitTestResult;
 import core.stdc.stdio : fprintf, printf, stderr;
+import std.process : environment;
 
 import cydo.foundation.platform.signals : initializeProcessSignals;
 
@@ -18,6 +19,28 @@ shared static this()
 
 private UnitTestResult runUnitTests()
 {
+	version (linux)
+	{
+		if (Runtime.args.length > 1 && Runtime.args[1] == "sandbox-init")
+		{
+			import cydo.cli.program : run;
+			run(Runtime.args);
+			assert(0);
+		}
+	}
+
+	// tempDir caches its result process-wide. Use /tmp so the shared base
+	// and runtimeDir's no-XDG fallback are sibling paths in the tests.
+	auto originalTmpDir = environment.get("TMPDIR");
+	environment["TMPDIR"] = "/tmp";
+	scope (exit)
+	{
+		if (originalTmpDir is null)
+			environment.remove("TMPDIR");
+		else
+			environment["TMPDIR"] = originalTmpDir;
+	}
+
 	// The server sets this disposition, and Nix builder inheritance can hide its absence.
 	initializeProcessSignals();
 

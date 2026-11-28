@@ -78,6 +78,7 @@ struct ProcessLaunch
 	NativeHistoryProfile nativeHistoryProfile;
 	string workDir;
 	string requestedExecutable;
+	string[] wrapperPrefix;
 	string[] cmdPrefix;
 	string[] sandboxPrefix;
 	string executablePath;
