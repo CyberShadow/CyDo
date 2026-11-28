@@ -696,7 +696,111 @@ const contract: readonly FlowCase[] = [
   })),
 ];
 
+const bindingModelCases: readonly FlowCase[] = [
+  {
+    name: "seeds even a module dunder outside the builtin-name set",
+    script: `if False:
+    __extra_dunder__ = "wrong.md"
+open(__extra_dunder__, "w").write("WITNESS")`,
+    sources: [],
+  },
+  {
+    name: "keeps the entry handle on a skipped conditional rebind",
+    script: `def save(h):
+    if False:
+        h = open("wrong.md", "w")
+    h.write("WITNESS")
+save(open("actual.py", "w"))`,
+    sources: [],
+  },
+  {
+    name: "keeps the entry handle on a skipped loop rebind",
+    script: `def save(h):
+    for _ in []:
+        h = open("wrong.md", "w")
+    h.write("WITNESS")
+save(open("actual.py", "w"))`,
+    sources: [],
+  },
+  {
+    name: "keeps the entry handle when a try rebind is bypassed",
+    script: `def save(h):
+    try:
+        raise ValueError()
+        h = open("wrong.md", "w")
+    except ValueError:
+        h.write("WITNESS")
+save(open("actual.py", "w"))`,
+    sources: [],
+  },
+  {
+    name: "keeps the earlier handle on a suppressed with exit",
+    script: `from contextlib import suppress
+h = open("actual.py", "w")
+with suppress(ValueError):
+    raise ValueError()
+    h = open("wrong.md", "w")
+h.write("WITNESS")`,
+    sources: [],
+  },
+  {
+    name: "joins the class loop summary with the module fallback",
+    script: `p = "x = 1"
+open("b.py", "w").write(p)
+class C:
+    for i in [0]:
+        open("a.md", "w").write(p)
+        p = "other"`,
+    sources: [],
+  },
+  {
+    name: "keeps the entry handle when a with-body rebind is bypassed",
+    script: `from contextlib import suppress
+def save(h):
+    with suppress(ValueError):
+        raise ValueError()
+        h = open("wrong.md", "w")
+    h.write("WITNESS")
+save(open("actual.py", "w"))`,
+    sources: [],
+  },
+  {
+    name: "uses the class value when the missing module fallback raises",
+    script: `class Example:
+    if True:
+        p = "actual.md"
+    open(p, "w").write("WITNESS")`,
+    sources: [{ raw: "WITNESS", path: "actual.md" }],
+  },
+  {
+    name: "joins a bound-unknown module fallback into a class read",
+    script: `p = object()
+class Example:
+    if True:
+        p = "wrong.md"
+    open(p, "w").write("WITNESS")`,
+    sources: [],
+  },
+  {
+    name: "keeps a nonlocal Path store from acquiring a modeled path",
+    script: `from pathlib import Path
+def outer():
+    p = Path("actual.py")
+    def save():
+        nonlocal p
+        try:
+            p.extra = 1
+        except AttributeError:
+            pass
+        p.write_text("WITNESS")
+    save()
+outer()`,
+    sources: [],
+  },
+];
+
 export const pythonFlowCases: readonly FlowCase[] = [
+  ...bindingModelCases,
   {
     name: "evaluates all subjects before entering a match arm",
     script: [

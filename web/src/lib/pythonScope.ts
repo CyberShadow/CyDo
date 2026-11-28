@@ -130,7 +130,7 @@ export function parameterNames(node: Node): Node[] {
   return names;
 }
 
-function isReference(node: Node, parent: Node): boolean {
+export function isReference(node: Node, parent: Node): boolean {
   return (
     parent.type !== "dotted_name" &&
     parent.type !== "global_statement" &&
@@ -139,20 +139,22 @@ function isReference(node: Node, parent: Node): boolean {
     parent.type !== "lambda_parameters" &&
     !(
       parent.type === "typed_parameter" &&
-      semanticChildren(parent)[0]!.id === node.id
+      semanticChildren(parent)[0]?.id === node.id
     ) &&
     !(
       (parent.type === "default_parameter" ||
         parent.type === "typed_default_parameter") &&
-      field(parent, "name").id === node.id
+      parent.childForFieldName("name")?.id === node.id
     ) &&
     parent.type !== "list_splat_pattern" &&
     parent.type !== "dictionary_splat_pattern" &&
     !(
-      parent.type === "attribute" && field(parent, "attribute").id === node.id
+      parent.type === "attribute" &&
+      parent.childForFieldName("attribute")?.id === node.id
     ) &&
     !(
-      parent.type === "keyword_argument" && field(parent, "name").id === node.id
+      parent.type === "keyword_argument" &&
+      parent.childForFieldName("name")?.id === node.id
     )
   );
 }
@@ -230,13 +232,15 @@ function bindingKind(node: Node): string | undefined {
 }
 
 export class ScopeInfo {
+  readonly implicit = new Set<string>();
+  readonly parameters = new Set<string>();
   readonly counts = new Map<string, number>();
   readonly children: ScopeInfo[] = [];
   readonly freeOwners = new Map<string, ScopeInfo>();
   readonly escaping = new Set<string>();
   readonly unstable = new Set<string>();
   readonly declarations = new Map<string, "global" | "nonlocal">();
-  readonly bindings: { start: number; name: string }[] = [];
+  readonly bindings: { start: number; name: string; clears: boolean }[] = [];
 
   constructor(
     readonly kind: "module" | "class" | "function",
@@ -244,9 +248,13 @@ export class ScopeInfo {
     readonly parent: ScopeInfo | null,
   ) {
     parent?.children.push(this);
+    if (kind === "class") {
+      for (const name of ["__module__", "__qualname__", "__firstlineno__"])
+        this.implicit.add(name);
+    }
   }
 
-  *boundIn(node: Node): Generator<string> {
+  *boundIn(node: Node, clearingOnly = false): Generator<string> {
     const bindings = this.bindings;
     let lo = 0;
     let hi = bindings.length;
@@ -258,7 +266,7 @@ export class ScopeInfo {
     for (let i = lo; i < bindings.length; i++) {
       const binding = bindings[i]!;
       if (binding.start >= node.endIndex) break;
-      yield binding.name;
+      if (!clearingOnly || binding.clears) yield binding.name;
     }
   }
 }
@@ -316,6 +324,7 @@ function legacySyntax(
 export type Census = {
   gate: "ok" | "disabled" | NonNullable<ReturnType<typeof legacySyntax>>;
   scopes: ReadonlyMap<number, ScopeInfo>;
+  builtin(name: string): "open" | "len" | null;
   canonical(name: string, moduleOnly?: boolean): Canonical | null;
   modeledImports: ReadonlyMap<number, ReadonlyMap<string, Canonical>>;
   clobbered: ReadonlySet<string>;
@@ -384,6 +393,7 @@ export function buildCensus(root: Node): Census {
   const clobbers: string[][] = [];
   const refs = new Map<ScopeInfo, Set<string>>();
   const targets = new Set<number>();
+  const clearedAliases = new Set<number>();
   let disabled = root.type === "ERROR";
   let legacy: ReturnType<typeof legacySyntax> = null;
   let size = 0;
@@ -436,20 +446,20 @@ export function buildCensus(root: Node): Census {
     const newFrames = new Set<number>();
     let annotationOwner = annotations;
     const at = node.startIndex;
-    const bind = (name: string, into = scope, start = at) => {
+    const bind = (name: string, into = scope, start = at, clears = false) => {
       into.counts.set(name, (into.counts.get(name) ?? 0) + 1);
       globalCounts.set(name, (globalCounts.get(name) ?? 0) + 1);
-      into.bindings.push({ start, name });
+      into.bindings.push({ start, name, clears });
       if (into.kind === "class") {
         into.escaping.add(name);
         if (/^__.*__$/.test(name) && name !== "__init__") disabled = true;
       }
     };
-    const bindTargets = (target: Node) => {
+    const bindTargets = (target: Node, clears = false) => {
       for (const leaf of targetLeaves(target)) {
         if (leaf.type === "identifier") {
           targets.add(leaf.id);
-          bind(pythonName(leaf, context), scope, leaf.startIndex);
+          bind(pythonName(leaf, context), scope, leaf.startIndex, clears);
         } else {
           clobbers.push(mutationRoute(leaf, context));
         }
@@ -499,8 +509,10 @@ export function buildCensus(root: Node): Census {
           bindTargets(field(node, "left"));
           break;
         case "delete_statement":
+          bindTargets(semanticChildren(node)[0]!, true);
+          break;
         case "as_pattern_target":
-          bindTargets(semanticChildren(node)[0]!);
+          bindTargets(semanticChildren(node)[0]!, clearedAliases.has(node.id));
           break;
         case "walrus": {
           const target = field(node, "name");
@@ -534,6 +546,28 @@ export function buildCensus(root: Node): Census {
             typeParameters === null ? scope : annotationOwner,
           );
           const body = field(node, "body");
+          if (nested.kind === "class") {
+            const [first] = semanticChildren(body);
+            if (first?.type === "expression_statement") {
+              const expressions = semanticChildren(first);
+              if (expressions.length === 1) {
+                const literal = unparenthesized(expressions[0]!);
+                const strings =
+                  literal.type === "concatenated_string"
+                    ? semanticChildren(literal)
+                    : [literal];
+                if (
+                  strings.length > 0 &&
+                  strings.every(
+                    (part) =>
+                      part.type === "string" &&
+                      /^[ru]?['"]/i.test(part.firstChild?.text ?? ""),
+                  )
+                )
+                  nested.implicit.add("__doc__");
+              }
+            }
+          }
           region(body, nested);
           newFrames.add(body.id);
           const parameters = node.childForFieldName("parameters");
@@ -541,7 +575,9 @@ export function buildCensus(root: Node): Census {
             for (const target of parameterNames(parameters)) {
               if (target.type !== "identifier") continue;
               targets.add(target.id);
-              bind(pythonName(target, context), nested, body.startIndex);
+              const name = pythonName(target, context);
+              nested.parameters.add(name);
+              bind(name, nested, body.startIndex);
             }
           }
           break;
@@ -592,7 +628,11 @@ export function buildCensus(root: Node): Census {
         }
         case "except": {
           const alias = node.childForFieldName("alias");
-          if (alias !== null) bindTargets(alias);
+          if (alias !== null) bindTargets(alias, true);
+          for (const value of node.childrenForFieldName("value")) {
+            if (value.type === "as_pattern")
+              clearedAliases.add(field(value, "alias").id);
+          }
           break;
         }
         case "with":
@@ -674,7 +714,8 @@ export function buildCensus(root: Node): Census {
       const owner =
         declaration === "global"
           ? module
-          : declaration === undefined && scope.counts.has(name)
+          : declaration === undefined &&
+              (scope.counts.has(name) || scope.implicit.has(name))
             ? scope
             : enclosing(name);
       if (owner !== scope) {
@@ -711,9 +752,13 @@ export function buildCensus(root: Node): Census {
     size,
     clobbered,
     modeledImports,
+    builtin(name) {
+      return (name === "open" || name === "len") && !globalCounts.has(name)
+        ? name
+        : null;
+    },
     canonical(name, moduleOnly) {
       const count = (moduleOnly ? module.counts : globalCounts).get(name) ?? 0;
-      if (count === 0 && (name === "open" || name === "len")) return name;
       return count === 1 ? (imports.get(name) ?? null) : null;
     },
   };

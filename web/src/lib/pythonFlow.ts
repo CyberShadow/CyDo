@@ -16,6 +16,7 @@ import {
   captures,
   field,
   importBindings,
+  isReference,
   modules,
   pythonName,
   semanticChildren,
@@ -33,7 +34,11 @@ import {
 type TextLiteral = Extract<PythonLiteral, { kind: "text" }>;
 type LiteralRef = { node: Node; literal: TextLiteral };
 type OpenMode = { readable: boolean; writable: boolean };
-type Handle = { readonly path: string; readonly mode: OpenMode };
+type Handle = {
+  readonly id: number;
+  readonly path: string;
+  readonly mode: OpenMode;
+};
 
 // Folding exists to resolve file paths. A longer path cannot be opened.
 const PATH_MAX = 4096;
@@ -273,149 +278,332 @@ function treatment(node: Node): string {
 }
 
 type Summary = Extract<ProvNode, { kind: "summary" }>;
-type Entry = { value: Value | undefined; ever: Value | undefined };
+const unbound = Symbol("unbound");
+type Binding = Value | typeof unbound | { kind: "maybe-unbound"; value: Value };
 
-class State {
-  readonly names = new Map<string, Entry>();
-  readonly closed = new Set<Handle>();
+function valuePart(binding: Binding | undefined): Value | undefined {
+  if (binding === undefined || binding === unbound) return undefined;
+  return binding.kind === "maybe-unbound" ? binding.value : binding;
+}
+
+// Leaves group a small fixed number of slots to amortize branch visits
+// during dense joins and patches. Null represents an empty subtree.
+const leafWidth = 8;
+type Tree<T> =
+  | null
+  | { values: readonly (T | undefined)[] }
+  | { left: Tree<T>; right: Tree<T> };
+
+function leftOf<T>(tree: Tree<T>): Tree<T> {
+  return tree !== null && "left" in tree ? tree.left : null;
+}
+
+function rightOf<T>(tree: Tree<T>): Tree<T> {
+  return tree !== null && "right" in tree ? tree.right : null;
+}
+
+function valuesOf<T>(tree: Tree<T>): readonly (T | undefined)[] {
+  return tree !== null && "values" in tree ? tree.values : [];
+}
+
+class Slots<T> {
+  constructor(
+    readonly size: number,
+    readonly step: () => void,
+  ) {}
+
+  build(values: readonly T[], start = 0, width = this.size): Tree<T> {
+    if (start >= values.length) return null;
+    if (width <= leafWidth)
+      return { values: values.slice(start, start + width) };
+    const half = width / 2;
+    return {
+      left: this.build(values, start, half),
+      right: this.build(values, start + half, half),
+    };
+  }
+
+  get(root: Tree<T>, slot: number): T | undefined {
+    let width = this.size;
+    while (root !== null && "left" in root) {
+      this.step();
+      width /= 2;
+      if (slot < width) root = root.left;
+      else {
+        slot -= width;
+        root = root.right;
+      }
+    }
+    return valuesOf(root)[slot];
+  }
+
+  set(root: Tree<T>, slot: number, value: T, width = this.size): Tree<T> {
+    this.step();
+    if (width <= leafWidth) {
+      const prior = valuesOf(root);
+      if (prior[slot] === value) return root;
+      const values = prior.slice();
+      values[slot] = value;
+      return { values };
+    }
+    const left = leftOf(root);
+    const right = rightOf(root);
+    const half = width / 2;
+    return slot < half
+      ? this.branch(root, null, this.set(left, slot, value, half), right)
+      : this.branch(
+          root,
+          null,
+          left,
+          this.set(right, slot - half, value, half),
+        );
+  }
+
+  update<U>(
+    root: Tree<T>,
+    updates: Map<number, U>,
+    assign: (prior: T | undefined, value: U, slot: number) => T,
+  ): Tree<T> {
+    const entries = [...updates].sort(([a], [b]) => a - b);
+    let next = 0;
+    const visit = (tree: Tree<T>, start: number, width: number): Tree<T> => {
+      this.step();
+      const end = start + width;
+      if (entries[next] === undefined || entries[next]![0] >= end) return tree;
+      if (width <= leafWidth) {
+        const prior = valuesOf(tree);
+        let values: (T | undefined)[] | undefined;
+        for (; next < entries.length && entries[next]![0] < end; next++) {
+          this.step();
+          const [slot, update] = entries[next]!;
+          const index = slot - start;
+          const value = assign(prior[index], update, slot);
+          if (value !== prior[index]) (values ??= prior.slice())[index] = value;
+        }
+        return values === undefined ? tree : { values };
+      }
+      const half = width / 2;
+      const left = visit(leftOf(tree), start, half);
+      const right = visit(rightOf(tree), start + half, half);
+      return this.branch(tree, null, left, right);
+    };
+    return visit(root, 0, this.size);
+  }
+
+  merge(
+    a: Tree<T>,
+    b: Tree<T>,
+    combine: (a: T | undefined, b: T | undefined) => T | undefined,
+    width = this.size,
+    intersection = false,
+  ): Tree<T> {
+    this.step();
+    if (a === b) return a;
+    if (intersection && (a === null || b === null)) return null;
+    if (width <= leafWidth) {
+      const left = valuesOf(a);
+      const right = valuesOf(b);
+      const values = [];
+      let sameA = true;
+      let sameB = true;
+      let empty = true;
+      for (let i = 0; i < Math.max(left.length, right.length); i++) {
+        this.step();
+        const x = left[i];
+        const y = right[i];
+        const value =
+          x === y
+            ? x
+            : intersection && (x === undefined || y === undefined)
+              ? undefined
+              : combine(x, y);
+        sameA &&= value === x;
+        sameB &&= value === y;
+        empty &&= value === undefined;
+        values.push(value);
+      }
+      if (sameA) return a;
+      if (sameB) return b;
+      return empty ? null : { values };
+    }
+    const half = width / 2;
+    const left = this.merge(leftOf(a), leftOf(b), combine, half, intersection);
+    const right = this.merge(
+      rightOf(a),
+      rightOf(b),
+      combine,
+      half,
+      intersection,
+    );
+    return this.branch(a, b, left, right);
+  }
+
+  private branch(
+    a: Tree<T>,
+    b: Tree<T>,
+    left: Tree<T>,
+    right: Tree<T>,
+  ): Tree<T> {
+    if (left === null && right === null) return null;
+    if (a !== null && "left" in a && a.left === left && a.right === right)
+      return a;
+    if (b !== null && "left" in b && b.left === left && b.right === right)
+      return b;
+    return { left, right };
+  }
+}
+
+function capacity(size: number): number {
+  return 2 ** Math.ceil(Math.log2(Math.max(1, size)));
+}
+
+class Frame {
+  readonly slots = new Map<string, number>();
+  readonly tree: Slots<Binding>;
+  readonly log: { slot: number; binding: Binding }[] = [];
+  readonly summaries = new Map<number, Summary>();
+  readonly initial: Tree<Binding>;
+
   constructor(
     readonly analysis: PythonAnalysis,
     readonly scope: ScopeInfo,
-    readonly parent: State | null = null,
-    readonly loop: ReadonlyMap<string, Summary> | null = null,
-    readonly classGlobals: State | null = null,
-    readonly classExecution: State | null = null,
-  ) {}
-
-  private *layers(start: State = this): Generator<State> {
-    for (
-      let layer: State | null = start;
-      layer !== null;
-      layer = layer.parent
-    ) {
-      this.analysis.step();
-      yield layer;
+  ) {
+    const names = new Set([...scope.counts.keys(), ...scope.implicit]);
+    this.tree = new Slots(capacity(names.size), () => {
+      analysis.step();
+    });
+    const initial: Binding[] = [];
+    for (const name of names) {
+      this.slots.set(name, initial.length);
+      initial.push(
+        scope.implicit.has(name) ||
+          scope.parameters.has(name) ||
+          scope.declarations.has(name) ||
+          (scope.kind === "module" && /^__.*__$/.test(name))
+          ? unknown
+          : unbound,
+      );
     }
+    this.initial = this.tree.build(initial);
   }
 
-  get(name: string): Value | undefined {
-    for (const state of this.layers()) {
-      const entry = state.names.get(name);
-      if (entry !== undefined) return entry.value;
+  slot(name: string): number {
+    const index = this.slots.get(name);
+    if (index === undefined)
+      throw new Error(`Python census missing slot for ${name}`);
+    return index;
+  }
+
+  combine = (a: Binding, b: Binding): Binding => {
+    if (a === b) return a;
+    const left = valuePart(a);
+    const right = valuePart(b);
+    const value =
+      left === undefined
+        ? right!
+        : right === undefined
+          ? left
+          : this.analysis.joinValue(left, right);
+    if (left !== a || right !== b) {
+      if (left === value && a !== unbound && a.kind === "maybe-unbound")
+        return a;
+      if (right === value && b !== unbound && b.kind === "maybe-unbound")
+        return b;
+      return { kind: "maybe-unbound", value };
     }
-    return undefined;
+    return value;
+  };
+}
+
+class State {
+  readonly deferred: boolean;
+
+  constructor(
+    readonly frame: Frame,
+    readonly classGlobals: State | null = null,
+    readonly classExecution: State | null = null,
+    public env = frame.initial,
+    public closed: Tree<true> = null,
+  ) {
+    this.deferred =
+      classExecution !== null &&
+      (classExecution.scope.kind === "function" || classExecution.deferred);
+  }
+
+  get scope(): ScopeInfo {
+    return this.frame.scope;
+  }
+
+  get(name: string): Binding | undefined {
+    const slot = this.frame.slots.get(name);
+    return slot === undefined ? undefined : this.binding(slot);
+  }
+
+  binding(slot: number): Binding {
+    const binding = this.frame.tree.get(this.env, slot);
+    if (binding === undefined)
+      throw new Error("Python flow slot has no binding");
+    return binding;
+  }
+
+  preset(slot: number, binding: Binding): void {
+    this.env = this.frame.tree.set(this.env, slot, binding);
   }
 
   isClosed(handle: Handle): boolean {
-    for (const state of this.layers()) {
-      if (state.closed.has(handle)) return true;
-    }
-    return this.classExecution?.isClosed(handle) ?? false;
+    return this.frame.analysis.handles.get(this.closed, handle.id) === true;
   }
 
-  bind(name: string, value: Value | undefined): void {
-    const prior = this.names.get(name);
-    this.names.set(name, {
-      value,
-      ever: this.joinHistory(prior?.ever, value),
-    });
+  close(handle: Handle): void {
+    this.closed = this.frame.analysis.handles.set(this.closed, handle.id, true);
+  }
+
+  bind(name: string, input: Binding | undefined): void {
+    const slot = this.frame.slot(name);
+    const binding = input ?? unbound;
+    this.preset(slot, binding);
+    this.frame.log.push({ slot, binding });
+    const value = valuePart(binding);
     if (value === undefined) return;
-    if (this.scope.escaping.has(name)) this.analysis.poison(value);
-    for (const state of this.layers()) {
-      const summary = state.loop?.get(name);
-      if (summary === undefined) continue;
+    if (this.scope.escaping.has(name)) this.frame.analysis.poison(value);
+    const summary = this.frame.summaries.get(slot);
+    if (summary !== undefined) {
       const prov = provenance(value);
-      if (prov === null || prov === summary) continue;
-      if (summary.poisoned) this.analysis.mark(prov, poisonKey);
-      else summary.children.push(prov);
+      if (prov !== null && prov !== summary) summary.children.push(prov);
     }
   }
 
-  fork(loop: ReadonlyMap<string, Summary> | null = null): State {
+  fork(): State {
     return new State(
-      this.analysis,
-      this.scope,
-      this,
-      loop,
+      this.frame,
       this.classGlobals,
       this.classExecution,
+      this.env,
+      this.closed,
     );
   }
 
-  joinValue(
-    name: string,
-    a: Value | undefined,
-    b: Value | undefined,
-  ): Value | undefined {
-    if (a !== undefined && b !== undefined)
-      return this.analysis.joinValue(a, b);
-    if (a === b) return undefined;
-    if (
-      this.scope.kind === "function" ||
-      (this.scope.kind === "module" && !builtinNames.has(name))
-    )
-      return a ?? b;
-    const fallback =
-      this.scope.kind === "class"
-        ? this.analysis.classFallback(this, name, true)
-        : unknown;
-    return fallback === undefined
-      ? (a ?? b)
-      : this.analysis.joinValue(a ?? fallback, b ?? fallback);
-  }
-
-  private joinHistory(
-    a: Value | undefined,
-    b: Value | undefined,
-  ): Value | undefined {
-    if (a === undefined || b === undefined) return a ?? b;
-    return this.analysis.joinValue(a, b, false);
-  }
-
-  join(branches: readonly State[], ancestor: State = this): void {
-    const names = new Set<string>();
-    const closed = new Set<Handle>();
-    for (const branch of branches) {
-      for (
-        let layer: State | null = branch;
-        layer !== null && layer !== ancestor;
-        layer = layer.parent
-      ) {
-        this.analysis.step();
-        for (const name of layer.names.keys()) {
-          this.analysis.step();
-          names.add(name);
-        }
-        for (const handle of layer.closed) {
-          this.analysis.step();
-          closed.add(handle);
-        }
-      }
-    }
-    const values = new Map<string, Entry>();
-    for (const name of names) {
-      this.analysis.step();
-      let value = branches[0]!.get(name);
-      let ever = this.names.get(name)?.ever;
-      for (const [index, branch] of branches.entries()) {
-        if (index > 0) value = this.joinValue(name, value, branch.get(name));
-        for (
-          let layer: State | null = branch;
-          layer !== null && layer !== ancestor;
-          layer = layer.parent
-        ) {
-          this.analysis.step();
-          const entry = layer.names.get(name);
-          if (entry !== undefined) ever = this.joinHistory(ever, entry.ever);
-        }
-      }
-      values.set(name, { value, ever: ever ?? value });
-    }
-    for (const [name, entry] of values) this.names.set(name, entry);
-    for (const handle of closed) {
-      if (branches.every((branch) => branch.isClosed(handle)))
-        this.closed.add(handle);
-    }
+  join(branches: readonly State[]): void {
+    const merge = (start: number, end: number): [Tree<Binding>, Tree<true>] => {
+      if (end - start === 1)
+        return [branches[start]!.env, branches[start]!.closed];
+      const mid = start + Math.floor((end - start) / 2);
+      const [left, leftClosed] = merge(start, mid);
+      const [right, rightClosed] = merge(mid, end);
+      return [
+        this.frame.tree.merge(left, right, (a, b) =>
+          this.frame.combine(a!, b!),
+        ),
+        this.frame.analysis.handles.merge(
+          leftClosed,
+          rightClosed,
+          () => true,
+          undefined,
+          true,
+        ),
+      ];
+    };
+    [this.env, this.closed] = merge(0, branches.length);
   }
 }
 
@@ -438,41 +626,65 @@ const postfix = new Set(["attribute", "call", "subscript"]);
 
 class PythonAnalysis {
   private readonly literals: Extract<ProvNode, { kind: "literal" }>[] = [];
-  private remaining: number;
+  private spent = 0;
+  private deadline = Infinity;
+  private readonly marks: { node: ProvNode; key: string | typeof poisonKey }[] =
+    [];
+  private nextHandle = 0;
+  readonly handles: Slots<true>;
+
   constructor(private readonly census: Census) {
-    this.remaining = 64 * census.size + 4096;
+    this.handles = new Slots(capacity(census.size + 1), () => {
+      this.step();
+    });
   }
 
   step(): void {
-    if (--this.remaining < 0) throw budgetExhausted;
+    if (this.deadline !== Infinity && ++this.spent > this.deadline)
+      throw budgetExhausted;
   }
 
   mark(node: Prov, key: string | typeof poisonKey): void {
-    const pending = node === null ? [] : [node];
-    while (pending.length > 0) {
-      const current = pending.pop()!;
-      this.step();
-      if (key === poisonKey) {
-        if (current.poisoned) continue;
-        current.poisoned = true;
-      } else {
-        if (current.kind === "summary")
+    if (node !== null) this.marks.push({ node, key });
+  }
+
+  private flushMarks(): void {
+    const apply = (node: ProvNode, key: string | typeof poisonKey) => {
+      const pending = [node];
+      while (pending.length > 0) {
+        const current = pending.pop()!;
+        if (key !== poisonKey && current.kind === "summary")
           throw new Error("Loop summary used as exact provenance");
-        if (current.marks.has(key)) continue;
-        current.marks.add(key);
+        if (current.poisoned) continue;
+        if (key !== poisonKey) {
+          if (current.marks.has(key)) continue;
+          current.marks.add(key);
+          if (current.marks.size <= 64) {
+            if (current.kind === "union") pending.push(current.a, current.b);
+            continue;
+          }
+          // Every descendant is reachable from all 65 keys as well.
+          apply(current, poisonKey);
+          continue;
+        }
+        current.poisoned = true;
+        current.marks.clear();
+        if (current.kind === "union") pending.push(current.a, current.b);
+        if (current.kind === "summary")
+          for (const child of current.children) pending.push(child);
       }
-      if (current.kind === "union") pending.push(current.a, current.b);
-      if (current.kind === "summary") {
-        for (const child of current.children) pending.push(child);
-      }
-    }
+    };
+    for (const { node, key } of this.marks)
+      if (key === poisonKey) apply(node, key);
+    for (const { node, key } of this.marks)
+      if (key !== poisonKey) apply(node, key);
   }
 
   poison(value: Value): void {
     this.mark(provenance(value), poisonKey);
   }
 
-  joinValue(a: Value, b: Value, poisonMixed = true): Value {
+  joinValue(a: Value, b: Value): Value {
     if (a === b) return a;
     if (a.kind === "text" && b.kind === "text")
       return {
@@ -490,14 +702,20 @@ class PythonAnalysis {
       a.name === b.name
     )
       return a;
-    const taint = union(provenance(a), provenance(b));
-    if (poisonMixed && (a.kind === "text" || b.kind === "text"))
-      this.mark(taint, poisonKey);
-    return { kind: "other", taint };
+    const left = provenance(a);
+    const right = provenance(b);
+    // Only the text alternative loses exact provenance in a mixed join.
+    if (a.kind === "text") this.mark(left, poisonKey);
+    if (b.kind === "text") this.mark(right, poisonKey);
+    return { kind: "other", taint: union(left, right) };
   }
 
   run(root: Node, source: string): FlowSource[] {
-    this.block(root, new State(this, this.census.scopes.get(root.id)!));
+    this.block(
+      root,
+      new State(new Frame(this, this.census.scopes.get(root.id)!)),
+    );
+    this.flushMarks();
     return this.literals
       .filter((literal) => !literal.poisoned && literal.marks.size > 0)
       .map(({ ref, marks }) => literalSource(ref, marks, source))
@@ -508,30 +726,43 @@ class PythonAnalysis {
     return pythonName(node, state.scope.classContext);
   }
 
-  private opaque(node: Node, state: State, invalidate = false): void {
-    const pending = [node];
+  private opaque(
+    node: Node,
+    state: State,
+    mayClear?: ReadonlySet<string>,
+  ): void {
+    const pending: { part: Node; parent: Node | null }[] = [
+      { part: node, parent: null },
+    ];
     while (pending.length > 0) {
       this.step();
-      const part = pending.pop()!;
-      if (part.type === "identifier") {
+      const { part, parent } = pending.pop()!;
+      if (
+        part.type === "identifier" &&
+        (parent === null || isReference(part, parent))
+      ) {
         const name = this.name(part, state);
-        this.poison(
-          state.get(name) ??
-            (state.scope.kind === "class"
-              ? this.classFallback(state, name)
-              : unknown),
-        );
-        if (invalidate) state.bind(name, unknown);
+        this.poison(this.read(state, name));
+        if (mayClear?.has(name)) {
+          const fallback = this.classFallback(state, name);
+          if (fallback !== undefined) this.poison(fallback);
+        }
       }
-      for (const child of semanticChildren(part)) pending.push(child);
+      for (const child of semanticChildren(part))
+        pending.push({ part: child, parent: part });
     }
   }
 
   private canonical(name: string): Value {
-    for (const prefix of this.census.clobbered) {
+    for (
+      let end = name.indexOf(".");
+      end !== -1;
+      end = name.indexOf(".", end + 1)
+    ) {
       this.step();
-      if (name === prefix || name.startsWith(prefix + ".")) return unknown;
+      if (this.census.clobbered.has(name.slice(0, end))) return unknown;
     }
+    if (this.census.clobbered.has(name)) return unknown;
     if (modules.has(name)) return { kind: "module", name: name as ModuleName };
     if (
       name === "open" ||
@@ -543,74 +774,90 @@ class PythonAnalysis {
     return unknown;
   }
 
-  classFallback(
-    state: State,
-    name: string,
-    preserveUnbound: true,
-  ): Value | undefined;
-  classFallback(state: State, name: string, preserveUnbound?: false): Value;
-  classFallback(
-    state: State,
-    name: string,
-    preserveUnbound = false,
-  ): Value | undefined {
-    if (state.scope.kind === "class") {
-      const owner = state.scope.freeOwners.get(name);
-      if (owner?.kind === "function") {
-        for (
-          let defining = state.classExecution;
-          defining !== null;
-          defining = defining.classExecution
-        ) {
-          if (defining.scope === owner) return this.loadName(defining, name);
-        }
-        return unknown;
+  private classFallback(state: State, name: string): Value | undefined {
+    const owner = state.scope.freeOwners.get(name);
+    if (owner?.kind === "function") {
+      for (
+        let defining = state.classExecution;
+        defining !== null;
+        defining = defining.classExecution
+      ) {
+        if (defining.scope === owner) return this.loadName(defining, name);
       }
-      if (state.classGlobals !== null) {
-        let deferred = false;
-        for (
-          let defining = state.classExecution;
-          defining !== null;
-          defining = defining.classExecution
-        ) {
-          if (defining.scope.kind === "function") deferred = true;
-        }
-        const globals = state.classGlobals;
-        const count = globals.scope.counts.get(name) ?? 0;
-        if (deferred && count > 1) return unknown;
-        if (
-          preserveUnbound &&
-          !builtinNames.has(name) &&
-          !globals.scope.unstable.has(name) &&
-          globals.get(name) === undefined &&
-          (!deferred || count === 0)
-        )
-          return undefined;
-        return this.loadName(state.classGlobals, name, true);
-      }
+      return unknown;
     }
-    const known = this.census.canonical(name);
-    return known === null ? unknown : this.canonical(known);
+    const globals = state.classGlobals;
+    if (globals === null) return this.canonicalName(name);
+    const count = globals.scope.counts.get(name) ?? 0;
+    if (state.deferred && count > 1) return unknown;
+    const binding = globals.get(name);
+    if (
+      !builtinNames.has(name) &&
+      !globals.scope.unstable.has(name) &&
+      (binding === undefined || binding === unbound) &&
+      (!state.deferred || count === 0)
+    )
+      return undefined;
+    return this.loadName(globals, name, true);
   }
 
   private load(node: Node, state: State): Value {
     return this.loadName(state, this.name(node, state));
   }
 
+  private canonicalName(name: string, moduleOnly = false): Value {
+    const known = builtinNames.has(name)
+      ? this.census.builtin(name)
+      : this.census.canonical(name, moduleOnly);
+    return known === null ? unknown : this.canonical(known);
+  }
+
   private loadName(state: State, name: string, moduleOnly = false): Value {
-    if (state.scope.unstable.has(name)) return unknown;
-    const found = state.get(name);
-    if (found === undefined) {
-      if (!moduleOnly) return this.classFallback(state, name);
-      const known = this.census.canonical(name, true);
-      return known === null ? unknown : this.canonical(known);
-    }
-    if (state.scope.counts.get(name) === 1) return found;
+    const binding = state.get(name);
+    const found = this.read(state, name, moduleOnly, binding);
+    if (
+      binding === undefined ||
+      binding === unbound ||
+      state.scope.counts.get(name) === 1
+    )
+      return found;
     return found.kind === "text"
       ? { ...found, constant: null }
       : found.kind === "path"
         ? unknown
         : found;
+  }
+
+  private read(
+    state: State,
+    name: string,
+    moduleOnly = false,
+    binding = state.get(name),
+  ): Value {
+    if (state.scope.unstable.has(name)) return unknown;
+    if (
+      binding !== undefined &&
+      binding !== unbound &&
+      binding.kind !== "maybe-unbound"
+    )
+      return binding;
+    const value = valuePart(binding);
+    let fallback: Value | undefined;
+    switch (state.scope.kind) {
+      case "class":
+        fallback = this.classFallback(state, name);
+        break;
+      case "module":
+        if (builtinNames.has(name) || binding === undefined)
+          fallback = this.canonicalName(name, moduleOnly);
+        break;
+      case "function":
+        if (binding === undefined)
+          fallback = this.canonicalName(name, moduleOnly);
+        break;
+    }
+    if (value === undefined) return fallback ?? unknown;
+    return fallback === undefined ? value : this.joinValue(value, fallback);
   }
 
   private add(a: Value, b: Value): Value {
@@ -709,7 +956,7 @@ class PythonAnalysis {
       const mode = spelling === null ? null : parseOpenMode(spelling);
       return mode === null
         ? unknown
-        : { kind: "handle", handle: { path, mode } };
+        : { kind: "handle", handle: { id: this.nextHandle++, path, mode } };
     };
     if (callee.kind === "function") {
       if (callee.name === "len")
@@ -754,7 +1001,7 @@ class PythonAnalysis {
     }
     if (receiver.kind === "handle") {
       if (name === "close" && accepts(0, 0)) {
-        state.closed.add(receiver.handle);
+        state.close(receiver.handle);
         return unknown;
       }
       if (name === "read" && accepts(0, 0) && receiver.handle.mode.readable)
@@ -1003,7 +1250,10 @@ class PythonAnalysis {
         const parameters = node.childForFieldName("parameters");
         if (parameters !== null) this.defaults(parameters, state, depth + 1);
         const body = field(node, "body");
-        next(body, new State(this, this.census.scopes.get(body.id)!));
+        next(
+          body,
+          new State(new Frame(this, this.census.scopes.get(body.id)!)),
+        );
         return unknown;
       }
       case "list_comprehension":
@@ -1061,7 +1311,8 @@ class PythonAnalysis {
     }
     if (root.type === "identifier") {
       const name = this.name(root, state);
-      if (state.get(name)?.kind === "path") state.bind(name, unknown);
+      if (this.read(state, name).kind === "path" && state.frame.slots.has(name))
+        state.bind(name, unknown);
     }
   }
 
@@ -1133,27 +1384,14 @@ class PythonAnalysis {
     }
     const body = field(node, "body");
     const scope = this.census.scopes.get(body.id)!;
-    const frame =
-      scope.kind === "class"
-        ? new State(
-            this,
-            scope,
-            null,
-            null,
-            state.scope.kind === "module" ? state : state.classGlobals,
-            state,
-          )
-        : new State(
-            this,
-            scope,
-            null,
-            null,
-            state.scope.kind === "module" ? state : state.classGlobals,
-          );
+    const frame = new State(
+      new Frame(this, scope),
+      state.scope.kind === "module" ? state : state.classGlobals,
+      scope.kind === "class" ? state : null,
+    );
+    if (scope.kind === "class") frame.closed = state.closed;
     this.block(body, frame);
-    if (scope.kind === "class") {
-      for (const handle of frame.closed) state.closed.add(handle);
-    }
+    if (scope.kind === "class") state.closed = frame.closed;
     state.bind(this.name(field(node, "name"), state), unknown);
   }
 
@@ -1183,54 +1421,69 @@ class PythonAnalysis {
     state.join(ends);
   }
 
-  private exceptionEdge(before: State, after: State): State {
+  private exceptionEdge(before: State, since: number): State {
+    const { log, combine, tree } = before.frame;
+    const values = new Map<number, Binding>();
     const edge = before.fork();
-    for (const [name, entry] of after.names) {
+    for (let i = since; i < log.length; i++) {
       this.step();
-      edge.bind(name, edge.joinValue(name, before.get(name), entry.ever));
+      const { slot, binding } = log[i]!;
+      const prior = values.get(slot);
+      values.set(slot, prior === undefined ? binding : combine(prior, binding));
     }
+    edge.env = tree.update(before.env, values, (prior, history) =>
+      combine(prior!, history),
+    );
     return edge;
   }
 
+  private exceptionHandler(clause: Node, entry: State): [State, State] {
+    const since = entry.frame.log.length;
+    const handler = entry.fork();
+    const aliases: Node[] = [];
+    for (const value of clause.childrenForFieldName("value")) {
+      if (value.type === "as_pattern") {
+        const [expression] = semanticChildren(value);
+        this.poison(this.evaluate(expression!, handler));
+        aliases.push(field(value, "alias"));
+      } else this.poison(this.evaluate(value, handler));
+    }
+    const alias = clause.childForFieldName("alias");
+    if (alias !== null) aliases.push(alias);
+    for (const target of aliases) this.store(target, unknown, handler);
+    const block = semanticChildren(clause).find(
+      (part) => part.type === "block",
+    );
+    if (block === undefined) throw unsupportedPython;
+    this.block(block, handler);
+    const edge = this.exceptionEdge(entry, since);
+    // CPython clears exception aliases on both normal and exceptional exit.
+    for (const target of aliases) {
+      this.store(target, undefined, handler);
+      this.store(target, undefined, edge);
+    }
+    return [handler, edge];
+  }
+
   private tryStatement(node: Node, state: State): void {
+    const since = state.frame.log.length;
     const body = state.fork();
     this.block(field(node, "body"), body);
-    const handlerEntry = this.exceptionEdge(state, body);
+    const handlerEntry = this.exceptionEdge(state, since);
     const ends: State[] = [];
     const exceptional = [handlerEntry];
     let normal = body;
     let finallyBody: Node | undefined;
     for (const clause of semanticChildren(node)) {
       if (clause.type === "except_clause") {
-        const handler = handlerEntry.fork();
-        const aliases: Node[] = [];
-        for (const value of clause.childrenForFieldName("value")) {
-          if (value.type === "as_pattern") {
-            const [expression] = semanticChildren(value);
-            this.poison(this.evaluate(expression!, handler));
-            aliases.push(field(value, "alias"));
-          } else this.poison(this.evaluate(value, handler));
-        }
-        const alias = clause.childForFieldName("alias");
-        if (alias !== null) aliases.push(alias);
-        for (const target of aliases) this.store(target, unknown, handler);
-        const block = semanticChildren(clause).find(
-          (part) => part.type === "block",
-        );
-        if (block === undefined) throw unsupportedPython;
-        this.block(block, handler);
-        const edge = this.exceptionEdge(handlerEntry, handler);
-        // CPython clears exception aliases on both normal and exceptional exit.
-        for (const target of aliases) {
-          this.store(target, undefined, handler);
-          this.store(target, undefined, edge);
-        }
+        const [handler, edge] = this.exceptionHandler(clause, handlerEntry);
         ends.push(handler);
         exceptional.push(edge);
       } else if (clause.type === "else_clause") {
+        const elseSince = state.frame.log.length;
         normal = body.fork();
         this.block(field(clause, "body"), normal);
-        exceptional.push(this.exceptionEdge(body, normal));
+        exceptional.push(this.exceptionEdge(body, elseSince));
       } else if (clause.type === "finally_clause") {
         finallyBody = semanticChildren(clause)[0]!;
       }
@@ -1238,56 +1491,78 @@ class PythonAnalysis {
     if (finallyBody === undefined) state.join([normal, ...ends]);
     else {
       const finalizer = state.fork();
-      finalizer.join([body, normal, ...ends, ...exceptional], state);
+      finalizer.join([body, normal, ...ends, ...exceptional]);
       this.block(finallyBody, finalizer);
       state.join([finalizer]);
     }
   }
 
   private loopStatement(node: Node, state: State): void {
-    const summaries = new Map<string, Summary>();
     const isFor = node.type === "for_statement";
     if (isFor) this.poison(this.evaluate(field(node, "right"), state));
     const repeated = [
       field(node, isFor ? "left" : "condition"),
       field(node, "body"),
     ];
-    for (const name of repeated.flatMap((part) => [
-      ...state.scope.boundIn(part),
-    ])) {
-      this.step();
-      if (summaries.has(name)) continue;
-      const initial = provenance(state.get(name) ?? unknown);
-      summaries.set(name, {
-        kind: "summary",
-        children: initial === null ? [] : [initial],
-        marks: new Set(),
-        poisoned: false,
-      });
+    const body = state.fork();
+    const { summaries, log } = state.frame;
+    const previous = new Map<number, Summary | undefined>();
+    const bound = new Map<number, string>();
+    const since = log.length;
+    try {
+      for (const part of repeated) {
+        for (const name of state.scope.boundIn(part)) {
+          this.step();
+          bound.set(state.frame.slot(name), name);
+        }
+      }
+      body.env = state.frame.tree.update(
+        state.env,
+        bound,
+        (prior, name, slot) => {
+          const value = valuePart(prior);
+          const initial = provenance(this.read(state, name, false, prior));
+          const summary: Summary = {
+            kind: "summary",
+            children: initial === null ? [] : [initial],
+            marks: new Set(),
+            poisoned: false,
+          };
+          const outer = summaries.get(slot);
+          previous.set(slot, outer);
+          outer?.children.push(summary);
+          summaries.set(slot, summary);
+          const preset: Value = { kind: "other", taint: summary };
+          return prior === value
+            ? preset
+            : { kind: "maybe-unbound", value: preset };
+        },
+      );
+      if (isFor) this.store(field(node, "left"), unknown, body);
+      else this.evaluate(field(node, "condition"), body);
+      this.block(field(node, "body"), body);
+    } finally {
+      for (const [slot, outer] of previous) {
+        if (outer === undefined) summaries.delete(slot);
+        else summaries.set(slot, outer);
+      }
     }
-    const body = state.fork(summaries);
-    for (const [name, taint] of summaries)
-      body.names.set(name, {
-        value: { kind: "other", taint },
-        ever: undefined,
-      });
-    if (isFor) this.store(field(node, "left"), unknown, body);
-    else this.evaluate(field(node, "condition"), body);
-    this.block(field(node, "body"), body);
-    const exit = state.fork();
-    for (const [name, entry] of body.names) {
-      this.step();
-      if (entry.ever !== undefined)
-        exit.bind(name, exit.joinValue(name, state.get(name), entry.ever));
-    }
+    const exit = this.exceptionEdge(state, since);
     const alternative = node.childForFieldName("alternative");
-    const afterElse = exit.fork();
-    if (alternative !== null) this.block(field(alternative, "body"), afterElse);
-    state.join([state, exit, afterElse]);
+    if (alternative === null) {
+      state.join([exit]);
+    } else {
+      const afterElse = exit.fork();
+      this.block(field(alternative, "body"), afterElse);
+      state.join([exit, afterElse]);
+    }
   }
 
   private withStatement(node: Node, state: State): void {
-    const closing = [];
+    const closing: Handle[] = [];
+    let definiteCloses = 0;
+    let body = state;
+    let since = 0;
     const isAsync = node.children.some((child) => child.type === "async");
     const clause = semanticChildren(node).find(
       (child) => child.type === "with_clause",
@@ -1297,13 +1572,26 @@ class PythonAnalysis {
     for (const item of items) {
       const { expression, target } = withItem(item, singletonList);
 
-      const value = this.evaluate(expression, state);
+      const value = this.evaluate(expression, body);
       if (value.kind === "handle" && !isAsync) closing.push(value.handle);
-      else this.poison(value);
-      if (target !== null) this.store(target, isAsync ? unknown : value, state);
+      else {
+        this.poison(value);
+        if (body === state) {
+          // This manager may suppress failures in its target, later managers or the body.
+          definiteCloses = closing.length;
+          since = state.frame.log.length;
+          body = state.fork();
+        }
+      }
+      if (target !== null) this.store(target, isAsync ? unknown : value, body);
     }
-    this.block(field(node, "body"), state);
-    for (let i = closing.length - 1; i >= 0; i--) state.closed.add(closing[i]!);
+    this.block(field(node, "body"), body);
+    for (const handle of closing) body.close(handle);
+    if (body !== state) {
+      const edge = this.exceptionEdge(state, since);
+      for (let i = 0; i < definiteCloses; i++) edge.close(closing[i]!);
+      state.join([body, edge]);
+    }
   }
 
   private matchStatement(node: Node, state: State): void {
@@ -1315,9 +1603,10 @@ class PythonAnalysis {
       for (const name of captures(clause)) names.add(this.name(name, state));
     }
     const ends = [state];
+    const entry = state.fork();
+    for (const name of names) entry.bind(name, unknown);
     for (const clause of cases) {
-      const arm = state.fork();
-      for (const name of names) arm.bind(name, unknown);
+      const arm = entry.fork();
       const guard = clause.childForFieldName("guard");
       if (guard !== null) this.evaluate(semanticChildren(guard)[0]!, arm);
       this.block(field(clause, "consequence"), arm);
@@ -1331,9 +1620,57 @@ class PythonAnalysis {
   }
 
   private statement(node: Node, state: State): void {
+    const parent = this.deadline;
+    const start = this.spent;
+    const allowance = 64 * node.descendantCount;
+    const snapshot = state.fork();
+    const since = state.frame.log.length;
+    const literalStart = this.literals.length;
+    const markStart = this.marks.length;
+    this.deadline = Math.min(parent, this.spent + allowance);
+    try {
+      this.walkStatement(node, state);
+    } catch (error) {
+      if (error !== budgetExhausted || this.spent > parent) throw error;
+      this.deadline = Infinity;
+      // Discarded work must not charge the enclosing statements' allowances.
+      this.spent = start;
+      state.env = snapshot.env;
+      state.closed = snapshot.closed;
+      state.frame.log.length = since;
+      for (let i = markStart; i < this.marks.length; i++)
+        this.marks[i]!.key = poisonKey;
+      for (let i = literalStart; i < this.literals.length; i++)
+        this.mark(this.literals[i]!, poisonKey);
+      this.invalidateStatement(node, state, {
+        kind: "maybe-unbound",
+        value: unknown,
+      });
+    } finally {
+      this.deadline = parent;
+    }
+  }
+
+  private invalidateStatement(
+    node: Node,
+    state: State,
+    binding: Binding = unknown,
+  ): void {
+    const mayClear =
+      binding !== unbound &&
+      binding.kind === "maybe-unbound" &&
+      state.scope.kind === "class"
+        ? new Set(state.scope.boundIn(node, true))
+        : undefined;
+    this.opaque(node, state, mayClear);
+    for (const name of new Set(state.scope.boundIn(node)))
+      state.bind(name, binding);
+  }
+
+  private walkStatement(node: Node, state: State): void {
     this.step();
     if (node.type === "ERROR" || node.hasError) {
-      this.opaque(node, state, true);
+      this.invalidateStatement(node, state);
       return;
     }
     if (treatment(node) !== "statement") throw unsupportedPython;
@@ -1427,7 +1764,7 @@ export function analyzePythonScript(root: Node, source: string): FlowDocument {
     if (census.gate === "ok")
       sources = new PythonAnalysis(census).run(root, source);
   } catch (error) {
-    if (error !== budgetExhausted && error !== unsupportedPython) throw error;
+    if (error !== unsupportedPython) throw error;
   }
   return { language: "python", text: source, sources };
 }

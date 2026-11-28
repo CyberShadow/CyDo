@@ -1318,6 +1318,9 @@ EOF
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-sdhrLMH9vlsYzoDRIZq14XWK2/EvEQ+dh7u2hXnxdFg=";
 
+            nativeBuildInputs = [ pkgs.python314 ];
+            CYDO_TEST_PYTHON = "${pkgs.python314}/bin/python3";
+
             buildPhase = ''
               runHook preBuild
               npx vitest run

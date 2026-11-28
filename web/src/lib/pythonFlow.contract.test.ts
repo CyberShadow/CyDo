@@ -9,6 +9,7 @@ import {
   pythonGrammarShapes,
 } from "./pythonGrammarShapes";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
+import { ScopeInfo } from "./pythonScope";
 import { withTreeSitterTree } from "./treeSitterTree";
 
 beforeAll(() => {
@@ -396,7 +397,7 @@ export const budgetCases = [
     count: 2_000,
   },
   {
-    name: "budget exhaustion across distinct destinations",
+    name: "a literal over the sink cap is not a source",
     script: budgetScript(1_000),
     count: 0,
   },
@@ -575,3 +576,140 @@ it("analyzes a 3,000-call postfix spine without looking up AST parents", async (
     }
   });
 }, 30_000);
+
+const independentWrite = 'open("actual.py", "w").write("INDEPENDENT")';
+const innerWrite = 'open("inner.py", "w").write("INNER")';
+
+function generatedLines(length: number, line: (index: number) => string) {
+  return Array.from({ length }, (_, index) => line(index)).join("\n") + "\n";
+}
+
+function nestedStatements(depth: number, head: string, body: string) {
+  const indent = " ".repeat(depth);
+  return (
+    generatedLines(depth, (index) => " ".repeat(index) + head) +
+    body
+      .trimEnd()
+      .split("\n")
+      .map((line) => indent + line)
+      .join("\n") +
+    "\n"
+  );
+}
+
+const assignments = generatedLines(1_000, (index) => `p${index} = "x"`);
+
+export const persistentStateCases = [
+  {
+    name: "17 nested managers keep an inner write and the independent write",
+    script:
+      "from contextlib import nullcontext\n" +
+      nestedStatements(17, "with nullcontext():", assignments + innerWrite) +
+      independentWrite,
+    values: ["INNER", "INDEPENDENT"],
+  },
+  {
+    name: "100 nested ifs keep an inner write and the independent write",
+    script:
+      nestedStatements(100, "if True:", assignments + innerWrite) +
+      independentWrite,
+    values: ["INNER", "INDEPENDENT"],
+  },
+  {
+    name: "1,000 match cases share their capture entry",
+    script:
+      `match [0]:\n case [capture]: ${innerWrite}\n` +
+      generatedLines(999, (index) => ` case [p${index}]: q${index} = 0`) +
+      independentWrite,
+    values: ["INNER", "INDEPENDENT"],
+  },
+  {
+    name: "clobber checks visit the modeled name's prefixes",
+    script:
+      "import os\n" +
+      generatedLines(3_000, (index) => `os.x${index} = 1`) +
+      'open(os.path.join("inner.py"), "w").write("INNER")\n' +
+      'os.path.join("dir", "file.py")\n'.repeat(2_999) +
+      independentWrite,
+    values: ["INNER", "INDEPENDENT"],
+  },
+  {
+    name: "1,000 elif arms keep the first arm's write",
+    script:
+      `v = 0\nif v == 0: ${innerWrite}\n` +
+      generatedLines(999, (index) => `elif v == ${index + 1}: q${index} = 1`) +
+      independentWrite,
+    values: ["INNER", "INDEPENDENT"],
+  },
+  {
+    name: "a 1,200-operand and expression keeps the independent write",
+    script:
+      Array.from({ length: 1_200 }, () => "x").join(" and ") +
+      "\n" +
+      independentWrite,
+    values: ["INDEPENDENT"],
+  },
+  {
+    name: "an exhausted statement degrades between independent writes",
+    script:
+      'open("before.py", "w").write("BEFORE")\ns = "SPECULATIVE"\n' +
+      nestedStatements(
+        100,
+        "for _ in [0]:",
+        generatedLines(1_000, (index) => `del p${index}`) +
+          'open("speculative.py", "w").write(s)',
+      ) +
+      independentWrite,
+    values: ["BEFORE", "INDEPENDENT"],
+  },
+  {
+    name: "1,000 rebinding writes keep the unrelated sentinel",
+    script:
+      'open("sentinel.md", "w").write("WITNESS")\ns = ""\n' +
+      's += "x"\n'.repeat(2_000) +
+      generatedLines(
+        1_000,
+        (index) => `p = "out-${index}.rs"\nopen(p, "w").write(s)`,
+      ),
+    values: ["WITNESS"],
+  },
+  ...[
+    ['"text"', "0", "s.upper()"],
+    ["s.upper()", "0", '"text"'],
+  ].map(([first, second, third]) => ({
+    name: `keeps non-text provenance in the mixed join starting with ${first}`,
+    script:
+      `s = "SHARED"\nif flag: x = ${first}\nelif other: x = ${second}\nelse: x = ${third}\n` +
+      'open("actual.py", "w").write(s)',
+    values: ["SHARED"],
+  })),
+];
+
+it.each(persistentStateCases)("$name", async ({ script, values }) => {
+  const { sources } = await analyzeValid(script);
+  expect(sources.map(({ value }) => value.text)).toEqual(values);
+});
+
+it("keeps exactly 64 distinct sinks and suppresses the literal at 65", async () => {
+  const script = (count: number) =>
+    's = "PAYLOAD"\n' +
+    generatedLines(count, (index) => `open("out-${index}.rs", "w").write(s)`);
+  const { sources } = await analyzeValid(script(64));
+  expect(sources).toHaveLength(1);
+  expect(sources[0]!.sinks).toHaveLength(64);
+  expect((await analyzeValid(script(65))).sources).toEqual([]);
+});
+
+it("propagates an internal missing-slot error", async () => {
+  const missing = vi.spyOn(ScopeInfo.prototype, "boundIn");
+  missing.mockImplementationOnce(function* () {
+    yield "missing";
+  });
+  try {
+    await expect(analyzeValid("for item in [0]: pass")).rejects.toThrow(
+      "Python census missing slot for missing",
+    );
+  } finally {
+    missing.mockRestore();
+  }
+});
