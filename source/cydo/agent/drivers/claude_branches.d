@@ -11,9 +11,11 @@
 /// to show the conversation the CLI continues.
 module cydo.agent.drivers.claude_branches;
 
-import std.algorithm : canFind;
 import std.exception : enforce;
-import std.json : JSONException, JSONType, JSONValue, parseJSON;
+
+import ae.utils.json : JSONFragment, JSONPartial, jsonParse;
+import ae.utils.serialization.store : SerializedObject;
+
 import cydo.foundation.text.jsonl : jsonlRows;
 
 /// The 1-based lines of a Claude session file that belong to rewound
@@ -26,14 +28,61 @@ import cydo.foundation.text.jsonl : jsonlRows;
 /// marker itself is rewound. Rows outside these spans are never reported.
 bool[int] claudeRewoundLines(string content)
 {
-	if (!content.canFind(`"rewound":true`))
+	@JSONPartial
+	static struct RowProbe
+	{
+		JSONFragment type, uuid, parentUuid, logicalParentUuid, leafUuid, cutUuid, isSidechain,
+			rewound;
+	}
+
+	// The kind checks below exist only because ae v0.0.4014 still converts
+	// scalars between kinds (number into string, "true" into bool). Replace
+	// them with typed fields once ae task 54416 lands and the pin is bumped.
+	alias Value = SerializedObject!();
+	static Value fieldValue(JSONFragment field)
+	{
+		return field.json is null ? Value.init : jsonParse!Value(field.json);
+	}
+
+	static string stringField(JSONFragment field)
+	{
+		auto value = fieldValue(field);
+		return value.type == Value.Type.string_ ? value.deserializeTo!string : null;
+	}
+
+	static bool trueField(JSONFragment field)
+	{
+		auto value = fieldValue(field);
+		return value.type == Value.Type.boolean && value.deserializeTo!bool;
+	}
+
+	// Most transcripts have no rewind marker and need no ancestry graph.
+	@JSONPartial static struct RewindProbe { JSONFragment rewound; }
+	bool hasRewind;
+	foreach (line; content.jsonlRows)
+	{
+		if (line.length == 0)
+			continue;
+		try
+		{
+			// The parser has validated the fragment as a complete JSON value.
+			auto rewound = jsonParse!RewindProbe(line).rewound.json;
+			if (rewound.length && rewound[0] == 't')
+			{
+				hasRewind = true;
+				break;
+			}
+		}
+		catch (Exception)
+			continue; // the last line may still be being written
+	}
+	if (!hasRewind)
 		return null;
 
 	static struct Row
 	{
 		string uuid;
-		string parent; // parentUuid, else logicalParentUuid across compactions
-		bool rewindMarker;
+		string parent;
 		bool hasLeaf; // the marker includes leafUuid, possibly null
 		string leaf;
 		bool hasCut;
@@ -41,53 +90,43 @@ bool[int] claudeRewoundLines(string content)
 	}
 
 	Row[] rows;
+	size_t[] markers;
 	size_t[string] lineOfUuid; // 0-based row index
 	string finalLeaf;
 	foreach (line; content.jsonlRows)
 	{
 		Row row;
 		scope(success) rows ~= row;
-		if (line.length == 0)
-			continue;
-		bool lastPrompt = line.canFind(`"last-prompt"`);
-		if (!lastPrompt && !line.canFind(`"uuid"`))
-			continue;
-		JSONValue json;
+		RowProbe probe;
 		try
-			json = parseJSON(line);
-		catch (JSONException)
+			probe = jsonParse!RowProbe(line);
+		catch (Exception)
 			continue; // the last line may still be being written
-		if (json.type != JSONType.object)
-			continue;
-		string str(string key)
+
+		if (stringField(probe.type) == "last-prompt")
 		{
-			auto value = key in json.object;
-			return value !is null && value.type == JSONType.string ? value.str : null;
-		}
-		if (str("type") == "last-prompt")
-		{
-			auto leaf = "leafUuid" in json.object;
-			row.hasLeaf = leaf !is null;
-			row.leaf = row.hasLeaf && leaf.type == JSONType.string ? leaf.str : null;
-			auto rewound = "rewound" in json.object;
-			row.rewindMarker = rewound !is null && rewound.type == JSONType.true_;
-			row.hasCut = ("cutUuid" in json.object) !is null;
-			row.cut = str("cutUuid");
+			row.hasLeaf = probe.leafUuid.json !is null;
+			row.leaf = stringField(probe.leafUuid);
+			if (trueField(probe.rewound))
+				markers ~= rows.length;
+			row.hasCut = probe.cutUuid.json !is null;
+			row.cut = stringField(probe.cutUuid);
 			if (row.hasLeaf)
 				finalLeaf = row.leaf;
 			continue;
 		}
-		row.uuid = str("uuid");
+		row.uuid = stringField(probe.uuid);
 		if (row.uuid.length == 0)
 			continue;
-		row.parent = str("parentUuid");
+		row.parent = stringField(probe.parentUuid);
 		if (row.parent.length == 0)
-			row.parent = str("logicalParentUuid");
+			row.parent = stringField(probe.logicalParentUuid);
 		lineOfUuid[row.uuid] = rows.length;
-		auto sidechain = "isSidechain" in json.object;
-		if (sidechain is null || sidechain.type != JSONType.true_)
+		if (!trueField(probe.isSidechain))
 			finalLeaf = row.uuid;
 	}
+	if (markers.length == 0)
+		return null;
 
 	bool[string] ancestorChain(string uuid)
 	{
@@ -105,10 +144,9 @@ bool[int] claudeRewoundLines(string content)
 	auto active = ancestorChain(finalLeaf);
 
 	bool[int] rewound;
-	foreach (markerIndex, marker; rows)
+	foreach (markerIndex; markers)
 	{
-		if (!marker.rewindMarker)
-			continue;
+		auto marker = rows[markerIndex];
 		bool[string] cutAncestors;
 		if (marker.hasCut)
 		{
@@ -209,6 +247,59 @@ unittest
 
 	auto content = nestedRewindRows.join("\n") ~ "\n";
 	assert(claudeRewoundLines(content).keys.sort.array == [1, 2, 3, 6, 7, 8]);
+}
+
+@("Claude rewind accepts a spaced marker with reordered fields")
+unittest
+{
+	import std.algorithm : sort;
+	import std.array : array, join;
+
+	auto content = [
+		`{"parentUuid":null,"uuid":"u1","type":"user"}`,
+		`{"parentUuid":"u1","uuid":"a1","type":"assistant"}`,
+		`{"rewound" : true,"leafUuid":"u1","type":"last-prompt"}`,
+	].join("\n");
+	assert(claudeRewoundLines(content).keys.sort.array == [2, 3]);
+}
+
+@("Claude rewind keeps a null leaf when the final row is truncated")
+unittest
+{
+	import std.algorithm : sort;
+	import std.array : array, join;
+
+	auto content = [
+		`{"type":"user","uuid":"u1","parentUuid":null}`,
+		`{"type":"last-prompt","leafUuid":null,"rewound":true}`,
+		`{"type":"last-prompt","leafUuid":"u1"`,
+	].join("\n");
+	assert(claudeRewoundLines(content).keys.sort.array == [1, 2]);
+}
+
+@("Claude rewind uses the original defaults for wrong-typed fields")
+unittest
+{
+	import std.algorithm : sort;
+	import std.array : array, join;
+
+	enum root = `{"type":"user","uuid":"root","parentUuid":[]}`;
+	enum child = `{"type":"assistant","uuid":"child","parentUuid":"root"}`;
+	enum marker = `{"type":"last-prompt","leafUuid":"root","rewound":true}`;
+	assert(claudeRewoundLines([root, child, marker].join("\n")).keys.sort.array == [2, 3]);
+	assert(claudeRewoundLines([root, child, marker,
+		`{"type":"assistant","uuid":"next","parentUuid":{},"logicalParentUuid":"child",`
+			~ `"rewound":"bogus","isSidechain":"true"}`,
+	].join("\n")).keys.sort.array == [3]);
+
+	foreach (leaf; ["{}", "123"])
+		assert(claudeRewoundLines([root,
+			`{"type":"last-prompt","leafUuid":` ~ leaf ~ `,"rewound":true}`,
+		].join("\n")).keys.sort.array == [1, 2]);
+
+	assert(claudeRewoundLines([root, child,
+		`{"type":"last-prompt","leafUuid":"root","rewound":"true"}`,
+	].join("\n")) is null);
 }
 
 // A marker whose leaf was never recorded is a format this reader does not
@@ -316,6 +407,7 @@ unittest
 	import std.format : format;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
+	import std.json : JSONType, parseJSON;
 
 	static bool isRewindMarker(string line)
 	{

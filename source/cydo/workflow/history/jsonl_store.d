@@ -6,7 +6,7 @@ import std.format : format;
 import std.string : representation;
 
 import ae.sys.data : Data;
-import ae.utils.json : JSONFragment, toJson;
+import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows;
 import cydo.protocol : TaskEventEnvelope, TranslatedEvent;
@@ -479,8 +479,12 @@ string findNextUserUuid(string jsonlPath, string forkId,
 	bool delegate(string line, int lineNum, string forkId) matchFn)
 {
 	import std.file : exists, readText;
+	import ae.utils.serialization.store : SerializedObject;
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return null;
+
+	@JSONPartial static struct UserProbe { JSONFragment type, uuid; }
+	alias Value = SerializedObject!();
 
 	bool pastTarget = false;
 	int lineNum = 0;
@@ -497,12 +501,22 @@ string findNextUserUuid(string jsonlPath, string forkId,
 			continue;
 		}
 
-		// Past the anchor line — look for the first type:"user" with a uuid
-		if (line.extractJsonField(`"type":"`) == "user")
+		UserProbe probe;
+		try
+			probe = jsonParse!UserProbe(line);
+		catch (Exception)
+			continue;
+		if (probe.type.json is null || probe.uuid.json is null)
+			continue;
+		auto type = jsonParse!Value(probe.type.json);
+		if (type.type != Value.Type.string_ || type.deserializeTo!string != "user")
+			continue;
+		auto uuid = jsonParse!Value(probe.uuid.json);
+		if (uuid.type == Value.Type.string_)
 		{
-			auto uuid = line.extractJsonField(`"uuid":"`);
-			if (uuid.length > 0)
-				return uuid;
+			auto id = uuid.deserializeTo!string;
+			if (id.length > 0)
+				return id;
 		}
 	}
 	return null;
@@ -537,6 +551,30 @@ unittest
 	bool delegate(string) countForkable = (string line) =>
 		line.canFind(`"type":"user"`) || line.canFind(`"type":"assistant"`);
 	assert(countLinesAfterForkId(jsonlPath, "enqueue-1", matchEnqueue, countForkable, null) == 2);
+}
+
+@("Claude fork lookup skips nested users and non-string UUIDs")
+unittest
+{
+	import std.array : join;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	auto dir = buildPath(tempDir(), "cydo-persist-find-next-top-level-user-uuid");
+	mkdirRecurse(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, "events.jsonl");
+	write(path, [
+		`{"type":"queue-operation","operation":"enqueue","content":"steer"}`,
+		`{"data":{"type":"user","uuid":"nested"},"type":"progress","uuid":"progress-1"}`,
+		`{"type":"user","uuid":123}`,
+		`{"uuid":"user-echo-1","type":"user","message":{"content":"steer"}}`,
+	].join("\n"));
+
+	auto agent = new ClaudeCodeAgent();
+	assert(findNextUserUuid(path, "enqueue-1", &agent.forkIdMatchesLine) == "user-echo-1");
 }
 
 unittest
@@ -592,21 +630,6 @@ unittest
 		"expected translated event to keep null raw source");
 	assert(loaded.sourceLine == [noSourceLine],
 		"expected null-raw translated event to keep the no-source sentinel");
-}
-
-/// Extract a string field value from a JSON line by prefix scanning.
-private string extractJsonField(string line, string prefix)
-{
-	import std.string : indexOf;
-
-	auto idx = line.indexOf(prefix);
-	if (idx < 0)
-		return null;
-	auto start = idx + prefix.length;
-	auto end = line.indexOf('"', start);
-	if (end < 0)
-		return null;
-	return line[start .. end];
 }
 
 /// Generate a random v4 UUID string.
