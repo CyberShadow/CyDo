@@ -84,7 +84,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
-import cydo.protocol : RequestHistory;
+import cydo.protocol : RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -1637,11 +1637,22 @@ class App
 			return;
 		}
 
+		const settingWrite = json.type == "set_entry_point" || json.type == "set_agent_name"
+			|| json.type == "set_task_title" || json.type == "set_task_overrides";
+		if (settingWrite && json.correlation_id.length == 0)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
+			return;
+		}
+
 		auto task = json.tid in tasks;
 		if (task !is null && task.status == TaskStatus.importable
 			&& json.type != "request_history" && json.type != "promote_task")
 		{
 			enum reason = "Import this session before using task commands";
+			if (json.correlation_id.length &&
+				(json.type == "set_draft" || settingWrite))
+				return finishTaskWrite(ws, json, reason);
 			if (json.type == "undo_task")
 				TaskMutationService.rejectUndoTask(ws, json, reason);
 			else
@@ -1682,7 +1693,7 @@ class App
 			case "promote_task":     handlePromoteTaskMsg(ws, json); break;
 			case "set_task_type":    handleSetTaskTypeMsg(ws, json); break;
 			case "set_entry_point":  handleSetEntryPointMsg(ws, json); break;
-			case "set_agent_name":   handleSetAgentNameMsg(json); break;
+			case "set_agent_name":   handleSetAgentNameMsg(ws, json); break;
 			case "request_task_types": handleRequestTaskTypesMsg(ws, json); break;
 			default: break;
 		}
@@ -1738,10 +1749,12 @@ class App
 		if (tid < 0 || td is null || taskAlive(tid) || json.task_type.length == 0) return;
 		auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(json.task_type);
 		if (type is null) return;
-		setTaskTypeFromBrowser(ws, tid, td, type, "", "");
+		auto error = setTaskTypeFromBrowser(tid, td, type, "", "");
+		if (error.length)
+			ws.send(Data(toJson(ErrorMessage("error", error, tid)).representation));
 	}
 
-	private void setTaskTypeFromBrowser(WebSocketAdapter ws, int tid, TaskData* td,
+	private string setTaskTypeFromBrowser(int tid, TaskData* td,
 		TaskTypeDef* type, string entryPoint, string entryTemplate)
 	{
 		TaskTypeChange change;
@@ -1757,8 +1770,7 @@ class App
 		}
 		catch (Exception e)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
-			return;
+			return e.msg;
 		}
 		td.entryPoint = entryPoint;
 		persistence.setEntryPoint(tid, entryPoint);
@@ -1768,6 +1780,7 @@ class App
 				persistence.setTaskType(id, destination);
 		}, (int id, TaskOverrides overrides) { persistence.setOverrides(id, toJson(overrides)); },
 			&broadcastTaskUpdate);
+		return null;
 	}
 
 	private void handleSetTaskOverridesMsg(WebSocketAdapter ws, WsMessage json)
@@ -1777,7 +1790,7 @@ class App
 		if (td is null)
 			error = "Task does not exist";
 		else if (td.overrides == json.overrides)
-			return;
+			return finishTaskWrite(ws, json);
 		else
 		{
 			try
@@ -1786,13 +1799,11 @@ class App
 				error = e.msg;
 		}
 		if (error.length > 0)
-		{
-			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
-			return;
-		}
+			return finishTaskWrite(ws, json, error);
 		td.overrides = json.overrides;
 		persistence.setOverrides(json.tid, toJson(td.overrides));
 		broadcastTaskUpdate(json.tid);
+		finishTaskWrite(ws, json);
 	}
 
 	private void validateSettingsWorkspace(string workspace)
@@ -1977,30 +1988,54 @@ class App
 		ws.send(Data(toJson(result).representation));
 	}
 
+	private void finishTaskWrite(WebSocketAdapter ws, WsMessage json, string error = null)
+	{
+		if (json.correlation_id.length)
+			clientHub.sendTo(ws, Data(toJson(TaskWriteResultMessage(
+				"task_write_result", json.tid, json.correlation_id, error)).representation));
+	}
+
 	private void handleSetEntryPointMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks) return;
-		if (taskAlive(tid)) return; // can't change type of a running task
-		if (json.entry_point.length == 0) return;
-		auto ep = taskTypeCatalog.getEntryPointsForProject(tasks[tid].projectPath).byName(json.entry_point);
-		if (ep is null) return;
-		auto td = &tasks[tid];
+		auto td = tid in tasks;
+		if (tid < 0 || td is null)
+			return finishTaskWrite(ws, json, "Task does not exist");
+		if (json.entry_point.length == 0)
+			return finishTaskWrite(ws, json, "Unknown entry point: ");
+		if (td.entryPoint == json.entry_point)
+			return finishTaskWrite(ws, json);
+		if (taskAlive(tid))
+			return finishTaskWrite(ws, json, "End the task to change entry point");
+		auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(json.entry_point);
+		if (ep is null)
+			return finishTaskWrite(ws, json, "Unknown entry point: " ~ json.entry_point);
 		auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(ep.resolvedType);
-		setTaskTypeFromBrowser(ws, tid, td, type, json.entry_point, ep.prompt_template);
+		if (type is null)
+			return finishTaskWrite(ws, json, "Unknown task type: " ~ ep.resolvedType);
+		finishTaskWrite(ws, json,
+			setTaskTypeFromBrowser(tid, td, type, json.entry_point, ep.prompt_template));
 	}
 
-	private void handleSetAgentNameMsg(WsMessage json)
+	private void handleSetAgentNameMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks) return;
-		if (taskAlive(tid)) return; // can't change type of a running task
-		if (json.agent_name.length == 0) return;
-		if (!isConfiguredAgentName(config, json.agent_name)) return;
-		tasks[tid].agentName = json.agent_name;
+		auto td = tid in tasks;
+		if (tid < 0 || td is null)
+			return finishTaskWrite(ws, json, "Task does not exist");
+		if (json.agent_name.length == 0)
+			return finishTaskWrite(ws, json, "Unknown agent: ");
+		if (td.agentName == json.agent_name)
+			return finishTaskWrite(ws, json);
+		if (taskAlive(tid))
+			return finishTaskWrite(ws, json, "End the task to change agent");
+		if (!isConfiguredAgentName(config, json.agent_name))
+			return finishTaskWrite(ws, json, "Unknown agent: " ~ json.agent_name);
+		td.agentName = json.agent_name;
 		persistence.setAgentName(tid, json.agent_name);
 		scheduleHistoryOperations(tid);
 		broadcastTaskUpdate(tid);
+		finishTaskWrite(ws, json);
 	}
 
 	private string taskTypeLoadRefusal(string projectPath)
@@ -2008,6 +2043,16 @@ class App
 		if (!taskTypeCatalog.hasTaskTypes(projectPath))
 			return "Task types for this project failed to load: " ~ taskTypeCatalog.loadError(projectPath);
 		return null;
+	}
+
+	// Correlated browser creates report validation through the submission receipt.
+	private void rejectBrowserTaskCreation(WebSocketAdapter ws, string correlationId, string reason)
+	{
+		if (correlationId.length == 0)
+			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", reason)).representation));
+		else
+			sendBrowserSubmissionRejected(ws, correlationId, -1,
+				BrowserSubmissionRejectionKind.validation, reason);
 	}
 
 	private void handleCreateTaskMsg(WebSocketAdapter ws, WsMessage json)
@@ -2020,9 +2065,7 @@ class App
 			catch (Exception)
 			{
 				auto reason = "Project path must be an existing directory";
-				ws.send(Data(toJson(ErrorMessage("error", reason)).representation));
-				sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-					BrowserSubmissionRejectionKind.validation, reason);
+				rejectBrowserTaskCreation(ws, json.correlation_id, reason);
 				return;
 			}
 		}
@@ -2031,9 +2074,7 @@ class App
 		if (json.entry_point.length == 0)
 		{
 			auto reason = "Top-level task creation requires an entry point";
-			ws.send(Data(toJson(ErrorMessage("error", reason)).representation));
-			sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-				BrowserSubmissionRejectionKind.validation, reason);
+			rejectBrowserTaskCreation(ws, json.correlation_id, reason);
 			return;
 		}
 		auto ep = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
@@ -2068,9 +2109,7 @@ class App
 	{
 		if (auto refusal = taskTypeLoadRefusal(projectPath))
 		{
-			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", refusal)).representation));
-			sendBrowserSubmissionRejected(ws, correlationId, -1,
-				BrowserSubmissionRejectionKind.validation, refusal);
+			rejectBrowserTaskCreation(ws, correlationId, refusal);
 			return null;
 		}
 		auto ep = taskTypeCatalog.getEntryPointsForProject(projectPath).byName(entryPoint);
@@ -2078,9 +2117,7 @@ class App
 			return ep;
 
 		auto reason = "Unknown entry point: " ~ entryPoint;
-		clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", reason)).representation));
-		sendBrowserSubmissionRejected(ws, correlationId, -1,
-			BrowserSubmissionRejectionKind.validation, reason);
+		rejectBrowserTaskCreation(ws, correlationId, reason);
 		return null;
 	}
 
@@ -2112,9 +2149,7 @@ class App
 		}
 		if (error.length > 0)
 		{
-			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", error)).representation));
-			sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-				BrowserSubmissionRejectionKind.validation, error);
+			rejectBrowserTaskCreation(ws, json.correlation_id, error);
 			return;
 		}
 
@@ -3008,18 +3043,15 @@ class App
 		auto tid = json.tid;
 		auto td = tid in tasks;
 		if (td is null)
-		{
-			ws.send(Data(toJson(ErrorMessage("error", "Task does not exist", tid)).representation));
-			return;
-		}
+			return finishTaskWrite(ws, json, "Task does not exist");
 
 		const isDraft = td.status == TaskStatus.pending;
 		string title;
 		if (auto error = validateUserTitle(json.title, isDraft, title))
-		{
-			ws.send(Data(toJson(ErrorMessage("error", error, tid)).representation));
-			return;
-		}
+			return finishTaskWrite(ws, json, error);
+
+		if (title == td.title)
+			return finishTaskWrite(ws, json);
 
 		derivedTextJobs.cancelTitleGeneration(tid);
 		if (isDraft && title.length == 0)
@@ -3027,6 +3059,27 @@ class App
 		td.title = title;
 		persistence.setTitle(tid, title);
 		broadcastTitleUpdate(tid, title);
+		finishTaskWrite(ws, json);
+	}
+
+	unittest // Saving the unchanged title leaves an in-flight generation alone.
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto td = fixture.tid in fixture.app.tasks;
+		td.title = "Provisional title";
+		fixture.app.persistence.setTitle(fixture.tid, td.title);
+		auto pending = new Promise!string;
+		td.titleGenHandle = pending;
+		bool cancelled;
+		td.titleGenKill = () { cancelled = true; };
+		auto request = WsMessage(type: "set_task_title", tid: fixture.tid,
+			title: " Provisional title ", correlation_id: "same-title");
+		fixture.socket.sent = null;
+		fixture.app.handleSetTaskTitleMsg(fixture.socket, request);
+		assert(fixture.socket.sent.length == 1);
+		assertTaskWriteResult(fixture.socket.sent[0], request);
+		assert(td.titleGenHandle is pending && !td.titleGenDone && !cancelled);
 	}
 
 	private void handleSuggestionFeedbackMsg(WebSocketAdapter ws, WsMessage json)
@@ -3039,7 +3092,7 @@ class App
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
-			return;
+			return finishTaskWrite(senderWs, json, "Task does not exist");
 		auto td = &tasks[tid];
 		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		auto oldDraft = td.draft;
@@ -3055,6 +3108,7 @@ class App
 			case `"unmount"`: case `"submit-clear"`: case `"controlled-edit"`:
 			case `"controlled-task-created"`: case `"controlled-pagehide"`: case `"controlled-teardown"`:
 			case `"controlled-clear"`: case `"recovery"`: case `"recovery-replay"`:
+			case `"submission-flush"`: case `"restore-started-draft"`:
 				trigger = rawTrigger[1 .. $ - 1];
 				break;
 			default:
@@ -3070,9 +3124,7 @@ class App
 		// not history-subscription-only state.
 		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
 		clientHub.broadcastExcept(senderWs, data);
-		if (json.correlation_id.length > 0)
-			clientHub.sendTo(senderWs, Data(toJson(DraftUpdatedMessage(
-				"draft_updated", tid, oldDraft, draft, json.correlation_id)).representation));
+		finishTaskWrite(senderWs, json);
 	}
 
 	private void handleDeleteTaskMsg(WsMessage json)
@@ -7073,6 +7125,14 @@ unittest
 	], logger.connections.to!string);
 }
 
+version (unittest) private void assertTaskWriteResult(string frame, const WsMessage request, string error = null)
+{
+	auto result = jsonParse!TaskWriteResultMessage(frame);
+	assert(result.type == "task_write_result" && result.tid == request.tid
+		&& result.correlation_id == request.correlation_id);
+	assert(result.error == error, result.error);
+}
+
 unittest
 {
 	auto dbPath = buildPath(tempDir(), "cydo-app-browser-acceptance.sqlite");
@@ -7096,15 +7156,18 @@ unittest
 	assert(draftSender.sent.length == 0);
 	assert(fixture.socket.sent.length == 1);
 	auto firstDraft = jsonParse!DraftUpdatedMessage(fixture.socket.sent[0]);
-	assert(firstDraft.old_draft.length == 0 && firstDraft.new_draft == "first draft");
+	assert(firstDraft.type == "draft_updated" && firstDraft.tid == fixture.tid
+		&& firstDraft.old_draft == "" && firstDraft.new_draft == "first draft");
 	setDraft.content = JSONFragment(toJson("recovered draft"));
 	setDraft.correlation_id = "draft-write";
 	fixture.app.handleSetDraftMsg(draftSender, setDraft);
 	assert(draftSender.sent.length == 1);
-	auto savedDraft = jsonParse!DraftUpdatedMessage(draftSender.sent[0]);
-	assert(savedDraft.correlation_id == "draft-write" && savedDraft.new_draft == "recovered draft");
-	assert(fixture.socket.sent.length == 2
-		&& jsonParse!DraftUpdatedMessage(fixture.socket.sent[1]).correlation_id.length == 0);
+	assertTaskWriteResult(draftSender.sent[0], setDraft);
+	assert(fixture.socket.sent.length == 2);
+	auto recoveryFrame = parseJSON(fixture.socket.sent[1]);
+	assert(recoveryFrame["type"].str == "draft_updated" && recoveryFrame["tid"].integer == fixture.tid
+		&& recoveryFrame["old_draft"].str == "first draft" && recoveryFrame["new_draft"].str == "recovered draft"
+		&& "correlation_id" !in recoveryFrame);
 	fixture.socket.sent = null;
 	fixture.publicationOrder = null;
 	td.status = TaskStatus.waiting;
@@ -7719,13 +7782,20 @@ unittest
 		auto previousTid = latestTid();
 		fixture.socket.sent = null;
 		fixture.app.handleCreateTaskMsg(fixture.socket, message);
-		assert(fixture.socket.sent.length == 2);
-		auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[1]);
-		assert(error.type == "error" && error.message == reason);
-		assert(receipt.type == "cydo/submission_rejected"
-			&& receipt.correlation_id == message.correlation_id
-			&& receipt.kind == "validation" && receipt.reason == reason && receipt.tid == 0);
+		assert(fixture.socket.sent.length == 1);
+		if (message.correlation_id.length == 0)
+		{
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+			assert(error.type == "error" && error.message == reason);
+		}
+		else
+		{
+			auto rejection = parseJSON(fixture.socket.sent[0]);
+			assert(rejection["type"].str == "cydo/submission_rejected"
+				&& rejection["correlation_id"].str == message.correlation_id
+				&& rejection["kind"].str == "validation"
+				&& rejection["reason"].str == reason && "tid" !in rejection);
+		}
 		assert(latestTid() == previousTid);
 	}
 
@@ -7738,6 +7808,8 @@ unittest
 
 	auto invalid = createMessage("invalid submission", "create-invalid-path-nonce");
 	invalid.project_path = buildPath(root, "missing-project");
+	assertCreateValidationRejected(invalid, "Project path must be an existing directory");
+	invalid.correlation_id = "";
 	assertCreateValidationRejected(invalid, "Project path must be an existing directory");
 
 	invalid = createMessage("invalid submission", "create-validation-nonce");
@@ -8210,17 +8282,34 @@ unittest
 		auto beforeCreate = latestTid();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
-		assert(latestTid() == beforeCreate && fixture.socket.sent.length == 2);
-		auto createError = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-		assert(createError.type == "error");
-		assert(createError.message.canFind(field) && createError.message.canFind(gateKey), createError.message);
+		assert(latestTid() == beforeCreate && fixture.socket.sent.length == 1);
+		auto createRejection = parseJSON(fixture.socket.sent[0]);
+		assert(createRejection["type"].str == "cydo/submission_rejected"
+			&& createRejection["correlation_id"].str == draft.correlation_id
+			&& createRejection["kind"].str == "validation");
+		auto reason = createRejection["reason"].str;
+		assert(reason.canFind(field) && reason.canFind(gateKey), reason);
 
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
 		auto tid = latestTid();
-		assert(tid > beforeCreate && rowFor(tid).overrides == toJson(replacement));
+		assert(tid > beforeCreate && jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 
 		*gate = SetInfo!bool(false);
+		foreach (request; [
+			WsMessage(type: "set_entry_point", tid: tid,
+				entry_point: draft.entry_point, correlation_id: "same-entry-point"),
+			WsMessage(type: "set_agent_name", tid: tid,
+				agent_name: draft.agent_name, correlation_id: "same-agent"),
+		])
+		{
+			fixture.socket.sent = null;
+			fixture.app.handleWsMessage(fixture.socket, toJson(request));
+			assert(fixture.socket.sent.length == 1);
+			assertTaskWriteResult(fixture.socket.sent[0], request);
+			assert(fixture.app.tasks[tid].overrides == replacement
+				&& jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
+		}
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
 			tid: tid, content: JSONFragment(toJson("Preview the stored override")))));
@@ -8239,24 +8328,24 @@ unittest
 			assert(preview.system_prompt.outcome == TaskPromptOutcome.rendered);
 			assert(preview.system_prompt.text.canFind("Fixture role"));
 		}
-		assert(rowFor(tid).overrides == toJson(replacement));
+		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 
-		auto settings = WsMessage(type: "set_task_overrides", tid: tid);
+		auto settings = WsMessage(type: "set_task_overrides", correlation_id: "settings-gate-test", tid: tid);
 		fixture.app.handleWsMessage(fixture.socket, toJson(settings));
-		assert(rowFor(tid).overrides == "{}");
+		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == TaskOverrides.init);
 
 		settings.overrides = replacement;
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket, toJson(settings));
 		assert(fixture.socket.sent.length == 1);
-		auto setError = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-		assert(setError.type == "error" && setError.tid == tid);
-		assert(setError.message.canFind(field) && setError.message.canFind(gateKey), setError.message);
-		assert(rowFor(tid).overrides == "{}");
+		auto setError = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+		assert(setError.type == "task_write_result" && setError.tid == tid);
+		assert(setError.error.canFind(field) && setError.error.canFind(gateKey), setError.error);
+		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == TaskOverrides.init);
 
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket, toJson(settings));
-		assert(rowFor(tid).overrides == toJson(replacement));
+		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 		*gate = SetInfo!bool(false);
 	}
 
@@ -8267,9 +8356,15 @@ unittest
 	auto beforeInvalid = latestTid();
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket, toJson(invalidTemplate));
-	assert(latestTid() == beforeInvalid && fixture.socket.sent.length == 2);
-	assert(fixture.socket.sent[0].canFind("prompt_template")
-		&& fixture.socket.sent[0].canFind("unknown_variable"));
+	assert(latestTid() == beforeInvalid && fixture.socket.sent.length == 1);
+	auto rejection = parseJSON(fixture.socket.sent[0]);
+	assert(rejection["type"].str == "cydo/submission_rejected"
+		&& rejection["correlation_id"].str == invalidTemplate.correlation_id
+		&& rejection["kind"].str == "validation" && "tid" !in rejection);
+	auto rejectionReason = rejection["reason"].str;
+	import std.algorithm : startsWith;
+	assert(rejectionReason.startsWith("prompt_template: ") && rejectionReason.canFind("unknown_variable"),
+		rejectionReason);
 
 	auto preset = createMessage("review with a preset", "10000000-0000-4000-8000-000000000204");
 	preset.title = "  Preset title  ";
@@ -8283,7 +8378,7 @@ unittest
 	auto presetTid = latestTid();
 	assert(presetTid > beforeInvalid);
 	assert(rowFor(presetTid).title == "Preset title"
-		&& rowFor(presetTid).overrides == toJson(preset.overrides));
+		&& jsonParse!TaskOverrides(rowFor(presetTid).overrides) == preset.overrides);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == presetSendIndex + 1);
 	auto presetText = extractContentText(fixture.session.contents[presetSendIndex]);
@@ -8295,6 +8390,65 @@ unittest
 	assert(rowFor(presetTid).title == "Preset title"
 		&& fixture.titlePromptReads == titleReadsBeforePreset);
 
+	// Correlated writes finish after publishing their observations.
+	{
+		auto create = createMessage("", "write-result-draft");
+		create.content = JSONFragment.init;
+		fixture.app.handleWsMessage(fixture.socket, toJson(create));
+		auto tid = latestTid();
+		void expectResult(WsMessage request, string prior = null, string error = null)
+		{
+			fixture.socket.sent = null;
+			request.correlation_id = "write-result-test";
+			fixture.app.handleWsMessage(fixture.socket, toJson(request));
+			assert(fixture.socket.sent.length == (prior.length ? 2 : 1));
+			if (prior.length)
+				assert(parseJSON(fixture.socket.sent[0])["type"].str == prior);
+			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, error);
+		}
+		expectResult(WsMessage(type: "set_draft", tid: tid,
+			content: JSONFragment(toJson("description"))));
+		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "Preset"), "title_update");
+		expectResult(WsMessage(type: "set_agent_name", correlation_id: "settings-test", tid: tid, agent_name: "claude"));
+		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: "test"), "task_updated");
+		auto agentUpdate = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+		assert(agentUpdate.task.tid == tid && agentUpdate.task.agent_name == "test");
+		expectResult(WsMessage(type: "set_entry_point", correlation_id: "settings-test", tid: tid, entry_point: "blank"), "task_updated");
+		auto overrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid);
+		overrides.overrides.model_class = "small";
+		expectResult(overrides, "task_updated");
+		expectResult(overrides);
+		foreach (command; ["set_draft", "set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
+			expectResult(WsMessage(type: command, tid: -1), null, "Task does not exist");
+		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "one\ntwo"),
+			null, "Title must be a single line without control characters");
+		expectResult(WsMessage(type: "set_agent_name", correlation_id: "settings-test", tid: tid, agent_name: "unknown"),
+			null, "Unknown agent: unknown");
+		foreach (entry; ["", "unknown"])
+			expectResult(WsMessage(type: "set_entry_point", correlation_id: "settings-test", tid: tid, entry_point: entry),
+				null, "Unknown entry point: " ~ entry);
+		const before = rowFor(tid);
+		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
+		{
+			fixture.socket.sent = null;
+			fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: command, tid: tid)));
+			assert(fixture.socket.sent.length == 1);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message == command ~ " requires correlation_id");
+			assert(rowFor(tid) == before);
+		}
+		fixture.app.tasks[tid].entryPoint = "";
+		fixture.app.tasks[tid].agentName = "";
+		expectResult(WsMessage(type: "set_entry_point", tid: tid, entry_point: ""),
+			null, "Unknown entry point: ");
+		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: ""),
+			null, "Unknown agent: ");
+		fixture.app.tasks[tid].status = TaskStatus.importable;
+		foreach (command; ["set_draft", "set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
+			expectResult(WsMessage(type: command, tid: tid), null, "Import this session before using task commands");
+	}
+
 	// A pending task's preview and first submission share framing and the actual task path.
 	auto draft = createMessage("", "override-draft-nonce");
 	draft.content = JSONFragment.init;
@@ -8303,7 +8457,7 @@ unittest
 	auto taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
 	taskTypes.byName("direct_test").memory = true;
 
-	auto setOverrides = WsMessage(type: "set_task_overrides", tid: draftTid);
+	auto setOverrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: draftTid);
 	foreach (case_; [
 		["{% if task_description %}{{ undeclared_variable }}{% endif %}", "undeclared_variable"],
 		["{% filter missing_block_filter %}text{% endfilter %}", "missing_block_filter"],
@@ -8318,10 +8472,10 @@ unittest
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
 		assert(fixture.socket.sent.length == 1);
-		auto validation = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-		assert(validation.type == "error" && validation.tid == draftTid);
-		assert(validation.message.canFind("prompt_template") && validation.message.canFind(case_[1]));
-		assert(rowFor(draftTid).overrides == "{}");
+		auto validation = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+		assert(validation.type == "task_write_result" && validation.tid == draftTid);
+		assert(validation.error.canFind("prompt_template") && validation.error.canFind(case_[1]));
+		assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == TaskOverrides.init);
 	}
 	setOverrides.overrides.prompt_template.nullify();
 	setOverrides.overrides.system_prompt_template =
@@ -8329,23 +8483,26 @@ unittest
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
 	assert(fixture.socket.sent.length == 1);
-	auto roleError = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-	assert(roleError.type == "error" && roleError.tid == draftTid);
-	assert(roleError.message.canFind("system_prompt_template")
-		&& roleError.message.canFind("hidden_role_function"));
-	assert(rowFor(draftTid).overrides == "{}");
+	auto roleError = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+	assert(roleError.type == "task_write_result" && roleError.tid == draftTid);
+	assert(roleError.error.canFind("system_prompt_template")
+		&& roleError.error.canFind("hidden_role_function"));
+	assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == TaskOverrides.init);
 	setOverrides.overrides.system_prompt_template.nullify();
 	setOverrides.overrides.model_class = "small";
 	fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
-	assert(rowFor(draftTid).overrides == `{"model_class":"small"}`);
+	assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == setOverrides.overrides);
 	setOverrides.overrides.model_class.nullify();
 	setOverrides.overrides.prompt_template = preset.overrides.prompt_template;
 	setOverrides.overrides.system_prompt_template = "Preview role {{ output_file }}";
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket, toJson(setOverrides));
-	assert(fixture.socket.sent.length == 1);
-	assert(fixture.socket.sent[0].canFind(`"overrides":` ~ toJson(setOverrides.overrides)));
-	assert(rowFor(draftTid).overrides == toJson(setOverrides.overrides));
+	assert(fixture.socket.sent.length == 2);
+	auto publishedOverrides = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+	assert(publishedOverrides.type == "task_updated" && publishedOverrides.task.tid == draftTid
+		&& publishedOverrides.task.overrides == setOverrides.overrides);
+	assertTaskWriteResult(fixture.socket.sent[1], setOverrides);
+	assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == setOverrides.overrides);
 
 	auto memoryPath = buildPath(projectPath, ".cydo", "memory", "MEMORY.md");
 	assert(!exists(memoryPath));
@@ -8556,22 +8713,22 @@ unittest
 	draft.correlation_id = "entry-point-draft-nonce";
 	fixture.app.handleWsMessage(fixture.socket, toJson(draft));
 	auto switchTid = latestTid();
-	auto switchOverrides = WsMessage(type: "set_task_overrides", tid: switchTid);
+	auto switchOverrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: switchTid);
 	switchOverrides.overrides.model_class = "small";
 	switchOverrides.overrides.prompt_template = "Old first message {{ task_description }}";
 	switchOverrides.overrides.system_prompt_template = "Old role";
 	fixture.app.handleWsMessage(fixture.socket, toJson(switchOverrides));
-	assert(rowFor(switchTid).overrides == toJson(switchOverrides.overrides));
+	assert(jsonParse!TaskOverrides(rowFor(switchTid).overrides) == switchOverrides.overrides);
 	foreach (entry; ["isolated_alias", "blank"])
 	{
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_entry_point",
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_entry_point", correlation_id: "settings-test",
 			tid: switchTid, entry_point: entry)));
 		if (entry == "blank")
 			switchOverrides.overrides.prompt_template.nullify();
 		auto switchRow = rowFor(switchTid);
-		assert(switchRow.entryPoint == entry && switchRow.overrides == toJson(switchOverrides.overrides));
-		assert(fixture.socket.sent.length == 1);
+		assert(switchRow.entryPoint == entry && jsonParse!TaskOverrides(switchRow.overrides) == switchOverrides.overrides);
+		assert(fixture.socket.sent.length == 2);
 		auto published = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
 		assert(published.task.tid == switchTid && published.task.entry_point == entry);
 		assert(published.task.overrides == switchOverrides.overrides);
@@ -8581,14 +8738,14 @@ unittest
 		draft.correlation_id = "amendment-destination-nonce";
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
 		auto amendmentTid = latestTid();
-		auto amendment = WsMessage(type: "set_task_overrides", tid: amendmentTid);
+		auto amendment = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: amendmentTid);
 		amendment.overrides.prompt_template =
 			`{% macro show() %}{{ later }}{% endmacro %}{% set later = "later binding" %}{{ show() }} {{ default }}`;
 		settingsType.system_prompt_template = "prompts/settings-role.md";
 		scope (exit) settingsType.system_prompt_template = "";
 		amendment.overrides.system_prompt_template = "Amended role: {{ default }}";
 		fixture.app.handleWsMessage(fixture.socket, toJson(amendment));
-		assert(rowFor(amendmentTid).overrides == toJson(amendment.overrides));
+		assert(jsonParse!TaskOverrides(rowFor(amendmentTid).overrides) == amendment.overrides);
 		auto previewRequest = WsMessage(type: "request_task_prompts", tid: amendmentTid,
 			content: JSONFragment(toJson("description after type switch")));
 		TaskPromptsMessage readPreview()
@@ -8604,12 +8761,12 @@ unittest
 		assert(beforeSwitch.system_prompt.text.canFind("Amended role: Fixture role"));
 
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_entry_point",
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_entry_point", correlation_id: "settings-test",
 			tid: amendmentTid, entry_point: "blank")));
 		amendment.overrides.system_prompt_template.nullify();
 		assert(rowFor(amendmentTid).entryPoint == "blank");
-		assert(rowFor(amendmentTid).overrides == toJson(amendment.overrides));
-		assert(fixture.socket.sent.length == 1);
+		assert(jsonParse!TaskOverrides(rowFor(amendmentTid).overrides) == amendment.overrides);
+		assert(fixture.socket.sent.length == 2);
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.overrides == amendment.overrides);
 		auto afterSwitch = readPreview();
 		assert(afterSwitch.first_message.outcome == TaskPromptOutcome.rendered);
@@ -8643,9 +8800,18 @@ unittest
 			fixture.socket.sent = null;
 			fixture.app.handleWsMessage(fixture.socket, toJson(request));
 			assert(fixture.socket.sent.length == 1);
-			auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-			assert(error.type == "error" && error.tid == orphan.tid);
-			assert(error.message.canFind("Unknown configured agent: claude"), error.message);
+			if (request.type == "set_task_overrides")
+			{
+				auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+				assert(result.type == "task_write_result" && result.tid == orphan.tid);
+				assert(result.error.canFind("Unknown configured agent: claude"), result.error);
+			}
+			else
+			{
+				auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+				assert(error.type == "error" && error.tid == orphan.tid);
+				assert(error.message.canFind("Unknown configured agent: claude"), error.message);
+			}
 		}
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_prompts",
@@ -8664,10 +8830,10 @@ unittest
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
 		auto tid = latestTid();
 		assert(rowFor(tid).entryPoint == "isolated" && rowFor(tid).taskType == "direct_test");
-		auto amendment = WsMessage(type: "set_task_overrides", tid: tid);
+		auto amendment = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid);
 		amendment.overrides.prompt_template = "Amendment: {{ default }}";
 		fixture.app.handleWsMessage(fixture.socket, toJson(amendment));
-		assert(rowFor(tid).overrides == toJson(amendment.overrides));
+		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == amendment.overrides);
 
 		enum description = "description after entry-point removal";
 		auto request = WsMessage(type: "request_task_prompts", tid: tid,
@@ -8814,7 +8980,7 @@ unittest
 		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
 		auto task = &fixture.app.tasks[tid];
 		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
-		auto overrideRequest = WsMessage(type: "set_task_overrides", tid: tid,
+		auto overrideRequest = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Override {{ task_description }}")));
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
@@ -8847,7 +9013,7 @@ unittest
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
 		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
 		auto task = &fixture.app.tasks[tid];
-		auto overrideRequest = WsMessage(type: "set_task_overrides", tid: tid,
+		auto overrideRequest = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Image prompt")));
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
@@ -9025,7 +9191,7 @@ unittest
 					app.persistence.setStatus(tid, cast(string) task.status);
 				}
 				app.handleWsMessage(socket, toJson(WsMessage(
-					type: "set_task_overrides", tid: tid, overrides: overrides)));
+					type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
 				assert(task.overrides == overrides);
 				*gate = SetInfo!bool(false);
 				if (launchPath == LaunchPath.resume)
@@ -12375,8 +12541,11 @@ unittest
 			app.handleWsMessage(socket, toJson(message));
 			assert(socket.sent.length == before + 1, command);
 			auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+			const settingWrite = command == "set_entry_point" || command == "set_agent_name"
+				|| command == "set_task_title";
 			assert(error.type == "error" && error.tid == fixture.tid
-				&& error.message == "Import this session before using task commands", command);
+				&& error.message == (settingWrite ? command ~ " requires correlation_id"
+					: "Import this session before using task commands"), command);
 			if (dryRun)
 				assert(error.operation == "undo_preview" && error.correlation_id == "offer-undo");
 			else
@@ -12421,11 +12590,11 @@ unittest
 	auto importedTitle = task.title;
 	assert(importedTitle.length > 0);
 	auto before = socket.sent.length;
-	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title",
+	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "")));
 	assert(socket.sent.length == before + 1);
-	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
-	assert(error.tid == fixture.tid && error.message == "Title cannot be empty after a task has started");
+	auto error = jsonParse!TaskWriteResultMessage(socket.sent[$ - 1]);
+	assert(error.tid == fixture.tid && error.error == "Title cannot be empty after a task has started");
 	assert(task.title == importedTitle);
 	foreach (row; app.persistence.loadTasks())
 		if (row.tid == fixture.tid)
@@ -12660,13 +12829,13 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	task.status = TaskStatus.pending;
 	task.description = "";
 	task.firstSubmissionAccepted = false;
-	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title",
+	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "Preset title")));
 	app.handleUserMessage(socket,
 		testBrowserSubmission(fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014"));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.description == "");
-	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title",
+	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "")));
 	assert(task.title == "" && !task.titleGenDone);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
@@ -13962,7 +14131,7 @@ unittest // The legacy type command carries compatible overrides on a pending ta
 unittest // The entry point command carries compatible overrides on a stopped task.
 {
 	testWebSocketTaskTypeChange(TaskStatus.completed,
-		WsMessage(type: "set_entry_point", entry_point: "agentic"), "agentic");
+		WsMessage(type: "set_entry_point", correlation_id: "settings-test", entry_point: "agentic"), "agentic");
 }
 
 unittest // A deferred first submission uses the override after its type and entry point are removed.

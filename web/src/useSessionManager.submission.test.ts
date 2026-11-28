@@ -28,6 +28,13 @@ import type {
   TaskSnapshotEntry,
 } from "./useSessionManager";
 
+const fieldWriteId = (): unknown => expect.stringMatching(/^draft-write:\d+$/);
+
+function requireWriteId(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Expected a field write ID");
+  return value;
+}
+
 const testState = vi.hoisted(() => {
   const state = {
     uuid: "submission-uuid",
@@ -80,6 +87,9 @@ const testState = vi.hoisted(() => {
       sendMessage: ReturnType<typeof vi.fn>;
       requestTaskTypes: ReturnType<typeof vi.fn>;
       requestHistory: ReturnType<typeof vi.fn>;
+      setTaskTitle: ReturnType<typeof vi.fn>;
+      setTaskOverrides: ReturnType<typeof vi.fn>;
+      requestTaskPrompts: ReturnType<typeof vi.fn>;
       setEntryPoint: ReturnType<typeof vi.fn>;
       setAgentName: ReturnType<typeof vi.fn>;
     } | null,
@@ -215,6 +225,9 @@ vi.mock("./connection", () => {
     });
     readonly createTask = vi.fn();
     readonly deleteTask = vi.fn();
+    readonly setTaskTitle = vi.fn();
+    readonly setTaskOverrides = vi.fn();
+    readonly requestTaskPrompts = vi.fn();
     readonly setEntryPoint = vi.fn();
     readonly setAgentName = vi.fn();
     readonly saveDraft = vi.fn();
@@ -502,6 +515,14 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
       project_path: "/source-project",
       correlation_id: "submission-uuid",
     } satisfies ControlMessage);
+  });
+  const connection = testState.connection!;
+  await act(() => {
+    connection.onControlMessage?.({
+      type: "task_write_result",
+      tid: 71,
+      correlation_id: requireWriteId(connection.saveDraft.mock.lastCall![3]),
+    });
   });
   testState.route.tid = "71";
   const attached = (await renderManager()).draftView;
@@ -1859,6 +1880,7 @@ describe("submission acknowledgement routing", () => {
       95,
       "next local edit",
       "controlled-edit",
+      fieldWriteId(),
     );
   });
 
@@ -2427,8 +2449,8 @@ describe("submission acknowledgement routing", () => {
     });
     await waitFor(() => {
       expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "local A", "controlled-edit"],
-        [92, "local B", "controlled-edit"],
+        [91, "local A", "controlled-edit", fieldWriteId()],
+        [92, "local B", "controlled-edit", fieldWriteId()],
       ]);
     });
     expect(connection.createTask).not.toHaveBeenCalled();
@@ -2708,6 +2730,7 @@ describe("submission acknowledgement routing", () => {
       91,
       "edited before catalog",
       "controlled-edit",
+      fieldWriteId(),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
@@ -2807,7 +2830,6 @@ describe("submission acknowledgement routing", () => {
     ["active", { status: "active" }],
     ["alive", { alive: true }],
     ["processing", { isProcessing: true }],
-    ["blank", { draft: "  " }],
     ["missing entry point", { entry_point: "" }],
     ["wrong project", { project_path: "/other-project" }],
     ["wrong workspace", { workspace: "other" }],
@@ -2824,6 +2846,26 @@ describe("submission acknowledgement routing", () => {
         });
       });
       expect((await renderManager()).draftView).toBeNull();
+      expect(testState.connection!.createTask).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["", "  "])(
+    "opens an empty pending task at its persisted route (draft=%j)",
+    async (draft) => {
+      await bootstrapProject();
+      testState.route.tid = "95";
+      await renderManager();
+      await act(() => {
+        testState.connection!.onControlMessage?.({
+          type: "task_updated",
+          task: { ...persistedSnapshot(95), draft },
+        });
+      });
+      expect((await renderManager()).draftView).toMatchObject({
+        editorId: "task:95",
+        text: draft,
+      });
       expect(testState.connection!.createTask).not.toHaveBeenCalled();
     },
   );
@@ -2961,6 +3003,7 @@ describe("submission acknowledgement routing", () => {
           95,
           "local edit",
           "controlled-edit",
+          fieldWriteId(),
         );
       expect(imageStore.entries.get(view.editorId)).toBe(image);
       expect(image.images).toHaveLength(1);
@@ -3023,11 +3066,12 @@ describe("submission acknowledgement routing", () => {
         96,
         edit,
         "controlled-edit",
+        fieldWriteId(),
       );
     },
   );
 
-  it("merges an unavailable-entry snapshot and keeps a pending save", async () => {
+  it("merges an unavailable-entry snapshot without writing its text back", async () => {
     await bootstrapProject();
     testState.route.tid = "96";
     const connection = testState.connection!;
@@ -3067,11 +3111,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
-      96,
-      "merged server text",
-      "controlled-edit",
-    );
+    expect(connection.saveDraft).not.toHaveBeenCalled();
   });
 
   it("fails fast when a pre-catalog persisted task lacks its snapshot task type", async () => {
@@ -3095,7 +3135,13 @@ describe("submission acknowledgement routing", () => {
       projectDraftTask(
         task,
         93,
-        { entryPoint: "entry", text: "pending edit", agent: "agent" },
+        {
+          entryPoint: "entry",
+          text: "pending edit",
+          agent: "agent",
+          title: "",
+          overrides: {},
+        },
         new Map(),
       ),
     ).toThrow("Draft projection entry point does not match task 93");
@@ -3643,6 +3689,7 @@ describe("submission acknowledgement routing", () => {
         expect(connection.setAgentName).toHaveBeenCalledExactlyOnceWith(
           71,
           "alternate",
+          fieldWriteId(),
         );
       } else {
         expect(connection.setAgentName).not.toHaveBeenCalled();
@@ -3660,8 +3707,28 @@ describe("submission acknowledgement routing", () => {
       expect(connection.setAgentName).toHaveBeenCalledExactlyOnceWith(
         71,
         "alternate",
+        fieldWriteId(),
       );
       expect(connection.setEntryPoint).not.toHaveBeenCalled();
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+      const correlation_id = requireWriteId(
+        connection.setAgentName.mock.lastCall![2],
+      );
+      testState.hidden = false;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: {
+            ...persistedSnapshot(71, selected.text),
+            agent_name: "alternate",
+          },
+        });
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid: 71,
+          correlation_id,
+        });
+      });
       expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
         71,
         [{ type: "text", text: selected.text }],
@@ -4116,6 +4183,7 @@ describe("submission acknowledgement routing", () => {
         61,
         pending.text,
         "controlled-edit",
+        fieldWriteId(),
       );
       await act(() => {
         rejectSubmission("submission-uuid", 61);
@@ -4421,8 +4489,10 @@ describe("submission acknowledgement routing", () => {
         901,
         draft,
         "recovery",
-        rejected!.nonce,
+        expect.any(String),
       );
+      const writeId = connection.saveDraft.mock.lastCall![3] as string;
+      expect(writeId).not.toBe(rejected!.nonce);
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(draft);
       expect(testState.outboxEntries).toEqual([
         pending,
@@ -4430,11 +4500,9 @@ describe("submission acknowledgement routing", () => {
       ]);
       await act(() => {
         connection.onControlMessage?.({
-          type: "draft_updated",
+          type: "task_write_result",
           tid: 901,
-          old_draft: "stored draft",
-          new_draft: draft,
-          correlation_id: rejected!.nonce,
+          correlation_id: writeId,
         });
       });
       expect(testState.outboxEntries).toEqual([pending]);
@@ -4595,10 +4663,18 @@ describe("submission acknowledgement routing", () => {
 
       const task = manager!.getByTid(901)!;
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
-      expect(connection.saveDraft.mock.calls).toEqual([
-        [901, text, "recovery", nonce],
-        [901, text, "recovery-replay", nonce],
-      ]);
+      const [lostId, replayId] = connection.saveDraft.mock.calls.map(
+        ([tid, draft, trigger, id], index) => {
+          expect([tid, draft, trigger]).toEqual([
+            901,
+            text,
+            index === 0 ? "recovery" : "recovery-replay",
+          ]);
+          return id as string;
+        },
+      );
+      expect(connection.saveDraft).toHaveBeenCalledTimes(2);
+      expect(new Set([lostId, replayId, nonce]).size).toBe(3);
 
       const edited = text + " edited";
       await act(() => {
@@ -4610,27 +4686,220 @@ describe("submission acknowledgement routing", () => {
 
       await act(() => {
         connection.onControlMessage?.({
-          type: "draft_updated",
+          type: "task_write_result",
           tid: 901,
-          old_draft: "",
-          new_draft: text,
-          correlation_id: nonce,
+          correlation_id: replayId!,
         });
       });
       expect(testState.outboxEntries).toEqual([replacement]);
 
       await act(() => {
         connection.onControlMessage?.({
-          type: "draft_updated",
+          type: "task_write_result",
           tid: 901,
-          old_draft: text,
-          new_draft: edited,
-          correlation_id: replacement.nonce,
+          correlation_id: connection.saveDraft.mock.lastCall![3] as string,
         });
+        connection.onStatusChange?.("disconnected");
       });
       expect(testState.outboxEntries).toEqual([]);
     },
   );
+
+  it("settles two identical recovery saves using their own write IDs", async () => {
+    const manager = await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const text = "restore this draft";
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: activeSnapshot(tid),
+      });
+      manager.send(manager.getByTid(tid)!.uuid, text);
+      rejectSubmission(testState.outboxEntries[0]!.nonce, tid);
+      manager.saveDraft(tid, text, "recovery-replay");
+    });
+    expect(connection.saveDraft).toHaveBeenCalledTimes(2);
+    const first = connection.saveDraft.mock.calls[0]![3] as string;
+    const second = connection.saveDraft.mock.calls[1]![3] as string;
+    const recoveryNonce = testState.outboxEntries[0]!.nonce;
+    expect(new Set([first, second, recoveryNonce]).size).toBe(3);
+    await act(() => {
+      for (const correlation_id of [first, second]) {
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id,
+        });
+      }
+    });
+    expect(testState.outboxEntries).toEqual([]);
+  });
+
+  it("routes panel title results to the global error or the save callback", async () => {
+    const manager = await renderManager();
+    const connection = testState.connection!;
+    const onResult = vi.fn();
+    const tid = 901;
+    await act(() => {
+      manager.setTaskTitle(tid, "Invalid title", onResult);
+      manager.setTaskTitle(tid, "Second editor title", onResult);
+    });
+    expect(connection.setTaskTitle).toHaveBeenCalledTimes(1);
+    expect((await renderManager()).pendingTitleSaves.has(tid)).toBe(true);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: connection.setTaskTitle.mock.calls[0]![2] as string,
+        error: "Rejected title",
+      });
+    });
+    expect(onResult).toHaveBeenCalledExactlyOnceWith(false);
+    expect((await renderManager()).pendingTitleSaves.has(tid)).toBe(false);
+    expect((await renderManager()).serverError).toEqual({
+      message: "Rejected title",
+      tid,
+    });
+    await act(() => {
+      manager.setTaskTitle(tid, "\ufeffTitle", onResult);
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: connection.setTaskTitle.mock.calls[1]![2] as string,
+      });
+    });
+    expect(onResult.mock.calls).toEqual([[false], [true]]);
+    expect((await renderManager()).pendingTitleSaves.has(tid)).toBe(false);
+  });
+
+  it.each([false, true])(
+    "shows background create validation inline with queued Send=%s",
+    async (queued) => {
+      const correlationId = await prepareCreatingDraft();
+      if (queued) {
+        const draft = (await renderManager()).draftView as DraftViewSnapshot;
+        await act(() => {
+          draft.onSubmit(draft.text, []);
+        });
+      }
+      const reason = "The entry point was removed";
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "cydo/submission_rejected",
+          correlation_id: correlationId,
+          kind: "validation",
+          reason,
+        });
+      });
+      const result = await renderManager();
+      expect(result.draftView).toMatchObject({
+        text: "editing create before acknowledgement",
+        errors: [reason],
+        disabled: false,
+      });
+      expect(result.serverError).toBeNull();
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves global handling of validation after sending the first message", async () => {
+    const view = await prepareEditableDraft();
+    testState.uuid = "first-message-validation";
+    await act(() => {
+      view.onSubmit(view.text, []);
+    });
+    expect(testState.outboxEntries.map(({ nonce }) => nonce)).toEqual([
+      "first-message-validation",
+    ]);
+    const reason = "Task types for this project failed to load";
+    await act(() => {
+      testState.connection!.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        correlation_id: "first-message-validation",
+        tid: 71,
+        kind: "validation",
+        reason,
+      });
+    });
+    expect(manager!.serverError).toEqual({ message: reason, tid: 71 });
+  });
+
+  it("restores a queued Send to the ordinary composer when a peer starts the draft", async () => {
+    const view = await prepareEditableDraft();
+    const connection = testState.connection!;
+    await act(() => {
+      view.onTitleChange("Waiting title");
+      view.onSubmit(view.text, []);
+    });
+    expect((await renderManager()).draftView?.waiting).toBe(true);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...activeSnapshot(71), draft: "" },
+      });
+    });
+    const active = await renderManager();
+    const task = active.getByTid(71)!;
+    expect(active.ordinaryDraftStore.read(task.uuid)).toBe(view.text);
+    expect(active.serverError).toEqual({
+      tid: 71,
+      message:
+        "The task was started from another tab. This message was not sent.",
+    });
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("settles settings refusals inline independent of global keyed errors", async () => {
+    const draft = await prepareEditableDraft();
+    const connection = testState.connection!;
+    await act(() => {
+      draft.onTitleChange("Invalid title");
+    });
+    const writeId = connection.setTaskTitle.mock.calls[0]![2] as string;
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "error",
+        tid: 71,
+        message: "Other task error",
+      });
+    });
+    const beforeReceipt = await renderManager();
+    expect(beforeReceipt.serverError).toEqual({
+      message: "Other task error",
+      tid: 71,
+    });
+    expect(beforeReceipt.draftView).toMatchObject({
+      title: "Invalid title",
+      errors: [],
+    });
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: 71,
+        correlation_id: writeId,
+        error: "Title refused",
+      });
+    });
+    expect((await renderManager()).draftView).toMatchObject({
+      title: "Invalid title",
+      errors: ["Title refused"],
+    });
+  });
+
+  it("rejects a task write receipt with no registered owner", async () => {
+    await renderManager();
+    await act(() => {
+      expect(() => {
+        testState.connection!.onControlMessage?.({
+          type: "task_write_result",
+          tid: 901,
+          correlation_id: "unknown-write",
+        });
+      }).toThrow("Unknown task write result: unknown-write");
+    });
+  });
 
   it("removes outbox entries when deleting an ordinary task", async () => {
     await renderManager();
@@ -4962,7 +5231,7 @@ describe("submission acknowledgement routing", () => {
       903,
       "replay after reset",
       "recovery",
-      "survive-reconnect",
+      expect.any(String),
     );
     const task = manager!.getByTid(903)!;
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(
@@ -5097,20 +5366,29 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(connection.requestHistory).not.toHaveBeenCalled();
     expect(connection.setEntryPoint).toHaveBeenCalledTimes(1);
-    expect(connection.setEntryPoint).toHaveBeenCalledWith(tid, "latest-entry");
+    expect(connection.setEntryPoint).toHaveBeenCalledWith(
+      tid,
+      "latest-entry",
+      fieldWriteId(),
+    );
     expect(connection.setAgentName).toHaveBeenCalledTimes(1);
-    expect(connection.setAgentName).toHaveBeenCalledWith(tid, "latest-agent");
+    expect(connection.setAgentName).toHaveBeenCalledWith(
+      tid,
+      "latest-agent",
+      fieldWriteId(),
+    );
     expect(connection.saveDraft).toHaveBeenCalledTimes(1);
     expect(connection.saveDraft).toHaveBeenCalledWith(
       tid,
       "latest detached text",
       "controlled-task-created",
+      fieldWriteId(),
     );
-    expect(connection.setEntryPoint.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(connection.saveDraft.mock.invocationCallOrder[0]).toBeLessThan(
       connection.setAgentName.mock.invocationCallOrder[0]!,
     );
     expect(connection.setAgentName.mock.invocationCallOrder[0]).toBeLessThan(
-      connection.saveDraft.mock.invocationCallOrder[0]!,
+      connection.setEntryPoint.mock.invocationCallOrder[0]!,
     );
 
     const acknowledged = await renderManager();
@@ -5588,7 +5866,8 @@ describe("submission acknowledgement routing", () => {
     if (!controlled || controlled.kind !== "resolved")
       throw new Error("Expected task_created to own the draft");
     expect(received).toEqual([]);
-    expect(controlled.text).toBe("controlled B");
+    expect(controlled.text).toBe("editing create before acknowledgement");
+    expect(manager!.getByTid(71)?.serverDraft).toBe("controlled B");
   });
   it("settles a pending numeric save on pagehide while detached", async () => {
     const pageEvents = new EventTarget();
@@ -5620,6 +5899,7 @@ describe("submission acknowledgement routing", () => {
         71,
         "detached pagehide edit",
         "controlled-pagehide",
+        fieldWriteId(),
       );
     } finally {
       await act(() => {
@@ -5649,6 +5929,7 @@ describe("submission acknowledgement routing", () => {
       71,
       "pending teardown edit",
       "controlled-teardown",
+      fieldWriteId(),
     );
   });
 
@@ -5731,6 +6012,7 @@ describe("submission acknowledgement routing", () => {
       95,
       "one local edit",
       "controlled-edit",
+      fieldWriteId(),
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
@@ -5806,6 +6088,7 @@ describe("submission acknowledgement routing", () => {
       71,
       "two route changes",
       "controlled-edit",
+      fieldWriteId(),
     );
   });
 
@@ -5842,7 +6125,15 @@ describe("submission acknowledgement routing", () => {
       [{ type: "text", text: "latest submitted text" }],
       expect.any(String),
     );
-    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      96,
+      "latest submitted text",
+      "submission-flush",
+      fieldWriteId(),
+    );
+    expect(connection.saveDraft.mock.invocationCallOrder[0]).toBeLessThan(
+      connection.sendMessage.mock.invocationCallOrder[0]!,
+    );
   });
   it("a pre-save snapshot queued behind a rejecting catalog keeps the controlled text", async () => {
     const snapshot = persistedSnapshot(95, "server draft");
@@ -5869,6 +6160,7 @@ describe("submission acknowledgement routing", () => {
       95,
       "latest local edit",
       "controlled-edit",
+      fieldWriteId(),
     );
   });
 
@@ -5905,6 +6197,7 @@ describe("submission acknowledgement routing", () => {
       95,
       "settled local text",
       "controlled-edit",
+      fieldWriteId(),
     );
   });
 
@@ -5955,6 +6248,7 @@ describe("submission acknowledgement routing", () => {
       95,
       "edit 4",
       "controlled-edit",
+      fieldWriteId(),
     );
   });
 
@@ -5994,13 +6288,13 @@ describe("submission acknowledgement routing", () => {
         });
       }
       expect(connection.saveDraft.mock.calls).toEqual([
-        [95, "first settled edit", "controlled-edit"],
-        [95, "second settled edit", "controlled-edit"],
+        [95, "first settled edit", "controlled-edit", fieldWriteId()],
+        [95, "second settled edit", "controlled-edit", fieldWriteId()],
       ]);
     },
   );
 
-  it("keeps peer CAS on the same editor through several catalog changes", async () => {
+  it("keeps the same editor and retains unsent text through peer changes", async () => {
     const opened = await seedPreCatalogPersistedDraft(
       persistedSnapshot(95, "baseline"),
     );
@@ -6034,7 +6328,7 @@ describe("submission acknowledgement routing", () => {
       current = (await renderManager()).draftView as DraftViewSnapshot;
       expect(current).toMatchObject({
         editorId: opened.editorId,
-        text: accepted,
+        text: local,
         submitReady: true,
       });
     }
@@ -6179,6 +6473,7 @@ describe("submission acknowledgement routing", () => {
         95,
         "settled local text",
         "controlled-edit",
+        fieldWriteId(),
       );
       testState.route.tid = "95";
       const controlled = await renderManager();
@@ -6405,7 +6700,7 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it("drops a queued CAS receipt after release and checks CAS on the reopened key", async () => {
+  it("drops a queued peer update after release and adopts on the pristine reopened key", async () => {
     await bootstrapProject();
     const connection = testState.connection!;
     await act(() =>
@@ -6453,7 +6748,7 @@ describe("submission acknowledgement routing", () => {
       }),
     );
     await flushAnimationFrames();
-    expect(manager!.draftView).toMatchObject({ text: "same" });
+    expect(manager!.draftView).toMatchObject({ text: "bad CAS" });
     await act(() =>
       connection.onControlMessage?.({
         ...receipt,
@@ -6555,8 +6850,8 @@ describe("submission acknowledgement routing", () => {
         window.dispatchEvent(new Event("pagehide"));
       });
       expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "edit 91", "controlled-pagehide"],
-        [92, "edit 92", "controlled-pagehide"],
+        [91, "edit 91", "controlled-pagehide", fieldWriteId()],
+        [92, "edit 92", "controlled-pagehide", fieldWriteId()],
       ]);
       await act(() => {
         vi.runOnlyPendingTimers();

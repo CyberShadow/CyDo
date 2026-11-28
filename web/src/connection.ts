@@ -1,5 +1,10 @@
 import type { RequestHistory, SetDraftRequest } from "./generated/protocol";
-import type { AgnosticEvent, ControlMessage, ContentBlock } from "./protocol";
+import type {
+  AgnosticEvent,
+  ControlMessage,
+  ContentBlock,
+  TaskOverrides,
+} from "./protocol";
 import { dispatchServerFrame } from "./frameDispatch";
 
 // This module holds stateful class instances that can't be hot-replaced.
@@ -22,7 +27,9 @@ export type DraftSaveTrigger =
   | "controlled-teardown"
   | "controlled-clear"
   | "recovery"
-  | "recovery-replay";
+  | "recovery-replay"
+  | "submission-flush"
+  | "restore-started-draft";
 
 export class Connection {
   constructor(private readonly frontendBuildId = "") {}
@@ -241,8 +248,33 @@ export class Connection {
     );
   }
 
-  setTaskTitle(tid: number, title: string) {
-    this.send(JSON.stringify({ type: "set_task_title", tid, title }));
+  setTaskTitle(tid: number, title: string, correlation_id: string) {
+    this.send(
+      JSON.stringify({ type: "set_task_title", tid, title, correlation_id }),
+    );
+  }
+
+  setTaskOverrides(
+    tid: number,
+    overrides: TaskOverrides,
+    correlation_id: string,
+  ) {
+    this.send(
+      JSON.stringify({
+        type: "set_task_overrides",
+        tid,
+        overrides,
+        correlation_id,
+      }),
+    );
+  }
+
+  requestTaskPrompts(tid: number, content: string) {
+    this.send(JSON.stringify({ type: "request_task_prompts", tid, content }));
+  }
+
+  requestTaskSettings(tid: number) {
+    this.send(JSON.stringify({ type: "request_task_settings", tid }));
   }
 
   setTaskType(tid: number, taskType: string) {
@@ -251,15 +283,25 @@ export class Connection {
     );
   }
 
-  setEntryPoint(tid: number, entryPoint: string) {
+  setEntryPoint(tid: number, entryPoint: string, correlation_id: string) {
     this.send(
-      JSON.stringify({ type: "set_entry_point", tid, entry_point: entryPoint }),
+      JSON.stringify({
+        type: "set_entry_point",
+        tid,
+        entry_point: entryPoint,
+        correlation_id,
+      }),
     );
   }
 
-  setAgentName(tid: number, agentName: string) {
+  setAgentName(tid: number, agentName: string, correlation_id: string) {
     this.send(
-      JSON.stringify({ type: "set_agent_name", tid, agent_name: agentName }),
+      JSON.stringify({
+        type: "set_agent_name",
+        tid,
+        agent_name: agentName,
+        correlation_id,
+      }),
     );
   }
 

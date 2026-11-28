@@ -1,6 +1,6 @@
 import { canKillTask, canResumeTask } from "../taskStatus";
 import type { GlobalAttention } from "./Sidebar";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
@@ -15,7 +15,8 @@ interface Props {
   sessionInfo?: SessionInfo | null;
   tid?: number;
   title?: string;
-  onSetTitle?: (title: string) => void;
+  titleSavePending?: boolean;
+  onSetTitle?: (title: string, onResult: (success: boolean) => void) => void;
   agentName?: string;
   agentDisplayName?: string;
   agentDriver?: string;
@@ -62,6 +63,7 @@ export function SystemBanner({
   sessionInfo,
   tid,
   title,
+  titleSavePending = false,
   onSetTitle,
   agentName,
   agentDisplayName,
@@ -96,18 +98,21 @@ export function SystemBanner({
   const [panelOpen, setPanelOpen] = useState(false);
   const panelVisible = isActive && panelOpen;
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  const titleEditReceipt = useRef<{ edited: boolean } | null>(null);
+  const changeTitleDraft = (draft: string | null) => {
+    if (draft === null) titleEditReceipt.current = null;
+    else if (titleEditReceipt.current) titleEditReceipt.current.edited = true;
+    setTitleDraft(draft);
+  };
   const editingTitle = titleDraft !== null;
   const titleInputRef = useRef<HTMLInputElement>(null);
   const titleButtonRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     if (editingTitle) titleInputRef.current?.focus();
   }, [editingTitle]);
-  useEffect(() => {
-    setTitleDraft((draft) => (draft?.trim() === (title ?? "") ? null : draft));
-  }, [title]);
   const closePanel = () => {
     setPanelOpen(false);
-    setTitleDraft(null);
+    changeTitleDraft(null);
   };
   useLayoutEffect(() => {
     if (!isActive) closePanel();
@@ -118,7 +123,7 @@ export function SystemBanner({
     if (!panelVisible) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (editingTitle) setTitleDraft(null);
+      if (editingTitle) changeTitleDraft(null);
       else closePanel();
     };
     const onClick = (event: MouseEvent) => {
@@ -319,9 +324,22 @@ export function SystemBanner({
           panelRef={panelRef}
           title={title ?? ""}
           titleDraft={titleDraft}
-          onTitleDraftChange={setTitleDraft}
+          titleSavePending={titleSavePending}
+          onTitleDraftChange={changeTitleDraft}
           titleInputRef={titleInputRef}
-          onSetTitle={onSetTitle}
+          onSetTitle={
+            onSetTitle &&
+            ((value) => {
+              if (titleSavePending || titleEditReceipt.current) return;
+              const save = { edited: false };
+              titleEditReceipt.current = save;
+              onSetTitle(value, (success) => {
+                if (titleEditReceipt.current !== save) return;
+                titleEditReceipt.current = null;
+                if (success && !save.edited) changeTitleDraft(null);
+              });
+            })
+          }
           agentName={agentName}
           agentDisplayName={agentDisplayName}
           sessionInfo={sessionInfo}

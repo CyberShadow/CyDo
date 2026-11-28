@@ -13,6 +13,7 @@ import type {
   AgentNoticeEvent,
   AgentContextEvent,
   TurnEndReason,
+  TaskOverrides,
   UndoCountUnit,
 } from "./protocol";
 import type { PatchHunk } from "./lib/patches";
@@ -419,6 +420,7 @@ export interface TaskState {
   /** Server-provided draft for initial hydration on page load. */
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;
+  overrides?: TaskOverrides;
   /** Pending AskUserQuestion from the agent, waiting for user response. */
   pendingAskUser?: {
     toolUseId: string;

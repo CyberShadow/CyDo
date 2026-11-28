@@ -45,6 +45,14 @@ struct TaskSettingsMessage
 	TaskOverrides overrides;
 }
 
+struct TaskWriteResultMessage
+{
+	string type = "task_write_result";
+	int tid;
+	string correlation_id;
+	@JSONOptional string error;
+}
+
 enum TaskPromptOutcome { none, rendered, refused, diagnostic }
 
 struct TaskPromptNone

@@ -1,5 +1,7 @@
 import { useOverlayOpen } from "../overlay";
 import type { GlobalAttention } from "./Sidebar";
+import { hasDraftTitle } from "../draftReconciler";
+import { TaskSettingsForm } from "./TaskSettingsForm";
 import { normalizeFilePath } from "../lib/localFileLinks";
 import { isInteractiveTarget } from "../utils";
 import { LocalFileContext } from "./LocalFileContext";
@@ -88,7 +90,12 @@ interface Props {
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
   globalAttention?: GlobalAttention;
-  onSetTaskTitle?: (tid: number, title: string) => void;
+  titleSavePending?: boolean;
+  onSetTaskTitle?: (
+    tid: number,
+    title: string,
+    onResult: (success: boolean) => void,
+  ) => void;
   onSetArchived?: (tid: number, archived: boolean) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
   onSuggestionFeedback?: (tid: number, traceId: string, note: string) => void;
@@ -158,6 +165,7 @@ function SessionViewInner({
   onToggleTheme,
   onToggleSidebar,
   globalAttention,
+  titleSavePending,
   onSetTaskTitle,
   onSetArchived,
   onEditMessage,
@@ -490,10 +498,11 @@ function SessionViewInner({
         onCloseStdin={() => {
           onCloseStdin(task.uuid);
         }}
+        titleSavePending={titleSavePending}
         onSetTitle={
           onSetTaskTitle && !exportMode && canMutateHistory
-            ? (title) => {
-                onSetTaskTitle(tid, title);
+            ? (title, onResult) => {
+                onSetTaskTitle(tid, title, onResult);
               }
             : undefined
         }
@@ -729,12 +738,13 @@ export function DraftSessionView({
   imageStore,
   createdByTid,
 }: DraftSessionViewProps) {
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const insertTextRef = useRef<((text: string) => void) | null>(null);
   const pasteTextRef = useRef<((text: string) => void) | null>(null);
   const entryPointPickerRef = useRef<HTMLDivElement>(null);
   const { focus, overlayOpen, isOverlayOpen } = useSessionAutofocus();
-  const disabled = draftView.disabled;
+  const disabled = draftView.textLocked ?? draftView.disabled;
   const configurationDisabled = disabled || !draftView.metadataReady;
 
   const focusInput = useCallback(() => {
@@ -762,7 +772,13 @@ export function DraftSessionView({
   useLayoutEffect(() => {
     if (disabled) return;
     const handler = (event: KeyboardEvent) => {
-      if (isOverlayOpen() || isInteractiveTarget(event.target)) return;
+      const target = event.target;
+      if (
+        isOverlayOpen() ||
+        isInteractiveTarget(target) ||
+        (target instanceof Element && target.closest(".task-settings"))
+      )
+        return;
       if (
         event.ctrlKey ||
         event.metaKey ||
@@ -801,6 +817,53 @@ export function DraftSessionView({
 
   const agentName = draftView.agent || defaultAgent;
   const agent = agents.find((entry) => entry.name === agentName);
+  const settingsDefaults = entryPoints.find(
+    ({ name }) => name === draftView.entryPoint,
+  )?.settings_defaults?.[agentName];
+  const settings = draftView.kind === "resolved" ? draftView : undefined;
+  const firstError = settings?.errors[0] ?? settingsDefaults?.error;
+  const hasSettingsError = firstError !== undefined;
+  const settingsErrorVersion = settings?.settingsErrorVersion;
+  useEffect(() => {
+    if (firstError !== undefined) setSettingsOpen(true);
+  }, [firstError, settingsErrorVersion]);
+  const requestPrompts = useRef(settings?.requestPrompts);
+  requestPrompts.current = settings?.requestPrompts;
+  const overrides = settings?.overrides;
+  useEffect(() => {
+    if (settingsOpen && settings?.remoteTid != null) requestPrompts.current?.();
+  }, [
+    settingsOpen,
+    settings?.remoteTid,
+    draftView.text,
+    settings?.serverSettings.overrides,
+    settings?.serverSettings.title,
+    settings?.serverSettings.entryPoint,
+    settings?.serverSettings.agent,
+  ]);
+  const title = settings?.title ?? "";
+  const settingsSummary = [
+    "Settings",
+    hasDraftTitle(title) ? "title" : undefined,
+    overrides?.model_class,
+    overrides?.effort,
+    overrides?.read_only == null
+      ? undefined
+      : overrides.read_only
+        ? "read-only"
+        : "writable",
+    overrides?.allow_native_subagents == null ? undefined : "native subagents",
+    overrides?.unsandboxed_command_execution == null
+      ? undefined
+      : `unsandboxed: ${overrides.unsandboxed_command_execution}`,
+    overrides?.isolate_filesystem == null ? undefined : "filesystem",
+    overrides?.isolate_processes == null ? undefined : "processes",
+    overrides?.isolate_environment == null ? undefined : "environment",
+    overrides?.prompt_template == null ? undefined : "first message",
+    overrides?.system_prompt_template == null ? undefined : "system prompt",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const changeText = (text: string) => {
     if (draftView.kind === "resolved") draftView.onTextChange(text);
   };
@@ -812,6 +875,7 @@ export function DraftSessionView({
   };
   const submit = (text: string, images: ImageAttachment[]) => {
     if (draftView.kind === "resolved") {
+      if (hasSettingsError) setSettingsOpen(true);
       requestNotificationPermissionFromGesture();
       draftView.onSubmit(text, images);
     }
@@ -820,7 +884,7 @@ export function DraftSessionView({
   return (
     <>
       <SystemBanner
-        title="New task"
+        title={hasDraftTitle(title) ? title : "New task"}
         agentName={agentName}
         agentDisplayName={agent?.display_name ?? agent?.driver}
         agentDriver={agent?.driver}
@@ -856,6 +920,43 @@ export function DraftSessionView({
             onChange={changeAgent}
             disabled={configurationDisabled}
           />
+          {settings && settingsDefaults && agent && (
+            <details
+              class="task-settings"
+              open={settingsOpen}
+              onToggle={(event) => {
+                setSettingsOpen(event.currentTarget.open);
+              }}
+            >
+              <summary aria-label="Task settings">
+                {settingsSummary}
+                {hasSettingsError && (
+                  <span class="session-failed-label"> · error</span>
+                )}
+              </summary>
+              <TaskSettingsForm
+                mode="draft"
+                alive={false}
+                defaults={settingsDefaults}
+                agent={agent}
+                title={settings.title}
+                overrides={settings.overrides}
+                awaitingDraft={settings.remoteTid === null}
+                prompts={settings.prompts}
+                errors={settings.errors}
+                disabled={configurationDisabled}
+                overridesLocked={settings.settingsLocked}
+                onTitleChange={settings.onTitleChange}
+                onOverridesChange={settings.onOverridesChange}
+              />
+            </details>
+          )}
+          {(!settingsDefaults || !agent) &&
+            settings?.errors.map((error) => (
+              <p key={error} role="alert">
+                {error}
+              </p>
+            ))}
           <InputBox
             heicConversion={heicConversion}
             getHeicConversion={getHeicConversion}
@@ -863,9 +964,13 @@ export function DraftSessionView({
             value={draftView.text}
             onChange={changeText}
             onSubmit={submit}
-            submitDisabled={!draftView.submitReady}
+            submitDisabled={
+              !draftView.submitReady || draftView.waiting === true
+            }
             submitLabel={
-              draftView.lifecycle === "submitting" ? "Submitting…" : undefined
+              draftView.lifecycle === "submitting" || draftView.waiting === true
+                ? "Submitting…"
+                : undefined
             }
             composerResetToken={draftView.composerResetToken}
             imageStore={imageStore}

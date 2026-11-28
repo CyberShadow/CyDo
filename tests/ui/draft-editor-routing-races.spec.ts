@@ -173,11 +173,8 @@ async function waitForPersistedForm(
       const drafts = recorder.controls("set_draft", tid);
       return (
         recorder
-          .controls("set_entry_point", tid)
-          .some((frame) => frame.entry_point === entryPoint) &&
-        recorder
-          .controls("set_agent_name", tid)
-          .some((frame) => frame.agent_name === agent) &&
+          .controls("create_task")
+          .some((frame) => frame.entry_point === entryPoint && frame.agent_name === agent) &&
         drafts.at(-1)?.content === text
       );
     })

@@ -169,6 +169,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         dismissAttention: vi.fn(),
         clearInputDraft: vi.fn(),
         setArchived: vi.fn(),
+        pendingTitleSaves: new Set<number>(),
         setTaskTitle: vi.fn(),
         saveDraft: vi.fn(),
         sendAskUserResponse: vi.fn(),
@@ -379,6 +380,14 @@ function latest<T>(calls: T[]): T {
 function makeDraftView(): DraftViewSnapshot {
   return {
     kind: "resolved",
+    title: "",
+    overrides: {},
+    settingsLocked: false,
+    errors: [],
+    serverSettings: { title: "", overrides: {}, entryPoint: null, agent: null },
+    onTitleChange: vi.fn(),
+    onOverridesChange: vi.fn(),
+    requestPrompts: vi.fn(),
     editorId: "composition:test" as const,
     viewKey: "composition:test",
     workspace: "workspace",
@@ -641,7 +650,7 @@ describe("server command errors", () => {
       await renderTaskWithCommandErrors();
     await act(() => {
       liveManager.manager!.undoPreview(tid, "before:message");
-      liveManager.manager!.setTaskTitle(tid, "");
+      liveManager.manager!.setTaskTitle(tid, "", () => {});
     });
     expect(currentTask()!.undoPending).toMatchObject({
       kind: "requesting",
@@ -795,6 +804,19 @@ describe("server command errors", () => {
     state.activeProject = "project";
     state.draftView = {
       kind: "resolved",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "composition:test" as const,
       viewKey: "composition:test",
       workspace: "workspace",
@@ -854,6 +876,19 @@ describe("server command errors", () => {
     state.activeProject = "project";
     state.draftView = {
       kind: "resolved",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "task:95" as const,
       viewKey: "task:95",
       workspace: "workspace",
@@ -914,6 +949,19 @@ describe("server command errors", () => {
     state.activeProject = "project";
     state.draftView = {
       kind: "resolved",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "composition:test" as const,
       viewKey: "composition:test",
       workspace: "workspace",
@@ -1039,6 +1087,19 @@ describe("server command errors", () => {
     };
     const rootDraft = {
       kind: "resolved",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "composition:test" as const,
       viewKey: "composition:test",
       workspace: "workspace",
@@ -1185,6 +1246,19 @@ describe("server command errors", () => {
     };
     const projectDraft = {
       kind: "resolved" as const,
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "composition:test" as const,
       viewKey: "composition:test",
       workspace: "workspace",
@@ -1326,6 +1400,19 @@ describe("server command errors", () => {
     };
     const cachedDraft = {
       kind: "resolved" as const,
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "composition:test" as const,
       viewKey: "composition:test",
       workspace: "workspace",
@@ -1520,6 +1607,19 @@ describe("server command errors", () => {
     const submitA = vi.fn();
     const draftA = {
       kind: "resolved" as const,
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       editorId: "composition:test" as const,
       viewKey: "composition:test",
       workspace: "workspace",
@@ -1796,6 +1896,19 @@ describe("server command errors", () => {
     };
     const projectDraft = {
       kind: "resolved" as const,
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       workspace: "workspace",
       projectName: "project",
       projectPath: "/project",

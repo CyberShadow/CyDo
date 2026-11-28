@@ -275,6 +275,7 @@ string generateAll() pure
 	out_ ~= generateStruct!TaskOverrides() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";
+	out_ ~= generateStruct!TaskWriteResultMessage() ~ "\n";
 	static foreach (Variant; TaskPromptPreview.Variants)
 		out_ ~= generateStruct!Variant() ~ "\n";
 	out_ ~= "export type TaskPromptPreview = ";

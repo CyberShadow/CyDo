@@ -82,6 +82,9 @@ export function dispatchServerFrame(
   } else if (
     raw.type === "task_created" ||
     raw.type === "task_updated" ||
+    raw.type === "task_prompts" ||
+    raw.type === "task_settings" ||
+    raw.type === "task_write_result" ||
     raw.type === "task_reload" ||
     raw.type === "title_update" ||
     raw.type === "task_history_start" ||

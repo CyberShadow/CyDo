@@ -126,14 +126,17 @@ async function waitForPersistedDraft(
 ) {
   await expect
     .poll(() => {
-      const latestDraft = recorder.controls("set_draft", { tid, since }).at(-1);
+      const latestDraft = recorder.controls("set_draft", { tid }).at(-1);
+      const creates = recorder.controls("create_task", { since });
       const entryPointPersisted =
         metadata.entryPoint === undefined ||
+        creates.some((frame) => frame.entry_point === metadata.entryPoint) ||
         recorder
           .controls("set_entry_point", { tid, since })
           .some((frame) => frame.entry_point === metadata.entryPoint);
       const agentPersisted =
         metadata.agentName === undefined ||
+        creates.some((frame) => frame.agent_name === metadata.agentName) ||
         recorder
           .controls("set_agent_name", { tid, since })
           .some((frame) => frame.agent_name === metadata.agentName);

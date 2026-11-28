@@ -1,4 +1,14 @@
-import type { AgentInfo, EntryPointInfo } from "./protocol";
+import type { DraftSaveTrigger } from "./connection";
+import {
+  observeField,
+  dirty,
+  fieldSync,
+  sendField,
+  settleField,
+  rebaseField,
+  type FieldSync,
+} from "./fieldSync";
+import type { AgentInfo, EntryPointInfo, TaskOverrides } from "./protocol";
 import type { TaskStatus } from "./types";
 
 export type { AgentInfo, EntryPointInfo, ModelChoice } from "./protocol";
@@ -16,6 +26,8 @@ const PERSISTED_SNAPSHOT_FIELDS = [
   "text",
   "entryPoint",
   "agent",
+  "title",
+  "overrides",
   "active",
   "processing",
   "hasMessages",
@@ -33,6 +45,8 @@ export interface FormDefaults {
 
 export interface DraftForm extends FormDefaults {
   text: string;
+  title: string;
+  overrides: TaskOverrides;
 }
 
 export interface ResolvedDraftForm extends DraftForm {
@@ -53,31 +67,24 @@ export interface DraftContent {
   images: readonly ImageAttachment[];
 }
 
+type EditableForm = Omit<DraftForm, "overrides">;
+
 type SubmissionAttempt =
-  | {
-      delivery: "atomic-create";
-      phase: "awaiting-acceptance";
-      correlationId: DraftId;
-    }
-  | {
-      delivery: "send-when-present";
-      phase: "waiting-for-tid";
-      createCorrelationId: DraftId;
-    }
-  | {
-      delivery: "send-when-present";
-      phase: "awaiting-acceptance";
-      messageCorrelationId: string;
-    };
+  | { delivery: "atomic-create"; correlationId: DraftId }
+  | { delivery: "send-when-present"; messageCorrelationId: string };
+
+interface SendIntent extends DraftContent {
+  messageCorrelationId: string;
+}
 
 export type Desired =
   | { kind: "none" }
-  | ({ kind: "editing"; recovered?: true } & DraftForm)
+  | ({ kind: "editing"; recovered?: true; send?: SendIntent } & EditableForm)
   | ({
       kind: "submitting";
       images: readonly ImageAttachment[];
       attempt: SubmissionAttempt;
-    } & DraftForm);
+    } & EditableForm);
 
 export type Remote =
   | { kind: "absent" }
@@ -90,7 +97,29 @@ export interface SaveSchedule {
   formVersion: number;
 }
 
+type DraftSync = { [K in keyof EditableForm]: FieldSync<EditableForm[K]> };
+
+type OverrideEdit = { value: TaskOverrides } & (
+  | { kind: "unsent" | "pending" }
+  | { kind: "rejected"; error: string }
+);
+
+function syncForm(form: EditableForm): DraftSync {
+  return {
+    text: fieldSync(form.text),
+    title: fieldSync(form.title),
+    entryPoint: fieldSync(form.entryPoint),
+    agent: fieldSync(form.agent),
+  };
+}
+
 export interface EditorState {
+  notice: string | null;
+  settingsErrorVersion: number;
+  sync: DraftSync;
+  overrideEdit?: OverrideEdit;
+  overrideWrites: readonly string[];
+  transitionStartAgent?: string | null;
   project: ProjectIdentity;
   defaults: FormDefaults;
   observed: DraftForm;
@@ -116,6 +145,7 @@ interface DraftMetadata {
 }
 
 export interface DraftState {
+  writeSeq: number;
   metadata: DraftMetadata;
   editors: Readonly<Record<EditorId, EditorState>>;
   newTaskByProject: Readonly<Record<ProjectKey, CompositionId>>;
@@ -140,9 +170,10 @@ export interface TaskObservation {
   isProcessing?: boolean;
   hasMessages?: boolean;
   text?: string;
-  oldText?: string;
   entryPoint?: string;
   agent?: string;
+  title?: string;
+  overrides?: TaskOverrides;
 }
 
 export type DraftEffect =
@@ -178,35 +209,29 @@ export type DraftEffect =
       tid: number;
       formVersion: number;
     }
-  | {
-      type: "set-entry-point";
+  | ({
+      type: "write-field";
       editorId: EditorId;
       tid: number;
-      entryPoint: string;
-    }
-  | {
-      type: "set-agent";
-      editorId: EditorId;
-      tid: number;
-      agent: string;
-    }
-  | {
-      type: "set-draft";
-      trigger:
-        | "controlled-edit"
-        | "controlled-task-created"
-        | DraftFlushTrigger;
-      editorId: EditorId;
-      tid: number;
-      text: string;
-      formVersion: number;
-    }
+      id: string;
+    } & (
+      | { field: Exclude<keyof DraftForm, "text" | "overrides">; value: string }
+      | { field: "text"; value: string; trigger: DraftSaveTrigger }
+      | { field: "overrides"; value: TaskOverrides }
+    ))
   | {
       type: "project-draft";
       editorId: EditorId;
       tid: number;
       form: ProjectedDraftForm;
       formVersion: number;
+    }
+  | { type: "show-error"; editorId: EditorId; tid: number; message: string }
+  | {
+      type: "restore-started-draft";
+      editorId: EditorId;
+      tid: number;
+      text: string;
     }
   | { type: "clear-task-draft"; editorId: EditorId; tid: number }
   | { type: "delete-task"; editorId: EditorId; tid: number }
@@ -247,11 +272,21 @@ export type DraftEvent =
       editorId: EditorId;
       entryPoint: string;
     }
+  | {
+      type: "change-title";
+      editorId: EditorId;
+      title: string;
+    }
+  | {
+      type: "change-overrides";
+      editorId: EditorId;
+      overrides: TaskOverrides;
+    }
   | { type: "change-agent"; editorId: EditorId; agent: string }
   | {
       type: "submit";
       editorId: EditorId;
-      messageCorrelationId?: string;
+      messageCorrelationId: string;
       images: readonly ImageAttachment[];
     }
   | { type: "flush"; editorId: EditorId; trigger: DraftFlushTrigger }
@@ -269,13 +304,17 @@ export type DraftEvent =
   | {
       type: "task-created";
       editorId: EditorId;
-      messageCorrelationId?: string;
       correlationId: DraftId;
       tid: number;
       successor?: CompositionId;
     }
   | { type: "submission-accepted"; editorId: EditorId; tid: number }
-  | { type: "submission-rejected"; editorId: EditorId; tid?: number }
+  | {
+      type: "submission-rejected";
+      editorId: EditorId;
+      tid?: number;
+      reason?: string;
+    }
   | { type: "task-deleted"; editorId: EditorId; tid: number }
   | {
       type: "task-observed";
@@ -288,6 +327,7 @@ export type DraftEvent =
       project: ProjectIdentity;
       snapshot: PersistedSnapshot;
     }
+  | { type: "write-result"; editorId: EditorId; id: string; error?: string }
   | { type: "connection-reset" };
 
 export interface DraftResult {
@@ -307,6 +347,7 @@ export function createProjectKey(
 
 export function createDraftState(): DraftState {
   return {
+    writeSeq: 0,
     editors: {},
     newTaskByProject: {},
     metadata: {
@@ -323,11 +364,16 @@ function createEditor(
   project: ProjectIdentity,
   defaults: FormDefaults,
 ): EditorState {
+  const form = { text: "", title: "", overrides: {}, ...defaults };
   return {
+    notice: null,
+    settingsErrorVersion: 0,
     project: { ...project },
     defaults: { ...defaults },
-    observed: { text: "", ...defaults },
-    desired: { kind: "editing", text: "", ...defaults },
+    observed: form,
+    sync: syncForm(form),
+    overrideWrites: [],
+    desired: { kind: "editing", ...formOf(form) },
     remote: { kind: "absent" },
     formVersion: 0,
     createSchedule: null,
@@ -402,6 +448,9 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
       return clearEditor(state, event.editorId, event.successor);
     case "change-entry-point":
       return changeEntryPoint(state, event.editorId, event.entryPoint);
+    case "change-title":
+    case "change-overrides":
+      return changeSettings(state, event);
     case "change-agent":
       return changeAgent(state, event.editorId, event.agent);
     case "submit":
@@ -420,7 +469,6 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
       const current = getEditor(state, event.editorId);
       if (
         current.desired.kind !== "submitting" ||
-        current.desired.attempt.phase !== "awaiting-acceptance" ||
         current.remote.kind !== "present" ||
         current.remote.tid !== event.tid
       ) {
@@ -436,6 +484,8 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
       return taskObserved(state, event);
     case "open-persisted":
       return openPersisted(state, event);
+    case "write-result":
+      return writeResult(state, event);
     case "connection-reset":
       return { state: createDraftState(), effects: [] };
     default:
@@ -447,9 +497,9 @@ export function assertNever(value: never): never {
   throw new Error("Unexpected value: " + JSON.stringify(value));
 }
 
-export function assertResolvedDraftForm<T extends DraftForm>(
+export function assertResolvedDraftForm<T extends EditableForm>(
   form: T,
-): asserts form is T & ResolvedDraftForm {
+): asserts form is T & Pick<ResolvedDraftForm, "entryPoint" | "agent"> {
   if (form.entryPoint === null) {
     throw new Error("Draft create/sync requires a resolved entry point");
   }
@@ -465,7 +515,7 @@ function projectKeyOf(project: ProjectIdentity): ProjectKey {
 export function projectDraftDefaults(
   state: DraftState,
   project: ProjectIdentity,
-): Omit<ResolvedDraftForm, "text"> | null {
+): { entryPoint: string; agent: string } | null {
   const policy = state.metadata.projects.get(projectKeyOf(project));
   const catalog = state.metadata.catalogs.get(project.projectPath);
   if (!policy || !catalog) return null;
@@ -592,7 +642,7 @@ function replaceNewTask(
 function resolveEditorDefaults(
   state: DraftState,
   editorId: EditorId,
-  fallback: Omit<ResolvedDraftForm, "text"> | null,
+  fallback: { entryPoint: string; agent: string } | null,
 ): DraftResult {
   const current = getEditor(state, editorId);
   if (
@@ -633,6 +683,17 @@ function resolveEditorDefaults(
     ...current,
     defaults,
     observed,
+    sync: {
+      ...current.sync,
+      entryPoint:
+        current.defaults.entryPoint === null
+          ? fieldSync(observed.entryPoint)
+          : current.sync.entryPoint,
+      agent:
+        current.defaults.agent === null
+          ? fieldSync(observed.agent)
+          : current.sync.agent,
+    },
     desired: {
       ...current.desired,
       entryPoint:
@@ -656,27 +717,171 @@ function resolveEditorDefaults(
   return reconcileCore(next, editorId);
 }
 
+function hasTypeWrites(sync: DraftSync): boolean {
+  return sync.entryPoint.pending.length > 0 || sync.agent.pending.length > 0;
+}
+
+function transitioning(sync: DraftSync, form: EditableForm): boolean {
+  return (
+    hasTypeWrites(sync) ||
+    dirty(sync.entryPoint, form.entryPoint) ||
+    dirty(sync.agent, form.agent)
+  );
+}
+
+export function editorOverrides(
+  editor: Pick<EditorState, "overrideEdit" | "observed">,
+): TaskOverrides {
+  return editor.overrideEdit?.value ?? editor.observed.overrides;
+}
+
+function overrideError(editor: EditorState): string | null {
+  return editor.overrideEdit?.kind === "rejected"
+    ? editor.overrideEdit.error
+    : null;
+}
+
+export function editorSettingsView(editor: EditorState) {
+  const { desired, sync, notice } = editor;
+  const editing = desired.kind === "editing";
+  const errors =
+    editing && !desired.recovered
+      ? [sync.title.rejected, overrideError(editor), notice].filter(
+          (error): error is string => error !== null,
+        )
+      : [];
+  return {
+    settingsLocked:
+      !editing ||
+      desired.send !== undefined ||
+      (editor.remote.kind !== "absent" && transitioning(sync, desired)),
+    errors,
+    settingsErrorVersion: editor.settingsErrorVersion,
+  };
+}
+
+function syncAbsentPickers(
+  editor: EditorState,
+  desired: EditableForm,
+): DraftSync {
+  const { sync } = editor;
+  if (editor.remote.kind !== "absent") return sync;
+  return {
+    ...sync,
+    entryPoint: fieldSync(desired.entryPoint),
+    agent: fieldSync(desired.agent),
+  };
+}
+
+function changeSettings(
+  state: DraftState,
+  event: Extract<DraftEvent, { type: "change-title" | "change-overrides" }>,
+): DraftResult {
+  const { editorId } = event;
+  const current = getEditor(state, editorId);
+  if (current.desired.kind !== "editing" || current.desired.send)
+    throw new Error("Only an editing draft can change settings");
+  if (
+    event.type === "change-overrides" &&
+    editorSettingsView(current).settingsLocked
+  )
+    throw new Error("Overrides cannot change during a type transition");
+  const desired =
+    event.type === "change-title"
+      ? { ...current.desired, title: event.title }
+      : current.desired;
+  let overrideEdit = current.overrideEdit;
+  if (event.type === "change-overrides") {
+    if (equalOverrides(editorOverrides(current), event.overrides))
+      return { state, effects: [] };
+    overrideEdit =
+      current.overrideWrites.length === 0 &&
+      equalOverrides(current.observed.overrides, event.overrides)
+        ? undefined
+        : { kind: "unsent", value: event.overrides };
+  }
+  const updated = { ...current, desired, overrideEdit, notice: null };
+  updated.overrideEdit = absentOverrideEdit(state, updated, desired.agent);
+  const next = replaceEditor(state, editorId, updated);
+  if (current.remote.kind !== "absent")
+    return afterLocalFormChange(next, editorId);
+  if (!hasDraftContent({ ...desired, overrides: editorOverrides(updated) }))
+    return {
+      state: replaceEditor(next, editorId, {
+        ...updated,
+        createSchedule: null,
+      }),
+      effects: cancelCreateEffect(current, editorId),
+    };
+  const correlationId =
+    current.createSchedule ?? compositionCorrelation(editorId);
+  const created = createTimerDue(
+    replaceEditor(next, editorId, {
+      ...updated,
+      createSchedule: correlationId,
+    }),
+    { type: "create-timer-due", editorId, correlationId },
+  );
+  return {
+    state: created.state,
+    effects: [...cancelCreateEffect(current, editorId), ...created.effects],
+  };
+}
+
+function dropUnsupportedEffort(
+  state: DraftState,
+  overrides: TaskOverrides,
+  agent: string | null,
+): TaskOverrides {
+  if (
+    overrides.effort == null ||
+    state.metadata.agents?.find(({ name }) => name === agent)
+      ?.supports_effort !== false
+  )
+    return overrides;
+  const changed = { ...overrides };
+  delete changed.effort;
+  return changed;
+}
+
+function absentOverrideEdit(
+  state: DraftState,
+  { remote, overrideEdit, observed }: EditorState,
+  agent: string | null,
+): OverrideEdit | undefined {
+  if (remote.kind !== "absent" || overrideEdit?.kind !== "unsent")
+    return overrideEdit;
+  const value = dropUnsupportedEffort(state, overrideEdit.value, agent);
+  if (value === overrideEdit.value) return overrideEdit;
+  return equalOverrides(value, observed.overrides)
+    ? undefined
+    : { kind: "unsent", value };
+}
+
 function editText(
   state: DraftState,
   event: Extract<DraftEvent, { type: "edit-text" }>,
 ): DraftResult {
   const current = getEditor(state, event.editorId);
-  if (event.text.trim().length === 0) {
-    return clearEditor(state, event.editorId, event.successor);
-  }
-  if (current.desired.kind !== "editing") {
+  if (current.desired.kind !== "editing" || current.desired.send) {
     throw new Error("Only an editing draft can change text");
   }
+  if (
+    !hasDraftContent({
+      ...current.desired,
+      text: event.text,
+      overrides: editorOverrides(current),
+    })
+  )
+    return clearEditor(state, event.editorId, event.successor);
   if (current.desired.text === event.text) return { state, effects: [] };
   const next = replaceEditor(state, event.editorId, {
     ...current,
+    notice: null,
     desired: { ...current.desired, text: event.text },
     formVersion: current.formVersion + 1,
   });
-  return afterLocalFormChange(next, event.editorId, {
-    entryPoint: false,
-    agent: false,
-  });
+  return afterLocalFormChange(next, event.editorId);
 }
 
 function clearEditor(
@@ -686,10 +891,16 @@ function clearEditor(
 ): DraftResult {
   const current = getEditor(state, editorId);
   if (current.desired.kind === "none") return { state, effects: [] };
-  if (current.desired.kind !== "editing") {
+  if (current.desired.kind !== "editing" || current.desired.send) {
     throw new Error("A submitting draft cannot be cleared");
   }
-  if (current.remote.kind === "absent" && current.desired.text === "") {
+  if (
+    current.remote.kind === "absent" &&
+    !hasDraftContent({
+      ...current.desired,
+      overrides: editorOverrides(current),
+    })
+  ) {
     return { state, effects: [] };
   }
   if (current.remote.kind === "present")
@@ -732,19 +943,21 @@ function changeEntryPoint(
       };
 
     case "editing": {
+      if (current.desired.send)
+        throw new Error("A submitting draft cannot change entry point");
       if (current.desired.entryPoint === entryPoint) {
         return { state, effects: [] };
       }
+      const desired = { ...current.desired, entryPoint };
       const next = replaceEditor(state, editorId, {
         ...current,
         defaults: { ...current.defaults, entryPoint },
-        desired: { ...current.desired, entryPoint },
+        notice: null,
+        desired,
+        sync: syncAbsentPickers(current, desired),
         formVersion: current.formVersion + 1,
       });
-      return afterLocalFormChange(next, editorId, {
-        entryPoint: true,
-        agent: false,
-      });
+      return afterLocalFormChange(next, editorId);
     }
 
     case "submitting":
@@ -774,17 +987,23 @@ function changeAgent(
       };
 
     case "editing": {
+      if (current.desired.send)
+        throw new Error("A submitting draft cannot change agent");
       if (current.desired.agent === agent) return { state, effects: [] };
+      const desired = {
+        ...current.desired,
+        agent,
+      };
       const next = replaceEditor(state, editorId, {
         ...current,
+        overrideEdit: absentOverrideEdit(state, current, agent),
         defaults: { ...current.defaults, agent },
-        desired: { ...current.desired, agent },
+        notice: null,
+        desired,
+        sync: syncAbsentPickers(current, desired),
         formVersion: current.formVersion + 1,
       });
-      return afterLocalFormChange(next, editorId, {
-        entryPoint: false,
-        agent: true,
-      });
+      return afterLocalFormChange(next, editorId);
     }
 
     case "submitting":
@@ -800,109 +1019,132 @@ function submit(
   event: Extract<DraftEvent, { type: "submit" }>,
 ): DraftResult {
   const current = getEditor(state, event.editorId);
-  if (current.desired.kind !== "editing") {
+  if (current.desired.kind !== "editing" || current.desired.send) {
     throw new Error("Only an editing draft can be submitted");
   }
   if (!editorSubmittable(state, event.editorId))
     throw new Error("Draft metadata does not allow submission");
   const images = [...event.images];
-  if (current.desired.text.trim().length === 0 && images.length === 0) {
+  if (!hasDraftMessage(current.desired.text, images)) {
     throw new Error("Cannot submit an empty draft");
   }
   const editorId = event.editorId;
   const { remote } = current;
   if (remote.kind === "deleting")
     throw new Error("Cannot submit a deleting draft");
-  const attempt: SubmissionAttempt =
-    remote.kind === "absent"
-      ? {
-          delivery: "atomic-create",
-          phase: "awaiting-acceptance",
-          correlationId: compositionCorrelation(editorId),
-        }
-      : remote.kind === "creating"
-        ? {
-            delivery: "send-when-present",
-            phase: "waiting-for-tid",
-            createCorrelationId: remote.correlationId,
-          }
-        : messageAttempt(event.messageCorrelationId);
-  const desired = {
-    ...formOf(current.desired),
-    kind: "submitting" as const,
-    images,
-    attempt,
-  };
+  const blocked = current.sync.title.rejected ?? overrideError(current);
+  if (blocked !== null)
+    return {
+      state,
+      effects:
+        current.desired.recovered && remote.kind === "present"
+          ? [
+              {
+                type: "show-error",
+                editorId,
+                tid: remote.tid,
+                message: blocked,
+              },
+            ]
+          : [],
+    };
+  const form = formOf(current.desired);
   const effects = [
     ...cancelCreateEffect(current, editorId),
     ...cancelSaveEffect(current, editorId),
   ];
   const nextEditor: EditorState = {
     ...current,
-    defaults: defaultsOf(desired),
-    desired,
+    defaults: defaultsOf(form),
     createSchedule: null,
     saveSchedule: null,
   };
-  if (attempt.delivery === "atomic-create") {
-    assertResolvedDraftForm(desired);
-    nextEditor.observed = { ...defaultsOf(desired), text: "" };
-    nextEditor.remote = {
-      kind: "creating",
-      correlationId: attempt.correlationId,
+  if (
+    remote.kind === "absent" &&
+    !dirty(current.sync.title, form.title) &&
+    current.overrideEdit === undefined &&
+    !transitioning(current.sync, form)
+  ) {
+    assertResolvedDraftForm(form);
+    const correlationId = compositionCorrelation(editorId);
+    const desired = {
+      ...form,
+      kind: "submitting" as const,
+      images,
+      attempt: { delivery: "atomic-create" as const, correlationId },
     };
+    nextEditor.observed = {
+      ...defaultsOf(form),
+      text: "",
+      title: "",
+      overrides: {},
+    };
+    nextEditor.remote = { kind: "creating", correlationId };
+    nextEditor.desired = desired;
     effects.push({
       type: "create-task",
       editorId,
-      correlationId: attempt.correlationId,
-      entryPoint: desired.entryPoint,
-      agent: desired.agent,
+      correlationId,
+      entryPoint: form.entryPoint,
+      agent: form.agent,
       content: contentOf(desired),
     });
-  } else if (
-    remote.kind === "present" &&
-    attempt.phase === "awaiting-acceptance"
-  ) {
-    effects.push({
-      type: "send-first-message",
-      editorId,
-      tid: remote.tid,
-      messageCorrelationId: attempt.messageCorrelationId,
-      content: contentOf(desired),
-    });
+  } else {
+    const { messageCorrelationId } = event;
+    nextEditor.desired = {
+      ...current.desired,
+      send: { text: form.text, images, messageCorrelationId },
+    };
   }
-  return { state: replaceEditor(state, editorId, nextEditor), effects };
-}
-
-function messageAttempt(messageCorrelationId: string | undefined) {
-  if (!messageCorrelationId)
-    throw new Error("First message requires a correlation");
-  return {
-    delivery: "send-when-present",
-    phase: "awaiting-acceptance",
-    messageCorrelationId,
-  } as const;
+  if (nextEditor.remote.kind === "absent") {
+    const correlationId = compositionCorrelation(editorId);
+    const created = createTimerDue(
+      replaceEditor(state, editorId, {
+        ...nextEditor,
+        createSchedule: correlationId,
+      }),
+      { type: "create-timer-due", editorId, correlationId },
+    );
+    return { state: created.state, effects: [...effects, ...created.effects] };
+  }
+  const flushed = flushFields(
+    replaceEditor(state, editorId, nextEditor),
+    editorId,
+    "submission-flush",
+  );
+  return { state: flushed.state, effects: [...effects, ...flushed.effects] };
 }
 
 function rejectSubmission(
   state: DraftState,
-  { editorId, tid }: Extract<DraftEvent, { type: "submission-rejected" }>,
+  {
+    editorId,
+    tid,
+    reason,
+  }: Extract<DraftEvent, { type: "submission-rejected" }>,
 ): DraftResult {
   const current = getEditor(state, editorId);
-  const { desired, remote, observed } = current;
-  if (desired.kind !== "submitting")
-    throw new Error("Rejection requires a submitting editor");
-  const editing = { kind: "editing" as const, ...formOf(desired) };
+  const { desired, remote } = current;
   if (remote.kind === "creating" && tid === undefined) {
+    if (desired.kind === "none")
+      return { state: removeEditor(state, editorId), effects: [] };
+    const form = formOf(desired);
+    const absent = { ...current, remote: { kind: "absent" as const } };
     return {
       state: replaceEditor(state, editorId, {
-        ...current,
-        remote: { kind: "absent" },
-        desired: editing,
+        ...absent,
+        sync: syncAbsentPickers(absent, form),
+        overrideEdit: absentOverrideEdit(state, absent, form.agent),
+        notice: reason ?? null,
+        settingsErrorVersion: current.settingsErrorVersion + 1,
+        desired: { kind: "editing", ...form },
       }),
       effects: [],
     };
   }
+  if (desired.kind !== "submitting")
+    throw new Error("Rejection requires a submitting editor");
+  const editing = { kind: "editing" as const, ...formOf(desired) };
   if (remote.kind !== "present" || remote.tid !== tid)
     throw new Error("Rejection does not match a bound submission");
   const editable: EditorState = {
@@ -910,20 +1152,16 @@ function rejectSubmission(
     desired: { ...editing, recovered: true },
   };
   const next = replaceEditor(state, editorId, editable);
-  const changed = {
-    entryPoint: editing.entryPoint !== observed.entryPoint,
-    agent: editing.agent !== observed.agent,
-  };
-  if (changed.entryPoint || changed.agent)
-    return afterLocalFormChange(
-      next,
-      editorId,
-      changed,
-      editing.text !== observed.text,
-    );
-  if (editing.text !== observed.text)
-    return ensureDraftSave(next, editorId, editable, tid);
-  return { state: next, effects: [] };
+  const recovered = afterLocalFormChange(next, editorId);
+  return reason === undefined
+    ? recovered
+    : {
+        ...recovered,
+        effects: [
+          ...recovered.effects,
+          { type: "show-error", editorId, tid: remote.tid, message: reason },
+        ],
+      };
 }
 
 export type DraftFlushTrigger = "controlled-pagehide" | "controlled-teardown";
@@ -935,24 +1173,14 @@ function flush(
   const current = getEditor(state, editorId);
   if (!isPresentEditing(current) || current.saveSchedule === null)
     return { state, effects: [] };
-
-  const next = replaceEditor(state, editorId, {
-    ...current,
-    saveSchedule: null,
-  });
+  const flushed = flushFields(
+    replaceEditor(state, editorId, { ...current, saveSchedule: null }),
+    editorId,
+    trigger,
+  );
   return {
-    state: next,
-    effects: [
-      ...cancelSaveEffect(current, editorId),
-      {
-        type: "set-draft",
-        trigger,
-        editorId,
-        tid: current.remote.tid,
-        text: current.desired.text,
-        formVersion: current.formVersion,
-      },
-    ],
+    state: flushed.state,
+    effects: [...cancelSaveEffect(current, editorId), ...flushed.effects],
   };
 }
 
@@ -968,14 +1196,19 @@ function createTimerDue(
   ) {
     return { state, effects: [] };
   }
-  assertResolvedDraftForm(current.desired);
+  const entryPoint = current.sync.entryPoint.base;
+  const agent = current.sync.agent.base;
+  if (entryPoint === null || agent === null)
+    throw new Error("Draft create requires a resolved entry point and agent");
 
   const next = replaceEditor(state, event.editorId, {
     ...current,
     observed: {
       text: "",
-      entryPoint: current.desired.entryPoint,
-      agent: current.desired.agent,
+      title: "",
+      overrides: {},
+      entryPoint,
+      agent,
     },
     remote: { kind: "creating", correlationId: event.correlationId },
     createSchedule: null,
@@ -987,8 +1220,8 @@ function createTimerDue(
         type: "create-task",
         editorId: event.editorId,
         correlationId: event.correlationId,
-        entryPoint: current.desired.entryPoint,
-        agent: current.desired.agent,
+        entryPoint,
+        agent,
         content: null,
       },
     ],
@@ -1009,23 +1242,11 @@ function saveTimerDue(
     return { state, effects: [] };
   }
 
-  const next = replaceEditor(state, event.editorId, {
-    ...current,
-    saveSchedule: null,
-  });
-  return {
-    state: next,
-    effects: [
-      {
-        type: "set-draft",
-        trigger: "controlled-edit",
-        editorId: event.editorId,
-        tid: event.tid,
-        text: current.desired.text,
-        formVersion: event.formVersion,
-      },
-    ],
-  };
+  return flushFields(
+    replaceEditor(state, event.editorId, { ...current, saveSchedule: null }),
+    event.editorId,
+    "controlled-edit",
+  );
 }
 
 function taskCreated(
@@ -1049,70 +1270,28 @@ function taskCreated(
   const next = replaceEditor(promoted, editorId, {
     ...current,
     remote: { kind: "present", tid, status: "pending" },
+    sync: syncForm(current.observed),
   });
+  if (current.desired.kind === "none") return reconcileCore(next, editorId);
   if (
     current.desired.kind === "submitting" &&
-    current.desired.attempt.phase === "waiting-for-tid"
-  ) {
-    const desired = current.desired;
-    assertResolvedDraftForm(desired);
-    const attempt = messageAttempt(event.messageCorrelationId);
-    const effects: DraftEffect[] = [];
-    if (desired.entryPoint !== current.observed.entryPoint) {
-      effects.push({
-        type: "set-entry-point",
-        editorId,
-        tid,
-        entryPoint: desired.entryPoint,
-      });
-    }
-    if (desired.agent !== current.observed.agent) {
-      effects.push({ type: "set-agent", editorId, tid, agent: desired.agent });
-    }
-    effects.push({
-      type: "send-first-message",
-      editorId,
-      tid,
-      messageCorrelationId: attempt.messageCorrelationId,
-      content: contentOf(desired),
-    });
-    return {
-      state: replaceEditor(next, editorId, {
-        ...getEditor(next, editorId),
-        desired: { ...desired, attempt },
-      }),
-      effects,
-    };
-  }
-  const reconciled = reconcileCore(next, editorId);
-  if (current.desired.kind !== "editing") return reconciled;
-
-  assertResolvedDraftForm(current.desired);
-  return {
-    state: reconciled.state,
-    effects: [
-      ...reconciled.effects,
-      {
-        type: "set-entry-point",
-        editorId,
-        tid,
-        entryPoint: current.desired.entryPoint,
-      },
-      { type: "set-agent", editorId, tid, agent: current.desired.agent },
-      {
-        type: "set-draft",
-        trigger: "controlled-task-created",
-        editorId,
-        tid,
-        text: current.desired.text,
-        formVersion: current.formVersion,
-      },
-      projectEffect(editorId, tid, {
-        desired: current.desired,
-        formVersion: current.formVersion,
-      }),
-    ],
-  };
+    current.desired.attempt.delivery === "atomic-create"
+  )
+    return { state: next, effects: [] };
+  const flushed = flushFields(next, editorId, "controlled-task-created");
+  return current.desired.kind === "editing" &&
+    getEditor(flushed.state, editorId).desired.kind === "editing"
+    ? {
+        state: flushed.state,
+        effects: [
+          ...flushed.effects,
+          projectEffect(editorId, tid, {
+            ...current,
+            desired: current.desired,
+          }),
+        ],
+      }
+    : flushed;
 }
 
 function taskDeleted(
@@ -1155,12 +1334,30 @@ function taskObserved(
       ? { ...current.remote, status: observation.status }
       : current.remote;
 
+  const observed = mergeObservedBaseline(current.observed, observation);
+  const overrideEdit =
+    current.overrideEdit?.kind === "rejected" &&
+    observed.overrides !== current.observed.overrides
+      ? undefined
+      : current.overrideEdit;
+
   if (current.desired.kind === "submitting") {
-    const observed = mergeObservedBaseline(current.observed, observation);
+    const { sync } = mergeObservedForm(
+      current.desired,
+      current.sync,
+      current.observed,
+      observation,
+    );
     return {
       state:
         remote !== current.remote || hasObservedFormFields(observation)
-          ? replaceEditor(state, editorId, { ...current, remote, observed })
+          ? replaceEditor(state, editorId, {
+              ...current,
+              remote,
+              observed,
+              overrideEdit,
+              sync,
+            })
           : state,
       effects: [],
     };
@@ -1169,10 +1366,26 @@ function taskObserved(
     isActiveObservation(observation) &&
     !(current.desired.kind === "editing" && current.desired.recovered)
   ) {
-    return {
-      state: removeEditor(state, editorId),
-      effects: [...cancelSaveEffect(current, editorId)],
-    };
+    const effects = cancelSaveEffect(current, editorId);
+    const send =
+      current.desired.kind === "editing" ? current.desired.send : undefined;
+    if (send) {
+      if (send.text)
+        effects.push({
+          type: "restore-started-draft",
+          editorId,
+          tid: observation.tid,
+          text: send.text,
+        });
+      effects.push({
+        type: "show-error",
+        editorId,
+        tid: observation.tid,
+        message:
+          "The task was started from another tab. This message was not sent.",
+      });
+    }
+    return { state: removeEditor(state, editorId), effects };
   }
 
   if (current.remote.kind !== "present") {
@@ -1190,22 +1403,24 @@ function taskObserved(
           : replaceEditor(state, editorId, { ...current, remote }),
       effects: [
         projectEffect(editorId, observation.tid, {
+          ...current,
           desired: current.desired,
-          formVersion: current.formVersion,
         }),
       ],
     };
   }
 
-  const form = mergeObservedForm(
+  const { form, sync } = mergeObservedForm(
     current.desired,
+    current.sync,
     current.observed,
     observation,
   );
   const changed =
     form.text !== current.desired.text ||
     form.entryPoint !== current.desired.entryPoint ||
-    form.agent !== current.desired.agent;
+    form.agent !== current.desired.agent ||
+    form.title !== current.desired.title;
   const formVersion = changed ? current.formVersion + 1 : current.formVersion;
   const saveSchedule =
     changed && current.saveSchedule !== null
@@ -1214,8 +1429,10 @@ function taskObserved(
   const nextEditor = {
     ...current,
     remote,
+    sync,
     defaults: mergeObservedDefaults(current.defaults, form, observation),
-    observed: mergeObservedBaseline(current.observed, observation),
+    observed,
+    overrideEdit,
     desired: changed ? { ...current.desired, ...form } : current.desired,
     formVersion,
     saveSchedule,
@@ -1233,7 +1450,8 @@ function taskObserved(
       delayMs: DRAFT_SAVE_DELAY_MS,
     });
   }
-  return { state: next, effects };
+  const flushed = flushFields(next, editorId);
+  return { state: flushed.state, effects: [...effects, ...flushed.effects] };
 }
 
 function openPersisted(
@@ -1245,7 +1463,6 @@ function openPersisted(
   }: Extract<DraftEvent, { type: "open-persisted" }>,
 ): DraftResult {
   assertPersistedSnapshot(snapshot);
-  assertNonEmptyPersistedText(snapshot.text);
   if (editorId !== `task:${snapshot.tid}`) {
     throw new Error("Persisted draft editor must match the task ID");
   }
@@ -1253,7 +1470,8 @@ function openPersisted(
   const form = formOf(snapshot);
   const next = insertEditor(state, editorId, {
     ...createEditor(project, defaultsOf(form)),
-    observed: form,
+    observed: { ...form, overrides: snapshot.overrides },
+    sync: syncForm(form),
     desired: { kind: "editing", ...form },
     remote: { kind: "present", tid: snapshot.tid, status: "pending" },
   });
@@ -1264,40 +1482,275 @@ function openPersisted(
   );
 }
 
+const fields = ["text", "title", "agent", "entryPoint"] as const;
+
+function equalOverrides(left: TaskOverrides, right: TaskOverrides): boolean {
+  const keys = Object.keys(left) as (keyof TaskOverrides)[];
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => left[key] === right[key])
+  );
+}
+
+function flushFields(
+  state: DraftState,
+  editorId: EditorId,
+  textTrigger?: DraftSaveTrigger,
+): DraftResult {
+  const current = getEditor(state, editorId);
+  const { desired, remote } = current;
+  if (remote.kind !== "present" || desired.kind !== "editing")
+    return { state, effects: [] };
+  let writeSeq = state.writeSeq;
+  const sync = { ...current.sync };
+  const effects: DraftEffect[] = [];
+  let { overrideEdit, overrideWrites, transitionStartAgent } = current;
+  for (const field of fields) {
+    // Flush source overrides before either picker write.
+    if (field === "agent" && !hasTypeWrites(sync)) {
+      let value =
+        overrideEdit?.kind === "unsent" ? overrideEdit.value : undefined;
+      if (transitionStartAgent !== undefined && !transitioning(sync, desired)) {
+        const settledAgent = current.observed.agent;
+        if (settledAgent !== transitionStartAgent) {
+          const mirror = current.observed.overrides;
+          const cleaned = dropUnsupportedEffort(state, mirror, settledAgent);
+          if (cleaned !== mirror) value = cleaned;
+        }
+        transitionStartAgent = undefined;
+      }
+      if (value !== undefined) {
+        const id = `draft-write:${++writeSeq}`;
+        overrideWrites = [...overrideWrites, id];
+        overrideEdit = { kind: "pending", value };
+        effects.push({
+          type: "write-field",
+          editorId,
+          tid: remote.tid,
+          id,
+          field: "overrides",
+          value,
+        });
+      }
+    }
+    const value = desired[field];
+    if (
+      value === null ||
+      (field === "text" && textTrigger === undefined) ||
+      !dirty(sync[field], value)
+    )
+      continue;
+    if (
+      (field === "agent" || field === "entryPoint") &&
+      transitionStartAgent === undefined
+    )
+      transitionStartAgent = current.observed.agent;
+    const id = `draft-write:${++writeSeq}`;
+    Object.assign(sync, { [field]: sendField(sync[field], id, value) });
+    effects.push({
+      type: "write-field",
+      editorId,
+      tid: remote.tid,
+      id,
+      ...(field === "text" ? { field, trigger: textTrigger! } : { field }),
+      value,
+    });
+  }
+  return maybeSendFirstMessage(
+    {
+      state: replaceEditor({ ...state, writeSeq }, editorId, {
+        ...current,
+        sync,
+        overrideEdit,
+        overrideWrites,
+        transitionStartAgent,
+      }),
+      effects,
+    },
+    editorId,
+  );
+}
+
+function maybeSendFirstMessage(
+  result: DraftResult,
+  editorId: EditorId,
+): DraftResult {
+  const current = getEditor(result.state, editorId);
+  const { desired, remote, sync } = current;
+  if (
+    remote.kind !== "present" ||
+    desired.kind !== "editing" ||
+    !desired.send ||
+    current.overrideEdit !== undefined ||
+    current.overrideWrites.length > 0 ||
+    current.transitionStartAgent !== undefined ||
+    fields.some(
+      (field) =>
+        field !== "text" &&
+        (sync[field].pending.length > 0 ||
+          sync[field].rejected !== null ||
+          dirty(sync[field], desired[field])),
+    )
+  )
+    return result;
+  const { messageCorrelationId, text, images } = desired.send;
+  const submitting = {
+    ...formOf(desired),
+    kind: "submitting" as const,
+    text,
+    images,
+    attempt: { delivery: "send-when-present" as const, messageCorrelationId },
+  };
+  return {
+    state: replaceEditor(result.state, editorId, {
+      ...current,
+      desired: submitting,
+    }),
+    effects: [
+      ...result.effects,
+      {
+        type: "send-first-message",
+        editorId,
+        tid: remote.tid,
+        messageCorrelationId,
+        content: contentOf(submitting),
+      },
+    ],
+  };
+}
+
+function writeResult(
+  state: DraftState,
+  { editorId, id, error }: Extract<DraftEvent, { type: "write-result" }>,
+): DraftResult {
+  const current = state.editors[editorId];
+  if (!current) return { state, effects: [] };
+  const override = current.overrideWrites.includes(id);
+  const field = override
+    ? "overrides"
+    : fields.find((key) => current.sync[key].pending.includes(id));
+  if (!field) throw new Error("Unknown field result: " + id);
+  const sync = { ...current.sync };
+  let next = { ...current, sync };
+  let superseded: boolean;
+  if (field === "overrides") {
+    const [first, ...pending] = current.overrideWrites;
+    if (first !== id) throw new Error("Out-of-order override result: " + id);
+    next.overrideWrites = pending;
+    const edit = current.overrideEdit;
+    superseded = pending.length > 0 || edit?.kind !== "pending";
+    if (pending.length === 0 && edit?.kind === "pending") {
+      next.overrideEdit =
+        error === undefined
+          ? undefined
+          : { kind: "rejected", value: edit.value, error };
+    }
+  } else {
+    const settled = settleField(sync[field], id, error);
+    Object.assign(sync, { [field]: settled.sync });
+    superseded = settled.superseded;
+    if ((field === "agent" || field === "entryPoint") && error === undefined) {
+      if (next.overrideEdit?.kind !== "pending") next.overrideEdit = undefined;
+    }
+  }
+  const effects: DraftEffect[] = [];
+  const { remote } = current;
+  if (remote.kind !== "present")
+    return { state: replaceEditor(state, editorId, next), effects };
+  if (superseded) {
+    if (
+      current.desired.kind === "editing" &&
+      current.overrideEdit !== next.overrideEdit
+    )
+      effects.push(
+        projectEffect(editorId, remote.tid, {
+          ...next,
+          desired: current.desired,
+        }),
+      );
+    return { state: replaceEditor(state, editorId, next), effects };
+  }
+
+  if (field === "text" && error === undefined)
+    next = { ...next, observed: { ...current.observed, text: sync.text.base } };
+
+  let desired = current.desired;
+  const typeField = field === "entryPoint" || field === "agent";
+  if (error !== undefined) {
+    if (field === "text")
+      throw new Error("A controlled draft write failed: " + error);
+    if (desired.kind !== "editing")
+      throw new Error("Settings rejection requires an editing draft");
+    desired = { ...desired, send: undefined };
+    next.settingsErrorVersion++;
+    if (typeField) {
+      const value = current.observed[field];
+      if (!dirty(sync[field], desired[field])) {
+        sync[field] = rebaseField(sync[field], value);
+        desired = { ...desired, [field]: value };
+        next = {
+          ...next,
+          defaults: { ...next.defaults, [field]: value },
+          notice: desired.recovered ? null : error,
+        };
+      }
+    }
+    if (desired.recovered)
+      effects.push({
+        type: "show-error",
+        editorId,
+        tid: remote.tid,
+        message: error,
+      });
+  }
+
+  if (desired.kind === "editing") {
+    if (desired !== current.desired) {
+      const formVersion = current.formVersion + 1;
+      next = { ...next, desired, formVersion };
+      if (
+        current.saveSchedule !== null ||
+        (current.desired.kind === "editing" &&
+          current.desired.send !== undefined &&
+          dirty(sync.text, desired.text))
+      ) {
+        next.saveSchedule = { tid: remote.tid, formVersion };
+        effects.push({
+          type: "ensure-draft-save",
+          editorId,
+          ...next.saveSchedule,
+          delayMs: DRAFT_SAVE_DELAY_MS,
+        });
+      }
+    }
+    if (
+      desired !== current.desired ||
+      !equalOverrides(editorOverrides(current), editorOverrides(next))
+    )
+      effects.push(projectEffect(editorId, remote.tid, { ...next, desired }));
+  }
+  const flushed = flushFields(replaceEditor(state, editorId, next), editorId);
+  return { state: flushed.state, effects: [...effects, ...flushed.effects] };
+}
+
 function afterLocalFormChange(
   state: DraftState,
   editorId: EditorId,
-  changed: { entryPoint: boolean; agent: boolean },
-  saveText = true,
 ): DraftResult {
   const reconciled = reconcileCore(state, editorId);
-  const current = getEditor(reconciled.state, editorId);
+  const flushed = flushFields(reconciled.state, editorId);
+  const current = getEditor(flushed.state, editorId);
   if (!isPresentEditing(current)) return reconciled;
-  const effects: DraftEffect[] = [...reconciled.effects];
-  if (changed.entryPoint || changed.agent) {
-    assertResolvedDraftForm(current.desired);
-    if (changed.entryPoint) {
-      effects.push({
-        type: "set-entry-point",
-        editorId,
-        tid: current.remote.tid,
-        entryPoint: current.desired.entryPoint,
-      });
-    }
-    if (changed.agent) {
-      effects.push({
-        type: "set-agent",
-        editorId,
-        tid: current.remote.tid,
-        agent: current.desired.agent,
-      });
-    }
-  }
-  effects.push(projectEffect(editorId, current.remote.tid, current));
-  if (!saveText) return { state: reconciled.state, effects };
+  const effects = [
+    ...reconciled.effects,
+    ...flushed.effects,
+    projectEffect(editorId, current.remote.tid, current),
+  ];
+  if (!dirty(current.sync.text, current.desired.text))
+    return { state: flushed.state, effects };
 
   const scheduled = ensureDraftSave(
-    reconciled.state,
+    flushed.state,
     editorId,
     current,
     current.remote.tid,
@@ -1324,7 +1777,10 @@ function reconcileCore(state: DraftState, editorId: EditorId): DraftResult {
 
         case "editing": {
           if (
-            current.desired.text.trim() === "" ||
+            !hasDraftContent({
+              ...current.desired,
+              overrides: editorOverrides(current),
+            }) ||
             current.desired.entryPoint === null ||
             current.desired.agent === null ||
             current.createSchedule !== null
@@ -1472,7 +1928,9 @@ function cancelSaveEffect(
 function projectEffect(
   editorId: EditorId,
   tid: number,
-  current: { desired: DraftForm; formVersion: number },
+  current: Pick<EditorState, "observed" | "overrideEdit" | "formVersion"> & {
+    desired: EditableForm;
+  },
 ): DraftEffect {
   const form = formOf(current.desired);
   if (form.entryPoint === null)
@@ -1481,7 +1939,11 @@ function projectEffect(
     type: "project-draft",
     editorId,
     tid,
-    form: { ...form, entryPoint: form.entryPoint },
+    form: {
+      ...form,
+      entryPoint: form.entryPoint,
+      overrides: editorOverrides(current),
+    },
     formVersion: current.formVersion,
   };
 }
@@ -1494,36 +1956,42 @@ function isPresentEditing(editor: EditorState): editor is EditorState & {
 }
 
 function mergeObservedForm(
-  desired: Extract<Desired, { kind: "editing" }>,
+  desired: Exclude<Desired, { kind: "none" }>,
+  sync: DraftSync,
   observed: DraftForm,
   observation: TaskObservation,
-): DraftForm {
-  return {
-    text: hasOwnProperty(observation, "text")
-      ? acceptsObservedValue(
-          desired.text,
-          hasOwnProperty(observation, "oldText")
-            ? observation.oldText!
-            : observed.text,
-          observation.text!,
-        )
-      : desired.text,
-    entryPoint: hasOwnProperty(observation, "entryPoint")
-      ? acceptsObservedValue(
-          desired.entryPoint,
-          observed.entryPoint,
-          observation.entryPoint!,
-        )
-      : desired.entryPoint,
-    agent: hasOwnProperty(observation, "agent")
-      ? acceptsObservedValue(desired.agent, observed.agent, observation.agent!)
-      : desired.agent,
-  };
+): { form: EditableForm; sync: DraftSync } {
+  const form = formOf(desired);
+  const next = { ...sync };
+  for (const field of fields) {
+    const incoming = observation[field];
+    if (!hasOwnProperty(observation, field) || incoming === undefined) continue;
+    if (
+      field === "title" &&
+      sync.title.rejected !== null &&
+      desired.kind === "editing"
+    ) {
+      next.title = fieldSync(incoming);
+      form.title = incoming;
+      continue;
+    }
+    const [updated, value] = observeField(
+      sync[field],
+      desired[field],
+      incoming,
+      observed[field],
+      desired.kind === "submitting" ||
+        (field === "text" && desired.send !== undefined),
+    );
+    Object.assign(next, { [field]: updated });
+    Object.assign(form, { [field]: value });
+  }
+  return { form, sync: next };
 }
 
 function mergeObservedDefaults(
   defaults: FormDefaults,
-  form: DraftForm,
+  form: EditableForm,
   observation: TaskObservation,
 ): FormDefaults {
   return {
@@ -1539,6 +2007,12 @@ function mergeObservedBaseline(
   observation: TaskObservation,
 ): DraftForm {
   return {
+    title: observation.title ?? observed.title,
+    overrides:
+      observation.overrides !== undefined &&
+      !equalOverrides(observation.overrides, observed.overrides)
+        ? observation.overrides
+        : observed.overrides,
     text: hasOwnProperty(observation, "text")
       ? observation.text!
       : observed.text,
@@ -1555,20 +2029,22 @@ function hasObservedFormFields(observation: TaskObservation): boolean {
   return (
     hasOwnProperty(observation, "text") ||
     hasOwnProperty(observation, "entryPoint") ||
-    hasOwnProperty(observation, "agent")
+    hasOwnProperty(observation, "agent") ||
+    observation.title !== undefined ||
+    observation.overrides !== undefined
   );
 }
 
 function assertObservedFormFieldTypes(observation: TaskObservation): void {
   assertObservedFormFieldType(observation, "text");
-  assertObservedFormFieldType(observation, "oldText");
   assertObservedFormFieldType(observation, "entryPoint");
   assertObservedFormFieldType(observation, "agent");
+  assertObservedFormFieldType(observation, "title");
 }
 
 function assertObservedFormFieldType(
   observation: TaskObservation,
-  field: keyof DraftForm | "oldText",
+  field: Exclude<keyof DraftForm, "overrides">,
 ): void {
   if (
     hasOwnProperty(observation, field) &&
@@ -1636,11 +2112,14 @@ function assertPersistedSnapshot(
     throw new Error("Persisted task snapshot must be complete");
   }
 
-  const candidate = snapshot as Partial<PersistedSnapshot>;
+  const candidate = snapshot as Record<string, unknown>;
   assertPersistedSnapshotOwnProperties(candidate);
   assertTaskId(candidate.tid);
   if (
     typeof candidate.text !== "string" ||
+    typeof candidate.title !== "string" ||
+    typeof candidate.overrides !== "object" ||
+    candidate.overrides === null ||
     typeof candidate.entryPoint !== "string" ||
     (candidate.agent !== null && typeof candidate.agent !== "string") ||
     typeof candidate.active !== "boolean" ||
@@ -1650,7 +2129,7 @@ function assertPersistedSnapshot(
     throw new Error("Persisted task snapshot must be complete");
   }
 
-  assertPendingSnapshot(candidate as PersistedSnapshot);
+  assertPendingSnapshot(candidate as unknown as PersistedSnapshot);
 }
 
 function assertPersistedSnapshotOwnProperties(snapshot: object): void {
@@ -1678,10 +2157,30 @@ function assertPendingSnapshot(snapshot: PersistedSnapshot): void {
   }
 }
 
-function assertNonEmptyPersistedText(text: string): void {
-  if (text.trim().length === 0) {
-    throw new Error("A persisted draft must have non-empty text");
-  }
+export function hasDraftTitle(title: string): boolean {
+  return title !== "";
+}
+
+function hasDraftMessage(
+  text: string,
+  images: readonly ImageAttachment[] = [],
+): boolean {
+  return text.trim() !== "" || images.length !== 0;
+}
+
+export function hasDraftContent({
+  text,
+  title,
+  overrides,
+  send,
+}: Pick<DraftForm, "text" | "title" | "overrides"> & {
+  send?: Pick<SendIntent, "images">;
+}): boolean {
+  return (
+    hasDraftMessage(text, send?.images) ||
+    hasDraftTitle(title) ||
+    Object.keys(overrides).length !== 0
+  );
 }
 
 function compositionCorrelation(editorId: EditorId): DraftId {
@@ -1731,9 +2230,10 @@ function defaultsOf(form: FormDefaults): FormDefaults {
   return { entryPoint: form.entryPoint, agent: form.agent };
 }
 
-function formOf(form: DraftForm): DraftForm {
+function formOf(form: EditableForm): EditableForm {
   return {
     text: form.text,
+    title: form.title,
     entryPoint: form.entryPoint,
     agent: form.agent,
   };

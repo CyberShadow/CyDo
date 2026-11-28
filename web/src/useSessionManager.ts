@@ -1,3 +1,4 @@
+import type { TaskOverrides, TaskPromptsMessage } from "./protocol";
 // Custom hook: WebSocket connection, rAF message buffering, task state, and user actions.
 
 // Stateful hook with one-time effects and closure-captured callbacks.
@@ -67,6 +68,9 @@ import {
   createProjectKey,
   editorMetadataReady,
   editorSubmittable,
+  editorSettingsView,
+  editorOverrides,
+  hasDraftTitle,
   type AgentInfo,
   getEditor,
   isActiveObservation,
@@ -157,6 +161,8 @@ interface DraftViewBase {
   metadataReady: boolean;
   submitReady: boolean;
   composerResetToken: number;
+  waiting?: boolean;
+  textLocked?: boolean;
 }
 
 export interface UnresolvedDraftView extends DraftViewBase {
@@ -165,6 +171,19 @@ export interface UnresolvedDraftView extends DraftViewBase {
 
 export interface DraftViewSnapshot extends DraftViewBase {
   kind: "resolved";
+  title: string;
+  overrides: TaskOverrides;
+  settingsLocked: boolean;
+  errors: readonly string[];
+  settingsErrorVersion?: number;
+  prompts?: TaskPromptsMessage;
+  serverSettings: Pick<
+    EditorState["observed"],
+    "title" | "overrides" | "agent" | "entryPoint"
+  >;
+  onTitleChange: (title: string) => void;
+  onOverridesChange: (overrides: TaskOverrides) => void;
+  requestPrompts: () => void;
   editorId: EditorId;
   onTextChange: (text: string) => void;
   onEntryPointChange: (entryPoint: string) => void;
@@ -211,7 +230,12 @@ export interface TaskManager {
   undoDismiss: (tid: number) => void;
   dismissAttention: (tid: number) => void;
   clearInputDraft: (tid: number) => void;
-  setTaskTitle: (tid: number, title: string) => void;
+  pendingTitleSaves: ReadonlySet<number>;
+  setTaskTitle: (
+    tid: number,
+    title: string,
+    onResult: (success: boolean) => void,
+  ) => void;
   setArchived: (tid: number, archived: boolean) => void;
   saveDraft: (tid: number, draft: string, trigger: DraftSaveTrigger) => boolean;
   sendAskUserResponse: (tid: number, content: string) => void;
@@ -302,15 +326,12 @@ function makeDraftViewSnapshot(
   editText: (editorId: EditorId, text: string) => void,
   dispatch: (event: DraftEvent) => void,
   submit: (editorId: EditorId, images: ImageAttachment[]) => void,
+  preview: Pick<DraftViewSnapshot, "prompts" | "requestPrompts">,
 ): DraftViewSnapshot {
   const form =
     editor.desired.kind === "none"
-      ? { text: "", ...editor.defaults }
-      : {
-          text: editor.desired.text,
-          entryPoint: editor.desired.entryPoint,
-          agent: editor.desired.agent,
-        };
+      ? { text: "", title: "", ...editor.defaults }
+      : editor.desired;
   const lifecycle: DraftLifecycle =
     editor.desired.kind === "submitting"
       ? "submitting"
@@ -322,8 +343,28 @@ function makeDraftViewSnapshot(
             ? "deleting"
             : "idle";
   const disabled = composerDisabled || editor.desired.kind !== "editing";
+  const overrides = editorOverrides(editor);
   return {
+    ...preview,
+    ...editorSettingsView(editor),
     kind: "resolved",
+    title: form.title,
+    overrides,
+    serverSettings: editor.observed,
+    onTitleChange: (title) => {
+      dispatch({
+        type: "change-title",
+        editorId,
+        title,
+      });
+    },
+    onOverridesChange: (overrides) => {
+      dispatch({
+        type: "change-overrides",
+        editorId,
+        overrides,
+      });
+    },
     editorId,
     viewKey: editorId,
     workspace: editor.project.workspace,
@@ -333,16 +374,28 @@ function makeDraftViewSnapshot(
       editor.remote.kind === "present" || editor.remote.kind === "deleting"
         ? editor.remote.tid
         : null,
-    text: form.text,
+    text:
+      editor.desired.kind === "editing"
+        ? (editor.desired.send?.text ?? form.text)
+        : form.text,
     entryPoint: form.entryPoint ?? "",
     agent: form.agent ?? "",
     lifecycle,
     disabled,
+    waiting:
+      editor.desired.kind === "editing" && editor.desired.send !== undefined,
+    textLocked:
+      disabled ||
+      (editor.desired.kind === "editing" && editor.desired.send !== undefined),
     metadataReady,
     submitReady,
     composerResetToken,
     onTextChange: (text) => {
-      if (disabled) return;
+      if (
+        disabled ||
+        (editor.desired.kind === "editing" && editor.desired.send)
+      )
+        return;
       editText(editorId, text);
     },
     onEntryPointChange: (entryPoint) => {
@@ -384,6 +437,7 @@ export function taskObservationFromEntry(
   )
     observation.agent = entry.agent_name;
   if (entry.status !== undefined) observation.status = entry.status;
+  if (entry.overrides !== undefined) observation.overrides = entry.overrides;
   observation.alive = entry.alive;
   observation.isProcessing = entry.isProcessing;
   observation.hasMessages = hasKnownMessages;
@@ -416,7 +470,9 @@ export function projectDraftTask(
     }
     taskType = task.taskType;
   }
-  const title = projectedTitle(form.text);
+  const title = hasDraftTitle(form.title)
+    ? form.title
+    : projectedTitle(form.text);
   const agentName = form.agent ?? task.agentName;
   if (
     title === task.title &&
@@ -951,7 +1007,7 @@ export function useTaskManager(
           const { attempt } = desired;
           if (attempt.delivery === "atomic-create") {
             correlationToEditorRef.current.set(attempt.correlationId, editorId);
-          } else if (attempt.phase === "awaiting-acceptance") {
+          } else {
             submissionCorrelationToEditorRef.current.set(
               attempt.messageCorrelationId,
               editorId,
@@ -1130,6 +1186,21 @@ export function useTaskManager(
     [sendMessageAttempt, commitTask],
   );
 
+  const [pendingTitleSaves, setPendingTitleSaves] = useState<
+    ReadonlySet<number>
+  >(() => new Set());
+  const writeOwnersRef = useRef(
+    new Map<
+      string,
+      | { kind: "recovered-draft"; tid: number; recoveryNonce: string }
+      | { kind: "draft"; editorId: EditorId; tid: number }
+      | {
+          kind: "panel-title";
+          tid: number;
+          onResult: (success: boolean) => void;
+        }
+    >(),
+  );
   const saveDraft = useCallback(
     (tid: number, draft: string, trigger: DraftSaveTrigger) => {
       const recovery = outbox
@@ -1146,7 +1217,13 @@ export function useTaskManager(
                 recoveredDraft: draft,
               };
         if (entry !== recovery) outbox.add(entry);
-        sent = connRef.current?.saveDraft(tid, draft, trigger, entry.nonce);
+        const id = crypto.randomUUID();
+        writeOwnersRef.current.set(id, {
+          kind: "recovered-draft",
+          tid,
+          recoveryNonce: entry.nonce,
+        });
+        sent = connRef.current?.saveDraft(tid, draft, trigger, id);
       } else {
         sent = connRef.current?.saveDraft(tid, draft, trigger);
       }
@@ -1167,6 +1244,11 @@ export function useTaskManager(
     },
     [commitTask],
   );
+
+  const showServerError = useCallback((message: string, tid?: number) => {
+    console.error("Server error:", message, "tid:", tid);
+    setServerError({ message, tid });
+  }, []);
 
   const executeDraftEffects = useCallback(
     (effects: readonly DraftEffect[]) => {
@@ -1279,21 +1361,46 @@ export function useTaskManager(
             break;
           }
 
-          case "set-entry-point":
-            connRef.current?.setEntryPoint(effect.tid, effect.entryPoint);
+          case "write-field": {
+            const { tid, field, value, id, editorId } = effect;
+            writeOwnersRef.current.set(id, { kind: "draft", editorId, tid });
+            const conn = connRef.current;
+            switch (field) {
+              case "entryPoint":
+                conn?.setEntryPoint(tid, value, id);
+                break;
+              case "agent":
+                conn?.setAgentName(tid, value, id);
+                break;
+              case "text":
+                conn?.saveDraft(tid, value, effect.trigger, id);
+                break;
+              case "title":
+                conn?.setTaskTitle(tid, value, id);
+                break;
+              case "overrides":
+                conn?.setTaskOverrides(tid, value, id);
+                break;
+            }
             break;
-
-          case "set-agent":
-            connRef.current?.setAgentName(effect.tid, effect.agent);
-            break;
-
-          case "set-draft":
-            connRef.current?.saveDraft(effect.tid, effect.text, effect.trigger);
+          }
+          case "show-error":
+            showServerError(effect.message, effect.tid);
             break;
 
           case "clear-task-draft":
             saveDraft(effect.tid, "", "controlled-clear");
             break;
+
+          case "restore-started-draft": {
+            const task = findByTid(effect.tid);
+            if (task) {
+              ordinaryDraftStore.ensure(task.uuid, task.serverDraft ?? "");
+              ordinaryDraftStore.write(task.uuid, effect.text);
+              saveDraft(effect.tid, effect.text, "restore-started-draft");
+            }
+            break;
+          }
 
           case "project-draft":
             projectDraft(effect.tid, effect.form);
@@ -1329,6 +1436,7 @@ export function useTaskManager(
       projectDraft,
       requestTaskHistory,
       saveDraft,
+      showServerError,
       sendMessageAttempt,
       unpublishTask,
     ],
@@ -1352,7 +1460,9 @@ export function useTaskManager(
       const submitting = desired.kind === "submitting";
       const title = submitting
         ? undefined
-        : desired.text.trim().split("\n")[0]?.slice(0, 100) || undefined;
+        : hasDraftTitle(desired.title)
+          ? desired.title
+          : projectedTitle(desired.text);
       const base = makeTaskState(
         tid,
         false,
@@ -1496,7 +1606,7 @@ export function useTaskManager(
         ? applyDraftEvent({
             type: "task-observed",
             editorId: ownerAtDrain.editorId,
-            observation: { tid, text: new_draft, oldText: old_draft },
+            observation: { tid, text: new_draft },
           })
         : null;
       const task = findByTid(tid);
@@ -1552,23 +1662,22 @@ export function useTaskManager(
     [applyDraftEvent, bindTaskUuid, releaseTombstonedActivity],
   );
 
-  const showServerError = useCallback((message: string, tid?: number) => {
-    console.error("Server error:", message, "tid:", tid);
-    setServerError({ message, tid });
-  }, []);
-
   const recoverSubmission = useCallback(
-    (editorId: EditorId, tid?: number) => {
+    (editorId: EditorId, tid?: number, reason?: string) => {
       const { desired, remote } = getEditor(draftStateRef.current, editorId);
-      if (desired.kind !== "submitting") return false;
+      if (desired.kind !== "submitting") {
+        if (remote.kind === "creating" && tid === undefined)
+          executeDraftEffects(
+            applyDraftEvent({ type: "submission-rejected", editorId, reason })
+              .effects,
+          );
+        return;
+      }
       const boundTid = remote.kind === "present" ? remote.tid : undefined;
       if (tid !== boundTid)
         throw new Error("Submission rejection has the wrong task ID");
       const { attempt } = desired;
-      if (
-        attempt.delivery === "send-when-present" &&
-        attempt.phase === "awaiting-acceptance"
-      ) {
+      if (attempt.delivery === "send-when-present") {
         outbox.remove(attempt.messageCorrelationId);
       }
       executeDraftEffects(
@@ -1576,12 +1685,16 @@ export function useTaskManager(
           type: "submission-rejected",
           editorId,
           tid,
+          reason,
         }).effects,
       );
-      return desired;
     },
     [applyDraftEvent, executeDraftEffects],
   );
+
+  const [draftPrompts, setDraftPrompts] = useState<
+    Record<number, TaskPromptsMessage>
+  >({});
 
   const handleControlMessage = useCallback(
     (msg: Exclude<ControlMessage, DraftUpdatedMessage>) => {
@@ -1593,12 +1706,45 @@ export function useTaskManager(
             : undefined;
       if (
         controlledTid !== undefined &&
+        msg.type !== "task_write_result" &&
         msg.type !== "task_deleted" &&
         msg.type !== "task_updated" &&
         tombstoneTidToEditorRef.current.has(controlledTid)
       )
         return;
       switch (msg.type) {
+        case "task_write_result": {
+          const owner = writeOwnersRef.current.get(msg.correlation_id);
+          if (!owner || owner.tid !== msg.tid)
+            throw new Error(`Unknown task write result: ${msg.correlation_id}`);
+          writeOwnersRef.current.delete(msg.correlation_id);
+          switch (owner.kind) {
+            case "recovered-draft":
+              outbox.acknowledgeDraft(msg.tid, owner.recoveryNonce);
+              break;
+            case "draft":
+              if (draftStateRef.current.editors[owner.editorId])
+                executeDraftEffects(
+                  applyDraftEvent({
+                    type: "write-result",
+                    editorId: owner.editorId,
+                    id: msg.correlation_id,
+                    error: msg.error,
+                  }).effects,
+                );
+              break;
+            case "panel-title":
+              setPendingTitleSaves((pending) => {
+                const next = new Set(pending);
+                next.delete(owner.tid);
+                return next;
+              });
+              owner.onResult(msg.error === undefined);
+              if (msg.error !== undefined) showServerError(msg.error, msg.tid);
+              break;
+          }
+          break;
+        }
         case "workspaces_list": {
           rememberRouteProject();
           workspacesRef.current = msg.workspaces;
@@ -1694,11 +1840,6 @@ export function useTaskManager(
               editorId,
               correlationId,
               tid,
-              messageCorrelationId:
-                desired.kind === "submitting" &&
-                desired.attempt.phase === "waiting-for-tid"
-                  ? crypto.randomUUID()
-                  : undefined,
               successor:
                 desired.kind === "none" ? undefined : mintCompositionId(),
             });
@@ -1810,13 +1951,8 @@ export function useTaskManager(
                 editorId: owner.editorId,
                 tid,
               });
-            } else if (
-              status === "failed" &&
-              previousStatus !== "failed" &&
-              recoverSubmission(owner.editorId, tid) &&
-              error
-            ) {
-              showServerError(error, tid);
+            } else if (status === "failed" && previousStatus !== "failed") {
+              recoverSubmission(owner.editorId, tid, error);
             }
           }
           break;
@@ -1833,23 +1969,22 @@ export function useTaskManager(
             submissionCorrelationToEditorRef.current.get(correlation_id) ??
             correlationToEditorRef.current.get(correlation_id);
           if (editorId) {
-            const recovered = recoverSubmission(editorId, tid);
-            if (
-              recovered &&
-              kind !== "validation" &&
-              kind !== "native_undo_refused"
-            ) {
-              showServerError(
-                kind === "attachment_rejected"
-                  ? attachmentError(
-                      attachment === undefined
-                        ? undefined
-                        : recovered.images[attachment]?.name,
-                    )
-                  : reason,
-                tid,
-              );
-            }
+            const { desired } = getEditor(draftStateRef.current, editorId);
+            const images =
+              desired.kind === "submitting" ? desired.images : undefined;
+            const display =
+              kind === "attachment_rejected"
+                ? attachmentError(
+                    attachment === undefined
+                      ? undefined
+                      : images?.[attachment]?.name,
+                  )
+                : reason;
+            recoverSubmission(
+              editorId,
+              tid,
+              kind === "native_undo_refused" ? undefined : display,
+            );
             break;
           }
           if (tid === undefined) break;
@@ -1981,12 +2116,24 @@ export function useTaskManager(
           commitTask(t0.uuid, t, "if-present");
           break;
         }
+        case "task_prompts":
+          setDraftPrompts((previous) => ({ ...previous, [msg.tid]: msg }));
+          break;
         case "title_update": {
-          const { tid } = msg;
+          const { tid, title } = msg;
           const t = findByTid(tid);
           if (!t) break;
           const updated = applyTaskControl(t, msg);
           commitTask(t.uuid, updated, "if-present");
+          const owner = controlledOwnerByTidRef.current.get(tid);
+          if (owner)
+            executeDraftEffects(
+              applyDraftEvent({
+                type: "task-observed",
+                editorId: owner.editorId,
+                observation: { tid, title },
+              }).effects,
+            );
           break;
         }
         case "suggestions_update": {
@@ -2407,6 +2554,8 @@ export function useTaskManager(
         cancelPendingFlush();
         buffer = [];
         pendingHistoryBoundaries.clear();
+        writeOwnersRef.current.clear();
+        setPendingTitleSaves(new Set());
         setWorkspacesReceived(false);
         clearTasks();
         tidToUuid.clear();
@@ -2427,6 +2576,7 @@ export function useTaskManager(
         setWorkspaces([]);
         setEntryPoints([]);
         setTypeInfo([]);
+        setDraftPrompts({});
         setProjectTypeInfo(new Map());
         setTasksListEpoch(null);
         setAgentUsage({});
@@ -2469,10 +2619,6 @@ export function useTaskManager(
     };
     conn.onControlMessage = (msg) => {
       if (msg.type === "draft_updated") {
-        if (msg.correlation_id) {
-          outbox.acknowledgeDraft(msg.tid, msg.correlation_id);
-          return;
-        }
         const owner = controlledOwnerByTidRef.current.get(msg.tid);
         enqueue({
           kind: "draftUpdated",
@@ -2485,7 +2631,8 @@ export function useTaskManager(
       }
       enqueue(
         { kind: "control", msg },
-        msg.type === "cydo/submission_rejected" ||
+        msg.type === "task_write_result" ||
+          msg.type === "cydo/submission_rejected" ||
           ((msg.type === "task_deleted" || msg.type === "task_reload") &&
             outbox.byTid(msg.tid).length > 0),
       );
@@ -2669,13 +2816,14 @@ export function useTaskManager(
         task.messages.length !== 0 ||
         task.isProcessing ||
         task.alive ||
-        !task.entryPoint ||
-        !task.serverDraft?.trim()
+        !task.entryPoint
       )
         return null;
       return {
         tid,
-        text: task.serverDraft,
+        text: task.serverDraft ?? "",
+        title: task.title ?? "",
+        overrides: task.overrides ?? {},
         entryPoint: task.entryPoint,
         agent: task.agentName ?? null,
         active: task.alive,
@@ -2782,13 +2930,11 @@ export function useTaskManager(
 
   const submitDraft = useCallback(
     (editorId: EditorId, images: ImageAttachment[]) => {
-      const editor = getEditor(draftStateRef.current, editorId);
       dispatchDraftIntent({
         type: "submit",
         editorId,
         images,
-        messageCorrelationId:
-          editor.remote.kind === "present" ? crypto.randomUUID() : undefined,
+        messageCorrelationId: crypto.randomUUID(),
       });
     },
     [dispatchDraftIntent],
@@ -2963,9 +3109,18 @@ export function useTaskManager(
     connRef.current?.promoteTask(tid, readBrowserRoute().workspace ?? "");
   }, []);
 
-  const setTaskTitle = useCallback((tid: number, title: string) => {
-    connRef.current?.setTaskTitle(tid, title);
-  }, []);
+  const setTaskTitle = useCallback(
+    (tid: number, title: string, onResult: (success: boolean) => void) => {
+      for (const owner of writeOwnersRef.current.values()) {
+        if (owner.kind === "panel-title" && owner.tid === tid) return;
+      }
+      const id = crypto.randomUUID();
+      writeOwnersRef.current.set(id, { kind: "panel-title", tid, onResult });
+      setPendingTitleSaves((pending) => new Set(pending).add(tid));
+      connRef.current?.setTaskTitle(tid, title, id);
+    },
+    [],
+  );
 
   const setArchived = useCallback((tid: number, archived: boolean) => {
     connRef.current?.setArchived(tid, archived);
@@ -3101,11 +3256,28 @@ export function useTaskManager(
       editDraftText,
       dispatchDraftIntent,
       submitDraft,
+      {
+        prompts:
+          editor.remote.kind === "present"
+            ? draftPrompts[editor.remote.tid]
+            : undefined,
+        requestPrompts: () => {
+          if (
+            editor.remote.kind === "present" &&
+            editor.desired.kind !== "none"
+          )
+            connRef.current?.requestTaskPrompts(
+              editor.remote.tid,
+              editor.desired.text,
+            );
+        },
+      },
     );
   }, [
     activeTaskId,
     connected,
     dispatchDraftIntent,
+    draftPrompts,
     draftRevision,
     editDraftText,
     openPersistedEvent,
@@ -3258,6 +3430,7 @@ export function useTaskManager(
     undoDismiss,
     dismissAttention,
     clearInputDraft,
+    pendingTitleSaves,
     setTaskTitle,
     setArchived,
     saveDraft,

@@ -207,11 +207,12 @@ test("top-level task creation rejects missing entry point", async ({
   const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);
   await waitForOpen(ws);
 
-  const errorPromise = waitForMessage(
+  const correlationId = randomUUID();
+  const rejectionPromise = waitForMessage(
     ws,
     (data) =>
-      data.type === "error" &&
-      data.message === "Top-level task creation requires an entry point",
+      data.type === "cydo/submission_rejected" &&
+      data.correlation_id === correlationId,
     540_000,
   );
 
@@ -220,10 +221,13 @@ test("top-level task creation rejects missing entry point", async ({
       type: "create_task",
       workspace: "local",
       project_path: "/tmp/cydo-test-workspace",
-      correlation_id: "missing-entry-point",
+      correlation_id: correlationId,
     }),
   );
 
-  await errorPromise;
+  const rejection = await rejectionPromise;
+  expect(rejection.reason).toBe(
+    "Top-level task creation requires an entry point",
+  );
   ws.close();
 });

@@ -70,6 +70,7 @@ function AppContent() {
     dismissAttention,
     clearInputDraft,
     ordinaryDraftStore,
+    pendingTitleSaves,
     setTaskTitle,
     setArchived,
     saveDraft,
@@ -657,6 +658,7 @@ function AppContent() {
                           onToggleTheme={toggleTheme}
                           onToggleSidebar={toggleSidebar}
                           globalAttention={globalAttention}
+                          titleSavePending={pendingTitleSaves.has(task.tid)}
                           onSetTaskTitle={setTaskTitle}
                           onSetArchived={setArchived}
                           onAskUserResponse={sendAskUserResponse}

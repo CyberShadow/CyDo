@@ -25,6 +25,7 @@ interface Props {
   title: string;
   /** The unsaved title while the title is being edited, null otherwise. */
   titleDraft: string | null;
+  titleSavePending: boolean;
   onTitleDraftChange: (draft: string | null) => void;
   titleInputRef: Ref<HTMLInputElement>;
   onSetTitle?: (title: string) => void;
@@ -45,6 +46,7 @@ export function TaskPanel({
   panelRef,
   title,
   titleDraft,
+  titleSavePending,
   onTitleDraftChange,
   titleInputRef,
   onSetTitle,
@@ -93,11 +95,7 @@ export function TaskPanel({
             class="task-panel-title"
             onSubmit={(event) => {
               event.preventDefault();
-              const trimmed = titleDraft.trim();
-              // A changed title stays in the editor until the server
-              // accepts it, so a rejected edit can be corrected.
-              if (trimmed === title) onTitleDraftChange(null);
-              else onSetTitle(trimmed);
+              if (!titleSavePending) onSetTitle(titleDraft);
             }}
           >
             <label>
@@ -112,7 +110,7 @@ export function TaskPanel({
                 }}
               />
             </label>
-            <button type="submit" class="btn">
+            <button type="submit" class="btn" disabled={titleSavePending}>
               Save
             </button>
             <button

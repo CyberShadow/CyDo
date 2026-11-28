@@ -73,3 +73,80 @@ test(
     await expectTaskTitle(page, edited);
   },
 );
+
+test(
+  "a held title save receipt leaves a reopened editor open",
+  async ({ page, context, agentType }) => {
+    const generated = "Generated planning title";
+    const edited = "Same value in a different edit";
+    let titleWrites = 0;
+    let titleWriteId: string | undefined;
+    let release: (() => void) | undefined;
+    await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+      const serverSocket = browserSocket.connectToServer();
+      browserSocket.onMessage((frame) => {
+        const message = JSON.parse(frame.toString());
+        if (message.type === "set_task_title") {
+          titleWrites++;
+          titleWriteId ??= message.correlation_id;
+        }
+        serverSocket.send(frame);
+      });
+      serverSocket.onMessage((frame) => {
+        const message = JSON.parse(frame.toString());
+        if (
+          message.type === "task_write_result" &&
+          message.correlation_id === titleWriteId
+        ) {
+          release = () => browserSocket.send(frame);
+        } else {
+          browserSocket.send(frame);
+        }
+      });
+    });
+    await enterSession(page);
+    await sendMessage(page, `Please reply with "${generated}"`);
+    await expect(page.locator(".task-bar-title:visible")).toHaveText(
+      generated,
+      {
+        timeout: responseTimeout(agentType),
+      },
+    );
+
+    const input = page.getByRole("textbox", { name: "Title", exact: true });
+    await page
+      .getByRole("button", { name: `Edit title: ${generated}` })
+      .click();
+    await input.fill(edited);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => release !== undefined).toBe(true);
+    await expectTaskTitle(page, edited);
+    await input.press("Enter");
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("button", { name: "Edit title", exact: true }).click();
+    await expect(input).toHaveValue(edited);
+
+    await input.fill("Second save while the first receipt is held");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    await expect(save).toBeDisabled();
+    await input.press("Enter");
+    // A later broadcast on the same socket proves the old receipt was delivered.
+    const peer = await context.newPage();
+    await peer.goto(page.url());
+    await expectTaskTitle(peer, edited);
+
+    release!();
+    const peerTitle = "Changed in another tab";
+    await peer.getByRole("button", { name: `Edit title: ${edited}` }).click();
+    await peer
+      .getByRole("textbox", { name: "Title", exact: true })
+      .fill(peerTitle);
+    await peer.getByRole("button", { name: "Save", exact: true }).click();
+    await expectTaskTitle(page, peerTitle);
+    await expect(input).toBeVisible();
+    await expect(save).toBeEnabled();
+    expect(titleWrites, "one transmission for an unchanged pending Save").toBe(
+      1,
+    );
+  },
+);

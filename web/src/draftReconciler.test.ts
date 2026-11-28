@@ -7,10 +7,14 @@ import {
   createDraftState,
   createProjectKey,
   getEditor,
+  hasDraftContent,
+  editorSettingsView,
+  editorOverrides,
   reduceDraft,
   tombstonedTids,
   type DraftEffect,
   type DraftEvent,
+  type EditorId,
   type DraftState,
   type ProjectIdentity,
   type TaskSnapshot,
@@ -153,6 +157,8 @@ function snapshot(tid: number, text: string): TaskSnapshot {
   return {
     tid,
     text,
+    title: "",
+    overrides: {},
     ...defaults,
     active: false,
     processing: false,
@@ -318,10 +324,11 @@ describe("identity-keyed draft editors", () => {
       }),
     ).toEqual([
       expect.objectContaining({
-        type: "set-draft",
+        type: "write-field",
         trigger: "controlled-edit",
         tid: 71,
-        text: "local A",
+        field: "text",
+        value: "local A",
       }),
     ]);
     expect(trace.dispatch({ type: "clear", editorId: "task:71" })).toEqual([
@@ -342,7 +349,6 @@ describe("identity-keyed draft editors", () => {
     ["active", { active: true }],
     ["processing", { processing: true }],
     ["has messages", { hasMessages: true }],
-    ["blank", { text: " " }],
   ] as const)(
     "rejects a %s snapshot before opening an editor",
     (_name, overrides) => {
@@ -394,7 +400,12 @@ describe("identity-keyed draft editors", () => {
     trace.dispatch(metadata);
     trace.dispatch({ type: "attach-new-task", editorId: a, project });
     expect(
-      trace.dispatch({ type: "submit", editorId: a, images: [image] }),
+      trace.dispatch({
+        type: "submit",
+        editorId: a,
+        images: [image],
+        messageCorrelationId: "first-message",
+      }),
     ).toEqual([
       {
         type: "create-task",
@@ -423,7 +434,6 @@ describe("identity-keyed draft editors", () => {
         attempt: {
           delivery: "atomic-create",
           correlationId: uuidA,
-          phase: "awaiting-acceptance",
         },
       },
     });
@@ -473,12 +483,13 @@ describe("identity-keyed draft editors", () => {
         formVersion: edited.formVersion,
       },
       {
-        type: "set-draft",
+        type: "write-field",
         trigger: "controlled-pagehide",
         editorId,
         tid: 71,
-        text: "local edit",
-        formVersion: edited.formVersion,
+        field: "text",
+        value: "local edit",
+        id: "draft-write:1",
       },
     ]);
     expect(tombstonedTids(trace.state)).toEqual([]);
@@ -565,7 +576,7 @@ describe("identity-keyed draft editors", () => {
     ).toEqual([]);
   });
 
-  it("merges pristine peer fields and uses the old text for compare-and-swap", () => {
+  it("merges pristine peer fields while retaining divergent local text", () => {
     const trace = editorTrace();
     const editorId = "task:71";
     trace.dispatch({
@@ -580,7 +591,6 @@ describe("identity-keyed draft editors", () => {
       editorId,
       observation: {
         tid: 71,
-        oldText: "A",
         text: "peer B",
         entryPoint: "peer entry",
         agent: "peer agent",
@@ -596,12 +606,11 @@ describe("identity-keyed draft editors", () => {
       editorId,
       observation: {
         tid: 71,
-        oldText: "local A",
         text: "peer C",
       },
     });
     expect(getEditor(trace.state, editorId).desired).toMatchObject({
-      text: "peer C",
+      text: "local A",
       entryPoint: "peer entry",
       agent: "peer agent",
     });
@@ -692,12 +701,13 @@ describe("identity-keyed draft editors", () => {
       }),
     ).toEqual([
       {
-        type: "set-draft",
+        type: "write-field",
         trigger: "controlled-edit",
         editorId: "task:72",
         tid: 72,
-        formVersion: bVersion,
-        text: "unsaved B",
+        field: "text",
+        value: "unsaved B",
+        id: "draft-write:1",
       },
     ]);
   });
@@ -769,28 +779,34 @@ describe("identity-keyed draft editors", () => {
       editorId: a,
       correlationId: uuidA,
     });
-    expect(trace.dispatch({ type: "submit", editorId: a, images: [] })).toEqual(
-      [],
-    );
+    expect(
+      trace.dispatch({
+        type: "submit",
+        editorId: a,
+        images: [],
+        messageCorrelationId: "first-message",
+      }),
+    ).toEqual([]);
     expect(getEditor(trace.state, a).desired).toMatchObject({
-      kind: "submitting",
+      kind: "editing",
       text: "send after create",
       ...defaults,
-      attempt: {
-        delivery: "send-when-present",
-        phase: "waiting-for-tid",
-        createCorrelationId: uuidA,
-      },
+      send: { images: [], messageCorrelationId: "first-message" },
     });
     const effects = trace.dispatch({
       type: "task-created",
       editorId: a,
       correlationId: uuidA,
-      messageCorrelationId: "first-message",
       tid: 71,
       successor: b,
     });
     expect(effects).toEqual([
+      expect.objectContaining({
+        type: "write-field",
+        editorId: a,
+        field: "text",
+        value: "send after create",
+      }),
       expect.objectContaining({
         type: "send-first-message",
         editorId: a,
@@ -804,7 +820,6 @@ describe("identity-keyed draft editors", () => {
       text: "send after create",
       attempt: {
         delivery: "send-when-present",
-        phase: "awaiting-acceptance",
         messageCorrelationId: "first-message",
       },
     });
@@ -841,7 +856,12 @@ describe("identity-keyed draft editors", () => {
           correlationId: uuidA,
         });
       }
-      const submit = { type: "submit", editorId: a, images: [] } as const;
+      const submit = {
+        type: "submit",
+        editorId: a,
+        images: [],
+        messageCorrelationId: "first-message",
+      } as const;
       trace.dispatch(submit);
 
       expect(
@@ -872,7 +892,12 @@ describe("identity-keyed draft editors", () => {
       project,
       snapshot: snapshot(71, "send this"),
     });
-    const submit = { type: "submit", editorId, images: [] } as const;
+    const submit = {
+      type: "submit",
+      editorId,
+      images: [],
+      messageCorrelationId: "first-message",
+    } as const;
     expect(
       trace.dispatch({ ...submit, messageCorrelationId: "first" }),
     ).toEqual([
@@ -891,7 +916,6 @@ describe("identity-keyed draft editors", () => {
     expect(getEditor(trace.state, editorId).desired).toMatchObject({
       attempt: {
         delivery: "send-when-present",
-        phase: "awaiting-acceptance",
         messageCorrelationId: "retry",
       },
     });
@@ -1123,17 +1147,17 @@ describe("draft reducer validation and full observations", () => {
     },
   );
 
-  it("rejects an all-whitespace persisted draft", () => {
-    reject(
-      editorTrace(),
-      { ...open, snapshot: snapshot(71, "  ") },
-      "must have non-empty text",
-    );
+  it("opens an empty persisted pending draft", () => {
+    const trace = editorTrace();
+    trace.dispatch({ ...open, snapshot: snapshot(71, "") });
+    expect(getEditor(trace.state, "task:71").desired).toMatchObject({
+      kind: "editing",
+      text: "",
+    });
   });
 
   it.each([
     "text",
-    "oldText",
     "entryPoint",
     "agent",
     "status",
@@ -1246,10 +1270,17 @@ describe("draft reducer validation and full observations", () => {
       metadata: { catalog: ["entry", "other"], defaults },
     });
     trace.dispatch(attach);
-    const submit = { type: "submit", editorId: a, images: [] } as const;
+    const submit = {
+      type: "submit",
+      editorId: a,
+      images: [],
+      messageCorrelationId: "first-message",
+    } as const;
     reject(trace, submit, "Cannot submit an empty draft");
     expect(() => {
       assertResolvedDraftForm({
+        title: "",
+        overrides: {},
         text: "prompt",
         entryPoint: null,
         agent: "agent",
@@ -1257,6 +1288,8 @@ describe("draft reducer validation and full observations", () => {
     }).toThrow("resolved entry point");
     expect(() => {
       assertResolvedDraftForm({
+        title: "",
+        overrides: {},
         text: "prompt",
         entryPoint: "entry",
         agent: null,
@@ -1340,7 +1373,12 @@ describe("draft reducer validation and full observations", () => {
     trace.dispatch(metadata);
     trace.dispatch(attach);
     trace.dispatch({ type: "edit-text", editorId: a, text: "prompt" });
-    trace.dispatch({ type: "submit", editorId: a, images: [] });
+    trace.dispatch({
+      type: "submit",
+      editorId: a,
+      images: [],
+      messageCorrelationId: "first-message",
+    });
     const current = getEditor(trace.state, a);
     if (current.desired.kind !== "submitting")
       throw new Error("Expected submitting editor");
@@ -1362,8 +1400,7 @@ describe("draft reducer validation and full observations", () => {
           ...current.desired,
           attempt: {
             delivery: "send-when-present",
-            phase: "waiting-for-tid",
-            createCorrelationId: uuidA,
+            messageCorrelationId: "first-message",
           },
         },
       }),
@@ -1644,7 +1681,12 @@ describe("project metadata and ownership handoff", () => {
         }),
       ).toThrow("Unknown entry point: entry");
       expect(() =>
-        trace.dispatch({ type: "submit", editorId: id, images: [] }),
+        trace.dispatch({
+          type: "submit",
+          editorId: id,
+          images: [],
+          messageCorrelationId: "first-message",
+        }),
       ).toThrow("Draft metadata does not allow submission");
       expect(trace.state).toBe(state);
     }
@@ -1730,4 +1772,1120 @@ describe("project metadata and ownership handoff", () => {
     ).toThrow("snapshot must be complete");
     expect(trace.state).toBe(before);
   });
+});
+
+it("preserves a reverted entry-point pick when the earlier echo arrives", () => {
+  const trace = editorTrace();
+  const editorId = "task:71";
+  trace.dispatch({
+    ...metadata,
+    metadata: { catalog: ["entry", "other"], defaults },
+  });
+  trace.dispatch({
+    type: "open-persisted",
+    editorId,
+    project,
+    snapshot: snapshot(71, "A"),
+  });
+  trace.dispatch({ type: "change-entry-point", editorId, entryPoint: "other" });
+  trace.dispatch({ type: "change-entry-point", editorId, entryPoint: "entry" });
+  trace.dispatch({
+    type: "task-observed",
+    editorId,
+    observation: { tid: 71, entryPoint: "other" },
+  });
+  expect(getEditor(trace.state, editorId).desired).toMatchObject({
+    entryPoint: "entry",
+  });
+});
+
+it("adopts a post-result peer write and ignores a pre-result peer write", () => {
+  const trace = editorTrace();
+  const editorId = "task:71";
+  trace.dispatch({
+    type: "open-persisted",
+    editorId,
+    project,
+    snapshot: snapshot(71, "A"),
+  });
+  trace.dispatch({ type: "edit-text", editorId, text: "mine" });
+  const effects = trace.dispatch({
+    type: "flush",
+    editorId,
+    trigger: "controlled-pagehide",
+  });
+  const write = effects.find((effect) => effect.type === "write-field")!;
+  trace.dispatch({
+    type: "task-observed",
+    editorId,
+    observation: { tid: 71, text: "earlier peer write" },
+  });
+  expect(getEditor(trace.state, editorId).desired).toMatchObject({
+    text: "mine",
+  });
+  trace.dispatch({ type: "write-result", editorId, id: write.id });
+  trace.dispatch({
+    type: "task-observed",
+    editorId,
+    observation: { tid: 71, text: "later peer write" },
+  });
+  expect(getEditor(trace.state, editorId).desired).toMatchObject({
+    text: "later peer write",
+  });
+});
+
+it("ignores a superseded picker refusal and clears Send on the final refusal", () => {
+  const trace = editorTrace();
+  const editorId = "task:71";
+  trace.dispatch({
+    ...metadata,
+    metadata: { catalog: ["entry", "other"], defaults },
+  });
+  trace.dispatch({
+    type: "open-persisted",
+    editorId,
+    project,
+    snapshot: snapshot(71, "A"),
+  });
+  const pick = (agent: string) =>
+    trace
+      .dispatch({ type: "change-agent", editorId, agent })
+      .find((effect) => effect.type === "write-field")!.id;
+  const first = pick("next");
+  const second = pick("alternate");
+  trace.dispatch({ type: "edit-text", editorId, text: "send this" });
+  const submitted = trace.dispatch({
+    type: "submit",
+    editorId,
+    images: [],
+    messageCorrelationId: "first",
+  });
+  expect(submitted).not.toContainEqual(
+    expect.objectContaining({ type: "send-first-message" }),
+  );
+  expect(() =>
+    reduceDraft(trace.state, { type: "write-result", editorId, id: second }),
+  ).toThrow("Out-of-order field result");
+  expect(
+    trace.dispatch({
+      type: "write-result",
+      editorId,
+      id: first,
+      error: "first refused",
+    }),
+  ).toEqual([]);
+  expect(getEditor(trace.state, editorId).desired).toMatchObject({
+    agent: "alternate",
+  });
+  expect(
+    trace.dispatch({
+      type: "write-result",
+      editorId,
+      id: second,
+      error: "second refused",
+    }),
+  ).toEqual([
+    expect.objectContaining({
+      type: "project-draft",
+    }),
+  ]);
+  const current = getEditor(trace.state, editorId);
+  expect(current.desired).toMatchObject({ kind: "editing", agent: "agent" });
+  expect(current.desired).not.toHaveProperty("send", expect.anything());
+  expect(current.notice).toBe("second refused");
+  expect(current.sync.agent).toEqual({
+    base: "agent",
+    pending: [],
+    rejected: null,
+  });
+  expect(current.sync.text.pending).toHaveLength(1);
+});
+
+it("writes a local revert after declining a newer peer value", () => {
+  const trace = editorTrace();
+  const editorId = "task:71";
+  trace.dispatch({
+    type: "open-persisted",
+    editorId,
+    project,
+    snapshot: snapshot(71, "A"),
+  });
+  trace.dispatch({ type: "edit-text", editorId, text: "local" });
+  trace.dispatch({
+    type: "task-observed",
+    editorId,
+    observation: { tid: 71, text: "peer B" },
+  });
+  trace.dispatch({ type: "edit-text", editorId, text: "A" });
+  expect(
+    trace.dispatch({ type: "flush", editorId, trigger: "controlled-pagehide" }),
+  ).toContainEqual(
+    expect.objectContaining({ type: "write-field", value: "A" }),
+  );
+  expect(getEditor(trace.state, editorId)).toMatchObject({
+    desired: { text: "A" },
+    observed: { text: "peer B" },
+    sync: { text: { base: "A", pending: ["draft-write:1"] } },
+  });
+});
+
+it.each([false, true])(
+  "settles a text refusal according to deletion state=%s",
+  (deleting) => {
+    const trace = editorTrace();
+    const editorId = "task:71";
+    trace.dispatch({
+      type: "open-persisted",
+      editorId,
+      project,
+      snapshot: snapshot(71, "before"),
+    });
+    trace.dispatch({ type: "edit-text", editorId, text: "after" });
+    const write = trace
+      .dispatch({ type: "flush", editorId, trigger: "controlled-pagehide" })
+      .find((effect) => effect.type === "write-field");
+    if (!write) throw new Error("Expected a text write");
+    const refused = {
+      type: "write-result",
+      editorId,
+      id: write.id,
+      error: "Task does not exist",
+    } as const;
+    if (deleting) {
+      trace.dispatch({ type: "clear", editorId });
+      expect(trace.dispatch(refused)).toEqual([]);
+      expect(getEditor(trace.state, editorId).sync.text.pending).toEqual([]);
+    } else {
+      expect(() => trace.dispatch(refused)).toThrow(
+        "A controlled draft write failed",
+      );
+    }
+  },
+);
+
+it("treats a peer return to the old text as a change after our private receipt", () => {
+  const trace = editorTrace();
+  const editorId = "task:71";
+  trace.dispatch({
+    type: "open-persisted",
+    editorId,
+    project,
+    snapshot: snapshot(71, "Before"),
+  });
+  trace.dispatch({ type: "edit-text", editorId, text: "Local" });
+  const write = trace
+    .dispatch({ type: "flush", editorId, trigger: "controlled-pagehide" })
+    .find((effect) => effect.type === "write-field");
+  if (!write) throw new Error("Expected a controlled text write");
+  trace.dispatch({ type: "write-result", editorId, id: write.id });
+  expect(getEditor(trace.state, editorId).observed.text).toBe("Local");
+  trace.dispatch({
+    type: "task-observed",
+    editorId,
+    observation: { tid: 71, text: "Before" },
+  });
+  expect(getEditor(trace.state, editorId).desired).toMatchObject({
+    text: "Before",
+  });
+});
+
+describe("per-task settings", () => {
+  const tid = 71;
+  const id = "task:71";
+  const text = "A task";
+  const preset = "Preset";
+  const model = { model_class: "custom-model" };
+  const template = { prompt_template: "Source-only prompt" };
+
+  function settingsTrace(
+    editorId: EditorId = id,
+    persisted: Partial<TaskSnapshot> = {},
+  ) {
+    const trace = editorTrace();
+    trace.dispatch({
+      ...metadata,
+      metadata: { defaults, catalog: ["entry", "other", "third"] },
+    });
+    if (editorId === a)
+      trace.dispatch({ type: "attach-new-task", editorId: a, project });
+    else
+      trace.dispatch({
+        type: "open-persisted",
+        editorId,
+        project,
+        snapshot: { ...snapshot(tid, text), ...persisted },
+      });
+    const dispatch = (event: DraftEvent) => trace.dispatch(event);
+    const editor = () => getEditor(trace.state, editorId);
+    const form = () => ({
+      ...editor().desired,
+      overrides: editorOverrides(editor()),
+    });
+    const title = (title: string) =>
+      dispatch({
+        type: "change-title",
+        editorId,
+        title,
+      });
+    const overrides = (overrides: TaskSnapshot["overrides"]) =>
+      dispatch({
+        type: "change-overrides",
+        editorId,
+        overrides,
+      });
+    const pick = (entryPoint: string) =>
+      dispatch({ type: "change-entry-point", editorId, entryPoint });
+    const observe = (
+      fields: Omit<
+        Extract<DraftEvent, { type: "task-observed" }>["observation"],
+        "tid"
+      >,
+    ) =>
+      dispatch({
+        type: "task-observed",
+        editorId,
+        observation: { tid, ...fields },
+      });
+    const result = (id: string, error?: string) =>
+      dispatch({ type: "write-result", editorId, id, error });
+    const submit = () =>
+      dispatch({
+        type: "submit",
+        editorId,
+        images: [],
+        messageCorrelationId: "message",
+      });
+    const created = () =>
+      dispatch({
+        type: "task-created",
+        editorId,
+        correlationId: uuidA,
+        tid,
+        successor: b,
+      });
+    const reject = (tid?: number) =>
+      dispatch({
+        type: "submission-rejected",
+        editorId,
+        tid,
+        reason: "rejected",
+      });
+    return {
+      trace,
+      dispatch,
+      editor,
+      form,
+      title,
+      overrides,
+      pick,
+      observe,
+      result,
+      submit,
+      created,
+      reject,
+    };
+  }
+
+  function writes(effects: readonly DraftEffect[]) {
+    return effects.filter((effect) => effect.type === "write-field");
+  }
+
+  it.each(["title", "picker", "background create"] as const)(
+    "freezes the clicked composer payload while waiting for %s",
+    (wait) => {
+      const draft = settingsTrace(wait === "background create" ? a : id);
+      const editorId = wait === "background create" ? a : id;
+      if (wait === "background create") {
+        draft.title(preset);
+        draft.dispatch({ type: "edit-text", editorId, text });
+      }
+      const staged =
+        wait === "picker"
+          ? draft.pick("other")
+          : wait === "title"
+            ? draft.title(preset)
+            : [];
+      const images = [
+        {
+          id: "photo",
+          name: "photo.png",
+          dataURL: "data:image/png;base64,AA==",
+          base64: "AA==",
+          mediaType: "image/png",
+        },
+      ];
+      expect(
+        draft.dispatch({
+          type: "submit",
+          editorId,
+          images,
+          messageCorrelationId: "captured-message",
+        }),
+      ).toEqual([]);
+      let [write] = writes(staged);
+      if (wait === "background create") {
+        const [textWrite, titleWrite] = writes(draft.created());
+        draft.result(textWrite!.id);
+        write = titleWrite;
+      }
+      if (wait === "picker") draft.observe({ entryPoint: "other" });
+      else draft.observe({ title: preset });
+      const peer = "Peer text typed after Send";
+      expect(draft.observe({ text: peer })).not.toContainEqual(
+        expect.objectContaining({ type: "send-first-message" }),
+      );
+      expect(draft.editor().observed.text).toBe(peer);
+      expect(draft.result(write!.id)).toContainEqual(
+        expect.objectContaining({
+          type: "send-first-message",
+          messageCorrelationId: "captured-message",
+          content: { text, images },
+        }),
+      );
+      draft.observe({ text: "Another peer edit" });
+      expect(draft.form()).toMatchObject({ kind: "submitting", text });
+      expect(draft.editor().observed.text).toBe("Another peer edit");
+    },
+  );
+
+  it.each(["title", "overrides", "picker"] as const)(
+    "retains and resends the clicked text after a delayed %s refusal",
+    (field) => {
+      const draft = settingsTrace();
+      const [write] = writes(
+        field === "title"
+          ? draft.title("Refused title")
+          : field === "overrides"
+            ? draft.overrides(model)
+            : draft.pick("other"),
+      );
+      expect(draft.submit()).toEqual([]);
+      const peer = "Peer text during the wait";
+      draft.observe({ text: peer });
+      expect(draft.form()).toMatchObject({ kind: "editing", text });
+      expect(draft.editor().observed.text).toBe(peer);
+
+      const refused = draft.result(write!.id, "Settings refused");
+      expect(refused).not.toContainEqual(
+        expect.objectContaining({ type: "send-first-message" }),
+      );
+      expect(refused).toContainEqual(
+        expect.objectContaining({ type: "ensure-draft-save" }),
+      );
+      expect(draft.form()).toMatchObject({ kind: "editing", text });
+      expect(draft.form()).not.toHaveProperty("send", expect.anything());
+
+      const [fix] = writes(
+        field === "title"
+          ? draft.title(preset)
+          : field === "overrides"
+            ? draft.overrides({})
+            : [],
+      );
+      const retry = draft.submit();
+      expect(writes(retry)).toContainEqual(
+        expect.objectContaining({ field: "text", value: text }),
+      );
+      if (fix) draft.observe({ title: preset });
+      expect(fix ? draft.result(fix.id) : retry).toContainEqual(
+        expect.objectContaining({
+          type: "send-first-message",
+          content: { text, images: [] },
+        }),
+      );
+    },
+  );
+
+  it("keeps the clicked text when a background create is refused and retried", () => {
+    const draft = settingsTrace(a);
+    draft.title(preset);
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toEqual([]);
+    expect(draft.reject()).toEqual([]);
+    expect(draft.form()).toMatchObject({ kind: "editing", text });
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "create-task" }),
+    );
+    const [textWrite, titleWrite] = writes(draft.created());
+    expect(textWrite).toMatchObject({ field: "text", value: text });
+    draft.result(textWrite!.id);
+    draft.observe({ text: "Peer text after retry", title: preset });
+    expect(draft.result(titleWrite!.id)).toContainEqual(
+      expect.objectContaining({
+        type: "send-first-message",
+        content: { text, images: [] },
+      }),
+    );
+  });
+
+  it("clears unsupported effort from the unsent edit before retrying creation", () => {
+    const draft = settingsTrace(a);
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "agent",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+      ],
+    });
+    draft.overrides({ ...model, effort: "high" });
+    draft.reject();
+    draft.dispatch({ type: "change-agent", editorId: a, agent: "copilot" });
+    expect(draft.form()).toMatchObject({ overrides: model });
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "create-task", agent: "copilot" }),
+    );
+    expect(
+      writes(draft.created()).map(({ field, value }) => [field, value]),
+    ).toEqual([
+      ["text", text],
+      ["overrides", model],
+    ]);
+  });
+
+  it("creates without settings, then writes the preset before dispatch", () => {
+    const draft = settingsTrace(a);
+    expect(draft.title(preset)).toEqual([
+      {
+        type: "create-task",
+        editorId: a,
+        correlationId: uuidA,
+        ...defaults,
+        content: null,
+      },
+    ]);
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toEqual([]);
+    expect(
+      writes(draft.created()).map(({ field, value }) => [field, value]),
+    ).toEqual([
+      ["text", text],
+      ["title", preset],
+    ]);
+    expect(draft.form().kind).toBe("editing");
+    expect(draft.result("draft-write:2")).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+    const successor = getEditor(draft.trace.state, b);
+    expect(successor.desired).toMatchObject({ title: "" });
+    expect(editorOverrides(successor)).toEqual({});
+  });
+
+  it("keeps a newer reset across the earlier broadcast and waits for both results", () => {
+    const draft = settingsTrace();
+    const first = writes(draft.overrides(model))[0]!;
+    const reset = writes(draft.overrides({}))[0]!;
+    expect(reset.value).toEqual({});
+    expect(draft.submit()).toEqual([]);
+    draft.observe({ overrides: model });
+    expect(draft.form()).not.toHaveProperty("overrides.model_class");
+    expect(draft.result(first.id)).toEqual([]);
+    draft.observe({ overrides: {} });
+    expect(draft.result(reset.id)).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+  });
+
+  it("flushes source overrides before type writes queued during create and adopts carry on result", () => {
+    const draft = settingsTrace(a);
+    draft.overrides(template);
+    draft.pick("other");
+    expect(editorSettingsView(draft.editor()).settingsLocked).toBe(true);
+    expect(() => draft.overrides(model)).toThrow("type transition");
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    const effects = draft.created();
+    expect(effects.some(({ type }) => type === "send-first-message")).toBe(
+      false,
+    );
+    expect(writes(effects).map(({ field, value }) => [field, value])).toEqual([
+      ["text", text],
+      ["overrides", template],
+      ["entryPoint", "other"],
+    ]);
+    const laterPick = writes(draft.pick("third"))[0]!;
+    expect(draft.submit()).toEqual([]);
+    draft.observe({ overrides: template, entryPoint: "entry" });
+    draft.result("draft-write:2");
+    draft.observe({ overrides: {}, entryPoint: "other" });
+    expect(draft.result("draft-write:3")).toEqual([]);
+    draft.observe({ overrides: {}, entryPoint: "third" });
+    const carry = draft.result(laterPick.id);
+    expect(writes(carry)).toEqual([]);
+    expect(carry).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+    expect(draft.form()).toMatchObject({
+      entryPoint: "third",
+      overrides: {},
+    });
+    expect(draft.form()).not.toHaveProperty("overrides.prompt_template");
+  });
+
+  it("keeps a rejected title across a model edit and never retries either rejected value on Send", () => {
+    const draft = settingsTrace();
+    draft.result(writes(draft.title("bad title"))[0]!.id, "Title refused");
+    draft.result(writes(draft.overrides(model))[0]!.id, "Override refused");
+    expect(editorSettingsView(draft.editor()).errors).toEqual([
+      "Title refused",
+      "Override refused",
+    ]);
+    expect(draft.submit()).toEqual([]);
+    expect(writes(draft.overrides({}))).toEqual([]);
+    expect(editorSettingsView(draft.editor()).errors).toEqual([
+      "Title refused",
+    ]);
+    expect(draft.submit()).toEqual([]);
+  });
+
+  it("keeps an override rejection when another field changes in a peer snapshot", () => {
+    const draft = settingsTrace();
+    draft.result(writes(draft.overrides(model))[0]!.id, "Override refused");
+
+    draft.observe({ agent: "codex", overrides: {} });
+    expect(draft.form()).toMatchObject({ overrides: model });
+    expect(editorSettingsView(draft.editor()).errors).toEqual([
+      "Override refused",
+    ]);
+    expect(draft.submit()).toEqual([]);
+  });
+
+  it("adopts a peer override received during a picker write that fails", () => {
+    const draft = settingsTrace();
+    const picker = writes(draft.pick("other"))[0]!;
+    draft.observe({ entryPoint: "entry", overrides: model });
+    draft.result(picker.id, "Picker refused");
+    expect(draft.editor().observed.overrides).toEqual(model);
+    const next = writes(
+      draft.overrides({ ...draft.form().overrides, read_only: true }),
+    );
+    expect(next.map(({ value }) => value)).toEqual([
+      { ...model, read_only: true },
+    ]);
+  });
+
+  it("keeps the carry from an accepted picker when the next picker fails", () => {
+    const draft = settingsTrace(id, { overrides: template });
+    const accepted = writes(draft.pick("other"))[0]!;
+    const refused = writes(draft.pick("third"))[0]!;
+    draft.observe({ entryPoint: "other", overrides: {} });
+    draft.result(accepted.id);
+    draft.result(refused.id, "Picker refused");
+    expect(draft.form()).toMatchObject({ entryPoint: "other" });
+    expect(draft.form().overrides).toEqual({});
+  });
+
+  it("clears a rejected edit on a genuine peer change during a picker that fails", () => {
+    const draft = settingsTrace();
+    const setting = writes(draft.overrides(model))[0]!;
+    const picker = writes(draft.pick("other"))[0]!;
+    draft.result(setting.id, "Override refused");
+    draft.observe({ overrides: template });
+    draft.result(picker.id, "Picker refused");
+    expect(draft.form().overrides).toEqual(template);
+    expect(editorSettingsView(draft.editor()).errors).toEqual([
+      "Picker refused",
+    ]);
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+  });
+
+  it("keeps a refused override when a picker also fails", () => {
+    const draft = settingsTrace();
+    const setting = writes(draft.overrides(model))[0]!;
+    const picker = writes(draft.pick("other"))[0]!;
+    expect.soft(draft.submit()).toEqual([]);
+    draft.result(setting.id, "Override refused");
+    draft.result(picker.id, "Picker refused");
+    expect.soft(draft.form()).toMatchObject({ entryPoint: "entry" });
+    expect
+      .soft(editorSettingsView(draft.editor()).errors)
+      .toContain("Override refused");
+    expect.soft(draft.form()).toMatchObject({ overrides: model });
+    expect.soft(draft.submit()).toEqual([]);
+  });
+
+  it("rebases a refused override when a successful picker carries unchanged overrides", () => {
+    const draft = settingsTrace();
+    const setting = writes(draft.overrides(model))[0]!;
+    const picker = writes(draft.pick("other"))[0]!;
+    draft.result(setting.id, "Override refused");
+    draft.observe({ entryPoint: "other", overrides: {} });
+    draft.result(picker.id);
+    expect(editorSettingsView(draft.editor()).errors).toEqual([]);
+    expect(draft.form()).toMatchObject({ overrides: {} });
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+  });
+
+  it("adopts a changed peer override and clears the prior rejection", () => {
+    const draft = settingsTrace();
+    draft.result(writes(draft.overrides(model))[0]!.id, "Override refused");
+
+    draft.observe({ overrides: template });
+    expect(draft.form()).toMatchObject({ overrides: template });
+    expect(editorSettingsView(draft.editor()).errors).toEqual([]);
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+  });
+
+  it("settles a recovered title rejection globally and lets a correction dispatch", () => {
+    const draft = settingsTrace();
+    draft.submit();
+    draft.reject(tid);
+    expect(
+      draft.result(writes(draft.title("bad title"))[0]!.id, "Title refused"),
+    ).toContainEqual(
+      expect.objectContaining({ type: "show-error", message: "Title refused" }),
+    );
+    const correction = writes(draft.title(preset))[0]!;
+    expect(draft.submit()).toEqual([]);
+    draft.observe({ title: preset });
+    expect(draft.result(correction.id)).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+  });
+
+  it("uses raw title values while pending and adopts a later peer title", () => {
+    const draft = settingsTrace(id, { title: "\ufeffTitle" });
+    const first = writes(draft.title("Title"))[0]!;
+    expect(first.value).toBe("Title");
+    draft.result(first.id);
+    const padded = writes(draft.title("  Local  "))[0]!;
+    draft.observe({ title: "Local" });
+    draft.result(padded.id);
+    expect(draft.form()).toMatchObject({ title: "  Local  " });
+    draft.observe({ title: "Peer" });
+    expect(draft.form()).toMatchObject({ title: "Peer" });
+  });
+
+  it("ignores a superseded title refusal and accepts a peer entry point while Send waits", () => {
+    const draft = settingsTrace();
+    const older = writes(draft.title("old title"))[0]!;
+    const newer = writes(draft.title(preset))[0]!;
+    draft.submit();
+    draft.observe({ entryPoint: "other", overrides: model });
+    expect(draft.result(older.id, "refused")).toEqual([]);
+    const ready = draft.result(newer.id);
+    expect(writes(ready)).toEqual([]);
+    expect(ready).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+    expect(draft.form()).toMatchObject({
+      entryPoint: "other",
+      overrides: model,
+    });
+  });
+
+  it.each(["rejected", "switched back"] as const)(
+    "preserves source effort when an unsupported agent pick is %s",
+    (outcome) => {
+      const original = { effort: "high" };
+      const draft = settingsTrace(id, { overrides: original });
+      draft.dispatch({
+        type: "agents-list",
+        defaultAgent: "agent",
+        agents: [
+          { name: "agent", driver: "claude", supports_effort: true },
+          { name: "copilot", driver: "copilot", supports_effort: false },
+        ],
+      });
+      const pick = (agent: string) =>
+        writes(draft.dispatch({ type: "change-agent", editorId: id, agent }));
+      const first = pick("copilot");
+      expect(first).toEqual([expect.objectContaining({ field: "agent" })]);
+      if (outcome === "rejected") {
+        expect(writes(draft.result(first[0]!.id, "Agent refused"))).toEqual([]);
+      } else {
+        const back = pick("agent");
+        expect(back).toEqual([expect.objectContaining({ field: "agent" })]);
+        draft.observe({ agent: "copilot", overrides: original });
+        expect(writes(draft.result(first[0]!.id))).toEqual([]);
+        draft.observe({ agent: "agent", overrides: original });
+        expect(writes(draft.result(back[0]!.id))).toEqual([]);
+      }
+      expect(draft.form()).toMatchObject({
+        agent: "agent",
+        overrides: original,
+      });
+    },
+  );
+
+  it("removes effort when a superseded switch lands and the queued return is refused", () => {
+    const overrides = { effort: "high" };
+    const draft = settingsTrace(id, { overrides });
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "agent",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+      ],
+    });
+    const pick = (agent: string) =>
+      writes(draft.dispatch({ type: "change-agent", editorId: id, agent }))[0]!;
+    const first = pick("copilot");
+    const back = pick("agent");
+    draft.observe({ agent: "copilot", overrides });
+    expect(writes(draft.result(first.id))).toEqual([]);
+    const settled = draft.result(back.id, "Return refused");
+    expect(draft.form()).toMatchObject({ agent: "copilot" });
+    expect(writes(settled)).toEqual([
+      expect.objectContaining({ field: "overrides", value: {} }),
+    ]);
+  });
+
+  it("removes effort after an accepted agent and entry point followed by a refused agent", () => {
+    const overrides = { ...model, effort: "high" };
+    const draft = settingsTrace(id, { overrides });
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "agent",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+        { name: "third-agent", driver: "codex", supports_effort: true },
+      ],
+    });
+    const pick = (agent: string) =>
+      writes(draft.dispatch({ type: "change-agent", editorId: id, agent }))[0]!;
+    const accepted = pick("copilot");
+    const entry = writes(draft.pick("other"))[0]!;
+    draft.observe({ agent: "copilot", overrides });
+    expect(writes(draft.result(accepted.id))).toEqual([]);
+    const rejected = pick("third-agent");
+    draft.observe({ entryPoint: "other", overrides });
+    expect(writes(draft.result(entry.id))).toEqual([]);
+    expect(writes(draft.result(rejected.id, "Agent refused"))).toEqual([
+      expect.objectContaining({ field: "overrides", value: model }),
+    ]);
+    expect(draft.form()).toMatchObject({
+      agent: "copilot",
+      entryPoint: "other",
+    });
+  });
+
+  it("preserves stored effort after a round trip back to an unsupported agent", () => {
+    const overrides = { effort: "high" };
+    const draft = settingsTrace(id, { agent: "copilot", overrides });
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "copilot",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+      ],
+    });
+    const pick = (agent: string) =>
+      writes(draft.dispatch({ type: "change-agent", editorId: id, agent }))[0]!;
+    const first = pick("agent");
+    const back = pick("copilot");
+    draft.observe({ agent: "agent", overrides });
+    expect(writes(draft.result(first.id))).toEqual([]);
+    draft.observe({ agent: "copilot", overrides });
+    expect(writes(draft.result(back.id))).toEqual([]);
+    expect(draft.form()).toMatchObject({ agent: "copilot", overrides });
+  });
+
+  it("removes carried effort after the last type write settles on Copilot", () => {
+    const carried = { ...model, effort: "high" };
+    const draft = settingsTrace(id, { overrides: carried });
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "agent",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+      ],
+    });
+    const entry = writes(draft.pick("other"))[0]!;
+    const agent = writes(
+      draft.dispatch({ type: "change-agent", editorId: id, agent: "copilot" }),
+    )[0]!;
+    draft.observe({ entryPoint: "other", overrides: carried });
+    expect(draft.result(entry.id)).toEqual([]);
+    draft.observe({ agent: "copilot", overrides: carried });
+    expect(writes(draft.result(agent.id))).toContainEqual(
+      expect.objectContaining({ field: "overrides", value: model }),
+    );
+    expect(draft.form()).not.toHaveProperty("overrides.effort");
+  });
+
+  it("drops unsent effort after a create rejection if Copilot was selected during creation", () => {
+    const draft = settingsTrace(a);
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "agent",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+      ],
+    });
+    expect(draft.overrides({ ...model, effort: "high" })).toContainEqual(
+      expect.objectContaining({ type: "create-task", agent: "agent" }),
+    );
+    draft.dispatch({ type: "change-agent", editorId: a, agent: "copilot" });
+    draft.reject();
+    expect(editorSettingsView(draft.editor()).settingsLocked).toBe(false);
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "create-task", agent: "copilot" }),
+    );
+    expect(writes(draft.created())).toContainEqual(
+      expect.objectContaining({ field: "overrides", value: model }),
+    );
+  });
+
+  it("retries a rejected settings-only create under the newly selected entry point", () => {
+    const draft = settingsTrace(a);
+    draft.overrides(template);
+    expect(draft.reject()).toEqual([]);
+    expect(editorSettingsView(draft.editor()).errors).toEqual(["rejected"]);
+    draft.trace.dispatch({
+      ...metadata,
+      metadata: {
+        defaults: { ...defaults, entryPoint: "other" },
+        catalog: ["other"],
+      },
+    });
+    draft.pick("other");
+    expect(editorSettingsView(draft.editor()).settingsLocked).toBe(false);
+    expect(draft.form().overrides).toEqual(template);
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toContainEqual({
+      type: "create-task",
+      editorId: a,
+      correlationId: uuidA,
+      ...defaults,
+      entryPoint: "other",
+      content: null,
+    });
+    expect(
+      writes(draft.created()).map(({ field, value }) => [field, value]),
+    ).toEqual([
+      ["text", text],
+      ["overrides", template],
+    ]);
+  });
+
+  it("creates and hydrates a draft with only a raw U+FEFF title", () => {
+    const title = "\ufeff";
+    const fresh = settingsTrace(a);
+    expect(fresh.title(title)).toContainEqual(
+      expect.objectContaining({ type: "create-task", content: null }),
+    );
+    expect(writes(fresh.created())).toEqual([
+      expect.objectContaining({ field: "title", value: title }),
+    ]);
+    expect(settingsTrace(id, { text: "", title }).form()).toMatchObject({
+      kind: "editing",
+      title,
+      text: "",
+    });
+  });
+
+  it("publishes a fresh rejection signal when a retry repeats the create error", () => {
+    const draft = settingsTrace(a);
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "create-task" }),
+    );
+    draft.reject();
+    const first = editorSettingsView(draft.editor());
+    expect(first.errors).toEqual(["rejected"]);
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "create-task" }),
+    );
+    draft.reject();
+    const second = editorSettingsView(draft.editor());
+    expect(second.errors).toEqual(first.errors);
+    expect(second.settingsErrorVersion).toBe(first.settingsErrorVersion + 1);
+  });
+
+  it("preserves an undispatched Send when a peer starts the task", () => {
+    const draft = settingsTrace();
+    draft.title(preset);
+    expect(draft.submit()).toEqual([]);
+    expect(draft.observe({ hasMessages: true })).toEqual([
+      { type: "restore-started-draft", editorId: id, tid, text },
+      expect.objectContaining({
+        type: "show-error",
+        tid,
+        message:
+          "The task was started from another tab. This message was not sent.",
+      }),
+    ]);
+    expect(draft.trace.state.editors[id]).toBeUndefined();
+  });
+
+  it.each(["title", "overrides"] as const)(
+    "writes the last %s reset while keeping a remote draft bound",
+    (field) => {
+      const draft = settingsTrace(id, {
+        text: "",
+        ...(field === "title" ? { title: preset } : { overrides: model }),
+      });
+      const effects = field === "title" ? draft.title("") : draft.overrides({});
+      expect(writes(effects)).toEqual([
+        expect.objectContaining({ field, value: field === "title" ? "" : {} }),
+      ]);
+      expect(draft.editor().remote).toMatchObject({ kind: "present", tid });
+    },
+  );
+
+  it("keeps the created draft after a pre-ack settings reset", () => {
+    const draft = settingsTrace(a);
+    draft.title(preset);
+    expect(draft.title("")).toEqual([]);
+    expect(draft.editor().desired).toMatchObject({
+      kind: "editing",
+      title: "",
+    });
+    expect(writes(draft.created())).toEqual([]);
+    expect(draft.editor().remote).toMatchObject({ kind: "present", tid });
+  });
+
+  it.each(["title", "overrides"] as const)(
+    "settles the last %s reset in a recovered failed draft",
+    (field) => {
+      const draft = settingsTrace(
+        id,
+        field === "title" ? { title: preset } : { overrides: model },
+      );
+      draft.submit();
+      draft.observe({ status: "failed" });
+      draft.reject(tid);
+      draft.dispatch({ type: "edit-text", editorId: id, text: "" });
+      const effects = field === "title" ? draft.title("") : draft.overrides({});
+      const [write] = writes(effects);
+      expect(write).toMatchObject({
+        field,
+        value: field === "title" ? "" : {},
+      });
+      draft.observe(field === "title" ? { title: "" } : { overrides: {} });
+      draft.result(write!.id);
+      expect(draft.editor().observed).toMatchObject({
+        title: "",
+        overrides: {},
+      });
+      expect(draft.editor().remote).toMatchObject({
+        kind: "present",
+        tid,
+        status: "failed",
+      });
+    },
+  );
+
+  it("clears a rejected local title when a dedicated peer observation repeats the mirror", () => {
+    const draft = settingsTrace(id, { title: preset });
+    const [write] = writes(draft.title("Rejected title"));
+    draft.result(write!.id, "Invalid title");
+    expect(draft.submit()).toEqual([]);
+    draft.observe({ title: preset });
+    expect(draft.form()).toMatchObject({ title: preset });
+    expect(editorSettingsView(draft.editor()).errors).toEqual([]);
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "send-first-message" }),
+    );
+  });
+
+  it("reopens settings-only drafts", () => {
+    const draft = settingsTrace(id, {
+      text: "",
+      title: preset,
+      overrides: model,
+    });
+    expect(draft.form()).toMatchObject({
+      kind: "editing",
+      text: "",
+      title: preset,
+      overrides: model,
+    });
+  });
+});
+
+describe("image-only Send with a pending settings write", () => {
+  it.each(["title", "overrides"] as const)(
+    "keeps the staged %s locked while Send is waiting",
+    (field) => {
+      const trace = editorTrace();
+      trace.dispatch(metadata);
+      const editorId = "task:91";
+      trace.dispatch({
+        type: "open-persisted",
+        editorId,
+        project,
+        snapshot: {
+          ...snapshot(91, ""),
+          title: field === "title" ? "Original" : "",
+          overrides: field === "overrides" ? { model_class: "original" } : {},
+        },
+      });
+      const update = (value: string) =>
+        field === "title"
+          ? trace.dispatch({ type: "change-title", editorId, title: value })
+          : trace.dispatch({
+              type: "change-overrides",
+              editorId,
+              overrides: value ? { model_class: value } : {},
+            });
+      const pending = update("Updated").find(
+        (effect) => effect.type === "write-field",
+      )!;
+      const images = [
+        {
+          id: "image",
+          name: "image.png",
+          dataURL: "data:image/png;base64,AA==",
+          base64: "AA==",
+          mediaType: "image/png",
+        },
+      ];
+      expect(
+        hasDraftContent({
+          text: "",
+          title: "",
+          overrides: {},
+          send: { images },
+        }),
+      ).toBe(true);
+      trace.dispatch({
+        type: "submit",
+        editorId,
+        images,
+        messageCorrelationId: "send",
+      });
+      expect(getEditor(trace.state, editorId).desired).toMatchObject({
+        send: { images },
+      });
+      expect(() => update("")).toThrow(
+        "Only an editing draft can change settings",
+      );
+      expect(() =>
+        trace.dispatch({ type: "change-agent", editorId, agent: "other" }),
+      ).toThrow("A submitting draft");
+      expect(() =>
+        trace.dispatch({
+          type: "change-entry-point",
+          editorId,
+          entryPoint: defaults.entryPoint,
+        }),
+      ).toThrow("A submitting draft");
+      const effects = trace.dispatch({
+        type: "write-result",
+        editorId,
+        id: pending.id,
+      });
+      expect(effects).toContainEqual(
+        expect.objectContaining({
+          type: "send-first-message",
+          messageCorrelationId: "send",
+          content: { text: "", images },
+        }),
+      );
+    },
+  );
 });

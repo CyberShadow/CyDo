@@ -32,11 +32,29 @@ import {
 } from "../controlledImageStore";
 import { DraftSessionView } from "./SessionView";
 
+const promptDefaults = {
+  model_class: "general",
+  model: "general",
+  effort: "",
+  supports_effort: true,
+  read_only: false,
+  allow_native_subagents: false,
+  native_subagents_permitted: false,
+  unsandboxed_command_execution: "ask",
+  isolate_filesystem: true,
+  isolate_processes: true,
+  isolate_environment: true,
+  allow_privileged_overrides: true,
+  prompt_template: "Default prompt",
+  system_prompt_template: null,
+};
+
 const entryPoints = [
   {
     name: "implement",
     task_type: "implement",
     description: "Implement a change",
+    settings_defaults: { codex: promptDefaults },
     model_class: "general",
     read_only: false,
   },
@@ -223,6 +241,19 @@ describe("DraftSessionView draft availability", () => {
       projectPath: "/project",
       remoteTid: null,
       text: "",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       entryPoint: "implement",
       agent: "codex",
       lifecycle: "idle",
@@ -335,6 +366,19 @@ describe("DraftSessionView draft availability", () => {
       projectPath: "/project",
       remoteTid: null,
       text: "typing before metadata",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       entryPoint: "",
       agent: "",
       lifecycle: "idle",
@@ -388,6 +432,19 @@ describe("DraftSessionView draft availability", () => {
       projectPath: "/project",
       remoteTid: 95,
       text: "still editable",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       entryPoint: "unlisted",
       agent: "codex",
       lifecycle: "present",
@@ -418,6 +475,143 @@ describe("DraftSessionView draft availability", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
+  const settingsDraft = (): DraftViewSnapshot => ({
+    kind: "resolved",
+    editorId: "task:71",
+    viewKey: "task:71",
+    workspace: "workspace",
+    projectName: "project",
+    projectPath: "/project",
+    remoteTid: 71,
+    text: "Task description",
+    title: "",
+    overrides: { prompt_template: "Edited prompt" },
+    settingsLocked: false,
+    errors: [],
+    serverSettings: {
+      entryPoint: "implement",
+      agent: "codex",
+      title: "",
+      overrides: {},
+    },
+    requestPrompts: vi.fn(),
+    entryPoint: "implement",
+    agent: "codex",
+    lifecycle: "present",
+    disabled: false,
+    metadataReady: true,
+    submitReady: true,
+    composerResetToken: 0,
+    onTitleChange: vi.fn(),
+    onOverridesChange: vi.fn(),
+    onTextChange: vi.fn(),
+    onEntryPointChange: vi.fn(),
+    onAgentChange: vi.fn(),
+    onSubmit: vi.fn(),
+  });
+
+  it("keeps validation feedback visible while Send is blocked", async () => {
+    const view = settingsDraft();
+    mount({ ...view, errors: ["Title must be under 200 characters"] });
+    const details =
+      container.querySelector<HTMLDetailsElement>(".task-settings")!;
+    expect(details.open).toBe(true);
+    expect(controls().send.disabled).toBe(false);
+    await act(() => {
+      details.open = false;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    expect(details.open).toBe(false);
+    await act(() => {
+      controls().send.click();
+    });
+    expect(view.onSubmit).toHaveBeenCalledOnce();
+    expect(details.open).toBe(true);
+    const alert = container.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toBe("Title must be under 200 characters");
+    expect(alert.closest("details:not([open])")).toBeNull();
+  });
+
+  it("marks a collapsed settings summary while an error is active", async () => {
+    const view = { ...settingsDraft(), overrides: {} };
+    mount({ ...view, errors: ["Invalid title"] });
+    const details =
+      container.querySelector<HTMLDetailsElement>(".task-settings")!;
+    const summary = details.querySelector("summary")!;
+    await act(() => {
+      details.open = false;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    expect(summary.textContent.trim()).toBe("Settings · error");
+    expect(summary.querySelector(".session-failed-label")?.textContent).toBe(
+      " · error",
+    );
+    await act(() => {
+      mount(view);
+    });
+    expect(summary.textContent.trim()).toBe("Settings");
+  });
+
+  it("reopens settings on a repeated rejection with the same reason", async () => {
+    const view = { ...settingsDraft(), errors: ["Entry point unavailable"] };
+    mount({ ...view, settingsErrorVersion: 1 });
+    const details =
+      container.querySelector<HTMLDetailsElement>(".task-settings")!;
+    await act(() => {
+      details.open = false;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    expect(details.open).toBe(false);
+    await act(() => {
+      mount({ ...view, settingsErrorVersion: 2 });
+    });
+    expect(details.open).toBe(true);
+    expect(details.querySelector('[role="alert"]')?.textContent).toBe(
+      view.errors[0],
+    );
+  });
+
+  it("keeps printable key events in settings controls", async () => {
+    mount(settingsDraft());
+    await act(() => {
+      const details =
+        container.querySelector<HTMLDetailsElement>(".task-settings")!;
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    for (const [selector, key] of [
+      ["select", "m"],
+      ["button", " "],
+      ["input", "a"],
+    ] as const) {
+      const control = container.querySelector<HTMLElement>(
+        `.task-settings ${selector}`,
+      )!;
+      control.focus();
+      control.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, key }),
+      );
+      expect(document.activeElement).toBe(control);
+    }
+  });
+
+  it("refreshes preview when server settings change with the local edit held constant", async () => {
+    const view = settingsDraft();
+    const { requestPrompts, overrides } = view;
+    mount(view);
+    await act(() => {
+      const details =
+        container.querySelector<HTMLDetailsElement>(".task-settings")!;
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    expect(requestPrompts).toHaveBeenCalledTimes(1);
+    await act(() => {
+      mount({ ...view, serverSettings: { ...view.serverSettings, overrides } });
+    });
+    expect(requestPrompts).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects dropped attachments while a resolved draft is submitting", async () => {
     const imageReader = mockImageReader();
     const onEntryPointChange = vi.fn();
@@ -430,6 +624,19 @@ describe("DraftSessionView draft availability", () => {
       projectPath: "/project",
       remoteTid: 71,
       text: "submit this",
+      title: "",
+      overrides: {},
+      settingsLocked: false,
+      errors: [],
+      serverSettings: {
+        title: "",
+        overrides: {},
+        entryPoint: null,
+        agent: null,
+      },
+      onTitleChange: vi.fn(),
+      onOverridesChange: vi.fn(),
+      requestPrompts: vi.fn(),
       entryPoint: "implement",
       agent: "codex",
       lifecycle: "submitting",

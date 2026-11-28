@@ -162,6 +162,13 @@ export interface TaskSettingsMessage {
   overrides: TaskOverrides;
 }
 
+export interface TaskWriteResultMessage {
+  type: "task_write_result";
+  tid: number;
+  correlation_id: string;
+  error?: string;
+}
+
 export interface TaskPromptNone {
   outcome: "none";
 }

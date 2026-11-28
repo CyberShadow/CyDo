@@ -173,7 +173,13 @@ describe("task observation activity facts", () => {
 });
 
 describe("draft projection validation", () => {
-  const form = { text: "new text", entryPoint: "entry", agent: "agent" };
+  const form = {
+    text: "new text",
+    title: "",
+    overrides: {},
+    entryPoint: "entry",
+    agent: "agent",
+  };
   const task = {
     ...makeTaskState(71, false),
     projectPath: "/project",

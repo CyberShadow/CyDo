@@ -58,6 +58,7 @@ export const controlDisposition = {
   agent_usage: "global", // Updates the usage display.
   task_settings: "global", // Supplies task settings to the browser.
   task_prompts: "global", // Updates the draft prompt preview.
+  task_write_result: "global", // Settles a browser-owned write.
   error: "fail", // The browser displays the error; the harness fails the test.
 } satisfies Record<
   ControlMessage["type"],
@@ -144,6 +145,7 @@ export function taskStateFromEntry(
       ...base,
       usageProfile,
       uuid: existingUuid ?? base.uuid,
+      overrides: entry.overrides,
       childCount: entry.child_count,
       creatorTid: entry.creator_tid || undefined,
       serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
@@ -166,6 +168,7 @@ export function taskStateFromEntry(
     hasPendingQuestion: entry.hasPendingQuestion || false,
     historyLoaded: needsHistory ? false : existing.historyLoaded,
     title: entry.title || existing.title,
+    overrides: entry.overrides,
     workspace: workspace || existing.workspace,
     projectPath: projectPath || existing.projectPath,
     parentTid: entry.parent_tid || existing.parentTid,

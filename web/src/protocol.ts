@@ -472,7 +472,6 @@ export interface DraftUpdatedMessage {
   tid: number;
   old_draft: string;
   new_draft: string;
-  correlation_id?: string;
 }
 export type UsageUiConfig = ServerUsageUi;
 export type SidebarUiConfig = Partial<ServerSidebarUi>;
@@ -540,6 +539,7 @@ export type ControlMessage =
   | AskUserQuestionControlMessage
   | PermissionPromptControlMessage
   | DraftUpdatedMessage
+  | import("./generated/protocol").TaskWriteResultMessage
   | ServerStatusMessage
   | TaskDeletedMessage
   | NoticesListMessage

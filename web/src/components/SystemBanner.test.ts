@@ -293,23 +293,66 @@ describe("task bar", () => {
     expect(document.activeElement).toBe(input);
   });
 
-  it("keeps editing until the saved title is accepted", async () => {
+  it("ignores a peer title echo and closes on the write result", async () => {
     const root = roots.create();
     const onSetTitle = vi.fn();
     roots.render(titleBar(onSetTitle), root);
     const input = await openTitleEditor(root);
-    await typeTitle(input, "  Revised title  ");
+    await typeTitle(input, "\ufeffRevised title");
     await click(panelButton(root, "Save"));
-    expect(onSetTitle).toHaveBeenCalledExactlyOnceWith("Revised title");
-    expect(titleInput(root)!.value).toBe("  Revised title  ");
+    expect(onSetTitle).toHaveBeenCalledExactlyOnceWith(
+      "\ufeffRevised title",
+      expect.any(Function),
+    );
+    expect(titleInput(root)!.value).toBe("\ufeffRevised title");
 
     await act(() => {
-      roots.render(titleBar(onSetTitle, "Revised title"), root);
+      roots.render(titleBar(onSetTitle, "\ufeffRevised title"), root);
+    });
+    expect(titleInput(root)).not.toBeNull();
+    await act(() => {
+      (onSetTitle.mock.calls[0]![1] as (success: boolean) => void)(true);
     });
     expect(titleInput(root)).toBeNull();
     expect(root.querySelector(".task-panel-title")?.textContent).toContain(
       "Revised title",
     );
+  });
+
+  it("guards duplicate title submissions until the receipt settles", async () => {
+    const root = roots.create();
+    const onSetTitle = vi.fn();
+    roots.render(titleBar(onSetTitle), root);
+    const input = await openTitleEditor(root);
+    await click(panelButton(root, "Save"));
+    await typeTitle(input, "Edited while waiting");
+    await click(panelButton(root, "Save"));
+    expect(onSetTitle).toHaveBeenCalledTimes(1);
+    await act(() => {
+      (onSetTitle.mock.calls[0]![1] as (success: boolean) => void)(false);
+    });
+    await click(panelButton(root, "Save"));
+    expect(onSetTitle).toHaveBeenCalledTimes(2);
+  });
+
+  it("a previous receipt does not close a newly opened title editor", async () => {
+    const root = roots.create();
+    const onSetTitle = vi.fn();
+    const updatedTitle = "Revised title";
+    roots.render(titleBar(onSetTitle), root);
+    const input = await openTitleEditor(root);
+    await typeTitle(input, updatedTitle);
+    await click(panelButton(root, "Save"));
+    await act(() => {
+      roots.render(titleBar(onSetTitle, updatedTitle), root);
+    });
+    await click(panelButton(root, "Cancel"));
+    await click(root.querySelector('[aria-label="Edit title"]')!);
+    expect(titleInput(root)!.value).toBe(updatedTitle);
+    await act(() => {
+      (onSetTitle.mock.calls[0]![1] as (success: boolean) => void)(true);
+    });
+    expect(titleInput(root)).not.toBeNull();
   });
 
   it("returns to the read-only title when saving it unchanged", async () => {
@@ -318,9 +361,16 @@ describe("task bar", () => {
     roots.render(titleBar(onSetTitle), root);
     await openTitleEditor(root);
     await click(panelButton(root, "Save"));
+    expect(titleInput(root)).not.toBeNull();
+    await act(() => {
+      (onSetTitle.mock.calls[0]![1] as (success: boolean) => void)(true);
+    });
     expect(titleInput(root)).toBeNull();
     expect(root.querySelector(".task-panel")).not.toBeNull();
-    expect(onSetTitle).not.toHaveBeenCalled();
+    expect(onSetTitle).toHaveBeenCalledExactlyOnceWith(
+      "Review task",
+      expect.any(Function),
+    );
   });
 
   it("keeps the editor open when a modal dialog is dismissed", async () => {

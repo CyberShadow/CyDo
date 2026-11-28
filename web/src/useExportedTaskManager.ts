@@ -245,6 +245,7 @@ export function useExportedTaskManager(): TaskManager {
     undoDismiss: noop,
     dismissAttention: noop,
     clearInputDraft: noop,
+    pendingTitleSaves: new Set<number>(),
     setTaskTitle: noop,
     setArchived: noop,
     saveDraft: () => false,

@@ -1336,13 +1336,16 @@ test("submitting during a held empty create delivers one raw message after ackno
   const outbound = { tid: tidA, direction: "browser-to-server" } as const;
   const historyRequests = proxy.controls("request_history", outbound);
   const entryPointUpdates = proxy.controls("set_entry_point", outbound);
+  const draftWrites = proxy.controls("set_draft", outbound);
   expect(historyRequests).toHaveLength(1);
   expect(entryPointUpdates).toHaveLength(1);
   expect(entryPointUpdates[0]!.frame.entry_point).toBe("blank");
   expect(historyRequests[0]!.order).toBeLessThan(rawMessages[0]!.order);
   expect(entryPointUpdates[0]!.order).toBeLessThan(rawMessages[0]!.order);
   expect(proxy.controls("set_agent_name", outbound)).toHaveLength(0);
-  expect(proxy.controls("set_draft", outbound)).toHaveLength(0);
+  expect(draftWrites).toHaveLength(1);
+  expect(draftWrites[0]!.frame.content).toBe(prompt);
+  expect(draftWrites[0]!.order).toBeLessThan(rawMessages[0]!.order);
   expect(rawMessages).toHaveLength(1);
   expect(rawMessages[0]!.nonce).toBeTruthy();
   expect(rawMessages[0]!.nonce).not.toBe(correlationA);
@@ -1362,7 +1365,7 @@ test("submitting during a held empty create delivers one raw message after ackno
 
   expect(proxy.createRequests).toHaveLength(1);
   expect(messagesForTid()).toEqual(rawMessages);
-  expect(proxy.controls("set_draft", outbound)).toHaveLength(0);
+  expect(proxy.controls("set_draft", outbound)).toEqual(draftWrites);
   await expect(page.locator(".sidebar-item .draft-label")).toHaveCount(0);
 });
 
@@ -1464,9 +1467,7 @@ test("detached acknowledgement persists the latest controlled form without routi
   await expect(
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("blank");
-  const selectedAgent = await page
-    .locator(".agent-picker:visible")
-    .inputValue();
+  const selectedAgent = await page.locator(".agent-picker:visible").inputValue();
   const latestText = "latest detached acknowledgement text\nsecond line";
   await input.fill(latestText);
   await expectControlledTextarea(page, latestText);
@@ -1493,15 +1494,6 @@ test("detached acknowledgement persists the latest controlled form without routi
   await expect
     .poll(
       () =>
-        proxy.controls("set_agent_name", {
-          tid: tidA,
-          direction: "browser-to-server",
-        }).length,
-    )
-    .toBe(1);
-  await expect
-    .poll(
-      () =>
         proxy.controls("set_draft", {
           tid: tidA,
           direction: "browser-to-server",
@@ -1514,12 +1506,10 @@ test("detached acknowledgement persists the latest controlled form without routi
       direction: "browser-to-server",
     })[0]!.frame.entry_point,
   ).toBe("blank");
-  expect(
-    proxy.controls("set_agent_name", {
-      tid: tidA,
-      direction: "browser-to-server",
-    })[0]!.frame.agent_name,
-  ).toBe(selectedAgent);
+  expect(proxy.controls("set_agent_name", {
+    tid: tidA,
+    direction: "browser-to-server",
+  })).toHaveLength(0);
   expect(
     proxy.controls("set_draft", {
       tid: tidA,
