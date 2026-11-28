@@ -2117,3 +2117,15 @@ unittest
 		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.blockUuid),
 	]);
 }
+
+@("Malformed Claude transcript rows use the parsed type only to route the diagnostic")
+unittest
+{
+	import std.exception : assertThrown;
+
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"hello"}`;
+	assert(Row.parse(enqueue).kind == RowKind.queueOperation);
+	foreach (line; ["", `"queue-operation"`, `{"type":"user"} garbage`])
+		assert(Row.parse(line) == Row.init, line);
+	assertThrown!ClaudeQueueHistoryError(Row.parse(enqueue ~ " garbage"));
+}

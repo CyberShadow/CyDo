@@ -3904,3 +3904,25 @@ JSON", promptDisplay);
 	]
 JSON");
 }
+
+@("Malformed native user rows preserve the enqueue anchor without a checkpoint UUID")
+unittest
+{
+	enum tid = 1;
+	auto td = TaskData(tid, "local", "/tmp");
+	HistoryEventPipelineHost host;
+	host.getTask = (int t) => t == tid ? &td : null;
+	auto pipeline = new HistoryEventPipeline(host);
+	enum queued = `{"type":"item/started","item_type":"user_message","uuid":"enqueue-1"}`;
+	enum nativeUser = `{"type":"user","uuid":"native-user","message":{"role":"user","content":"hello"}}`;
+
+	foreach (line; ["", `"user"`, nativeUser ~ " garbage"])
+	{
+		pipeline.registerVisibleTurnAnchorFromEvent(tid, 0, queued, line);
+		assert(td.resolvedEnqueueAnchors() == ["enqueue-1"]);
+		assert(td.checkpointUuidForAnchor("enqueue-1").length == 0, line);
+	}
+
+	pipeline.registerVisibleTurnAnchorFromEvent(tid, 0, queued, nativeUser);
+	assert(td.checkpointUuidForAnchor("enqueue-1") == "native-user");
+}

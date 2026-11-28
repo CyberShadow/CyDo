@@ -2125,3 +2125,12 @@ unittest
 	foreach (entry; task.nativeSendTimeline().split(", "))
 		assert(entry.endsWith(" uuid=native-uuid correlation_id=follow-up:1 generation=4"), entry);
 }
+
+@("Malformed JSON is rejected by the queue operation classifier")
+unittest
+{
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue"}`;
+	assert(isQueueOperation(enqueue));
+	foreach (line; ["", `"queue-operation"`, enqueue ~ " garbage"])
+		assert(!isQueueOperation(line), line);
+}

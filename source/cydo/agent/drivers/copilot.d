@@ -534,14 +534,14 @@ class CopilotAgent : Agent
 
 	private static TranslatedEvent[] translateHistoryLine(string line, int lineNum)
 	{
-		import std.algorithm : canFind;
 		import std.uuid : randomUUID;
-		if (!line.canFind(`"type":"`))
-			return null;
 
 		CpPersistedEventBase base;
 		try base = jsonParse!CpPersistedEventBase(line);
 		catch (Exception)
+			return null;
+
+		if (base.type is null)
 			return null;
 
 		import cydo.protocol : parseIso8601Timestamp;
@@ -839,8 +839,14 @@ class CopilotAgent : Agent
 
 	bool isForkableLine(string line)
 	{
-		import std.algorithm : canFind;
-		return line.canFind(`"type":"user.message"`) || line.canFind(`"type":"assistant.message"`);
+		@JSONPartial static struct TypeProbe { string type; }
+		try
+		{
+			auto type = jsonParse!TypeProbe(line).type;
+			return type == "user.message" || type == "assistant.message";
+		}
+		catch (Exception)
+			return false;
 	}
 
 	@property bool needsBash() { return true; }
@@ -2000,7 +2006,15 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 		// Emit the full input as a single input_json_delta so the UI can
 		// display it during streaming.
-		if (inputJson.length > 0 && inputJson != "{}")
+		bool emptyObject;
+		try
+		{
+			auto arguments = jsonParse!(Nullable!(JSONFragment[string]))(inputJson);
+			emptyObject = !arguments.isNull && arguments.get.length == 0;
+		}
+		catch (Exception) {}
+
+		if (!emptyObject)
 		{
 			ItemDeltaEvent inputDeltaEv;
 			inputDeltaEv.item_id    = id;
@@ -4841,4 +4855,160 @@ version (linux) unittest
 	server.unregisterSession(sessionId);
 	failing.handleStartupFailure(new Exception("session setup failed"));
 	assert(exits == [1]);
+}
+
+@("Copilot history skips malformed records")
+unittest
+{
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	enum prompt = `{"type":"user.message","id":"prompt","data":{"content":"hello"}}`;
+	foreach (line; ["", `"user.message"`, prompt ~ " garbage"])
+		assert(replay.translateHistoryLine(line, 1).length == 0, toJson(line));
+	assert(replay.translateHistoryLine(prompt, 1).length == 1);
+}
+
+@("Copilot replay validates timestamps before dispatching typed rows")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	assert(replay.translateHistoryLine(`{"timestamp":"invalid"}`, 1).length == 0);
+	foreach (line; [
+		`{"type":"unknown","timestamp":"invalid"}`,
+		`{"type":"subagent.started","timestamp":"invalid"}`,
+		`{"type":"assistant.message","timestamp":"invalid","data":{"content":""}}`,
+	])
+		assertThrown!Exception(replay.translateHistoryLine(line, 1));
+}
+
+@("Copilot session metadata skips malformed records and continues reading")
+unittest
+{
+	import std.file : remove, tempDir, write;
+	import std.uuid : randomUUID;
+
+	auto path = buildPath(tempDir(), "cydo-copilot-malformed-meta-" ~ randomUUID().toString() ~ ".jsonl");
+	scope(exit) remove(path);
+	auto agent = new CopilotAgent;
+	DiscoveredSession session;
+	session.exactHistoryPath = path;
+	enum malformed = "\n" ~ `"user.message"` ~ "\n"
+		~ `{"type":"session.start","data":{"context":{"cwd":"/discard"}}} garbage` ~ "\n"
+		~ `{"type":"user.message","data":{"content":"discard"}} garbage` ~ "\n";
+	write(path, malformed);
+	auto meta = agent.readSessionMeta(session);
+	assert(meta.title.length == 0 && meta.projectPath.length == 0 && !meta.hasMessages);
+
+	write(path, malformed
+		~ `{"type":"session.start","data":{"context":{"cwd":"/workspace"}}}` ~ "\n"
+		~ `{"type":"user.message","data":{"content":"hello"}}` ~ "\n");
+	meta = agent.readSessionMeta(session);
+	assert(meta.title == "hello" && meta.projectPath == "/workspace" && meta.hasMessages);
+}
+
+@("Malformed Copilot history records cannot supply prompt identities")
+unittest
+{
+	auto agent = new CopilotAgent;
+	agent.setSystemKeyword("SYSTEM");
+	enum prompt = `{"type":"user.message","id":"prompt","data":{"content":"hello"}}`;
+	foreach (line; ["", `"user.message"`, prompt ~ " garbage"])
+	{
+		assert(!agent.isHistoryPrompt(line), toJson(line));
+		assert(!agent.historyRecordIdMatchesLine(line, 1, "prompt"), toJson(line));
+		assert(!agent.historyRecordIdMatchesLine(line, 1, ""), toJson(line));
+		assert(agent.extractPersistedHistoryBoundaries(line ~ "\n").length == 0, toJson(line));
+	}
+
+	assert(agent.isHistoryPrompt(prompt));
+	assert(agent.historyRecordIdMatchesLine(prompt, 1, "prompt"));
+	auto boundaries = agent.extractPersistedHistoryBoundaries(prompt ~ "\n");
+	assert(boundaries.length == 1 && boundaries[0].anchor == "prompt");
+}
+
+@("Copilot tool starts preserve arguments and emit a delta for nonempty objects and non-objects")
+unittest
+{
+	foreach (arguments; [`{"path":"README.md"}`, `[]`, `"{broken"`, `null`])
+	{
+		auto session = new CopilotSession(null, 1, "tool-arguments", "", ".");
+		string[] output;
+		session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
+
+		SdkEvent event;
+		event.type = "tool.execution_start";
+		event.timestamp = "2026-03-30T14:29:14.993Z";
+		event.data = jsonParse!(typeof(event.data))(
+			`{"toolCallId":"call","toolName":"read","arguments":` ~ arguments ~ "}");
+		session.handleEvent(event);
+
+		assert(output.length == 2, arguments);
+		auto started = jsonParse!ItemStartedEvent(output[0]);
+		assert(started.type == "item/started" && started.item_type == "tool_use");
+		assert(started.item_id == "call" && started.input.json == arguments);
+		auto delta = jsonParse!ItemDeltaEvent(output[1]);
+		assert(delta.type == "item/delta" && delta.delta_type == "input_json_delta");
+		assert(delta.item_id == started.item_id && delta.content == arguments);
+	}
+}
+
+@("Copilot rejects malformed tool start JSON before emitting events")
+unittest
+{
+	auto session = new CopilotSession(null, 1, "malformed-tool-start", "", ".");
+	session.onOutput = (TranslatedEvent event) { assert(false, event.translated); };
+	session.handleToolExecutionStart(JSONFragment(
+		`{"toolCallId":"call","toolName":"read","arguments":{broken}`));
+}
+
+@("Copilot history translates a prompt with whitespace around the type separator")
+unittest
+{
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto events = replay.translateHistoryLine(
+		`{"type" : "user.message","id":"prompt","data":{"content":"hello"}}`, 1);
+	assert(events.length == 1);
+	auto started = jsonParse!ItemStartedEvent(events[0].translated);
+	assert(started.type == "item/started" && started.item_type == "user_message");
+	assert(started.uuid == "prompt");
+	assert(started.content.length == 1 && started.content[0].text == "hello");
+}
+
+@("Copilot fork classification rejects malformed history")
+unittest
+{
+	auto agent = new CopilotAgent;
+	foreach (line; ["", `"user.message"`, `{"type":"user.message","id":"prompt"} garbage`])
+		assert(!agent.isForkableLine(line), toJson(line));
+}
+
+@("Copilot fork classification uses the top-level type regardless of spacing")
+unittest
+{
+	auto agent = new CopilotAgent;
+	assert(agent.isForkableLine(`{"type" : "user.message","id":"prompt"}`));
+	assert(agent.isForkableLine(`{"type" : "assistant.message","id":"reply"}`));
+	assert(!agent.isForkableLine(`{"data":{"type":"user.message"},"type":"session.start","id":"start"}`));
+}
+
+@("Copilot tool starts suppress the input delta for empty objects")
+unittest
+{
+	foreach (arguments; ["{}", "{ }", "{\n}"])
+	{
+		auto session = new CopilotSession(null, 1, "empty-tool-arguments", "", ".");
+		string[] output;
+		session.onOutput = (TranslatedEvent event) { output ~= event.translated; };
+
+		// SDK event data is reserialized before dispatch, which strips whitespace.
+		// Call the handler with a fragment to exercise each spelling at the parse site.
+		session.handleToolExecutionStart(JSONFragment(
+			`{"toolCallId":"call","toolName":"read","arguments":` ~ arguments ~ "}"));
+
+		assert(output.length == 1, toJson(arguments));
+		auto started = jsonParse!ItemStartedEvent(output[0]);
+		assert(started.type == "item/started" && started.item_type == "tool_use");
+		assert(started.item_id == "call" && started.input.json == arguments);
+	}
 }

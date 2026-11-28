@@ -12156,6 +12156,31 @@ unittest
 }
 
 
+@("Malformed Claude transcript attachments leave the native submission pending")
+unittest
+{
+	enum uuid = "00000000-0000-4000-8000-000000000001";
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	fixture.attachClaudeMirror(tid);
+	auto td = &app.tasks[tid];
+	td.reserveNativeSubmission(uuid, true, td.history.generation, "nonce");
+
+	enum attachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"`
+		~ uuid ~ `"}}`;
+	foreach (line; ["", `"attachment"`, attachment ~ " garbage"])
+	{
+		// Exercise the admission callback directly since the mirror can filter malformed rows upstream.
+		app.admitClaudeQueueRow(tid, line, 1, false, null);
+		assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.pending, line);
+	}
+
+	assert(app.admitClaudeQueueRow(tid, attachment, 2, false, null));
+	assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.absorbed);
+}
+
 @("Claude mirror recognizes the canonical echo after nested user-shaped tool input")
 unittest
 {

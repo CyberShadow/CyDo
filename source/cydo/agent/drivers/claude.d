@@ -4507,6 +4507,41 @@ unittest
 	assert(resolved == ["prompt"], "the canonical mirrored row must resolve the live user item");
 }
 
+@("Malformed Claude history rows are neither prompts nor fork points")
+unittest
+{
+	auto agent = new ClaudeCodeAgent;
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}}`;
+	assert(agent.isHistoryPrompt(prompt));
+	assert(agent.isForkableLine(prompt));
+	foreach (line; ["", `"user"`, prompt ~ " garbage"])
+	{
+		assert(!agent.isHistoryPrompt(line), toJson(line));
+		assert(!agent.isForkableLine(line), toJson(line));
+	}
+}
+
+@("Malformed Claude stdout emits a non-JSON diagnostic")
+unittest
+{
+	import cydo.protocol : AgentUnrecognizedEvent;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+	foreach (line; ["", `"queue-operation"`,
+		`{"type":"queue-operation","operation":"enqueue","content":"hello"} garbage`])
+	{
+		events = null;
+		session.translateLiveLine(line);
+		assert(events.length == 1, toJson(line));
+		auto diagnostic = jsonParse!AgentUnrecognizedEvent(events[0].translated);
+		assert(diagnostic.type == "agent/unrecognized" && diagnostic.reason == "non-JSON output");
+		assert(events[0].raw == toJson(line));
+	}
+}
+
 @("Claude stdout preserves a top-level slash-spelled queue operation")
 unittest
 {
@@ -5266,21 +5301,21 @@ unittest
 	assert(completed.extras.json == `{"caller":{"type":"stage3-unknown-caller"}}`);
 }
 
+@("Malformed Claude history input emits a parse diagnostic")
 unittest
 {
-	@JSONPartial static struct EventTypeProbe
+	import std.algorithm : startsWith;
+	import cydo.protocol : AgentUnrecognizedEvent;
+
+	foreach (line; ["", `"user"`, "null",
+		`{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}} garbage`])
 	{
-		string type;
+		auto translated = translateClaudeHistoryEvent(line);
+		assert(translated.length == 1, toJson(line));
+		assert(translated[0].raw == line);
+		auto diagnostic = jsonParse!AgentUnrecognizedEvent(translated[0].translated);
+		assert(diagnostic.type == "agent/unrecognized" && diagnostic.reason.startsWith("history parse error: "));
 	}
-
-	auto translated = translateClaudeHistoryEvent("null");
-	assert(translated.length == 1);
-	assert(translated[0].translated != "null");
-	assert(translated[0].translated.length > 0);
-	assert(translated[0].raw == "null");
-
-	auto ev = jsonParse!EventTypeProbe(translated[0].translated);
-	assert(ev.type == "agent/unrecognized");
 }
 
 /// Claude Code assistant-message fields that CyDo does not use yet.
