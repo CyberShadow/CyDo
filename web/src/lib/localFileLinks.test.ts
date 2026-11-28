@@ -1,7 +1,25 @@
 import { expect, it } from "vitest";
 import { classifyLinkTarget } from "./localFileLinks";
 
+it.each(["/w", null])(
+  "classifies a task link with base directory %s",
+  (baseDir) => {
+    expect(classifyLinkTarget("/task/123", baseDir)).toEqual({
+      kind: "task",
+      tid: 123,
+    });
+  },
+);
+
 it.each([
+  ["/task/123/x", "/w", "/task/123/x"],
+  ["/task/123#x", "/w", "/task/123"],
+  ["/task/12a", "/w", "/task/12a"],
+  ["/task/", "/w", "/task"],
+  ["/tasks/12", "/w", "/tasks/12"],
+  ["/w/task/12", "/w", "/w/task/12"],
+  ["task/12", "/w", "/w/task/12"],
+  ["file:///task/12", null, "/task/12"],
   ["/abs/a.png", null, "/abs/a.png"],
   ["rel/a.md", "/w", "/w/rel/a.md"],
   ["../x", "/w/docs", "/w/x"],
@@ -20,6 +38,7 @@ it.each([
 });
 
 it.each([
+  "https://x/task/12",
   "#top",
   "https://example.org/x",
   "https://example.com:8080",
@@ -33,6 +52,7 @@ it.each([
 it.each([
   ["file://other/x", "file URL names another host"],
   ["file:///50%.png", "malformed file URL"],
+  ["task/12", "relative path; the working directory is not known"],
   ["relative.md", "relative path; the working directory is not known"],
   ["", "empty path"],
 ])("reports %j as unresolved without a working directory", (url, reason) => {
@@ -47,3 +67,21 @@ it.each(["", "relative"])(
     );
   },
 );
+
+it.each(["9007199254740993", "9".repeat(310)])(
+  "treats an unsafe task ID %s as a local path",
+  (digits) => {
+    const path = `/task/${digits}`;
+    expect(classifyLinkTarget(path, "/w")).toEqual({ kind: "local", path });
+  },
+);
+
+it.each([
+  ["9007199254740991", Number.MAX_SAFE_INTEGER],
+  ["007", 7],
+])("preserves the task ID for %s", (digits, tid) => {
+  expect(classifyLinkTarget(`/task/${digits}`, "/w")).toEqual({
+    kind: "task",
+    tid,
+  });
+});

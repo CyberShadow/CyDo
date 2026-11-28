@@ -10,15 +10,17 @@ import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import { useHighlight, renderHighlightedSource } from "../highlight";
 import { useCurrentTheme } from "../useTheme";
 import { CopyButton, CodePre } from "./CopyButton";
+import { TaskLink } from "./TaskLink";
 import { LocalFileContext } from "./LocalFileContext";
 import { LiveFilePreview } from "./file-preview/LiveFilePreview";
 import {
-  collectLocalFileLinks,
+  collectHostedLinks,
   type FileLinkNode,
   type LinkTarget,
 } from "../lib/localFileLinks";
 
 import type {
+  Link,
   Root,
   RootContent,
   PhrasingContent,
@@ -297,6 +299,7 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
 }
 
 type HostedLink =
+  | Extract<LinkTarget, { kind: "task" }>
   | Extract<LinkTarget, { kind: "unresolved" }>
   | (Extract<LinkTarget, { kind: "local" }> & {
       expanded: boolean;
@@ -323,11 +326,11 @@ function useLinkHost(
   const occurrences = new Map<string, number>();
   const panelsByGroup = groups.map((nodes) => {
     const panels: VNode[] = [];
-    for (const { node, target, anchor } of collectLocalFileLinks(
+    for (const { node, target, anchor } of collectHostedLinks(
       nodes,
       access?.baseDir ?? null,
     )) {
-      if (target.kind === "unresolved") {
+      if (target.kind === "unresolved" || target.kind === "task") {
         links.set(node, target);
         continue;
       }
@@ -401,6 +404,11 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   if (!host) throw new Error("Markdown link has no host");
   const insideAnchor = useContext(InsideAnchorContext);
   const link = host.links.get(node);
+  if (link?.kind === "task") {
+    if (node.type !== "link") throw new Error("Task reference must be a link");
+    if (insideAnchor) return <InlineChildren nodes={node.children} />;
+    return <TaskReference node={node} tid={link.tid} />;
+  }
   const label =
     node.type === "link" ? (
       <InlineChildren nodes={node.children} />
@@ -454,6 +462,26 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       {!insideAnchor && (
         <LocalFileControls path={path} expanded={expanded} toggle={toggle} />
       )}
+    </span>
+  );
+}
+
+function TaskReference({ node, tid }: { node: Link; tid: number }) {
+  const [child] = node.children;
+  const bare =
+    node.children.length === 1 &&
+    child?.type === "text" &&
+    child.value === String(tid);
+  return (
+    <span class="markdown-task-reference">
+      {!bare && (
+        <>
+          <span class="markdown-task-reference-label">
+            <InlineChildren nodes={node.children} />
+          </span>{" "}
+        </>
+      )}
+      <TaskLink tid={tid} layout="chip" testId="markdown-task-reference" />
     </span>
   );
 }

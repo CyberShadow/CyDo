@@ -1804,12 +1804,12 @@ button.task-bar-title {
   color: var(--text-dim);
 }
 
-.markdown a {
+.markdown a:not(.task-link) {
   color: var(--info);
   text-decoration: none;
 }
 
-.markdown a:hover {
+.markdown a:not(.task-link):hover {
   text-decoration: underline;
 }
 
@@ -4711,6 +4711,20 @@ a.task-link:hover .task-link-title {
 
 .task-link-chip {
   flex: 0 1 auto;
+}
+
+.markdown-task-reference > .task-link {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-template-columns: auto minmax(0, max-content);
+  grid-auto-columns: auto;
+  vertical-align: middle;
+  font-weight: normal;
+  font-style: normal;
+}
+
+.markdown-task-reference-label {
+  color: var(--text-dim);
 }
 
 .tool-header > .task-link-chip {

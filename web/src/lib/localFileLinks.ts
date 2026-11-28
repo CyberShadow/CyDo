@@ -8,6 +8,7 @@ import type {
 
 export type LinkTarget =
   | { kind: "web" }
+  | { kind: "task"; tid: number }
   | { kind: "local"; path: string }
   | { kind: "unresolved"; reason: string };
 
@@ -32,6 +33,11 @@ export function classifyLinkTarget(
 ): LinkTarget {
   if (baseDir !== null && !baseDir.startsWith("/")) {
     throw new Error("A local file base directory must be absolute");
+  }
+  const task = /^\/task\/(\d+)$/.exec(url);
+  if (task) {
+    const tid = Number(task[1]);
+    if (Number.isSafeInteger(tid)) return { kind: "task", tid };
   }
   if (url.startsWith("#")) return { kind: "web" };
   if (/^file:/i.test(url)) {
@@ -70,7 +76,7 @@ export function classifyLinkTarget(
 
 export type FileLinkNode = Link | Image;
 
-export function collectLocalFileLinks(
+export function collectHostedLinks(
   nodes: readonly (PhrasingContent | TableCell)[],
   baseDir: string | null,
 ) {
@@ -82,8 +88,11 @@ export function collectLocalFileLinks(
   function visit(node: RootContent, anchor: Link | null) {
     if (node.type === "link" || node.type === "image") {
       const target = classifyLinkTarget(node.url, baseDir);
-      if (target.kind !== "web") links.push({ node, target, anchor });
-      else if (node.type === "link") anchor ??= node;
+      if (target.kind === "web") {
+        if (node.type === "link") anchor ??= node;
+      } else if (target.kind !== "task" || node.type === "link") {
+        links.push({ node, target, anchor });
+      }
     }
     if ("children" in node) {
       for (const child of node.children) visit(child, anchor);
