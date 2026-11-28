@@ -657,6 +657,22 @@ describe("Connection client behavior", () => {
     expect(replacement).toHaveBeenCalledOnce();
     expect(ordinary).not.toHaveBeenCalled();
   });
+  it("sends a request to background the specified tool call", () => {
+    const conn = new Connection();
+    conn.connect();
+
+    const ws = MockWebSocket.instances[0]!;
+    conn.backgroundToolCall(3, "toolu_x");
+
+    expect(ws.send).toHaveBeenCalledExactlyOnceWith(
+      JSON.stringify({
+        type: "background_tool_call",
+        tid: 3,
+        tool_use_id: "toolu_x",
+      }),
+    );
+  });
+
   it("sends task promotion with its target workspace", () => {
     const conn = new Connection();
     conn.connect();

@@ -132,6 +132,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         undo: vi.fn(),
         undoPreview: vi.fn(),
         unsendMessage: vi.fn(),
+        backgroundToolCall: vi.fn(),
         approveRetry: vi.fn(),
         undoConfirm: vi.fn(),
         undoDismiss: vi.fn(),

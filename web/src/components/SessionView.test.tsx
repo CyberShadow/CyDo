@@ -2,8 +2,10 @@
 import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
 import { ownedRoots } from "../test-support/preactAct";
+import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
+import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { withTaskLinks } from "../test-support/taskLinks";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
 import { resetTaskForHistoryReplay } from "../historyReplayReset";
@@ -30,10 +32,17 @@ import { SessionView } from "./SessionView";
 
 const roots = ownedRoots();
 
+beforeAll(() => {
+  configureTreeSitterAssets(installedTreeSitterBytes);
+});
+
 function session(
   state: Partial<TaskState> = {},
   exportMode = false,
   addToast?: ComponentProps<typeof SessionView>["addToast"],
+  onBackgroundToolCall?: ComponentProps<
+    typeof SessionView
+  >["onBackgroundToolCall"],
 ) {
   return withTaskLinks(
     <SessionView
@@ -45,6 +54,7 @@ function session(
       isActive={true}
       exportMode={exportMode}
       addToast={addToast}
+      onBackgroundToolCall={onBackgroundToolCall}
       onSend={() => {}}
       onInterrupt={() => {}}
       onStop={() => {}}
@@ -67,6 +77,57 @@ function session(
     />,
   );
 }
+
+it.each([
+  { alive: true, capability: {}, count: 0 },
+  {
+    alive: false,
+    capability: { supports_tool_call_backgrounding: true },
+    count: 0,
+  },
+  {
+    alive: true,
+    capability: { supports_tool_call_backgrounding: true },
+    count: 1,
+  },
+])(
+  "shows $count Background controls with alive=$alive and capability=$capability",
+  ({ alive, capability, count }) => {
+    let task = reduceMessage(
+      { ...makeTaskState(7), alive, historyLoaded: true },
+      {
+        type: "session/init",
+        session_id: "sid",
+        model: "claude-sonnet",
+        cwd: "/w",
+        tools: [],
+        agent_version: "1.0.0",
+        permission_mode: "default",
+        agent: "claude",
+        supports_file_revert: false,
+        ...capability,
+      },
+    );
+    task = reduceMessage(task, {
+      type: "item/started",
+      item_id: "bash-call",
+      item_type: "tool_use",
+      name: "Bash",
+      input: { command: "echo hello" },
+    });
+    task = reduceMessage(task, {
+      type: "task/started",
+      task_id: "bash-task",
+      tool_use_id: "bash-call",
+      is_backgrounded: false,
+    });
+
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(session(task, false, undefined, vi.fn()));
+
+    expect(root.querySelectorAll(".btn-background")).toHaveLength(count);
+  },
+);
 
 it("omits the creator label and chip when a session has no creator", () => {
   const root = document.createElement("div");

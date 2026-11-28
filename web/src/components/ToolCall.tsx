@@ -237,6 +237,7 @@ interface Props {
   input: Record<string, unknown>;
   result?: ToolResult;
   nativeTask?: NativeTaskRun;
+  onBackground?: (toolUseId: string) => void;
   /** Where the permission decision for this call stands, if reported. */
   permission?: ItemPermissionStage;
   streaming?: boolean;
@@ -2698,6 +2699,7 @@ export const ToolCall = memo(
     input,
     result,
     nativeTask,
+    onBackground,
     permission,
     streaming,
     children,
@@ -2714,6 +2716,7 @@ export const ToolCall = memo(
       enrichment,
     );
     const isAsk = askToolNames.has(qKey);
+    const [requested, setRequested] = useState(false);
     const [inputOpen, setInputOpen] = useState(
       isAsk ? !!result : defaultExpandedTools.has(qKey),
     );
@@ -2725,10 +2728,6 @@ export const ToolCall = memo(
       boolean | null
     >(null);
     const userToggledInput = useRef(false);
-    const userToggledResult = useRef(false);
-    const resultOpen =
-      resultOpenOverride ??
-      defaultResultExpanded(name, toolServer, driver, result);
     const isCreateTask = toolIs(name, driver, toolServer, "cydo:CreateTask");
     const createdTask =
       isCreateTask && result && !result.isError
@@ -2836,6 +2835,14 @@ export const ToolCall = memo(
       result != null &&
       result.toolResult != null &&
       typeof result.toolResult === "object";
+    const bashResult = useBashResult
+      ? (result.toolResult as Record<string, unknown>)
+      : null;
+    const bashBackgroundNotice =
+      bashResult?.stdout === "" &&
+      typeof bashResult.backgroundTaskId === "string"
+        ? resultText
+        : null;
     const shellActionCommand = isShellTool(name, driver, toolServer)
       ? extractShellActionCommand(result)
       : null;
@@ -2882,24 +2889,21 @@ export const ToolCall = memo(
       !shouldRenderSemanticOutput
         ? (extractShellOutput(name, toolServer, driver, result) ?? resultText)
         : null;
-    const semanticResultDefault =
-      view?.kind === "plan"
+    const semanticResultDefault = bashBackgroundNotice
+      ? null
+      : view?.kind === "plan"
         ? true
         : view?.kind === "git-object" ||
             view?.kind === "diff" ||
             semantic?.kind === "write"
           ? false
           : null;
-    useEffect(() => {
-      if (
-        semanticResultDefault === null ||
-        userToggledResult.current ||
-        resultOpenOverride !== null
-      )
-        return;
-      if (semanticResultDefault || !result?.isError)
-        setResultOpenOverride(semanticResultDefault);
-    }, [semanticResultDefault, result?.isError]);
+    const resultOpen =
+      resultOpenOverride ??
+      (semanticResultDefault === true || !result?.isError
+        ? semanticResultDefault
+        : null) ??
+      defaultResultExpanded(name, toolServer, driver, result);
     const taskOutputElement = useTaskOutputResult
       ? formatTaskOutputResult(result.toolResult as Record<string, unknown>)
       : null;
@@ -2917,11 +2921,8 @@ export const ToolCall = memo(
           result.toolResult as Record<string, unknown>,
         )
       : null;
-    const bashElement = useBashResult
-      ? formatBashResult(
-          result.toolResult as Record<string, unknown>,
-          onViewFile,
-        )
+    const bashElement = bashResult
+      ? formatBashResult(bashResult, onViewFile)
       : null;
     const resultImagesElement =
       !useReadHighlight && result ? renderResultImages(result.content) : null;
@@ -3106,6 +3107,20 @@ export const ToolCall = memo(
             onViewFile && (
               <ViewFileButton path={viewPaths[0]!} onViewFile={onViewFile} />
             )}
+          {onBackground && (
+            <button
+              class="btn btn-background"
+              disabled={requested}
+              title="Move to the background: the agent continues while this keeps running"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRequested(true);
+                onBackground(toolUseId!);
+              }}
+            >
+              Background
+            </button>
+          )}
         </div>
         {inputOpen &&
           name !== "fileChange" &&
@@ -3144,7 +3159,6 @@ export const ToolCall = memo(
             <div
               class="tool-result-header"
               onClick={() => {
-                userToggledResult.current = true;
                 setResultOpenOverride(!resultOpen);
               }}
             >
@@ -3154,7 +3168,12 @@ export const ToolCall = memo(
               <>
                 <div class="tool-result-container">
                   {!useReadHighlight && resultImagesElement}
-                  {shouldRenderSemanticOutput ? (
+                  {bashBackgroundNotice ? (
+                    <SmartResultPre
+                      content={bashBackgroundNotice}
+                      isError={result.isError}
+                    />
+                  ) : shouldRenderSemanticOutput ? (
                     semanticOutputElement
                   ) : semanticPlanFallbackOutput ? (
                     <ResultPre
@@ -3289,15 +3308,12 @@ export const ToolCall = memo(
                     taskListElement
                   ) : taskGetElement ? (
                     taskGetElement
-                  ) : useBashResult ? (
-                    (result.toolResult as Record<string, unknown>).stdout &&
+                  ) : bashResult ? (
+                    bashResult.stdout &&
                     !useSemanticShellRead &&
                     !useSemanticShellDiff ? (
                       <SmartResultPre
-                        content={
-                          (result.toolResult as Record<string, unknown>)
-                            .stdout as string
-                        }
+                        content={bashResult.stdout as string}
                         isError={result.isError}
                       />
                     ) : null
@@ -3342,6 +3358,7 @@ export const ToolCall = memo(
     prev.result === next.result &&
     prev.enrichment === next.enrichment &&
     prev.nativeTask === next.nativeTask &&
+    prev.onBackground === next.onBackground &&
     prev.permission === next.permission &&
     prev.streaming === next.streaming &&
     prev.children === next.children &&

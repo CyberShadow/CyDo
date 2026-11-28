@@ -278,6 +278,7 @@ function reduceSessionInitBootstrap(
     agent: msg.agent,
     agent_name: msg.agent_name,
     supports_file_revert: msg.supports_file_revert,
+    supports_tool_call_backgrounding: msg.supports_tool_call_backgrounding,
   });
   t.sessionStatus = null;
   return t;

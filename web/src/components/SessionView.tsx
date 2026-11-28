@@ -59,6 +59,7 @@ interface Props {
   onFork: (tid: number, anchor: string) => void;
   onUndo: (tid: number, anchor: string) => void;
   onUnsend?: (tid: number, nonce: string) => void;
+  onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
   onUndoConfirm: (
     tid: number,
@@ -108,6 +109,7 @@ function SessionViewInner({
   onFork,
   onUndo,
   onUnsend,
+  onBackgroundToolCall,
   onApproveRetry,
   onUndoConfirm,
   onUndoDismiss,
@@ -521,6 +523,11 @@ function SessionViewInner({
           onUndoDismiss={onUndoDismiss}
           onUnsend={
             task.alive && task.driver === "claude" ? onUnsend : undefined
+          }
+          onBackgroundToolCall={
+            task.alive && task.sessionInfo?.supports_tool_call_backgrounding
+              ? onBackgroundToolCall
+              : undefined
           }
           onApproveRetry={task.alive ? onApproveRetry : undefined}
           onEditMessage={

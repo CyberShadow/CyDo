@@ -354,6 +354,16 @@ export class Connection {
     );
   }
 
+  backgroundToolCall(tid: number, toolUseId: string) {
+    this.send(
+      JSON.stringify({
+        type: "background_tool_call",
+        tid,
+        tool_use_id: toolUseId,
+      }),
+    );
+  }
+
   sendInterrupt(tid: number) {
     this.send(JSON.stringify({ type: "interrupt", tid }));
   }

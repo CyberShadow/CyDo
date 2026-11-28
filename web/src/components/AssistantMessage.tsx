@@ -138,6 +138,7 @@ interface Props {
   resolvedBlocksByMsg?: Map<string, Block[]>;
   childrenByParent?: Map<string, DisplayMessage[]>;
   onViewFile?: (filePath: string) => void;
+  onBackgroundToolCall?: (toolUseId: string) => void;
   /** Overrule an auto mode classifier denial; absent when not possible. */
   onApproveRetry?: (toolName: string, input: unknown) => void;
   sessionId?: number | null;
@@ -193,6 +194,7 @@ export const AssistantMessage = memo(
     resolvedBlocksByMsg,
     childrenByParent,
     onViewFile,
+    onBackgroundToolCall,
     onApproveRetry,
     sessionId,
     semanticSelectors = true,
@@ -369,6 +371,13 @@ export const AssistantMessage = memo(
                         ? undefined
                         : block.nativeTask
                     }
+                    onBackground={
+                      block.nativeTask?.foreground === true &&
+                      block.nativeTask.status === "running" &&
+                      block.result === undefined
+                        ? onBackgroundToolCall
+                        : undefined
+                    }
                     permission={block.permission}
                     onViewFile={onViewFile}
                     enrichment={itemEnrichments?.get(
@@ -425,6 +434,7 @@ export const AssistantMessage = memo(
                                   resolvedBlocksByMsg={resolvedBlocksByMsg}
                                   childrenByParent={childrenByParent}
                                   onViewFile={onViewFile}
+                                  onBackgroundToolCall={onBackgroundToolCall}
                                   onApproveRetry={onApproveRetry}
                                   sessionId={sessionId}
                                   semanticSelectors={false}
@@ -518,6 +528,7 @@ export const AssistantMessage = memo(
     prev.itemEnrichments === next.itemEnrichments &&
     prev.resolvedBlocksByMsg === next.resolvedBlocksByMsg &&
     prev.onViewFile === next.onViewFile &&
+    prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.sessionId === next.sessionId &&
     prev.semanticSelectors === next.semanticSelectors,

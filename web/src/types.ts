@@ -278,6 +278,7 @@ export interface SessionInfo {
   agent?: string; // "claude" | "codex" | undefined
   agent_name?: string;
   supports_file_revert?: boolean;
+  supports_tool_call_backgrounding?: boolean;
 }
 
 export type TaskStatus =

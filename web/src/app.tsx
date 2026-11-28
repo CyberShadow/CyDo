@@ -61,6 +61,7 @@ function AppContent() {
     undo,
     undoPreview,
     unsendMessage,
+    backgroundToolCall,
     approveRetry,
     undoConfirm,
     undoDismiss,
@@ -631,6 +632,7 @@ function AppContent() {
                           onFork={fork}
                           onUndo={undoPreview}
                           onUnsend={unsendMessage}
+                          onBackgroundToolCall={backgroundToolCall}
                           onApproveRetry={approveRetry}
                           onUndoConfirm={undoConfirm}
                           onUndoDismiss={undoDismiss}

@@ -58,6 +58,7 @@ interface Props {
   onUndoDismiss?: (tid: number) => void;
   /** Withdraw a queued, not yet consumed message (by its send nonce). */
   onUnsend?: (tid: number, nonce: string) => void;
+  onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   /** Overrule an auto mode classifier denial (live tasks only). */
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
@@ -586,6 +587,7 @@ const MessageView = memo(
     onUndoSelect,
     onUndoDismiss,
     onUnsend,
+    onBackgroundToolCall,
     onApproveRetry,
     onEdit,
     onEditRaw,
@@ -605,6 +607,7 @@ const MessageView = memo(
     onUndoSelect?: UndoSelection;
     onUndoDismiss?: () => void;
     onUnsend?: (nonce: string) => void;
+    onBackgroundToolCall?: (toolUseId: string) => void;
     onApproveRetry?: (toolName: string, input: unknown) => void;
     onEdit?: (uuid: string, content: string) => void;
     onEditRaw?: (seq: number, content: string) => void;
@@ -689,6 +692,7 @@ const MessageView = memo(
             resolvedBlocksByMsg={resolvedBlocksByMsg}
             childrenByParent={childrenByParent}
             onViewFile={onViewFile}
+            onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
             sessionId={tid}
             itemEnrichments={itemEnrichments}
@@ -939,6 +943,7 @@ const MessageView = memo(
     prev.onUndoSelect === next.onUndoSelect &&
     prev.onUndoDismiss === next.onUndoDismiss &&
     prev.onUnsend === next.onUnsend &&
+    prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.onEdit === next.onEdit &&
     prev.actionBoundary?.kind === next.actionBoundary?.kind &&
@@ -1013,6 +1018,7 @@ export function MessageList({
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
+  onBackgroundToolCall,
   onApproveRetry,
   onEditMessage,
   onEditRawEvent,
@@ -1090,6 +1096,15 @@ export function MessageList({
           }
         : undefined,
     [onUnsend, taskTid],
+  );
+  const handleBackgroundToolCall = useMemo(
+    () =>
+      onBackgroundToolCall
+        ? (toolUseId: string) => {
+            onBackgroundToolCall(taskTid, toolUseId);
+          }
+        : undefined,
+    [onBackgroundToolCall, taskTid],
   );
   const handleApproveRetry = useMemo(
     () =>
@@ -1278,6 +1293,7 @@ export function MessageList({
                 onUndoSelect={handleUndoSelect}
                 onUndoDismiss={handleUndoDismiss}
                 onUnsend={isUnsendable(msg) ? handleUnsend : undefined}
+                onBackgroundToolCall={handleBackgroundToolCall}
                 onApproveRetry={handleApproveRetry}
                 onEdit={msg.type === "user" ? handleEditMessage : undefined}
                 onEditRaw={handleEditRawEvent}

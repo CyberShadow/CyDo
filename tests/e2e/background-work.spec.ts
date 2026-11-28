@@ -2,6 +2,7 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import {
   test,
   expect,
+  assistantText,
   enterSession,
   sendMessage,
   type Page,
@@ -218,6 +219,69 @@ test(
           .locator('[style*="display: contents"] .message-list .cydo-task-spec')
           .last(),
       ).toBeVisible();
+    } finally {
+      rmSync(fifo, { force: true });
+    }
+  },
+);
+
+test(
+  "a foreground Bash call can move to the background while it runs",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    const fifo = uniquePath();
+    const snapshots = captureTaskSnapshots(page);
+    try {
+      await enterSession(page);
+      await sendMessage(page, `run command ${blockOn(fifo)} && echo bg-released`);
+      await expect.poll(() => existsSync(fifo)).toBe(true);
+      const tid = await firstWorkingTid(snapshots);
+
+      const call = page.locator(".tool-call").filter({
+        has: page.locator(".tool-header").filter({ hasText: "Bash" }),
+      });
+      const icon = call.locator(".tool-header .tool-icon");
+      const spinner = icon.locator(".tool-icon-spinner");
+      const clock = icon.getByTitle("Running in background");
+      const background = call.getByRole("button", {
+        name: "Background",
+        exact: true,
+      });
+      await expect(spinner).toBeVisible();
+      await expect(background).toBeVisible();
+      await background.click();
+
+      await expect(background).toHaveCount(0);
+      await expect(
+        call
+          .locator(".tool-result-section")
+          .getByText(/manually backgrounded by user/),
+      ).toBeVisible();
+      await expect(clock).toBeVisible();
+      await expect(assistantText(page, "Done.").first()).toBeVisible();
+      const settled = () =>
+        sinceFirstTurn(snapshots, tid).find(
+          (s) => !s.isProcessing && s.status !== "active",
+        );
+      await expect.poll(() => settled() !== undefined).toBe(true);
+      expect(settled()).toMatchObject({
+        status: "waiting",
+        needsAttention: false,
+      });
+
+      const beforeRelease = snapshots.length;
+      writeFileSync(fifo, "release\n");
+      await expect(icon.getByTitle(/completed \(exit code 0\)/)).toBeVisible();
+      await expect(spinner).toHaveCount(0);
+      await expect(clock).toHaveCount(0);
+      const afterRelease = () =>
+        snapshots.slice(beforeRelease).filter((s) => s.tid === tid);
+      await expect
+        .poll(() => afterRelease().at(-1))
+        .toMatchObject({ status: "alive", isProcessing: false });
+      expect(
+        afterRelease().slice(0, -1).some((s) => s.isProcessing),
+      ).toBe(true);
     } finally {
       rmSync(fifo, { force: true });
     }

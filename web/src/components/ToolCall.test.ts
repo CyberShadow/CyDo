@@ -799,6 +799,8 @@ describe("cydo:AskUserQuestion result rendering", () => {
 });
 
 describe("ToolCall shell source tree rendering", () => {
+  const roots = ownedRoots();
+
   it("keeps semantic-shell-write selector while rendering heredoc write via source tree view", async () => {
     const html = await renderShellInput("cat > README.md <<EOF\n# Title\nEOF");
     expect(html).toContain('data-testid="semantic-shell-write"');
@@ -828,7 +830,7 @@ describe("ToolCall shell source tree rendering", () => {
     expect(html).toContain('alt="SVG preview"');
   });
 
-  it("renders git log patch output with commit headers as a structured diff", () => {
+  it("renders git log patch output with commit headers as a structured diff", async () => {
     const output = [
       "commit abc123",
       "Author: Test <test@test>",
@@ -856,18 +858,25 @@ describe("ToolCall shell source tree rendering", () => {
       [{ type: "text", text: output }],
     );
 
-    const html = renderToString(
-      h(ToolCall, {
-        name: "commandExecution",
-        driver: "codex",
-        input: { command: "git log -p -1 --no-color -- README.md" },
-        result,
-      }),
-    );
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        h(ToolCall, {
+          name: "commandExecution",
+          driver: "codex",
+          input: { command: "git log -p -1 --no-color -- README.md" },
+          result,
+        }),
+        root,
+      );
+    });
+    await act(() => {
+      root.querySelector<HTMLElement>(".tool-result-header")!.click();
+    });
 
-    expect(html).toContain('data-testid="semantic-shell-diff"');
-    expect(html).toContain("diff-view");
-    expect(html).toContain('title="Show source"');
+    const diff = root.querySelector('[data-testid="semantic-shell-diff"]');
+    expect(diff?.querySelector(".diff-view")).toBeTruthy();
+    expect(diff?.querySelector('[title="Show source"]')).toBeTruthy();
   });
 });
 
@@ -932,6 +941,34 @@ describe("ToolCall semantic shell output", () => {
     }
     return root;
   }
+
+  it("shows the background notice when a running semantic write is backgrounded", async () => {
+    const root = roots.create();
+    const result = makeResult(
+      { toolResult: { stdout: "", backgroundTaskId: "bg-1" } },
+      "Command moved to the background",
+    );
+    const props = {
+      name: "Bash",
+      driver: "claude" as const,
+      toolUseId: result.toolUseId,
+      input: { command: "cat > README.md <<EOF\n# Title\nEOF" },
+    };
+
+    await act(() => {
+      roots.render(h(ToolCall, props), root);
+    });
+    await waitFor(() => {
+      expect(
+        root.querySelector('[data-testid="semantic-shell-write"]'),
+      ).not.toBeNull();
+    });
+
+    await act(() => {
+      roots.render(h(ToolCall, { ...props, result }), root);
+    });
+    expect(root.textContent).toContain("Command moved to the background");
+  });
 
   it("renders a Git object in the shell read view", async () => {
     const root = await mountResult(

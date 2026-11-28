@@ -1,9 +1,11 @@
 /** @vitest-environment jsdom */
 
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { render, type ComponentProps } from "preact";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { ownedRoots } from "../test-support/preactAct";
+import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
+import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
@@ -422,5 +424,161 @@ describe("AssistantMessage thinking blocks", () => {
     expect(html).toContain("thinking-text");
     expect(html).not.toContain("assistant-narration");
     expect(html).not.toContain("meta-badge");
+  });
+});
+
+describe("backgrounding a foreground tool call", () => {
+  beforeAll(() => {
+    configureTreeSitterAssets(installedTreeSitterBytes);
+  });
+
+  const nativeTask = {
+    taskId: "bash-task",
+    foreground: true,
+    status: "running",
+  };
+  const bash: Block = {
+    itemId: "bash-call",
+    type: "tool_use",
+    name: "Bash",
+    driver: "claude",
+    text: "",
+    input: { command: "echo hello" },
+    completed: true,
+    creationOrder: 0,
+    nativeTask,
+  };
+  const message: DisplayMessage = {
+    id: "bash-message",
+    type: "assistant",
+    content: [],
+    blockIds: [bash.itemId],
+    streaming: true,
+  };
+  const props = {
+    message,
+    resolvedBlocks: [bash],
+    onViewFile: () => {},
+    semanticSelectors: false,
+  };
+  const selector = "button.btn-background";
+
+  it("requests backgrounding once and leaves the tool input collapsed", async () => {
+    const root = roots.create();
+    const onBackgroundToolCall = vi.fn();
+    roots.render(
+      <AssistantMessageWithTaskLinks
+        {...props}
+        onBackgroundToolCall={onBackgroundToolCall}
+      />,
+      root,
+    );
+
+    expect(root.querySelectorAll(selector)).toHaveLength(1);
+    const button = root.querySelector<HTMLButtonElement>(selector)!;
+    expect(button.textContent).toBe("Background");
+    expect(button.disabled).toBe(false);
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    expect(header.nextElementSibling?.textContent).toContain("echo hello");
+    await act(() => {
+      header.click();
+    });
+    expect(header.nextElementSibling).toBeNull();
+
+    await act(() => {
+      button.click();
+    });
+    expect(button.disabled).toBe(true);
+    await act(() => {
+      button.click();
+    });
+    expect(onBackgroundToolCall).toHaveBeenCalledExactlyOnceWith(bash.itemId);
+    expect(header.nextElementSibling).toBeNull();
+  });
+
+  it.each([
+    { reason: "there is no callback", block: bash, callback: undefined },
+    {
+      reason: "the task is already in the background",
+      block: { ...bash, nativeTask: { ...nativeTask, foreground: false } },
+      callback: vi.fn(),
+    },
+    {
+      reason: "the task has completed",
+      block: { ...bash, nativeTask: { ...nativeTask, status: "completed" } },
+      callback: vi.fn(),
+    },
+    {
+      reason: "the tool has returned a result",
+      block: { ...bash, result: { toolUseId: bash.itemId, content: "hello" } },
+      callback: vi.fn(),
+    },
+  ])("hides the control when $reason", ({ block, callback }) => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      <AssistantMessageWithTaskLinks
+        {...props}
+        resolvedBlocks={[block]}
+        onBackgroundToolCall={callback}
+      />,
+    );
+
+    expect(root.querySelector(selector)).toBeNull();
+  });
+
+  it.each([true, false])(
+    "shows the empty-stdout Bash notice only for a background task (%s)",
+    (backgrounded) => {
+      const notice =
+        "Command was manually backgrounded by user with ID: task. Output is being written to: /tmp/task.output";
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(
+        <AssistantMessageWithTaskLinks
+          {...props}
+          resolvedBlocks={[
+            {
+              ...bash,
+              result: {
+                toolUseId: bash.itemId,
+                content: notice,
+                toolResult: {
+                  stdout: "",
+                  ...(backgrounded && { backgroundTaskId: "task" }),
+                },
+              },
+            },
+          ]}
+        />,
+      );
+
+      expect(
+        root.querySelector(".tool-result-container")?.textContent.trim(),
+      ).toBe(backgrounded ? notice : "");
+    },
+  );
+
+  it("offers the control inside a sub-agent frame", () => {
+    const agent: Block = {
+      ...bash,
+      itemId: "agent-call",
+      name: "Task",
+      input: { description: "Run a command" },
+      nativeTask: undefined,
+    };
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      <AssistantMessageWithTaskLinks
+        {...props}
+        message={{ ...message, id: "agent-message", blockIds: [agent.itemId] }}
+        resolvedBlocks={[agent]}
+        childrenByParent={new Map([[agent.itemId, [message]]])}
+        resolvedBlocksByMsg={new Map([[message.id, [bash]]])}
+        onBackgroundToolCall={vi.fn()}
+      />,
+    );
+
+    expect(
+      root.querySelectorAll(`.sub-agent-messages ${selector}`),
+    ).toHaveLength(1);
   });
 });

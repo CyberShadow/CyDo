@@ -287,6 +287,23 @@ describe("agent notices and command output", () => {
 });
 
 describe("session init and metadata reducers", () => {
+  it("records the advertised tool call backgrounding capability", () => {
+    const task = reduceMessage(makeTaskState(1), {
+      type: "session/init",
+      session_id: "sid",
+      model: "claude-sonnet",
+      cwd: "/w",
+      tools: [],
+      agent_version: "1.0.0",
+      permission_mode: "default",
+      agent: "claude",
+      supports_file_revert: false,
+      supports_tool_call_backgrounding: true,
+    });
+
+    expect(task.sessionInfo?.supports_tool_call_backgrounding).toBe(true);
+  });
+
   it("bootstraps session state from init, then applies metadata as a model update", () => {
     const init = {
       type: "session/init" as const,

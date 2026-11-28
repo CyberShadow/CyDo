@@ -211,6 +211,7 @@ export interface TaskManager {
   ) => void;
   undoPreview: (tid: number, anchor: string) => void;
   unsendMessage: (tid: number, nonce: string) => void;
+  backgroundToolCall: (tid: number, toolUseId: string) => void;
   /** Overrule the auto mode classifier's denial of a tool call and let the
    *  agent retry it. */
   approveRetry: (tid: number, toolName: string, input: unknown) => void;
@@ -3185,6 +3186,10 @@ export function useTaskManager(
     connRef.current?.unsendMessage(tid, nonce);
   }, []);
 
+  const backgroundToolCall = useCallback((tid: number, toolUseId: string) => {
+    connRef.current?.backgroundToolCall(tid, toolUseId);
+  }, []);
+
   const approveRetry = useCallback(
     (tid: number, toolName: string, input: unknown) => {
       connRef.current?.approveRetry(tid, toolName, input);
@@ -3512,6 +3517,7 @@ export function useTaskManager(
     undo,
     undoPreview,
     unsendMessage,
+    backgroundToolCall,
     approveRetry,
     undoConfirm,
     undoDismiss,
