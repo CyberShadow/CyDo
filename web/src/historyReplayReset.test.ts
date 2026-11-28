@@ -916,3 +916,31 @@ describe("history replay reset", () => {
     ).toHaveLength(1);
   });
 });
+
+it("discards held context so it cannot attach to an echo after timeline reset", () => {
+  const record = {
+    type: "agent/context",
+    uuid: "record",
+    category: "hook_additional_context",
+    kind: "model_context",
+    model_text: ["Hook output"],
+    owner: { kind: "message", id: "user" },
+    setup_anchor: "user",
+  } satisfies Parameters<typeof reduceMessage>[1];
+  const before = reduceMessage(makeTaskState(1), record, 0);
+  expect(before.pendingContext.size).toBe(1);
+
+  const reset = resetTaskForHistoryReplay(before, 1);
+  expect(reset.pendingContext.size).toBe(0);
+
+  const echo = {
+    type: "item/started",
+    item_type: "user_message",
+    item_id: "user",
+    uuid: "user",
+    content: [],
+  } satisfies Parameters<typeof reduceMessage>[1];
+  const replayed = reduceMessage(reset, echo, 0);
+  expect(replayed.messages[0]?.rawSource).toEqual(echo);
+  expect(replayed.messages[0]?.setupContext).toBeUndefined();
+});

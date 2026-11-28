@@ -39,6 +39,7 @@ export type {
   ProcessExitEvent,
   TaskDiagnosticEvent,
   AgentNoticeEvent,
+  AgentContextEvent,
   CommandOutputEvent,
   ItemStartedEvent,
   ItemDeltaEvent,
@@ -78,6 +79,7 @@ import type {
   ProcessExitEvent,
   TaskDiagnosticEvent,
   AgentNoticeEvent,
+  AgentContextEvent,
   CommandOutputEvent,
   ItemStartedEvent,
   ItemDeltaEvent,
@@ -188,6 +190,7 @@ export type AgnosticEvent =
   | ProcessExitEvent
   | TaskDiagnosticEvent
   | AgentNoticeEvent
+  | AgentContextEvent
   | CommandOutputEvent
   | ProcessStderrEvent
   | AgentUnrecognizedEvent

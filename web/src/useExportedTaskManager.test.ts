@@ -2,7 +2,7 @@
 
 import { h } from "preact";
 import { describe, expect, it } from "vitest";
-import type { AgnosticEvent } from "./protocol";
+import type { AgnosticEvent, AgentContextEvent } from "./protocol";
 import { reduceMessage } from "./sessionReducer";
 import { ownedRoots } from "./test-support/preactAct";
 import { makeTaskState } from "./types";
@@ -36,11 +36,22 @@ describe("useExportedTaskManager", () => {
 
   it("reconstructs the same task state as reducing each exported event in order", () => {
     const tid = 42;
+    const record = {
+      type: "agent/context",
+      uuid: "setup",
+      category: "hook_additional_context",
+      kind: "model_context",
+      model_text: ["Hook output"],
+      owner: { kind: "message", id: "user" },
+      setup_anchor: "boundary",
+    } satisfies AgentContextEvent;
     const events: AgnosticEvent[] = [
+      record,
       {
         type: "item/started",
         item_type: "user_message",
         item_id: "user",
+        uuid: "user",
         content: [{ type: "text", text: "Hello" }],
       },
       {
@@ -56,6 +67,7 @@ describe("useExportedTaskManager", () => {
         content: " there",
       },
       { type: "turn/stop" },
+      { type: "session/compacted", uuid: "boundary" },
     ];
     const expected = events.reduce(
       (state, event, index) => reduceMessage(state, event, index, undefined),
@@ -96,6 +108,15 @@ describe("useExportedTaskManager", () => {
     try {
       roots.render(h(Probe, {}), roots.create());
       const actual = manager?.getByTid(tid);
+      expect(actual?.messages[0]).toMatchObject({
+        rawSource: [events[1], record],
+        seq: [1, 0],
+      });
+      expect(actual?.messages.at(-1)).toMatchObject({
+        type: "compact_boundary",
+        setupContext: [record],
+      });
+      expect(actual?.pendingContext.size).toBe(0);
       // Each reconstruction generates a fresh task UUID.
       expect(actual).toEqual({
         ...expected,

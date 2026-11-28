@@ -2,7 +2,7 @@
 /// Emits TypeScript interface declarations to stdout.
 module cydo.agent.protocol_codegen;
 
-import std.meta : AliasSeq, Filter, staticIndexOf, templateNot;
+import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
 import std.traits : EnumMembers, Fields, FieldNameTuple, isArray, ForeachType;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
@@ -123,27 +123,66 @@ alias EventStructs = Filter!(isEventStruct, allProtocolStructs);
 // Dependency collection
 // ---------------------------------------------------------------------------
 
-// Check if a struct type T is referenced in any field of any EventStruct.
-template isReferencedByEvents(T)
+// Follow the same containers as tsTypeName to find named DTO dependencies.
+template referencesType(FT, T)
 {
-	enum isReferencedByEvents = (){
-		static foreach (E; EventStructs)
-			static foreach (i, FT; Fields!E)
-			{
-				static if (is(FT == T))
-					return true;
-				else static if (isArray!FT && is(ForeachType!FT == T))
-					return true;
-				else static if (is(FT == V[K], V, K) && is(V == T))
-					return true;
-			}
-		return false;
-	}();
+	static if (is(FT == T))
+		enum referencesType = true;
+	else static if (is(FT == V[K], V, K))
+		enum referencesType = referencesType!(V, T) || referencesType!(K, T);
+	else static if (isArray!FT && !is(FT == string))
+		enum referencesType = referencesType!(ForeachType!FT, T);
+	else
+		enum referencesType = false;
 }
 
-// Non-event protocol structs that are referenced by event structs (deps).
-alias DepStructs = Filter!(isReferencedByEvents, Filter!(templateNot!isEventStruct, allProtocolStructs));
-alias DepEnums = Filter!(isReferencedByEvents, allProtocolEnums);
+template dependencyFilter(Structs...)
+{
+	template matches(T)
+	{
+		enum matches = (){
+			static foreach (S; Structs)
+				static foreach (FT; Fields!S)
+					static if (referencesType!(FT, T))
+						return true;
+			return false;
+		}();
+	}
+}
+
+template collectDependencies(Structs...)
+{
+	template needsStruct(T)
+	{
+		enum needsStruct = staticIndexOf!(T, Structs) < 0
+			&& dependencyFilter!Structs.matches!T;
+	}
+
+	alias Added = Filter!(needsStruct, allProtocolStructs);
+	static if (Added.length == 0)
+		alias collectDependencies = Structs;
+	else
+		alias collectDependencies = collectDependencies!(Structs, Added);
+}
+
+alias RootStructs = AliasSeq!(EventStructs, RequestHistory);
+alias EmittedStructs = collectDependencies!RootStructs;
+
+private template isDependencyStruct(T)
+{
+	enum isDependencyStruct = staticIndexOf!(T, RootStructs) < 0
+		&& staticIndexOf!(T, EmittedStructs) >= 0;
+}
+
+private template isDependencyEnum(T)
+{
+	// HistoryBoundaryKind already has an inline wire type in tsTypeName.
+	enum isDependencyEnum = !is(T == HistoryBoundaryKind)
+		&& dependencyFilter!EmittedStructs.matches!T;
+}
+
+alias DepStructs = Filter!(isDependencyStruct, allProtocolStructs);
+alias DepEnums = Filter!(isDependencyEnum, allProtocolEnums);
 
 // ---------------------------------------------------------------------------
 // Code generation

@@ -2,6 +2,10 @@ export type TurnEndReason = "unspecified" | "completed" | "interrupted" | "hook_
 
 export type TaskDiagnosticSeverity = "info" | "warning" | "error";
 
+export type ContextOwnerKind = "message" | "tool";
+
+export type ContextRecordKind = "model_context" | "bookkeeping";
+
 export type BrowserSubmissionRejectionKind = "validation" | "invalid_message_nonce" | "task_unavailable" | "task_archiving" | "native_undo_refused" | "history_cancelled" | "delivery_failed" | "attachment_rejected";
 
 export type ItemDenier = "classifier" | "settingsRule" | "backgroundAgent";
@@ -52,6 +56,11 @@ export interface ControlResponse {
   subtype?: string;
   request_id?: string;
   [key: string]: unknown;
+}
+
+export interface ContextOwner {
+  kind: ContextOwnerKind;
+  id: string;
 }
 
 export interface HistoryBoundary {
@@ -142,6 +151,7 @@ export interface SessionStatusEvent {
 
 export interface SessionCompactedEvent {
   type: "session/compacted";
+  uuid?: string;
   compact_metadata?: CompactMetadata;
 }
 
@@ -245,8 +255,19 @@ export interface AgentNoticeEvent {
   collapsible?: boolean;
 }
 
+export interface AgentContextEvent {
+  type: "agent/context";
+  uuid: string;
+  category: string;
+  kind: ContextRecordKind;
+  model_text?: string[];
+  owner: ContextOwner;
+  setup_anchor?: string;
+}
+
 export interface CommandOutputEvent {
   type: "agent/command_output";
+  uuid?: string;
   text: string;
 }
 

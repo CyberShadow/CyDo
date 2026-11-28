@@ -11,6 +11,7 @@ import type {
   ItemPermissionStage,
   TaskDiagnosticEvent,
   AgentNoticeEvent,
+  AgentContextEvent,
   TurnEndReason,
   UndoCountUnit,
 } from "./protocol";
@@ -127,6 +128,10 @@ export interface DisplayMessage {
   extraFields?: Record<string, unknown>;
   /** Canonical visible-turn anchor used for fork/undo/edit (often a Claude UUID, sometimes synthetic enqueue-N). */
   uuid?: string;
+  /** Owner identity for transcript context. History actions use uuid. */
+  nativeId?: string;
+  contextRecords?: AgentContextEvent[];
+  setupContext?: AgentContextEvent[];
   /** Timestamp of the first event that built this message (AbsTime stdTime units). */
   ts?: number;
   /** Metadata for system-generated user messages. Present only for messages
@@ -246,7 +251,6 @@ type NonDiagnosticBlockType =
   | "text"
   | "command_output"
   | "thinking"
-  | "tool_use"
   | "unrecognized"
   | "user_message"
   | "other";
@@ -255,6 +259,7 @@ export type HookOutput = Pick<AgentNoticeEvent, "stdout" | "stderr" | "output">;
 
 export type Block =
   | (BlockBase & { type: NonDiagnosticBlockType })
+  | (BlockBase & { type: "tool_use"; contextRecords?: AgentContextEvent[] })
   | (BlockBase & {
       type: "diagnostic";
       severity: TaskDiagnosticEvent["severity"];
@@ -330,12 +335,17 @@ export interface ItemEnrichment {
   spawnedTids?: ReadonlyMap<number, number>;
 }
 
+export type ContextOperation =
+  | { kind: "owner"; event: AgentContextEvent; seq?: number }
+  | { kind: "setup"; event: AgentContextEvent };
+
 export interface TaskState {
   usageProfile?: string;
   uuid: string;
   tid: number | null;
   status: TaskStatus;
   messages: DisplayMessage[];
+  pendingContext: Map<string, ContextOperation[]>;
   streamingMessageCount: number;
   mayHaveEchoPending: boolean;
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
@@ -457,6 +467,7 @@ export function makeTaskState(
     tid,
     status,
     messages: [],
+    pendingContext: new Map(),
     streamingMessageCount: 0,
     mayHaveEchoPending: false,
     replacementEvents: new Map(),

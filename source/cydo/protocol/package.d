@@ -153,6 +153,7 @@ struct SessionStatusEvent
 struct SessionCompactedEvent
 {
 	string type = "session/compacted";
+	@JSONOptional string uuid; /// transcript row uuid (Claude)
 	@JSONOptional CompactMetadata compact_metadata;
 }
 
@@ -325,9 +326,41 @@ struct AgentNoticeEvent
 	@JSONOptional bool collapsible;
 }
 
+/// The message or tool call that owns a transcript context record.
+enum ContextOwnerKind : string
+{
+	message = "message",
+	tool = "tool",
+}
+
+struct ContextOwner
+{
+	ContextOwnerKind kind;
+	string id;
+}
+
+enum ContextRecordKind : string
+{
+	model_context = "model_context",
+	bookkeeping = "bookkeeping",
+}
+
+/// agent/context — one attachment record from the Claude Code transcript.
+struct AgentContextEvent
+{
+	string type = "agent/context";
+	string uuid;
+	string category;
+	ContextRecordKind kind;
+	@JSONOptional string[] model_text; /// rendered[].content in transcript order
+	ContextOwner owner;
+	@JSONOptional string setup_anchor; /// native id of the message anchoring the setup box
+}
+
 struct CommandOutputEvent
 {
 	string type = "agent/command_output";
+	@JSONOptional string uuid; /// transcript row uuid (Claude)
 	string text;
 }
 

@@ -45,6 +45,7 @@ function eventLabel(event: unknown): string {
 function eventDetail(event: unknown): string | null {
   if (event == null || typeof event !== "object") return null;
   const obj = event as Record<string, unknown>;
+  if (obj.type === "agent/context") return `${obj.category} ${obj.kind}`;
   const parts: string[] = [];
   if (typeof obj.item_type === "string") parts.push(obj.item_type);
   if (typeof obj.name === "string") parts.push(obj.name);

@@ -16,6 +16,7 @@ import type {
   Block,
   CydoMeta,
   ItemEnrichment,
+  ContextOperation,
 } from "./types";
 import type { HistoryBoundary } from "./types";
 import { itemBlockKey } from "./types";
@@ -24,6 +25,7 @@ import { toolIs } from "./toolIdentity";
 import { normalizeFilePath } from "./lib/localFileLinks";
 import type {
   AgnosticEvent,
+  AgentContextEvent,
   AssistantContentBlock,
   ResultMessage,
   SystemInitMessage,
@@ -411,6 +413,7 @@ function reduceCompactBoundary(
     b.adopt<DisplayMessage>({
       id,
       type: "compact_boundary" as const,
+      nativeId: msg.uuid,
       content: [],
       compactMetadata: cm
         ? { trigger: cm.trigger, preTokens: cm.pre_tokens }
@@ -1199,6 +1202,7 @@ function reduceItemStartedUserMessage(
       rawSource: event,
       seq,
       uuid: event.uuid,
+      nativeId: event.uuid,
       cydoMeta: eventCydoMeta,
       ts,
     });
@@ -1228,6 +1232,7 @@ function reduceItemStartedUserMessage(
     rawSource: event,
     seq,
     uuid: event.uuid,
+    nativeId: event.uuid,
     nonce: event.is_replay ? undefined : pendingMsg?.nonce,
     cydoMeta:
       displacedPlaceholder?.cydoMeta ?? pendingMsg?.cydoMeta ?? eventCydoMeta,
@@ -1661,6 +1666,106 @@ function reduceItemPermission(
   return t;
 }
 
+function findBlockMessageIndex(
+  messages: DisplayMessage[],
+  blockKey: string,
+): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.blockIds?.includes(blockKey)) return i;
+  }
+  return -1;
+}
+
+function findContextOwnerIndex(
+  s: SessionState,
+  owner: AgentContextEvent["owner"],
+): number {
+  if (owner.kind === "tool") {
+    const blockKey = s.itemIdMap.get(owner.id);
+    if (blockKey === undefined) return -1;
+    if (s.blocks.get(blockKey)?.type !== "tool_use")
+      throw new Error(`Context owner ${owner.id} is not a tool call`);
+    return findBlockMessageIndex(s.messages, blockKey);
+  }
+
+  for (let i = s.messages.length - 1; i >= 0; i--) {
+    if (s.messages[i]!.nativeId === owner.id) return i;
+  }
+  return -1;
+}
+
+function isDisplayedContext(event: AgentContextEvent): boolean {
+  return event.kind === "model_context" && event.category !== "queued_command";
+}
+
+function applyContextOperation(
+  b: WriteBatch,
+  s: SessionState,
+  i: number,
+  op: ContextOperation,
+): void {
+  const { event } = op;
+  s.messages = b.array(s.messages);
+  const msg = b.object(s.messages[i]!);
+  s.messages[i] = msg;
+  if (op.kind === "setup") {
+    msg.setupContext = b.array(msg.setupContext ?? []);
+    msg.setupContext.push(event);
+    return;
+  }
+
+  appendRawSource(b, msg, event, op.seq);
+  if (!isDisplayedContext(event) || event.setup_anchor) return;
+
+  if (event.owner.kind === "tool") {
+    const blockKey = s.itemIdMap.get(event.owner.id)!;
+    s.blocks = b.map(s.blocks);
+    const ownerBlock = s.blocks.get(blockKey);
+    if (ownerBlock?.type !== "tool_use")
+      throw new Error(`Context owner ${event.owner.id} is not a tool call`);
+    const block = b.object(ownerBlock);
+    s.blocks.set(blockKey, block);
+    block.contextRecords = b.array(block.contextRecords ?? []);
+    block.contextRecords.push(event);
+  } else {
+    msg.contextRecords = b.array(msg.contextRecords ?? []);
+    msg.contextRecords.push(event);
+  }
+}
+
+function reduceAgentContext(
+  b: WriteBatch,
+  s: SessionState,
+  event: AgentContextEvent,
+  seq?: number,
+): SessionState {
+  const t = b.object(s);
+  const applyOrHold = (
+    owner: AgentContextEvent["owner"],
+    op: ContextOperation,
+  ) => {
+    const i = findContextOwnerIndex(t, owner);
+    if (i >= 0) {
+      applyContextOperation(b, t, i, op);
+      return;
+    }
+    const key = `${owner.kind}:${owner.id}`;
+    t.pendingContext = b.map(t.pendingContext);
+    const pending = b.array(t.pendingContext.get(key) ?? []);
+    pending.push(op);
+    t.pendingContext.set(key, pending);
+  };
+
+  applyOrHold(event.owner, { kind: "owner", event, seq });
+  if (event.setup_anchor && isDisplayedContext(event)) {
+    applyOrHold(
+      { kind: "message", id: event.setup_anchor },
+      { kind: "setup", event },
+    );
+  }
+  return t;
+}
+
 function reduceItemResult(
   b: WriteBatch,
   s: SessionState,
@@ -1682,17 +1787,12 @@ function reduceItemResult(
     toolResult: event.tool_result,
   };
 
-  // Append to rawSource of the parent message
-  const messages = t.messages;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.blockIds?.includes(blockKey)) {
-      t.messages = b.array(messages);
-      const updatedMsg = b.object(m);
-      t.messages[i] = updatedMsg;
-      appendRawSource(b, updatedMsg, event, seq);
-      break;
-    }
+  const i = findBlockMessageIndex(t.messages, blockKey);
+  if (i >= 0) {
+    t.messages = b.array(t.messages);
+    const updatedMsg = b.object(t.messages[i]!);
+    t.messages[i] = updatedMsg;
+    appendRawSource(b, updatedMsg, event, seq);
   }
 
   trackResultFileEdits(b, t, [
@@ -1758,6 +1858,9 @@ function reduceTurnStop(
   if (event.is_sidechain) updated.isSidechain ??= event.is_sidechain;
   const stopExtras = getExtras(event);
   if (stopExtras) updated.extraFields ??= stopExtras;
+  if (updated.nativeId !== undefined)
+    throw new Error("Assistant message already has a native identity");
+  updated.nativeId = event.uuid;
   if (event.uuid) updated.uuid ??= event.uuid;
 
   // Always append to rawSource — every raw Claude Code event that
@@ -1948,7 +2051,47 @@ export function reduceMessageIn(
   seq?: number,
   ts?: number,
 ): SessionState {
+  const t = reduceEvent(b, s, msg, seq, ts);
+  if (t.pendingContext.size === 0) return t;
+
+  let established: AgentContextEvent["owner"] | undefined;
   switch (msg.type) {
+    case "item/started":
+      if (msg.item_type === "user_message") {
+        if (msg.uuid) established = { kind: "message", id: msg.uuid };
+      } else {
+        established = { kind: "tool", id: msg.item_id };
+      }
+      break;
+    case "turn/stop":
+    case "session/compacted":
+    case "agent/command_output":
+      if (msg.uuid) established = { kind: "message", id: msg.uuid };
+      break;
+  }
+  if (!established) return t;
+  const key = `${established.kind}:${established.id}`;
+  const pending = t.pendingContext.get(key);
+  if (!pending) return t;
+  const i = findContextOwnerIndex(t, established);
+  if (i < 0) return t;
+  const updated = b.object(t);
+  updated.pendingContext = b.map(updated.pendingContext);
+  updated.pendingContext.delete(key);
+  for (const op of pending) applyContextOperation(b, updated, i, op);
+  return updated;
+}
+
+function reduceEvent(
+  b: WriteBatch,
+  s: SessionState,
+  msg: AgnosticEvent,
+  seq?: number,
+  ts?: number,
+): SessionState {
+  switch (msg.type) {
+    case "agent/context":
+      return reduceAgentContext(b, s, msg, seq);
     case "agent/notice":
     case "cydo/task_diagnostic":
       return reduceTaskDiagnostic(b, s, msg, seq, ts);
@@ -1973,6 +2116,7 @@ export function reduceMessageIn(
           type: "assistant",
           content: [],
           blockIds: [id],
+          nativeId: msg.uuid,
           rawSource: msg,
           seq,
           ts,
