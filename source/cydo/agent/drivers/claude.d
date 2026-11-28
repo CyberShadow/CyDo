@@ -6422,16 +6422,59 @@ unittest
 /// Translate "system/compact_boundary" event to session/compacted.
 private string translateCompactBoundary(string rawLine)
 {
-	@JSONPartial static struct RawCompact { @JSONOptional CompactMetadata compact_metadata; }
+	@JSONPartial static struct StdoutCompactMetadata
+	{
+		@JSONOptional string trigger;
+		@JSONOptional int pre_tokens;
+	}
+
+	@JSONPartial static struct RowCompactMetadata
+	{
+		@JSONOptional string trigger;
+		@JSONOptional int preTokens;
+	}
+
+	@JSONPartial static struct RawCompact
+	{
+		@JSONOptional JSONFragment compact_metadata;
+		@JSONOptional JSONFragment compactMetadata;
+	}
 	try
 	{
 		auto raw = jsonParse!RawCompact(rawLine);
 		SessionCompactedEvent ev;
-		ev.compact_metadata = raw.compact_metadata;
+		enforce(raw.compact_metadata.json is null || raw.compactMetadata.json is null,
+			"both compact_metadata and compactMetadata are present");
+		if (raw.compact_metadata.json !is null)
+		{
+			auto metadata = jsonParse!StdoutCompactMetadata(raw.compact_metadata.json);
+			ev.compact_metadata = CompactMetadata(metadata.trigger, metadata.pre_tokens);
+		}
+		else if (raw.compactMetadata.json !is null)
+		{
+			auto metadata = jsonParse!RowCompactMetadata(raw.compactMetadata.json);
+			ev.compact_metadata = CompactMetadata(metadata.trigger, metadata.preTokens);
+		}
 		return toJson(ev);
 	}
 	catch (Exception e)
 	{ tracef("translateCompactBoundary: parse error: %s", e.msg); return makeUnrecognizedEvent("system/compact_boundary parse error: " ~ e.msg); }
+}
+
+unittest
+{
+	enum stdoutFrame = `{"type":"system","subtype":"compact_boundary","session_id":"b44eb70a-9091-4945-8c3c-2c3e9ef27d28","uuid":"6bba4846-a14c-4df9-bc55-ccabfb88fabf","compact_metadata":{"trigger":"manual","pre_tokens":15,"post_tokens":1153,"cumulative_dropped_tokens":0,"duration_ms":25,"preserved_segment":{"head_uuid":"f935da5d-df2a-4839-a4aa-849768c0773a","anchor_uuid":"8741fd6c-a8cb-4126-b067-6d8231274d7c","tail_uuid":"f935da5d-df2a-4839-a4aa-849768c0773a"},"preserved_messages":{"anchor_uuid":"8741fd6c-a8cb-4126-b067-6d8231274d7c","uuids":["f935da5d-df2a-4839-a4aa-849768c0773a"],"all_uuids":["f935da5d-df2a-4839-a4aa-849768c0773a"]}},"logical_parent_uuid":"f935da5d-df2a-4839-a4aa-849768c0773a"}`;
+	enum transcriptRow = `{"parentUuid":null,"logicalParentUuid":"f935da5d-df2a-4839-a4aa-849768c0773a","isSidechain":false,"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isMeta":false,"timestamp":"2026-11-26T07:13:31.754Z","uuid":"6bba4846-a14c-4df9-bc55-ccabfb88fabf","level":"info","compactMetadata":{"trigger":"manual","preTokens":15,"preCompactOrganizationsCoverStart":false,"durationMs":25,"preservedSegment":{"headUuid":"f935da5d-df2a-4839-a4aa-849768c0773a","anchorUuid":"8741fd6c-a8cb-4126-b067-6d8231274d7c","tailUuid":"f935da5d-df2a-4839-a4aa-849768c0773a"},"preservedMessages":{"anchorUuid":"8741fd6c-a8cb-4126-b067-6d8231274d7c","uuids":["f935da5d-df2a-4839-a4aa-849768c0773a"],"allUuids":["f935da5d-df2a-4839-a4aa-849768c0773a"]},"postTokens":1153,"cumulativeDroppedTokens":0},"userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49885/compact-manual/project","sessionId":"b44eb70a-9091-4945-8c3c-2c3e9ef27d28","version":"2.1.330","gitBranch":"HEAD","slug":"humming-dazzling-sprout"}`;
+	enum expected = `{"type":"session/compacted","compact_metadata":{"trigger":"manual","pre_tokens":15}}`;
+	assert(translateClaudeEvent(stdoutFrame, "claude").translated == expected);
+	auto events = (new ClaudeCodeAgent()).createHistoryReplay().translateHistoryLine(transcriptRow, 1);
+	assert(events.length == 1 && events[0].translated == expected);
+
+	foreach (invalid; [
+		`{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":"x"}}`,
+		`{"type":"system","subtype":"compact_boundary","compact_metadata":{},"compactMetadata":{}}`,
+	])
+		assert(parseJSON(translateClaudeEvent(invalid, "claude").translated)["type"].str == "agent/unrecognized");
 }
 
 /// Recursively collect all JSONExtras from a struct and its nested struct fields.
