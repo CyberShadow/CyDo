@@ -2122,6 +2122,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private PendingMessage[] inFlightMessages_;
 	// Track sent submissions in the order their native echoes are expected.
 	private PendingMessage[] expectedEchoMessages_;
+	private bool[string] matchedUserEchoIds_;
 	private bool startInFlight_;
 
 	// Callbacks
@@ -2348,14 +2349,12 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		submission.promise.reject(error);
 	}
 
-	private void fulfillSubmission(PendingMessage submission, bool expectedCleared = false)
+	private void fulfillSubmission(PendingMessage submission)
 	{
 		assert(!submission.settled,
 			"Codex submission settled more than once");
 		submission.settled = true;
 		submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
-		if (submission.nativeEchoSeen && !expectedCleared)
-			removeExpectedEchoMessage(submission);
 		output_.commit(submission.echoBarrier);
 	}
 
@@ -2374,7 +2373,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		notifyRevertAvailability(wasAvailable);
 		foreach (submission; inFlight)
 			if (submission.nativeEchoSeen)
-				fulfillSubmission(submission, true);
+				fulfillSubmission(submission);
 			else
 				rejectSubmission(submission, error);
 	}
@@ -2884,6 +2883,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (item.type == "userMessage")
 		{
 			// Echo of a submitted message: emitted once the submission is accepted.
+			if (item.id in matchedUserEchoIds_)
+				assert(false, "Codex repeated a native user echo: " ~ item.id);
 			string[] unrecognized;
 			auto ev = userMessageEvent(item, unrecognized);
 			assert(expectedEchoMessages_.length > 0,
@@ -2900,11 +2901,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 				|| isCodexPermissionsInstructionsText(submission.text), turnHasUserOpener_);
 			auto translated = TranslatedEvent(toJson(ev), rawNotification,
 				AbsTime.init, 0, submission.isContextBootstrap);
-			assert(!submission.nativeEchoSeen,
-				"Codex submission received multiple native user echoes");
+			matchedUserEchoIds_[item.id] = true;
 			submission.nativeEchoSeen = true;
-			if (submission.settled)
-				expectedEchoMessages_ = expectedEchoMessages_[1 .. $];
+			expectedEchoMessages_ = expectedEchoMessages_[1 .. $];
 			TranslatedEvent[] diagnostics;
 			foreach (event; unrecognized)
 				diagnostics ~= TranslatedEvent(event, rawNotification);
@@ -3581,23 +3580,6 @@ unittest
 		assert(session.expectedEchoMessages_ == [first, second]);
 	}
 
-	// A gated first echo remains attached to its submission until request
-	// acceptance, so a second native echo for that submission is invalid.
-	{
-		auto session = new CodexSession(cast(AppServerProcess) null, 1,
-			SessionConfig.init, "SYSTEM");
-		session.onOutput(&ignoreOutput);
-		auto submission = new CodexSession.PendingMessage(
-			[ContentBlock("text", "once")], "once", "once-nonce", false);
-		session.expectedEchoMessages_ = [submission];
-		auto echo = jsonParse!StartedNotification(
-			`{"params":{"turnId":"turn-1","item":{"id":"native-once","type":"userMessage","content":[{"type":"text","text":"once"}]}}}`);
-		session.handleItemStarted(echo.params, "first-echo");
-		assert(submission.nativeEchoSeen);
-		assertThrown!AssertError(session.handleItemStarted(echo.params,
-			"duplicate-echo"));
-	}
-
 	// A native user echo without a live originating submission is an invariant
 	// violation rather than an uncorrelated output event.
 	{
@@ -4133,9 +4115,9 @@ version (unittest) private final class TestCodexEchoOrder
 		session.handleItemStarted(jsonParse!ItemStartedParams(raw), raw);
 	}
 
-	void echo()
+	void echo(string id = "native")
 	{
-		receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"native","type":"userMessage","content":[{"type":"text","text":"prompt"}]}}`);
+		receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":` ~ toJson(id) ~ `,"type":"userMessage","content":[{"type":"text","text":"prompt"}]}}`);
 	}
 
 	void tool()
@@ -4229,6 +4211,74 @@ unittest
 	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
 	test.tool();
 	assert(test.order == ["Answer"], toJson(test.order));
+}
+
+unittest // Two outstanding steers can both echo before either RPC continuation.
+{
+	import cydo.protocol : ItemStartedEvent;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCodexEchoOrder("turn/steer");
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+			test.order ~= jsonParse!ItemStartedEvent(event.translated).correlation_id;
+		if (event.translated.canFind(`"name":"Answer"`))
+			test.order ~= "Answer";
+	};
+	test.session.sendMessage([ContentBlock("text", "second steer")], "second-steer")
+		.then((AgentSubmissionReceipt receipt) {
+			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+			test.order ~= "accepted second";
+		}).ignoreResult();
+	auto second = test.connection.takeRequest("turn/steer");
+	test.echo();
+	test.tool();
+	// The success response has reached the client, but its continuation
+	// cannot run between notifications in this transport batch.
+	test.connection.respond(test.request, test.success());
+	test.receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"second","type":"userMessage","content":[{"type":"text","text":"second steer"}]}}`);
+	assert(test.order.length == 0);
+	drainNextTicks();
+	assert(test.order == ["accepted", "nonce", "Answer"], toJson(test.order));
+
+	test.connection.respond(second, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "nonce", "Answer", "accepted second", "second-steer"],
+		toJson(test.order));
+}
+
+unittest // A replay cannot consume an identical second steer.
+{
+	import cydo.protocol : ItemStartedEvent;
+	import core.exception : AssertError;
+	import std.algorithm : canFind;
+	import std.exception : assertThrown;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder("turn/steer");
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+		{
+			auto user = jsonParse!ItemStartedEvent(event.translated);
+			test.order ~= user.item_id ~ ":" ~ user.correlation_id;
+		}
+	};
+	auto second = new TestSubmissionOutcome(test.session.sendMessage(
+		[ContentBlock("text", "prompt")], "identical-second"));
+	auto secondRequest = test.connection.takeRequest("turn/steer");
+	test.echo();
+	assertThrown!AssertError(test.echo());
+	test.echo("native-second");
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "native:nonce"], toJson(test.order));
+	test.connection.respond(secondRequest, test.success());
+	drainNextTicks();
+	assert(second.acceptedCount == 1 && second.rejectedCount == 0);
+	assert(test.order == ["accepted", "native:nonce", "native-second:identical-second"],
+		toJson(test.order));
 }
 
 unittest // A sink installed before release receives the entire held batch.

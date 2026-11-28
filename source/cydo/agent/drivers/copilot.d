@@ -1203,18 +1203,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		}
 	}
 	private PendingMessage[] pendingMessages;
-	private static final class ExpectedUserMessage
-	{
-		string content;
-		PendingMessage submission;
-
-		this(PendingMessage submission)
-		{
-			this.content = submission.text;
-			this.submission = submission;
-		}
-	}
-	private ExpectedUserMessage[] expectedUserMessages;
+	private PendingMessage[] inFlightMessages;
+	private PendingMessage[] expectedUserMessages;
+	private bool[string] matchedUserEchoIds;
 
 	// Callbacks
 	private SessionOutput output_;
@@ -1280,10 +1271,21 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		submission.promise.reject(error);
 	}
 
+	private void removeInFlightMessage(PendingMessage submission)
+	{
+		foreach (i, candidate; inFlightMessages)
+			if (candidate is submission)
+			{
+				inFlightMessages = inFlightMessages[0 .. i] ~ inFlightMessages[i + 1 .. $];
+				return;
+			}
+		assert(false, "Copilot submission response has no in-flight record");
+	}
+
 	private void removeExpectedUserMessage(PendingMessage submission)
 	{
 		foreach (i, expected; expectedUserMessages)
-			if (expected.submission is submission)
+			if (expected is submission)
 			{
 				expectedUserMessages = expectedUserMessages[0 .. i]
 					~ expectedUserMessages[i + 1 .. $];
@@ -1292,14 +1294,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		assert(false, "Copilot submission response has no expected user echo");
 	}
 
-	private void fulfillSubmission(PendingMessage submission, bool expectedCleared = false)
+	private void fulfillSubmission(PendingMessage submission)
 	{
 		assert(!submission.settled,
 			"Copilot submission settled more than once");
 		submission.settled = true;
 		submission.promise.fulfill(AgentSubmissionReceipt.appServerAccepted);
-		if (submission.nativeEchoSeen && !expectedCleared)
-			removeExpectedUserMessage(submission);
 		output_.commit(submission.echoBarrier);
 	}
 
@@ -1310,13 +1310,14 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		foreach (submission; queued)
 			rejectSubmission(submission, error);
 
-		auto expected = expectedUserMessages;
+		auto inFlight = inFlightMessages;
+		inFlightMessages = null;
 		expectedUserMessages = null;
-		foreach (message; expected)
-			if (message.submission.nativeEchoSeen)
-				fulfillSubmission(message.submission, true);
+		foreach (submission; inFlight)
+			if (submission.nativeEchoSeen)
+				fulfillSubmission(submission);
 			else
-				rejectSubmission(message.submission, error);
+				rejectSubmission(submission, error);
 	}
 
 	private void resetRejectedSubmission()
@@ -1351,7 +1352,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		activeTextItem = ActiveTextItem.init;
 		activeTools = null;
 		hadItemsSinceLastStop_ = false;
-		expectedUserMessages ~= new ExpectedUserMessage(submission);
+		inFlightMessages ~= submission;
+		expectedUserMessages ~= submission;
 
 		SessionSendParams params;
 		params.sessionId = sessionId;
@@ -1364,6 +1366,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 						assert(false, "Copilot rejected a submission it already echoed");
 					if (submission.settled)
 						return;
+					removeInFlightMessage(submission);
 					if (response.isError)
 					{
 						removeExpectedUserMessage(submission);
@@ -1377,6 +1380,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 				}, (Exception e) {
 					if (submission.settled)
 						return;
+					removeInFlightMessage(submission);
 					if (submission.nativeEchoSeen)
 					{
 						fulfillSubmission(submission);
@@ -1392,6 +1396,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		{
 			assert(!submission.nativeEchoSeen,
 				"Copilot synchronous send failure followed a native echo");
+			removeInFlightMessage(submission);
 			removeExpectedUserMessage(submission);
 			resetRejectedSubmission();
 			rejectSubmission(submission, e);
@@ -2040,15 +2045,14 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	{
 		@JSONPartial static struct UserMessage { string content; }
 		assert(eventId.length > 0, "Copilot user.message has no native ID");
+		if (eventId in matchedUserEchoIds)
+			assert(false, "Copilot repeated a native user echo: " ~ eventId);
 		assert(expectedUserMessages.length > 0,
 			"Copilot user.message has no queued originating send");
 		auto message = jsonParse!UserMessage(data.json);
-		auto expected = expectedUserMessages[0];
-		auto submission = expected.submission;
-		assert(message.content == expected.content,
+		auto submission = expectedUserMessages[0];
+		assert(message.content == submission.text,
 			"Copilot user.message content differs from its originating send");
-		assert(!submission.nativeEchoSeen,
-			"Copilot submission received multiple native user echoes");
 		ContentBlock content;
 		content.type = "text";
 		content.text = message.content;
@@ -2060,9 +2064,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		userEv.correlation_id = submission.correlationId;
 		auto translated = TranslatedEvent(toJson(userEv), currentRawJson_,
 			currentEventTs_, 0, submission.isContextBootstrap);
+		matchedUserEchoIds[eventId] = true;
 		submission.nativeEchoSeen = true;
-		if (submission.settled)
-			expectedUserMessages = expectedUserMessages[1 .. $];
+		expectedUserMessages = expectedUserMessages[1 .. $];
 		output_.publishEcho(submission.echoBarrier, translated);
 	}
 
@@ -3227,9 +3231,9 @@ version (unittest) private final class TestCopilotEchoOrder
 		request = connection.takeRequest("session.send");
 	}
 
-	void echo()
+	void echo(string id = "native")
 	{
-		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"native","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":` ~ toJson(id) ~ `,"timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
 	}
 
 	void tool()
@@ -3312,6 +3316,74 @@ unittest
 	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
 	test.tool();
 	assert(test.order == ["Answer"], toJson(test.order));
+}
+
+unittest // SDK idle may advance the queue while an earlier echo is held.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto test = new TestCopilotEchoOrder;
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+			test.order ~= jsonParse!ItemStartedEvent(event.translated).correlation_id;
+	};
+	test.session.sendMessage([ContentBlock("text", "second prompt")], "second-nonce")
+		.then((AgentSubmissionReceipt receipt) {
+			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+			test.order ~= "accepted second";
+		}).ignoreResult();
+	test.echo();
+	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"idle","timestamp":"2026-07-24T00:00:01Z","type":"session.idle","data":{}}}}`);
+	drainNextTicks(); // SDK cannot echo the second send in the idle read.
+	auto second = test.connection.takeRequest("session.send");
+	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"second","timestamp":"2026-07-24T00:00:02Z","type":"user.message","data":{"content":"second prompt"}}}}`);
+	assert(test.order.length == 0);
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "nonce"], toJson(test.order));
+
+	test.connection.respond(second, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "nonce", "accepted second", "second-nonce"],
+		toJson(test.order));
+}
+
+
+unittest // A replay cannot consume an identical second send.
+{
+	import core.exception : AssertError;
+	import std.algorithm : canFind;
+	import std.exception : assertThrown;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder;
+	test.session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"item_type":"user_message"`))
+		{
+			auto user = jsonParse!ItemStartedEvent(event.translated);
+			test.order ~= user.uuid ~ ":" ~ user.correlation_id;
+		}
+	};
+	test.session.sendMessage([ContentBlock("text", "prompt")], "identical-second")
+		.then((AgentSubmissionReceipt receipt) {
+			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+			test.order ~= "accepted second";
+		}).ignoreResult();
+	test.echo();
+	test.connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"echo-order","event":{"id":"idle","timestamp":"2026-07-24T00:00:01Z","type":"session.idle","data":{}}}}`);
+	drainNextTicks();
+	auto second = test.connection.takeRequest("session.send");
+	assertThrown!AssertError(test.echo());
+	test.echo("native-second");
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "native:nonce"], toJson(test.order));
+	test.connection.respond(second, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "native:nonce", "accepted second", "native-second:identical-second"],
+		toJson(test.order));
 }
 
 unittest // A sink installed before release receives the entire held batch.
@@ -3415,10 +3487,7 @@ unittest
 	session.fulfillSubmission(internalSubmission);
 	ordinarySubmission.promise.ignoreResult();
 	session.fulfillSubmission(ordinarySubmission);
-	session.expectedUserMessages = [
-		new CopilotSession.ExpectedUserMessage(internalSubmission),
-		new CopilotSession.ExpectedUserMessage(ordinarySubmission),
-	];
+	session.expectedUserMessages = [internalSubmission, ordinarySubmission];
 
 	SdkEvent internal;
 	internal.timestamp = "2026-03-30T14:29:14.993Z";
