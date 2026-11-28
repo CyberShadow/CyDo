@@ -67,7 +67,7 @@ ItemStartedEvent itemStartedEvent(ThreadItem item)
 				item.commandActions ? JSONFragment(toJson(item.commandActions)) : JSONFragment.init,
 				item.action ? JSONFragment(toJson(item.action)) : JSONFragment.init,
 				item.command);
-			if (cmdInput.length > 0 && cmdInput != `{}`)
+			if (cmdInput.length > 0)
 				ev.input = JSONFragment(cmdInput);
 			break;
 		case "fileChange":
@@ -601,11 +601,7 @@ string extractCommandExecutionInput(JSONFragment commandActions, JSONFragment ac
 	if (actionCommand.length > 0)
 		return toJson(CommandInput(actionCommand, ""));
 
-	auto fromAction = extractCommandInput(action);
-	if (fromAction.length > 0 && fromAction != `{}`)
-		return fromAction;
-
-	return `{}`;
+	return extractCommandInput(action);
 }
 
 /// Extract a fallback command from Codex commandActions when no executed command
@@ -614,7 +610,7 @@ string extractCommandActionsInput(JSONFragment commandActions)
 {
 	auto command = extractCommandActionsCommand(commandActions);
 	if (command.length == 0)
-		return `{}`;
+		return null;
 
 	import cydo.protocol : CommandInput;
 	return toJson(CommandInput(command, ""));

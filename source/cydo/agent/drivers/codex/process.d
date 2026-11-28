@@ -104,53 +104,55 @@ class AppServerProcess
 		auto owner = CodexServerOwner(&sessionForThread, &allSessions, &onLoginCompleted);
 		auto router = new CodexServerRouter(owner);
 		serverDispatcher = jsonRpcDispatcher!ICodexServer(router);
-		codec.handleRequest = (JsonRpcRequest request) {
-			if (isSilentlyIgnoredCodexNotificationMethod(request.method))
-				return resolve(JsonRpcResponse.init);
-			return serverDispatcher.dispatch(request).then((JsonRpcResponse resp) {
-				if (resp.isError && resp.error.get.code == JsonRpcErrorCode.methodNotFound)
+		codec.handleRequest = &handleServerRequest;
+	}
+
+	private Promise!JsonRpcResponse handleServerRequest(JsonRpcRequest request)
+	{
+		if (isSilentlyIgnoredCodexNotificationMethod(request.method))
+			return resolve(JsonRpcResponse.init);
+		return serverDispatcher.dispatch(request).then((JsonRpcResponse resp) {
+			if (resp.isError && resp.error.get.code == JsonRpcErrorCode.methodNotFound)
+			{
+				import cydo.protocol : makeUnrecognizedEvent;
+				auto paramsJson = request.params ? request.params.toJson() : "null";
+				auto rawJsonRpc = `{"jsonrpc":"2.0","method":` ~ toJson(request.method) ~ `,"params":`
+					~ paramsJson ~ `}`;
+				auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method), rawJsonRpc);
+				// Unknown packets only produce a dev-mode diagnostic about protocol drift.
+				// Route it by a usable ID when possible. Broadcast when neither field
+				// identifies a thread, so malformed routing hints cannot hide the diagnostic.
+				string routedId;
+				if (request.params.type == SO.Type.object)
 				{
-					import cydo.protocol : makeUnrecognizedEvent;
-					auto paramsJson = request.params ? request.params.toJson() : "null";
-					auto rawJsonRpc = `{"jsonrpc":"2.0","method":"` ~ request.method ~ `","params":`
-						~ paramsJson ~ `}`;
-					auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method), rawJsonRpc);
-					// Try to route to a specific session by threadId/conversationId.
-					string routedId;
-					if (request.params)
+					foreach (key; ["threadId", "conversationId"])
 					{
-						import std.string : indexOf;
-						foreach (key; ["threadId", "conversationId"])
+						if (key in request.params)
 						{
-							auto needle = `"` ~ key ~ `":"`;
-							auto idx = paramsJson.indexOf(needle);
-							if (idx >= 0)
+							auto value = request.params[key];
+							if (value.type == SO.Type.string_)
 							{
-								idx += needle.length;
-								auto end = paramsJson.indexOf(`"`, idx);
-								if (end > idx)
-								{
-									routedId = paramsJson[idx .. end];
+								routedId = value.deserializeTo!string;
+								if (routedId.length > 0)
 									break;
-								}
 							}
 						}
 					}
-					if (routedId.length > 0)
-					{
-						auto session = sessionForThread(routedId);
-						if (session.valid)
-							session.emitTranslatedEvent(tev);
-					}
-					else
-					{
-						foreach (session; allSessions())
-							session.emitTranslatedEvent(tev);
-					}
 				}
-				return resp;
-			});
-		};
+				if (routedId.length > 0)
+				{
+					auto session = sessionForThread(routedId);
+					if (session.valid)
+						session.emitTranslatedEvent(tev);
+				}
+				else
+				{
+					foreach (session; allSessions())
+						session.emitTranslatedEvent(tev);
+				}
+			}
+			return resp;
+		});
 	}
 
 	package void confirmedExit(int status)
@@ -353,15 +355,8 @@ class AppServerProcess
 		sendRequest("account/login/start",
 			toJson(LoginStartParams("apiKey", apiKey))
 		).then((JsonRpcResponse result) {
-			import std.algorithm : canFind;
 			if (result.isError)
-				return recordStartupReplyFailure(new JsonRpcException(result.error.get));
-			if (state_ != State.authenticating)
-				return;
-			// API-key auth may complete synchronously.
-			auto resultJson = result.result.toJson();
-			if (resultJson.canFind(`"success"`) || resultJson.canFind(`"loggedIn"`))
-				onLoginCompleted();
+				recordStartupReplyFailure(new JsonRpcException(result.error.get));
 		}, &failStartup).ignoreResult();
 	}
 
@@ -612,4 +607,56 @@ SH" ~ rpcChildSurvivalProbe, "test", marker]));
 
 	assert(ready == 1 && statuses == [42]);
 	assert(!exists(marker));
+}
+
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto server = makeTestAppServerProcess(new TestCodexConnection);
+	TranslatedEvent[] mineEvents;
+	TranslatedEvent[] otherEvents;
+	CodexSessionRouteTarget mine;
+	CodexSessionRouteTarget other;
+	mine.emitTranslatedEvent = (TranslatedEvent event) { mineEvents ~= event; };
+	other.emitTranslatedEvent = (TranslatedEvent event) { otherEvents ~= event; };
+	server.registerSession("mine", mine);
+	server.registerSession("other", other);
+	server.registerSessionByTid(1, mine);
+	server.registerOperationSessionByTid(server.reserveOperationRouteTid(), other);
+
+	enum method = `unknown/"request`;
+	foreach (params, otherCount; [
+		`{"item":{"threadId":"other"},"threadId":"mine"}`: 0,
+		`{"threadId":"mine","item":{"threadId":"other"}}`: 0,
+		`{"item":{"threadId":"other"},"conversationId":"mine"}`: 0,
+		`{"threadId":"mine","conversationId":"other"}`: 0,
+		`{"threadId":"","conversationId":"mine"}`: 0,
+		`{"threadId":{},"conversationId":"mine"}`: 0,
+		`{"threadId":42,"conversationId":"mine"}`: 0,
+		`{"threadId":true,"conversationId":"mine"}`: 0,
+		`{"threadId":null,"conversationId":"mine"}`: 0,
+		`{"threadId":[],"conversationId":"mine"}`: 0,
+		`{"threadId":42,"conversationId":{}}`: 1,
+		`{}`: 1,
+		`{"item":{"threadId":"other","conversationId":"other"}}`: 1,
+		`[{"threadId":"other"}]`: 1,
+	])
+	{
+		mineEvents = null;
+		otherEvents = null;
+		auto request = jsonParse!JsonRpcRequest(
+			`{"jsonrpc":"2.0","method":` ~ toJson(method) ~ `,"params":` ~ params ~ `}`);
+		bool handled;
+		server.handleServerRequest(request).then((JsonRpcResponse response) {
+			assert(response.isError && response.error.get.code == JsonRpcErrorCode.methodNotFound);
+			handled = true;
+		}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+
+		assert(handled, params);
+		assert(mineEvents.length == 1 && otherEvents.length == otherCount, params);
+		assert(jsonParse!JsonRpcRequest(mineEvents[0].raw).method == method);
+	}
 }

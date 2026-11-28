@@ -13,6 +13,23 @@ import cydo.agent.contract : PersistedHistoryBoundary, PersistedHistoryBoundaryK
 import cydo.protocol : ContentBlock, decomposeToolName, makeUnrecognizedEvent;
 public import cydo.agent.drivers.codex.ledger;
 
+private enum RolloutInputKind { invalid, empty, populated }
+
+private RolloutInputKind rolloutInputKind(string text)
+{
+	// ae must reject unescaped control characters in strings (ae task 54416).
+	// Until then, argument objects containing them are embedded verbatim.
+	try
+	{
+		auto fields = jsonParse!(Nullable!(JSONFragment[string]))(text);
+		if (fields.isNull)
+			return RolloutInputKind.invalid;
+		return fields.get.length ? RolloutInputKind.populated : RolloutInputKind.empty;
+	}
+	catch (Exception)
+		return RolloutInputKind.invalid;
+}
+
 package enum ForkableMessageRole
 {
 	none,
@@ -558,29 +575,31 @@ package string[] translateNonUserRolloutResponseItem(string line, int lineNum, s
 			extractCommandInput(probe.payload.action));
 	else if (ptype == "function_call")
 	{
-		// Pass parsed arguments object directly (not wrapped as {"arguments":"..."}).
-		string argsJson = probe.payload.arguments;
-		string inputJson;
-		if (argsJson.length > 0 && argsJson[0] == '{')
-			inputJson = argsJson;  // already a JSON object
-		else
-			inputJson = `{}`;
+		auto argsJson = probe.payload.arguments;
+		auto inputJson = rolloutInputKind(argsJson) == RolloutInputKind.populated ? argsJson : null;
 		results = translateRolloutToolUse(probe.payload.call_id, probe.payload.name,
 			inputJson, probe.payload.namespace);
 	}
 	else if (ptype == "custom_tool_call")
 	{
 		// exec input is always a script string, including scripts that begin with `{`.
-		string inputJson = `{}`;
+		string inputJson;
 		auto rawInput = probe.payload.input;
 		if (probe.payload.name == "exec")
 			inputJson = `{"input":` ~ toJson(rawInput) ~ `}`;
 		else if (rawInput.length > 0)
 		{
-			if (rawInput[0] == '{')
-				inputJson = rawInput;
-			else
-				inputJson = `{"input":` ~ toJson(rawInput) ~ `}`;
+			final switch (rolloutInputKind(rawInput))
+			{
+				case RolloutInputKind.populated:
+					inputJson = rawInput;
+					break;
+				case RolloutInputKind.empty:
+					break;
+				case RolloutInputKind.invalid:
+					inputJson = `{"input":` ~ toJson(rawInput) ~ `}`;
+					break;
+			}
 		}
 		results = translateRolloutToolUse(probe.payload.call_id, probe.payload.name,
 			inputJson, probe.payload.namespace);
@@ -607,7 +626,7 @@ package string[] translateNonUserRolloutResponseItem(string line, int lineNum, s
 			catch (Exception) {}
 		}
 
-		string inputJson = `{}`;
+		string inputJson;
 		if (mainQuery.length > 0)
 			inputJson = `{"query":` ~ toJson(mainQuery) ~ `}`;
 
@@ -1073,12 +1092,12 @@ string[] translateRolloutToolUse(string callId, string toolName, string inputJso
 			startEv.tool_source = "mcp";
 		}
 	}
-	if (inputJson.length > 0 && inputJson != `{}`)
+	if (inputJson.length > 0)
 		startEv.input = JSONFragment(inputJson);
 
 	ItemCompletedEvent compEv;
 	compEv.item_id = callId;
-	if (inputJson.length > 0 && inputJson != `{}`)
+	if (inputJson.length > 0)
 		compEv.input = JSONFragment(inputJson);
 
 	TurnStopEvent tsev;
@@ -1381,7 +1400,7 @@ string translateRolloutEventMsg(string line)
 string extractCommandInput(JSONFragment action)
 {
 	if (action.json is null || action.json.length == 0)
-		return `{}`;
+		return null;
 
 	@JSONPartial
 	static struct ActionData
@@ -1405,5 +1424,60 @@ string extractCommandInput(JSONFragment action)
 		return toJson(CommandInput(cmd, ""));
 	}
 	catch (Exception e)
-	{ tracef("extractBashInput: parse error: %s", e.msg); return `{}`; }
+	{ tracef("extractBashInput: parse error: %s", e.msg); return null; }
+}
+
+unittest
+{
+	import std.algorithm : canFind;
+
+	@JSONPartial static struct ToolEvent
+	{
+		@JSONOptional JSONFragment input;
+	}
+
+	enum objectInput = `{ "a": 1 }`;
+	enum spacedObjectInput = " \t" ~ objectInput;
+	foreach (kind, field; ["function_call": "arguments", "custom_tool_call": "input"])
+	{
+		foreach (input; [`{broken`, `{"a":1} trailing`, `[1]`, `42`, "null", "", objectInput, spacedObjectInput])
+		{
+			auto events = translateRolloutResponseItem(
+				`{"type":"response_item","payload":{"type":` ~ toJson(kind)
+				~ `,"call_id":"call_input","name":"lookup",` ~ toJson(field)
+				~ `:` ~ toJson(input) ~ `}}`, 1);
+			assert(events.length == 3);
+
+			// Empty object input is omitted from the emitted tool events.
+			string expected;
+			if (input == objectInput || input == spacedObjectInput)
+				expected = objectInput;
+			else if (kind == "custom_tool_call" && input.length > 0)
+				expected = `{"input":` ~ toJson(input) ~ `}`;
+
+			foreach (event; events[0 .. 2])
+			{
+				assert(jsonParse!ToolEvent(event).input.json == expected, kind ~ ": " ~ input);
+				if (input == spacedObjectInput)
+					assert(event.canFind(`"input":` ~ spacedObjectInput), kind);
+			}
+			jsonParse!ToolEvent(events[2]);
+		}
+	}
+}
+
+@("Codex rollout omits input from both tool events for any empty object spelling")
+unittest
+{
+	foreach (kind, field; ["function_call": "arguments", "custom_tool_call": "input"])
+	{
+		auto prefix = `{"type":"response_item","payload":{"type":` ~ toJson(kind)
+			~ `,"call_id":"call_empty","name":"lookup",` ~ toJson(field) ~ ":";
+		auto compact = translateRolloutResponseItem(prefix ~ toJson("{}") ~ "}}", 1);
+		auto spaced = translateRolloutResponseItem(prefix ~ toJson(" { \n } ") ~ "}}", 1);
+		assert(compact.length == 3 && spaced == compact);
+		@JSONPartial static struct ToolEvent { JSONFragment input; }
+		foreach (event; spaced[0 .. 2])
+			assert(jsonParse!ToolEvent(event).input.json is null);
+	}
 }

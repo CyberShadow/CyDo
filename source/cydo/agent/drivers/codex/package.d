@@ -3157,7 +3157,7 @@ version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
 	return session;
 }
 
-version (unittest) private final class TestCodexConnection : IConnection
+version (unittest) package final class TestCodexConnection : IConnection
 {
 	string[] sentMessages;
 	private ReadDataHandler readDataHandler;
@@ -3208,6 +3208,13 @@ version (unittest) private final class TestCodexConnection : IConnection
 			"Codex test connection has no response handler");
 		response.id = request.id;
 		readDataHandler(Data(toJson(response).asBytes));
+	}
+
+	void receiveNotification(string notification)
+	{
+		import ae.utils.array : asBytes;
+
+		readDataHandler(Data(notification.asBytes));
 	}
 
 	void disconnect(string reason = defaultDisconnectReason,
@@ -6187,7 +6194,7 @@ unittest
 }
 
 // A queued spawn failure released by initialize must leave the first server's login intact.
-unittest
+version (unittest) private void testQueuedFailureDuringLogin(string loginResult)
 {
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 	import std.process : environment;
@@ -6219,8 +6226,13 @@ unittest
 		"queued spawn failure prevented the initialized server from logging in");
 	auto login = startup.connection.takeRequest("account/login/start");
 	JsonRpcResponse loggedIn;
-	loggedIn.result = jsonParse!SO(`{"success":true}`);
+	loggedIn.result = jsonParse!SO(loginResult);
 	startup.connection.respond(login, loggedIn);
+	drainNextTicks();
+	assert(startup.connection.sentMessages.length == 0,
+		"Login response released requests before login completion: " ~ loginResult);
+	startup.connection.receiveNotification(
+		`{"jsonrpc":"2.0","method":"account/login/completed","params":{"loginId":null,"success":true,"error":null}}`);
 	drainNextTicks();
 	startup.connection.takeRequest("thread/read");
 	auto server = startup.agent.serverPool.values[0];
@@ -6228,6 +6240,13 @@ unittest
 	startup.connection.disconnect("cleanup", DisconnectType.graceful);
 	server.confirmedExit(0);
 	drainNextTicksAndDueTimers();
+}
+
+unittest
+{
+	testQueuedFailureDuringLogin(`{"type":"apiKey"}`);
+	testQueuedFailureDuringLogin(`{"success":true}`);
+	testQueuedFailureDuringLogin(`{"loggedIn":true}`);
 }
 
 unittest
