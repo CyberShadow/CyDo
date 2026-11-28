@@ -29,8 +29,9 @@ export function normalizeFilePath(path: string, cwd?: string): string {
 
 export function classifyLinkTarget(
   url: string,
-  baseDir: string | null,
+  baseDir: string | URL | null,
 ): LinkTarget {
+  if (baseDir instanceof URL) return { kind: "web" };
   if (baseDir !== null && !baseDir.startsWith("/")) {
     throw new Error("A local file base directory must be absolute");
   }
@@ -74,11 +75,24 @@ export function classifyLinkTarget(
   return { kind: "local", path: resolvePosixPath(baseDir ?? "/", path) };
 }
 
+export function resolveWebLink(url: string, baseUrl: URL): string | null {
+  let target: URL;
+  try {
+    target = new URL(url, baseUrl);
+  } catch (error) {
+    if (error instanceof TypeError) return null;
+    throw error;
+  }
+  return target.protocol === "http:" || target.protocol === "https:"
+    ? target.href
+    : null;
+}
+
 export type FileLinkNode = Link | Image;
 
 export function collectHostedLinks(
   nodes: readonly (PhrasingContent | TableCell)[],
-  baseDir: string | null,
+  baseDir: string | URL | null,
 ) {
   const links: {
     node: FileLinkNode;

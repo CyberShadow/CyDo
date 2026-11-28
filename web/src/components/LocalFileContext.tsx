@@ -9,10 +9,17 @@ export interface LocalFileAccess {
   openInFileViewer(path: string): void;
 }
 
-export const LocalFileContext = createContext<LocalFileAccess | null>(null);
+export const LocalFileContext = createContext<
+  LocalFileAccess | { webUrl: URL } | null
+>(null);
+
+export function useLocalFileAccess(): LocalFileAccess | null {
+  const base = useContext(LocalFileContext);
+  return base && "baseDir" in base ? base : null;
+}
 
 export function useLiveFileAccess(path: string | null): LocalFileAccess | null {
-  const access = useContext(LocalFileContext);
+  const access = useLocalFileAccess();
   return path?.startsWith("/") ? access : null;
 }
 
@@ -23,7 +30,7 @@ export function LocalFileDocument({
   filePath: string;
   children: ComponentChildren;
 }) {
-  const access = useContext(LocalFileContext);
+  const access = useLocalFileAccess();
   if (!access) return <Fragment key={filePath}>{children}</Fragment>;
   const path =
     filePath.startsWith("/") || access.baseDir?.startsWith("/")

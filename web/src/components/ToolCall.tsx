@@ -27,6 +27,7 @@ import {
 } from "../highlight";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { Markdown } from "./Markdown";
+import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
 import { CodePre } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
@@ -2706,6 +2707,7 @@ export const ToolCall = memo(
     onViewFile,
     enrichment,
   }: Props) {
+    const localFileAccess = useLocalFileAccess();
     // Collapse pending AskUserQuestion input — the interactive form shows the same content
     const qKey = qualifiedToolKey(name, toolServer, driver);
     const targetTid = callTargetTid(
@@ -2792,10 +2794,23 @@ export const ToolCall = memo(
       !result.isError &&
       (resultText != null ||
         (result.toolResult != null && typeof result.toolResult === "object"));
-    const useWebFetchResult =
+    let webFetchUrl: URL | null = null;
+    if (
       toolIs(name, driver, toolServer, "claude/WebFetch") &&
-      resultText != null &&
-      !result!.isError;
+      result &&
+      !result.isError
+    ) {
+      if (typeof input.url !== "string") {
+        throw new Error("WebFetch requires a URL string");
+      }
+      webFetchUrl = new URL(input.url);
+      if (
+        webFetchUrl.protocol !== "http:" &&
+        webFetchUrl.protocol !== "https:"
+      ) {
+        throw new Error("WebFetch requires an HTTP(S) URL");
+      }
+    }
     const useAgentResult =
       toolIs(name, driver, toolServer, "claude/Agent") &&
       result != null &&
@@ -2876,11 +2891,13 @@ export const ToolCall = memo(
       semanticOutputPlan != null &&
       semanticOutputStdout != null &&
       hasSemanticShellOutput(semanticOutputStdout, semanticOutputPlan) ? (
-        <SemanticShellOutput
-          stdout={semanticOutputStdout}
-          outputPlan={semanticOutputPlan}
-          search={view?.kind === "plan" && view.search}
-        />
+        <LocalFileContext.Provider value={localFileAccess}>
+          <SemanticShellOutput
+            stdout={semanticOutputStdout}
+            outputPlan={semanticOutputPlan}
+            search={view?.kind === "plan" && view.search}
+          />
+        </LocalFileContext.Provider>
       ) : null;
     const shouldRenderSemanticOutput = semanticOutputElement != null;
     const semanticPlanFallbackOutput =
@@ -3165,7 +3182,7 @@ export const ToolCall = memo(
               {resultOpen ? "\u25BC" : "\u25B6"} Result
             </div>
             {resultOpen && (
-              <>
+              <LocalFileContext.Provider value={null}>
                 <div class="tool-result-container">
                   {!useReadHighlight && resultImagesElement}
                   {bashBackgroundNotice ? (
@@ -3296,10 +3313,15 @@ export const ToolCall = memo(
                           : null
                       }
                     />
-                  ) : useWebFetchResult ? (
-                    <div class="tool-result-blocks">
-                      <Markdown text={resultText} class="text-content" />
-                    </div>
+                  ) : webFetchUrl ? (
+                    <LocalFileContext.Provider value={{ webUrl: webFetchUrl }}>
+                      <div class="tool-result-blocks">
+                        <Markdown
+                          text={resultText ?? ""}
+                          class="text-content"
+                        />
+                      </div>
+                    </LocalFileContext.Provider>
                   ) : taskOutputElement ? (
                     taskOutputElement
                   ) : taskStopElement ? (
@@ -3341,7 +3363,7 @@ export const ToolCall = memo(
                     driver,
                     result.toolResult as Record<string, unknown> | unknown[],
                   )}
-              </>
+              </LocalFileContext.Provider>
             )}
           </div>
         )}

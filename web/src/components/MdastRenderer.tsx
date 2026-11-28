@@ -11,11 +11,12 @@ import { useHighlight, renderHighlightedSource } from "../highlight";
 import { useCurrentTheme } from "../useTheme";
 import { CopyButton, CodePre } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
-import { LocalFileContext } from "./LocalFileContext";
+import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
 import { PathDisplay } from "./PathDisplay";
 import { LiveFilePreview, liveFileUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
+  resolveWebLink,
   type FileLinkNode,
   type LinkTarget,
 } from "../lib/localFileLinks";
@@ -318,7 +319,8 @@ const InsideAnchorContext = createContext(false);
 function useLinkHost(
   groups: readonly (readonly (PhrasingContent | TableCell)[])[],
 ) {
-  const access = useContext(LocalFileContext);
+  const access = useLocalFileAccess();
+  const base = useContext(LocalFileContext);
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(
     () => new Map(),
   );
@@ -329,7 +331,7 @@ function useLinkHost(
     const panels: VNode[] = [];
     for (const { node, target, anchor } of collectHostedLinks(
       nodes,
-      access?.baseDir ?? null,
+      base && "webUrl" in base ? base.webUrl : (access?.baseDir ?? null),
     )) {
       if (target.kind === "unresolved" || target.kind === "task") {
         links.set(node, target);
@@ -400,7 +402,8 @@ function LinkHost({
 }
 
 function InlineLink({ node }: { node: FileLinkNode }) {
-  const access = useContext(LocalFileContext);
+  const access = useLocalFileAccess();
+  const base = useContext(LocalFileContext);
   const host = useContext(LinkHostContext);
   if (!host) throw new Error("Markdown link has no host");
   const insideAnchor = useContext(InsideAnchorContext);
@@ -417,20 +420,21 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       (node.alt ?? "")
     );
   if (!link) {
+    const url =
+      base && "webUrl" in base
+        ? resolveWebLink(node.url, base.webUrl)
+        : node.url;
+    if (url === null) return <>{label}</>;
     if (node.type === "image") {
       return (
-        <img
-          src={node.url}
-          alt={node.alt ?? ""}
-          title={node.title ?? undefined}
-        />
+        <img src={url} alt={node.alt ?? ""} title={node.title ?? undefined} />
       );
     }
     if (insideAnchor) return <>{label}</>;
     return (
       <>
         <a
-          href={node.url}
+          href={url}
           title={node.title ?? undefined}
           target="_blank"
           rel="noopener noreferrer"
@@ -540,7 +544,7 @@ function LocalFileControls({
   expanded: boolean;
   toggle: () => void;
 }) {
-  const access = useContext(LocalFileContext)!;
+  const access = useLocalFileAccess()!;
   const action = expanded ? "Collapse" : "Expand";
   return (
     <span class="local-file-link-controls">
