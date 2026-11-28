@@ -1899,6 +1899,7 @@ function handleMessages(req, res) {
 const claudeUsageAuthority = "api.anthropic.com:443";
 let claudeUsageResponse = { status: 404, body: {} };
 let claudeUsageRequests = 0;
+let previewReceiverHits = 0;
 
 let claudeUsageTlsServer;
 
@@ -1969,6 +1970,17 @@ const server = createServer((req, res) => {
   if (url.pathname === "/api/claude-usage/requests" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ requests: claudeUsageRequests }));
+    return;
+  }
+
+  if (url.pathname === "/api/preview-receiver") {
+    previewReceiverHits++;
+    res.writeHead(204).end();
+    return;
+  }
+  if (url.pathname === "/api/preview-receiver/hits" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(previewReceiverHits));
     return;
   }
 

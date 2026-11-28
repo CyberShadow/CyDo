@@ -1,5 +1,6 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { FrameLocator, Request } from "@playwright/test";
 import {
   assistantText,
   enterSession,
@@ -97,5 +98,188 @@ test(
         exact: true,
       }),
     ).toBeVisible();
+  },
+);
+
+const galleryPassword = "gallery-test-password";
+const galleryTest = test.extend({
+  auth: { mode: "password", password: galleryPassword },
+  // Playwright's browserContext.js shim reads navigator.serviceWorker in every
+  // frame. The browser denies that property in the opaque preview frame.
+  serviceWorkers: "allow",
+});
+
+galleryTest(
+  "HTML gallery renders relative assets in the inline frame and wrapper tab",
+  { tag: "@claude-only" },
+  async ({ page, context, backend }) => {
+    const directory = join(backend.wsDir, "gallery");
+    mkdirSync(directory);
+    const navigationTarget = backend.baseURL + "/api/preview-navigation";
+    const externalImage = "http://127.0.0.1:9000/api/preview-receiver";
+    const images = Array.from({ length: 16 }, (_, index) => {
+      const name = "tile-" + index + ".png";
+      writeFileSync(join(directory, name), Buffer.from(png, "base64"));
+      return '<img src="' + name + '" alt="">';
+    });
+    writeFileSync(
+      join(directory, "gallery.css"),
+      `
+        body { margin: 24px; font: 16px system-ui; color: #202428; }
+        #tiles {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 8px;
+          max-width: 720px;
+        }
+        #tiles img {
+          width: 100%;
+          height: 68px;
+          box-sizing: border-box;
+          object-fit: contain;
+          padding: 14px;
+          background: #e7edf5;
+        }
+        #tiles img:nth-child(4n + 2) { background: #e1ecdf; }
+        #tiles img:nth-child(4n + 3) { background: #f3ebdb; }
+        #tiles img:nth-child(4n + 4) { background: #ede4ef; }
+      `,
+    );
+    writeFileSync(
+      join(directory, "index.html"),
+      `<!doctype html><meta charset="utf-8"><title>Gallery</title>
+      <link rel="stylesheet" href="gallery.css">
+      <h1>Gallery</h1><div id="tiles">${images.join("")}</div>
+      <p><a id="out" href="${navigationTarget}">Outside the preview</a></p>
+      <img src="${externalImage}" alt="" hidden>
+      <script>document.body.dataset.scriptRan = "yes";</script>`,
+    );
+
+    await page.goto("/auth/login");
+    await page.getByLabel("Password").fill(galleryPassword);
+    await page.getByRole("button", { name: "Log in" }).click();
+    await expect(page).toHaveURL(backend.baseURL + "/");
+    expect(
+      (await context.cookies(backend.baseURL)).some(({ name }) =>
+        name.startsWith("cydo-session-"),
+      ),
+    ).toBe(true);
+
+    await enterSession(page);
+    await sendMessage(page, 'reply with "[gallery](gallery/index.html)"');
+    const label = assistantText(page, "gallery").getByRole("link", {
+      name: "gallery",
+      exact: true,
+    });
+    const contentHostname = "cydo-content.localhost";
+    const contentOrigin = `http://${contentHostname}:${backend.port}`;
+    const requests: Request[] = [];
+    const failedRequests = new Map<Request, string>();
+    const responses = new Set<Request>();
+    context.on("request", (request) => {
+      requests.push(request);
+    });
+    context.on("requestfailed", (request) => {
+      failedRequests.set(request, request.failure()!.errorText);
+    });
+    context.on("response", (response) => {
+      responses.add(response.request());
+    });
+
+    async function expectGallery(frame: FrameLocator) {
+      const tiles = frame.locator("#tiles img");
+      await expect(tiles).toHaveCount(16);
+      await expect
+        .poll(() =>
+          tiles.evaluateAll((elements) =>
+            elements.every(
+              (element) => (element as HTMLImageElement).naturalWidth > 0,
+            ),
+          ),
+        )
+        .toBe(true);
+      await expect
+        .poll(() =>
+          frame
+            .locator("#tiles")
+            .evaluate(
+              (grid) =>
+                getComputedStyle(grid).gridTemplateColumns.split(" ").length,
+            ),
+        )
+        .toBe(4);
+      await expect(frame.locator("[data-script-ran]")).toHaveCount(0);
+    }
+
+    await label.click();
+    const preview = page
+      .frameLocator(".live-file-frame iframe")
+      .frameLocator("iframe");
+    await expectGallery(preview);
+    const inlineFrame = page
+      .frames()
+      .find((frame) => frame.url().startsWith(contentOrigin + "/"))!;
+    const contentUrl = inlineFrame.url();
+    await preview.locator("#out").click();
+    expect([contentUrl, "chrome-error://chromewebdata/"]).toContain(
+      inlineFrame.url(),
+    );
+    expect(context.pages()).toEqual([page]);
+
+    const [tab] = await Promise.all([
+      context.waitForEvent("page"),
+      label.click({ button: "middle" }),
+    ]);
+    await expect(tab).toHaveURL(/\/preview\?tid=\d+&path=/);
+    await expectGallery(tab.frameLocator("iframe"));
+    const tabFrame = tab
+      .frames()
+      .find((frame) => frame.url().startsWith(contentOrigin + "/"))!;
+
+    const [download] = await Promise.all([
+      tab.waitForEvent("download"),
+      expect(tab.goto(contentUrl)).rejects.toThrow(/Download is starting/),
+    ]);
+    expect(await download.failure()).toBeNull();
+
+    const contentRequests = [];
+    for (const request of requests) {
+      const url = new URL(request.url());
+      if (url.hostname === contentHostname) {
+        contentRequests.push(request);
+        continue;
+      }
+      if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+
+      let fromPreview = [navigationTarget, externalImage].includes(
+        request.url(),
+      );
+      if (!fromPreview) {
+        try {
+          fromPreview = [inlineFrame, tabFrame].includes(request.frame());
+        } catch {
+          // A new top-level navigation can start before Playwright has its frame.
+          continue;
+        }
+      }
+      if (fromPreview) {
+        await expect.poll(() => failedRequests.get(request)).toMatch(/\S/);
+        expect(responses.has(request)).toBe(false);
+      }
+    }
+    expect(contentRequests.length).toBeGreaterThanOrEqual(18);
+    expect(
+      (
+        await Promise.all(
+          contentRequests.map((request) => request.headerValue("cookie")),
+        )
+      ).every((cookie) => cookie === null),
+    ).toBe(true);
+
+    const receiverHits = async () =>
+      (await context.request.get(externalImage + "/hits")).json();
+    expect(await receiverHits()).toBe(0);
+    expect((await context.request.get(externalImage)).ok()).toBe(true);
+    expect(await receiverHits()).toBe(1);
   },
 );
