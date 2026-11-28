@@ -1,3 +1,4 @@
+import type { RootContent } from "mdast";
 import type { FunctionComponent } from "preact";
 import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
@@ -18,6 +19,11 @@ interface Props {
   "data-block-type"?: string;
 }
 
+function blockMarkdown(source: string): string {
+  // Treat trailing blank lines as separators, including in an unclosed fence.
+  return source.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+}
+
 export const Markdown: FunctionComponent<Props> = memo(
   ({ text, class: className, enableSourceToggle = true, ...rest }: Props) => {
     const [showRaw, setShowRaw] = useState(false);
@@ -36,7 +42,7 @@ export const Markdown: FunctionComponent<Props> = memo(
     // Incremark slices its input using offsets that Marked computes after
     // normalizing carriage returns.
     const source = text.replace(/\r\n?/g, "\n");
-    const ast = useMemo(() => {
+    const { ast, blockSource } = useMemo(() => {
       const parser = parserRef.current!;
       if (!source.startsWith(prevTextRef.current)) {
         parser.reset();
@@ -45,7 +51,13 @@ export const Markdown: FunctionComponent<Props> = memo(
       }
       const update = parser.append(source.slice(prevTextRef.current.length));
       prevTextRef.current = source;
-      return update.ast;
+      const blockSource = new Map<RootContent, string>(
+        [...parser.getCompletedBlocks(), ...update.pending].map((block) => [
+          block.node,
+          blockMarkdown(source.slice(block.startOffset, block.endOffset)),
+        ]),
+      );
+      return { ast: update.ast, blockSource };
     }, [source]);
     const tokens = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
@@ -53,7 +65,11 @@ export const Markdown: FunctionComponent<Props> = memo(
     if (!enableSourceToggle) {
       return (
         <div class={`markdown ${className ?? ""}`} {...rest}>
-          <MdastRenderer key={revision.current} ast={ast} />
+          <MdastRenderer
+            key={revision.current}
+            ast={ast}
+            blockSource={blockSource}
+          />
         </div>
       );
     }
@@ -80,7 +96,11 @@ export const Markdown: FunctionComponent<Props> = memo(
           </CodePre>
         ) : (
           <div class={`markdown ${className ?? ""}`} {...rest}>
-            <MdastRenderer key={revision.current} ast={ast} />
+            <MdastRenderer
+              key={revision.current}
+              ast={ast}
+              blockSource={blockSource}
+            />
           </div>
         )}
       </div>

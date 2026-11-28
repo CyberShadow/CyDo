@@ -67,7 +67,13 @@ describe("MdastRenderer export fallback boundaries", () => {
 
     try {
       await act(() => {
-        render(h(MdastRenderer, { ast: ast("rust", "fn main() {}") }), root);
+        render(
+          h(MdastRenderer, {
+            blockSource: new Map(),
+            ast: ast("rust", "fn main() {}"),
+          }),
+          root,
+        );
       });
       await actPoll({
         description: "Shiki initialization failure",
@@ -102,7 +108,10 @@ describe("MdastRenderer export fallback boundaries", () => {
     try {
       void act(() => {
         render(
-          h(MdastRenderer, { ast: ast("mermaid", "graph TD; A-->B") }),
+          h(MdastRenderer, {
+            blockSource: new Map(),
+            ast: ast("mermaid", "graph TD; A-->B"),
+          }),
           root,
         );
       });
@@ -145,7 +154,10 @@ describe("MdastRenderer export fallback boundaries", () => {
     try {
       void act(() => {
         render(
-          h(MdastRenderer, { ast: ast("mermaid", "graph TD; A-->B") }),
+          h(MdastRenderer, {
+            blockSource: new Map(),
+            ast: ast("mermaid", "graph TD; A-->B"),
+          }),
           root,
         );
       });
@@ -193,7 +205,10 @@ describe("MdastRenderer export fallback boundaries", () => {
           h(
             ThemeContext.Provider,
             { value: "dark" },
-            h(MdastRenderer, { ast: ast("mermaid", "graph TD; A-->B") }),
+            h(MdastRenderer, {
+              blockSource: new Map(),
+              ast: ast("mermaid", "graph TD; A-->B"),
+            }),
           ),
           root,
         );
@@ -216,7 +231,10 @@ describe("MdastRenderer export fallback boundaries", () => {
           h(
             ThemeContext.Provider,
             { value: "light" },
-            h(MdastRenderer, { ast: ast("mermaid", "graph TD; A-->B") }),
+            h(MdastRenderer, {
+              blockSource: new Map(),
+              ast: ast("mermaid", "graph TD; A-->B"),
+            }),
           ),
           root,
         );

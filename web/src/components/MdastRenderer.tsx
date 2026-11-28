@@ -34,11 +34,19 @@ import type {
 } from "mdast";
 
 // Render the full AST root
-export function MdastRenderer({ ast }: { ast: Root }): VNode {
+export function MdastRenderer({
+  ast,
+  blockSource,
+}: {
+  ast: Root;
+  blockSource: ReadonlyMap<RootContent, string>;
+}): VNode {
   return h(
     Fragment,
     null,
-    ast.children.map((node, i) => <BlockNode key={i} node={node} />),
+    ast.children.map((node, i) => (
+      <BlockNode key={i} node={node} markdown={blockSource.get(node)} />
+    )),
   );
 }
 
@@ -50,26 +58,42 @@ function isParent(
 }
 
 // Render a block-level node
-function BlockNode({ node }: { node: RootContent }): VNode | null {
+function BlockNode({
+  node,
+  markdown,
+}: {
+  node: RootContent;
+  markdown?: string;
+}): VNode | null {
   switch (node.type) {
     case "paragraph":
-      return <ParagraphNode nodes={node.children} />;
+      return <ParagraphNode nodes={node.children} markdown={markdown} />;
     case "heading": {
       const tag = `h${node.depth}` as const;
       return (
         <LinkHost nodes={node.children}>
-          {h(tag, null, <InlineChildren nodes={node.children} />)}
+          {h(
+            tag,
+            { "data-markdown": markdown },
+            <InlineChildren nodes={node.children} />,
+          )}
         </LinkHost>
       );
     }
     case "code":
       if (node.lang === "mermaid") {
-        return <MermaidBlock code={node.value} />;
+        return <MermaidBlock code={node.value} markdown={markdown} />;
       }
-      return <CodeBlock lang={node.lang ?? null} code={node.value} />;
+      return (
+        <CodeBlock
+          lang={node.lang ?? null}
+          code={node.value}
+          markdown={markdown}
+        />
+      );
     case "blockquote":
       return (
-        <blockquote>
+        <blockquote data-markdown={markdown}>
           {node.children.map((child, i) => (
             <BlockNode key={i} node={child} />
           ))}
@@ -81,6 +105,7 @@ function BlockNode({ node }: { node: RootContent }): VNode | null {
       const Tag = node.ordered ? "ol" : "ul";
       return (
         <Tag
+          data-markdown={markdown}
           class={isTask ? "task-list" : undefined}
           start={node.ordered && node.start != null ? node.start : undefined}
         >
@@ -91,13 +116,17 @@ function BlockNode({ node }: { node: RootContent }): VNode | null {
       );
     }
     case "thematicBreak":
-      return <hr />;
+      return <hr data-markdown={markdown} />;
     case "table":
-      return <TableNode node={node} />;
+      return <TableNode node={node} markdown={markdown} />;
     case "html":
       // Render raw HTML as escaped text — do NOT inject as innerHTML
       return (
-        <CodePre class="html-raw" copyText={node.value}>
+        <CodePre
+          class="html-raw"
+          copyText={node.value}
+          data-markdown={markdown}
+        >
           <code>{node.value}</code>
         </CodePre>
       );
@@ -118,7 +147,13 @@ function BlockNode({ node }: { node: RootContent }): VNode | null {
   }
 }
 
-function ParagraphNode({ nodes }: { nodes: PhrasingContent[] }): VNode {
+function ParagraphNode({
+  nodes,
+  markdown,
+}: {
+  nodes: PhrasingContent[];
+  markdown?: string;
+}): VNode {
   const lines: PhrasingContent[][] = [];
   const lineEnds: number[] = [];
   let lineStart = 0;
@@ -145,6 +180,7 @@ function ParagraphNode({ nodes }: { nodes: PhrasingContent[] }): VNode {
     children.push(
       <p
         key={start}
+        data-markdown={start === 0 && last ? markdown : undefined}
         class={
           `${start > 0 ? "paragraph-continuation" : ""} ${last ? "" : "paragraph-interrupted"}`.trim() ||
           undefined
@@ -180,7 +216,12 @@ function ListItemNode({
           )}
         >
           <label>
-            <input type="checkbox" checked={node.checked} disabled />
+            <input
+              type="checkbox"
+              checked={node.checked}
+              disabled
+              data-markdown=""
+            />
             {node.children.map((child, i) => {
               // For task items, paragraphs are rendered inline (unwrap the <p>)
               if (child.type === "paragraph") {
@@ -203,7 +244,13 @@ function ListItemNode({
 }
 
 // Render a GFM table
-function TableNode({ node }: { node: Table }): VNode {
+function TableNode({
+  node,
+  markdown,
+}: {
+  node: Table;
+  markdown?: string;
+}): VNode {
   const align: (string | null | undefined)[] = node.align ?? [];
   const rows: TableRow[] = node.children;
   const headerRow: TableRow | undefined = rows[0];
@@ -216,7 +263,7 @@ function TableNode({ node }: { node: Table }): VNode {
 
   return (
     <LinkHost nodes={rows.flatMap((row) => row.children)}>
-      <table>
+      <table data-markdown={markdown}>
         {headerRow && (
           <thead>
             <tr>
@@ -609,7 +656,13 @@ function getMermaid(theme: "default" | "dark") {
   return mermaidPromise;
 }
 
-function MermaidBlock({ code }: { code: string }): VNode {
+function MermaidBlock({
+  code,
+  markdown,
+}: {
+  code: string;
+  markdown?: string;
+}): VNode {
   const containerRef = useRef<HTMLDivElement>(null);
   const cancelledRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -652,7 +705,7 @@ function MermaidBlock({ code }: { code: string }): VNode {
 
   if (error) {
     return (
-      <div class="mermaid-error">
+      <div class="mermaid-error" data-markdown={markdown}>
         <pre class="language-mermaid">
           <code>{code}</code>
         </pre>
@@ -661,22 +714,26 @@ function MermaidBlock({ code }: { code: string }): VNode {
     );
   }
 
-  return <div class="mermaid-diagram" ref={containerRef} />;
+  return (
+    <div class="mermaid-diagram" ref={containerRef} data-markdown={markdown} />
+  );
 }
 
 // Code block with Shiki syntax highlighting
 function CodeBlock({
   lang,
   code,
+  markdown,
 }: {
   lang: string | null;
   code: string;
+  markdown?: string;
 }): VNode {
   // Incremark gives empty fences and single blank body lines the same value.
   const displayCode = code === "" ? "" : code + "\n";
   const tokens = useHighlight(displayCode, lang);
   return (
-    <div class="code-pre-wrap">
+    <div class="code-pre-wrap" data-markdown={markdown}>
       <CopyButton text={code} />
       <pre class={lang ? `language-${lang}` : undefined}>
         <code>{renderHighlightedSource(displayCode, tokens)}</code>

@@ -971,7 +971,10 @@ describe("MessageList task diagnostics", () => {
     expect(html).toContain("diagnostic-message diagnostic-warning");
     expect(html).toContain("warning-block");
     expect(html).toContain("History is incomplete");
-    expect(html).toContain("<ul>");
+    const document = new DOMParser().parseFromString(html, "text/html");
+    expect(document.querySelector(".warning-block ul li")?.textContent).toBe(
+      "The latest turn could not be loaded.",
+    );
     expect(html).toContain("The latest turn could not be loaded.");
   });
 
