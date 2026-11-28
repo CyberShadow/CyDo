@@ -13,6 +13,8 @@ import std.string : lastIndexOf, strip;
 import ae.sys.file : realPath;
 
 import configy.attributes : SetInfo;
+import djinja.ast.node : RawNode, TemplateNode;
+import djinja.render : Render;
 
 import cydo.runtime.config : GitIdentityConfig, PathMode, SandboxConfig;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount,
@@ -446,16 +448,13 @@ string[] pathComponents(string path)
 void renderResolvedEnv(ref string[string] env)
 {
 	auto hostEnv = environment.toAA();
-	auto home = environment.get("HOME", "");
 	string[string] expandedEnv;
 	foreach (k, v; env)
 	{
-		string rendered;
 		try
-			rendered = renderSandboxEnvValue(v, hostEnv);
+			expandedEnv[k] = renderSandboxEnvValue(v, hostEnv);
 		catch (Exception e)
 			throw new Exception("sandbox.env." ~ k ~ ": " ~ e.msg, __FILE__, __LINE__, e);
-		expandedEnv[k] = expandAllTildes(rendered, home);
 	}
 	env = expandedEnv;
 }
@@ -518,8 +517,8 @@ void overrideBool(ref bool dest, SetInfo!bool source)
 		dest = source.value;
 }
 
-/// Replace all occurrences of ~ with the home directory.
-/// Handles ~/path at the start, and :~/path in PATH-like variables.
+/// Replace every occurrence of ~/ with HOME followed by /.
+/// Leave the text unchanged when HOME is empty.
 string expandAllTildes(string value, string home)
 {
 	import std.array : replace;
@@ -528,13 +527,31 @@ string expandAllTildes(string value, string home)
 	return value.replace("~/", home ~ "/");
 }
 
+private final class SandboxEnvRender : Render
+{
+	private string home;
+
+	this(TemplateNode root, string home)
+	{
+		super(root);
+		this.home = home;
+	}
+
+	alias visit = Render.visit;
+
+	override void visit(RawNode node)
+	{
+		super.visit(new RawNode(node.pos, expandAllTildes(node.raw, home)));
+	}
+}
+
 string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 {
-	if (raw.length == 0 || !raw.canFind("{{"))
-		return raw;
+	auto home = hostEnv.get("HOME", "");
+	if (!raw.canFind("{{"))
+		return expandAllTildes(raw, home);
 
 	import djinja.djinja : loadData;
-	import djinja.render : Render;
 	import uninode.node : UniNode;
 
 	import cydo.foundation.text.template_functions : registerTemplateFunctions;
@@ -546,7 +563,7 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 	UniNode[string] data;
 	data["env"] = UniNode(envMap);
 
-	auto renderer = new Render(loadData(raw));
+	auto renderer = new SandboxEnvRender(loadData(raw), home);
 	registerTemplateFunctions(renderer);
 	return renderer.render(UniNode(data));
 }
@@ -574,6 +591,59 @@ unittest // File contents can be piped through trim.
 
 	assert(renderSandboxEnvValue("{{ read_file(env.VALUE_FILE) | trim }}",
 		["VALUE_FILE" : path]) == "sandbox value");
+}
+
+unittest // Expand literal text while preserving expression paths and results.
+{
+	import std.file : mkdir, rmdirRecurse, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
+	mkdir(root);
+	scope (exit) rmdirRecurse(root);
+	auto home = buildPath(root, `h"o\me{{x}}`);
+	mkdir(home);
+
+	auto hadHome = "HOME" in environment;
+	auto oldHome = environment.get("HOME", "");
+	environment["HOME"] = home;
+	scope (exit)
+	{
+		if (hadHome)
+			environment["HOME"] = oldHome;
+		else
+			environment.remove("HOME");
+	}
+
+	enum fileContents = "~leading literal~/segment\n";
+	write(buildPath(home, "credential"), fileContents);
+	mkdir(buildPath(root, "~"));
+	write(buildPath(root, "~", "k"), " absolute path\n");
+
+	auto hostEnv = ["HOME": home, "VALUE": "~/from-env", "CREDENTIALS_DIRECTORY": home];
+	assert(renderSandboxEnvValue(`{{ read_file("~/credential") }}`, hostEnv) == fileContents);
+	assert(renderSandboxEnvValue("{{ env.VALUE }}", hostEnv) == "~/from-env");
+	assert(renderSandboxEnvValue("~/bin", hostEnv) == home ~ "/bin");
+	assert(renderSandboxEnvValue("/usr/bin:~/bin", hostEnv) == "/usr/bin:" ~ home ~ "/bin");
+	assert(renderSandboxEnvValue("{{ env.HOME }}/cfg:~/bin", hostEnv)
+		== home ~ "/cfg:" ~ home ~ "/bin");
+	assert(renderSandboxEnvValue(`{{ read_file("` ~ root ~ `/~/k") | trim }}`, hostEnv)
+		== "absolute path");
+	assert(renderSandboxEnvValue(`{{ read_file(env.CREDENTIALS_DIRECTORY ~ "/credential") | trim }}`,
+		hostEnv) == "~leading literal~/segment");
+	assert(renderSandboxEnvValue(`{{ "~/lit" }}`, hostEnv) == "~/lit");
+	assert(renderSandboxEnvValue("~/a:{{ env.VALUE }}:~/b", hostEnv)
+		== home ~ "/a:~/from-env:" ~ home ~ "/b");
+	assert(renderSandboxEnvValue(`{# ~/c #}~/x{{ "" }}`, hostEnv) == home ~ "/x");
+	assert(renderSandboxEnvValue(`{% if true -%}  ~/ws{{ "" }}{%- endif %}`, hostEnv)
+		== home ~ "/ws");
+}
+
+unittest // Literal tildes stay intact when HOME is unset.
+{
+	assert(renderSandboxEnvValue("~/bin", null) == "~/bin");
+	assert(renderSandboxEnvValue("{{ env.VALUE }}:~/bin", ["VALUE": "x"]) == "x:~/bin");
 }
 
 unittest // trim also works as a function call.
@@ -1038,14 +1108,21 @@ unittest
 {
 	import std.process : environment;
 
+	auto hadHome = "HOME" in environment;
 	auto oldHome = environment.get("HOME", "");
-	scope(exit)
-		environment["HOME"] = oldHome;
+	scope (exit)
+	{
+		if (hadHome)
+			environment["HOME"] = oldHome;
+		else
+			environment.remove("HOME");
+	}
 
 	environment["HOME"] = "/tmp/cydo-sandbox-home";
 
 	SandboxConfig workspace;
 	workspace.env["CYDO_TEMPLATE"] = "{{ env.HOME }}/cfg:~/bin";
+	workspace.env["CYDO_LITERAL_VALUE"] = `{{ "~/from-expression" }}`;
 
 	AgentSandboxConfig agent;
 	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
@@ -1053,6 +1130,7 @@ unittest
 	auto resolved = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 		workspace, agent, "", "");
 	assert(resolved.env["CYDO_TEMPLATE"] == "/tmp/cydo-sandbox-home/cfg:/tmp/cydo-sandbox-home/bin");
+	assert(resolved.env["CYDO_LITERAL_VALUE"] == "~/from-expression");
 }
 
 version (unittest)

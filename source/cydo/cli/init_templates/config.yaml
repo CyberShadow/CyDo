@@ -341,8 +341,9 @@ workspaces: {}
 ## Accepted values: Use env.NAME to read host variables. The executable lookup
 ##   uses host PATH when no override is set.
 ## Notes: Use read_file with an absolute or tilde-prefixed path to read a file.
-##   Use trim to strip leading and trailing whitespace. After rendering, ~/
-##   expands using host HOME. A template error prevents launch.
+##   Use trim to strip leading and trailing whitespace. In literal template
+##   text, ~/ expands using host HOME. Expression values such as env.NAME or
+##   read_file(...) are used as returned. A template error prevents launch.
 # sandbox:
 #   env:
 #     PATH: "{{ env.PATH }}"
