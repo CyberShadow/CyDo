@@ -4296,7 +4296,10 @@ function incompleteNativeHeredoc(
   errorsWithPrecedingOwner: ReadonlySet<number>,
 ): Node | null {
   if (node.type === "heredoc_body") return null;
-  if (node.type === "heredoc_start") {
+  if (
+    node.type === "heredoc_start" ||
+    (node.type === "heredoc_end" && node.isMissing)
+  ) {
     const parent = node.parent;
     if (parent?.type === "heredoc_redirect")
       return incompleteNativeHeredoc(parent, errorsWithPrecedingOwner);
@@ -4311,7 +4314,7 @@ function incompleteNativeHeredoc(
       else if (child.type === "heredoc_body") body = child;
       else if (child.type === "heredoc_end") end = child;
     }
-    if (body !== null && end !== null) return null;
+    if (body !== null && end !== null && !end.isMissing) return null;
     if (
       start !== null &&
       (operator.type === "<<" || operator.type === "<<-") &&

@@ -2439,6 +2439,31 @@ describe.sequential("shell parser service", () => {
     });
   });
 
+  it("reports an incomplete trailing heredoc after a complete one", async () => {
+    const service = await freshRealByteService();
+    const source = "cat > a.md <<'A'\n# a\nA\ncat > b.md <<'B'\n# partial";
+
+    await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue: "incomplete",
+      span: { start: 34, end: 49 },
+    });
+  });
+
+  it("reports an incomplete heredoc with only a comment in its body", async () => {
+    const service = await freshRealByteService();
+    const source = "cat > b.md <<'B'\n# partial";
+
+    await expect(
+      service.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue: "incomplete",
+    });
+  });
+
   it.each([
     {
       position: "at the start",
