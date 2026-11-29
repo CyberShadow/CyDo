@@ -2279,7 +2279,7 @@ unittest
 		{
 			assert(fixture.reports.length == 1);
 			assert(fixture.reports[0].detail ==
-				"Codex turn test-turn is inProgress but no live session runs it");
+				"Codex turn test-turn is inProgress but no live session runs it and no later turn is known");
 		}
 		else
 			assert(fixture.reports.length == 0);

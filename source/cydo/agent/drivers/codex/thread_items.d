@@ -431,14 +431,15 @@ TurnResultEvent turnResultEvent(Turn turn, string lastAgentText)
 ///
 /// `liveTurnIds` are the turns a live session of this thread started itself.
 /// It emits their events as they happen, so they are left out here; every
-/// other turn was complete before that session attached. A turn that follows
+/// other turn is historical. An unowned in-progress turn with a known
+/// successor is an interrupted historical turn. A turn that follows
 /// a live turn without being one belongs to neither side and is an error.
 TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 	ThreadItemEntry[] items, string systemKeyword, const bool[string] liveTurnIds = null)
 {
 	ThreadItem[][string] itemsByTurn;
 	bool seenLiveTurn;
-	foreach (ref turn; turns)
+	foreach (i, ref turn; turns)
 	{
 		if (turn.id in liveTurnIds)
 		{
@@ -447,9 +448,21 @@ TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 		}
 		enforce(!seenLiveTurn, "Codex turn " ~ turn.id
 			~ " follows a turn of the live session, which did not start it");
-		enforce(turn.status == "completed" || turn.status == "interrupted"
-			|| turn.status == "failed",
-			"Codex turn " ~ turn.id ~ " is " ~ turn.status ~ " but no live session runs it");
+		if (turn.status == "inProgress")
+		{
+			import std.algorithm : any;
+
+			// Only the final listed turn needs to check for an unlisted successor.
+			auto hasSuccessor = i + 1 < turns.length || liveTurnIds.byKey.any!(
+				id => !turns.any!(listed => listed.id == id));
+			enforce(hasSuccessor,
+				"Codex turn " ~ turn.id ~ " is inProgress but no live session runs it"
+				~ " and no later turn is known");
+		}
+		else
+			enforce(turn.status == "completed" || turn.status == "interrupted"
+				|| turn.status == "failed",
+				"Codex turn " ~ turn.id ~ " is " ~ turn.status ~ " but no live session runs it");
 		itemsByTurn[turn.id] = null;
 	}
 	foreach (ref entry; items)
@@ -472,13 +485,15 @@ TranslatedEvent[] translateThreadHistory(ThreadMetadata thread, Turn[] turns,
 	init.agent = "codex";
 	auto events = [TranslatedEvent(toJson(init), toJson(thread))];
 
-	foreach (ref turn; turns)
+	foreach (turn; turns)
 	{
 		auto turnItems = turn.id in itemsByTurn;
 		if (turnItems is null)
 			continue; // a live turn
 
 		auto rawTurn = toJson(turn);
+		if (turn.status == "inProgress")
+			turn.status = "interrupted";
 		auto ts = turn.startedAt.isNull ? AbsTime.init : unixTime(turn.startedAt.get * 1000);
 		bool seenUserMessage;
 		bool itemsSinceStop;
@@ -1224,7 +1239,38 @@ unittest
 	auto running = turns.dup;
 	running[2].status = "inProgress";
 	assert(collectExceptionMsg(translateThreadHistory(thread, running, items, "SYSTEM"))
-		== "Codex turn " ~ turns[2].id ~ " is inProgress but no live session runs it");
+		== "Codex turn " ~ turns[2].id
+		~ " is inProgress but no live session runs it and no later turn is known");
+	assert(outline(translateThreadHistory(thread, running, items, "SYSTEM",
+		[turns[2].id: true]), turns) == durable);
+
+	// Compare with native interruption, including the recorded items.
+	void checkStale(size_t index, const bool[string] live)
+	{
+		auto states = turns.dup;
+		if (turns[2].id in live)
+			states[2].status = "inProgress";
+		states[index].status = "interrupted";
+		auto interruptedRaw = toJson(states[index]);
+		auto interrupted = translateThreadHistory(thread, states, items, "SYSTEM", live);
+		states[index].status = "inProgress";
+		auto stale = translateThreadHistory(thread, states, items, "SYSTEM", live);
+		assert(stale.length == interrupted.length);
+		auto staleRaw = toJson(states[index]);
+		bool foundNativeStatus;
+		foreach (i, ref event; stale)
+		{
+			assert(event.translated == interrupted[i].translated);
+			if (interrupted[i].raw == interruptedRaw)
+			{
+				assert(event.raw == staleRaw);
+				foundNativeStatus = true;
+			}
+		}
+		assert(foundNativeStatus);
+	}
+	checkStale(0, [turns[2].id: true]);
+	checkStale(2, ["unlisted-live-turn": true]);
 	// An item of a turn the thread does not list.
 	assert(collectExceptionMsg(translateThreadHistory(thread, turns[0 .. 2], items, "SYSTEM"))
 		== "Codex item " ~ items[6].item.id ~ " belongs to turn " ~ turns[2].id
