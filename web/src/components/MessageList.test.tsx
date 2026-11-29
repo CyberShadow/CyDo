@@ -113,6 +113,238 @@ function MessageListWithTaskLinks(props: ComponentProps<typeof MessageList>) {
   return withTaskLinks(<MessageList {...props} />);
 }
 
+describe("MessageList top-edge badges", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function renderMessages(
+    messages: DisplayMessage[],
+    props: Partial<ComponentProps<typeof MessageList>> = {},
+  ) {
+    const root = roots.create();
+    roots.render(
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={messages}
+        blocks={new Map()}
+        replacementEvents={new Map()}
+        isProcessing={false}
+        bandStatus=""
+        {...props}
+      />,
+      root,
+    );
+    return root;
+  }
+
+  const steering: DisplayMessage = {
+    id: "steering",
+    type: "user",
+    isSteering: true,
+    content: [{ type: "text", text: "Please continue." }],
+  };
+
+  it("renders the steering badge immediately before the user message", () => {
+    const root = renderMessages([steering]);
+    const badge = root.querySelector(
+      ".message-wrapper > .message-meta > .meta-badge.steering",
+    )!;
+    const message = root.querySelector(
+      ".message.user-message.steering-message",
+    )!;
+
+    expect(badge.textContent).toBe("steering");
+    expect(message.previousElementSibling).toBe(badge.parentElement);
+    expect(message.querySelector(".meta-badge")).toBeNull();
+  });
+
+  it("renders one ordered row of kind badges for a multipart meta message", () => {
+    const metaKinds = ["plugins.recommendations", "agents_md.instructions"];
+    const root = renderMessages([
+      {
+        id: "multipart",
+        type: "user",
+        isMeta: true,
+        metaKinds,
+        content: [
+          { type: "text", text: "Plugin recommendations" },
+          { type: "text", text: "Agent instructions" },
+        ],
+      },
+    ]);
+    const wrapper = root.querySelector(".message-wrapper")!;
+
+    expect(wrapper.querySelectorAll(".message-meta")).toHaveLength(1);
+    expect(
+      Array.from(
+        wrapper.querySelectorAll(":scope > .message-meta > .meta-badge"),
+        (badge) => badge.textContent,
+      ),
+    ).toEqual(metaKinds);
+    expect(wrapper.querySelector(".message .meta-badge")).toBeNull();
+  });
+
+  it("renders one ordered row of badges for an assistant message", () => {
+    const root = renderMessages([
+      {
+        id: "assistant",
+        type: "assistant",
+        content: [],
+        isSidechain: true,
+        model: "<synthetic>",
+        retracted: true,
+      },
+    ]);
+    const wrapper = root.querySelector(".message-wrapper")!;
+
+    expect(wrapper.querySelectorAll(".message-meta")).toHaveLength(1);
+    expect(
+      Array.from(
+        wrapper.querySelectorAll(":scope > .message-meta > .meta-badge"),
+        (badge) => badge.textContent,
+      ),
+    ).toEqual(["sub-agent", "synthetic", "retracted"]);
+    expect(wrapper.querySelector(".assistant-message .meta-badge")).toBeNull();
+  });
+
+  it.each([
+    [
+      "template",
+      {
+        label: "Session start",
+        vars: { task_description: "A task" },
+        bodyVar: "task_description",
+      },
+    ],
+    ["nudge", { label: "Nudge", severity: "info" }],
+  ] as const)("omits badges for a CyDo %s message", (_, cydoMeta) => {
+    const root = renderMessages([
+      {
+        id: "framed",
+        type: "user",
+        content: steering.content,
+        isMeta: true,
+        cydoMeta,
+      },
+    ]);
+
+    expect(root.textContent).toContain(cydoMeta.label);
+    expect(root.querySelector(".meta-badge")).toBeNull();
+  });
+
+  it("omits the badge row for a plain message", () => {
+    const root = renderMessages([
+      { id: "plain", type: "user", content: steering.content },
+    ]);
+
+    expect(root.querySelector(".message.user-message")).not.toBeNull();
+    expect(root.querySelector(".message-meta")).toBeNull();
+  });
+
+  it("hides badges in source view and restores them when returning to the message", async () => {
+    const root = renderMessages([
+      { ...steering, rawSource: { type: "item/started" } },
+    ]);
+    const sourceButton = root.querySelector<HTMLButtonElement>(
+      '[title="View source"]',
+    )!;
+
+    expect(root.querySelector(".meta-badge.steering")).not.toBeNull();
+    await act(() => {
+      sourceButton.click();
+    });
+    expect(root.querySelector(".source-view")).not.toBeNull();
+    expect(root.querySelector(".message-meta")).toBeNull();
+
+    await act(() => {
+      sourceButton.click();
+    });
+    expect(root.querySelector(".meta-badge.steering")).not.toBeNull();
+  });
+
+  it("hides badges while editing a message", async () => {
+    const root = renderMessages([{ ...steering, uuid: "steering-uuid" }], {
+      historyOperations: { fork: {}, undo: {}, edit_message: true },
+      onEditMessage: vi.fn(),
+    });
+
+    expect(root.querySelector(".meta-badge.steering")).not.toBeNull();
+    await act(() => {
+      root.querySelector<HTMLButtonElement>('[title="Edit message"]')!.click();
+    });
+    expect(root.querySelector(".message.editing textarea")).not.toBeNull();
+    expect(root.querySelector(".message-meta")).toBeNull();
+  });
+
+  it("renders nested assistant badges at the top edge with or without source", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+
+    const child: DisplayMessage = {
+      id: "with-source",
+      type: "assistant",
+      content: [],
+      isSidechain: true,
+      parentToolUseId: "task-tool",
+      rawSource: { type: "item/started" },
+    };
+    const root = renderMessages(
+      [
+        {
+          id: "assistant",
+          type: "assistant",
+          content: [],
+          blockIds: ["task-tool"],
+        },
+        child,
+        { ...child, id: "without-source", rawSource: undefined },
+      ],
+      {
+        blocks: new Map([
+          [
+            "task-tool",
+            {
+              itemId: "task-tool",
+              type: "tool_use",
+              name: "Task",
+              text: "",
+              input: {},
+              completed: true,
+              creationOrder: 0,
+            },
+          ],
+        ]),
+      },
+    );
+    const wrappers = root.querySelectorAll(
+      ".sub-agent-messages .message-wrapper",
+    );
+
+    expect(wrappers).toHaveLength(2);
+    for (const wrapper of wrappers) {
+      expect(
+        wrapper.querySelector(
+          ":scope > .message-meta + .message.assistant-message",
+        ),
+      ).not.toBeNull();
+      const badges = wrapper.querySelectorAll(".meta-badge");
+      expect(badges).toHaveLength(1);
+      expect(
+        badges.item(0).matches(".message-meta > .meta-badge.sidechain"),
+      ).toBe(true);
+      expect(badges.item(0).textContent).toBe("sub-agent");
+    }
+    expect(
+      wrappers.item(0).querySelector(".message-actions .view-source-btn"),
+    ).not.toBeNull();
+    expect(wrappers.item(1).querySelector(".message-actions")).toBeNull();
+  });
+});
+
 describe("MessageList sub-task end footer", () => {
   it.each([
     {

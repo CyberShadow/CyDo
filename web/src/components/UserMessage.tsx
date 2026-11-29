@@ -67,42 +67,6 @@ export function UserMessage({ message }: Props) {
         message.removed ? " removed-message" : ""
       }`}
     >
-      {message.isCompactSummary && (
-        <div class="message-meta">
-          <span class="meta-badge compact-summary">compact summary</span>
-        </div>
-      )}
-      {message.isMeta && (
-        <div class="message-meta">
-          {message.metaKinds?.length ? (
-            message.metaKinds.map((kind) => (
-              <span class="meta-badge meta meta-kind" key={kind}>
-                {kind}
-              </span>
-            ))
-          ) : (
-            <span class="meta-badge meta">meta</span>
-          )}
-        </div>
-      )}
-      {message.isSteering && !message.isMeta && (
-        <div class="message-meta">
-          <span class="meta-badge steering">steering</span>
-        </div>
-      )}
-      {message.removed && (
-        <div class="message-meta">
-          <span class="meta-badge removed">not delivered</span>
-        </div>
-      )}
-      {message.isSynthetic &&
-        !message.isMeta &&
-        !message.isSteering &&
-        !message.isCompactSummary && (
-          <div class="message-meta">
-            <span class="meta-badge synthetic">synthetic</span>
-          </div>
-        )}
       {imageBlocks.length > 0 && (
         <div class="user-images">
           {imageBlocks.map((img, i) => (

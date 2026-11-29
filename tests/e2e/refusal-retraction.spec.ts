@@ -31,7 +31,9 @@ test(
     const retracted = page.locator(".assistant-message.retracted-message");
     await expect(retracted).toHaveCount(1);
     await expect(retracted).toContainText("refused-partial");
-    await expect(retracted.locator(".meta-badge.retracted")).toBeVisible();
+    await expect(
+      page.locator(".message-wrapper", { has: retracted }).locator(":scope > .message-meta > .meta-badge.retracted"),
+    ).toBeVisible();
 
     // A reload replays the task's events, retraction included.
     await page.reload();

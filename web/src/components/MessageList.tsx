@@ -22,6 +22,7 @@ import { outbox, type OutboxEntry } from "../outbox";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { AssistantMessage } from "./AssistantMessage";
 import { UserImage, UserMessage } from "./UserMessage";
+import { MessageBadges } from "./MessageBadges";
 import { CopyButton, CodePre } from "./CopyButton";
 import { useDevMode } from "../devMode";
 import { Markdown } from "./Markdown";
@@ -668,6 +669,7 @@ const MessageView = memo(
     if (msg.subtype === "metadata" && !devMode) return null;
 
     let inner;
+    let badgeRow = null;
     switch (msg.type) {
       case "user":
         inner = msg.cydoMeta ? (
@@ -675,6 +677,7 @@ const MessageView = memo(
         ) : (
           <UserMessage message={msg} />
         );
+        if (!msg.cydoMeta) badgeRow = <MessageBadges message={msg} />;
         break;
       case "diagnostic": {
         const body = msg.content
@@ -685,6 +688,7 @@ const MessageView = memo(
         break;
       }
       case "assistant":
+        badgeRow = <MessageBadges message={msg} />;
         inner = (
           <AssistantMessage
             message={msg}
@@ -906,7 +910,10 @@ const MessageView = memo(
         ) : showSource ? (
           <SourceView msg={msg} tid={tid} onEditRaw={onEditRaw} />
         ) : (
-          inner
+          <>
+            {badgeRow}
+            {inner}
+          </>
         )}
         {uuid && onFork && (
           <div class="message-actions message-actions-bottom">

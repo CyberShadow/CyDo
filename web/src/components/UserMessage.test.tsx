@@ -86,7 +86,7 @@ describe("UserMessage multipart text rendering", () => {
     expect(html).toContain('<div class="user-text">middle</div>');
   });
 
-  it("owns attachments and badges on the first text entry only", () => {
+  it("renders attachments once above the multipart text entries", () => {
     const html = render(
       userMessage(
         [
@@ -106,16 +106,12 @@ describe("UserMessage multipart text rendering", () => {
     expect(items).toHaveLength(3);
     const [, firstItem, secondItem] = items;
     expect(html.match(/class="user-images"/g)).toHaveLength(1);
-    expect(
-      html.match(/<span class="meta-badge meta">meta<\/span>/g),
-    ).toHaveLength(1);
+    expect(html).not.toContain("meta-badge");
     expect(firstItem).not.toContain("user-images");
-    expect(firstItem).not.toContain("meta-badge meta");
     expect(secondItem).not.toContain("user-images");
-    expect(secondItem).not.toContain("meta-badge meta");
   });
 
-  it("renders raw kind badges in order once for a multipart meta message", () => {
+  it("leaves meta-kind badges to the wrapper", () => {
     const html = render(
       userMessage(
         [
@@ -129,13 +125,7 @@ describe("UserMessage multipart text rendering", () => {
       ),
     );
 
-    expect(
-      html.match(/<span class="meta-badge meta meta-kind">[^<]*<\/span>/g),
-    ).toEqual([
-      '<span class="meta-badge meta meta-kind">plugins.recommendations</span>',
-      '<span class="meta-badge meta meta-kind">agents_md.instructions</span>',
-    ]);
-    expect(html).not.toContain(">meta<");
+    expect(html).not.toContain("meta-badge");
   });
 });
 

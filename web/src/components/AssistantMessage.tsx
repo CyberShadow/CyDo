@@ -7,6 +7,7 @@ import type { ItemDenier } from "../protocol";
 import { Markdown } from "./Markdown";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
 import { ToolCall } from "./ToolCall";
+import { MessageBadges, isSyntheticAssistant } from "./MessageBadges";
 import { UserMessage } from "./UserMessage";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { StickyScroll } from "./StickyScroll";
@@ -110,24 +111,32 @@ function NestedMessageWrapper({
 }) {
   const [showSource, setShowSource] = useState(false);
   const hasSource = msg.rawSource != null;
-  if (!hasSource) return children;
   return (
     <div class={`message-wrapper${showSource ? " show-source" : ""}`}>
-      <div class="message-actions">
-        <button
-          class="msg-action-btn view-source-btn"
-          onClick={() => {
-            setShowSource(!showSource);
-          }}
-          title="View source"
-        >
-          <span
-            class="action-icon"
-            dangerouslySetInnerHTML={{ __html: viewSourceIcon }}
-          />
-        </button>
-      </div>
-      {showSource ? <SourceView msg={msg} tid={tid} /> : children}
+      {hasSource && (
+        <div class="message-actions">
+          <button
+            class="msg-action-btn view-source-btn"
+            onClick={() => {
+              setShowSource(!showSource);
+            }}
+            title="View source"
+          >
+            <span
+              class="action-icon"
+              dangerouslySetInnerHTML={{ __html: viewSourceIcon }}
+            />
+          </button>
+        </div>
+      )}
+      {showSource ? (
+        <SourceView msg={msg} tid={tid} />
+      ) : (
+        <>
+          <MessageBadges message={msg} />
+          {children}
+        </>
+      )}
     </div>
   );
 }
@@ -202,7 +211,7 @@ export const AssistantMessage = memo(
   }: Props) {
     const devMode = useDevMode();
     const isStreaming = message.streaming === true;
-    const isSynthetic = message.model === "<synthetic>";
+    const isSynthetic = isSyntheticAssistant(message);
     const blocksToRender = resolvedBlocks;
     const assistantTextAttrs: {
       "data-testid"?: string;
@@ -219,22 +228,6 @@ export const AssistantMessage = memo(
           isSynthetic ? " synthetic-message" : ""
         }${message.retracted ? " retracted-message" : ""}`}
       >
-        {(message.isSidechain || isSynthetic || message.retracted) && (
-          <div class="message-meta">
-            {message.isSidechain && (
-              <span class="meta-badge sidechain">sub-agent</span>
-            )}
-            {isSynthetic && <span class="meta-badge synthetic">synthetic</span>}
-            {message.retracted && (
-              <span
-                class="meta-badge retracted"
-                title="Withdrawn by the agent: the model no longer sees this response"
-              >
-                retracted
-              </span>
-            )}
-          </div>
-        )}
         {blocksToRender.map((block, i) => {
           const itemId = block.itemId;
 

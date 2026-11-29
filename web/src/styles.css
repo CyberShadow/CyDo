@@ -945,12 +945,77 @@ button.task-bar-title {
 
 /* Message wrapper (action buttons) */
 .message-wrapper {
+  --message-opacity: 1;
+
   position: relative;
   margin-bottom: 16px;
 }
 
+/* Keep the edge badges and the message in the same tone. */
+.message-wrapper:has(> .user-message) {
+  --badge-base: var(--user-bg);
+}
+
+.message-wrapper:has(> .multipart-user-message) {
+  --badge-base: var(--bg);
+}
+
+.sub-agent-messages .message-wrapper:has(> .multipart-user-message) {
+  --badge-base: var(--tool-bg);
+}
+
+.message-wrapper:has(> .assistant-message) {
+  --badge-base: var(--assistant-bg);
+}
+
+.message-wrapper:has(> .user-message.pending) {
+  --message-opacity: 0.5;
+}
+
+.message-wrapper:has(> .user-message.ack-3) {
+  --message-opacity: 0.5;
+}
+
+.message-wrapper:has(> .user-message.ack-2) {
+  --message-opacity: 0.75;
+}
+
+.message-wrapper:has(> .user-message.ack-4) {
+  --message-opacity: 0.5;
+}
+
+.message-wrapper:has(
+  > :is(
+    .user-message.meta-message,
+    .user-message.synthetic-message,
+    .assistant-message.synthetic-message,
+    .user-message.removed-message,
+    .assistant-message.retracted-message,
+    .user-message.compact-summary-message
+  )
+) {
+  --message-opacity: 0.7;
+}
+
+.message-wrapper > :is(.message, .message-meta) {
+  opacity: var(--message-opacity);
+}
+
 .message-wrapper > .message {
   margin-bottom: 0;
+}
+
+/* Give the toolbar the message's grid row so wrapping badges can grow
+   above it while the toolbar stays centered on the message edge. */
+.message-wrapper:has(> .message-meta) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto;
+}
+
+.message-wrapper:has(> .message-meta)
+  > .message-actions:not(.message-actions-bottom) {
+  grid-area: 2 / 1 / 3 / 2;
 }
 
 .message-actions {
@@ -1147,10 +1212,6 @@ button.task-bar-title {
   contain-intrinsic-size: auto 100px;
 }
 
-.user-message {
-  --badge-base: var(--user-bg);
-}
-
 .user-message,
 .user-content-item {
   background: var(--user-bg);
@@ -1162,7 +1223,6 @@ button.task-bar-title {
 }
 
 .user-message.multipart-user-message {
-  --badge-base: var(--bg);
   padding: 0;
   background: transparent;
   border-left: 0;
@@ -1179,20 +1239,7 @@ button.task-bar-title {
   line-height: 1.2;
 }
 
-.user-message.pending {
-  opacity: 0.5;
-}
-
-.user-message.ack-3 {
-  opacity: 0.5;
-}
-
-.user-message.ack-2 {
-  opacity: 0.75;
-}
-
 .user-message.ack-4 {
-  opacity: 0.5;
   border-left: 3px dashed var(--warning, #aaa);
   position: relative;
 }
@@ -1225,8 +1272,6 @@ button.task-bar-title {
 }
 
 .assistant-message {
-  --badge-base: var(--assistant-bg);
-
   background: var(--assistant-bg);
   border-left: 3px solid var(--assistant-border);
 }
@@ -2703,13 +2748,25 @@ button.task-bar-title {
   }
 }
 
-/* Message metadata (isSidechain, usage, parentToolUseId) */
+/* Badges ride the top edge. Wrapped rows take space above the edge.
+   Reserve room for five toolbar buttons, their gaps, and the queued inset. */
 .message-meta {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 8px;
+  align-items: flex-end;
+  gap: 3px 8px;
+  margin: -9px 16px;
+  padding-right: calc(5 * 22px + 4 * 4px + 8px);
   font-size: 12px;
+  pointer-events: none;
+}
+
+.message-meta > .meta-badge {
+  line-height: 14px;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
 }
 
 .meta-badge {
@@ -2741,12 +2798,6 @@ button.task-bar-title {
   --badge-tint: rgba(160, 140, 176, 0.12);
   color: var(--text-dim);
   border: 1px solid rgba(160, 140, 176, 0.3);
-}
-
-.user-message.meta-message,
-.assistant-message.synthetic-message,
-.user-message.synthetic-message {
-  opacity: 0.7;
 }
 
 .meta-badge.steering {
@@ -2794,22 +2845,10 @@ button.task-bar-title {
   border: 1px solid rgba(200, 120, 120, 0.35);
 }
 
-.user-message.removed-message {
-  opacity: 0.7;
-}
-
 .meta-badge.retracted {
   --badge-tint: rgba(200, 120, 120, 0.12);
   color: var(--text-dim);
   border: 1px solid rgba(200, 120, 120, 0.35);
-}
-
-.assistant-message.retracted-message {
-  opacity: 0.7;
-}
-
-.user-message.compact-summary-message {
-  opacity: 0.7;
 }
 
 /* Nested sub-agent messages inside a tool call */
@@ -2817,20 +2856,13 @@ button.task-bar-title {
   max-height: 50vh;
   overflow-y: auto;
   margin: 8px 0;
+  padding-top: 9px;
   padding-left: 12px;
   border-left: 2px solid rgba(136, 160, 176, 0.3);
 }
 
 .sticky-scroll-content {
   display: flow-root;
-}
-
-.sub-agent-messages .user-message.multipart-user-message {
-  --badge-base: var(--tool-bg);
-}
-
-.sub-agent-messages > .sticky-scroll-content > .message {
-  margin: 4px 0;
 }
 
 /* Result divider (collapsed state) */
