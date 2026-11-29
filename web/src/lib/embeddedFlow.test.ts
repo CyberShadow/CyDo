@@ -1,5 +1,6 @@
 import { toolOutput, unknownOutput } from "./contentFlow";
 import { beforeAll, expect, it, vi } from "vitest";
+import { Parser } from "web-tree-sitter";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
   toolProgram,
@@ -10,6 +11,8 @@ import {
 import { buildFlowSourceTree } from "./contentFlow";
 import * as codeModeFlow from "./codeModeFlow";
 import * as shellParser from "./shellParser";
+import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
+import { hasProgramStdinBlock } from "./shellSourceTree";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import * as treeSitterTree from "./treeSitterTree";
 
@@ -517,4 +520,217 @@ it.each([
         : [],
     ),
   ).toEqual(["markdown"]);
+});
+
+const completeHeredoc = "cat > a.md <<'A'\n# a\nA\n";
+const incompleteHeredoc = "cat > b.md <<'B'\n# par";
+
+it.each([
+  ["unfinished second heredoc", completeHeredoc, incompleteHeredoc],
+  ["unfinished header", completeHeredoc, "cat > b.md <<'B"],
+  ["missing list operand", completeHeredoc, "a &&"],
+  ["trailing backslash", completeHeredoc, "a " + "\\"],
+  ["escaped newline before a quote", completeHeredoc, "a " + "\\" + "\n'"],
+  ["unterminated quote", completeHeredoc, "echo '"],
+  [
+    "CRLF",
+    completeHeredoc.replaceAll("\n", "\r\n"),
+    incompleteHeredoc.replaceAll("\n", "\r\n"),
+  ],
+  ["semicolon", completeHeredoc + "true;", " echo '"],
+])("renders a lossless Bash prefix before %s", async (_, prefix, suffix) => {
+  const source = prefix + suffix;
+  await expect(
+    shellParser.loadParsedShellDocument(source),
+  ).resolves.toMatchObject({
+    ok: false,
+    completePrefix: { source: prefix },
+  });
+
+  const program = toolProgram("bash");
+  expect(getCachedEmbeddedAnalysis(program, source)).toBeUndefined();
+  const flow = await analyzeEmbedded(program, source);
+  expect(flow).toMatchObject({ language: "bash", text: source });
+  expect(getCachedEmbeddedAnalysis(program, source)).toEqual(flow);
+  const pieces = buildSourceRenderPieces(buildFlowSourceTree(flow!));
+  expect(pieces.filter((piece) => piece.kind === "rich")).toEqual([
+    expect.objectContaining({ mode: "rich-markdown", text: "# a" }),
+  ]);
+  expect(pieces.at(-1)).toMatchObject({
+    kind: "inline",
+    language: "bash",
+    projectedInline: false,
+  });
+  expect(pieces.at(-1)?.text.endsWith(suffix)).toBe(true);
+  expect(
+    pieces
+      .map((piece) => (piece.kind === "rich" ? piece.sourceText : piece.text))
+      .join(""),
+  ).toBe(source);
+});
+
+it.each([
+  ["bash -c 'true'", true],
+  ["bash -c 'true'\necho \"x\"", false],
+  ["bash -c 'true'\necho \"", false],
+])(
+  "computes ownership against the full Bash input %j",
+  async (text, ownsWholeCommand) => {
+    const program = toolProgram("bash");
+    const flow = await analyzeEmbedded(program, text);
+    expect(flow?.text).toBe(text);
+    expect(flow?.sources[0]?.origin.attributes?.ownsWholeCommand).toBe(
+      ownsWholeCommand,
+    );
+    expect(getCachedEmbeddedAnalysis(program, text)).toBe(flow);
+  },
+);
+
+it("keeps whole-command ownership local to a completely parsed child", async () => {
+  const text = 'bash -c \'bash -c "true"\'\necho "';
+  const flow = await analyzeEmbedded(toolProgram("bash"), text);
+  const wrapper = flow?.sources[0];
+  expect(wrapper?.origin.attributes?.ownsWholeCommand).toBe(false);
+  expect(wrapper?.child?.sources[0]?.origin.attributes?.ownsWholeCommand).toBe(
+    true,
+  );
+});
+
+it("keeps the program stdin block in a recovered Bash prefix", async () => {
+  const text = 'python3 <<E\nprint(1)\nE\necho "';
+  const flow = await analyzeEmbedded(toolProgram("bash"), text);
+  expect(flow?.text).toBe(text);
+  expect(hasProgramStdinBlock(flow!)).toBe(true);
+});
+
+it("does not treat a continued child edge as a prefix boundary", async () => {
+  const source = "a " + "\\" + "\n'";
+  await expect(
+    shellParser.loadParsedShellDocument(source),
+  ).resolves.toMatchObject({
+    completePrefix: null,
+  });
+  await expect(
+    analyzeEmbedded(toolProgram("bash"), source),
+  ).resolves.toBeNull();
+});
+
+it("does not recover a heredoc whose pipeline is unfinished", async () => {
+  const source = completeHeredoc.trimEnd() + " |";
+  await expect(
+    shellParser.loadParsedShellDocument(source),
+  ).resolves.toMatchObject({
+    ok: false,
+    completePrefix: null,
+  });
+  const program = toolProgram("bash");
+  await expect(analyzeEmbedded(program, source)).resolves.toBeNull();
+  expect(getCachedEmbeddedAnalysis(program, source)).toBeNull();
+});
+
+it.each([
+  "cat -<<E\nx\nE\necho '",
+  'cat -n<<E\nb\nE\necho "',
+  completeHeredoc + 'cat -n<<E\nb\nE\necho "',
+])(
+  "does not recover a prefix containing an invalid native heredoc operator: %j",
+  async (source) => {
+    await expect(
+      shellParser.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
+      ok: false,
+      completePrefix: null,
+    });
+    await expect(
+      analyzeEmbedded(toolProgram("bash"), source),
+    ).resolves.toBeNull();
+  },
+);
+
+it("retains a rich sibling of a wrapper whose Bash prefix is rejected", async () => {
+  const payload = "sort -u<<E\nb\nE\na &&";
+  const source = completeHeredoc + "bash -c '" + payload + "'";
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
+  expect(
+    flow?.sources.find(({ value }) => value.text === payload)?.child,
+  ).toBeNull();
+  expect(
+    buildSourceRenderPieces(buildFlowSourceTree(flow!)).filter(
+      (piece) => piece.kind === "rich",
+    ),
+  ).toEqual([expect.objectContaining({ mode: "rich-markdown", text: "# a" })]);
+});
+
+it("retains other Code Mode commands when a Bash prefix is rejected", async () => {
+  const commands = [
+    completeHeredoc + "ls",
+    completeHeredoc + 'cat -n<<E\nb\nE\necho "',
+  ];
+  const source = commands
+    .map((cmd) => `await tools.exec_command({cmd: ${JSON.stringify(cmd)}});`)
+    .join("\n");
+  const flow = await analyzeEmbedded(toolProgram("codex-code-mode"), source);
+  expect(flow?.sources.map(({ value }) => value.text)).toEqual(commands);
+  expect(flow?.sources[1]?.child).toBeNull();
+  const sibling = flow?.sources[0]?.child;
+  expect(sibling?.text).toBe(commands[0]);
+  expect(buildSourceRenderPieces(buildFlowSourceTree(sibling!))).toContainEqual(
+    expect.objectContaining({
+      kind: "rich",
+      mode: "rich-markdown",
+      text: "# a",
+    }),
+  );
+});
+
+it.each(["cat >&-", "cat <&foo"])(
+  "recovers before a redirect rejection with a native error: %s",
+  async (redirect) => {
+    const prefix = "cat > a.md <<E\nx\nE\n";
+    const legacyOnly = prefix + redirect;
+    const source = legacyOnly + "\necho '";
+    const diagnostic = await shellParser.loadParsedShellDocument(legacyOnly);
+    expect(diagnostic).toMatchObject({
+      issue: "error_node",
+      completePrefix: null,
+    });
+    await expect(
+      shellParser.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
+      ...diagnostic,
+      completePrefix: { source: prefix },
+    });
+    const flow = await analyzeEmbedded(toolProgram("bash"), source);
+    expect(flow?.text).toBe(source);
+    expect(flow?.sources[0]?.sinks).toContainEqual({
+      kind: "file",
+      path: "a.md",
+      mode: "overwrite",
+    });
+  },
+);
+
+it("rejects a candidate containing a word-boundary violation masked by redirect validation", async () => {
+  const prefix = "cat > a.md <<E\nx\nE\ncat >\nf\n";
+  await expect(
+    shellParser.loadParsedShellDocument(prefix),
+  ).resolves.toMatchObject({
+    issue: "word_boundary",
+  });
+  const source = prefix + "cat >&-\necho '";
+  const parse = vi.spyOn(Parser.prototype, "parse");
+  try {
+    await expect(
+      shellParser.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
+      issue: "error_node",
+      completePrefix: null,
+    });
+    expect(parse.mock.calls.map(([text]) => text)).toEqual([source, prefix]);
+    await expect(
+      analyzeEmbedded(toolProgram("bash"), source),
+    ).resolves.toBeNull();
+  } finally {
+    parse.mockRestore();
+  }
 });

@@ -471,6 +471,15 @@ function opaqueUnits(
   return [];
 }
 
+it("uses every failure position regardless of traversal order", async () => {
+  const { earliestShellFailurePosition } = await import("./shellParser");
+  const positions = [61, 75, 42, 19, 54];
+  expect(earliestShellFailurePosition(positions)).toBe(19);
+  expect(earliestShellFailurePosition([...positions].reverse())).toBe(19);
+  expect(earliestShellFailurePosition([...positions, 0])).toBe(0);
+  expect(earliestShellFailurePosition([])).toBeNull();
+});
+
 describe.sequential("shell parser service", () => {
   it("normalizes all 4,000 commands in a long && chain", async () => {
     const service = await freshRealByteService();
@@ -2407,6 +2416,7 @@ describe.sequential("shell parser service", () => {
         reason,
         issue,
         span: { start, end },
+        completePrefix: null,
       });
     },
   );
@@ -2507,11 +2517,14 @@ describe.sequential("shell parser service", () => {
     const service = await freshRealByteService();
     const source = "cat > a.md <<'A'\n# a\nA\ncat > b.md <<'B'\n# partial";
 
-    await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+    await expect(
+      service.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
       ok: false,
       reason: "invalid_heredoc",
       issue: "incomplete",
       span: { start: 34, end: 49 },
+      completePrefix: { source: "cat > a.md <<'A'\n# a\nA\n" },
     });
   });
 
@@ -2560,9 +2573,15 @@ describe.sequential("shell parser service", () => {
         reason: "invalid_heredoc",
         issue: "incomplete",
         span: { start: heredocStart, end: heredocStart + "<<'EOF'".length },
-      } satisfies ParseResult;
+        completePrefix:
+          index === 0
+            ? null
+            : { source: parts.slice(0, index).join("; ") + ";" },
+      };
 
-      expect(await service.loadParsedShellDocument(source)).toEqual(expected);
+      expect(await service.loadParsedShellDocument(source)).toMatchObject(
+        expected,
+      );
     },
   );
 

@@ -5,12 +5,17 @@ import { beforeAll, expect, it, vi } from "vitest";
 import * as treeSitter from "web-tree-sitter";
 import { renderHighlightedSource, tokenize } from "../highlight";
 import { buildFlowSourceTree } from "../lib/contentFlow";
-import { toolProgram, analyzeEmbedded } from "../lib/embeddedFlow";
+import {
+  toolProgram,
+  analyzeEmbedded,
+  getCachedEmbeddedAnalysis,
+} from "../lib/embeddedFlow";
 import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
 import type { SourceNode } from "../lib/sourceTree";
 import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
 import { actStep, joinedRows } from "../test-support/preactAct";
+import { useSourceTree } from "../useSourceTree";
 import { ThemeContext } from "../useTheme";
 import { SourceNodeView } from "./SourceNodeView";
 import { ToolCall } from "./ToolCall";
@@ -1372,4 +1377,174 @@ it("renders a piped Python heredoc inside the script wrapper", (context) =>
           root.querySelectorAll(`${script} pre.source-tree-block`),
         ).some((block) => block.textContent === "print(1)"),
     });
+  }));
+
+it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
+  run(context, async ({ root, poll }) => {
+    const first = "cat > a.md <<'A'\n# a\nA\n";
+    const partial = first + "cat > b.md <<'B'\n# par";
+    const complete = partial + "tial\nB";
+    const show = (command: string) => {
+      render(
+        <ThemeContext.Provider value="dark">
+          <ToolCall
+            name="Bash"
+            driver="claude"
+            toolUseId="tool-stream-prefix"
+            input={{ command }}
+            streaming
+          />
+        </ThemeContext.Provider>,
+        root,
+      );
+    };
+    const headings = () =>
+      Array.from(
+        root.querySelectorAll(`${treeSelector} > .source-tree-rich-block h1`),
+        (heading) => heading.textContent,
+      );
+    await actStep(() => {
+      show(first);
+    });
+    await poll({
+      description: "the initial Markdown heredoc",
+      ready: () => headings()[0] === "a",
+    });
+
+    const writeText = vi
+      .fn<(text: string) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const program = toolProgram("bash");
+    const load = parser.loadParsedShellDocument;
+    const delays = new Map(
+      [partial, complete].map((command) => {
+        let release!: () => void;
+        const pending = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return [command, { pending, release }] as const;
+      }),
+    );
+    vi.spyOn(parser, "loadParsedShellDocument").mockImplementation(
+      async (command) => {
+        await delays.get(command)?.pending;
+        return load(command);
+      },
+    );
+
+    const checkFrame = (
+      command: string,
+      renderedHeadings: (string | null)[],
+    ) => {
+      expect(renderedHeadings[0]).toBe("a");
+      expect(renderedHeadings).toEqual(
+        command === complete && renderedHeadings.length > 1
+          ? ["a", "partial"]
+          : ["a"],
+      );
+      const blocks = Array.from(
+        root.querySelectorAll(`${treeSelector} > .source-tree-block`),
+      );
+      let index = 0;
+      expect(
+        blocks
+          .map((block) =>
+            block.matches(".source-tree-rich-block")
+              ? "# " + renderedHeadings[index++]!
+              : block.textContent,
+          )
+          .join(""),
+      ).toBe(command);
+      writeText.mockClear();
+      root
+        .querySelector<HTMLButtonElement>(`${treeSelector} > button`)!
+        .click();
+      expect(writeText).toHaveBeenLastCalledWith(command);
+    };
+
+    try {
+      for (const command of [partial, complete]) {
+        expect(getCachedEmbeddedAnalysis(program, command)).toBeUndefined();
+        await actStep(() => {
+          show(command);
+          checkFrame(command, headings());
+        });
+        await actStep(() => {
+          expect(getCachedEmbeddedAnalysis(program, command)).toBeUndefined();
+          checkFrame(command, headings());
+          delays.get(command)!.release();
+        });
+        await poll({
+          description: "the analyzed streaming delta",
+          ready: () => {
+            const renderedHeadings = headings();
+            checkFrame(command, renderedHeadings);
+            return (
+              !!getCachedEmbeddedAnalysis(program, command) &&
+              (command === partial || renderedHeadings.length === 2)
+            );
+          },
+        });
+      }
+    } finally {
+      for (const delay of delays.values()) delay.release();
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  }));
+
+it("reports null while analyzing an uncached non-prefix edit", (context) =>
+  run(context, async ({ root, poll }) => {
+    const original = "cat > original.md <<'EOF'\n# Original\nEOF";
+    const edited = original.replace("Original", "Edited");
+    const observe = vi.fn<(result: ReturnType<typeof useSourceTree>) => void>();
+    function Probe({ command }: { command: string }) {
+      observe(useSourceTree("bash", command));
+      return null;
+    }
+
+    await actStep(() => {
+      render(<Probe command={original} />, root);
+    });
+    await poll({
+      description: "the original hook result",
+      ready: () => observe.mock.lastCall?.[0]?.flow.text === original,
+    });
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const load = parser.loadParsedShellDocument;
+    const delayed = vi
+      .spyOn(parser, "loadParsedShellDocument")
+      .mockImplementation(async (command) => {
+        await pending;
+        return load(command);
+      });
+    try {
+      expect(
+        getCachedEmbeddedAnalysis(toolProgram("bash"), edited),
+      ).toBeUndefined();
+      observe.mockClear();
+      await actStep(() => {
+        render(<Probe command={edited} />, root);
+        expect(observe).toHaveBeenLastCalledWith(null);
+      });
+      expect(delayed).toHaveBeenCalledWith(edited);
+      expect(observe.mock.calls.every(([value]) => value === null)).toBe(true);
+
+      await actStep(release);
+      await poll({
+        description: "the edited hook result",
+        ready: () => observe.mock.lastCall?.[0]?.flow.text === edited,
+      });
+    } finally {
+      release();
+    }
   }));

@@ -80,5 +80,14 @@ export function useSourceTree(
   }, [language, text]);
 
   if (state.language === language && state.text === text) return state.analysis;
-  return cachedSourceTree(language, text);
+  if (text === null) return null;
+  const cached = getCachedEmbeddedAnalysis(toolProgram(language), text);
+  if (cached !== undefined) return sourceTreeAnalysis(cached);
+  if (
+    state.language === language &&
+    state.analysis !== null &&
+    text.startsWith(state.analysis.flow.text)
+  )
+    return sourceTreeAnalysis({ ...state.analysis.flow, text });
+  return null;
 }

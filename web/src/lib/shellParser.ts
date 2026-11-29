@@ -204,9 +204,14 @@ export type ParseResult =
   | Readonly<{
       ok: false;
       reason: "unsafe_shell_syntax";
+      issue: "error_node" | "missing_node";
+      span: ParsedShellSpan;
+      completePrefix: ParsedShellDocument | null;
+    }>
+  | Readonly<{
+      ok: false;
+      reason: "unsafe_shell_syntax";
       issue:
-        | "error_node"
-        | "missing_node"
         | "no_tree"
         | "word_boundary"
         | "signed_descriptor"
@@ -216,8 +221,14 @@ export type ParseResult =
   | Readonly<{
       ok: false;
       reason: "invalid_heredoc";
+      issue: "incomplete";
+      span: ParsedShellSpan;
+      completePrefix: ParsedShellDocument | null;
+    }>
+  | Readonly<{
+      ok: false;
+      reason: "invalid_heredoc";
       issue:
-        | "incomplete"
         | "same_line"
         | "indented"
         | "unsupported_delimiter"
@@ -1184,7 +1195,7 @@ function unsupportedRedirectFailure(
   source: string,
   root: Node,
   redirects: readonly NativeRedirect[],
-): Extract<ParseResult, { ok: false }> | null {
+): Extract<ParseResult, { reason: "unsafe_shell_syntax" }> | null {
   const unnumberedStarts = new Set<number>();
   const variableDescriptorStarts = new Set<number>();
   const ownerWords = new Map<
@@ -1213,6 +1224,7 @@ function unsupportedRedirectFailure(
         ok: false,
         reason: "unsafe_shell_syntax",
         issue: "error_node",
+        completePrefix: null,
         span: nodeSpan(operatorNode),
       };
     if (
@@ -1223,6 +1235,7 @@ function unsupportedRedirectFailure(
         ok: false,
         reason: "unsafe_shell_syntax",
         issue: "error_node",
+        completePrefix: null,
         span: nodeSpan(redirect),
       };
     if (operator !== "&>" && operator !== "&>>")
@@ -1255,6 +1268,7 @@ function unsupportedRedirectFailure(
         ok: false,
         reason: "unsafe_shell_syntax",
         issue: "error_node",
+        completePrefix: null,
         span: nodeSpan(adjacent),
       };
     }
@@ -1276,6 +1290,7 @@ function unsupportedRedirectFailure(
       ok: false,
       reason: "unsafe_shell_syntax",
       issue: "error_node",
+      completePrefix: null,
       span: nodeSpan(preceding),
     };
   const descriptor = findAdjacentVariableDescriptor(
@@ -1288,6 +1303,7 @@ function unsupportedRedirectFailure(
       ok: false,
       reason: "unsafe_shell_syntax",
       issue: "error_node",
+      completePrefix: null,
       span: nodeSpan(descriptor),
     };
   return null;
@@ -1396,12 +1412,17 @@ function throwInvalid(
   >,
   span: ParsedShellSpan,
 ): never {
-  throw new TypedNormalizationFailure({
-    ok: false,
-    reason: "invalid_heredoc",
-    issue,
-    span,
-  });
+  throw new TypedNormalizationFailure(
+    issue === "incomplete"
+      ? {
+          ok: false,
+          reason: "invalid_heredoc",
+          issue,
+          span,
+          completePrefix: null,
+        }
+      : { ok: false, reason: "invalid_heredoc", issue, span },
+  );
 }
 
 function compoundParts(node: Node): {
@@ -3431,6 +3452,7 @@ function finalizeDocument(
       ok: false,
       reason: "unsafe_shell_syntax",
       issue: "error_node",
+      completePrefix: null,
       span: nodeSpan(root),
     };
   const commandNodes: Node[] = [];
@@ -3851,7 +3873,9 @@ function firstNativeLineFold(
   return first;
 }
 
-function wordBoundaryRejection(span: ParsedShellSpan): ParseResult {
+function wordBoundaryRejection(
+  span: ParsedShellSpan,
+): Extract<ParseResult, { reason: "unsafe_shell_syntax" }> {
   return {
     ok: false,
     reason: "unsafe_shell_syntax",
@@ -3864,9 +3888,13 @@ function scanSyntax(
   root: Node,
   source: string,
   redirects: readonly NativeRedirect[],
-): ParseResult | null {
+): SyntaxScanFailure | null {
   const unsupported = unsupportedRedirectFailure(source, root, redirects);
-  if (unsupported !== null) return unsupported;
+  if (
+    unsupported !== null &&
+    (!("completePrefix" in unsupported) || !root.hasError)
+  )
+    return { failure: unsupported };
   const errors: Node[] = [];
   const errorsWithPrecedingOwner = new Map<number, Node>();
   for (const node of walkNodes(root, (parent) => {
@@ -3883,6 +3911,19 @@ function scanSyntax(
     return children;
   })) {
     if (node.isError || node.isMissing) errors.push(node);
+  }
+  const failurePositions = errors.map((error) => error.startIndex);
+  let heredoc: Node | null = null;
+  for (const error of errors) {
+    const incomplete = incompleteNativeHeredoc(error, errorsWithPrecedingOwner);
+    if (incomplete === null) continue;
+    heredoc ??= incomplete;
+    failurePositions.push(incomplete.startIndex);
+  }
+  if (unsupported !== null) {
+    if (failurePositions.length !== 0)
+      failurePositions.push(unsupported.span.start);
+    return { failure: unsupported, failurePositions };
   }
   if (errors.length > 0) {
     for (const error of errors) {
@@ -3911,19 +3952,16 @@ function scanSyntax(
             header.startIndex,
             next.endIndex,
           );
-        if (fold !== null) return wordBoundaryRejection(fold);
+        if (fold !== null) return { failure: wordBoundaryRejection(fold) };
         return {
-          ok: false,
-          reason: "invalid_heredoc",
-          issue: "same_line",
-          span: sourceSpan(source, error.startIndex, next.endIndex),
+          failure: {
+            ok: false,
+            reason: "invalid_heredoc",
+            issue: "same_line",
+            span: sourceSpan(source, error.startIndex, next.endIndex),
+          },
         };
       }
-    }
-    let heredoc: Node | null = null;
-    for (const error of errors) {
-      heredoc = incompleteNativeHeredoc(error, errorsWithPrecedingOwner);
-      if (heredoc !== null) break;
     }
     if (heredoc !== null) {
       const following = heredoc.nextNamedSibling;
@@ -3953,7 +3991,7 @@ function scanSyntax(
           (nativeFold === null || firstHeaderFold.start < nativeFold.start)
             ? firstHeaderFold
             : nativeFold;
-        if (fold !== null) return wordBoundaryRejection(fold);
+        if (fold !== null) return { failure: wordBoundaryRejection(fold) };
 
         const parent = heredoc.parent!;
         const between = firstShellLineBreak(
@@ -3969,31 +4007,37 @@ function scanSyntax(
           second.startIndex,
         );
         if (between !== null && between.start !== betweenStatements?.start)
-          return wordBoundaryRejection(between);
+          return { failure: wordBoundaryRejection(between) };
 
         if (between === null) {
           return {
-            ok: false,
-            reason: "invalid_heredoc",
-            issue: "same_line",
-            span: nodeSpan(heredoc),
+            failure: {
+              ok: false,
+              reason: "invalid_heredoc",
+              issue: "same_line",
+              span: nodeSpan(heredoc),
+            },
           };
         }
       }
       return {
-        ok: false,
-        reason: "invalid_heredoc",
-        issue: "incomplete",
-        span:
-          heredoc.type === "heredoc_start"
-            ? nodeSpan(
-                errors.find(
-                  (error) =>
-                    error.startIndex <= heredoc.startIndex &&
-                    error.endIndex >= heredoc.endIndex,
-                ) ?? heredoc,
-              )
-            : nodeSpan(heredoc),
+        failure: {
+          ok: false,
+          reason: "invalid_heredoc",
+          issue: "incomplete",
+          completePrefix: null,
+          span:
+            heredoc.type === "heredoc_start"
+              ? nodeSpan(
+                  errors.find(
+                    (error) =>
+                      error.startIndex <= heredoc.startIndex &&
+                      error.endIndex >= heredoc.endIndex,
+                  ) ?? heredoc,
+                )
+              : nodeSpan(heredoc),
+        },
+        failurePositions,
       };
     }
   }
@@ -4003,17 +4047,82 @@ function scanSyntax(
     );
     const first = errors[0]!;
     return {
-      ok: false,
-      reason: "unsafe_shell_syntax",
-      issue: first.isMissing ? "missing_node" : "error_node",
-      span: nodeSpan(first),
+      failure: {
+        ok: false,
+        reason: "unsafe_shell_syntax",
+        issue: first.isMissing ? "missing_node" : "error_node",
+        span: nodeSpan(first),
+        completePrefix: null,
+      },
+      failurePositions,
     };
   }
   const boundary = findWordBoundaryDisagreement(root, source);
-  return boundary === null ? null : wordBoundaryRejection(boundary);
+  return boundary === null
+    ? null
+    : { failure: wordBoundaryRejection(boundary) };
 }
 
-async function parseSource(source: string): Promise<ParseResult> {
+type SyntaxScanFailure = {
+  failure: Exclude<ParseResult, { ok: true }>;
+  failurePositions?: readonly number[];
+};
+
+export function earliestShellFailurePosition(
+  positions: readonly number[],
+): number | null {
+  return positions.length === 0
+    ? null
+    : positions.reduce((earliest, position) => Math.min(earliest, position));
+}
+
+type NativeChildSpan = ParsedShellSpan & { type: string };
+
+function completePrefixCandidate(
+  root: Node,
+  source: string,
+  errorStart: number,
+): { end: number; children: NativeChildSpan[] } | null {
+  if (root.type !== "program") return null;
+  const nativeChildren = root.children;
+  const children: NativeChildSpan[] = [];
+  let end = 0;
+  let count = 0;
+  for (const [index, child] of nativeChildren.entries()) {
+    if (child.endIndex > errorStart || child.hasError) break;
+    children.push({ ...nodeSpan(child), type: child.type });
+    let boundary = child.endIndex;
+    if (child.type !== ";") {
+      // Only horizontal blanks can separate a complete child from its newline.
+      const gapEnd = Math.min(
+        errorStart,
+        nativeChildren[index + 1]?.startIndex ?? source.length,
+      );
+      while (
+        boundary < gapEnd &&
+        (source[boundary] === " " || source[boundary] === "\t")
+      )
+        boundary++;
+      const lineBreak = firstShellLineBreak(
+        nativeChildren,
+        source,
+        boundary,
+        Math.min(gapEnd, boundary + 2),
+      );
+      if (lineBreak?.start !== boundary) continue;
+      boundary = lineBreak.end;
+    }
+    if (boundary === source.length) continue;
+    end = boundary;
+    count = children.length;
+  }
+  return end === 0 ? null : { end, children: children.slice(0, count) };
+}
+
+async function parseSource(
+  source: string,
+  expectedChildren?: readonly NativeChildSpan[],
+): Promise<ParseResult> {
   try {
     await getInitialization();
   } catch {
@@ -4034,8 +4143,52 @@ async function parseSource(source: string): Promise<ParseResult> {
     const root = tree.rootNode;
     const redirects = collectRedirectNodes(root);
     const syntaxFailure = scanSyntax(root, source, redirects);
-    if (syntaxFailure !== null) return syntaxFailure;
-    return finalizeDocument(source, root, redirects);
+    const result =
+      syntaxFailure === null
+        ? finalizeDocument(source, root, redirects)
+        : syntaxFailure.failure;
+    if (!result.ok) {
+      if (expectedChildren !== undefined || !("completePrefix" in result))
+        return result;
+      const errorStart = earliestShellFailurePosition(
+        syntaxFailure?.failurePositions ??
+          (result.issue === "incomplete" ? [result.span.start] : []),
+      );
+      if (errorStart === null) return result;
+      const candidate = completePrefixCandidate(root, source, errorStart);
+      if (candidate === null) return result;
+      tree.delete();
+      tree = null;
+      const prefix = await parseSource(
+        source.slice(0, candidate.end),
+        candidate.children,
+      );
+      return prefix.ok
+        ? { ...result, completePrefix: prefix.document }
+        : result;
+    }
+    if (expectedChildren !== undefined) {
+      const children = root.children;
+      const matches =
+        expectedChildren.length === children.length &&
+        expectedChildren.every(({ start, end, type }, index) => {
+          const child = children[index]!;
+          return (
+            child.type === type &&
+            child.startIndex === start &&
+            child.endIndex === end
+          );
+        });
+      if (!matches)
+        return {
+          ok: false,
+          reason: "unsafe_shell_syntax",
+          issue: "error_node",
+          span: nodeSpan(root),
+          completePrefix: null,
+        };
+    }
+    return result;
   } finally {
     if (tree !== null) tree.delete();
   }

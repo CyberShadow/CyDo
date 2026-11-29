@@ -35,13 +35,15 @@ function invocationSource(
   document: ParsedShellDocument,
   invocation: ShellInvocation,
   output: ProcessOutput,
+  hasSuffix: boolean,
 ): FlowSource {
   const { payload, interpreter } = invocation;
   const attributes: Record<string, string | number | boolean> = {
     quote: payload.quoteKind ?? "projected",
   };
   if (interpreter.language === "bash")
-    attributes.ownsWholeCommand = ownsWholeCommand(document, invocation);
+    attributes.ownsWholeCommand =
+      !hasSuffix && ownsWholeCommand(document, invocation);
   return {
     span: payload.projection.span,
     layout: "inline",
@@ -70,7 +72,9 @@ export function analyzeShellDocument(
   document: ParsedShellDocument,
   inherited: ProcessOutput,
   descriptorsFor = shellDescriptors(document, inherited).forCommand,
+  text = document.source,
 ): FlowDocument {
+  const hasSuffix = text.length > document.source.length;
   const sources: FlowSource[] = [];
   const suppressed = suppressedCommands(document);
   for (const invocation of shellInvocations(document, suppressed))
@@ -79,6 +83,7 @@ export function analyzeShellDocument(
         document,
         invocation,
         descriptorsFor(invocation.commandId).output,
+        hasSuffix,
       ),
     );
   for (const redirect of document.redirects) {
@@ -108,14 +113,15 @@ export function analyzeShellDocument(
       child: null,
     });
   }
-  return { language: "bash", text: document.source, sources };
+  return { language: "bash", text, sources };
 }
 
 export function shellFlowDocument(
   document: ParsedShellDocument,
   inherited: ProcessOutput,
+  text = document.source,
 ): FlowDocument {
-  return analyzeShellDocument(document, inherited);
+  return analyzeShellDocument(document, inherited, undefined, text);
 }
 
 export function hasProgramStdinBlock(flow: FlowDocument): boolean {

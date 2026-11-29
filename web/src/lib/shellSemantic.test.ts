@@ -2810,6 +2810,7 @@ describe("source tree parsing and invariants", () => {
       reason: "invalid_heredoc",
       issue,
       span,
+      ...(issue === "incomplete" ? { completePrefix: null } : {}),
     });
   });
 

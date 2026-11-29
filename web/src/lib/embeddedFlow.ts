@@ -25,10 +25,13 @@ type EmbeddedAnalyzer = {
 
 function parsedShellFlow(
   parsed: ParseResult,
+  text: string,
   output: ProcessOutput,
 ): FlowDocument | null {
-  if (!parsed.ok) return null;
-  return shellFlowDocument(parsed.document, output);
+  if (parsed.ok) return shellFlowDocument(parsed.document, output);
+  if (!("completePrefix" in parsed) || parsed.completePrefix === null)
+    return null;
+  return shellFlowDocument(parsed.completePrefix, output, text);
 }
 
 export function* pendingProgramSources(
@@ -125,7 +128,7 @@ async function loadBash(
   output: ProcessOutput,
 ): Promise<FlowDocument | null> {
   const flow = await loadParsedShellDocument(text).then(
-    (parsed) => parsedShellFlow(parsed, output),
+    (parsed) => parsedShellFlow(parsed, text, output),
     () => null,
   );
   if (flow === null) return null;
