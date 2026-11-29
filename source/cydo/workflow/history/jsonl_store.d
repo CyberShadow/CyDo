@@ -1,5 +1,7 @@
 module cydo.workflow.history.jsonl_store;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import core.lifetime : move;
 
 import std.format : format;
@@ -276,7 +278,8 @@ unittest
 	import std.path : buildPath;
 	import std.string : toStringz;
 
-	auto dir = buildPath("/tmp", "cydo-persist-interrupted-tool-call-repair");
+	auto scratch = TestDir("js");
+	auto dir = buildPath(scratch.path, "cydo-persist-interrupted-tool-call-repair");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -323,7 +326,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.protocol : translatedEventHead;
 
-	auto path = buildPath(tempDir(), "cydo-repair-tail-" ~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("js");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
 
 	enum assistant = `{"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_switch","name":"mcp__cydo__SwitchMode","input":{}}]}}`;
@@ -393,7 +397,8 @@ unittest
 	import std.file : mkdirRecurse, rmdirRecurse, write, readText;
 	import std.path : buildPath;
 
-	auto dir = buildPath("/tmp", "cydo-persist-splice-jsonl-by-line");
+	auto scratch = TestDir("js");
+	auto dir = buildPath(scratch.path, "cydo-persist-splice-jsonl-by-line");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -420,9 +425,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto root = buildPath("/tmp", "cydo-explicit-history-fork");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("js");
+	auto root = buildPath(scratch.path, "cydo-explicit-history-fork");
 	scope(exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -572,7 +576,8 @@ unittest
 	import std.file : mkdirRecurse, readText, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto dir = buildPath("/tmp", "cydo-persist-find-next-user-uuid");
+	auto scratch = TestDir("js");
+	auto dir = buildPath(scratch.path, "cydo-persist-find-next-user-uuid");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -604,9 +609,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 
-	auto dir = buildPath(tempDir(), "cydo-persist-find-next-top-level-user-uuid");
-	mkdirRecurse(dir);
-	scope(exit) rmdirRecurse(dir);
+	auto scratch = TestDir("js");
+	auto dir = scratch.path;
 
 	auto path = buildPath(dir, "events.jsonl");
 	write(path, [
@@ -626,7 +630,8 @@ unittest
 	import std.file : mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto dir = buildPath("/tmp", "cydo-persist-load-history-maxbytes");
+	auto scratch = TestDir("js");
+	auto dir = buildPath(scratch.path, "cydo-persist-load-history-maxbytes");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -656,7 +661,8 @@ unittest
 	import std.file : mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto dir = buildPath("/tmp", "cydo-persist-load-history-null-raw-source-line");
+	auto scratch = TestDir("js");
+	auto dir = buildPath(scratch.path, "cydo-persist-load-history-null-raw-source-line");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -700,7 +706,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto root = buildPath("/tmp", "cydo-multiple-record-anchor-fork");
+	auto scratch = TestDir("js");
+	auto root = buildPath(scratch.path, "cydo-multiple-record-anchor-fork");
 	if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 	scope(exit) if (exists(root)) rmdirRecurse(root);
@@ -741,7 +748,8 @@ unittest
 	enum first = `{"type":"user","content":"` ~ "a\u2028b\u2029c\u0085d" ~ `"}`;
 	enum anchor = `{"type":"assistant","content":"anchor"}`;
 	enum last = `{"type":"user","content":"next"}`;
-	auto path = buildPath(tempDir(), "cydo-jsonl-physical-lines-" ~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("js");
+	auto path = buildPath(scratch.path, "cydo-jsonl-physical-lines.jsonl");
 	write(path, first ~ "\r\n\r\n" ~ anchor ~ "\r\n" ~ last ~ "\n");
 	scope(exit) remove(path);
 
@@ -762,7 +770,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent, claudeHistoryAgreementFixture;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto root = buildPath("/tmp", "cydo-claude-classified-cut");
+	auto scratch = TestDir("js");
+	auto root = buildPath(scratch.path, "cydo-claude-classified-cut");
 	if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
@@ -814,7 +823,8 @@ unittest
 
 	auto fixture = claudeHistoryAgreementFixture("ordinary");
 	auto before = fixture[3 .. 13];
-	auto path = buildPath(tempDir(), "cydo-edit-companion-" ~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("js");
+	auto path = buildPath(scratch.path, "cydo-edit-companion.jsonl");
 	import std.array : array, join;
 	write(path, before.join("\n") ~ "\n");
 	scope(exit) remove(path);
@@ -844,7 +854,8 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent, claudeParentLinkedQueueFixture;
 
-	auto path = buildPath(tempDir(), "cydo-undo-queue-run-up-" ~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("js");
+	auto path = buildPath(scratch.path, "cydo-undo-queue-run-up.jsonl");
 	scope(exit) remove(path);
 	auto agent = new ClaudeCodeAgent();
 	enum kept = `{"type":"assistant","message":{"id":"keep"}}` ~ "\n";
@@ -869,7 +880,8 @@ unittest
 	import cydo.agent.drivers.claude_queue : ClaudeQueueOutcomeKind, classifyClaudeQueueRecords;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto root = buildPath(tempDir(), "cydo-queue-dependencies-" ~ randomUUID().toString());
+	auto scratch = TestDir("js");
+	auto root = buildPath(scratch.path, "cydo-queue-dependencies");
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
 	auto persistence = Persistence(buildPath(root, "cydo.db"), Durability.fast);

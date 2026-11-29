@@ -1,5 +1,7 @@
 module cydo.workflow.discovery.service;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import std.algorithm : filter, startsWith;
 import std.array : array;
 import std.conv : to;
@@ -7,7 +9,7 @@ import std.file : exists, isFile;
 import std.format : format;
 import std.json : parseJSON;
 import std.logger : tracef, warningf;
-import std.path : isAbsolute, relativePath;
+import std.path : buildPath, isAbsolute, relativePath;
 import std.process : execute;
 import std.stdio : File;
 
@@ -649,15 +651,17 @@ private ResolvedNativeHistoryContext testResolvedNativeHistoryContext(
 }
 
 version (unittest)
-private ScannedSessionRecord testScannedSession(Agent agent, string agentName,
+private ScannedSessionRecord testScannedSession(string root, Agent agent, string agentName,
 	string sessionId, long mtime, string title,
 	string projectPath, bool hasMessages = true)
 {
-	import std.file : thisExePath;
+	import std.file : write;
 
 	auto context = ConfiguredNativeHistoryContext(agentName, "", "", false);
 	auto resolved = testResolvedNativeHistoryContext(agent, context);
-	auto discovered = DiscoveredSession(sessionId, mtime, thisExePath());
+	auto historyPath = buildPath(root, sessionId ~ ".jsonl");
+	write(historyPath, "{}\n");
+	auto discovered = DiscoveredSession(sessionId, mtime, historyPath);
 	auto record = ImportableScanRecord(NativeSessionKey(agent.driver,
 		resolved.profile.root, sessionId), discovered, agentName, [context], 1);
 	return ScannedSessionRecord(record, mtime, title, projectPath,
@@ -715,9 +719,12 @@ unittest
 		reportDiscoveryFailures: (string[string]) {},
 	));
 
-	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", "/tmp/other");
+	auto scratch = TestDir("ds");
+	auto other = buildPath(scratch.path, "other");
+	auto worktree = buildPath(scratch.path, "worktree");
+	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", other);
 	tasks[2] = DiscoveryTaskSnapshot(2, 1, "", "", "", "",
-		"/tmp/ws/.cydo/tasks/42/worktree");
+		worktree);
 
 	CydoConfig config;
 	service.discoverAllWorkspaces(config);
@@ -727,9 +734,9 @@ unittest
 	foreach (ref wi; service.workspacesInfo)
 		foreach (ref pi; wi.projects)
 		{
-			if (pi.path == "/tmp/other")
+			if (pi.path == other)
 				foundOther = true;
-			if (pi.path == "/tmp/ws/.cydo/tasks/42/worktree")
+			if (pi.path == worktree)
 				foundWorktree = true;
 		}
 	assert(foundOther, "virtual project for root task path must exist");
@@ -753,6 +760,8 @@ unittest
 	workClaude.driver = typeof(workClaude.driver)(AgentDriver.claude, true);
 	config.agents["work-claude"] = workClaude;
 	Agent agent = new ClaudeCodeAgent();
+	auto sessionScratch = TestDir("ds");
+	auto sessionRoot = sessionScratch.path;
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
 			snapshotTasks: () {
@@ -792,7 +801,7 @@ unittest
 		),
 		(DiscoveryScanInput input) {
 			ScannedSessionRecord[] results = [
-				testScannedSession(agent, "work-claude", "session-1", 1, "Imported", ""),
+				testScannedSession(sessionRoot, agent, "work-claude", "session-1", 1, "Imported", ""),
 			];
 			return resolve(testScanOutput(results));
 		},
@@ -819,9 +828,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 
-	auto root = buildPath("/tmp", "cydo-discovery-project-path-unittest");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("ds");
+	auto root = buildPath(scratch.path, "cydo-discovery-project-path-unittest");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -835,6 +843,8 @@ unittest
 	string[] cachedPaths;
 	DiscoveryTaskSnapshot[int] tasks;
 	Agent agent = new ClaudeCodeAgent();
+	auto sessionScratch = TestDir("ds");
+	auto sessionRoot = sessionScratch.path;
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
 			snapshotTasks: () => tasks,
@@ -860,8 +870,8 @@ unittest
 				bool hasMessages) { cachedPaths ~= projectPath; },
 		),
 		(DiscoveryScanInput input) => resolve(testScanOutput([
-			testScannedSession(agent, "claude", "existing", 1, "Existing", projectLink),
-			testScannedSession(agent, "claude", "missing", 1, "Missing", missing),
+			testScannedSession(sessionRoot, agent, "claude", "existing", 1, "Existing", projectLink),
+			testScannedSession(sessionRoot, agent, "claude", "missing", 1, "Missing", missing),
 		])),
 	);
 
@@ -881,9 +891,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink;
 	import std.path : buildPath;
 
-	auto root = buildPath("/tmp", "cydo-discovery-virtual-project-path-unittest");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("ds");
+	auto root = buildPath(scratch.path, "cydo-discovery-virtual-project-path-unittest");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -921,6 +930,8 @@ unittest
 	config.agents["claude"] = claude;
 	Agent agent = new ClaudeCodeAgent();
 
+	auto sessionScratch = TestDir("ds");
+	auto sessionRoot = sessionScratch.path;
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
 			snapshotTasks: () => knownTasks,
@@ -948,7 +959,7 @@ unittest
 		),
 		(DiscoveryScanInput input) {
 			return resolve(testScanOutput([
-				testScannedSession(agent, "claude", "session-1", 1, "Imported", ""),
+				testScannedSession(sessionRoot, agent, "claude", "session-1", 1, "Imported", ""),
 			]));
 		},
 	);
@@ -971,9 +982,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 
-	auto root = buildPath("/tmp", "cydo-discovery-duplicate-profile-unittest");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("ds");
+	auto root = buildPath(scratch.path, "cydo-discovery-duplicate-profile-unittest");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);

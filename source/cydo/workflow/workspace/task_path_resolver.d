@@ -136,26 +136,31 @@ version(unittest)
 
 unittest
 {
-	import cydo.foundation.testing : testGitEnvironment;
+	import cydo.foundation.testing : TestDir, testGitEnvironment;
 
 	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("wp");
+	auto outer = scratch.path;
+	auto inner = outer ~ "/project";
+	auto repo = inner ~ "/repo";
 	TaskData[int] tasks;
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => getTaskFromMap(&tasks, tid),
 		workspaces: () => [
-			WorkspaceConfig(name: "outer", root: "/tmp/cydo-path-resolver"),
-			WorkspaceConfig(name: "inner", root: "/tmp/cydo-path-resolver/project"),
+			WorkspaceConfig(name: "outer", root: outer),
+			WorkspaceConfig(name: "inner", root: inner),
 		],
 		taskDirTemplate: () => "{{ workspace_root }}/.cydo/tasks/{{ tid }}",
 	));
 
 	try
 	{
-		resolver.resolveTaskDirForTask(7, "", "/tmp/cydo-path-resolver/project/repo");
+		resolver.resolveTaskDirForTask(7, "", repo);
 		assert(false, "expected resolveTaskDirForTask to throw");
 	}
 	catch (Exception ex)
 	{
-		assert(ex.msg == "Cannot resolve task_dir for task 7: project path '/tmp/cydo-path-resolver/project/repo' matches multiple workspace roots ('/tmp/cydo-path-resolver' and '/tmp/cydo-path-resolver/project')");
+		assert(ex.msg == "Cannot resolve task_dir for task 7: project path '" ~ repo
+			~ "' matches multiple workspace roots ('" ~ outer ~ "' and '" ~ inner ~ "')");
 	}
 }

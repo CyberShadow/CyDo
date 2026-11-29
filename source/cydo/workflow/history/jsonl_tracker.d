@@ -7,6 +7,12 @@
 /// file verdict until the next read or generation reset.
 module cydo.workflow.history.jsonl_tracker;
 
+version (unittest) import std.path : buildPath;
+
+version (unittest) import cydo.foundation.testing : TestDir;
+
+version (unittest) import std.path : buildPath;
+
 import std.stdio : File;
 import std.string : representation;
 import std.typecons : Nullable;
@@ -1291,9 +1297,14 @@ private void setTestLiveContext(ref JsonlTracker tracker, int tid,
 version (unittest)
 private void startTestClaudeFeed(ref JsonlTracker tracker, int tid, string path = null)
 {
+	TestDir scratch;
+	if (path is null)
+	{
+		scratch = TestDir("jt");
+		path = buildPath(scratch.path, "mirror.jsonl");
+	}
 	auto context = tracker.liveContexts[tid];
-	tracker.attachClaudeFeed(tid, LiveHistoryWatchTarget(context,
-		path is null ? "/tmp/cydo-jsonl-tracker-mirror-only.jsonl" : path));
+	tracker.attachClaudeFeed(tid, LiveHistoryWatchTarget(context, path));
 }
 
 unittest
@@ -1398,7 +1409,8 @@ unittest
 {
 	import std.file : remove, write;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-	auto path = "/tmp/cydo-jsonl-tracker-attach.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-attach.jsonl");
 	enum initRow = `{"type":"system","subtype":"init"}`;
 	enum prompt = `{"type":"user","uuid":"df9fe96a-5ba5-4188-8ad9-ef654a518202","message":{"role":"user","content":"saved"}}`;
 	write(path, initRow ~ "\n" ~ prompt ~ "\n");
@@ -1432,7 +1444,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : remove, write;
 
-	auto path = "/tmp/cydo-jsonl-tracker-fresh-claude.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-fresh-claude.jsonl");
 	write(path, `{"type":"queue-operation","operation":"enqueue"}` ~ "\n"
 		~ `{"type":"user","uuid":"first-user","message":{"role":"user","content":"hello"}}` ~ "\n");
 	scope(exit) remove(path);
@@ -1510,7 +1523,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : remove, write;
 
-	auto path = "/tmp/cydo-jsonl-tracker-resumed.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-resumed.jsonl");
 	enum oldUser = `{"type":"user","uuid":"old-user","message":{"role":"user","content":"hi"}}`;
 	enum newRow = `{"type":"attachment","uuid":"new-attachment","attachment":{"type":"queued_command"}}`;
 	write(path, `{"type":"system","subtype":"init"}` ~ "\n" ~ oldUser ~ "\n");
@@ -1543,7 +1557,8 @@ unittest
 	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 	import std.file : remove, write;
 
-	auto path = "/tmp/cydo-jsonl-tracker-reload-watermark.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-reload-watermark.jsonl");
 	auto persisted = `{"type":"system","subtype":"init"}` ~ "\n\n";
 	auto user = `{"type":"user","uuid":"old-user","message":{"role":"user","content":"hi"}}`;
 	write(path, persisted ~ user ~ "\n");
@@ -1573,7 +1588,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : exists, remove, write;
 
-	auto path = "/tmp/cydo-jsonl-tracker-unreadable-watermark.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-unreadable-watermark.jsonl");
 	assert(!exists(path));
 	TaskData task = TaskData(1, "", "");
 	task.history.reset(Watermark.unreadable());
@@ -1624,7 +1640,8 @@ unittest
 	auto prefix = `{"type":"system","uuid":"init-row","subtype":`;
 	auto suffix = `"init"}`;
 	auto second = `{"type":"user","uuid":"old-user","message":{"role":"user","content":"hi"}}`;
-	checkSplitRecordAttachment("/tmp/cydo-jsonl-tracker-split-eof.jsonl",
+	auto scratch = TestDir("jt");
+	checkSplitRecordAttachment(buildPath(scratch.path, "history.jsonl"),
 		Watermark.none(), prefix, [prefix ~ suffix, second]);
 }
 
@@ -1635,7 +1652,8 @@ unittest
 	auto atAttach = prefix ~ `"subtype":`;
 	auto suffix = `"init"}`;
 	auto second = `{"type":"user","uuid":"old-user","message":{"role":"user","content":"hi"}}`;
-	checkSplitRecordAttachment("/tmp/cydo-jsonl-tracker-split-watermark.jsonl",
+	auto scratch = TestDir("jt");
+	checkSplitRecordAttachment(buildPath(scratch.path, "history.jsonl"),
 		Watermark.atBytes(prefix.length), atAttach,
 		[atAttach ~ suffix, second]);
 }
@@ -1646,7 +1664,8 @@ unittest
 	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 	import std.file : remove, write;
 
-	auto path = "/tmp/cydo-jsonl-tracker-deferred-partial.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-deferred-partial.jsonl");
 	auto first = `{"type":"system","subtype":"init"}`;
 	auto second = `{"type":"user","uuid":"old-user","message":{"role":"user","content":"hi"}}`;
 	auto prefix = first ~ "\n" ~ second;
@@ -1684,7 +1703,8 @@ unittest
 	import cydo.workflow.history.native_history : HistoryAccess;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
-	enum path = "/tmp/cydo-jsonl-tracker-attach-duplicates.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-attach-duplicates.jsonl");
 	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"old"}}`;
 	enum attachment = `{"type":"attachment","uuid":"attachment","parentUuid":"baseline","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
 	enum legacy = `{"type":"user","message":{"content":"legacy prompt"}}`;
@@ -1762,7 +1782,8 @@ unittest
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.native_history : HistoryAccess;
 
-	enum path = "/tmp/cydo-jsonl-tracker-final-flush.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-final-flush.jsonl");
 	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"old"}}`;
 	enum mirrored = `{"type":"attachment","uuid":"mirrored","attachment":{"type":"queued_command"}}`;
 	enum uuidless = `{"type":"user","message":{"content":"legacy prompt"}}`;
@@ -2253,7 +2274,8 @@ unittest
 
 	// Attach can see only part of a row whose stdout candidate already exists.
 	// Once the mirror delivers the complete row, resolve its boundary once.
-	auto path = "/tmp/cydo-jsonl-tracker-split-tail.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-split-tail.jsonl");
 	enum preamble = `{"type":"system","uuid":"init-row","subtype":"init"}`;
 	auto line = `{"type":"user","uuid":"df9fe96a-5ba5-4188-8ad9-ef654a518202","message":{"role":"user","content":"saved"}}`;
 	write(path, preamble ~ "\n" ~ line[0 .. 20]);
@@ -2369,7 +2391,8 @@ unittest
 	import std.file : remove, write;
 	import cydo.domain.storage.persistence : LoadedHistory;
 
-	enum path = "/tmp/cydo-tracker-watermark-rewind.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum initial = `{"type":"user","uuid":"root","message":{"content":"first"}}` ~ "\n"
 		~ `{"type":"assistant","uuid":"retained","parentUuid":"root","message":{"id":"M","content":[{"type":"text","text":"retained"}]}}` ~ "\n";
 	enum abandoned = `{"type":"user","uuid":"dead","parentUuid":"retained","message":{"content":"abandoned"}}`;
@@ -2418,7 +2441,8 @@ unittest
 	import std.array : join;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-tracker-rewind-pending-boundary.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum root = `{"type":"user","uuid":"root","message":{"content":"first"}}`;
 	enum dead = `{"type":"user","uuid":"dead","parentUuid":"root","message":{"content":"abandoned"}}`;
 	enum stale = `{"type":"assistant","uuid":"stale","parentUuid":"dead","apiBlockIndex":2,"message":{"id":"M","content":[{"type":"text","text":"old"}]}}`;
@@ -2468,7 +2492,8 @@ unittest
 	import std.array : join;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-tracker-watermark-batch.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum first = `{"type":"assistant","uuid":"first","message":{"id":"M","content":[{"type":"text","text":"first"}]}}`;
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"prompt"}}`;
 	enum repeated = `{"type":"assistant","uuid":"repeated","parentUuid":"prompt","message":{"id":"M","content":[{"type":"text","text":"repeated"}]}}`;
@@ -3042,7 +3067,8 @@ unittest
 	import std.array : join;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-pre-init.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-pre-init.jsonl");
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"hello"}}`;
 	enum attachment = `{"type":"attachment","uuid":"attachment"}`;
 	enum cost = `{"type":"cost-state","sessionId":"session"}`;
@@ -3105,7 +3131,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-detached.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-detached.jsonl");
 	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"retained"}}`;
 	enum next = `{"type":"user","uuid":"next","message":{"content":"new"}}`;
 	write(path, "");
@@ -3145,7 +3172,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-no-claude-watch.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-no-claude-watch.jsonl");
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"hello"}}`;
 	write(path, "");
 	scope(exit) remove(path);
@@ -3216,7 +3244,8 @@ unittest
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-copilot-tail.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-copilot-tail.jsonl");
 	enum prompt = `{"type":"user.message","id":"copilot-user","data":{"content":"hello"}}`;
 	write(path, "");
 	scope(exit) remove(path);
@@ -3262,7 +3291,8 @@ unittest
 	import cydo.workflow.history.native_history : HistoryAccess;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-verifier-mirror-cross-source.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-verifier-mirror-cross-source.jsonl");
 	enum base = `{"type":"user","uuid":"old","message":{"content":"baseline"}}`;
 	enum head = `{"type":"assistant","uuid":"head","apiBlockIndex":0,"message":{"id":"reply","content":[{"type":"text","text":"fixture"}]}}`;
 	enum tailStart = `{"type":"assistant","uuid":"tail","apiBlockIndex":1,"message":{"id":"reply","content":[{"type":"text","text":"`;
@@ -3319,7 +3349,8 @@ unittest
 	import std.array : join;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-attach-overlap.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-attach-overlap.jsonl");
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"prompt"}`;
 	enum tools = `{"type":"tools-used","sessionId":"session","tools":[]}`;
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"prompt"}}`;
@@ -3374,7 +3405,8 @@ unittest
 	import std.array : join;
 	import std.file : exists, remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-empty-attach.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-empty-attach.jsonl");
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"hello"}`;
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"hello"}}`;
 	enum attachment = `{"type":"attachment","uuid":"attachment"}`;
@@ -3448,7 +3480,8 @@ unittest
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.native_history : HistoryAccess;
 
-	enum path = "/tmp/cydo-jsonl-tracker-reattach-round2.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum prior = `{"type":"user","uuid":"prior","message":{"content":"prior"}}`;
 	enum unread = `{"type":"user","uuid":"unread","message":{"content":"unread"}}`;
 	string[][] results;
@@ -3491,7 +3524,8 @@ unittest
 {
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-malformed-identity.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum head = `{"type":"system","uuid":"head"}`;
 	enum tail = `{"type":"system","uuid":"tail"}`;
 	foreach (value; ["{}", "false", "[]", "42", "null"])
@@ -3557,7 +3591,8 @@ unittest
 	import std.exception : assertThrown;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-corrupt-mirror-row.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	write(path, "");
 	scope (exit) remove(path);
 	TaskData task = TaskData(1, "", "");
@@ -3593,7 +3628,8 @@ unittest
 	import std.exception : collectException;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-delivered-prefix.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum prompt = `{"type":"user","uuid":"prior","message":{"content":"prior"}}`;
 	enum first = `{"type":"attachment","uuid":"first","parentUuid":"prior","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
 	enum second = `{"type":"attachment","uuid":"second","parentUuid":"first","timestamp":"2026-11-25T15:44:37.686Z","attachment":{"type":"hook_success"}}`;
@@ -3659,7 +3695,8 @@ unittest
 	import std.json : parseJSON;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-jsonl-tracker-partial-context.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum unread = `{"type":"system","uuid":"unread","subtype":"informational","level":"info","content":"Unread fixture row"}`;
 	enum prior = `{"type":"user","uuid":"prior","message":{"content":"prior"}}`;
 	enum child = `{"type":"attachment","uuid":"child","parentUuid":"prior","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -3711,7 +3748,8 @@ unittest
 	import std.file : remove, write;
 	import cydo.agent.drivers.claude_branches : attachmentRewindRows;
 
-	enum path = "/tmp/cydo-jsonl-tracker-active-context.jsonl";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum reappearing = `{"type":"attachment","uuid":"later","parentUuid":"u2","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
 	enum newPrompt = `{"type":"user","uuid":"u2","message":{"content":"replacement"}}`;
 	foreach (stop; [false, true])
@@ -3897,7 +3935,8 @@ version (unittest)
 		import cydo.domain.storage.persistence : LoadedHistory;
 		import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
-		auto path = buildPath(tempDir(), "cydo-tracker-rewind-" ~ randomUUID().toString() ~ ".jsonl");
+		auto scratch = TestDir("jt");
+		auto path = buildPath(scratch.path, "history.jsonl");
 		auto baseline = freshAttach ? rows[0 .. split].join("\n") ~ "\n" : "";
 		auto attachContent = freshAttach && initialDiskEnd
 			? rows[0 .. initialDiskEnd].join("\n") ~ "\n" : baseline;
@@ -4332,7 +4371,8 @@ unittest
 	foreach (reattach; [false, true])
 		foreach (duplicate; [false, true])
 		{
-			auto path = buildPath(tempDir(), "cydo-verifier-duplicate-" ~ randomUUID().toString() ~ ".jsonl");
+			auto scratch = TestDir("jt");
+			auto path = buildPath(scratch.path, "history.jsonl");
 			write(path, "");
 			scope(exit) remove(path);
 			TaskData task = TaskData(1, "", "");
@@ -4369,7 +4409,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-missing-rewind-leaf-" ~ randomUUID().toString());
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	write(path, `{"type":"user","uuid":"prompt","message":{"content":"hello"}}` ~ "\n"
 		~ `{"type":"last-prompt","leafUuid":"missing","rewound":true}` ~ "\n");
 	scope(exit) remove(path);

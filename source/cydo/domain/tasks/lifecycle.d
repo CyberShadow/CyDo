@@ -1,5 +1,7 @@
 module cydo.domain.tasks.lifecycle;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import cydo.domain.task_types.definition : TaskTypeDef, TaskOverrideCarry, TaskTemplateDefaults,
 	carryOverridesToType, resolvePromptSource, resolveSystemPromptSource, taskTemplateAmendments;
 import cydo.protocol : TaskOverrides;
@@ -62,9 +64,8 @@ unittest // Amendments depend only on the destination default.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-carry-default-" ~ randomUUID().toString());
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("lc");
+	auto root = scratch.path;
 	write(buildPath(root, "invalid.md"), "{{ default }}");
 	write(buildPath(root, "destination.md"), "Destination default");
 

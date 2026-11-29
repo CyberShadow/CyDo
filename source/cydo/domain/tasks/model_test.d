@@ -1,6 +1,6 @@
 module cydo.domain.tasks.model_test;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment, TestDir;
 
 import cydo.domain.tasks.model : ProjectRepoResolution, resolveProjectRepo,
 	resolveProjectRepoPath;
@@ -14,9 +14,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath("/tmp", "cydo-test-public-project-repo-resolution");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("dt");
+	auto root = buildPath(scratch.path, "cydo-test-public-project-repo-resolution");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -52,9 +51,8 @@ unittest // Git's record terminator is separate from whitespace in the path.
 
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath(tempDir(), "cydo-test-project-repo-trailing-space");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("dt");
+	auto root = buildPath(scratch.path, "cydo-test-project-repo-trailing-space");
 	auto repo = buildPath(root, "repository ");
 	auto project = buildPath(repo, "subdirectory");
 	mkdirRecurse(project);

@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.derived_text;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import std.datetime : Clock;
 import std.file : exists, mkdir, mkdirRecurse, write;
 import std.format : format;
@@ -438,7 +440,8 @@ unittest
 	enum tid = 1;
 	foreach (devMode; [true, false])
 	{
-		auto scratch = buildPath(tempDir(), "cydo-suggestion-traces-" ~ randomUUID().toString());
+		auto fixture = TestDir("dt");
+		auto scratch = buildPath(fixture.path, "cydo-suggestion-traces");
 		mkdir(scratch);
 		scope(exit) rmdirRecurse(scratch);
 		auto root = buildPath(scratch, "suggestion-debug");
@@ -513,7 +516,8 @@ unittest
 	import std.json : parseJSON;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-suggestion-feedback-" ~ randomUUID().toString());
+	auto scratch = TestDir("dt");
+	auto root = buildPath(scratch.path, "cydo-suggestion-feedback");
 	mkdir(root);
 	scope(exit) rmdirRecurse(root);
 	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
@@ -539,7 +543,8 @@ unittest
 	import std.file : dirEntries, readText, rmdirRecurse, SpanMode, tempDir;
 	import std.uuid : randomUUID;
 
-	auto scratch = buildPath(tempDir(), "cydo-suggestion-rejections-" ~ randomUUID().toString());
+	auto fixture = TestDir("dt");
+	auto scratch = buildPath(fixture.path, "cydo-suggestion-rejections");
 	auto root = buildPath(scratch, "suggestion-debug");
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(scratch);

@@ -4,12 +4,12 @@ version (unittest) import cydo.workflow.tools.backend : makeTestWorkflowToolsBac
 
 version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, checkedTestGit, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, checkedTestGit, testGitEnvironment, TestDir;
 
 
 import std.conv : to;
 import std.algorithm : canFind;
-import std.file : exists, isFile, mkdirRecurse;
+import std.file : exists, isFile, mkdirRecurse, tempDir;
 import std.exception : enforce;
 import std.path : buildPath, dirName, isAbsolute;
 import std.stdio : File;
@@ -315,6 +315,7 @@ struct SandboxedCommandResult
 struct TaskSessionRunnerHost
 {
 	RuntimeDirBase runtimeBase;
+	Nullable!(string[]) bwrapCandidates;
 	void delegate(int, UsageSource, string, string) usageSessionStarted;
 	void delegate(int) usageSessionEnded;
 	string delegate(int) usageProfileForSession;
@@ -1095,12 +1096,19 @@ public:
 	/// the current configuration for this one command.
 	Promise!SandboxedCommandResult runInTaskSandbox(int tid, string[] command)
 	{
+		return runSandboxedCommand(tid, command, tempDir());
+	}
+
+	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
+		lazy string prefixTempDir)
+	{
 		auto td = requireTask(tid, "Task not found");
 		enforce(td.status != TaskStatus.importable, "The task is importable");
 		bool owned = td.launch.nativeHistoryProfile.root.length == 0;
 		auto launch = owned
-			? prepareOperationSessionLaunch(tid, host_.agentForTask(tid),
-				inheritedTaskTypeDef(td)).processLaunch
+			? buildTaskSessionLaunch(tid, host_.agentForTask(tid),
+				inheritedTaskTypeDef(td), LaunchOwnership.operation,
+				prefixTempDir: prefixTempDir).processLaunch
 			: td.launch;
 
 		AgentProcess child;
@@ -1133,7 +1141,8 @@ public:
 	}
 
 	private TaskSessionLaunch buildTaskSessionLaunch(int tid, Agent taskAgent,
-		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init)
+		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
+		lazy string prefixTempDir = tempDir())
 	{
 		auto td = requireTask(tid,
 			"Task must exist before preparing session launch");
@@ -1201,6 +1210,7 @@ public:
 		enforce(nativeHistoryContext.agent.driver == taskAgent.driver,
 			"Configured native history Agent does not match the task Agent driver");
 		auto sandbox = nativeHistoryContext.sandbox;
+		sandbox.bwrapCandidates = host_.bwrapCandidates;
 
 		if (td.hasWorktree && workDir.length > 0)
 		{
@@ -1307,7 +1317,7 @@ public:
 			sandbox.sharedTmpPath, tid, sandbox.isolate_filesystem);
 		auto processLaunch = launchSandbox.prepareProcessLaunch(sandbox,
 			nativeHistoryContext.rule, nativeHistoryContext.profile, chdir,
-			taskAgent.executableName(sandbox.env));
+			taskAgent.executableName(sandbox.env), prefixTempDir);
 		if (ownership == LaunchOwnership.task)
 		{
 			td.launch = processLaunch;
@@ -2776,12 +2786,8 @@ version (unittest) package(cydo) void withGitMetadataLaunchFixture(scope ref con
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.process : environment;
 
-	auto root = buildPath("/tmp", fixtureName);
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("gm");
+	auto root = scratch.path;
 
 	auto env = ScopedEnv(["HOME": buildPath(root, "home")]);
 
@@ -2844,7 +2850,8 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 	SandboxConfig workspaceSandbox, string worktreePath, string taskCwd,
 	string mcpSocketPath = "", string taskDirPath = "",
 	bool isolateFilesystem = false, string configuredTmpDir = "",
-	AgentDriver driver = AgentDriver.claude, Agent delegate(int) agentForTask = null)
+	AgentDriver driver = AgentDriver.claude, Agent delegate(int) agentForTask = null,
+	Nullable!(string[]) bwrapCandidates = Nullable!(string[]).init)
 {
 	import std.conv : to;
 	import configy.attributes : SetInfo;
@@ -2869,6 +2876,7 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 
 	return new TaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
+		bwrapCandidates: bwrapCandidates,
 		getTask: (int tid) {
 			auto task = tid in *tasks;
 			return task is null ? null : &(*tasks)[tid];
@@ -2905,13 +2913,8 @@ unittest
 
 	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-persistent-tmp",
 		(GitMetadataLaunchFixture fixture) {
-			auto env = ScopedEnv(["TMPDIR": buildPath(fixture.root, "inherited-tmp")]);
-			auto fakeBin = buildPath(fixture.root, "bin");
-			mkdirRecurse(fakeBin);
-			auto fakeBwrap = buildPath(fakeBin, "bwrap");
-			write(fakeBwrap, "#!/bin/sh\nexit 0\n");
-			assert(execute(["chmod", "+x", fakeBwrap]).status == 0);
-			auto pathEnv = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
+			auto fakeBwrap = buildPath(fixture.root, "bwrap");
+			write(fakeBwrap, "");
 
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n  operation:\n    model_class: large\n");
@@ -2929,7 +2932,8 @@ unittest
 				}
 				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 					workspaceSandbox, "", fixture.linkedCheckout,
-					"", "", isolated, buildPath(fixture.root, "configured-tmp"));
+					"", "", isolated, buildPath(fixture.root, "configured-tmp"),
+					bwrapCandidates: Nullable!(string[])([fakeBwrap]));
 				auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout)
 					.byName("operation");
 				auto agent = new LinkedWorktreeSandboxTestAgent();
@@ -3090,9 +3094,8 @@ unittest
 
 unittest
 {
-	import std.algorithm : canFind, map;
-	import std.array : array;
-	import std.file : dirEntries, exists, mkdir, SpanMode, tempDir, write;
+	import std.range : empty;
+	import std.file : dirEntries, mkdir, SpanMode, write;
 	import std.process : environment;
 
 	auto gitEnv = testGitEnvironment();
@@ -3114,23 +3117,19 @@ unittest
 				~ "done\n"
 				~ "exit 1\n");
 			assert(execute(["chmod", "+x", bwrap]).status == 0);
-			auto pathEnv = ScopedEnv(["PATH": bin ~ ":" ~ environment.get("PATH", "")]);
+			runner.host_.bwrapCandidates = [bwrap];
 
-			auto existingTemps = dirEntries(tempDir(), "cydo-*", SpanMode.shallow)
-				.map!(entry => entry.name).array;
-			auto command = runner.runInTaskSandbox(1,
-				["/bin/sh", "-c", "printf %s \"$PWD\""]);
-			string[] ownedTemps;
-			foreach (entry; dirEntries(tempDir(), "cydo-*", SpanMode.shallow))
-				if (!existingTemps.canFind(entry.name))
-					ownedTemps ~= entry.name;
-			assert(ownedTemps.length > 0, "The operation launch created no temporary files");
+			auto prefixTemps = TestDir("op");
+			auto command = runner.runSandboxedCommand(1,
+				["/bin/sh", "-c", "printf %s \"$PWD\""], prefixTemps.path);
+			assert(!dirEntries(prefixTemps.path, SpanMode.shallow).empty,
+				"The operation launch created no temporary files");
 
 			auto result = waitForSandboxedCommand(command);
 			assert(result.status == 0, result.stderr);
 			assert(cast(string) result.stdout == fixture.linkedCheckout);
-			foreach (path; ownedTemps)
-				assert(!exists(path), "The operation launch left a temporary file: " ~ path);
+			assert(dirEntries(prefixTemps.path, SpanMode.shallow).empty,
+				"The operation launch left temporary files");
 			assert(td.launch.nativeHistoryProfile.root.length == 0);
 		},
 		(int) => new SandboxedCommandTestAgent(), true);
@@ -3234,9 +3233,8 @@ unittest
 	import configy.attributes : SetInfo;
 	import cydo.runtime.config : AgentConfig;
 
-	auto root = buildPath("/tmp", "cydo-task-runner-legacy-no-cwd");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("tr");
+	auto root = buildPath(scratch.path, "cydo-task-runner-legacy-no-cwd");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -4440,10 +4438,8 @@ unittest
 			mkdirRecurse(buildPath(fixture.workspaceRoot, ".cydo"));
 			symlink(physicalTaskRoot, logicalTaskRoot);
 
-			auto fakeBin = buildPath(fixture.root, "bin");
-			mkdirRecurse(fakeBin);
-			write(buildPath(fakeBin, "bwrap"), "");
-			auto pathEnv = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
+			auto fakeBwrap = buildPath(fixture.root, "bwrap");
+			write(fakeBwrap, "");
 
 			auto catalog = gitMetadataTaskCatalog(fixture,
 				"task_types:\n"
@@ -4459,7 +4455,8 @@ unittest
 			auto workspaceSandbox = unrestrictedLaunchTestSandbox();
 			workspaceSandbox.isolate_filesystem = SetInfo!bool(true);
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				workspaceSandbox, "", fixture.linkedCheckout, "", logicalTaskDir);
+				workspaceSandbox, "", fixture.linkedCheckout, "", logicalTaskDir,
+				bwrapCandidates: Nullable!(string[])([fakeBwrap]));
 			auto launch = runner.prepareTaskSessionLaunch(1,
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
 			scope (exit)
@@ -7278,7 +7275,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEventHead;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
-	auto root = buildPath("/tmp", "cydo-startup-failure-" ~ randomUUID().toString());
+	auto scratch = TestDir("tr");
+	auto root = buildPath(scratch.path, "cydo-startup-failure");
 	auto workspace = buildPath(root, "workspace");
 	mkdirRecurse(workspace);
 	scope (exit) rmdirRecurse(root);
@@ -7655,7 +7653,8 @@ unittest
 
 	import cydo.domain.tasks.model : Watermark;
 
-	auto root = buildPath(tempDir(), "cydo-resume-before-exit-" ~ thisProcessID.to!string);
+	auto scratch = TestDir("tr");
+	auto root = buildPath(scratch.path, "cydo-resume-before-exit");
 	auto workspace = buildPath(root, "workspace");
 	mkdirRecurse(workspace);
 	scope (exit) rmdirRecurse(root);
@@ -8022,7 +8021,8 @@ unittest
 	import cydo.workflow.tasks.mutations : rejectBusyCodexRevertForTest;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
-	auto root = buildPath(tempDir(), "cydo-undo-stop-exit-" ~ thisProcessID.to!string);
+	auto scratch = TestDir("tr");
+	auto root = buildPath(scratch.path, "cydo-undo-stop-exit");
 	auto workspace = buildPath(root, "workspace");
 	mkdirRecurse(workspace);
 	scope (exit) rmdirRecurse(root);

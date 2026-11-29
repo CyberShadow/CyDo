@@ -1,6 +1,6 @@
 module cydo.domain.tasks.model;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, checkedTestGit, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, checkedTestGit, testGitEnvironment, TestDir;
 
 struct ProjectRepoResolution
 {
@@ -2011,9 +2011,8 @@ unittest
 	import std.process : execute;
 
 	auto gitEnv = testGitEnvironment();
-	auto root = buildPath("/tmp", "cydo-task-data-is-git-checkout");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("dt");
+	auto root = buildPath(scratch.path, "cydo-task-data-is-git-checkout");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -2059,9 +2058,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath("/tmp", "cydo-project-repo-resolution-cache-after-probe-error");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("dt");
+	auto root = buildPath(scratch.path, "cydo-project-repo-resolution-cache-after-probe-error");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);

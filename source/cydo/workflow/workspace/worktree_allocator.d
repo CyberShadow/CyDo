@@ -1,6 +1,8 @@
 module cydo.workflow.workspace.worktree_allocator;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
+version (unittest) import std.path : buildPath;
+
+version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv, TestDir;
 
 import std.file : exists, mkdirRecurse;
 import std.format : format;
@@ -162,15 +164,12 @@ version(unittest)
 		}
 	}
 
-	private string setupWorktreeAllocatorTestRepo(scope ref const(ScopedEnv) gitEnv, string name)
+	private string setupWorktreeAllocatorTestRepo(scope ref const(ScopedEnv) gitEnv, string repoDir)
 	{
 		import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 		import std.path : buildPath;
 		import std.process : execute;
 
-		auto repoDir = buildPath("/tmp", name);
-		if (exists(repoDir))
-			rmdirRecurse(repoDir);
 		mkdirRecurse(repoDir);
 		initTestRepo(gitEnv, repoDir);
 
@@ -197,15 +196,15 @@ version (unittest) private void testRequiredRootWorktree(scope ref const(ScopedE
 	TaskData[int] tasks;
 	int[int] persisted;
 
-	auto name = adopt ? "cydo-worktree-allocator-adopt-root" : "cydo-worktree-allocator-create-root";
-	auto repoDir = setupWorktreeAllocatorTestRepo(gitEnv, name);
+	auto repoDirScratch = TestDir("wa");
+	auto repoDir = setupWorktreeAllocatorTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
 	scope(exit)
 	{
 		if (exists(repoDir))
 			rmdirRecurse(repoDir);
 	}
 
-	auto scratchDir = buildPath("/tmp", name ~ "-tasks");
+	auto scratchDir = buildPath(repoDirScratch.path, "tasks");
 	scope(exit)
 	{
 		if (exists(scratchDir))
@@ -268,7 +267,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto repo = setupWorktreeAllocatorTestRepo(gitEnv, "cydo-worktree-allocator-eligibility");
+	auto repoScratch = TestDir("wa");
+	auto repo = setupWorktreeAllocatorTestRepo(gitEnv, buildPath(repoScratch.path, "repo"));
 	scope(exit) rmdirRecurse(repo);
 	auto nonGit = repo ~ "-non-git";
 	mkdir(nonGit);

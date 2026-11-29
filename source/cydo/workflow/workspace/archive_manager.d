@@ -456,15 +456,12 @@ unittest
 
 version(unittest)
 {
-	string setupArchiveManagerTestRepo(scope ref const(ScopedEnv) gitEnv, string name)
+	string setupArchiveManagerTestRepo(scope ref const(ScopedEnv) gitEnv, string repoDir)
 	{
 		import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 		import std.path : buildPath;
 		import std.process : execute;
 
-		auto repoDir = buildPath("/tmp", name);
-		if (exists(repoDir))
-			rmdirRecurse(repoDir);
 		mkdirRecurse(repoDir);
 		initTestRepo(gitEnv, repoDir);
 
@@ -619,7 +616,8 @@ unittest
 	int[] broadcasts;
 	string[] errors;
 
-	auto repoDir = setupArchiveManagerTestRepo(gitEnv, "cydo-archive-manager-rollback-worktree-failure");
+	auto repoDirScratch = TestDir("am");
+	auto repoDir = setupArchiveManagerTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
 	scope(exit)
 	{
 		if (exists(repoDir))
@@ -704,7 +702,8 @@ unittest
 	ArchiveTaskSnapshot[int] tasks;
 	string[int] taskDirs;
 
-	auto repoDir = setupArchiveManagerTestRepo(gitEnv, "cydo-archive-manager-precomputed-worktree-ops");
+	auto repoDirScratch = TestDir("am");
+	auto repoDir = setupArchiveManagerTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
 	scope(exit)
 	{
 		if (exists(repoDir))

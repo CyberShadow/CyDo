@@ -293,15 +293,13 @@ unittest // Export locates history in the profile inherited by a task's environm
 	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.json : parseJSON;
 	import std.path : buildPath;
-	import std.process : environment;
-	import std.uuid : randomUUID;
+	import cydo.foundation.testing : ScopedEnv, TestDir;
 
-	auto root = buildPath(tempDir(), "cydo-export-profile-" ~ randomUUID().toString());
+	auto scratch = TestDir("ex");
+	auto root = scratch.path;
 	auto profile = buildPath(root, "inherited");
 	auto projects = buildPath(profile, "projects", "project");
 	mkdirRecurse(projects);
-	scope (exit) rmdirRecurse(root);
-	import cydo.foundation.testing : ScopedEnv;
 
 	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": profile]);
 

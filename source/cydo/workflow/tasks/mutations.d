@@ -1,5 +1,6 @@
 module cydo.workflow.tasks.mutations;
 
+version (unittest) import cydo.foundation.testing : TestDir;
 
 import core.lifetime : move;
 
@@ -1781,8 +1782,8 @@ unittest
 		~ `{"type":"assistant","uuid":"reply","message":{"id":"prompt","role":"assistant","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
 	enum missingLeaf = `{"type":"user","uuid":"prompt","message":{"content":"hello"}}` ~ "\n"
 		~ `{"type":"last-prompt","leafUuid":"missing","rewound":true}` ~ "\n";
-	auto path = buildPath(tempDir(), "cydo-mutations-undo-malformed-history-"
-		~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
 
 	auto agent = new ClaudeCodeAgent;
@@ -1858,9 +1859,8 @@ unittest
 		}
 	}
 
-	auto dir = buildPath(tempDir(), "cydo-undo-validation-" ~ randomUUID().toString());
-	mkdir(dir);
-	scope(exit) rmdirRecurse(dir);
+	auto scratch = TestDir("mu");
+	auto dir = scratch.path;
 	auto path = buildPath(dir, "history.jsonl");
 	auto agent = new RewindAgent;
 	agent.file = buildPath(dir, "working-file");
@@ -1931,8 +1931,8 @@ unittest
 	task.agentName = "claude";
 	task.agentSessionId = "session";
 	Agent agent = new ClaudeCodeAgent();
-	auto historyPath = buildPath(tempDir(), "cydo-mutations-undo-resolution-"
-		~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("mu");
+	auto historyPath = buildPath(scratch.path, "history.jsonl");
 	enum history =
 		`{"type":"user","uuid":"first","message":{"content":"hello"}}` ~ "\n"
 		~ `{"type":"assistant","uuid":"first-reply-record","message":{"id":"first-reply"}}` ~ "\n"
@@ -2082,9 +2082,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-undo-backup-" ~ randomUUID().toString());
-	mkdir(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("mu");
+	auto root = scratch.path;
 	auto sourcePath = buildPath(root, "adopted-session.jsonl");
 	auto destination = HistoryForkDestination("backup-session", buildPath(root, "backup-session.jsonl"));
 	enum history =
@@ -2556,9 +2555,8 @@ unittest
 		}
 	}
 
-	auto root = buildPath(tempDir(), "cydo-busy-undo-order-" ~ thisProcessID.to!string);
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("mu");
+	auto root = scratch.path;
 	auto yaml = buildPath(root, "task-types.yaml");
 	write(yaml, "task_types:\n  runner:\n    model_class: large\n");
 	task.projectPath = root;
@@ -2884,9 +2882,8 @@ unittest
 		Ordering.mailboxAfterUndo, Ordering.endBeforeUndo, Ordering.coldMailboxBeforeUndo])
 	{
 		bool cold = ordering == Ordering.coldMailboxBeforeUndo;
-		auto root = buildPath(tempDir(), "cydo-undo-order-" ~ thisProcessID.to!string);
-		mkdir(root);
-		scope (exit) rmdirRecurse(root);
+		auto scratch = TestDir("mu");
+		auto root = scratch.path;
 
 		auto db = Persistence(buildPath(root, "tasks.sqlite"), Durability.fast);
 		auto tid = db.createTask("local", root, "claude");
@@ -3168,7 +3165,8 @@ unittest
 	enum anchor = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
 	enum bad = `{"type":"assistant","uuid":"broken","message":{"content":[{"type":"text","text":"reply"}]}}` ~ "\n";
 	enum current = first ~ anchor;
-	auto path = buildPath(tempDir(), "cydo-undo-snapshot-" ~ randomUUID().toString());
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	write(path, current);
 	scope(exit) remove(path);
 
@@ -3217,8 +3215,8 @@ unittest
 		~ `{"type":"user","uuid":"prompt","message":{"content":"undo me"}}` ~ "\n"
 		~ `{"type":"assistant","uuid":"reply","message":{"id":"M","content":[{"type":"text","text":"reply"}]}}` ~ "\n"
 		~ `{"type":"last-prompt","leafUuid":"missing","rewound":true}`;
-	auto path = buildPath(tempDir(), "cydo-mutations-undo-malformed-history-"
-		~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	write(path, history);
 	scope(exit) remove(path);
 
@@ -3278,7 +3276,8 @@ unittest
 		~ `{"type":"assistant","uuid":"a1","message":{"id":"M","content":[{"type":"text","text":"first"}]}}` ~ "\n";
 	enum current = first ~ `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
 	enum suffix = `{"type":"assistant","uuid":"a2","message":{"id":"M","content":[{"type":"text","text":"second"}]}}` ~ "\n";
-	auto path = buildPath(tempDir(), "cydo-fallback-contiguity-" ~ randomUUID().toString());
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
 
 	string[] failures;
@@ -3355,7 +3354,8 @@ unittest
 	enum current = first ~ target;
 	enum assistant = `{"type":"assistant","uuid":"reply","message":{"id":"undo","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
 	enum capturedFirst = `{"type":"user","uuid":"first","message":{"content":"captured hello"}}` ~ "\n";
-	auto path = buildPath(tempDir(), "cydo-fallback-changed-target-" ~ randomUUID().toString());
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
 
 	// A conversation-only request isolates the kind check from checkpoint comparison.
@@ -3418,9 +3418,8 @@ unittest
 
 	foreach (tornCapture; [false, true])
 	{
-		auto dir = buildPath(tempDir(), "cydo-fallback-valid-capture-" ~ randomUUID().toString());
-		mkdir(dir);
-		scope(exit) rmdirRecurse(dir);
+		auto scratch = TestDir("mu");
+		auto dir = scratch.path;
 		auto path = buildPath(dir, "current.jsonl");
 		auto destination = HistoryForkDestination("backup", buildPath(dir, "backup.jsonl"));
 		enum retained = `{"type":"user","uuid":"first","message":{"content":"capture"}}` ~ "\n";
@@ -3504,9 +3503,8 @@ unittest
 
 	foreach (inactiveFirst; [true, false])
 	{
-		auto dir = buildPath(tempDir(), "cydo-replay-cut-span-" ~ randomUUID().toString());
-		mkdir(dir);
-		scope(exit) rmdirRecurse(dir);
+		auto scratch = TestDir("mu");
+		auto dir = scratch.path;
 		auto path = buildPath(dir, "source.jsonl");
 		auto kept = rootPrompt ~ (inactiveFirst ? earlyAbandoned : "");
 		auto forked = kept ~ first ~ second;

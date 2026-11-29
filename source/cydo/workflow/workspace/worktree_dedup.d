@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.worktree_dedup;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import core.stdc.errno : ELOOP, ENOENT, ENOTDIR, ENOTTY, EOPNOTSUPP, EXDEV, errno;
 import core.sys.posix.dirent : DIR, closedir, readdir;
 import core.sys.posix.fcntl : O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open;
@@ -228,16 +230,16 @@ version (unittest)
 
 	private struct DedupTestTrees
 	{
-		string root;
+		TestDir scratch;
 		string source;
 		string dest;
 
 		static DedupTestTrees create()
 		{
-			auto root = buildPath(tempDir(), "cydo-worktree-dedup-" ~ randomUUID().toString());
-			auto trees = DedupTestTrees(root, buildPath(root, "source"), buildPath(root, "dest"));
-			mkdirRecurse(trees.source);
-			mkdir(trees.dest);
+			DedupTestTrees trees;
+			trees.scratch = TestDir("wd");
+			trees.source = trees.scratch.sub("source");
+			trees.dest = trees.scratch.sub("dest");
 			return trees;
 		}
 
@@ -252,7 +254,6 @@ version (unittest)
 unittest // Only matching regular non-empty files outside .git are candidates.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 
 	foreach (root; [trees.source, trees.dest])
 	{
@@ -307,7 +308,6 @@ unittest // Only matching regular non-empty files outside .git are candidates.
 unittest // Per-file failures leave the other candidates eligible.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	foreach (name; ["differs", "vanished", "resized", "match"])
 		trees.writePair(name, "data");
 
@@ -331,7 +331,6 @@ unittest // Per-file failures leave the other candidates eligible.
 unittest // A failed file retains the bytes shared before the error.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	trees.writePair("file", "data");
 
 	auto summary = dedupTree(trees.source, trees.dest, (int sourceDir, int destDir, const(char)* name, ulong size,
@@ -349,10 +348,9 @@ unittest // A failed file retains the bytes shared before the error.
 unittest // Both roots can be reached through symlinked ancestors.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	trees.writePair("file", "data");
 
-	auto aliasPath = buildPath(trees.root, "linked-parent");
+	auto aliasPath = buildPath(trees.scratch.path, "linked-parent");
 	assert(symlink(".", aliasPath.toStringz) == 0);
 	auto summary = dedupTree(buildPath(aliasPath, "source"), buildPath(aliasPath, "dest"),
 		(int sourceDir, int destDir, const(char)* name, ulong size, ref ulong bytesDeduped) {
@@ -370,7 +368,6 @@ unittest // Both roots can be reached through symlinked ancestors.
 unittest // Unsupported filesystems stop the pass, including across nested directories.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	foreach (subdir; ["a", "b"])
 	{
 		mkdir(buildPath(trees.source, subdir));
@@ -396,7 +393,6 @@ unittest // Unsupported filesystems stop the pass, including across nested direc
 unittest // The real ioctl preserves both trees on supported and unsupported filesystems.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	string[string] contents = ["a.txt": "one", "b.txt": "three"];
 	foreach (name, data; contents)
 		trees.writePair(name, data);
@@ -415,7 +411,6 @@ unittest // The real ioctl preserves both trees on supported and unsupported fil
 unittest // Repeated real passes release their descriptors without garbage collection.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	foreach (root; [trees.source, trees.dest])
 		mkdir(buildPath(root, "sub"));
 	trees.writePair(buildPath("sub", "file"), "data");
@@ -432,7 +427,6 @@ unittest // Repeated real passes release their descriptors without garbage colle
 unittest // A missing destination is handled at the pass boundary.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	rmdir(trees.dest);
 
 	dedupWorktree(trees.source, trees.dest);
@@ -441,7 +435,6 @@ unittest // A missing destination is handled at the pass boundary.
 unittest // A candidate replaced by a symlink is skipped.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	trees.writePair("file", "data");
 	write(buildPath(trees.dest, "target"), "data");
 
@@ -461,7 +454,6 @@ unittest // A candidate replaced by a symlink is skipped.
 unittest // A candidate replaced by a FIFO is skipped without waiting for a writer.
 {
 	auto trees = DedupTestTrees.create();
-	scope(exit) rmdirRecurse(trees.root);
 	trees.writePair("file", "data");
 
 	auto summary = dedupTree(trees.source, trees.dest, (int sourceDir, int destDir, const(char)* name, ulong size,

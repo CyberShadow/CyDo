@@ -1,4 +1,5 @@
 /// Task type definitions — schema, YAML loader, validation, and prompt rendering.
+
 ///
 /// Task types define agent behavior, capabilities, and flow control.
 /// See docs/task-types.md for the design document.
@@ -7,6 +8,10 @@ module cydo.domain.task_types.definition;
 import std.typecons : Nullable;
 import cydo.protocol : TaskOverrides;
 import djinja.ast.node : TemplateAstNode = Node, TemplateNode;
+
+version (unittest) import std.path : buildPath;
+
+version (unittest) import cydo.foundation.testing : TestDir;
 
 import configy.attributes : Key, Name, Optional;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
@@ -524,8 +529,9 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto base = buildPath(tempDir, "cydo-test-task-type-mapping-root-base.yaml");
-	auto overlay = buildPath(tempDir, "cydo-test-task-type-mapping-root-overlay.yaml");
+	auto scratch = TestDir("tt");
+	auto base = buildPath(scratch.path, "cydo-test-task-type-mapping-root-base.yaml");
+	auto overlay = buildPath(scratch.path, "cydo-test-task-type-mapping-root-overlay.yaml");
 	write(base, "task_types: {}\n");
 	scope (exit) remove(base);
 	write(overlay, "- invalid overlay\n");
@@ -645,7 +651,8 @@ unittest // An absent layer is skipped while an existing dangling link is unread
 	import std.file : mkdir, rmdirRecurse, symlink, tempDir, write;
 	import std.path : buildPath;
 
-	auto root = buildPath(tempDir, "cydo-test-task-type-layer-read");
+	auto scratch = TestDir("tt");
+	auto root = buildPath(scratch.path, "cydo-test-task-type-layer-read");
 	mkdir(root);
 	scope (exit) rmdirRecurse(root);
 	auto base = buildPath(root, "base.yaml");
@@ -664,7 +671,8 @@ unittest
 	import std.exception : assertThrown, collectException;
 	import std.file : remove, write;
 
-	enum path = "/tmp/cydo-task-types-singleton-test.yaml";
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-task-types-singleton-test.yaml");
 	scope(exit) remove(path);
 	enum types = "task_types:\n  lander:\n    model_class: large\n";
 	enum singletonFields = "    prompt_template: p.md\n    title: Integrator\n";
@@ -725,9 +733,10 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto basePath = buildPath(tempDir, "cydo-test-task-types-enabled.yaml");
-	auto disabledPath = buildPath(tempDir, "cydo-test-task-types-disabled.yaml");
-	auto restoredPath = buildPath(tempDir, "cydo-test-task-types-restored.yaml");
+	auto scratch = TestDir("tt");
+	auto basePath = buildPath(scratch.path, "cydo-test-task-types-enabled.yaml");
+	auto disabledPath = buildPath(scratch.path, "cydo-test-task-types-disabled.yaml");
+	auto restoredPath = buildPath(scratch.path, "cydo-test-task-types-restored.yaml");
 	enum base = q"YAML
 task_types:
   parent:
@@ -832,7 +841,8 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto path = buildPath(tempDir, "cydo-test-task-types-unknown-target.yaml");
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-test-task-types-unknown-target.yaml");
 	write(path, "task_types:\n  parent:\n    model_class: large\n    creatable_tasks:\n"
 		~ "      delegate:\n        task_type: missing\n        prompt_template: delegate.md\n");
 	scope(exit) remove(path);
@@ -847,8 +857,9 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto basePath = buildPath(tempDir, "cydo-test-creatable-entry-points.yaml");
-	auto overlayPath = buildPath(tempDir, "cydo-test-creatable-entry-points-overlay.yaml");
+	auto scratch = TestDir("tt");
+	auto basePath = buildPath(scratch.path, "cydo-test-creatable-entry-points.yaml");
+	auto overlayPath = buildPath(scratch.path, "cydo-test-creatable-entry-points-overlay.yaml");
 	write(basePath, q"YAML
 task_types:
   caller:
@@ -912,7 +923,8 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto path = buildPath(tempDir, "cydo-test-creatable-entry-points-validation.yaml");
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-test-creatable-entry-points-validation.yaml");
 	write(path, q"YAML
 task_types:
   caller:
@@ -946,7 +958,8 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto path = buildPath(tempDir, "cydo-test-task-types-malformed-target.yaml");
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-test-task-types-malformed-target.yaml");
 	scope (exit) remove(path);
 	enum types = "task_types:\n  worker:\n    enabled: false\n";
 	enum invalidTarget = "task_type: {'=': worker}\n";
@@ -1021,7 +1034,8 @@ unittest
 	import std.path : buildPath;
 	import std.typecons : tuple;
 
-	auto path = buildPath(tempDir, "cydo-test-task-types-required-targets.yaml");
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-test-task-types-required-targets.yaml");
 	scope(exit) remove(path);
 	foreach (test; [
 		tuple("task_types:\n  blank:\n    model_class: large\n    enabled: false\n",
@@ -1118,7 +1132,8 @@ unittest // Preserve the text of a task-type entry point description.
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto path = buildPath(tempDir(), "cydo-test-task-type-description.yaml");
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-test-task-type-description.yaml");
 	write(path, "task_types:\n  example:\n    model_class: large\n"
 		~ "user_entry_points:\n  example:\n    task_type: example\n    description: no\n");
 	scope(exit) remove(path);
@@ -1993,9 +2008,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
-	auto root = buildPath(tempDir, "cydo-test-prompt-template-source");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("tt");
+	auto root = buildPath(scratch.path, "cydo-test-prompt-template-source");
 	scope(exit) rmdirRecurse(root);
 	auto project = buildPath(root, "project");
 	auto user = buildPath(root, "user");
@@ -2070,7 +2084,8 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 
-	auto path = buildPath(tempDir, "cydo-test-read-file-for-template.md");
+	auto scratch = TestDir("tt");
+	auto path = buildPath(scratch.path, "cydo-test-read-file-for-template.md");
 	write(path, "literal {{not_a_var}}\n");
 	scope(exit) remove(path);
 
@@ -2078,7 +2093,7 @@ unittest
 	assert(substituteVars("a {{x}}\n{{ read_file(path) }}b", ["x": "1", "path": path])
 		== "a 1\nliteral {{not_a_var}}\nb");
 	assertThrown(substituteVars(`{{ read_file("relative.md") }}`, null));
-	assertThrown(substituteVars(`{{ read_file("/nonexistent/cydo-test.md") }}`, null));
+	assertThrown(substituteVars(`{{ read_file(path) }}`, ["path": buildPath(scratch.path, "missing.md")]));
 }
 
 struct TaskTemplateSource
@@ -2502,7 +2517,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto tmp = "/tmp/cydo-test-loadprojectmemory";
+	auto scratch = TestDir("tt");
+	auto tmp = buildPath(scratch.path, "cydo-test-loadprojectmemory");
 	scope (exit) { if (exists(tmp)) rmdirRecurse(tmp); }
 	mkdirRecurse(tmp);
 
@@ -2580,7 +2596,8 @@ unittest // 1. loadTaskTypes injects defaultAgentExpr when no agent: field is pr
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto tmp = "/tmp/cydo-test-agent-default-inject";
+	auto scratch = TestDir("tt");
+	auto tmp = buildPath(scratch.path, "cydo-test-agent-default-inject");
 	scope (exit) { if (exists(tmp)) rmdirRecurse(tmp); }
 	mkdirRecurse(tmp);
 
@@ -3164,7 +3181,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto tmp = "/tmp/cydo-test-loadsystemprompt-master";
+	auto scratch = TestDir("tt");
+	auto tmp = buildPath(scratch.path, "cydo-test-loadsystemprompt-master");
 	scope (exit) { if (exists(tmp)) rmdirRecurse(tmp); }
 	mkdirRecurse(buildPath(tmp, "system_prompts"));
 
@@ -3199,7 +3217,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 
-	auto tmp = "/tmp/cydo-test-loadsystemprompt-missing-master";
+	auto scratch = TestDir("tt");
+	auto tmp = buildPath(scratch.path, "cydo-test-loadsystemprompt-missing-master");
 	scope (exit) { if (exists(tmp)) rmdirRecurse(tmp); }
 	mkdirRecurse(buildPath(tmp, "system_prompts"));
 
@@ -3261,9 +3280,8 @@ unittest
 	import std.process : thisProcessID;
 	import std.conv : to;
 
-	auto root = buildPath(tempDir(), "cydo-task-override-templates-" ~ thisProcessID.to!string);
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("tr");
+	auto root = scratch.path;
 	write(buildPath(root, "prompt.md"), "task {{ description }}");
 	write(buildPath(root, "edge.md"), "edge {{ description }}");
 	write(buildPath(root, "role.md"), "base role");

@@ -204,7 +204,10 @@ unittest
 	auto taskTypes = [parentType, childType];
 
 	TaskData[int] tasks;
-	tasks[1] = TaskData(1, "local", "/tmp/cydo-task-startup-failure");
+	auto scratch = TestDir("be");
+	auto root = scratch.path;
+	auto project = buildPath(root, "project");
+	tasks[1] = TaskData(1, "local", project);
 	tasks[1].taskType = "parent";
 	tasks[1].agentName = "fake";
 	int nextTid = 2;
@@ -245,9 +248,9 @@ unittest
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
 		systemKeyword: () => "SYSTEM",
-		taskDir: (const TaskData* td) => buildPath("/tmp", "cydo-task-startup-failure", "tasks", td.tid.to!string),
-		outputPath: (const TaskData* td) => buildPath("/tmp", "cydo-task-startup-failure", "tasks", td.tid.to!string, "output.md"),
-		worktreePath: (const TaskData* td) => buildPath("/tmp", "cydo-task-startup-failure", "tasks", td.tid.to!string, "worktree"),
+		taskDir: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string),
+		outputPath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "output.md"),
+		worktreePath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "worktree"),
 		taskProducesCommitOutput: (string projectPath, string taskTypeName) => false,
 		setupWorktreeForEdge: (int childTid, int parentTid, WorktreeMode mode) {},
 		linkWorktreeFiles: (const TaskData* td) {},
@@ -304,10 +307,10 @@ unittest
 	assert(taskResult.status == "error");
 	assert(taskResult.summary == "simulated child session startup failure");
 	assert(taskResult.error == "simulated child session startup failure");
-	assert(tasks[2].projectPath == "/tmp/cydo-task-startup-failure");
+	assert(tasks[2].projectPath == project);
 	tasks[1].pendingContinuation = new PendingContinuation(PendingContinuation.Kind.handoff, "continue", "follow-up");
 	backend.spawnContinuation(1);
-	assert(tasks[3].projectPath == "/tmp/cydo-task-startup-failure");
+	assert(tasks[3].projectPath == project);
 }
 
 final class WorkflowToolsBackend : ToolsBackend
@@ -2838,9 +2841,8 @@ import std.typecons : Nullable;
 	parentType.continuations["continue"] = continuation;
 	auto taskTypes = [parentType, childType];
 
-	auto taskRoot = buildPath(tempDir(), "cydo-task-start-head-capture");
-	if (exists(taskRoot))
-		rmdirRecurse(taskRoot);
+	auto scratch = TestDir("be");
+	auto taskRoot = buildPath(scratch.path, "cydo-task-start-head-capture");
 	mkdirRecurse(taskRoot);
 	scope(exit) rmdirRecurse(taskRoot);
 
@@ -3118,6 +3120,7 @@ version (unittest)
 
 	final class BatchInvariantFixture
 	{
+		string projectPath;
 		TaskData[int] tasks;
 		Persistence persistence;
 		TaskTypeDef[] taskTypes;
@@ -3154,8 +3157,9 @@ version (unittest)
 		string reloadReason;
 		string reloadExcludedUserUuid;
 
-		this()
+		this(string root)
 		{
+			projectPath = root ~ "/project";
 			persistence = Persistence(":memory:", Durability.fast);
 			TaskTypeDef parentType;
 			parentType.name = "parent";
@@ -3175,11 +3179,11 @@ version (unittest)
 			childType.agent = "fake";
 			taskTypes = [parentType, childType];
 
-			tasks[1] = TaskData(1, "local", "/tmp/cydo-batch-invariants");
+			tasks[1] = TaskData(1, "local", projectPath);
 			tasks[1].taskType = "parent";
 			tasks[1].agentName = "fake";
 			tasks[1].status = TaskStatus.active;
-			tasks[2] = TaskData(2, "local", "/tmp/cydo-batch-invariants");
+			tasks[2] = TaskData(2, "local", projectPath);
 			tasks[2].taskType = "child";
 			tasks[2].agentName = "fake";
 			tasks[2].parentTid = 1;
@@ -3429,10 +3433,11 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.offerUserEntryPoint(false);
 	auto backend = f.makeBackend();
-	auto project = canonicalProjectPath(tempDir());
+	auto project = canonicalProjectPath(batchScratch.path);
 	auto missing = buildPath(project, "cydo-create-task-nonexistent-project");
 	assert(!exists(missing));
 
@@ -3504,14 +3509,15 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.offerUserEntryPoint();
 	f.taskTypes[0].creatable_entry_points = [CreatableEntryPointDef("other")]
 		~ f.taskTypes[0].creatable_entry_points;
 	auto backend = f.makeBackend();
 	enum prompt = "\uFEFF  Review this  \u00A0";
 	enum title = "Review";
-	auto project = canonicalProjectPath(tempDir());
+	auto project = canonicalProjectPath(batchScratch.path);
 	auto readPromptFile = backend.host_.readPromptFile;
 	backend.host_.readPromptFile = (string path, string projectPath, string[string] vars) {
 		if (path == "prompts/created_by_task.md" && projectPath == project)
@@ -3536,7 +3542,7 @@ unittest
 	f.entryPointsByProject[project] = [UserEntryPointDef("review", "child", "Review")];
 	f.projectWorkspaces[project] = ["remote", "local"];
 	enum projectPrompt = prompt ~ "\n\nProject attribution for task 1.\n";
-	assertDraft(buildPath(tempDir(), "."), "local", project, projectPrompt);
+	assertDraft(buildPath(project, "."), "local", project, projectPrompt);
 	f.projectWorkspaces[project] = ["remote"];
 	assertDraft(project, "remote", project, projectPrompt);
 }
@@ -3549,7 +3555,8 @@ unittest
 
 	foreach (fail; [false, true])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.offerUserEntryPoint();
 		f.userTaskStartGate = new Promise!SubmissionOutcome;
 		auto tid = f.nextTid;
@@ -3582,7 +3589,8 @@ unittest
 // A broken attribution template is a tool error and creates no task.
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.offerUserEntryPoint();
 	auto backend = f.makeBackend();
 	backend.host_.readPromptFile = (string path, string projectPath, string[string] vars) {
@@ -3599,7 +3607,8 @@ unittest
 unittest // Failed destination rendering preserves type and overrides.
 {
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	assert(f.persistence.createTask() == 1);
 	f.persistence.setTaskType(1, "parent");
 	f.tasks[1].overrides.system_prompt_template = "{{ default }}";
@@ -3635,7 +3644,8 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 
 	foreach (field; ["system_prompt_template", "isolate_environment"])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.taskTypes[1].on_yield = ContinuationDef(task_type: "parent", keep_context: true);
 		assert(f.persistence.createTask() == 1);
 		assert(f.persistence.createTask() == 2);
@@ -3682,7 +3692,8 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].turns.observeTurn();
 	auto backend = f.makeBackend();
 	McpResult incoming;
@@ -3714,7 +3725,8 @@ unittest
 
 	foreach (failure; ["", "rejected", "thrown"])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.wakeGate = new Promise!void;
 		auto correctionGate = new Promise!void;
 		auto b = f.makeBackend();
@@ -3796,7 +3808,8 @@ version (unittest) private final class RestartRoutingTestRunner : TaskSessionRun
 @("refusing a first child prompt closes the idle failed session")
 unittest
 {
-	auto fixture = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto fixture = new BatchInvariantFixture(batchScratch.path);
 	auto backend = fixture.makeBackend();
 	auto runner = new RestartRoutingTestRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid in fixture.tasks,
@@ -3868,7 +3881,8 @@ unittest
 	foreach (wait; [ParentWait.beforeRegistration, ParentWait.waitingBatch,
 		ParentWait.activeBatch, ParentWait.activeAsk])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		auto first = b.handleCreateTask("1", new RecordingEnricher, 0, "first", "child", "first prompt").launch();
@@ -3896,7 +3910,8 @@ unittest
 	enum HandoffOutcome { started, startFailure }
 	foreach (outcome; [HandoffOutcome.started, HandoffOutcome.startFailure])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].taskType = "parent";
 		f.tasks[2].pendingContinuation = new PendingContinuation(
@@ -3950,7 +3965,8 @@ unittest
 
 	// A persisted preparation failure can be rebuilt without its paths.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].status = TaskStatus.failed;
 		f.tasks[2].resultText = "unresolvable launch path";
@@ -3976,7 +3992,8 @@ unittest
 
 	// Startup delivers incoming questions, recorded answers, then completed batches.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		foreach (tid; [3, 4])
 			f.tasks[tid] = TaskData(tid, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = f.tasks[4].status = TaskStatus.completed;
@@ -4010,7 +4027,8 @@ unittest
 
 	// A restored Handoff successor's result belongs to the batch owner.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[1].resultText = "existing failed result";
 		f.tasks[2].status = TaskStatus.completed;
@@ -4057,7 +4075,8 @@ unittest
 	// Startup discards outgoing questions and undelivered answers for terminal askers.
 	foreach (answered; [false, true])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = answered ? TaskStatus.completed : TaskStatus.failed;
 		auto qid = f.persistence.insertQuestion(1, 2, "question before asker ended");
 		if (answered)
@@ -4078,7 +4097,8 @@ unittest
 
 	// A live asker's question can still be presented to a terminal answerer.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].status = TaskStatus.completed;
 		auto qid = f.persistence.insertQuestion(1, 2, "question for terminal answerer");
@@ -4095,7 +4115,8 @@ unittest
 
 	// A completed batch can still deliver its result to a terminal parent.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.failed;
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].resultText = "late batch result";
@@ -4113,7 +4134,8 @@ unittest
 
 	// Late Answer still reports cancellation after startup.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.failed;
 		auto qid = f.persistence.insertQuestion(1, 2, "cancelled before restart");
 		f.persistence.cancelQuestion(qid);
@@ -4130,7 +4152,8 @@ unittest
 
 	// Startup retires persisted cancelled questions for terminal answerers.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.failed;
 		f.tasks[2].status = TaskStatus.completed;
 		auto qid = f.persistence.insertQuestion(1, 2, "cancelled before restart");
@@ -4149,7 +4172,8 @@ unittest
 
 	// Answer becomes available once startup re-presents the question.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		auto qid = f.persistence.insertQuestion(1, 2, "unanswered before restart");
 		auto b = f.makeBackend();
@@ -4178,7 +4202,8 @@ unittest
 		import cydo.domain.tasks.model : ProcessState;
 		import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
 
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		enum batchParent = 1, runningChild = 2, waitingAsker = 3,
 			lostNoticeAsker = 4, failedAnswerer = 5, completeBatchParent = 6, completedChild = 7,
 			cancelledAsker = 8;
@@ -4241,7 +4266,8 @@ unittest
 
 	// An implicit Ask announces its parent while the call is still pending.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		bool returned;
 		auto call = new RecordingEnricher;
@@ -4256,7 +4282,8 @@ unittest
 
 	// An implicit Ask from a top-level task is rejected without enrichment.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		McpResult result;
 		auto call = new RecordingEnricher;
@@ -4271,7 +4298,8 @@ unittest
 
 	// An Answer to an unknown question is rejected without enrichment.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		McpResult result;
 		auto call = new RecordingEnricher;
@@ -4287,7 +4315,8 @@ unittest
 	// Request releases the asker at Answer while the integrator's turn continues.
 	foreach (status; [TaskStatus.active, TaskStatus.waiting])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 		f.integratorTid = 2;
 		f.tasks[2].parentTid = 0;
@@ -4330,7 +4359,8 @@ unittest
 	// Unknown and unoffered targets are rejected before starting a singleton.
 	foreach (target; ["unknown", "reviewer"])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.singletons = [
 			SingletonDef("integrator", "child", "", "", SingletonAudience.all),
 			SingletonDef("reviewer", "child"),
@@ -4352,7 +4382,8 @@ unittest
 
 	// A Request keeps its own enrichment destination across singleton startup.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -4373,7 +4404,8 @@ unittest
 		import cydo.protocol : TranslatedEvent;
 		import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -4424,7 +4456,8 @@ unittest
 		const failureReason = caseName ~ " from prepared send";
 		const initialStatus = outcome == RecoveredSubmission.asynchronousRejection
 			? TaskStatus.active : TaskStatus.waiting;
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = initialStatus;
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].resultText = firstResult;
@@ -4519,7 +4552,8 @@ unittest
 
 	// New mail gets one attempt. A single send merges the refused batch with the new batch.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
@@ -4553,7 +4587,8 @@ unittest
 	// parking when an old event reappears through putBack without a push.
 	foreach (pushToWaiter; [true, false])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		auto batch = f.createHeldBatch(b, 1, [2]);
@@ -4593,7 +4628,8 @@ unittest
 
 	// Shutdown leaves a held live batch available for a later delivery attempt.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 
@@ -4625,7 +4661,8 @@ unittest
 
 	// Shutdown also preserves held results reconstructed at startup.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].resultText = "completed before shutdown";
@@ -4666,12 +4703,13 @@ unittest
 
 	// Shutdown after submission starts preserves the drained FIFO on rejection.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].turns.observeTurn();
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
-		f.tasks[4] = TaskData(4, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[4] = TaskData(4, "local", f.projectPath);
 		f.tasks[4].status = TaskStatus.active;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
@@ -4718,8 +4756,9 @@ unittest
 	// A partial mixed batch emits no hint. Reject the first delivery
 	// attempt and verify the retry emits exactly one hint per child.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -4746,7 +4785,8 @@ unittest
 	// The parent can become terminal between sending the failure result
 	// and running the deferred delivery callback.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult outcome;
@@ -4773,7 +4813,8 @@ unittest
 	// runner tries to record the same terminal child before delivery.
 	foreach (failed; [false, true])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		McpResult outcome;
 		b.registerBatchAndAwait("1", [LaunchedTask(2)]).then((McpResult r) {
@@ -4803,7 +4844,8 @@ unittest
 		import std.range : array;
 		import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost, finishFollowUpSession;
 
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto answer = outcome == FollowUpOutcome.answered;
 		auto onYield = outcome == FollowUpOutcome.failedOnYield;
 		auto failed = onYield || outcome == FollowUpOutcome.failed;
@@ -4921,7 +4963,8 @@ unittest
 
 	// A batch rebuilt from storage sends its hint when the pump delivers it.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].status = TaskStatus.completed;
 		f.persistence.addTaskDep(1, 2, 2, 0);
@@ -4943,8 +4986,9 @@ unittest
 
 	// A grandchild question reaches the grandparent's Task carrier.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].parentTid = 2;
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
@@ -4989,7 +5033,8 @@ unittest
 
 	// A presented question is cancelled when its asker ends.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		McpResult askResult, presented, late;
 		b.awaitEvent(2).then((McpResult r) { presented = r; }).ignoreResult();
@@ -5009,8 +5054,9 @@ unittest
 
 	// Held question and batch events remain FIFO across carrier calls.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5030,7 +5076,8 @@ unittest
 	// Answer acknowledges immediately without an obligation and carries while
 	// the answerer still owns a batch.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5047,8 +5094,9 @@ unittest
 		assert(delivered.text.jsonParse!AnswerResult.qid == qid);
 	}
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
@@ -5074,7 +5122,8 @@ unittest
 
 	// A busy answerer can answer only after the idle pump delivers the question.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5111,8 +5160,9 @@ unittest
 
 	// Idle pump sends held question and batch in one accepted message.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5136,8 +5186,9 @@ unittest
 	// A question from the parent counts once presented, while a held
 	// question does not become an idle reminder.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5158,7 +5209,8 @@ unittest
 	// The answerer's exit deletes a cancelled question without waking the
 	// asker that already terminated.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult presented;
@@ -5186,7 +5238,8 @@ unittest
 	// ends first, neither a successful nor a failed wake presents it.
 	foreach (rejectWake; [false, true])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].status = TaskStatus.completed;
 		f.wakeGate = new Promise!void;
 		auto b = f.makeBackend();
@@ -5209,7 +5262,8 @@ unittest
 	// A question cancelled after the wake but before send confirmation is
 	// discarded when delivery fails, without failing it back to its asker.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].status = TaskStatus.completed;
 		f.wakeGate = new Promise!void;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
@@ -5233,7 +5287,8 @@ unittest
 	{
 		import std.format : format;
 
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		McpResult presented;
 		McpResult[] failures;
@@ -5272,7 +5327,8 @@ unittest
 
 	// A failed wake still returns one error to a live asker.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].status = TaskStatus.completed;
 		f.wakeGate = new Promise!void;
 		auto b = f.makeBackend();
@@ -5290,10 +5346,11 @@ unittest
 	// A task that ends during startup releases its wake once and keeps its batch.
 	foreach (terminalStatus; [TaskStatus.failed, TaskStatus.completed])
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
-		f.tasks[4] = TaskData(4, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[4] = TaskData(4, "local", f.projectPath);
 		f.tasks[4].status = TaskStatus.active;
 		f.tasks[2].turns.observeTurn();
 		f.wakeGate = new Promise!void;
@@ -5345,10 +5402,11 @@ unittest
 
 	// A target ending during send fails the drained asks and puts back the batch once.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
-		f.tasks[4] = TaskData(4, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[4] = TaskData(4, "local", f.projectPath);
 		f.tasks[4].status = TaskStatus.active;
 		f.tasks[2].status = TaskStatus.completed;
 		f.tasks[2].turns.observeTurn();
@@ -5395,10 +5453,11 @@ unittest
 
 	// Terminal answerer fails both presented and still-held questions.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		foreach (tid; [3, 4])
 		{
-			f.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-batch-invariants");
+			f.tasks[tid] = TaskData(tid, "local", f.projectPath);
 			f.tasks[tid].status = TaskStatus.active;
 			f.tasks[tid].turns.observeTurn();
 		}
@@ -5423,9 +5482,10 @@ unittest
 
 	// A rejected MCP result remains first when a later question arrives.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
 
@@ -5449,9 +5509,10 @@ unittest
 
 	// A transport failure must not requeue an already confirmed question.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "already presented", 2).ignoreResult();
@@ -5473,8 +5534,9 @@ unittest
 
 	// A rejected prepared delivery must not replay an accepted question.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "accepted question", 2).ignoreResult();
@@ -5498,7 +5560,8 @@ unittest
 
 	// An unconfirmed batch is put back after MCP transport failure.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 
@@ -5521,9 +5584,10 @@ unittest
 
 	// Each in-flight carrier settles only the batch it returned.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
 
@@ -5557,7 +5621,8 @@ unittest
 
 	// An error notice survives a rejected carrier result.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult first, retry;
@@ -5586,7 +5651,8 @@ unittest
 
 	// A rejected carrier does not requeue a question cancelled in flight.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "question", 2).ignoreResult();
@@ -5605,7 +5671,8 @@ unittest
 
 	// An answer held by a failing carrier is obsolete after its asker ends.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		b.questions_[1] = QuestionRecord(1, 1, 2, "asked", "answered", QuestionState.answered);
@@ -5624,7 +5691,8 @@ unittest
 
 	// An existing waiter receives an older event directly on put-back.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		f.shuttingDown = true;
 		b.questions_[1] = QuestionRecord(1, 1, 2, "older", null, QuestionState.failed);
@@ -5644,7 +5712,8 @@ unittest
 
 	// A carrier result can be settled only once.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		b.handleAsk("1", new RecordingEnricher, "question", 2).ignoreResult();
@@ -5660,7 +5729,8 @@ unittest
 
 	// An exception during settlement still consumes the attempt.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 
@@ -5681,8 +5751,9 @@ unittest
 	// A terminal target that cannot be re-woken fails the question back to
 	// its asker while retaining other mailbox work.
 	{
-		auto f = new BatchInvariantFixture;
-		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		f.tasks[3] = TaskData(3, "local", f.projectPath);
 		f.tasks[3].status = TaskStatus.active;
 		f.tasks[3].turns.observeTurn();
 		f.tasks[1].status = TaskStatus.completed;
@@ -5737,7 +5808,8 @@ unittest
 
 	void liveAnswer()
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		addThirdTask(f);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5756,7 +5828,8 @@ unittest
 	// T2: The Answer after a restart wake likewise has nothing left to wait for.
 	void restoredAnswer()
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		addThirdTask(f);
 		f.tasks[3].status = TaskStatus.failed;
 		f.tasks[3].turns.closeTurnForTest();
@@ -5776,7 +5849,8 @@ unittest
 
 	void rejectedFailure(bool revive)
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult failure;
@@ -5802,7 +5876,8 @@ unittest
 
 	void heldFailure()
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		addThirdTask(f);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5830,7 +5905,8 @@ unittest
 
 	void rejectedReminder(bool answered)
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -5870,7 +5946,8 @@ unittest
 	void acceptedPump()
 	{
 		import std.exception : collectException;
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 
 		auto handle = f.createHeldBatch(b, 1, [2]);
@@ -5957,6 +6034,7 @@ version (unittest) private class CreateWorktreeTestFixture
 	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
+	private TestDir scratch;
 	string root;
 	string worktree;
 	TaskData task;
@@ -5968,7 +6046,8 @@ version (unittest) private class CreateWorktreeTestFixture
 
 	this(scope ref const(ScopedEnv) gitEnv, string name)
 	{
-		root = buildPath(tempDir(), "cydo-create-worktree-" ~ name);
+		scratch = TestDir("wt");
+		root = scratch.path;
 		auto repo = buildPath(root, "repo");
 		mkdirRecurse(repo);
 		initTestRepo(gitEnv, repo);
@@ -6015,7 +6094,7 @@ version (unittest) private class CreateWorktreeTestFixture
 
 	void cleanup()
 	{
-		rmdirRecurse(root);
+		destroy(scratch);
 	}
 
 	private TaskData* getTask(int tid)
@@ -6104,7 +6183,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath(tempDir(), "cydo-task-worktree-failure");
+	auto scratch = TestDir("be");
+	auto root = buildPath(scratch.path, "cydo-task-worktree-failure");
 	assert(!exists(root));
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
@@ -6115,7 +6195,8 @@ unittest
 	string taskDir(const TaskData* td) { return buildPath(root, td.tid.to!string); }
 	string worktreePath(const TaskData* td) { return buildPath(root, td.worktreeTid.to!string, "worktree"); }
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].projectPath = repo;
 	f.tasks[1].turns.observeTurn();
 	f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
@@ -6183,7 +6264,8 @@ unittest
 	enum Failure { none, prompt, outputPath, submission, commit, persist }
 	foreach (failure; [Failure.none, Failure.prompt, Failure.outputPath, Failure.submission, Failure.commit, Failure.persist])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
@@ -6298,7 +6380,8 @@ unittest
 
 	// The launch phase leaves no dependency until registry creation succeeds.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		auto first = b.handleCreateTask("1", new RecordingEnricher, 0, "first", "child", "first prompt").launch();
 		auto second = b.handleCreateTask("1", new RecordingEnricher, 1, "second", "child", "second prompt").launch();
@@ -6323,7 +6406,8 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto b = f.makeBackend();
 	auto firstCall = new RecordingEnricher;
 	auto secondCall = new RecordingEnricher;
@@ -6349,7 +6433,8 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[2].turns.observeTurn();
 	auto b = f.makeBackend();
 	McpResult[] carrier, asker;
@@ -6381,7 +6466,8 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].turns.observeTurn();
 	f.tasks[2].turns.observeTurn();
 	auto b = f.makeBackend();
@@ -6414,7 +6500,8 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].turns.observeTurn();
 	auto b = f.makeBackend();
 
@@ -6454,7 +6541,8 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[2].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 	f.tasks[3].status = TaskStatus.active;
@@ -6487,7 +6575,8 @@ unittest
 	// Exercise the child directly and through its enclosing subtree.
 	foreach (requestedTid; [2, 1])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].parentTid = 1;
@@ -6587,7 +6676,8 @@ unittest
 
 	// An earlier parent-to-child question does not prevent a second Ask.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		QuestionResult[] presented;
@@ -6609,7 +6699,8 @@ unittest
 	// The refusal names the target child's question, even if the parent
 	// received another task's question first.
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
@@ -7287,6 +7378,7 @@ private final class UnsandboxedCommandTest
 	import std.uuid : randomUUID;
 
 	PermissionQueueTest queue;
+	private TestDir scratch;
 	string cwd;
 	McpResult[string] results;
 	enum description = "Check the host execution context outside the task sandbox";
@@ -7295,13 +7387,13 @@ private final class UnsandboxedCommandTest
 	{
 		queue = new PermissionQueueTest(promptTimeout, false);
 		queue.task.unsandboxedCommandExecution = UnsandboxedCommandExecution.ask;
-		cwd = buildPath(tempDir(), "cydo-unsandboxed-" ~ randomUUID().toString());
-		mkdir(cwd);
+		scratch = TestDir("cmd");
+		cwd = scratch.path;
 	}
 
 	void cleanup()
 	{
-		rmdirRecurse(cwd);
+		destroy(scratch);
 	}
 
 	void call(string id, string command = "printf ran > marker", int timeout = 5,
@@ -7839,7 +7931,8 @@ unittest
 {
 	import std.exception : collectException;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto backend = f.makeBackend();
 	f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
 	auto failure = new Exception("second dependency insert failed");
@@ -7866,8 +7959,9 @@ unittest
 	import std.process : thisProcessID;
 	import std.conv : to;
 
-	auto f = new BatchInvariantFixture;
-	auto workDir = buildPath(tempDir(), "cydo-bash-missing-" ~ thisProcessID.to!string);
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
+	auto workDir = buildPath(batchScratch.path, "missing");
 	assert(!exists(workDir));
 	f.tasks[1].launch.workDir = workDir;
 
@@ -7883,7 +7977,8 @@ unittest
 {
 	import cydo.domain.task_types.definition : SingletonAudience;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 	auto backend = f.makeBackend();
 	auto failure = new Exception("singleton request template failed");
@@ -7905,7 +8000,8 @@ unittest
 {
 	import std.exception : collectException;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].status = TaskStatus.pending;
 	f.tasks[2].turns.observeTurn();
 	auto backend = f.makeBackend();
@@ -7931,7 +8027,8 @@ unittest
 	import cydo.mcp.binding : mcpToolDispatcher;
 	import cydo.mcp.tools : CydoTools, CydoToolsImpl;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].status = TaskStatus.completed;
 	f.tasks[2].turns.observeTurn();
 	auto b = f.makeBackend();
@@ -7949,7 +8046,8 @@ unittest
 @("Task validates every description before creating children")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
 	auto b = f.makeBackend();
 	McpResult[] results;
@@ -7971,7 +8069,8 @@ unittest
 	enum Failure { nativeRefusal, publication, render, sendException }
 	foreach (failure; [Failure.nativeRefusal, Failure.publication, Failure.render, Failure.sendException])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 		f.tasks[3].status = TaskStatus.active;
@@ -8036,7 +8135,8 @@ unittest
 	enum Failure { publication, persist, render }
 	foreach (failure; [Failure.publication, Failure.persist, Failure.render])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult[] results;
@@ -8093,7 +8193,8 @@ unittest
 	enum Failure { nativeRefusal, send, publication, recovery }
 	foreach (failure; [Failure.nativeRefusal, Failure.send, Failure.publication, Failure.recovery])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto error = new Exception("injected nudge failure");
 		auto recoveryError = new Exception("could not publish recovery diagnostic");
 		auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
@@ -8145,7 +8246,8 @@ unittest
 {
 	foreach (taskCarrier; [false, true])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		if (taskCarrier)
 			f.tasks[1].turns.observeTurn();
 		f.tasks[2].turns.observeTurn();
@@ -8184,7 +8286,8 @@ unittest
 @("Answer returns delivered while another question is in flight")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[1].turns.observeTurn();
 	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 	f.tasks[3].status = TaskStatus.active;
@@ -8213,7 +8316,8 @@ unittest
 @("Rebuilt questions become presented only when replay is confirmed")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[2].status = TaskStatus.waiting;
 	f.preparedSendGate = new Promise!SubmissionOutcome;
 	auto qid = f.persistence.insertQuestion(2, 1, "restored question");
@@ -8245,7 +8349,8 @@ version (unittest) private int presentReminderTestQuestion(WorkflowToolsBackend 
 @("A later question gets its own reminder while the first remains open")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
 	f.tasks[3].taskType = "child";
 	f.tasks[3].parentTid = 1;
@@ -8277,7 +8382,8 @@ unittest
 @("Restart replay presents an open question without rearming its reminder")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto beforeRestart = f.makeBackend();
 	auto qid = presentReminderTestQuestion(beforeRestart, "2", "question before restart");
 	auto claimed = beforeRestart.sendPendingChildAnswerReminder(1, null);
@@ -8302,7 +8408,8 @@ unittest
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
 	import cydo.agent.session_output : releaseTestTurnResult;
 	import cydo.protocol : TranslatedEvent;
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto b = f.makeBackend();
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(1, replyThenExit);
@@ -8385,10 +8492,10 @@ unittest
 	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
-	auto root = buildPath(tempDir(), "cydo-switchmode-preparation");
+	auto scratch = TestDir("wb");
+	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, ".cydo"));
 	mkdirRecurse(buildPath(root, "prompts"));
-	scope (exit) rmdirRecurse(root);
 	write(buildPath(root, ".cydo", "memory"), "blocks the memory directory");
 	write(buildPath(root, "prompts", "continuation.md"), "Continue: {{result_text}}");
 	write(buildPath(root, "prompts", "aborted_tool_call_accepted.md"),
@@ -8397,7 +8504,8 @@ unittest
 	enum Failure { prompt, memory, correction }
 	foreach (failure; [Failure.prompt, Failure.memory, Failure.correction])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].projectPath = root;
 		auto b = restoreContinuationBatch(f, PendingContinuation(
 			PendingContinuation.Kind.switchMode, "keep", null, "SwitchMode accepted"));
@@ -8430,7 +8538,8 @@ unittest
 @("SwitchMode native rejection fails the task after changing type")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto b = restoreContinuationBatch(f, PendingContinuation(
 		PendingContinuation.Kind.switchMode, "keep"));
 	f.sendFailure = "native SwitchMode refusal";
@@ -8449,10 +8558,10 @@ unittest
 	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 
-	auto root = buildPath(tempDir(), "cydo-handoff-preparation");
+	auto scratch = TestDir("wb");
+	auto root = scratch.path;
 	auto repo = buildPath(root, "repo");
 	mkdirRecurse(repo);
-	scope (exit) rmdirRecurse(root);
 	auto gitEnv = testGitEnvironment();
 	initTestRepo(gitEnv, repo);
 	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "init"]);
@@ -8460,7 +8569,8 @@ unittest
 	enum Failure { systemPrompt, worktree, ownership }
 	foreach (failure; [Failure.systemPrompt, Failure.worktree, Failure.ownership])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[2].projectPath = repo;
 		auto b = restoreContinuationBatch(f, PendingContinuation(
 			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
@@ -8526,7 +8636,8 @@ unittest
 		"missing-successor-type", "missing-agent"];
 	foreach (i, error; missing)
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = restoreContinuationBatch(f, PendingContinuation(
 			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
 		switch (i)
@@ -8552,7 +8663,8 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost, finishFollowUpSession;
 	import cydo.workflow.sessions.yield_gates : YieldGateFinding;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	foreach (tid; 1 .. (replaceSibling ? 6 : 5))
 		assert(f.persistence.createTask("local", f.tasks[1].projectPath) == tid);
 	foreach (tid; 3 .. (replaceSibling ? 6 : 5))
@@ -8692,9 +8804,8 @@ unittest // A keep-context switch persists carried overrides and explains any re
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-mode-carry-" ~ randomUUID().toString());
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("wb");
+	auto root = scratch.path;
 	write(buildPath(root, "prompt.md"), "Destination default");
 	import cydo.runtime.launch.sandbox : cleanup;
 	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, withGitMetadataLaunchFixture,
@@ -8709,7 +8820,8 @@ unittest // A keep-context switch persists carried overrides and explains any re
 
 	foreach (scenario; ["drops", "no drops", "self edge", "started with gate off"])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		const dropOverrides = scenario == "drops";
 		const selfEdge = scenario == "self edge";
 		if (selfEdge)
@@ -8851,7 +8963,8 @@ unittest
 
 	foreach (kind; ["wake", "same session", "replacement", "failure"])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto task = &f.tasks[1];
 		task.status = TaskStatus.active;
 		auto backend = f.makeBackend();
@@ -8951,7 +9064,8 @@ unittest
 @("Mailbox pump waits for Dead before claiming an event and wakes once")
 unittest
 {
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto task = &f.tasks[1];
 	auto exit = new Promise!ProcessState;
 	task.processQueue = new TaskProcessQueue(state => exit, ProcessState.Alive);
@@ -8977,7 +9091,8 @@ unittest
 {
 	foreach (viaMcp; [false, true])
 	{
-		auto f = new BatchInvariantFixture;
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
 		if (viaMcp)
 			f.tasks[2].turns.observeTurn();
 		f.preparedSendGate = new Promise!SubmissionOutcome;
@@ -9014,7 +9129,8 @@ unittest
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto task = &f.tasks[2];
 	task.status = TaskStatus.active;
 	f.tasks[3] = TaskData(3, "local", task.projectPath);
@@ -9065,7 +9181,8 @@ unittest
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
 
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	f.preparedSendGate = new Promise!SubmissionOutcome;
 	auto b = f.makeBackend();
 	void delegate(int) replyThenExit;
@@ -9089,7 +9206,8 @@ unittest
 version (unittest) private void testMailboxInputClosed(bool queued, bool batch, bool closeAfterOffer = false)
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	foreach (tid; [1, 2, 3])
 	{
 		if (tid == 3)
@@ -9182,7 +9300,8 @@ unittest { testMailboxInputClosed(true, false); }
 unittest
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto b = f.makeBackend();
 	void delegate(int) oldExit, newExit;
 	auto old = makeCodexSubmissionSessionForTest(2, oldExit);
@@ -9219,7 +9338,8 @@ unittest { testMailboxInputClosed(false, true, true); }
 unittest
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
-	auto f = new BatchInvariantFixture;
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto b = f.makeBackend();
 	void delegate(int) oldExit, newExit;
 	auto old = makeCodexSubmissionSessionForTest(2, oldExit);

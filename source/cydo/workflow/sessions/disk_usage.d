@@ -1,6 +1,6 @@
 module cydo.workflow.sessions.disk_usage;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, testGitEnvironment, TestDir;
 
 import ae.utils.promise : Promise;
 import ae.utils.promise.concurrency : threadAsync;
@@ -75,7 +75,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath(tempDir(), "cydo-disk-worker-" ~ randomUUID().toString());
+	auto scratch = TestDir("du");
+	auto root = buildPath(scratch.path, "cydo-disk-worker");
 	auto task = buildPath(root, "task");
 	auto repo = buildPath(root, "repo");
 	auto sharedRoot = buildPath(root, "shared");

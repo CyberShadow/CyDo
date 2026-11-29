@@ -1,6 +1,8 @@
 module cydo.workflow.history.pipeline;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import std.path : buildPath;
+
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind, startsWith;
 import std.file : append, exists, mkdirRecurse, read;
@@ -1385,9 +1387,8 @@ unittest
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto dir = buildPath("/tmp", "cydo-history-tool-result-after-dequeue");
-	if (exists(dir))
-		rmdirRecurse(dir);
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-tool-result-after-dequeue");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -1499,9 +1500,8 @@ unittest
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto dir = buildPath("/tmp", "cydo-history-steering-source-line");
-	if (exists(dir))
-		rmdirRecurse(dir);
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-steering-source-line");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -1954,9 +1954,8 @@ unittest
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto dir = buildPath("/tmp", "cydo-history-enqueue-primary");
-	if (exists(dir))
-		rmdirRecurse(dir);
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-enqueue-primary");
 	mkdirRecurse(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -2146,7 +2145,8 @@ unittest
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_store : truncateJsonl;
 
-	auto dir = buildPath(tempDir(), "cydo-queue-cut-replay-" ~ randomUUID().toString());
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-queue-cut-replay");
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
 	auto path = buildPath(dir, "S.jsonl");
@@ -2729,7 +2729,8 @@ unittest
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
 	auto f = new DriverHistoryPipelineFixture;
-	auto path = buildPath(tempDir(), "cydo-enrichment-" ~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "cydo-enrichment.jsonl");
 	enum line = `{"type":"assistant","uuid":"record","message":{"id":"message","content":[{"type":"tool_use","id":"x","name":"Bash","input":{"type":"session/status"}}]}}` ~ "\n";
 	write(path, line);
 	scope (exit) remove(path);
@@ -3074,7 +3075,8 @@ unittest
 	enum sessionId = "0ff13be1-89bf-4350-91df-7b3539acf68b";
 	enum canonicalUuid = "00000000-0000-4000-8000-000000000002";
 	enum memberUuid = "00000000-0000-4000-8000-000000000001";
-	auto dir = buildPath(tempDir(), "cydo-history-merge-" ~ randomUUID().toString());
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-merge");
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -3201,7 +3203,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "steering-edit";
-	auto dir = buildPath(tempDir(), "cydo-history-steering-edit-" ~ randomUUID().toString());
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-steering-edit");
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -3250,9 +3253,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "markerless-sibling-branches";
-	auto dir = buildPath(tempDir(), "cydo-history-markerless-sibling-branches-" ~ randomUUID().toString());
-	mkdir(dir);
-	scope(exit) rmdirRecurse(dir);
+	auto scratch = TestDir("hp");
+	auto dir = scratch.path;
 
 	auto path = buildPath(dir, sessionId ~ ".jsonl");
 	write(path, q"JSONL
@@ -3348,7 +3350,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "straddles-watermark";
-	enum path = "/tmp/cydo-history-straddles-watermark.jsonl";
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	enum first = `{"type":"user","uuid":"P1","message":{"content":"first prompt"}}` ~ "\n"
 		~ `{"type":"assistant","uuid":"A1","parentUuid":"P1","message":{"id":"M","content":[{"type":"text","text":"first"}]}}` ~ "\n";
 	enum sibling = `{"type":"user","uuid":"P2","message":{"content":"sibling prompt"}}`;
@@ -3442,7 +3445,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "meta-delivery";
-	auto dir = buildPath(tempDir(), "cydo-history-meta-delivery-" ~ randomUUID().toString());
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-meta-delivery");
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -3530,7 +3534,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "queued-delivery";
-	auto dir = buildPath(tempDir(), "cydo-history-queued-delivery-" ~ randomUUID().toString());
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-queued-delivery");
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -3894,7 +3899,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "ordinary-replay";
-	auto dir = buildPath(tempDir(), "cydo-history-ordinary-replay-" ~ randomUUID().toString());
+	auto scratch = TestDir("hp");
+	auto dir = buildPath(scratch.path, "cydo-history-ordinary-replay");
 	mkdir(dir);
 	scope(exit) rmdirRecurse(dir);
 
@@ -3994,7 +4000,8 @@ unittest
 	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind, mirrorCombined, manualCompaction;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto path = buildPath(tempDir(), "cydo-claude-replay-" ~ randomUUID().toString() ~ ".jsonl");
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
 	auto agent = new ClaudeCodeAgent;
 	auto profile = NativeHistoryProfile(agent.driver, tempDir());
@@ -4541,9 +4548,8 @@ unittest
 
 	enum tid = 1;
 	enum sessionId = "unrecorded-rewind-leaf";
-	auto dir = buildPath(tempDir(), "cydo-history-unrecorded-rewind-leaf-" ~ randomUUID().toString());
-	mkdir(dir);
-	scope(exit) rmdirRecurse(dir);
+	auto scratch = TestDir("hp");
+	auto dir = scratch.path;
 
 	auto path = buildPath(dir, sessionId ~ ".jsonl");
 	write(path, `{"type":"user","uuid":"prompt","message":{"content":"hello"}}` ~ "\n"

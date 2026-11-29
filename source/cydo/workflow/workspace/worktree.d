@@ -1,6 +1,6 @@
 module cydo.workflow.workspace.worktree;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, testGitEnvironment, checkedTestGit, ScopedEnv;
+version (unittest) import cydo.foundation.testing : initTestRepo, testGitEnvironment, checkedTestGit, ScopedEnv, TestDir;
 
 import std.algorithm : filter;
 import std.array : array, join;
@@ -53,9 +53,8 @@ unittest
     import std.exception : assertThrown;
     import std.file : mkdirRecurse, readLink, readText, rmdirRecurse, tempDir, write;
 
-    auto root = buildPath(tempDir, "cydo-test-link-checkout-files");
-    if (exists(root))
-        rmdirRecurse(root);
+    auto scratch = TestDir("wt");
+    auto root = buildPath(scratch.path, "cydo-test-link-checkout-files");
     scope(exit) rmdirRecurse(root);
     auto checkout = buildPath(root, "checkout");
     auto worktree = buildPath(root, "worktree");
@@ -119,9 +118,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto dir = buildPath(tempDir(), "cydo-archive-ref-state-unittest");
-    if (exists(dir))
-        rmdirRecurse(dir);
+    auto scratch = TestDir("wt");
+    auto dir = buildPath(scratch.path, "cydo-archive-ref-state-unittest");
     mkdirRecurse(dir);
     scope(exit) rmdirRecurse(dir);
 
@@ -603,15 +601,12 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
 version(unittest)
 {
     /// Set up a fresh temp git repo with an initial commit.
-    string setupTestRepo(scope ref const(ScopedEnv) gitEnv, string name)
+    string setupTestRepo(scope ref const(ScopedEnv) gitEnv, string repoDir)
     {
         import std.file : exists, mkdirRecurse, rmdirRecurse, write;
         import std.path : buildPath;
         import std.process : execute;
 
-        auto repoDir = buildPath("/tmp", name);
-        if (exists(repoDir))
-            rmdirRecurse(repoDir);
         mkdirRecurse(repoDir);
         initTestRepo(gitEnv, repoDir);
 
@@ -638,7 +633,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
 
@@ -661,7 +657,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-relative-paths");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto taskDir = buildPath(repoDir, "tasks", "110");
     mkdirRecurse(taskDir);
@@ -689,7 +686,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-relative-destination");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto previousDir = getcwd();
     chdir(repoDir);
@@ -717,7 +715,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-revision");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto olderHead = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]);
@@ -737,7 +736,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-branch-collision");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto sha = testGit(repoDir, "rev-parse", "HEAD");
@@ -767,7 +767,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-fork-base");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto parent = buildPath(repoDir, "parent");
     auto child = buildPath(repoDir, "child");
@@ -788,7 +789,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-duplicate-id");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto first = buildPath(repoDir, "other", "cydo-workspace-103");
     auto second = buildPath(repoDir, "second");
@@ -820,7 +822,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-move-failure");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
@@ -857,9 +860,11 @@ unittest
     auto gitEnv = testGitEnvironment();
 
     auto protocolEnv = ScopedEnv(["GIT_ALLOW_PROTOCOL": "file"]);
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-submodule-hook");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
-    auto subRepo = setupTestRepo(gitEnv, "cydo-wt-test-add-submodule-source");
+    auto subRepoScratch = TestDir("wt");
+    auto subRepo = setupTestRepo(gitEnv, buildPath(subRepoScratch.path, "repo"));
     scope(exit) rmdirRecurse(subRepo);
     auto wtDir = buildPath(repoDir, "wt");
 
@@ -894,7 +899,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-hook-failure");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto hooksDir = buildPath(repoDir, ".git", "hooks");
@@ -933,7 +939,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-existing-destination");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     mkdir(wtDir);
@@ -961,7 +968,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-existing-temporary-path");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto temporaryPath = buildPath(repoDir, "cydo-workspace-111");
@@ -989,7 +997,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-add-after-prune");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto gitFilePath = buildPath(wtDir, ".git");
@@ -1012,9 +1021,10 @@ unittest
     import std.exception : assertThrown;
 
     auto gitEnv = testGitEnvironment();
+    auto scratch = TestDir("wt");
     assertThrown!Exception(archiveWorktree(
-        "/tmp/cydo-archive-missing-worktree",
-        "/tmp/cydo-archive-missing-repo",
+        buildPath(scratch.path, "worktree"),
+        buildPath(scratch.path, "repo"),
         9001,
     ));
 }
@@ -1024,10 +1034,11 @@ unittest
     import std.exception : assertThrown;
 
     auto gitEnv = testGitEnvironment();
+    auto scratch = TestDir("wt");
     assertThrown!Exception(unarchiveWorktree(
-        "/tmp/cydo-unarchive-missing-repo",
+        buildPath(scratch.path, "repo"),
         9002,
-        "/tmp/cydo-unarchive-missing-worktree",
+        buildPath(scratch.path, "worktree"),
     ));
 }
 
@@ -1037,7 +1048,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-test-worktree-stale-ref-archive");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     auto wtDir = buildPath(repoDir, "wt");
     checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
     auto head = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]).strip();
@@ -1052,7 +1064,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-test-worktree-stale-ref-unarchive");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     auto wtDir = buildPath(repoDir, "wt");
     checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", wtDir]);
     auto head = checkedTestGit(["-C", repoDir, "rev-parse", "HEAD"]).strip();
@@ -1071,7 +1084,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-full");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1144,7 +1158,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-clean");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     // Get current HEAD
@@ -1183,7 +1198,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-staged");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1216,7 +1232,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-modified");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1249,7 +1266,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-untracked");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1283,7 +1301,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-arch-idem");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1310,7 +1329,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-idem");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1335,7 +1355,8 @@ unittest
     import std.path : buildPath;
     import std.process : execute;
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-ref");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
 
     auto wtDir = buildPath(repoDir, "wt");
@@ -1362,7 +1383,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto restored = buildPath(repoDir, "restored");
@@ -1399,7 +1421,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-ahead");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 121, wtDir);
@@ -1432,7 +1455,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-behind");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 122, wtDir);
@@ -1457,7 +1481,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-unarchive-branch-collision");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1487,7 +1512,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-rollback");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 124, wtDir);
@@ -1520,7 +1546,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-rollback-new-branch");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1567,7 +1594,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-head-status");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 125, wtDir);
@@ -1597,7 +1625,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-orphan-head-status");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 130, wtDir);
@@ -1620,7 +1649,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-legacy-head-status");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1634,7 +1664,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-deleted-branch-head-status");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     addWorktree(repoDir, 128, wtDir);
@@ -1650,7 +1681,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-symbolic-branch");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     testGit(repoDir, "branch", "-M", "master");
     auto master = testGit(repoDir, "rev-parse", "refs/heads/master");
@@ -1677,7 +1709,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-new-branch");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     testGit(repoDir, "worktree", "add", "--detach", wtDir);
@@ -1707,7 +1740,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-archive-branch-in-other-worktree");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     auto wtDir = buildPath(repoDir, "wt");
     auto otherDir = buildPath(repoDir, "other wt");
@@ -1747,7 +1781,8 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    auto repoDir = setupTestRepo(gitEnv, "cydo-wt-test-invalid-head-status");
+    auto repoDirScratch = TestDir("wt");
+    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
     scope(exit) rmdirRecurse(repoDir);
     rmdirRecurse(buildPath(repoDir, ".git"));
 

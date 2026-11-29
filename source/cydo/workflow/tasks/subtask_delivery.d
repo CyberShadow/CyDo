@@ -1,6 +1,6 @@
 module cydo.workflow.tasks.subtask_delivery;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, TestDir;
 
 import std.array : join;
 import std.conv : to;
@@ -241,9 +241,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto repo = buildPath(tempDir(), "cydo-subtask-delivery-commit-range");
-	if (exists(repo))
-		rmdirRecurse(repo);
+	auto scratch = TestDir("sd");
+	auto repo = buildPath(scratch.path, "cydo-subtask-delivery-commit-range");
 	mkdirRecurse(repo);
 	scope(exit) rmdirRecurse(repo);
 
@@ -253,7 +252,7 @@ unittest
 	checkedTestGit(["-C", repo, "add", "work.txt"]);
 	checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
 	auto taskStartHead = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
-	auto dbPath = buildPath(tempDir(), "cydo-subtask-delivery-reload.sqlite");
+	auto dbPath = buildPath(scratch.path, "cydo-subtask-delivery-reload.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto persistence = Persistence(dbPath, Durability.fast);
@@ -312,9 +311,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto repo = buildPath(tempDir(), "cydo-subtask-delivery-report");
-	if (exists(repo))
-		rmdirRecurse(repo);
+	auto scratch = TestDir("sd");
+	auto repo = buildPath(scratch.path, "cydo-subtask-delivery-report");
 	mkdirRecurse(repo);
 	scope(exit) rmdirRecurse(repo);
 
@@ -349,9 +347,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto repo = buildPath(tempDir(), "cydo-legacy-subtask");
-	if (exists(repo))
-		rmdirRecurse(repo);
+	auto scratch = TestDir("sd");
+	auto repo = buildPath(scratch.path, "cydo-legacy-subtask");
 	mkdirRecurse(repo);
 	scope(exit) rmdirRecurse(repo);
 	initTestRepo(gitEnv, repo);

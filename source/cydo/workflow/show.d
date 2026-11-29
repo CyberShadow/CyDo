@@ -1,5 +1,7 @@
 module cydo.workflow.show;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import core.sys.posix.fcntl : open, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY;
 import core.sys.posix.sys.stat : fstat, S_ISDIR, S_ISREG, stat_t;
 import core.sys.posix.unistd : close, read;
@@ -337,7 +339,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto temp = buildPath(tempDir(), "cydo-show-" ~ randomUUID().toString());
+	auto scratch = TestDir("sh");
+	auto temp = buildPath(scratch.path, "cydo-show");
 	mkdir(temp);
 	scope (exit) rmdirRecurse(temp);
 	auto path = buildPath(temp, "file");
@@ -365,9 +368,8 @@ unittest // Directory listings sort directories first and preserve entry kinds.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto temp = buildPath(tempDir(), "cydo-list-" ~ randomUUID().toString());
-	mkdir(temp);
-	scope (exit) rmdirRecurse(temp);
+	auto scratch = TestDir("sh");
+	auto temp = scratch.path;
 	mkdir(buildPath(temp, "b"));
 	mkdir(buildPath(temp, "A"));
 	write(buildPath(temp, ".hidden"), "");
@@ -404,9 +406,8 @@ unittest // A symlink with an overlong target component is listed as broken.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto temp = buildPath(tempDir(), "cydo-list-long-target-" ~ randomUUID().toString());
-	mkdir(temp);
-	scope (exit) rmdirRecurse(temp);
+	auto scratch = TestDir("sh");
+	auto temp = scratch.path;
 	auto target = "x".replicate(900);
 	symlink(target, buildPath(temp, "link"));
 
@@ -427,9 +428,8 @@ unittest // A symlink into a directory without search permission is listed as br
 	if (geteuid() == 0)
 		return;
 
-	auto temp = buildPath(tempDir(), "cydo-list-locked-target-" ~ randomUUID().toString());
-	mkdir(temp);
-	scope (exit) rmdirRecurse(temp);
+	auto scratch = TestDir("sh");
+	auto temp = scratch.path;
 	auto locked = buildPath(temp, "locked");
 	mkdir(locked);
 	write(buildPath(locked, "child"), "");
@@ -476,9 +476,8 @@ unittest // A truncated listing reports the number of entries before truncation.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto temp = buildPath(tempDir(), "cydo-list-limit-" ~ randomUUID().toString());
-	mkdir(temp);
-	scope (exit) rmdirRecurse(temp);
+	auto scratch = TestDir("sh");
+	auto temp = scratch.path;
 	foreach_reverse (i; 0 .. 501)
 		write(buildPath(temp, format!"file-%03d"(i)), "");
 
@@ -495,9 +494,8 @@ unittest // Invalid filename bytes survive the JSON round trip as a lossy displa
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto temp = buildPath(tempDir(), "cydo-list-lossy-" ~ randomUUID().toString());
-	mkdir(temp);
-	scope (exit) rmdirRecurse(temp);
+	auto scratch = TestDir("sh");
+	auto temp = scratch.path;
 	write(buildPath(temp, "bad-\xFF.txt"), "");
 
 	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
@@ -538,9 +536,8 @@ unittest
 	import std.string : fromStringz;
 	import std.uuid : randomUUID;
 
-	auto temp = buildPath(tempDir(), "cydo-content-" ~ randomUUID().toString());
-	mkdir(temp);
-	scope (exit) rmdirRecurse(temp);
+	auto scratch = TestDir("sh");
+	auto temp = scratch.path;
 	auto root = buildPath(temp, "root");
 	auto sub = buildPath(root, "sub");
 	auto outside = buildPath(temp, "outside");

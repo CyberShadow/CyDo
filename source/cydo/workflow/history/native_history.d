@@ -469,7 +469,8 @@ unittest
 	import cydo.agent.drivers.codex : CodexAgent;
 	import cydo.runtime.config : AgentConfig, AgentDriver, PathMode, WorkspaceConfig;
 
-	auto root = buildPath("/tmp", "cydo-configured-native-history");
+	auto scratch = TestDir("nh");
+	auto root = buildPath(scratch.path, "cydo-configured-native-history");
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	if (exists(root))
@@ -566,7 +567,8 @@ unittest
 	import cydo.agent.drivers.codex : CodexAgent;
 	import cydo.runtime.config : AgentConfig, AgentDriver;
 
-	auto root = buildPath("/tmp", "cydo-native-history-rendered-config");
+	auto scratch = TestDir("nh");
+	auto root = buildPath(scratch.path, "cydo-native-history-rendered-config");
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	auto firstKey = "CYDO_NATIVE_HISTORY_RENDER_ONCE";
@@ -605,7 +607,8 @@ unittest
 	import cydo.runtime.config : AgentConfig, AgentDriver;
 	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
 
-	auto root = buildPath("/tmp", "cydo-replay-native-history-launch");
+	auto scratch = TestDir("nh");
+	auto root = buildPath(scratch.path, "cydo-replay-native-history-launch");
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	if (exists(root))
@@ -613,10 +616,9 @@ unittest
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
-	auto fakeBin = buildPath(root, "bin");
-	mkdirRecurse(fakeBin);
-	write(buildPath(fakeBin, "bwrap"), "");
-	auto env = ScopedEnv(["PATH": fakeBin ~ ":" ~ environment.get("PATH", "")]);
+	auto fakeBwrap = buildPath(root, "bwrap");
+	mkdirRecurse(root);
+	write(fakeBwrap, "");
 
 	void verifyCompletionCleanup(bool succeeds)
 	{
@@ -640,6 +642,7 @@ unittest
 		assert(resolved.profile.root == profileRoot);
 		assert(!exists(profileRoot));
 
+		resolved.sandbox.bwrapCandidates = [fakeBwrap];
 		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
 			resolved.profile, "", agent.executableName(resolved.sandbox.env));
 		assert(launch.nativeHistoryRule.driver == AgentDriver.codex);
@@ -707,7 +710,8 @@ unittest
 		bool hasMcpConfig;
 	}
 
-	auto root = buildPath("/tmp", "cydo-native-history-default-launch-goldens");
+	auto scratch = TestDir("nh");
+	auto root = buildPath(scratch.path, "cydo-native-history-default-launch-goldens");
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	if (exists(root))
@@ -957,7 +961,8 @@ version (linux) unittest // Only the selected workspace's limits wrap its agent 
 	import std.process : environment;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-workspace-scope-" ~ randomUUID().toString());
+	auto scratch = TestDir("nh");
+	auto root = buildPath(scratch.path, "cydo-workspace-scope");
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	mkdir(root);

@@ -1660,7 +1660,6 @@ unittest // Every prefix of real Git output classifies by the declared record bo
 	import std.path : buildPath;
 	import std.string : lastIndexOf;
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("edit", "before\n");
 	fixture.put("type", "regular\n");
 	fixture.put("bin", "before\0");
@@ -1855,9 +1854,7 @@ unittest // A failed Git command allows card fallback only at a record boundary.
 	import std.path : buildPath;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "same\n");
 	second.put("file", "same\n");
 	auto oid = first.commit("Same");
@@ -1897,17 +1894,15 @@ unittest // A cat-file result is provisional through the last card exchange.
 	import std.path : buildPath;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
-	foreach (fixture; [first, second])
+	foreach (fixture; [&first, &second])
 	{
 		fixture.put("x", "before\n");
 		fixture.put("y", "before\n");
 	}
 	auto parent = first.commit("Parent");
 	assert(second.commit("Parent") == parent);
-	foreach (fixture; [first, second])
+	foreach (fixture; [&first, &second])
 	{
 		fixture.put("x", "after\n");
 		fixture.put("y", "after\n");
@@ -1958,7 +1953,6 @@ unittest // Patch early stop applies only to a row rendered by git show.
 	import std.file : write;
 	import std.path : buildPath;
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("x", "before\n");
 	fixture.put("other", "before\n");
 	auto base = fixture.commit("Parent");
@@ -1989,7 +1983,6 @@ unittest // Large hint-driven lookups pump stdin alongside stdout.
 	import std.array : appender;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto oid = fixture.commit("Commit");
 	auto prefix = oid[0 .. 4];
@@ -2110,10 +2103,11 @@ unittest // The version floor accepts vendor suffixes and reports invalid versio
 
 version (unittest) package(cydo) struct GitViewTestRepo
 {
-	import std.file : exists, mkdir, rmdirRecurse, tempDir, write;
+	import cydo.foundation.testing : TestDir;
+	import std.file : exists, write;
 	import std.path : buildPath, dirName;
-	import std.uuid : randomUUID;
 
+	private TestDir scratch;
 	string gitPath;
 	string root;
 	string repo;
@@ -2124,16 +2118,10 @@ version (unittest) package(cydo) struct GitViewTestRepo
 		assert(isAbsolute(gitPath) && exists(gitPath),
 			"CYDO_TEST_GIT_BIN must name an existing absolute path. "
 			~ "Set CYDO_TEST_GIT_BIN to the absolute path of git before running dub test.");
-		root = buildPath(tempDir(), "cydo-git-view-" ~ randomUUID().toString());
-		mkdir(root);
-		scope (failure) rmdirRecurse(root);
+		scratch = TestDir("gv");
+		root = scratch.path;
 		repo = buildPath(root, "repo");
 		git("init", "--initial-branch=main", "--object-format=" ~ objectFormat);
-	}
-
-	void cleanup()
-	{
-		rmdirRecurse(root);
 	}
 
 	string git(string[] args...)
@@ -2197,7 +2185,6 @@ unittest // Required Git strings remain strings even when the source text is emp
 	import std.json : JSONType, parseJSON;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "line\n");
 	auto commit = fixture.commit("One line");
 	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
@@ -2234,7 +2221,6 @@ unittest // File and directory changes select the exact listed paths in either d
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto x = buildPath(fixture.repo, "x");
 	fixture.put("x", "original file\n");
 	fixture.commit("File");
@@ -2264,7 +2250,6 @@ unittest // Renames can cross a directory boundary without selecting a sibling.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("x", "same content\n");
 	fixture.commit("File");
 	rename(buildPath(fixture.repo, "x"), buildPath(fixture.root, "move"));
@@ -2288,7 +2273,6 @@ unittest // Filtering the patch cannot turn a listed addition or deletion into a
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto x = buildPath(fixture.repo, "x");
 	auto child = buildPath(x, "z");
 	fixture.put("x", "identical\n");
@@ -2324,7 +2308,6 @@ unittest // Both sections of a type change contribute to the file's patch.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("x", "file contents\n");
 	fixture.commit("File");
 	auto x = buildPath(fixture.repo, "x");
@@ -2338,7 +2321,6 @@ unittest // Both sections of a type change contribute to the file's patch.
 unittest // A file-to-gitlink type change includes the subproject commit.
 {
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("x", "file contents\n");
 	auto parent = fixture.commit("File");
 	fixture.git("update-index", "--cacheinfo", "160000," ~ parent ~ ",x");
@@ -2355,7 +2337,6 @@ unittest // Nested repositories and diff config cannot change the path basis or 
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto nested = buildPath(fixture.repo, "sub");
 	mkdir(nested);
 	foreach (name; ["a*", ":(glob)*", ":(name)", "x)y"])
@@ -2404,7 +2385,6 @@ unittest // Real commit listings and per-file patches include rename, binary and
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	enum context = "stable first line\nstable second line\nstable third line\n";
 	fixture.put("old", context ~ "before\n");
 	fixture.put("modify", "before\n");
@@ -2458,7 +2438,6 @@ unittest // Typed lookup failures keep the cat-file stream usable for the next o
 	import std.string : toUpper;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto first = fixture.commit("First");
 	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
@@ -2511,7 +2490,6 @@ unittest // Repository failures identify the repository and permit fallback.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto hash = fixture.commit("Root");
 	auto nonrepo = buildPath(fixture.root, "not-a-repo");
@@ -2534,9 +2512,7 @@ unittest // A card keeps walking after metadata and listing failures.
 	import std.path : buildPath;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "same\n");
 	second.put("file", "same\n");
 	auto oid = first.commit("Same");
@@ -2566,7 +2542,6 @@ unittest // SHA-256 repositories and full IDs have an explicit unsupported-forma
 	import std.exception : collectException;
 
 	auto fixture = GitViewTestRepo("sha256");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto hash = fixture.commit("SHA-256 root");
 	assert(hash.length == 64);
@@ -2589,7 +2564,6 @@ unittest // Replace refs and grafts change the displayed history.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("base", "base\n");
 	auto root = fixture.commit("Root");
 	fixture.git("checkout", "-b", "side");
@@ -2623,7 +2597,6 @@ unittest // A shallow boundary is displayed as a root.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "before\n");
 	auto parent = fixture.commit("Parent");
 	fixture.put("file", "after\n");
@@ -2640,7 +2613,6 @@ unittest // The listing reports the true total when it truncates the file array.
 	import std.format : format;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	foreach (i; 0 .. 1001)
 		fixture.put(format("file-%04d", i), "content\n");
 	auto view = fixture.view(fixture.commit("Many files"));
@@ -2651,7 +2623,6 @@ unittest // The listing reports the true total when it truncates the file array.
 unittest // Paths containing wildcard or pathspec syntax are literal.
 {
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("a*", "literal wildcard\n");
 	fixture.put("ab", "other file\n");
 	fixture.put(":(glob)*", "literal magic\n");
@@ -2670,7 +2641,6 @@ unittest // An empty textconv patch still requires the expected pair.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put(".gitattributes", "* diff=x\n");
 	auto body = "common line\n".replicate(40);
 	fixture.put("file", body);
@@ -2699,7 +2669,6 @@ unittest // The identity check rejects forged absences and invalid pairs.
 	import std.exception : collectException;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "before\n");
 	fixture.commit("Before");
 	fixture.put("file", "after\n");
@@ -2727,7 +2696,6 @@ unittest // An identical rename still checks the requested old path.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("old", "same\n");
 	fixture.commit("Before");
 	rename(buildPath(fixture.repo, "old"), buildPath(fixture.repo, "new"));
@@ -2747,7 +2715,6 @@ unittest // An isolated identical rename has no patch even with different textco
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put(".gitattributes", "old diff=old\nnew diff=new\n");
 	fixture.put("old", "same\n");
 	fixture.commit("Before");
@@ -2774,7 +2741,6 @@ unittest // Duplicate exact entries are malformed Git output.
 {
 	import std.exception : collectException;
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto blob = fixture.object("blob", "same\n");
 	auto entry = "100644 blob " ~ blob ~ "\tfile\n";
 	// mktree accepts duplicate filenames, letting ls-tree emit both entries.
@@ -2792,7 +2758,6 @@ unittest // A successful tree lookup and a failed lookup give distinct file answ
 {
 	import std.exception : collectException;
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("stable", "stable\n");
 	fixture.put("edited", "before\n");
 	fixture.commit("Before");
@@ -2817,7 +2782,6 @@ unittest // A successful tree lookup and a failed lookup give distinct file answ
 unittest // A tracked path matching the commit ID does not shadow the revision.
 {
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto oid = fixture.commit("Original");
 	fixture.put(oid, "revision artifact\n");
@@ -2835,7 +2799,6 @@ unittest // Diff headers identify exact quoted and unquoted paths.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	mkdir(buildPath(fixture.repo, "x"));
 	mkdir(buildPath(fixture.repo, "contains b"));
 	auto names = ["x/y", "has space", "contains b/name", "quote\"and\tcontrol", "caf\u00e9"];
@@ -2853,7 +2816,6 @@ unittest // Diff headers identify exact quoted and unquoted paths.
 unittest // Git formats zero-offset identities with a Z or an explicit offset.
 {
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "text\n");
 	fixture.commit("Root");
 	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
@@ -2868,7 +2830,6 @@ unittest // Git's metadata format keeps subject whitespace and follows log.mailm
 	import std.exception : collectException;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "text\n");
 	fixture.commit("Root");
 	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
@@ -2893,7 +2854,6 @@ unittest // Fresh environment flags preserve the pre-exec process group.
 	import core.sys.posix.unistd : getpgid;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto stream = new GitProcess(gitAt(fixture.gitPath, fixture.repo) ~ ["cat-file", "--batch-check"], "git cat-file failed");
 	scope (exit) stream.close();
 	assert(getpgid(stream.group) == stream.group);
@@ -2911,7 +2871,6 @@ unittest // Successful and timed-out textconv calls both reap descendants.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put(".gitattributes", "file diff=x\n");
 	fixture.put("file", "text\0\n");
 	auto hash = fixture.commit("Root");
@@ -2941,7 +2900,6 @@ unittest // Textconv diagnostics are drained and stay out of successful CLI outp
 
 	if (!externalTestsEnabled("real CLI textconv diagnostics")) return;
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put(".gitattributes", "file diff=x\n");
 	fixture.put("file", "text\0\n");
 	auto hash = fixture.commit("Root");
@@ -2973,7 +2931,6 @@ unittest // The byte cap applies to the selected patch rather than descendant ou
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("x", "short\n");
 	fixture.commit("Before");
 	auto x = buildPath(fixture.repo, "x");
@@ -2996,7 +2953,6 @@ unittest // The byte cap applies to the selected patch rather than descendant ou
 unittest // The listing honors repository content settings.
 {
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "before\n\ncontext\n");
 	auto root = fixture.commit("Root");
 	fixture.git("config", "log.showRoot", "false");
@@ -3023,7 +2979,6 @@ unittest // Each isolated row matches the whole-commit patch under Git's diff se
 	import std.algorithm : map;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto common = 40.iota.map!(i => "preserved line " ~ i.to!string ~ "\n").join;
 	auto copyBody = common.replace("preserved", "copy candidate");
 	mkdir(buildPath(fixture.repo, "dir"));
@@ -3138,7 +3093,6 @@ unittest // An isolated patch never lazily fetches a missing promisor blob.
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto hash = fixture.commit("Root");
 	auto query = fixture.fileQuery(hash, "file");
@@ -3163,7 +3117,6 @@ unittest // Gitlink transitions select the exact path, and identical pairs need 
 	import std.path : buildPath;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("base", "base\n");
 	auto base = fixture.commit("Root");
 	fixture.git("update-index", "--add", "--cacheinfo", "160000," ~ base ~ ",x");
@@ -3248,7 +3201,6 @@ unittest // A hash-shaped branch cannot hide a card's two-commit ambiguity.
 	import std.exception : collectException;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto prefix = shadowGitTestCommitCollision(fixture);
 	auto failure = collectException(fixture.view(prefix));
 	assert(failure && failure.msg.canFind(prefix ~ " is ambiguous"));
@@ -3259,7 +3211,6 @@ unittest // Every matching ref spelling leaves a unique object prefix resolvable
 	foreach (spelling; ["refs/heads/", "refs/tags/", "refs/", "refs/remotes/", ""])
 	{
 		auto fixture = GitViewTestRepo("sha1");
-		scope (exit) fixture.cleanup();
 		fixture.put("file", "original\n");
 		auto original = fixture.commit("Original");
 		fixture.put("file", "target\n");
@@ -3283,7 +3234,6 @@ unittest // Ref-free collision hints agree with Git before and after adding a br
 		["commit-tag", "blob"]])
 	{
 		auto fixture = GitViewTestRepo("sha1");
-		scope (exit) fixture.cleanup();
 		auto tree = fixture.object("tree", "");
 		auto branchTarget = fixture.rawCommit(tree, "", "Branch target\n");
 		auto blob = fixture.object("blob", "Tree entry\n");
@@ -3355,7 +3305,6 @@ unittest // Ref-free collision hints agree with Git before and after adding a br
 unittest // A hash-shaped branch cannot redirect a full object ID.
 {
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "original\n");
 	auto original = fixture.commit("Original");
 	fixture.put("file", "target\n");
@@ -3371,7 +3320,6 @@ unittest // Git's core.disambiguate setting applies to abbreviated objects.
 	import std.string : toLower;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "data\n");
 	auto commit = fixture.commit("Commit");
 	auto prefix = commit[0 .. 4];
@@ -3407,7 +3355,6 @@ unittest // Textconv runs while other configured helpers stay inactive.
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put(".gitattributes", "* diff=x\n");
 	fixture.put("file", "content\n");
 	fixture.commit("Root");
@@ -3459,7 +3406,6 @@ unittest // Subject batches preserve reference order and report each lookup outc
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto hash = fixture.commit("First subject");
 	auto empty = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "", "");
@@ -3468,7 +3414,6 @@ unittest // Subject batches preserve reference order and report each lookup outc
 	assert(blob != collision && blob[0 .. 7] == collision[0 .. 7]);
 	auto missingRepo = buildPath(fixture.root, "missing");
 	auto sha256 = GitViewTestRepo("sha256");
-	scope (exit) sha256.cleanup();
 	sha256.put("file", "content\n");
 	auto unsupported = sha256.commit("SHA-256 subject");
 	auto huge = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "",
@@ -3503,7 +3448,6 @@ unittest // A hash-shaped branch cannot hide a batch's two-commit ambiguity.
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto prefix = shadowGitTestCommitCollision(fixture);
 	auto request = GitCommitSubjectsRequest([GitCommitReference(prefix, [fixture.repo])]);
 	auto results = readGitSubjects(fixture.gitPath, buildSubjectsCommand(request)).results;
@@ -3521,9 +3465,7 @@ unittest // The batch reuses each repository's cat-file process.
 	import cydo.protocol : GitCommitReference;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "one\n");
 	second.put("file", "two\n");
 	auto firstHash = first.commit("First");
@@ -3628,11 +3570,8 @@ unittest // A rejected commit can resolve in the next repository while its neigh
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	auto later = GitViewTestRepo("sha1");
-	scope (exit) later.cleanup();
 	auto sha256 = GitViewTestRepo("sha256");
-	scope (exit) sha256.cleanup();
 	fixture.put("file", "data\n");
 	auto first = fixture.commit("First");
 	fixture.put("file", "more data\n");
@@ -3665,7 +3604,6 @@ unittest // Batch subjects use Git's encoding and ignore notes and pretty aliase
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "text\n");
 	fixture.commit("Root");
 	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
@@ -3685,9 +3623,7 @@ unittest // Batch repository failures preserve their reason and continue the wal
 {
 	import cydo.protocol : GitCommitReference;
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "same\n");
 	second.put("file", "same\n");
 	auto oid = first.commit("Same");
@@ -3711,7 +3647,6 @@ unittest // Framing failure and output overflow are whole-call failures.
 	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "data\n");
 	auto oid = fixture.commit("Valid");
 	auto command = buildSubjectsCommand(GitCommitSubjectsRequest([GitCommitReference(oid, [fixture.repo])]));
@@ -3737,9 +3672,7 @@ unittest // Late formatter failures return to each reference's ordered repositor
 	import std.path : buildPath;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	second.put("file", "content\n");
 	second.commit("Seed");
 	auto tree = second.git("rev-parse", "HEAD^{tree}");
@@ -3779,9 +3712,7 @@ unittest // The internal CLI survives a Git reader that closes stdin before the 
 
 	if (!externalTestsEnabled("real CLI Git reader SIGPIPE")) return;
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "same\n");
 	second.put("file", "same\n");
 	auto oid = first.commit("Same");
@@ -3827,9 +3758,7 @@ unittest // A stalled formatter does not invalidate another repository's complet
 	import cydo.protocol : GitCommitReference;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "old\n");
 	second.put("file", "old\n");
 	auto older = first.commit("Older");
@@ -3861,9 +3790,7 @@ unittest // Subject fallback requires well-framed formatter and cat-file output.
 	import cydo.protocol : GitCommitReference;
 
 	auto first = GitViewTestRepo("sha1");
-	scope (exit) first.cleanup();
 	auto second = GitViewTestRepo("sha1");
-	scope (exit) second.cleanup();
 	first.put("file", "same\n");
 	second.put("file", "same\n");
 	auto oid = first.commit("Same");

@@ -1,5 +1,7 @@
 module cydo.domain.storage.persistence;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -688,9 +690,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink, write;
 	import std.path : absolutePath, buildNormalizedPath, buildPath;
 
-	auto root = buildPath("/tmp", "cydo-persistence-project-path-unittest");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("db");
+	auto root = buildPath(scratch.path, "cydo-persistence-project-path-unittest");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -768,9 +769,8 @@ unittest
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
 
-	auto dbPath = buildPath(tempDir(), "cydo-task-start-head-round-trip.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-task-start-head-round-trip.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	auto persistence = Persistence(dbPath, Durability.fast);
@@ -787,9 +787,8 @@ unittest
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
 
-	auto dbPath = buildPath(tempDir(), "cydo-task-start-head-migration.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-task-start-head-migration.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	{
@@ -830,9 +829,8 @@ unittest
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
 
-	auto dbPath = buildPath(tempDir(), "cydo-profile-cache-migration.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-profile-cache-migration.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	{
@@ -962,9 +960,8 @@ unittest
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
 
-	auto dbPath = buildPath(tempDir(), "cydo-claude-cache-migration.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-claude-cache-migration.sqlite");
 	scope (exit) remove(dbPath);
 
 	{
@@ -998,7 +995,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto dbPath = buildPath(tempDir(), "cydo-session-meta-cache-" ~ randomUUID().toString ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-session-meta-cache.sqlite");
 	scope (exit)
 		if (exists(dbPath))
 			remove(dbPath);
@@ -1035,9 +1033,8 @@ unittest
 	import std.file : exists, rmdirRecurse;
 	import std.path : buildPath;
 
-	auto root = buildPath("/tmp", "cydo-yield-gate-migration-unittest");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto scratch = TestDir("db");
+	auto root = buildPath(scratch.path, "cydo-yield-gate-migration-unittest");
 	scope (exit)
 		if (exists(root))
 			rmdirRecurse(root);
@@ -1071,9 +1068,8 @@ unittest
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
 
-	auto dbPath = buildPath(tempDir(), "cydo-task-batch-migration.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-task-batch-migration.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	{
@@ -1108,7 +1104,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto dbPath = buildPath(tempDir(), "cydo-task-creator-" ~ randomUUID().toString ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-task-creator.sqlite");
 	scope (exit)
 		if (exists(dbPath))
 			remove(dbPath);
@@ -1147,9 +1144,8 @@ unittest
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
 
-	auto dbPath = buildPath(tempDir(), "cydo-question-id-reopen.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-question-id-reopen.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	int first, deleted;
@@ -1177,9 +1173,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto dir = buildPath(tempDir(), "cydo-question-delete-" ~ randomUUID().toString);
-	mkdir(dir);
-	scope (exit) rmdirRecurse(dir);
+	auto scratch = TestDir("db");
+	auto dir = scratch.path;
 
 	auto dbPath = buildPath(dir, "cydo.sqlite");
 	auto persistence = Persistence(dbPath, Durability.durable);
@@ -1216,9 +1211,8 @@ unittest
 	import ae.sys.database : selectValue;
 	import ae.sys.sqlite3 : SQLiteException;
 
-	auto dir = buildPath(tempDir(), "cydo-wal-upgrade-" ~ randomUUID().toString);
-	mkdir(dir);
-	scope (exit) rmdirRecurse(dir);
+	auto scratch = TestDir("db");
+	auto dir = scratch.path;
 	auto dbPath = buildPath(dir, "cydo.sqlite");
 	{
 		auto legacy = Persistence(dbPath, Durability.fast);
@@ -1243,7 +1237,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto dbPath = buildPath(tempDir(), "cydo-future-schema-" ~ randomUUID().toString ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "fixture.sqlite");
 	scope (exit) remove(dbPath);
 	{
 		auto future = Database(dbPath);
@@ -1262,7 +1257,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-task-result-" ~ randomUUID().toString() ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
 	scope(exit) remove(path);
 	{
 		auto legacy = Database(path);
@@ -1423,7 +1419,8 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 	// Migration indices start at zero, so version 28 has already applied migration 27.
 	foreach (versionNumber; [28, 29])
 	{
-		auto path = buildPath(tempDir(), "cydo-auth-migration-" ~ randomUUID().toString() ~ ".sqlite");
+		auto scratch = TestDir("db");
+		auto path = buildPath(scratch.path, "cydo-auth-migration.sqlite");
 		scope (exit) remove(path);
 		{
 			auto legacy = Database(path);
@@ -1475,7 +1472,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-yielded-" ~ randomUUID().toString ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
 	scope (exit) remove(path);
 	{
 		auto legacy = Persistence(path, Durability.fast);
@@ -1520,9 +1518,8 @@ unittest
 	import std.process : thisProcessID;
 	import std.conv : to;
 
-	auto root = buildPath(tempDir(), "cydo-overrides-migration-" ~ thisProcessID.to!string);
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("db");
+	auto root = scratch.path;
 	auto dbPath = buildPath(root, "cydo.db");
 	int tid;
 	{
@@ -1559,7 +1556,8 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-first-submission-" ~ randomUUID().toString ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
 	scope (exit) remove(path);
 	int draft;
 	int legacyText;
@@ -1616,7 +1614,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-importable-migration-" ~ randomUUID().toString() ~ ".sqlite");
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
 	scope(exit) remove(path);
 	Persistence.TaskRow completed;
 	{

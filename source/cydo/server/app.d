@@ -16684,11 +16684,9 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	if (!externalTestsEnabled("internal CLI Git lookups")) return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto hash = fixture.commit("A commit from the requested repository");
 	auto other = GitViewTestRepo("sha1");
-	scope (exit) other.cleanup();
 	other.put("other", "different content\n");
 	other.commit("A commit from the inherited repository");
 
@@ -18633,7 +18631,6 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	if (!externalTestsEnabled("real CLI Git subject batches")) return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto fixture = GitViewTestRepo("sha1");
-	scope (exit) fixture.cleanup();
 	fixture.put("file", "content\n");
 	auto hash = fixture.commit("Subject through the CLI");
 	auto empty = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "", "");

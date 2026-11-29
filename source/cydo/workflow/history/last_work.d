@@ -1,5 +1,7 @@
 module cydo.workflow.history.last_work;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import std.typecons : Nullable;
 
 import ae.utils.time.types : AbsTime;
@@ -22,7 +24,8 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 
-	auto path = buildPath(tempDir(), "cydo-last-claude-work-" ~ randomUUID().toString());
+	auto scratch = TestDir("lw");
+	auto path = buildPath(scratch.path, "cydo-last-claude-work");
 	scope (exit) remove(path);
 	auto agent = new ClaudeCodeAgent;
 	enum bookkeeping =
@@ -52,7 +55,8 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.agent.drivers.copilot : CopilotAgent;
 
-	auto path = buildPath(tempDir(), "cydo-last-copilot-work-" ~ randomUUID().toString());
+	auto scratch = TestDir("lw");
+	auto path = buildPath(scratch.path, "cydo-last-copilot-work");
 	scope (exit) remove(path);
 	write(path,
 		"{\"type\":\"assistant.message\",\"id\":\"1\",\"timestamp\":\"2026-03-30T14:00:00Z\"}\n"
