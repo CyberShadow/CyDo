@@ -137,6 +137,7 @@ export class TaskModel {
       case "server_status":
         this.devMode = msg.dev_mode;
         break;
+      case "cydo/submission_duplicate":
       case "focus_hint":
       case "workspaces_list":
       case "scan_status":

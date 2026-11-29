@@ -47,6 +47,7 @@ export const controlDisposition = {
   permission_prompt: "task",
   task_deleted: "task",
   "cydo/submission_rejected": "task",
+  "cydo/submission_duplicate": "global", // Settles the browser outbox without updating task state.
   server_status: "global", // Sets dev mode and checks the frontend build ID.
   focus_hint: "navigation", // Changes the active browser route.
   workspaces_list: "global", // Populates the workspace picker.

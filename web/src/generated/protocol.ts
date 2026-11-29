@@ -372,6 +372,12 @@ export interface BrowserSubmissionRejectedEvent {
   error_field?: string;
 }
 
+export interface BrowserSubmissionDuplicateEvent {
+  type: "cydo/submission_duplicate";
+  tid: number;
+  browser_nonce: string;
+}
+
 export interface ItemStartedEvent {
   type: "item/started";
   item_id: string;
@@ -492,4 +498,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "d058213dbe035b4f";
+export const PROTOCOL_FINGERPRINT = "c27226169d844127";

@@ -5,7 +5,7 @@ import core.time : seconds;
 
 import std.algorithm : sort, uniq;
 import std.array : appender, join;
-import std.exception : enforce;
+import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
 import std.logger : tracef, infof, warningf, errorf, fatalf;
@@ -86,7 +86,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 import cydo.agent.contract : Agent;
 import cydo.protocol : RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
-	BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
@@ -1751,6 +1751,12 @@ class App
 		clientHub.sendTo(ws, Data(toJson(event).representation));
 	}
 
+	private void sendBrowserSubmissionDuplicate(WebSocketAdapter ws, int tid, string nonce)
+	{
+		auto event = BrowserSubmissionDuplicateEvent(tid: tid, browser_nonce: nonce);
+		clientHub.sendTo(ws, Data(toJson(event).representation));
+	}
+
 	private void handleSetTaskTypeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
@@ -2682,9 +2688,26 @@ class App
 		}
 		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
 			return;
-		auto submissionGeneration = td.history.generation;
 		if (msgNonce in td.recentNonces)
+		{
+			sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
 			return;
+		}
+		auto agent = tryAgentForTask(tid);
+		if (agent !is null && agent.driver == AgentDriver.claude)
+		{
+			if (auto failure = collectException!FileException(historyPipeline.ensureHistoryLoaded(tid)))
+			{
+				rejectBrowserSubmission(ws, tid, msgNonce, td.history.generation, failure);
+				return;
+			}
+			if (historyPipeline.hasPersistedUserIdentity(tid, msgNonce))
+			{
+				sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
+				return;
+			}
+		}
+		auto submissionGeneration = td.history.generation;
 		if (auto leasedGeneration = msgNonce in td.inFlightUiNonceGeneration)
 			if (*leasedGeneration == submissionGeneration)
 				return;
@@ -2727,32 +2750,33 @@ class App
 			sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
 			return;
 		}
-		void rejectSubmission(Exception e)
-		{
-			auto rejected = tid in tasks;
-			assert(rejected !is null,
-				"User message submission task disappeared");
-			// A reload can resend the same UUID under a new history generation.
-			if (rejected.history.generation != submissionGeneration)
-				return;
-			releaseUiNonceLease(rejected, msgNonce, submissionGeneration);
-			if (rejected.status != TaskStatus.failed)
-			{
-				auto translated = historyPipeline.appendTaskDiagnostic(tid,
-					"Failed to submit message", e.msg);
-				broadcastAppendedTaskEvent(tid, translated);
-				broadcastTaskUpdate(tid);
-			}
-			sendBrowserSubmissionRejected(ws, msgNonce, tid,
-				submissionRejectionKind(e), e.msg);
-		}
-
 		scope (failure) releaseUiNonceLease(td, msgNonce, submissionGeneration);
 		prepareBrowserSubmission(td, tid, msgNonce, submissionGeneration, blocks, draftAtSubmission)
 			.then((SubmissionOutcome outcome) {
 				if (outcome.rejection !is null)
-					rejectSubmission(outcome.rejection);
+					rejectBrowserSubmission(ws, tid, msgNonce, submissionGeneration, outcome.rejection);
 			}).except(&failFast).ignoreResult();
+	}
+
+	private void rejectBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
+		ulong submissionGeneration, Exception e)
+	{
+		auto rejected = tid in tasks;
+		assert(rejected !is null,
+			"User message submission task disappeared");
+		// A reload can resend the same UUID under a new history generation.
+		if (rejected.history.generation != submissionGeneration)
+			return;
+		releaseUiNonceLease(rejected, msgNonce, submissionGeneration);
+		if (rejected.status != TaskStatus.failed)
+		{
+			auto translated = historyPipeline.appendTaskDiagnostic(tid,
+				"Failed to submit message", e.msg);
+			broadcastAppendedTaskEvent(tid, translated);
+			broadcastTaskUpdate(tid);
+		}
+		sendBrowserSubmissionRejected(ws, msgNonce, tid,
+			submissionRejectionKind(e), e.msg);
 	}
 
 	private Promise!SubmissionOutcome prepareBrowserSubmission(TaskData* td, int tid, string msgNonce,
@@ -3256,12 +3280,8 @@ class App
 		// (response.created), invalidating line-based fork IDs.  Capturing here,
 		// before any agent write, preserves the pre-compaction content for undo.
 		if (captureUndoSnapshot)
-		{
-			try
-				jsonlTracker.captureUndoSnapshot(tid);
-			catch (FileException e)
-				return resolve(SubmissionOutcome(e));
-		}
+			if (auto failure = collectException!FileException(jsonlTracker.captureUndoSnapshot(tid)))
+				return resolve(SubmissionOutcome(failure));
 		auto session = sessionForTask(tid);
 		assert(session !is null, "Task session must exist when sending a message");
 		const(ContentBlock)[] toSend = session.supportsImages
@@ -6206,6 +6226,237 @@ version (unittest) private WsMessage testBrowserSubmission(int tid, string text,
 	return message;
 }
 
+version (unittest)
+{
+	private enum persistedBrowserNonce = "00000000-0000-4000-8000-000000000001";
+	private enum freshBrowserNonce = "00000000-0000-4000-8000-000000000099";
+
+	// Standalone prompt from the Claude 2.1.330 burst captured in claude_queue.d.
+	private enum canonicalBrowserTranscript = q"JSONL
+{"parentUuid":null,"isSidechain":false,"promptId":"5715c8e6-89b0-4f7f-b1fb-a0538039204c","type":"user","message":{"role":"user","content":"reply with text 1"},"uuid":"00000000-0000-4000-8000-000000000001","timestamp":"2026-11-25T14:19:39.312Z","permissionMode":"bypassPermissions","promptSource":"sdk","turnOrigin":"sdk","turnPosition":{"promptIndex":0,"turnIndex":1},"turnAttributionKey":"00000000-0000-4000-8000-000000000001","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/49187/merged-runs/330-burst-3-False/cwd","sessionId":"917b218a-5e19-494b-9937-4ad3b016c631","version":"2.1.330","gitBranch":"HEAD"}
+JSONL";
+
+	private enum steeringBrowserTranscript = q"JSONL
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-29T20:26:45.233Z","sessionId":"3b82c6d6-b915-4f81-8c1e-86596ec2d008","content":"reply with text 1"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-11-29T20:26:46.867Z","sessionId":"3b82c6d6-b915-4f81-8c1e-86596ec2d008","content":"reply with text 1","reason":"absorbed_mid_turn","commandUuid":"00000000-0000-4000-8000-000000000001","deliveryId":"3fcdfb32-1125-41f9-93ad-574fbcfe8011"}
+{"parentUuid":"baf7611e-e057-40b6-bbe3-bef2474a8215","isSidechain":false,"attachment":{"type":"queued_command","prompt":"reply with text 1","source_uuid":"00000000-0000-4000-8000-000000000001","delivery_id":"3fcdfb32-1125-41f9-93ad-574fbcfe8011","commandMode":"prompt","origin":{"kind":"human"},"timestamp":"2026-11-29T20:26:45.233Z","humanTurn":true},"type":"attachment","uuid":"c46fa9d8-c8ea-4643-8be9-f6e3377d84e8","timestamp":"2026-11-29T20:26:45.233Z","rendered":[{"content":"<system-reminder>\nThe user sent a new message while you were working:\nreply with text 1\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>"}],"renderedRole":"system","userType":"external","entrypoint":"sdk-cli","cwd":"/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/56906/merged-runs/330-steer-1-False-human/cwd","sessionId":"3b82c6d6-b915-4f81-8c1e-86596ec2d008","version":"2.1.330","gitBranch":"HEAD"}
+JSONL";
+
+	private void withDeferredBrowserTranscript(string transcript, string agentName,
+		void delegate(GatedSubmissionFixture) verify)
+	{
+		import std.uuid : randomUUID;
+		import cydo.runtime.launch.types : NativeHistoryProfile;
+
+		auto path = buildPath(tempDir(), "cydo-browser-submission-" ~ randomUUID().toString() ~ ".jsonl");
+		write(path, transcript);
+		scope(exit) remove(path);
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto td = &fixture.app.tasks[fixture.tid];
+		td.agentName = agentName;
+		auto agent = fixture.app.agentsByName[agentName];
+		fixture.resolveHistoryWith((int tid) {
+			assert(tid == fixture.tid);
+			auto profile = NativeHistoryProfile(agent.driver, tempDir());
+			if (auto driver = HistoryAccess.driverServingHistory(agent))
+				return TaskHistoryResolution.access(
+					HistoryAccess.driverServed(driver, profile, "browser-session"));
+			return TaskHistoryResolution.access(
+				HistoryAccess(agent, profile, "browser-session", path));
+		});
+		td.history.reset(watermarkFromPath(path));
+		assert(!td.history.isLoaded);
+		verify(fixture);
+	}
+
+	private void submitBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
+	{
+		fixture.app.handleUserMessage(fixture.socket,
+			testBrowserSubmission(fixture.tid, "browser submission", nonce));
+		drainNextTicks();
+	}
+
+	private void assertBrowserDuplicate(GatedSubmissionFixture fixture, string nonce)
+	{
+		assert(fixture.socket.sent.length == 1);
+		auto receipt = jsonParse!BrowserSubmissionDuplicateEvent(fixture.socket.sent[0]);
+		assert(receipt.type == "cydo/submission_duplicate"
+			&& receipt.tid == fixture.tid && receipt.browser_nonce == nonce);
+	}
+
+	private void verifyPersistedBrowserDuplicate(string transcript, string nonce)
+	{
+		withDeferredBrowserTranscript(transcript, "claude", (fixture) {
+			auto observer = new SubmissionCaptureWebSocket();
+			fixture.app.clientHub.add(observer);
+			fixture.app.clientHub.subscribe(observer, fixture.tid);
+			scope(exit) observer.disconnect("test complete", DisconnectType.requested);
+
+			submitBrowserTestMessage(fixture, nonce);
+			assertBrowserDuplicate(fixture, nonce);
+			assert(fixture.session.sendCalls == 0 && fixture.submissionMessages.length == 0);
+			assert(observer.sent.length == 0);
+			assert(fixture.app.tasks[fixture.tid].history.isLoaded);
+		});
+	}
+
+	private void acceptClaudeBrowserTestMessage(GatedSubmissionFixture fixture, string nonce)
+	{
+		assert(fixture.session.sendCalls == 1);
+		fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(fixture.submissionMessages.length == 1);
+		auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+		assert(envelope.tid == fixture.tid);
+		assert(envelope.browser_nonce == nonce);
+	}
+}
+
+@("Claude retires a browser resend of a persisted user UUID")
+unittest
+{
+	verifyPersistedBrowserDuplicate(canonicalBrowserTranscript, persistedBrowserNonce);
+}
+
+@("Claude retires browser resends of both UUIDs in a persisted merge")
+unittest
+{
+	import cydo.agent.drivers.claude_queue : claudeTwoSendMergeFixture;
+
+	verifyPersistedBrowserDuplicate(claudeTwoSendMergeFixture, persistedBrowserNonce);
+	verifyPersistedBrowserDuplicate(claudeTwoSendMergeFixture, "00000000-0000-4000-8000-000000000002");
+}
+
+@("Claude retires a browser resend of steering consumed in the transcript")
+unittest
+{
+	verifyPersistedBrowserDuplicate(steeringBrowserTranscript, persistedBrowserNonce);
+}
+
+@("Claude sends a fresh nonce when the transcript contains a different user UUID")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
+	});
+}
+
+@("Claude sends a browser nonce whose persisted user row was rewound")
+unittest
+{
+	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
+
+	withDeferredBrowserTranscript(nativeRewind, "claude", (fixture) {
+		// The rewind marker cuts the user row for "alert-two".
+		submitBrowserTestMessage(fixture, "86312dc4-ea4d-4950-97bd-a0bd1defba3d");
+		assert(fixture.session.sendCalls == 1);
+	});
+}
+
+@("A same-process browser resend receives a duplicate receipt after acceptance")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
+		fixture.socket.sent = null;
+
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assertBrowserDuplicate(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1 && fixture.submissionMessages.length == 1);
+	});
+}
+
+@("Non-Claude browser admission submits without loading deferred history")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "test", (fixture) {
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+		assert(!fixture.app.tasks[fixture.tid].history.isLoaded);
+	});
+}
+
+@("A Claude browser send commits after loading history at admission")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto td = &fixture.app.tasks[fixture.tid];
+		auto generation = td.history.generation;
+		// A transcript becoming unavailable between snapshot and load resets history.
+		fixture.resolveHistoryWith((int) =>
+			TaskHistoryResolution.unavailable(UnavailableHistory(
+				UnavailableHistoryKind.context, "claude", "browser-session",
+				"The derived history file does not exist")));
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(td.history.isLoaded && td.history.generation != generation);
+		acceptClaudeBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(freshBrowserNonce in td.recentNonces);
+	});
+}
+
+@("Claude sends a browser nonce matching a cancelled consumed event")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.app.appendClaudeMirrorEvent(fixture.tid,
+			toJson(UserMessageConsumedEvent(uuid: freshBrowserNonce,
+				consumed_as: "cancelled", correlation_id: freshBrowserNonce)));
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+	});
+}
+
+@("Claude sends a browser nonce matching the native UUID of a cancelled consumed event")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.app.appendClaudeMirrorEvent(fixture.tid,
+			toJson(UserMessageConsumedEvent(uuid: "enqueue-1",
+				consumed_as: "cancelled", native_uuid: freshBrowserNonce)));
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+	});
+}
+
+@("Claude rejects a browser send when a resolved transcript becomes unreadable before replay")
+unittest
+{
+	import std.uuid : randomUUID;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto dir = buildPath(tempDir(), "cydo-browser-transcript-race-" ~ randomUUID().toString());
+	mkdirRecurse(dir);
+	scope(exit) rmdirRecurse(dir);
+	auto path = buildPath(dir, "session.jsonl");
+	write(path, canonicalBrowserTranscript);
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto td = &fixture.app.tasks[fixture.tid];
+	td.agentName = "claude";
+	td.history.reset(watermarkFromPath(path));
+	assert(!td.history.isLoaded);
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int tid) {
+		assert(tid == fixture.tid);
+		auto resolution = TaskHistoryResolution.access(
+			HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "browser-session", path));
+		// Replace the resolved file before the replay opens it, even under root.
+		remove(path);
+		mkdirRecurse(path);
+		return resolution;
+	});
+
+	submitBrowserTestMessage(fixture, freshBrowserNonce);
+	assert(fixture.session.sendCalls == 0);
+	assertBrowserRejection(fixture.socket, freshBrowserNonce, fixture.tid,
+		BrowserSubmissionRejectionKind.delivery_failed);
+}
+
 version (unittest) private string testUserCorrelation(TranslatedEvent event)
 {
 	return jsonParse!ItemStartedEvent(event.translated).correlation_id;
@@ -7311,14 +7562,15 @@ unittest
 	fixture.socket.sent = null;
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
-	assert(fixture.session.sendCalls == 2 && fixture.socket.sent.length == 0,
-		"An accepted nonce is a duplicate, not a submission rejection");
+	assert(fixture.session.sendCalls == 2);
+	assertBrowserDuplicate(fixture, message.correlation_id);
 
+	fixture.socket.sent = null;
 	td.archiving = true;
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
-	assert(fixture.session.sendCalls == 2 && fixture.socket.sent.length == 0,
-		"Archiving must not turn an accepted duplicate into a rejection");
+	assert(fixture.session.sendCalls == 2);
+	assertBrowserDuplicate(fixture, message.correlation_id);
 
 	td.archiving = false;
 	td.status = TaskStatus.alive;
@@ -11096,6 +11348,10 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.persistence.setTaskType(tid, "worker");
 	app.persistence.setDraft(tid, "Start work");
 	app.tasks[tid] = TaskData(tid, "local", fixture.project);
+	app.tasks[tid].history.reset(Watermark.none());
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int id) => id in app.tasks,
+	));
 	app.tasks[tid].taskType = "worker";
 	app.tasks[tid].entryPoint = "start";
 	app.tasks[tid].draft = "Start work";

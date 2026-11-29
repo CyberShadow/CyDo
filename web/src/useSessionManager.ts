@@ -2682,6 +2682,11 @@ export function useTaskManager(
       enqueue({ kind: "agentAck", tid, nonce });
     };
     conn.onControlMessage = (msg) => {
+      if (msg.type === "cydo/submission_duplicate") {
+        if (isCurrentOpenEpoch(openConnectionEpochRef.current))
+          outbox.acceptSend(msg.tid, msg.browser_nonce);
+        return;
+      }
       if (msg.type === "draft_updated") {
         const owner = controlledOwnerByTidRef.current.get(msg.tid);
         enqueue({

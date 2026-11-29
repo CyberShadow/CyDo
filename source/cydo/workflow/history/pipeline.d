@@ -140,6 +140,58 @@ class HistoryEventPipeline
 		return whenHistoryLoadedImpl(tid, () {}, true, true);
 	}
 
+	/// Looks for a nonce in the active transcript lineage. Sends before
+	/// 83e8381a used random UUIDs. A send enqueued on stdin before the
+	/// crash may lack an identifying transcript record, including when
+	/// only a text-only enqueue-N record was written. Live rows beyond
+	/// the replay snapshot awaiting catch-up and unavailable or unreadable
+	/// transcripts cannot establish a match.
+	bool hasPersistedUserIdentity(int tid, string nativeUuid)
+	{
+		auto td = host_.getTask(tid);
+		assert(td.history.isLoaded);
+		@JSONPartial static struct IdentityProbe
+		{
+			string type;
+			@JSONOptional string item_type;
+			@JSONOptional string uuid;
+			@JSONOptional string[] merged_uuids;
+			@JSONOptional string consumed_as;
+			@JSONOptional string native_uuid;
+		}
+		foreach (i, ref entry; td.history)
+		{
+			IdentityProbe event;
+			entry.enter((scope ubyte[] bytes) {
+				// Provisional unconfirmed receipts use a separate envelope field.
+				auto translated = extractEventFromEnvelope(bytes.as!(char[]));
+				if (translated !is null)
+					event = jsonParse!IdentityProbe(translated);
+			});
+			switch (event.type)
+			{
+			case "item/started":
+				if (td.history.rawAt(i) !is null
+					&& event.item_type == "user_message" && event.uuid == nativeUuid)
+					return true;
+				break;
+			// Merge and steering links derive from native transcript classification
+			// and carry no raw source of their own.
+			case "user_message/merged":
+				if (event.uuid == nativeUuid || event.merged_uuids.canFind(nativeUuid))
+					return true;
+				break;
+			case "user_message/consumed":
+				if (event.consumed_as == "steering" && event.native_uuid == nativeUuid)
+					return true;
+				break;
+			default:
+				break;
+			}
+		}
+		return false;
+	}
+
 	/// Exit-path variant of `ensureHistoryLoaded`. On exit, the live binding
 	/// is about to be torn down and re-resolved against config alone by the
 	/// post-exit reset (App.resetHistoryWatermark); that later resolution is

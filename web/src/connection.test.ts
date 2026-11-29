@@ -808,6 +808,27 @@ describe("Connection client behavior", () => {
     });
   });
 
+  it("routes a duplicate submission receipt as a control message", () => {
+    const conn = new Connection();
+    const controls = vi.fn();
+    const taskMessages = vi.fn();
+    conn.onControlMessage = controls;
+    conn.onTaskMessage = taskMessages;
+
+    conn.connect();
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
+    controls.mockClear();
+    const receipt = {
+      type: "cydo/submission_duplicate",
+      tid: 17,
+      browser_nonce: "browser-nonce",
+    };
+    socket.emitMessage(JSON.stringify(receipt));
+
+    expect(controls).toHaveBeenCalledExactlyOnceWith(receipt);
+    expect(taskMessages).not.toHaveBeenCalled();
+  });
+
   it("routes correlated submission rejections as control messages", () => {
     const conn = new Connection();
     const controls: unknown[] = [];

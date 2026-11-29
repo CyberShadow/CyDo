@@ -614,6 +614,14 @@ struct BrowserSubmissionRejectedEvent
 	@JSONOptional string error_field;
 }
 
+/// Sender-only receipt for a browser submission already accepted.
+struct BrowserSubmissionDuplicateEvent
+{
+	string type = "cydo/submission_duplicate";
+	int tid;
+	string browser_nonce;
+}
+
 /// item/started — a new content item begins streaming.
 enum HistoryBoundaryKind
 {

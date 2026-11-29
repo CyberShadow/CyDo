@@ -5295,6 +5295,68 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
+  describe("duplicate submission receipts", () => {
+    const pendingSend: OutboxEntry = {
+      tid: 903,
+      nonce: "already-accepted",
+      content: [{ type: "text", text: "persisted prompt" }],
+      createdAt: 0,
+    };
+    const snapshot = {
+      type: "tasks_list",
+      complete: true,
+      tasks: [activeSnapshot(pendingSend.tid)],
+    } satisfies ControlMessage;
+    const receipt = {
+      type: "cydo/submission_duplicate",
+      tid: pendingSend.tid,
+      browser_nonce: pendingSend.nonce,
+    } satisfies ControlMessage;
+
+    beforeEach(async () => {
+      await renderManager();
+      await act(() => {
+        testState.connection!.onControlMessage?.(workspaceCatalog());
+        testState.connection!.onControlMessage?.(snapshot);
+      });
+      testState.outboxEntries = [pendingSend];
+    });
+
+    it("retires the pending send without adding a message or replaying it on reconnect", async () => {
+      const connection = testState.connection!;
+      expect(manager!.getByTid(pendingSend.tid)!.messages).toEqual([]);
+
+      await act(() => connection.onControlMessage?.(receipt));
+
+      expect(testState.outboxEntries).toEqual([]);
+      expect(manager!.getByTid(pendingSend.tid)!.messages).toEqual([]);
+
+      await act(() => connection.onStatusChange?.("disconnected"));
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(snapshot);
+      });
+      await renderManager();
+
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { field: "tid", override: { tid: 904 } },
+      { field: "nonce", override: { browser_nonce: "different-nonce" } },
+    ])(
+      "preserves the pending send when the $field differs",
+      async ({ override }) => {
+        await act(() =>
+          testState.connection!.onControlMessage?.({ ...receipt, ...override }),
+        );
+
+        expect(testState.outboxEntries).toEqual([pendingSend]);
+      },
+    );
+  });
+
   it("replays an outbox entry only after a fresh epoch tasks list", async () => {
     await renderManager();
     const connection = testState.connection!;

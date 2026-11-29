@@ -128,6 +128,7 @@ export function dispatchServerFrame(
     raw.type === "task_types_list" ||
     raw.type === "project_task_types_list" ||
     raw.type === "agents_list" ||
+    raw.type === "cydo/submission_duplicate" ||
     raw.type === "cydo/submission_rejected" ||
     raw.type === "error" ||
     raw.type === "undo_preview" ||

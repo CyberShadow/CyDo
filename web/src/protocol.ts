@@ -11,6 +11,7 @@ export type {
   HeicConversionStatus,
   ServerStatusMessage,
   BrowserSubmissionRejectionKind,
+  BrowserSubmissionDuplicateEvent,
   BrowserSubmissionRejectedEvent,
   ContentBlock,
   HistoryBoundary,
@@ -64,6 +65,7 @@ import type {
   ServerSidebarUi,
   ServerStatusMessage,
   ServerUsageUi,
+  BrowserSubmissionDuplicateEvent,
   BrowserSubmissionRejectedEvent,
   UsageInfo,
   SessionInitEvent,
@@ -531,6 +533,7 @@ export type ControlMessage =
   | ProjectTaskTypesListMessage
   | AgentsListMessage
   | HistoryOperationsMessage
+  | BrowserSubmissionDuplicateEvent
   | BrowserSubmissionRejectedEvent
   | ErrorMessage
   | UndoPreviewMessage
