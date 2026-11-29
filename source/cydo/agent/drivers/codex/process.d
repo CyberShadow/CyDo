@@ -86,7 +86,20 @@ class AppServerProcess
 		process = new AgentProcess(launch, logName: "codex");
 
 		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
+		installDispatcher();
 
+		process.onStderrLine = (string line) {
+			foreach (session; sessionsByTid)
+				if (session.emitStderr !is null)
+					session.emitStderr(line);
+		};
+
+		process.onExit = &confirmedExit;
+		sendInitialize();
+	}
+
+	private void installDispatcher()
+	{
 		// Dispatcher for incoming notifications/requests from Codex.
 		auto owner = CodexServerOwner(&sessionForThread, &allSessions, &onLoginCompleted);
 		auto router = new CodexServerRouter(owner);
@@ -138,15 +151,6 @@ class AppServerProcess
 				return resp;
 			});
 		};
-
-		process.onStderrLine = (string line) {
-			foreach (session; sessionsByTid)
-				if (session.emitStderr !is null)
-					session.emitStderr(line);
-		};
-
-		process.onExit = &confirmedExit;
-		sendInitialize();
 	}
 
 	package void confirmedExit(int status)
@@ -471,6 +475,7 @@ version (unittest) package AppServerProcess makeTestAppServerProcess(
 	if (server is null)
 		server = new AppServerProcess(SandboxInitLaunch.init);
 	server.codec = new AgentRpcCodec(connection, &server.onTransportDisconnect);
+	server.installDispatcher();
 	if (startHandshake)
 		server.sendInitialize();
 	else

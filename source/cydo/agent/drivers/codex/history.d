@@ -39,10 +39,11 @@ private T resultOf(T)(JsonRpcResponse response)
 	return response.getResult!T();
 }
 
-/// Read the whole history of `threadId`. `liveTurnIds` is asked once all of
-/// it has arrived, so a turn the live session started meanwhile is left to it.
+/// Read the whole history of `threadId`. Consult `liveTurnIds` after the
+/// final page and any pending turn start settle.
 Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, string systemKeyword,
-	const(bool[string]) delegate() liveTurnIds, string delegate(string path) readRollout)
+	const(bool[string]) delegate() liveTurnIds, Promise!void delegate() turnStartSettled,
+	string delegate(string path) readRollout)
 {
 	auto result = new Promise!DriverHistory;
 	ThreadMetadata thread;
@@ -65,6 +66,16 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 		}, &fail).ignoreResult();
 	}
 
+	void translateWhenReady(DriverHistory delegate() translate)
+	{
+		turnStartSettled().then(() {
+			try
+				result.fulfill(translate());
+			catch (Exception e)
+				fail(e);
+		}, &fail).ignoreResult();
+	}
+
 	void readItems(string cursor)
 	{
 		ThreadItemsListParams params;
@@ -77,7 +88,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 				items ~= page.data;
 				if (page.nextCursor.length > 0)
 					return readItems(page.nextCursor);
-				result.fulfill(DriverHistory(
+				translateWhenReady(() => DriverHistory(
 					translateThreadHistory(thread, turns, items, systemKeyword, liveTurnIds()),
 					CodexHistoryMode.paginated));
 			});
@@ -111,8 +122,9 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 					break;
 				case "legacy":
 					enforce(thread.path.length > 0, "Codex named no rollout file for a legacy thread");
-					result.fulfill(DriverHistory(
-						decodeLegacyRollout(readRollout(thread.path), systemKeyword, liveTurnIds()),
+					auto rollout = readRollout(thread.path);
+					translateWhenReady(() => DriverHistory(
+						decodeLegacyRollout(rollout, systemKeyword, liveTurnIds()),
 						CodexHistoryMode.legacy));
 					break;
 				default:
@@ -486,13 +498,14 @@ version (unittest) private ReadOutcome readWith(FakeAppServer server,
 	const(bool[string]) delegate() liveTurnIds = null, string rollout = null,
 	string* rolloutPath = null)
 {
+	import ae.utils.promise : resolve;
 	import cydo.foundation.testing : drainNextTicks;
 
 	ReadOutcome outcome;
 	bool settled;
 	readThreadHistory(&server.request, "01a1feae-9e4c-7d83-a43c-dbd595e0221d", "SYSTEM",
 		liveTurnIds is null ? delegate const(bool[string])() => null : liveTurnIds,
-		(string path) {
+		() => resolve(), (string path) {
 			assert(rolloutPath !is null, "a paginated thread is read over the app-server only");
 			*rolloutPath = path;
 			return rollout;

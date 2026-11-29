@@ -318,6 +318,7 @@ interface DriverServedHistoryAgent : Agent
 	/// Otherwise `obtainLaunch` provides the launch of the task's own process.
 	/// `liveTurnIds` returns the turns delivered live to the history generation,
 	/// including turns from sessions that attach or leave during the read.
+	/// The driver can consult `currentOwner` again to wait for a pending turn start.
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,

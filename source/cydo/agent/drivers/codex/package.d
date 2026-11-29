@@ -392,11 +392,14 @@ class CodexAgent : DriverServedHistoryAgent
 			unavailable.reject(e);
 			return unavailable;
 		}
-		return readHistoryOn(server, sessionId, liveTurnIds);
+		return readHistoryOn(server, sessionId, liveTurnIds, () {
+			auto owner = liveOwner();
+			return owner !is null && owner.alive ? owner.whenTurnStartSettled() : resolve();
+		});
 	}
 
 	private Promise!DriverHistory readHistoryOn(AppServerProcess server, string threadId,
-		const(bool[string]) delegate() liveTurnIds)
+		const(bool[string]) delegate() liveTurnIds, Promise!void delegate() turnStartSettled)
 	{
 		import std.file : readText;
 
@@ -409,7 +412,7 @@ class CodexAgent : DriverServedHistoryAgent
 		}
 		server.onReady(() {
 			readThreadHistory((string method, string params) => server.sendRequest(method, params),
-				threadId, systemKeyword_, liveTurnIds, (string path) => readText(path))
+				threadId, systemKeyword_, liveTurnIds, turnStartSettled, (string path) => readText(path))
 			.then((DriverHistory history) {
 				server.cancelOperationRouteReservation(reservation);
 				result.fulfill(history);
@@ -2060,6 +2063,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private bool routeReady_;
 	private void delegate() routeReadyHandler_;
 	private string activeTurnId_;
+	private Promise!void[] turnStartWaiters_;
 	/// Report a turn whose events reach the history generation live.
 	package(cydo) void delegate(string id) onLiveTurn;
 	/// Whether the running turn already has the user message it can be cut before.
@@ -2373,6 +2377,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		inFlightMessages_ = null;
 		expectedEchoMessages_ = null;
 		startInFlight_ = false;
+		settleTurnStartWaiters();
 		notifyRevertAvailability(wasAvailable);
 		foreach (submission; inFlight)
 			if (submission.nativeEchoSeen)
@@ -2390,6 +2395,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		activeItemId_ = null;
 		activeItemTypes_ = null;
 		hadItemsSinceLastStop_ = false;
+		settleTurnStartWaiters();
 		notifyRevertAvailability(wasAvailable);
 	}
 
@@ -2450,6 +2456,24 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		activeTurnId_ = turnId;
 		assert(onLiveTurn !is null, "Codex live turn callback is not bound");
 		onLiveTurn(turnId);
+		settleTurnStartWaiters();
+	}
+
+	private Promise!void whenTurnStartSettled()
+	{
+		if (!startInFlight_ || activeTurnId_.length > 0)
+			return resolve();
+		auto waiter = new Promise!void;
+		turnStartWaiters_ ~= waiter;
+		return waiter;
+	}
+
+	private void settleTurnStartWaiters()
+	{
+		auto waiters = turnStartWaiters_;
+		turnStartWaiters_ = null;
+		foreach (waiter; waiters)
+			waiter.fulfill();
 	}
 
 	/// Send a request that needs the thread idle and to itself: submissions
@@ -5901,6 +5925,112 @@ unittest
 	}
 }
 
+@("codex-history-pending-turn-start")
+unittest
+{
+	import ae.utils.array : asBytes;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.domain.tasks.model : HistoryStore, Watermark;
+	import cydo.foundation.testing : drainNextTicks;
+	@JSONPartial static struct Result { string end_reason; }
+	JsonRpcResponse result(string json)
+	{
+		JsonRpcResponse response;
+		response.result = jsonParse!SO(json);
+		return response;
+	}
+
+	enum Outcome { reply, notification, rejected, closed, invalidated, unlisted }
+	foreach (outcome; [Outcome.reply, Outcome.notification, Outcome.rejected, Outcome.closed,
+		Outcome.invalidated, Outcome.unlisted])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		scope (exit) server.shutdown();
+		auto agent = new CodexAgent;
+		auto owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		HistoryStore history;
+		history.reset(Watermark.driverServed());
+		owner.onLiveTurn = &history.noteLiveNativeTurn;
+		owner.onOutput = (TranslatedEvent) {};
+		ThreadStartResult started;
+		started.thread.id = "thread";
+		owner.onThreadStarted(started, "thread", "model", "/work", "");
+		owner.sendMessage([ContentBlock("text", "start")], "nonce").ignoreResult();
+		auto start = connection.takeRequest("turn/start");
+
+		TranslatedEvent[] loaded;
+		string failure;
+		auto profile = NativeHistoryProfile(AgentDriver.codex, "/unused-profile");
+		agent.loadHistory("thread", profile, () => owner, () => history.liveNativeTurnIds,
+			delegate DriverHistoryLaunch() { assert(false, "expected the live session's server"); })
+			.then((DriverHistory value) { loaded = value.events; },
+				(Exception e) { failure = e.msg; }).ignoreResult();
+		connection.respond(connection.takeRequest("thread/read"), result(
+			`{"thread":{"id":"thread","historyMode":"paginated","cwd":"/work",`
+			~ `"cliVersion":"test","modelProvider":"test","preview":""}}`));
+		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/turns/list"), result(
+			`{"data":[{"id":"turn-1","status":"inProgress"}],"nextCursor":null}`));
+		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/items/list"),
+			result(`{"data":[],"nextCursor":null}`));
+		drainNextTicks();
+		assert(loaded.length == 0 && failure is null, "History must wait for the turn ID");
+
+		final switch (outcome)
+		{
+		case Outcome.reply:
+		case Outcome.unlisted:
+			connection.respond(start, result(outcome == Outcome.reply
+				? `{"turn":{"id":"turn-1"}}` : `{"turn":{"id":"turn-2"}}`));
+			break;
+		case Outcome.notification:
+			connection.readDataHandler(Data(
+				`{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn-1","status":"inProgress"}}}`.asBytes));
+			drainNextTicks();
+			assert(loaded.length == 1 && failure is null, "The notification supplies the turn ID");
+			connection.respond(start, result(`{"turn":{"id":"turn-1"}}`));
+			break;
+		case Outcome.rejected:
+			JsonRpcResponse refused;
+			refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "start rejected");
+			connection.respond(start, refused);
+			break;
+		case Outcome.closed:
+			owner.closeStdin();
+			break;
+		case Outcome.invalidated:
+			owner.invalidatePendingSubmittedMessages();
+			bool settled;
+			owner.whenTurnStartSettled().then(() { settled = true; }).ignoreResult();
+			drainNextTicks();
+			assert(settled, "A cancelled start cannot leave a new waiter pending");
+			break;
+		}
+
+		drainNextTicks();
+		final switch (outcome)
+		{
+		case Outcome.reply:
+		case Outcome.notification:
+			assert(loaded.length == 1 && failure is null, "Only the thread init is historical");
+			break;
+		case Outcome.rejected:
+		case Outcome.closed:
+		case Outcome.invalidated:
+			assert(loaded.length == 0 && failure ==
+				"Codex turn turn-1 is inProgress but no live session runs it and no later turn is known");
+			break;
+		case Outcome.unlisted:
+			assert(loaded.length == 2 && failure is null);
+			assert(jsonParse!Result(loaded[1].translated).end_reason == "interrupted");
+			break;
+		}
+	}
+}
+
 // A synchronous spawn failure must leave the same pool key available for retry.
 unittest
 {
@@ -6029,7 +6159,7 @@ unittest
 		auto server = makeTestAppServerProcess(connection, true);
 		auto agent = new CodexAgent;
 		auto pending = new TestCodexHistoryFailure(agent.readHistoryOn(server, "thread",
-			delegate const(bool[string])() { return null; }));
+			delegate const(bool[string])() { return null; }, () => resolve()));
 		int shutdowns;
 		server.onShutdown_ = { ++shutdowns; };
 		JsonRpcResponse initialized;
