@@ -53,33 +53,121 @@ const pythonBody = 'print("a")';
 const pythonHeredoc = `python3 - <<'PY'\n${pythonBody}\nPY`;
 const treeSelector = '[data-testid="source-tree-input"]';
 
+async function expectCopiedCommand(root: HTMLElement, command: string) {
+  const writeText = vi
+    .fn<(text: string) => Promise<void>>()
+    .mockResolvedValue(undefined);
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  try {
+    await actStep(() => {
+      root
+        .querySelector<HTMLButtonElement>(
+          `${treeSelector} > button[title="Copy to clipboard"]`,
+        )!
+        .click();
+    });
+    expect(writeText.mock.calls).toEqual([[command]]);
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+}
+
+it.for(
+  [
+    { writer: "cat > f.py", bodySelector: ".source-tree-rich-block pre" },
+    {
+      writer: "python3 -",
+      bodySelector: "pre.source-tree-block:nth-of-type(2)",
+    },
+  ].flatMap(({ writer, bodySelector }) =>
+    [
+      { newline: "\n", lineEnding: "LF" },
+      { newline: "\r\n", lineEnding: "CRLF" },
+    ].flatMap(({ newline, lineEnding }) =>
+      [0, 1, 2].map((blankLines) => ({
+        writer,
+        bodySelector,
+        newline,
+        lineEnding,
+        blankLines,
+      })),
+    ),
+  ),
+)(
+  "renders $writer with $blankLines trailing blank rows and copies it verbatim ($lineEnding)",
+  ({ writer, bodySelector, newline, blankLines }, context) =>
+    run(context, async ({ root, poll }) => {
+      const header = `${writer} <<'EOF'${newline}`;
+      const body = pythonBody + newline.repeat(blankLines);
+      const command = `${header}${body}${newline}EOF`;
+      await actStep(() => {
+        render(toolInput(command, "dark"), root);
+      });
+      const bodyPre = () =>
+        root.querySelector(`${treeSelector} > ${bodySelector}`);
+      await poll({
+        description: "rendered Python heredoc body",
+        ready: () => bodyPre() !== null,
+      });
+      const blocks = root.querySelectorAll(
+        `${treeSelector} > .source-tree-block`,
+      );
+      expect(blocks).toHaveLength(3);
+      expect(blocks[0]!.textContent).toBe(header);
+      expect(blocks[2]!.tagName).toBe("PRE");
+      // The body pre ends with the authored line terminator. Its final
+      // newline terminates a row rather than creating an extra row.
+      expect(bodyPre()!.textContent).toBe(body + newline);
+      expect(blocks[2]!.textContent).toBe("EOF");
+      await expectCopiedCommand(root, command);
+    }),
+);
+
 it.for([
-  { name: "Bash input", input: toolInput(pythonHeredoc, "dark") },
+  {
+    name: "Bash input",
+    copyText: pythonHeredoc,
+    bodyText: pythonBody + "\n",
+    codeMode: false,
+  },
   {
     name: "a double-quoted code-mode command",
-    input: (
-      <ThemeContext.Provider value="dark">
-        <ToolCall
-          name="exec"
-          driver="codex"
-          toolUseId="tool-code-mode-python-heredoc"
-          input={{
-            input: `await tools.exec_command({cmd: ${JSON.stringify(pythonHeredoc)}});`,
-          }}
-        />
-      </ThemeContext.Provider>
-    ),
+    copyText: `await tools.exec_command({cmd: ${JSON.stringify(pythonHeredoc)}});`,
+    bodyText: pythonBody + String.raw`\n`,
+    codeMode: true,
+  },
+  {
+    name: "a CRLF code-mode template command",
+    copyText: `await tools.exec_command({cmd: \`${pythonHeredoc.replaceAll("\n", "\r\n")}\`});`,
+    bodyText: pythonBody + "\r\n",
+    codeMode: true,
   },
 ])(
   "renders one decoded, highlighted Python heredoc body in $name",
-  ({ input }, context) =>
+  ({ copyText, bodyText, codeMode }, context) =>
     run(context, async ({ root, poll }) => {
       const tokens = await tokenize(pythonBody, "python", "github-dark");
       expect(tokens).not.toBeNull();
       await actStep(() => {
         render(
           <>
-            {input}
+            {codeMode ? (
+              <ThemeContext.Provider value="dark">
+                <ToolCall
+                  name="exec"
+                  driver="codex"
+                  toolUseId="tool-code-mode-python-heredoc"
+                  input={{ input: copyText }}
+                />
+              </ThemeContext.Provider>
+            ) : (
+              toolInput(copyText, "dark")
+            )}
             <pre data-testid="python-reference">
               {renderHighlightedSource(pythonBody, tokens)}
             </pre>
@@ -90,7 +178,7 @@ it.for([
       const bodyBlocks = () =>
         Array.from(
           root.querySelectorAll(`${treeSelector} > pre.source-tree-block`),
-        ).filter((block) => block.textContent === pythonBody);
+        ).filter((block) => block.textContent.startsWith(pythonBody));
       await poll({
         description: "highlighted Python heredoc body",
         ready: () =>
@@ -99,15 +187,17 @@ it.for([
       const blocks = bodyBlocks();
       expect(blocks).toHaveLength(1);
       const body = blocks[0]!;
-      expect(body.textContent).toBe(pythonBody);
+      expect(body.textContent).toBe(bodyText);
+      expect(body.nextElementSibling?.textContent).toMatch(/^PY/);
       expect(
         body.querySelector('[data-testid="source-projected-inline"]'),
       ).toBeNull();
-      expect(characterColors(body)).toEqual(
+      expect(characterColors(body).slice(0, pythonBody.length)).toEqual(
         characterColors(
           root.querySelector('[data-testid="python-reference"]')!,
         ),
       );
+      await expectCopiedCommand(root, copyText);
     }),
 );
 
@@ -154,8 +244,8 @@ it("renders a Python note in place and copies the original Bash command", (conte
     const [header, before, note, after, terminator] = blocks;
     expect(header!.textContent).toBe("python3 - <<'EOF'\n");
     expect(before!.textContent).toBe(pythonPrefix);
-    expect(after!.textContent).toBe(pythonSuffix);
-    expect(terminator!.textContent).toBe("\nEOF");
+    expect(after!.textContent).toBe(pythonSuffix + "\n");
+    expect(terminator!.textContent).toBe("EOF");
     expect(note!.matches(".source-tree-rich-block")).toBe(true);
     expect(note!.querySelector(".text-content h2")?.textContent).toBe(
       "Section",
@@ -216,30 +306,10 @@ it("renders a Python note in place and copies the original Bash command", (conte
       characterColors(root.querySelector("#note-markdown-reference")!),
     );
     expect(before!.textContent + raw.textContent + after!.textContent).toBe(
-      pythonNoteScript,
+      pythonNoteScript + "\n",
     );
 
-    const writeText = vi
-      .fn<(text: string) => Promise<void>>()
-      .mockResolvedValue(undefined);
-    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText },
-    });
-    try {
-      await actStep(() => {
-        root
-          .querySelector<HTMLButtonElement>(
-            `${treeSelector} > button[title="Copy to clipboard"]`,
-          )!
-          .click();
-      });
-      expect(writeText.mock.calls).toEqual([[command]]);
-    } finally {
-      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
-      else Reflect.deleteProperty(navigator, "clipboard");
-    }
+    await expectCopiedCommand(root, command);
   }));
 
 it("renders decoded Markdown escapes and shows their raw Python spelling", (context) =>
@@ -338,17 +408,17 @@ it("keeps a note written to an untyped file in Python colors", (context) =>
       ),
     ).toBeNull();
     const block = root.querySelector(body)!;
-    expect(block.textContent).toBe(script);
-    expect(characterColors(block)).toEqual(
+    expect(block.textContent).toBe(script + "\n");
+    expect(characterColors(block).slice(0, script.length)).toEqual(
       characterColors(root.querySelector("#untyped-python-reference")!),
     );
   }));
 
 it("renders nested rich Markdown as a sibling between two code blocks", (context) =>
   run(context, async ({ root }) => {
-    const markdown = "## Section\n\n- List item";
+    const markdown = "## Section\n\n- List item\n";
     const prefix = 'note = """\n';
-    const suffix = '\n"""';
+    const suffix = '\n\n"""';
     const start = prefix.length;
     const end = start + markdown.length;
     const text = prefix + markdown + suffix;
@@ -397,8 +467,15 @@ it("renders nested rich Markdown as a sibling between two code blocks", (context
     expect(rich!.classList.contains("source-tree-rich-block")).toBe(true);
     expect(rich!.querySelector("h2")?.textContent).toBe("Section");
     expect(rich!.querySelector("li")?.textContent).toBe("List item");
+    await actStep(() => {
+      rich!
+        .querySelector<HTMLButtonElement>('button[title="Show source"]')!
+        .click();
+    });
+    expect(rich!.querySelector("pre")?.textContent).toBe(markdown + "\n");
     expect(after!.classList.contains("source-tree-block-end")).toBe(true);
-    expect(after!.textContent).toBe(suffix);
+    expect(after!.textContent).toBe(suffix.slice(1));
+    expect(after!.firstChild?.textContent).toBe("\n");
   }));
 
 it("renders inline Python without the semantic shell script selector", (context) =>
@@ -1133,7 +1210,7 @@ it("shows the exact source of both rich heredocs inside the semantic write", (co
     });
     expect(
       blocks().map((block) => block.querySelector("pre")?.textContent),
-    ).toEqual([markdownBody, secondBody]);
+    ).toEqual([markdownBody + "\n", secondBody + "\n"]);
   }));
 
 it("preserves authored spaces in a prose Markdown source tree", (context) =>
@@ -1203,7 +1280,7 @@ it.for([
       const source = ".source-tree-rich-block pre";
       await poll(coloredPre(root, source));
       expectHighlightedPre(root, source);
-      expect(root.querySelector(source)?.textContent).toBe(markdownBody);
+      expect(root.querySelector(source)?.textContent).toBe(markdownBody + "\n");
       expect(root.querySelector(preview)).toBeNull();
     }),
 );
@@ -1327,11 +1404,19 @@ it.for([
         Array.from(
           tree.querySelectorAll("pre.source-tree-block"),
           (pre) => pre.textContent,
-        ).join(""),
-      ).toBe(command);
+        ),
+      ).toEqual(
+        keepsWrapper
+          ? [
+              "bash -c 'python3 - <<PY\n",
+              "print(7)\n",
+              `PY'${suffix}\nouter\nDOC`,
+            ]
+          : [command],
+      );
       const bodyBlocks = Array.from(
         tree.querySelectorAll("pre.source-tree-block"),
-      ).filter((block) => block.textContent === "print(7)");
+      ).filter((block) => block.textContent === "print(7)\n");
       expect(bodyBlocks).toHaveLength(keepsWrapper ? 1 : 0);
       expect(
         root.querySelector('[data-testid="semantic-shell-script"]') !== null,
@@ -1391,7 +1476,7 @@ it.for(scopeCommands)(
       expect(root.querySelector(heading)?.textContent).toBe("Scope sibling");
       const bodyBlocks = Array.from(
         root.querySelectorAll(`${treeSelector} > pre.source-tree-block`),
-      ).filter((block) => block.textContent === "print(7)");
+      ).filter((block) => block.textContent === "print(7)\n");
       expect(bodyBlocks).toHaveLength(keepsPython ? 1 : 0);
       expect(
         root.querySelector('[data-testid="semantic-shell-script"]') !== null,
@@ -1411,7 +1496,7 @@ it("renders a piped Python heredoc inside the script wrapper", (context) =>
       ready: () =>
         Array.from(
           root.querySelectorAll(`${script} pre.source-tree-block`),
-        ).some((block) => block.textContent === "print(1)"),
+        ).some((block) => block.textContent === "print(1)\n"),
     });
   }));
 
@@ -1486,16 +1571,17 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
       const blocks = Array.from(
         root.querySelectorAll(`${treeSelector} > .source-tree-block`),
       );
-      let index = 0;
       expect(
-        blocks
-          .map((block) =>
-            block.matches(".source-tree-rich-block")
-              ? "# " + renderedHeadings[index++]!
-              : block.textContent,
-          )
-          .join(""),
-      ).toBe(command);
+        blocks.map((block) =>
+          block.matches(".source-tree-rich-block")
+            ? block.querySelector("h1")?.textContent
+            : block.textContent,
+        ),
+      ).toEqual(
+        renderedHeadings.length === 2
+          ? ["cat > a.md <<'A'\n", "a", "A\ncat > b.md <<'B'\n", "partial", "B"]
+          : ["cat > a.md <<'A'\n", "a", "A\n" + command.slice(first.length)],
+      );
       writeText.mockClear();
       root
         .querySelector<HTMLButtonElement>(`${treeSelector} > button`)!

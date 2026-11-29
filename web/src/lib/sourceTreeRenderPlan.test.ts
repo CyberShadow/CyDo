@@ -192,10 +192,13 @@ describe("source tree render plan", () => {
           kind: "rich",
           mode: "rich-markdown",
           text: markdown.text,
-          sourceText: raw,
-          sourceSpan: { start: prefix.length, end: prefix.length + raw.length },
+          sourceText: raw + "\n",
+          sourceSpan: {
+            start: prefix.length,
+            end: prefix.length + raw.length + 1,
+          },
         },
-        { kind: "inline", text: suffix },
+        { kind: "inline", text: suffix.slice(1) },
       ],
     });
   });
@@ -224,7 +227,7 @@ describe("source tree render plan", () => {
     expect(buildSourceRenderPieces(root)[1]).toMatchObject({
       mode: "rich-code",
       language: "javascript",
-      sourceText: javascript.text,
+      sourceText: javascript.text + "\n",
       pieces: [
         { kind: "inline", text: "const script = `" },
         {
@@ -236,10 +239,10 @@ describe("source tree render plan", () => {
             { kind: "inline", text: 'note = """\n' },
             {
               mode: "rich-markdown",
-              sourceText: markdown.text,
-              sourceSpan: { start: 11, end: 11 + markdown.text.length },
+              sourceText: markdown.text + "\n",
+              sourceSpan: { start: 11, end: 12 + markdown.text.length },
             },
-            { kind: "inline", text: '\n"""' },
+            { kind: "inline", text: '"""' },
           ],
         },
         { kind: "inline", text: "`;" },
@@ -392,7 +395,7 @@ describe("source tree render plan", () => {
     expect(rich?.kind).toBe("rich");
     if (!rich || rich.kind !== "rich") return;
     expect(rich.text).toBe('<svg a="b"></svg>');
-    expect(rich.sourceText).toBe('<svg a=\\"b\\"></svg>');
+    expect(rich.sourceText).toBe('<svg a=\\"b\\"></svg>\n');
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(command);
   });
 
@@ -454,13 +457,13 @@ describe("source tree render plan", () => {
     if (!rich || rich.kind !== "rich") return;
     expect(rich.sourceSpan).toEqual({
       start: command.indexOf("<svg"),
-      end: command.indexOf("\nEOF'"),
+      end: command.indexOf("\nEOF'") + 1,
     });
     expect(rich.text).toBe(
       "<svg xmlns=http://www.w3.org/2000/svg width=32 height=32><text y=20>$literal</text></svg>",
     );
     expect(rich.sourceText).toBe(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><text y="20">"\'$literal</text></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><text y="20">"\'$literal</text></svg>\n',
     );
     expect(pieces.map(sourceTextOfPiece).join("")).toBe(command);
   });
@@ -504,8 +507,8 @@ describe("source tree render plan", () => {
 
     expect(pieces.map((piece) => piece.sourceSpan)).toEqual([
       { start: 0, end: 29 },
-      { start: 29, end: 37 },
-      { start: 37, end: 56 },
+      { start: 29, end: 38 },
+      { start: 38, end: 56 },
     ]);
   });
 
@@ -539,11 +542,11 @@ describe("source tree render plan", () => {
     if (!rich) return;
     expect(rich.mode).toBe("rich-code");
     expect(rich.text).toBe("print(1)");
-    expect(rich.sourceText).toBe("print(1)");
+    expect(rich.sourceText).toBe("print(1)\r\n");
     expect(pieces.map((piece) => piece.sourceSpan)).toEqual([
       { start: 0, end: 17 },
-      { start: 17, end: 25 },
-      { start: 25, end: 30 },
+      { start: 17, end: 27 },
+      { start: 27, end: 30 },
     ]);
     expect(command.slice(25)).toBe("\r\nEOF");
   });

@@ -130,15 +130,18 @@ function SourceInlineEmbedView({
 
 function SourceRichEmbedView({
   piece,
+  terminator,
   preClass,
   blockClass,
 }: {
   piece: Extract<SourceRenderPiece, { kind: "rich" }>;
+  terminator: string;
   preClass: string;
   blockClass?: string;
 }) {
+  const sourceText = piece.sourceText + terminator;
   const sourceTokens = useHighlight(
-    piece.mode === "rich-markdown" ? piece.sourceText : null,
+    piece.mode === "rich-markdown" ? sourceText : null,
     piece.mode === "rich-markdown" ? "markdown" : null,
   );
   const blockClassName = blockClass ? ` ${blockClass}` : "";
@@ -157,8 +160,8 @@ function SourceRichEmbedView({
         <SourceRenderedToggle
           defaultSource={false}
           sourceView={
-            <CodePre class={preClass} copyText={piece.sourceText}>
-              {renderHighlightedSource(piece.sourceText, sourceTokens)}
+            <CodePre class={preClass} copyText={sourceText}>
+              {renderHighlightedSource(sourceText, sourceTokens)}
             </CodePre>
           }
           renderedView={
@@ -190,7 +193,7 @@ function SourceRichEmbedView({
       <FileContentPreview
         filePath={piece.document.filePath}
         content={piece.text}
-        sourceContent={piece.sourceText}
+        sourceContent={sourceText}
         defaultSource={false}
       />
     </div>
@@ -201,12 +204,14 @@ type InlineBlock = {
   kind: "inline";
   id: string;
   pieces: Array<Extract<SourceRenderPiece, { kind: "inline" }>>;
+  terminator: string;
 };
 
 type RichBlock = {
   kind: "rich";
   id: string;
   piece: Extract<SourceRenderPiece, { kind: "rich" }>;
+  terminator: string;
 };
 
 type RenderBlock = InlineBlock | RichBlock;
@@ -223,6 +228,7 @@ function toRenderBlocks(
       kind: "inline",
       id: prefix + inline[0]!.id,
       pieces: inline,
+      terminator: "",
     });
     inline = [];
   };
@@ -234,10 +240,11 @@ function toRenderBlocks(
     flushInline();
     const id = prefix + piece.id;
     if (piece.mode === "rich-code" && !piece.document) {
-      for (const block of toRenderBlocks(piece.pieces, id + "."))
-        blocks.push(block);
+      const expanded = toRenderBlocks(piece.pieces, id + ".");
+      if (piece.terminator) expanded.at(-1)!.terminator += piece.terminator;
+      for (const block of expanded) blocks.push(block);
     } else {
-      blocks.push({ kind: "rich", id, piece });
+      blocks.push({ kind: "rich", id, piece, terminator: "" });
     }
   }
   flushInline();
@@ -283,11 +290,13 @@ export function SourceNodeView({
                 tokens={inlineHighlights?.get(piece.highlightSource)}
               />
             ))}
+            {block.terminator}
           </pre>
         ) : (
           <SourceRichEmbedView
             key={block.id}
             piece={block.piece}
+            terminator={block.terminator}
             preClass={preClass}
             blockClass={blockClass}
           />

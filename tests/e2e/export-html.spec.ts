@@ -46,8 +46,8 @@ const ESM_HOST = "esm.sh";
 const COMPOUND_COMMAND =
   "cd /tmp && python3 - <<'EOF'\nprint(1)\nEOF\ngit diff | cat";
 const COMPOUND_HEADER = "cd /tmp && python3 - <<'EOF'\n";
-const COMPOUND_BODY = "print(1)";
-const COMPOUND_FOOTER = "\nEOF\ngit diff | cat";
+const COMPOUND_BODY = "print(1)\n";
+const COMPOUND_FOOTER = "EOF\ngit diff | cat";
 const RICH_EXPORT_MARKER = "rich-export-marker";
 const RUST_SOURCE = 'fn main() {\n    println!("rust-export-marker");\n}';
 const MERMAID_SOURCE = "graph TD\n  Export[Export] --> Ready[Ready]";

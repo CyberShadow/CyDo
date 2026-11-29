@@ -31,6 +31,7 @@ export type SourceRenderPiece =
       id: string;
       text: string;
       sourceText: string;
+      terminator: string;
       language: string;
       document?: EmbedSegment["document"];
       sourceSpan: SourceSpan;
@@ -88,6 +89,31 @@ function walkSourceRenderPieces(
     const segment = node.segments[i]!;
     const segPath = `${path}.${i}`;
     if (segment.kind === "text") {
+      const previous = pieces.at(-1);
+      let text = segment;
+      if (previous?.kind === "rich" && previous.id === `${path}.${i - 1}`) {
+        const start = segment.span.start;
+        const prefix = node.text.slice(
+          start,
+          Math.min(start + 2, segment.span.end),
+        );
+        const length = prefix.startsWith("\r\n")
+          ? 2
+          : Number(prefix.startsWith("\n"));
+        if (length > 0) {
+          const end = start + length;
+          const raw = projection.mapSpan({ start, end });
+          if (!raw) return false;
+          const terminator = root.text.slice(raw.start, raw.end);
+          previous.sourceText += terminator;
+          previous.sourceSpan = {
+            start: previous.sourceSpan.start,
+            end: raw.end,
+          };
+          previous.terminator = terminator;
+          text = { ...segment, span: { start: end, end: segment.span.end } };
+        }
+      }
       if (
         !pushInlineTextPiece(
           root,
@@ -95,7 +121,7 @@ function walkSourceRenderPieces(
           projection,
           segPath,
           projectedInline,
-          segment,
+          text,
           pieces,
         )
       )
@@ -147,6 +173,7 @@ function walkSourceRenderPieces(
       id: segPath,
       text: segment.content.text,
       sourceText: rawText,
+      terminator: "",
       language: segment.content.language,
       document: segment.document,
       sourceSpan,

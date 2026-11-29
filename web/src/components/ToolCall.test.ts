@@ -2460,8 +2460,8 @@ describe("ToolCall asynchronous shell source tree", () => {
     const blocks = root.querySelectorAll("pre.write-content.source-tree-block");
     expect(blocks).toHaveLength(3);
     expect(blocks[0]?.textContent).toContain("python3 - <<EOF");
-    expect(blocks[1]?.textContent).toBe("print(1)");
-    expect(blocks[2]?.textContent).toBe("\r\nEOF");
+    expect(blocks[1]?.textContent).toBe("print(1)\r\n");
+    expect(blocks[2]?.textContent).toBe("EOF");
   });
 
   it("preserves mixed line endings and escaped quotes in highlighted Bash input", async () => {

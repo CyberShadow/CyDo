@@ -94,8 +94,12 @@ it("renders a Python Markdown note through an escaped exec_command string", (con
   }));
 
 it.for([
-  ["template", templateCell, body],
-  ["double-quoted string", escapedCell, JSON.stringify(body).slice(1, -1)],
+  ["template", templateCell, body + "\n"],
+  [
+    "double-quoted string",
+    escapedCell,
+    JSON.stringify(body + "\n").slice(1, -1),
+  ],
 ] as const)(
   "renders Markdown from a %s operand",
   ([, cell, rawBody], context) =>

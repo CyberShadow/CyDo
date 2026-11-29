@@ -266,7 +266,7 @@ it.each([
         pieces
           .filter((piece) => piece.kind === "rich")
           .map((piece) => [piece.language, piece.sourceText]),
-      ).toEqual(keepsWrapper ? [["python", "print(7)"]] : []);
+      ).toEqual(keepsWrapper ? [["python", "print(7)\n"]] : []);
       expect(
         pieces
           .map((piece) =>

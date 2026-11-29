@@ -389,7 +389,7 @@ it("projects a Markdown heredoc through a nested zsh command into escaped JavaSc
     [[0, 0], "bash", "inline"],
     [[0, 0, 0], "markdown", "rich"],
   ]);
-  const rawBody = String.raw`# Title\n\nSome *markdown*`;
+  const rawBody = String.raw`# Title\n\nSome *markdown*\n`;
   const start = cell.indexOf(rawBody);
   expect(pieces.filter((piece) => piece.kind === "rich")).toMatchObject([
     {
@@ -415,7 +415,7 @@ it("renders Python stdin inside the Bash operand as rich code", async () => {
       language: "python",
       mode: "rich-code",
       text: "print(1)",
-      sourceText: "print(1)",
+      sourceText: "print(1)\n",
     },
   ]);
 });

@@ -346,7 +346,7 @@ test("semantic shell: compound heredoc preserves header and trailing pipeline", 
   ).toBeVisible({ timeout });
   await expectSourceTreeBlocks(
     sourceTree,
-    ["cd /tmp && python3 - <<'EOF'\n", "print(1)", "\nEOF\ngit diff | cat"],
+    ["cd /tmp && python3 - <<'EOF'\n", "print(1)\n", "EOF\ngit diff | cat"],
     timeout,
   );
   await expect(
