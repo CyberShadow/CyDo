@@ -61,6 +61,8 @@ const testState = vi.hoisted(() => {
     },
     navigate: vi.fn(),
     addToast: vi.fn(),
+    autoConnect: true,
+    reload: vi.fn<() => void>(),
     connection: null as {
       onTaskMessage:
         | ((
@@ -82,6 +84,7 @@ const testState = vi.hoisted(() => {
       onAgentAck: ((tid: number, nonce: string) => void) | null;
       onControlMessage: ((message: ControlMessage) => void) | null;
       onStatusChange: Connection["onStatusChange"];
+      onProtocolMismatch: Connection["onProtocolMismatch"];
       createTask: ReturnType<typeof vi.fn>;
       deleteTask: ReturnType<typeof vi.fn>;
       saveDraft: ReturnType<typeof vi.fn>;
@@ -113,6 +116,7 @@ const testState = vi.hoisted(() => {
     get pathname() {
       return navigatedPath ?? renderedPath();
     },
+    reload: state.reload,
   });
   vi.stubGlobal("CSS", {
     supports: () => false,
@@ -216,10 +220,11 @@ vi.mock("./connection", () => {
     onAgentAck: ((tid: number, nonce: string) => void) | null = null;
     onControlMessage: ((message: ControlMessage) => void) | null = null;
     onStatusChange: Connection["onStatusChange"] = null;
+    onProtocolMismatch: Connection["onProtocolMismatch"] = null;
     onClientError: ((message: string) => void) | null = null;
 
     readonly connect = vi.fn(() => {
-      this.onStatusChange?.("connected");
+      if (testState.autoConnect) this.onStatusChange?.("connected");
     });
     readonly disconnect = vi.fn(() => {
       this.onStatusChange?.("disconnected");
@@ -683,6 +688,7 @@ describe("submission acknowledgement routing", () => {
     testState.hidden = true;
     testState.animationFrames.clear();
     testState.nextAnimationFrame = 0;
+    testState.autoConnect = true;
     testState.connection = null;
     testState.navigate
       .mockReset()
@@ -5159,6 +5165,134 @@ describe("submission acknowledgement routing", () => {
     expect(copiedEntries.get(1_000)).toBeLessThanOrEqual(
       12 * Math.max(copiedEntries.get(100)!, 100),
     );
+  });
+
+  describe("protocol mismatch and outbox replay", () => {
+    const reloadKey = "cydo.protocolReload.v1";
+    const localBuild = "page-build";
+    const serverBuild = "disk-build";
+    const pendingSend: OutboxEntry = {
+      tid: 903,
+      nonce: "survive-protocol-mismatch",
+      content: [{ type: "text", text: "send after reconnect" }],
+      createdAt: 0,
+    };
+    const snapshot = {
+      type: "tasks_list",
+      complete: true,
+      tasks: [activeSnapshot(pendingSend.tid)],
+    } satisfies ControlMessage;
+    let script: HTMLScriptElement;
+    const reload = testState.reload;
+
+    beforeEach(() => {
+      testState.autoConnect = false;
+      script = document.createElement("script");
+      script.type = "module";
+      script.src = `/assets/index-${localBuild}.js`;
+      document.head.append(script);
+      reload.mockReset();
+      sessionStorage.removeItem(reloadKey);
+      testState.outboxEntries = [{ ...pendingSend }];
+    });
+
+    afterEach(() => {
+      reload.mockReset();
+      script.remove();
+      sessionStorage.removeItem(reloadKey);
+    });
+
+    it("records the stale page reload and preserves the queued send", async () => {
+      await renderManager();
+      const connection = testState.connection!;
+      reload.mockImplementation(() => {
+        expect(JSON.parse(sessionStorage.getItem(reloadKey)!)).toEqual({
+          from: localBuild,
+          to: serverBuild,
+        });
+      });
+
+      await act(() => connection.onProtocolMismatch?.(serverBuild));
+
+      expect(reload).toHaveBeenCalledOnce();
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+      expect(testState.outboxEntries).toEqual([pendingSend]);
+    });
+
+    it("pauses replay until a matching connection clears the server mismatch notice", async () => {
+      sessionStorage.setItem(
+        reloadKey,
+        JSON.stringify({ from: localBuild, to: serverBuild }),
+      );
+      await renderManager();
+      const connection = testState.connection!;
+
+      await act(() => connection.onProtocolMismatch?.(localBuild));
+
+      expect(reload).not.toHaveBeenCalled();
+      expect(manager!.localNotices.protocol_mismatch).toMatchObject({
+        level: "alert",
+      });
+      expect(manager!.localNotices.protocol_mismatch?.impact).toMatch(
+        /restart/i,
+      );
+      expect(
+        manager!.localNotices.protocol_mismatch?.action_kind,
+      ).toBeUndefined();
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+      expect(testState.outboxEntries).toEqual([pendingSend]);
+
+      await act(() => connection.onStatusChange?.("connected"));
+
+      expect(manager!.localNotices.protocol_mismatch).toBeUndefined();
+      expect(sessionStorage.getItem(reloadKey)).toBeNull();
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+
+      await act(() => {
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(snapshot);
+      });
+      await renderManager();
+
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        pendingSend.tid,
+        pendingSend.content,
+        pendingSend.nonce,
+      );
+      expect(reload).not.toHaveBeenCalled();
+    });
+
+    it("offers manual reload after an automatic reload for the same build pair", async () => {
+      sessionStorage.setItem(
+        reloadKey,
+        JSON.stringify({ from: localBuild, to: serverBuild }),
+      );
+      await renderManager();
+
+      await act(() => testState.connection!.onProtocolMismatch?.(serverBuild));
+
+      expect(reload).not.toHaveBeenCalled();
+      expect(manager!.localNotices.protocol_mismatch).toMatchObject({
+        level: "alert",
+        action_kind: "reload",
+      });
+    });
+
+    it("allows an automatic reload when the target build changes", async () => {
+      sessionStorage.setItem(
+        reloadKey,
+        JSON.stringify({ from: localBuild, to: "previous-disk-build" }),
+      );
+      await renderManager();
+
+      await act(() => testState.connection!.onProtocolMismatch?.(serverBuild));
+
+      expect(reload).toHaveBeenCalledOnce();
+      expect(JSON.parse(sessionStorage.getItem(reloadKey)!)).toEqual({
+        from: localBuild,
+        to: serverBuild,
+      });
+    });
   });
 
   it("replays an outbox entry only after a fresh epoch tasks list", async () => {

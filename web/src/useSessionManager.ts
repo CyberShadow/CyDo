@@ -19,6 +19,12 @@ import {
   type ConnectionStatus,
   type DraftSaveTrigger,
 } from "./connection";
+import {
+  classifyProtocolMismatch,
+  clearReloadAttempt,
+  readReloadAttempt,
+  recordReloadAttempt,
+} from "./protocolGate";
 import type {
   AgentUsageMessage,
   AgnosticEvent,
@@ -674,8 +680,6 @@ function readLocalBuildId(): string {
   const match = script?.src.match(/\/assets\/index-([^.]+)\.js/);
   return match?.[1] ?? "";
 }
-
-const localBuildId = readLocalBuildId();
 
 export function useTaskManager(
   addToast: (
@@ -2225,6 +2229,7 @@ export function useTaskManager(
           setCustomCss(msg.custom_css);
           heicConversionRef.current = msg.heic_conversion;
           setHeicConversion(msg.heic_conversion);
+          const localBuildId = readLocalBuildId();
           const serverBuildId = msg.build_id;
           if (
             serverBuildId.length > 0 &&
@@ -2315,6 +2320,7 @@ export function useTaskManager(
   );
 
   useEffect(() => {
+    const localBuildId = readLocalBuildId();
     const conn = new Connection(localBuildId);
     connRef.current = conn;
 
@@ -2559,6 +2565,45 @@ export function useTaskManager(
       }));
     };
 
+    conn.onProtocolMismatch = (serverBuildId) => {
+      const action = classifyProtocolMismatch(
+        localBuildId,
+        serverBuildId,
+        readReloadAttempt(),
+      );
+      switch (action) {
+        case "reload":
+          recordReloadAttempt({ from: localBuildId, to: serverBuildId! });
+          location.reload();
+          break;
+        case "stale_server":
+          setLocalNotices((prev) => ({
+            ...prev,
+            protocol_mismatch: {
+              level: "alert",
+              description:
+                "The running CyDo server does not match this UI's protocol.",
+              impact:
+                "Sending is paused and unsent messages are kept. Restart the server, or rebuild the frontend.",
+            },
+          }));
+          break;
+        case "reload_failed":
+          setLocalNotices((prev) => ({
+            ...prev,
+            protocol_mismatch: {
+              level: "alert",
+              description:
+                "Reloading did not load a UI that matches the CyDo server's protocol.",
+              impact: "Sending is paused and unsent messages are kept.",
+              action: "Reload",
+              action_kind: "reload",
+            },
+          }));
+          break;
+      }
+    };
+
     conn.onStatusChange = (status) => {
       setConnectionStatus(status);
       if (status === "disconnected") {
@@ -2594,6 +2639,12 @@ export function useTaskManager(
         setTasksListEpoch(null);
         setAgentUsage({});
       } else {
+        clearReloadAttempt();
+        setLocalNotices((prev) => {
+          if (!("protocol_mismatch" in prev)) return prev;
+          const { protocol_mismatch: _, ...rest } = prev;
+          return rest;
+        });
         openConnectionEpochRef.current = connectionEpochRef.current;
         tasksListAcceptedTidsRef.current.clear();
         tasksListPhaseRef.current = "awaiting";

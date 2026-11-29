@@ -1,9 +1,27 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { AgnosticEvent, ControlMessage } from "../protocol";
+import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
+import type {
+  AgnosticEvent,
+  ControlMessage,
+  ServerStatusMessage,
+} from "../protocol";
 import { makeTaskState } from "../types";
 import { HarnessClient } from "./client";
 
 const sockets: MockWebSocket[] = [];
+
+const matchingServerStatus: ServerStatusMessage = {
+  type: "server_status",
+  protocol_fingerprint: PROTOCOL_FINGERPRINT,
+  build_id: "server-build",
+  dev_mode: false,
+  auth_enabled: false,
+  ui: {
+    usage: { coloring: "pace", remaining: false },
+    sidebar: { order: "oldest_first", sort: "creation" },
+  },
+  heic_conversion: { available: true },
+};
 
 class MockWebSocket {
   static readonly OPEN = 1;
@@ -31,6 +49,11 @@ class MockWebSocket {
   }
 }
 
+function completeHandshake(socket: MockWebSocket) {
+  socket.receive(matchingServerStatus);
+  return socket;
+}
+
 beforeEach(() => {
   vi.stubGlobal("WebSocket", MockWebSocket);
   vi.useFakeTimers();
@@ -44,7 +67,7 @@ afterEach(() => {
 
 it("waits for a complete task list on the new socket", async () => {
   const client = new HarnessClient();
-  const oldSocket = sockets[0]!;
+  const oldSocket = completeHandshake(sockets[0]!);
   oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
   await client.waitForTaskList();
 
@@ -54,7 +77,7 @@ it("waits for a complete task list on the new socket", async () => {
   const completed = vi.fn();
   const reconnect = client.reconnect().then(completed);
   expect(sockets).toHaveLength(2);
-  const newSocket = sockets[1]!;
+  const newSocket = completeHandshake(sockets[1]!);
   expect(newSocket.url).toBe(oldSocket.url);
 
   newSocket.receive({ type: "tasks_list", tasks: [], complete: false });
@@ -66,7 +89,7 @@ it("waits for a complete task list on the new socket", async () => {
   oldSocket.onerror?.();
   await vi.advanceTimersByTimeAsync(50);
   expect(completed).not.toHaveBeenCalled();
-  expect(client.frames).toHaveLength(2);
+  expect(client.frames).toHaveLength(4);
 
   newSocket.receive({ type: "tasks_list", tasks: [], complete: true });
   await vi.advanceTimersByTimeAsync(50);
@@ -76,7 +99,7 @@ it("waits for a complete task list on the new socket", async () => {
 
 it("discards old tasks and subscriptions while retaining frames and unknown diagnostics", async () => {
   const client = new HarnessClient();
-  const oldSocket = sockets[0]!;
+  const oldSocket = completeHandshake(sockets[0]!);
   oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
   const taskCreated = { type: "task_created", tid: 2 } as const;
   oldSocket.receive({ type: "task_created", tid: 1 });
@@ -97,7 +120,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
 
   client.disconnect();
   const reconnect = client.reconnect();
-  const newSocket = sockets[1]!;
+  const newSocket = completeHandshake(sockets[1]!);
   newSocket.receive({ type: "tasks_list", tasks: [], complete: true });
   await vi.advanceTimersByTimeAsync(50);
   await reconnect;
@@ -105,6 +128,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   expect(client.tasks.size).toBe(0);
   expect(client.frames).toEqual([
     ...oldFrames,
+    matchingServerStatus,
     { type: "tasks_list", tasks: [], complete: true },
   ]);
   expect(client.unknownAgentData()).toEqual([
@@ -141,7 +165,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
 
 it("replaces live messages with the empty replay", async () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
   socket.receive({ type: "task_history_start", tid: 1, total: 0 });
   socket.receive({ type: "task_history_end", tid: 1 });
@@ -260,7 +284,7 @@ it("returns one match and times out on zero", async () => {
 
 it("returns the replay state even when a live message arrives before the next poll", async () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   const live = {
     type: "item/started",
     item_type: "user_message",
@@ -291,7 +315,7 @@ it("returns the replay state even when a live message arrives before the next po
 
 it("balances pending replies after a server-initiated task reload", () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
   socket.receive({ type: "task_history_start", tid: 1, total: 0 });
   socket.receive({ type: "task_history_end", tid: 1 });
@@ -328,7 +352,7 @@ function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
 
 it("rejects ambiguous attribution before either distinct bundle arrives", async () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
   const explicit = client.reloadHistory(1);
   expect(socket.sentFrames()).toEqual([{ type: "request_history", tid: 1 }]);
@@ -351,7 +375,7 @@ it("rejects ambiguous attribution before either distinct bundle arrives", async 
 
 it("applies overlapping background history bundles without duplicating the final user row", () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
   socket.receive({ type: "task_reload", tid: 1 });
   expect(socket.sentFrames()).toHaveLength(2);
@@ -367,7 +391,7 @@ it("applies overlapping background history bundles without duplicating the final
 
 it("drains pending history and rejects an explicit reload when the task is deleted", async () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
   historyReply(socket, 1);
   await client.waitForHistory();
@@ -392,7 +416,7 @@ it("drains pending history and rejects an explicit reload when the task is delet
 
 it("does not request history when an observed root task reloads", () => {
   const observer = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({
     type: "tasks_list",
     tasks: [
@@ -427,7 +451,7 @@ it("does not request history when an observed root task reloads", () => {
 
 it("resets known inactive tasks without requesting history", () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({
     type: "task_updated",
     task: {
@@ -448,7 +472,7 @@ it("resets known inactive tasks without requesting history", () => {
 
 it("ignores a reload for an unknown task and rejects explicit requests for it", async () => {
   const client = new HarnessClient();
-  const socket = sockets[0]!;
+  const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_reload", tid: 5 });
   client.assertHealthy();
   await expect(client.reloadHistory(5)).rejects.toThrow(

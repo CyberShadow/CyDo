@@ -5,7 +5,7 @@ import type {
   ContentBlock,
   TaskOverrides,
 } from "./protocol";
-import { dispatchServerFrame } from "./frameDispatch";
+import { dispatchServerFrame, ServerFrameGate } from "./frameDispatch";
 
 // This module holds stateful class instances that can't be hot-replaced.
 // Force a full page reload when it changes.
@@ -57,6 +57,7 @@ export class Connection {
     | null = null;
   onAgentAck: ((tid: number, nonce: string) => void) | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
+  onProtocolMismatch: ((serverBuildId: string | null) => void) | null = null;
   onSessionEnded: (() => void) | null = null;
   onStatusChange: ((status: ConnectionStatus) => void) | null = null;
   onClientError: ((message: string) => void) | null = null;
@@ -88,6 +89,7 @@ export class Connection {
       : "";
     const ws = new WebSocket(`${proto}//${location.host}/ws${buildQuery}`);
     this.ws = ws;
+    this.status = "connecting";
     ws.binaryType = "arraybuffer";
 
     type RawFrame = string | ArrayBuffer;
@@ -151,35 +153,51 @@ export class Connection {
       });
     };
 
+    const protocolGate = new ServerFrameGate(
+      (serverBuildId) => {
+        teardownRawFrameGate();
+        this.onProtocolMismatch?.(serverBuildId);
+      },
+      () => {
+        this.status = "connected";
+        this.onStatusChange?.(this.status);
+      },
+    );
+
     const dispatchFrame = (data: RawFrame) => {
       let text = "";
       const frameState = { armedGate: false };
       try {
         text = typeof data === "string" ? data : new TextDecoder().decode(data);
         const raw = JSON.parse(text) as Record<string, unknown>;
-        dispatchServerFrame(raw, {
-          onControlMessage: (message) => {
-            if (message.type === "tasks_list") {
-              if (!firstTaskListSeen) {
-                firstTaskListSeen = true;
-                if (!document.hidden) {
-                  gatePaused = true;
-                  frameState.armedGate = true;
-                  scheduleGateRelease();
+        dispatchServerFrame(
+          raw,
+          {
+            onControlMessage: (message) => {
+              if (message.type === "tasks_list") {
+                if (!firstTaskListSeen) {
+                  firstTaskListSeen = true;
+                  if (!document.hidden) {
+                    gatePaused = true;
+                    frameState.armedGate = true;
+                    scheduleGateRelease();
+                  }
                 }
               }
-            }
-            this.onControlMessage?.(message);
+              this.onControlMessage?.(message);
+            },
+            onTaskMessage: this.onTaskMessage,
+            onHistoryBoundaryReplaced: this.onHistoryBoundaryReplaced,
+            onUnconfirmedUserMessage: this.onUnconfirmedUserMessage,
+            onAgentAck: this.onAgentAck,
+            reportClientError: (message, detail) => {
+              this.reportClientError(message, detail);
+            },
           },
-          onTaskMessage: this.onTaskMessage,
-          onHistoryBoundaryReplaced: this.onHistoryBoundaryReplaced,
-          onUnconfirmedUserMessage: this.onUnconfirmedUserMessage,
-          onAgentAck: this.onAgentAck,
-          reportClientError: (message, detail) => {
-            this.reportClientError(message, detail);
-          },
-        });
+          protocolGate,
+        );
       } catch (e) {
+        protocolGate.accept(null);
         if (frameState.armedGate) clearPausedGate();
         if (!text)
           text =
@@ -189,12 +207,6 @@ export class Connection {
           e,
         );
       }
-    };
-
-    ws.onopen = () => {
-      if (!isCurrent()) return;
-      this.status = "connected";
-      this.onStatusChange?.(this.status);
     };
 
     ws.onclose = async () => {
@@ -230,7 +242,7 @@ export class Connection {
   }
 
   private send(data: string): boolean {
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.status === "connected" && this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(data);
       return true;
     }

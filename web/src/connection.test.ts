@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "./connection";
+import {
+  PROTOCOL_FINGERPRINT,
+  type ServerStatusMessage,
+} from "./generated/protocol";
 
 class MockWebSocket {
   static OPEN = 1;
@@ -109,6 +113,25 @@ function taskEvent(tid: number) {
   return JSON.stringify({ tid, event: { type: "turn/stop" } });
 }
 
+const matchingServerStatus = {
+  type: "server_status",
+  protocol_fingerprint: PROTOCOL_FINGERPRINT,
+  build_id: "server-build",
+  dev_mode: false,
+  auth_enabled: false,
+  ui: {
+    usage: { coloring: "pace", remaining: false },
+    sidebar: { order: "oldest_first", sort: "creation" },
+  },
+  heic_conversion: { available: true },
+} satisfies ServerStatusMessage;
+
+function completeHandshake(socket: MockWebSocket) {
+  socket.emitOpen();
+  socket.emitMessage(JSON.stringify(matchingServerStatus));
+  return socket;
+}
+
 describe("Connection client behavior", () => {
   beforeEach(() => {
     MockWebSocket.instances = [];
@@ -153,7 +176,7 @@ describe("Connection client behavior", () => {
   it("sends a draft trigger alongside the recovery correlation ID", () => {
     const conn = new Connection();
     conn.connect();
-    const socket = MockWebSocket.instances[0]!;
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
     expect(
       conn.saveDraft(42, "rejected draft", "recovery", "submission-id"),
     ).toBe(true);
@@ -173,7 +196,7 @@ describe("Connection client behavior", () => {
   it("reports a draft frame as unsent when the socket is closed", () => {
     const conn = new Connection();
     conn.connect();
-    const socket = MockWebSocket.instances[0]!;
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
     socket.readyState = 3; // WebSocket.CLOSED
 
     expect(conn.saveDraft(42, "local draft", "mount")).toBe(false);
@@ -181,7 +204,7 @@ describe("Connection client behavior", () => {
     conn.disconnect();
   });
 
-  it("reports the first open after an unsuccessful initial attempt", async () => {
+  it("reports the first matching handshake after an unsuccessful initial attempt", async () => {
     vi.useFakeTimers();
     const conn = new Connection();
     const onStatusChange = vi.fn();
@@ -192,19 +215,18 @@ describe("Connection client behavior", () => {
     await vi.runOnlyPendingTimersAsync();
     expect(onStatusChange).not.toHaveBeenCalled();
 
-    MockWebSocket.instances[1]!.emitOpen();
+    completeHandshake(MockWebSocket.instances[1]!);
     expect(onStatusChange).toHaveBeenCalledExactlyOnceWith("connected");
   });
 
-  it("reports connection loss once while retrying and reports recovery on open", async () => {
+  it("reports connection loss once while retrying and reports recovery on a matching handshake", async () => {
     vi.useFakeTimers();
     const conn = new Connection();
     const onStatusChange = vi.fn();
     conn.onStatusChange = onStatusChange;
 
     conn.connect();
-    const firstSocket = MockWebSocket.instances[0]!;
-    firstSocket.emitOpen();
+    const firstSocket = completeHandshake(MockWebSocket.instances[0]!);
     await firstSocket.emitClose();
     expect(onStatusChange.mock.calls).toEqual([
       ["connected"],
@@ -216,7 +238,7 @@ describe("Connection client behavior", () => {
     await vi.runOnlyPendingTimersAsync();
     expect(onStatusChange).toHaveBeenCalledTimes(2);
 
-    MockWebSocket.instances[2]!.emitOpen();
+    completeHandshake(MockWebSocket.instances[2]!);
     expect(onStatusChange.mock.calls).toEqual([
       ["connected"],
       ["disconnected"],
@@ -282,6 +304,153 @@ describe("Connection client behavior", () => {
     expect(ws.close).not.toHaveBeenCalled();
   });
 
+  it("reports connected before dispatching a matching handshake", () => {
+    const conn = new Connection();
+    const received: string[] = [];
+    const onMismatch = vi.fn();
+    conn.onStatusChange = (status) => received.push(status);
+    conn.onControlMessage = (msg) => received.push(msg.type);
+    conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
+    conn.onProtocolMismatch = onMismatch;
+
+    conn.connect();
+    const socket = MockWebSocket.instances[0]!;
+    socket.emitOpen();
+    expect(received).toEqual([]);
+    conn.sendMessage(7, [{ type: "text", text: "hello" }], "nonce");
+    expect(socket.send).not.toHaveBeenCalled();
+
+    socket.emitMessage(JSON.stringify(matchingServerStatus));
+    socket.emitMessage(taskEvent(7));
+
+    expect(received).toEqual(["connected", "server_status", "task:7"]);
+    expect(onMismatch).not.toHaveBeenCalled();
+  });
+
+  it("blocks inbound and outbound traffic on a fingerprint mismatch", () => {
+    const conn = new Connection();
+    const onMismatch = vi.fn();
+    const onStatus = vi.fn();
+    const onControl = vi.fn();
+    const onTask = vi.fn();
+    conn.onProtocolMismatch = onMismatch;
+    conn.onStatusChange = onStatus;
+    conn.onControlMessage = onControl;
+    conn.onTaskMessage = onTask;
+
+    conn.connect();
+    const socket = MockWebSocket.instances[0]!;
+    socket.emitOpen();
+    socket.emitMessage(
+      JSON.stringify({
+        ...matchingServerStatus,
+        protocol_fingerprint: "different",
+      }),
+    );
+    socket.emitMessage(tasksList(true));
+    socket.emitMessage(taskEvent(7));
+    conn.sendMessage(7, [{ type: "text", text: "hello" }], "nonce");
+
+    expect(onMismatch).toHaveBeenCalledExactlyOnceWith(
+      matchingServerStatus.build_id,
+    );
+    expect(onStatus).not.toHaveBeenCalled();
+    expect(onControl).not.toHaveBeenCalled();
+    expect(onTask).not.toHaveBeenCalled();
+    expect(animationFrames.pendingIds()).toEqual([]);
+    expect(socket.send).not.toHaveBeenCalled();
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: "a legacy workspaces_list first frame",
+      frame: { type: "workspaces_list", workspaces: [] },
+      buildId: null,
+    },
+    {
+      name: "a server_status without a fingerprint",
+      frame: { ...matchingServerStatus, protocol_fingerprint: undefined },
+      buildId: matchingServerStatus.build_id,
+    },
+  ])("blocks $name", ({ frame, buildId }) => {
+    const conn = new Connection();
+    const onMismatch = vi.fn();
+    const onControl = vi.fn();
+    conn.onProtocolMismatch = onMismatch;
+    conn.onControlMessage = onControl;
+
+    conn.connect();
+    const socket = MockWebSocket.instances[0]!;
+    socket.emitOpen();
+    socket.emitMessage(JSON.stringify(frame));
+    socket.emitMessage(JSON.stringify(matchingServerStatus));
+
+    expect(onMismatch).toHaveBeenCalledExactlyOnceWith(buildId);
+    expect(onControl).not.toHaveBeenCalled();
+  });
+
+  it.each(["{bad json", "", "bare text"])(
+    "blocks the socket after an undecodable first frame %j",
+    (frame) => {
+      const conn = new Connection();
+      const onMismatch = vi.fn();
+      const onStatus = vi.fn();
+      const onControl = vi.fn();
+      const onTask = vi.fn();
+      conn.onProtocolMismatch = onMismatch;
+      conn.onStatusChange = onStatus;
+      conn.onControlMessage = onControl;
+      conn.onTaskMessage = onTask;
+
+      conn.connect();
+      const socket = MockWebSocket.instances[0]!;
+      socket.emitOpen();
+      socket.emitMessage(frame);
+      socket.emitMessage(JSON.stringify(matchingServerStatus));
+      socket.emitMessage(tasksList(true));
+      socket.emitMessage(taskEvent(7));
+      conn.sendMessage(7, [{ type: "text", text: "hello" }], "nonce");
+
+      expect(onMismatch).toHaveBeenCalledExactlyOnceWith(null);
+      expect(onStatus).not.toHaveBeenCalled();
+      expect(onControl).not.toHaveBeenCalled();
+      expect(onTask).not.toHaveBeenCalled();
+      expect(socket.send).not.toHaveBeenCalled();
+      expect(socket.close).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts a matching handshake on the socket after a blocked one closes", async () => {
+    vi.useFakeTimers();
+    const conn = new Connection();
+    const onMismatch = vi.fn();
+    const onStatus = vi.fn();
+    const onControl = vi.fn();
+    conn.onProtocolMismatch = onMismatch;
+    conn.onStatusChange = onStatus;
+    conn.onControlMessage = onControl;
+
+    conn.connect();
+    const firstSocket = MockWebSocket.instances[0]!;
+    firstSocket.emitOpen();
+    firstSocket.emitMessage(
+      JSON.stringify({ type: "workspaces_list", workspaces: [] }),
+    );
+    expect(onMismatch).toHaveBeenCalledExactlyOnceWith(null);
+    await firstSocket.emitClose();
+    await vi.runOnlyPendingTimersAsync();
+
+    const socket = completeHandshake(MockWebSocket.instances[1]!);
+    socket.emitMessage(tasksList(true));
+    expect(onStatus).toHaveBeenCalledExactlyOnceWith("connected");
+    expect(onControl.mock.calls).toEqual([
+      [matchingServerStatus],
+      [{ type: "tasks_list", complete: true, tasks: [] }],
+    ]);
+    expect(onMismatch).toHaveBeenCalledOnce();
+  });
+
   it("reports task envelopes missing both event payload forms", () => {
     const conn = new Connection();
     const errors: string[] = [];
@@ -290,7 +459,7 @@ describe("Connection client behavior", () => {
     };
 
     conn.connect();
-    const ws = MockWebSocket.instances[0]!;
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
     ws.emitMessage(JSON.stringify({ tid: 7, seq: 1 }));
 
     expect(errors).toEqual([
@@ -317,7 +486,7 @@ describe("Connection client behavior", () => {
         pending: true,
       };
       conn.connect();
-      MockWebSocket.instances[0]!.emitMessage(
+      completeHandshake(MockWebSocket.instances[0]!).emitMessage(
         JSON.stringify({
           tid: 7,
           unconfirmedUserEvent: event,
@@ -344,7 +513,7 @@ describe("Connection client behavior", () => {
     };
 
     conn.connect();
-    const ws = MockWebSocket.instances[0]!;
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
     ws.emitMessage(JSON.stringify({ type: "future_protocol", payload: {} }));
 
     expect(errors).toEqual(["Unknown WebSocket message type: future_protocol"]);
@@ -358,7 +527,7 @@ describe("Connection client behavior", () => {
     };
 
     conn.connect();
-    const ws = MockWebSocket.instances[0]!;
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
     ws.emitMessage(
       JSON.stringify({
         type: "agent_usage",
@@ -370,7 +539,7 @@ describe("Connection client behavior", () => {
       }),
     );
 
-    expect(controls).toEqual(["agent_usage"]);
+    expect(controls).toEqual(["server_status", "agent_usage"]);
   });
 
   describe("incremental task-list gate", () => {
@@ -388,10 +557,11 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
+      parse.mockClear();
       ws.emitMessage(tasksList(true));
 
-      expect(received).toEqual(["tasks_list:true"]);
+      expect(received).toEqual(["server_status", "tasks_list:true"]);
       expect(parse).toHaveBeenCalledTimes(1);
       expect(animationFrames.pendingIds()).toHaveLength(1);
 
@@ -399,18 +569,19 @@ describe("Connection client behavior", () => {
       ws.emitMessage(taskEvent(7));
       ws.emitMessage(JSON.stringify({ type: "title_update" }));
 
-      expect(received).toEqual(["tasks_list:true"]);
+      expect(received).toEqual(["server_status", "tasks_list:true"]);
       expect(parse).toHaveBeenCalledTimes(1);
 
       animationFrames.runNext();
 
-      expect(received).toEqual(["tasks_list:true"]);
+      expect(received).toEqual(["server_status", "tasks_list:true"]);
       expect(parse).toHaveBeenCalledTimes(1);
       expect(animationFrames.pendingIds()).toHaveLength(1);
 
       animationFrames.runNext();
 
       expect(received).toEqual([
+        "server_status",
         "tasks_list:true",
         "task_updated",
         "task:7",
@@ -431,9 +602,11 @@ describe("Connection client behavior", () => {
       conn.onControlMessage = controls;
 
       conn.connect();
-      MockWebSocket.instances[0]!.emitMessage(tasksList(complete, tasks));
+      completeHandshake(MockWebSocket.instances[0]!).emitMessage(
+        tasksList(complete, tasks),
+      );
 
-      expect(controls).not.toHaveBeenCalled();
+      expect(controls).toHaveBeenCalledExactlyOnceWith(matchingServerStatus);
       expect(errors).toHaveLength(1);
       expect(errors[0]).toContain("Failed to parse WebSocket message");
       expect(animationFrames.pendingIds()).toEqual([]);
@@ -447,11 +620,11 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
       ws.emitMessage(tasksList(false));
       ws.emitMessage(taskEvent(3));
 
-      expect(received).toEqual(["tasks_list", "task:3"]);
+      expect(received).toEqual(["server_status", "tasks_list", "task:3"]);
       expect(animationFrames.pendingIds()).toEqual([]);
     });
 
@@ -462,7 +635,7 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
       ws.emitMessage(tasksList(false));
       const firstFrame = animationFrames.pendingIds()[0]!;
       ws.emitMessage(taskEvent(3));
@@ -470,26 +643,26 @@ describe("Connection client behavior", () => {
       setPageHidden(true);
       emitVisibilityChange();
 
-      expect(received).toEqual(["tasks_list", "task:3"]);
+      expect(received).toEqual(["server_status", "tasks_list", "task:3"]);
       expect(animationFrames.cancelled).toContain(firstFrame);
       expect(animationFrames.pendingIds()).toEqual([]);
 
       animationFrames.run(firstFrame, true);
-      expect(received).toEqual(["tasks_list", "task:3"]);
+      expect(received).toEqual(["server_status", "tasks_list", "task:3"]);
     });
 
     it("cleans up the gate when first-list dispatch throws", () => {
       const conn = new Connection();
       const errors: string[] = [];
       const taskMessages = vi.fn();
-      conn.onControlMessage = () => {
-        throw new Error("render failed");
-      };
       conn.onClientError = (message) => errors.push(message);
       conn.onTaskMessage = taskMessages;
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
+      conn.onControlMessage = () => {
+        throw new Error("render failed");
+      };
       ws.emitMessage(tasksList(false));
 
       expect(errors).toHaveLength(1);
@@ -518,7 +691,7 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const firstSocket = MockWebSocket.instances[0]!;
+      const firstSocket = completeHandshake(MockWebSocket.instances[0]!);
       firstSocket.emitMessage(tasksList(false));
       animationFrames.runNext();
       const staleRelease = animationFrames.pendingIds()[0]!;
@@ -528,14 +701,19 @@ describe("Connection client behavior", () => {
       expect(animationFrames.cancelled).toContain(staleRelease);
 
       vi.advanceTimersByTime(2_000);
-      const secondSocket = MockWebSocket.instances[1]!;
       animationFrames.run(staleRelease, true);
       firstSocket.emitMessage(taskEvent(2));
 
-      expect(received).toEqual(["tasks_list:false"]);
+      expect(received).toEqual(["server_status", "tasks_list:false"]);
 
+      const secondSocket = completeHandshake(MockWebSocket.instances[1]!);
       secondSocket.emitMessage(tasksList(true));
-      expect(received).toEqual(["tasks_list:false", "tasks_list:true"]);
+      expect(received).toEqual([
+        "server_status",
+        "tasks_list:false",
+        "server_status",
+        "tasks_list:true",
+      ]);
     });
 
     it("drops an in-flight raw frame after explicit disconnect", () => {
@@ -544,7 +722,7 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = taskMessages;
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
       conn.disconnect();
       ws.emitMessage(taskEvent(7));
 
@@ -561,7 +739,7 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
       ws.emitMessage(tasksList(false));
       ws.emitMessage(JSON.stringify({ type: "task_updated" }));
       ws.emitMessage(taskEvent(8));
@@ -569,7 +747,7 @@ describe("Connection client behavior", () => {
       animationFrames.runNext();
       animationFrames.runNext();
 
-      expect(received).toEqual(["tasks_list", "task_updated"]);
+      expect(received).toEqual(["server_status", "tasks_list", "task_updated"]);
     });
 
     it("discards queued and later raw frames after an error teardown", () => {
@@ -585,7 +763,7 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
       ws.emitMessage(tasksList(false));
       const staleRelease = animationFrames.pendingIds()[0]!;
       ws.emitMessage(taskEvent(9));
@@ -594,7 +772,7 @@ describe("Connection client behavior", () => {
       ws.emitMessage(taskEvent(10));
 
       expect(ws.close).toHaveBeenCalledOnce();
-      expect(received).toEqual(["tasks_list:false"]);
+      expect(received).toEqual(["server_status", "tasks_list:false"]);
     });
 
     it("defers queued binary decoding and parsing until the second animation frame", () => {
@@ -606,7 +784,7 @@ describe("Connection client behavior", () => {
       conn.onTaskMessage = (tid) => received.push(`task:${tid}`);
 
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
       ws.emitMessage(tasksList(true));
       decode.mockClear();
       parse.mockClear();
@@ -626,7 +804,7 @@ describe("Connection client behavior", () => {
 
       expect(decode).toHaveBeenCalledOnce();
       expect(parse).toHaveBeenCalledOnce();
-      expect(received).toEqual(["tasks_list", "task:11"]);
+      expect(received).toEqual(["server_status", "tasks_list", "task:11"]);
     });
   });
 
@@ -652,11 +830,12 @@ describe("Connection client behavior", () => {
     ];
 
     conn.connect();
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
     for (const rejection of rejections) {
-      MockWebSocket.instances[0]!.emitMessage(JSON.stringify(rejection));
+      socket.emitMessage(JSON.stringify(rejection));
     }
 
-    expect(controls).toEqual(rejections);
+    expect(controls).toEqual([matchingServerStatus, ...rejections]);
   });
 
   it("rejects malformed history operation policies", () => {
@@ -664,7 +843,7 @@ describe("Connection client behavior", () => {
     const errors: string[] = [];
     conn.onClientError = (message) => errors.push(message);
     conn.connect();
-    MockWebSocket.instances[0]!.emitMessage(
+    completeHandshake(MockWebSocket.instances[0]!).emitMessage(
       JSON.stringify({
         type: "history_operations",
         tid: 1,
@@ -687,7 +866,7 @@ describe("Connection client behavior", () => {
       conn.onControlMessage = controls;
       conn.onClientError = errors;
       conn.connect();
-      const socket = MockWebSocket.instances[0]!;
+      const socket = completeHandshake(MockWebSocket.instances[0]!);
       const message = {
         type: "history_operations",
         tid: 1,
@@ -730,7 +909,7 @@ describe("Connection client behavior", () => {
     conn.onTaskMessage = ordinary;
     conn.onHistoryBoundaryReplaced = replacement;
     conn.connect();
-    MockWebSocket.instances[0]!.emitMessage(
+    completeHandshake(MockWebSocket.instances[0]!).emitMessage(
       JSON.stringify({
         type: "task_history_boundary_replaced",
         tid: 7,
@@ -749,7 +928,7 @@ describe("Connection client behavior", () => {
     const conn = new Connection();
     conn.connect();
 
-    const ws = MockWebSocket.instances[0]!;
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
     conn.backgroundToolCall(3, "toolu_x");
 
     expect(ws.send).toHaveBeenCalledExactlyOnceWith(
@@ -765,7 +944,7 @@ describe("Connection client behavior", () => {
     const conn = new Connection();
     conn.connect();
 
-    const ws = MockWebSocket.instances[0]!;
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
     conn.promoteTask(7, "destination");
 
     expect(ws.send).toHaveBeenCalledWith(
@@ -780,7 +959,7 @@ describe("Connection client behavior", () => {
   it("serializes history mutation targets with anchor", () => {
     const conn = new Connection();
     conn.connect();
-    const ws = MockWebSocket.instances[0]!;
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
 
     conn.forkTask(7, "boundary-7");
     expect(JSON.parse(ws.send.mock.calls.at(-1)![0] as string)).toEqual({
@@ -812,7 +991,7 @@ describe("Connection client behavior", () => {
     it("serializes correlation without an expected turn count for previews", () => {
       const conn = new Connection();
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
 
       conn.undoTask(
         7,
@@ -841,7 +1020,7 @@ describe("Connection client behavior", () => {
     it("serializes the expected native turn count for a confirmation", () => {
       const conn = new Connection();
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
 
       conn.undoTask(7, "boundary-7", false, true, false, 3);
 
@@ -861,7 +1040,7 @@ describe("Connection client behavior", () => {
     it("omits the expected turn count for history-entry confirmations", () => {
       const conn = new Connection();
       conn.connect();
-      const ws = MockWebSocket.instances[0]!;
+      const ws = completeHandshake(MockWebSocket.instances[0]!);
 
       conn.undoTask(7, "boundary-7", false, true, false, undefined);
 

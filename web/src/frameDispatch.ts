@@ -1,3 +1,4 @@
+import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import type { AgnosticEvent, ControlMessage } from "./protocol";
 
 function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
@@ -54,10 +55,44 @@ interface FrameHandlers {
   reportClientError(message: string, detail?: unknown): void;
 }
 
+export class ServerFrameGate {
+  private state: "awaiting" | "open" | "blocked" = "awaiting";
+
+  constructor(
+    private readonly onMismatch: (serverBuildId: string | null) => void,
+    private readonly onOpen?: () => void,
+  ) {}
+
+  get isOpen() {
+    return this.state === "open";
+  }
+
+  accept(raw: Record<string, unknown> | null): boolean {
+    if (this.state !== "awaiting") return this.isOpen;
+    if (
+      raw?.type === "server_status" &&
+      raw.protocol_fingerprint === PROTOCOL_FINGERPRINT
+    ) {
+      this.state = "open";
+      this.onOpen?.();
+      return true;
+    }
+    this.state = "blocked";
+    this.onMismatch(
+      raw?.type === "server_status" && typeof raw.build_id === "string"
+        ? raw.build_id
+        : null,
+    );
+    return false;
+  }
+}
+
 export function dispatchServerFrame(
   raw: Record<string, unknown>,
   handlers: FrameHandlers,
+  gate: ServerFrameGate,
 ) {
+  if (!gate.accept(raw)) return;
   if (raw.type === "tasks_list") {
     if (typeof raw.complete !== "boolean" || !Array.isArray(raw.tasks))
       throw new Error("Invalid tasks list message");

@@ -41,6 +41,7 @@ const state = vi.hoisted(() => ({
   attention: new Set<number>(),
   setActiveTaskId: vi.fn(),
   navigateToProject: vi.fn(),
+  localNotices: {} as TaskManager["localNotices"],
   connected: true,
   connectionStatus: undefined as ConnectionStatus | undefined,
   tasksLoaded: true,
@@ -188,7 +189,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         activeWorkspace: state.activeWorkspace,
         activeProject: state.activeProject,
         notices: {},
-        localNotices: {},
+        localNotices: state.localNotices,
         serverError: state.serverError,
         dismissServerError: state.dismissServerError,
         devMode: false,
@@ -348,6 +349,7 @@ beforeEach(() => {
   state.tasks = new Map();
   state.entryPoints = [];
   state.agents = [];
+  state.localNotices = {};
   state.connected = true;
   state.connectionStatus = undefined;
   state.tasksLoaded = true;
@@ -2062,6 +2064,33 @@ describe("missing numeric tasks", () => {
 
     expectPlaceholderFrame(renderToString(h(App, {})), "connecting");
   });
+
+  it.each([null, String(tid)])(
+    "shows the protocol mismatch reload action while connecting on route %s",
+    (activeTaskId) => {
+      state.activeTaskId = activeTaskId;
+      state.connected = false;
+      state.connectionStatus = "connecting";
+      state.tasksLoaded = false;
+      state.localNotices = {
+        protocol_mismatch: {
+          level: "alert",
+          description: "Reloading did not load a matching UI.",
+          impact: "Sending is paused and unsent messages are kept.",
+          action: "Reload",
+          action_kind: "reload",
+        },
+      };
+
+      const html = renderToString(h(App, {}));
+
+      expect(html).toContain('class="connection-overlay"');
+      expect(html).toContain("Reloading did not load a matching UI.");
+      expect(html).toMatch(
+        /<button[^>]*notice-action-button[^>]*>Reload<\/button>/,
+      );
+    },
+  );
 
   it("keeps loading while the tasks list has not loaded yet, even if connected", () => {
     state.activeTaskId = String(tid);

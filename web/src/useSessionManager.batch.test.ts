@@ -147,6 +147,12 @@ describe("task event batches", () => {
     vi.stubGlobal("location", { pathname: path });
     vi.stubGlobal("CSS", { supports: () => false });
     vi.stubGlobal("document", browserDocument);
+    const session = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => session.get(key) ?? null,
+      setItem: (key: string, value: string) => session.set(key, value),
+      removeItem: (key: string) => session.delete(key),
+    });
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
       frames.set(++frameId, callback);
       return frameId;

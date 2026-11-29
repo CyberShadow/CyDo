@@ -157,14 +157,19 @@ function AppContent() {
     };
   }, [fork, undo]);
   const signedOut = localNotices.signed_out;
+  const connectionNotice = signedOut ?? localNotices.protocol_mismatch;
   const mergedNotices = useMemo(() => {
     const { signed_out: _, ...otherLocalNotices } = localNotices;
     return { ...notices, ...otherLocalNotices };
   }, [notices, localNotices]);
   const connectionOverlay = (
     <div class="connection-overlay">
-      {signedOut ? (
-        <NoticeBar notices={{ signed_out: signedOut }} />
+      {connectionNotice ? (
+        <NoticeBar
+          notices={{
+            [signedOut ? "signed_out" : "protocol_mismatch"]: connectionNotice,
+          }}
+        />
       ) : (
         <span>Connecting…</span>
       )}
@@ -516,7 +521,7 @@ function AppContent() {
             {sidebarOpen && (
               <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
             )}
-            {!connected && signedOut && connectionOverlay}
+            {!connected && connectionNotice && connectionOverlay}
             <Sidebar
               tasks={sidebarTasks}
               tasksLoading={tasksLoading}

@@ -7,6 +7,12 @@ import type { TaskManager } from "./useSessionManager";
 
 const testState = vi.hoisted(() => {
   vi.stubGlobal("CSS", { supports: () => false });
+  const session = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => session.get(key) ?? null,
+    setItem: (key: string, value: string) => session.set(key, value),
+    removeItem: (key: string) => session.delete(key),
+  });
   const randomUUID = vi.fn();
   vi.stubGlobal("crypto", { randomUUID });
   vi.stubGlobal("document", {

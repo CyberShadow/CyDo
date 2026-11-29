@@ -1,4 +1,4 @@
-import { dispatchServerFrame } from "../frameDispatch";
+import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
 import type { AgnosticEvent, ControlMessage } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
@@ -14,7 +14,10 @@ export class HarnessClient {
   private readonly priorDiagnostics = new Set<string>();
 
   get connected() {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return (
+      this.protocolGate?.isOpen === true &&
+      this.socket?.readyState === WebSocket.OPEN
+    );
   }
 
   get devMode() {
@@ -35,6 +38,7 @@ export class HarnessClient {
   private failure?: Error;
   private ready = false;
   private socket: WebSocket | undefined;
+  private protocolGate?: ServerFrameGate;
 
   constructor() {
     this.connect();
@@ -50,6 +54,10 @@ export class HarnessClient {
   private connect() {
     const socket = new WebSocket("ws://127.0.0.1:3940/ws");
     this.socket = socket;
+    const protocolGate = new ServerFrameGate(() => {
+      this.failure = new Error("Server protocol fingerprint mismatch");
+    });
+    this.protocolGate = protocolGate;
     socket.binaryType = "arraybuffer";
     socket.onclose = () => {
       this.failure ??= new Error("WebSocket closed");
@@ -58,32 +66,47 @@ export class HarnessClient {
       this.failure ??= new Error("WebSocket error");
     };
     socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+      if (this.failure) return;
       try {
         const raw = JSON.parse(
           typeof data === "string" ? data : new TextDecoder().decode(data),
         ) as Record<string, unknown>;
-        dispatchServerFrame(raw, {
-          onControlMessage: (msg) => {
-            this.received.push(msg);
-            this.control(msg);
+        dispatchServerFrame(
+          raw,
+          {
+            onControlMessage: (msg) => {
+              this.received.push(msg);
+              this.control(msg);
+            },
+            onTaskMessage: (tid, event, seq, ts) => {
+              this.received.push({ tid, event });
+              this.model.applyEvent(tid, event, seq, ts);
+            },
+            onHistoryBoundaryReplaced: (tid, event, seq) => {
+              this.model.replaceBoundary(tid, event, seq);
+            },
+            onUnconfirmedUserMessage: (
+              tid,
+              event,
+              correlationId,
+              nativeUuid,
+            ) => {
+              this.model.applyUnconfirmed(
+                tid,
+                event,
+                correlationId,
+                nativeUuid,
+              );
+            },
+            onAgentAck: (tid, nonce) => {
+              this.model.applyAgentAck(tid, nonce);
+            },
+            reportClientError: (message) => {
+              throw new Error(message);
+            },
           },
-          onTaskMessage: (tid, event, seq, ts) => {
-            this.received.push({ tid, event });
-            this.model.applyEvent(tid, event, seq, ts);
-          },
-          onHistoryBoundaryReplaced: (tid, event, seq) => {
-            this.model.replaceBoundary(tid, event, seq);
-          },
-          onUnconfirmedUserMessage: (tid, event, correlationId, nativeUuid) => {
-            this.model.applyUnconfirmed(tid, event, correlationId, nativeUuid);
-          },
-          onAgentAck: (tid, nonce) => {
-            this.model.applyAgentAck(tid, nonce);
-          },
-          reportClientError: (message) => {
-            throw new Error(message);
-          },
-        });
+          protocolGate,
+        );
       } catch (error) {
         this.failure ??=
           error instanceof Error ? error : new Error(String(error));
@@ -187,8 +210,8 @@ export class HarnessClient {
   }
 
   private send(frame: Record<string, unknown>) {
-    if (this.socket?.readyState !== WebSocket.OPEN)
-      throw new Error("WebSocket is not open");
+    if (!this.socket || !this.connected)
+      throw new Error("WebSocket handshake is incomplete");
     this.socket.send(JSON.stringify(frame));
   }
 
