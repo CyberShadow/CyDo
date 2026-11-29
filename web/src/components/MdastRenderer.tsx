@@ -782,9 +782,9 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   }
   if (!access || link.kind === "unresolved") {
     const title =
-      access && link.kind === "unresolved"
+      link.kind === "unresolved"
         ? link.reason
-        : `${link.kind === "local" ? link.path : node.url} (not available here)`;
+        : `${link.path} (not available here)`;
     return (
       <span
         class="local-file-link local-file-link-inert"

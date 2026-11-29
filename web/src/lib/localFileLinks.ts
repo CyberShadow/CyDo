@@ -54,7 +54,9 @@ export function classifyLinkTarget(
     const tid = Number(task[1]);
     if (Number.isSafeInteger(tid)) return { kind: "task", tid };
   }
-  if (url.startsWith("#")) return classifyWebLink(url);
+  if (url.startsWith("#")) {
+    return { kind: "unresolved", reason: "in-page anchor" };
+  }
   if (scheme === "file:") {
     try {
       const parsed = new URL(url);

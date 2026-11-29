@@ -87,3 +87,19 @@ it.each([
     tid,
   });
 });
+
+it.each([null, "/base"])(
+  "classifies a fragment as inert with local base %s",
+  (base) => {
+    expect(classifyLinkTarget("#heading", base)).toEqual({
+      kind: "unresolved",
+      reason: "in-page anchor",
+    });
+  },
+);
+
+it("classifies a fragment as web under a web base", () => {
+  expect(
+    classifyLinkTarget("#heading", new URL("https://example.org/page")),
+  ).toEqual({ kind: "web", url: "https://example.org/page#heading" });
+});

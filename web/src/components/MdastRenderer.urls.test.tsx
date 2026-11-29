@@ -158,6 +158,29 @@ it("decodes character references in autolink destinations like marked (A5)", asy
   );
 });
 
+it("renders a local in-page anchor as inert text", async () => {
+  const root = await renderWithLocalAccess(
+    <Markdown text="[Jump](#heading)" />,
+  );
+  expect(root.querySelector(".markdown a")).toBeNull();
+  const label = root.querySelector(".local-file-link-inert");
+  expect(label?.textContent).toBe("Jump");
+  expect(label?.getAttribute("title")).toBe("in-page anchor");
+});
+
+it("resolves a fragment against its web page", async () => {
+  const root = await renderWithLocalAccess(
+    <LocalFileContext.Provider
+      value={{ webUrl: new URL("https://example.org/page") }}
+    >
+      <Markdown text="[Jump](#heading)" />
+    </LocalFileContext.Provider>,
+  );
+  expect(root.querySelector(".markdown a")?.getAttribute("href")).toBe(
+    "https://example.org/page#heading",
+  );
+});
+
 it.each([
   ["https:guide", "https://guide/"],
   ["http:/x", "http://x/"],
