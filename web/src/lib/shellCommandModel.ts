@@ -5,7 +5,6 @@ import {
   type ParsedShellCommand,
   type ParsedShellCommandId,
   type ParsedShellDocument,
-  type ParsedShellRedirectId,
   type ParsedShellOperator,
   type ParsedShellUnit,
 } from "./shellParser";
@@ -187,39 +186,12 @@ function suppressCompoundOperators(
     suppressedSpans.push({ start: span.start, end: listEnd });
 }
 
-function statementOperators(
-  document: ParsedShellDocument,
-  statement: ParsedShellUnit,
-): ParsedShellOperator[] {
+function statementOperators(statement: ParsedShellUnit): ParsedShellOperator[] {
   const operators: ParsedShellOperator[] = [];
-  const redirectIds = new Set<ParsedShellRedirectId>();
   foldParsedShellUnit(statement, (unit) => {
     if (unit.kind === "list" || unit.kind === "pipeline")
       for (const operator of unit.operators) operators.push(operator);
-    if (unit.kind === "redirected_statement" || unit.kind === "command") {
-      const ids =
-        unit.kind === "command"
-          ? document.commands[unit.commandId]!.redirectIds
-          : unit.redirectIds;
-      for (const id of ids) redirectIds.add(id);
-    }
   });
-  for (const id of redirectIds) {
-    const redirect = document.redirects[id]!;
-    if (redirect.kind !== "heredoc" || redirect.header.continuation === null)
-      continue;
-    const continuation = redirect.header.continuation;
-    if (continuation.kind === "right") operators.push(continuation.operator);
-    const pending = [continuation.unit];
-    while (pending.length > 0) {
-      const unit = pending.pop()!;
-      if (unit.kind === "redirected_statement") pending.push(unit.body);
-      if (unit.kind === "list" || unit.kind === "pipeline") {
-        for (const operator of unit.operators) operators.push(operator);
-        for (const child of unit.children) pending.push(child);
-      }
-    }
-  }
   return operators.sort((a, b) => a.span.start - b.span.start);
 }
 
@@ -232,7 +204,7 @@ function suppressedCommands(
   for (const statement of children) {
     suppressCompoundOperators(
       statement.span,
-      statementOperators(document, statement),
+      statementOperators(statement),
       spans,
     );
     foldParsedShellUnit(statement, (unit) => {
@@ -393,11 +365,7 @@ export function stdinConsumerSinks(
       : [unknownSink];
   }
   const executable = basename(owner.name.value);
-  if (
-    heredoc?.header.continuation ||
-    (executable !== "cat" && executable !== "tee")
-  )
-    return [unknownSink];
+  if (executable !== "cat" && executable !== "tee") return [unknownSink];
   const { stdout } = output;
   const args = shellArgumentWords(
     [...owner.arguments, ...(heredoc?.header.arguments ?? [])],

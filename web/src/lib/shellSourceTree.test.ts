@@ -2072,3 +2072,33 @@ describe("heredoc routing", () => {
     },
   );
 });
+
+it("retains a known tee operand under an outgoing pipe", async () => {
+  const source = "tee f.md <<'EOF' | cat\n# Heading\nEOF";
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
+  expect(flow?.sources[0]?.sinks).toEqual([
+    { kind: "file", path: "f.md", mode: "overwrite" },
+    { kind: "unknown" },
+  ]);
+  expect(
+    buildFlowSourceTree(flow!).segments.find(({ kind }) => kind === "embed"),
+  ).toMatchObject({
+    content: { language: "markdown" },
+  });
+});
+
+it("keeps a normalized header pipeline local to its wrapper payload", async () => {
+  const inner = "cat <<EOF | python3\nprint(1)\nEOF";
+  const flow = await analyzeEmbedded(
+    toolProgram("bash"),
+    `bash -lc '${inner}'`,
+  );
+  const child = flow?.sources[0]?.child;
+  expect(child?.text).toBe(inner);
+  const body = child?.sources[0];
+  expect(body?.span).toEqual({
+    start: inner.indexOf("print"),
+    end: inner.indexOf("\nEOF"),
+  });
+  expect(body?.value.text).toBe("print(1)");
+});

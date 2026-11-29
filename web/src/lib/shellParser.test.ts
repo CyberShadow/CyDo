@@ -15,12 +15,6 @@ type ParsedShellProjection = Extract<
   ParsedShellWord,
   { kind: "literal" }
 >["projection"];
-type ParsedShellHeaderUnit = NonNullable<
-  Extract<
-    ParsedShellDocument["redirects"][number],
-    { kind: "heredoc" }
-  >["header"]["continuation"]
->["unit"];
 type ParsedShellUnit =
   | ParsedShellDocument["program"]
   | ParsedShellDocument["program"]["children"][number];
@@ -163,54 +157,6 @@ function expectBoundary(
   expect(actual.kind).toBe(expected.kind);
   expect(actual.text).toBe(expected.text);
   expectSpan(source, actual.span, expected.span);
-}
-
-function expectHeaderUnit(
-  source: string,
-  actual: ParsedShellHeaderUnit,
-  expected: ShellParserCorpusUnit,
-): void {
-  expect(actual.kind).toBe(expected.kind);
-  expectSpan(source, actual.span, expected.span);
-
-  if (expected.kind === "command") {
-    if (actual.kind !== "command") throw new Error("expected a header command");
-    if (expected.name === undefined || expected.arguments === undefined) {
-      throw new Error("header command fixture is incomplete");
-    }
-    expectWord(source, actual.name, expected.name);
-    expect(actual.arguments).toHaveLength(expected.arguments.length);
-    for (let i = 0; i < expected.arguments.length; i++) {
-      expectArgument(source, actual.arguments[i]!, expected.arguments[i]!);
-    }
-    return;
-  }
-
-  if (expected.kind === "list" || expected.kind === "pipeline") {
-    if (actual.kind !== expected.kind)
-      throw new Error("expected a header compound unit");
-    if (expected.children === undefined || expected.operators === undefined) {
-      throw new Error("header compound fixture is incomplete");
-    }
-    expect(actual.children).toHaveLength(expected.children.length);
-    for (let i = 0; i < expected.children.length; i++) {
-      expectHeaderUnit(source, actual.children[i]!, expected.children[i]!);
-    }
-    expect(actual.operators).toHaveLength(expected.operators.length);
-    for (let i = 0; i < expected.operators.length; i++) {
-      expectOperator(source, actual.operators[i]!, expected.operators[i]!);
-    }
-    return;
-  }
-
-  if (expected.kind === "redirected_statement") {
-    if (actual.kind !== "redirected_statement" || expected.body === undefined)
-      throw new Error("header redirected statement fixture is incomplete");
-    expectHeaderUnit(source, actual.body, expected.body);
-    return;
-  }
-
-  throw new Error("header fixture contains an unsupported unit kind");
 }
 
 function expectUnit(
@@ -382,31 +328,6 @@ function expectRedirect(
       source,
       actual.header.arguments[i]!,
       expected.header.arguments[i]!,
-    );
-  }
-
-  if (expected.header.continuation === null) {
-    expect(actual.header.continuation).toBeNull();
-  } else if (expected.header.continuationOperator !== undefined) {
-    expect(actual.header.continuation?.kind).toBe("right");
-    if (actual.header.continuation?.kind !== "right") return;
-    expectOperator(
-      source,
-      actual.header.continuation.operator,
-      expected.header.continuationOperator,
-    );
-    expectHeaderUnit(
-      source,
-      actual.header.continuation.unit,
-      expected.header.continuation,
-    );
-  } else {
-    expect(actual.header.continuation?.kind).toBe("pipeline");
-    if (actual.header.continuation?.kind !== "pipeline") return;
-    expectHeaderUnit(
-      source,
-      actual.header.continuation.unit,
-      expected.header.continuation,
     );
   }
 }
@@ -2353,36 +2274,22 @@ describe.sequential("shell parser service", () => {
     });
   });
 
-  it("retains both pipes in a heredoc header continuation", async () => {
+  it("publishes both pipes in a heredoc header continuation", async () => {
     const service = await freshRealByteService();
     const source = "cat <<EOF | sed x |& cat\nbody\nEOF";
     const document = await loadRealDocument(service, source);
-    expect(document.redirects[0]).toMatchObject({
-      kind: "heredoc",
-      header: {
-        continuation: {
-          kind: "pipeline",
-          unit: {
-            kind: "pipeline",
-            operators: [
-              { kind: "pipe", text: "|", span: { start: 10, end: 11 } },
-            ],
-            children: [
-              {
-                kind: "pipeline",
-                operators: [
-                  {
-                    kind: "pipe_stderr",
-                    text: "|&",
-                    span: { start: 18, end: 20 },
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      },
+    expect(document.program.children[0]).toMatchObject({
+      kind: "pipeline",
+      operators: [
+        { kind: "pipe", text: "|", span: { start: 10, end: 11 } },
+        { kind: "pipe_stderr", text: "|&", span: { start: 18, end: 20 } },
+      ],
     });
+    expect(document.commands.map(({ name }) => name)).toMatchObject([
+      { value: "cat" },
+      { value: "sed" },
+      { value: "cat" },
+    ]);
   });
 
   it.each([
@@ -3529,112 +3436,58 @@ describe.sequential("shell parser service", () => {
   });
 
   describe("heredoc header continuations", () => {
-    function command(start: number, value: string): ShellParserCorpusUnit {
-      const span = { start, end: start + value.length, text: value };
-      return {
-        kind: "command",
-        span,
-        name: {
-          kind: "literal",
-          syntax: "word",
-          value,
-          rawSpan: span,
-          projection: {
-            span,
-            points: [
-              { child: 0, parent: 0 },
-              { child: value.length, parent: value.length },
-            ],
-          },
-        },
-        arguments: [],
-      };
-    }
-
     it.each([
+      ["cat <<EOF | cat >o", "pipeline", ["cat", "cat"], 0, 10, [1]],
       [
-        "cat |& true >out",
-        {
-          kind: "pipeline",
-          span: { start: 12, end: 23, text: "cat |& true" },
-          children: [command(12, "cat"), command(19, "true")],
-          operators: [
-            {
-              kind: "pipe_stderr",
-              text: "|&",
-              span: { start: 16, end: 18, text: "|&" },
-            },
-          ],
-        },
+        "cat <<EOF | cat |& true >out",
+        "pipeline",
+        ["cat", "cat", "true"],
+        0,
+        10,
+        [2],
       ],
-      ["cat >o", command(12, "cat")],
-    ] as const)("publishes the redirected stage %s", async (stage, body) => {
-      const service = await freshRealByteService();
-      const source = `cat <<EOF | ${stage}\nx\nEOF`;
-      const document = await loadRealDocument(service, source);
-      const heredoc = document.redirects.find(
-        (redirect) => redirect.kind === "heredoc",
-      );
-      const continuation = heredoc?.header.continuation;
-      if (continuation?.kind !== "pipeline")
-        throw new Error("expected a heredoc pipeline continuation");
-
-      const end = 12 + stage.length;
-      expectHeaderUnit(source, continuation.unit, {
-        kind: "pipeline",
-        span: { start: 10, end, text: `| ${stage}` },
-        children: [
-          {
-            kind: "redirected_statement",
-            span: { start: 12, end, text: stage },
-            body,
-          },
-        ],
-        operators: [
-          { kind: "pipe", text: "|", span: { start: 10, end: 11, text: "|" } },
-        ],
-      });
-    });
-
-    it.each([
-      ["", "&&", "and"],
-      [" >o", "||", "or"],
+      ["cat <<EOF && a >o", "list", ["cat", "a"], 0, 10, [1]],
+      ["cat <<EOF || a >o", "list", ["cat", "a"], 0, 10, [1]],
+      ["cat <<EOF && cat | cat", "list", ["cat", "cat", "cat"], 0, 10, []],
+      ["cat <<EOF >o || cat | cat", "list", ["cat", "cat", "cat"], 0, 13, [0]],
+      ["cat <<EOF | a && b", "list", ["cat", "a", "b"], 0, 10, []],
+      ["a | cat <<EOF | b", "pipeline", ["a", "cat", "b"], 1, 14, []],
     ] as const)(
-      "publishes the right pipeline after %s %s",
-      async (redirect, operator, kind) => {
+      "normalizes %s in source order",
+      async (header, kind, commands, owner, leftEnd, redirectOwners) => {
         const service = await freshRealByteService();
-        const source = `cat <<EOF${redirect} ${operator} cat | cat\nx\nEOF`;
+        const source = header + "\nx\nEOF";
         const document = await loadRealDocument(service, source);
+        const statement = document.program.children[0]!;
+        expect(statement.kind).toBe(kind);
+        expect(statement.span).toEqual({ start: 0, end: source.length });
+        expect(
+          document.commands.map(({ name }) =>
+            name.kind === "literal" ? name.value : null,
+          ),
+        ).toEqual(commands);
         const heredoc = document.redirects.find(
-          (redirect) => redirect.kind === "heredoc",
+          (entry) => entry.kind === "heredoc",
+        )!;
+        expect(heredoc.ownerId).toBe(owner);
+        expect(heredoc.headerSpan).toEqual({
+          start: document.commands[owner]!.span.start,
+          end: header.length,
+        });
+        const left = service.foldParsedShellUnit<ParsedShellUnit | undefined>(
+          statement,
+          (unit, children) =>
+            unit.kind === "redirected_statement" &&
+            unit.redirectIds.includes(heredoc.id)
+              ? unit
+              : children.find((entry) => entry !== undefined),
         );
-        const continuation = heredoc?.header.continuation;
-        if (continuation?.kind !== "right")
-          throw new Error("expected a heredoc right continuation");
-
-        const operatorStart = 10 + redirect.length;
-        expectOperator(source, continuation.operator, {
-          kind,
-          text: operator,
-          span: {
-            start: operatorStart,
-            end: operatorStart + 2,
-            text: operator,
-          },
-        });
-        const start = operatorStart + 3;
-        expectHeaderUnit(source, continuation.unit, {
-          kind: "pipeline",
-          span: { start, end: start + 9, text: "cat | cat" },
-          children: [command(start, "cat"), command(start + 6, "cat")],
-          operators: [
-            {
-              kind: "pipe",
-              text: "|",
-              span: { start: start + 4, end: start + 5, text: "|" },
-            },
-          ],
-        });
+        expect(left?.span.end).toBe(leftEnd);
+        expect(
+          document.redirects
+            .filter((entry) => entry.kind !== "heredoc")
+            .map((entry) => entry.ownerId),
+        ).toEqual(redirectOwners);
       },
     );
   });
@@ -3702,30 +3555,20 @@ describe.sequential("shell parser service", () => {
             projection: { ...dash.word.projection, span },
           },
         };
-        const continuation = heredoc.header.continuation;
-        const header =
+        const corrupt =
           location === "header argument"
-            ? { ...heredoc.header, arguments: [forged] }
+            ? {
+                ...document,
+                redirects: [{ ...heredoc, header: { arguments: [forged] } }],
+              }
             : {
-                ...heredoc.header,
-                continuation: (() => {
-                  if (
-                    continuation?.kind !== "right" ||
-                    continuation.unit.kind !== "command"
-                  )
-                    throw new Error("expected command continuation");
-                  return {
-                    ...continuation,
-                    unit: { ...continuation.unit, arguments: [forged] },
-                  };
-                })(),
+                ...document,
+                commands: [
+                  document.commands[0]!,
+                  { ...document.commands[1]!, arguments: [forged] },
+                ],
               };
-        expect(() => {
-          service.assertValidParsedShellDocument({
-            ...document,
-            redirects: [{ ...heredoc, header }],
-          });
-        }).toThrow(/argument synthetic$/);
+        expectParsedShellDocumentInvariant(service, corrupt, location);
       },
     );
 
@@ -4580,141 +4423,63 @@ describe.sequential("shell parser service", () => {
       }
     });
 
-    it.each([
-      [
-        "a redirected header stage with the same span as its body",
-        /heredoc continuation child redirects$/,
-      ],
-      ["a header pipeline without a leading pipe", /heredoc continuation$/],
-    ] as const)("rejects %s", async (label, invariant) => {
+    it("rejects co-mutated heredoc continuation boundaries", async () => {
       const service = await freshRealByteService();
       const document = await loadRealDocument(
         service,
-        "cat <<EOF | cat >o\nx\nEOF",
+        "cat <<EOF | sed '|' | cat >o\nx\nEOF",
       );
-      const heredoc = document.redirects[0];
-      if (heredoc?.kind !== "heredoc")
-        throw new Error("expected a heredoc redirect");
-      const continuation = heredoc.header.continuation;
+      const [statement] = document.program.children;
+      if (statement?.kind !== "pipeline")
+        throw new Error("expected a pipeline");
+      const [owner, middle, last] = statement.children;
       if (
-        continuation?.kind !== "pipeline" ||
-        continuation.unit.kind !== "pipeline"
+        owner?.kind !== "redirected_statement" ||
+        middle === undefined ||
+        last === undefined
       )
-        throw new Error("expected a heredoc pipeline continuation");
-      const unit = continuation.unit;
-      const stage = unit.children[0];
-      if (stage?.kind !== "redirected_statement")
-        throw new Error("expected a redirected header stage");
+        throw new Error("expected three stages");
+      const [firstPipe, secondPipe] = statement.operators;
 
-      service.assertValidParsedShellDocument(document);
-      const corruptUnit =
-        label === "a header pipeline without a leading pipe"
-          ? { ...unit, operators: unit.operators.slice(1) }
-          : {
-              ...unit,
-              children: [
-                { ...stage, body: { ...stage.body, span: stage.span } },
-              ],
-            };
-      expect(() => {
-        service.assertValidParsedShellDocument({
-          ...document,
-          redirects: [
-            {
-              ...heredoc,
-              header: {
-                ...heredoc.header,
-                continuation: { ...continuation, unit: corruptUnit },
-              },
-            },
-            ...document.redirects.slice(1),
-          ],
-        });
-      }).toThrow(invariant);
-    });
-
-    it("rejects header operators placed inside either adjacent quoted child", async () => {
-      const service = await freshRealByteService();
-      const document = await loadRealDocument(
-        service,
-        "cat <<EOF | sed '|' | printf '|'\nbody\nEOF",
-      );
-      const heredoc = document.redirects[0];
-      if (
-        heredoc?.kind !== "heredoc" ||
-        heredoc.header.continuation?.kind !== "pipeline" ||
-        heredoc.header.continuation.unit.kind !== "pipeline"
-      )
-        throw new Error("test header continuation is incomplete");
-      const outer = heredoc.header.continuation.unit;
-      const nested = outer.children[0];
-      if (
-        nested?.kind !== "pipeline" ||
-        nested.operators.length !== 1 ||
-        nested.children.length !== 2
-      )
-        throw new Error("test nested header pipeline is incomplete");
-      const [previous, following] = nested.children;
-      const previousArgument =
-        previous?.kind === "command" ? previous.arguments[0] : undefined;
-      const followingArgument =
-        following?.kind === "command" ? following.arguments[0] : undefined;
-      const operator = nested.operators[0];
-      if (
-        previousArgument === undefined ||
-        followingArgument === undefined ||
-        operator === undefined
-      )
-        throw new Error("test quoted header children are incomplete");
-
-      const documentForOperatorSpan = (
-        span: Readonly<{ start: number; end: number }>,
+      const withPipeline = (
+        pipeline: ParsedShellUnit,
       ): ParsedShellDocument => ({
         ...document,
-        redirects: [
-          {
-            ...heredoc,
-            header: {
-              ...heredoc.header,
-              continuation: {
-                kind: "pipeline",
-                unit: {
-                  ...outer,
-                  children: [
-                    {
-                      ...nested,
-                      operators: [{ ...operator, span }],
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        ],
+        program: { ...document.program, children: [pipeline] },
       });
+      expectParsedShellDocumentInvariant(
+        service,
+        withPipeline({
+          ...statement,
+          children: [
+            { ...owner, span: { ...owner.span, end: owner.span.end - 1 } },
+            middle,
+            last,
+          ],
+        }),
+        "wrapper ends before the operator",
+      );
 
-      for (const [label, word] of [
-        ["preceding child", previousArgument.word],
-        ["following child", followingArgument.word],
-      ] as const)
-        expectParsedShellDocumentInvariant(
-          service,
-          documentForOperatorSpan({
-            start: word.rawSpan.start + 1,
-            end: word.rawSpan.start + 2,
-          }),
-          label,
-        );
-
-      for (const source of [
-        "cat <<EOF | sed x | cat\nbody\nEOF",
-        "cat <<EOF && echo done\nbody\nEOF",
-      ]) {
-        const valid = await loadRealDocument(service, source);
-        expect(() => {
-          service.assertValidParsedShellDocument(valid);
-        }, source).not.toThrow();
-      }
+      const quotedPipe = document.source.indexOf("'|'") + 1;
+      expectParsedShellDocumentInvariant(
+        service,
+        withPipeline({
+          ...statement,
+          children: [
+            owner,
+            { ...middle, span: { ...middle.span, end: quotedPipe } },
+            last,
+          ],
+          operators: [
+            firstPipe!,
+            {
+              ...secondPipe!,
+              span: { start: quotedPipe, end: quotedPipe + 1 },
+            },
+          ],
+        }),
+        "co-mutated operator and preceding argument boundary",
+      );
     });
 
     it("accepts direct, prefixed, continued, CRLF, and mixed provenance controls", async () => {

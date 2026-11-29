@@ -167,18 +167,6 @@ function replayRedirects(
   const redirects = owner.redirectIds
     .map((id) => document.redirects[id]!)
     .sort((a, b) => a.span.start - b.span.start || a.span.end - b.span.end);
-  for (const redirect of redirects) {
-    if (redirect.kind !== "heredoc") continue;
-    const continuation = redirect.header.continuation;
-    if (
-      continuation?.kind === "pipeline" &&
-      continuation.unit.kind === "pipeline"
-    ) {
-      const operator = continuation.unit.operators[0]!.text;
-      if (operator === "|" || operator === "|&") pipeOut = operator;
-    }
-  }
-
   const table = new Map<number, ShellFdBinding>([
     [0, pipeIn ? pipe : { kind: "inherited-stdin" }],
     [1, pipeOut ? pipe : inherited.stdout],

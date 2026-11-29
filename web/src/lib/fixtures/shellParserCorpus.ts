@@ -108,8 +108,6 @@ export type ShellParserCorpusRedirect = Readonly<{
   nestedRedirectIds?: readonly number[];
   header?: Readonly<{
     arguments: readonly ShellParserCorpusArgument[];
-    continuation: ShellParserCorpusUnit | null;
-    continuationOperator?: ShellParserCorpusOperator;
   }>;
 }>;
 
@@ -304,19 +302,6 @@ const redirected = (
   redirectIds,
 });
 
-const headerCommand = (
-  start: number,
-  end: number,
-  text: string,
-  name: ShellParserCorpusWord,
-  args: readonly ShellParserCorpusArgument[] = [],
-): ShellParserCorpusUnit => ({
-  kind: "command",
-  span: span(start, end, text),
-  name,
-  arguments: args,
-});
-
 const fileRedirect = (
   id: number,
   ownerId: number,
@@ -367,8 +352,6 @@ const heredoc = (
   delimiterValue: string,
   quoted: boolean,
   headerArguments: readonly ShellParserCorpusArgument[] = [],
-  continuation: ShellParserCorpusUnit | null = null,
-  continuationOperator?: ShellParserCorpusOperator,
   nestedRedirectIds: readonly number[] = [],
 ): ShellParserCorpusRedirect => ({
   kind: "heredoc",
@@ -394,8 +377,6 @@ const heredoc = (
   terminatorSpan: span(terminatorStart, terminatorEnd, terminatorText),
   header: {
     arguments: headerArguments,
-    continuation,
-    continuationOperator,
   },
   nestedRedirectIds,
 });
@@ -539,8 +520,6 @@ const redirectTopologyDocument = document(
       "EOF",
       false,
       [],
-      null,
-      undefined,
       [2],
     ),
     fileRedirect(
@@ -623,15 +602,25 @@ const heredocPipelineSource = "cat <<EOF | sed x | cat\nbody\nEOF";
 const heredocPipelineDocument = document(
   heredocPipelineSource,
   program(heredocPipelineSource, [
-    redirected(
+    pipeline(
       0,
       32,
-      "cat <<EOF | sed x | cat\nbody\nEOF",
-      commandUnit(0, 3, "cat", 0),
-      [0],
+      heredocPipelineSource,
+      [
+        redirected(0, 10, "cat <<EOF ", commandUnit(0, 3, "cat", 0), [0]),
+        commandUnit(12, 17, "sed x", 1),
+        commandUnit(20, 23, "cat", 2),
+      ],
+      [operator("pipe", "|", 10, 11), operator("pipe", "|", 18, 19)],
     ),
   ]),
-  [command(0, 0, 3, "cat", literal(0, 3, "cat", "cat"), [], [0])],
+  [
+    command(0, 0, 3, "cat", literal(0, 3, "cat", "cat"), [], [0]),
+    command(1, 12, 17, "sed x", literal(12, 15, "sed", "sed"), [
+      argument(literal(16, 17, "x", "x")),
+    ]),
+    command(2, 20, 23, "cat", literal(20, 23, "cat", "cat")),
+  ],
   [
     heredoc(
       0,
@@ -660,27 +649,6 @@ const heredocPipelineDocument = document(
       "EOF",
       "EOF",
       false,
-      [],
-      pipeline(
-        10,
-        23,
-        "| sed x | cat",
-        [
-          pipeline(
-            12,
-            23,
-            "sed x | cat",
-            [
-              headerCommand(12, 17, "sed x", literal(12, 15, "sed", "sed"), [
-                argument(literal(16, 17, "x", "x")),
-              ]),
-              headerCommand(20, 23, "cat", literal(20, 23, "cat", "cat")),
-            ],
-            [operator("pipe", "|", 18, 19)],
-          ),
-        ],
-        [operator("pipe", "|", 10, 11)],
-      ),
     ),
   ],
 );
@@ -733,9 +701,23 @@ const heredocRightSource = "cat <<EOF && echo done\nbody\nEOF";
 const heredocRightDocument = document(
   heredocRightSource,
   program(heredocRightSource, [
-    redirected(0, 31, heredocRightSource, commandUnit(0, 3, "cat", 0), [0]),
+    list(
+      0,
+      31,
+      heredocRightSource,
+      [
+        redirected(0, 10, "cat <<EOF ", commandUnit(0, 3, "cat", 0), [0]),
+        commandUnit(13, 22, "echo done", 1),
+      ],
+      [operator("and", "&&", 10, 12)],
+    ),
   ]),
-  [command(0, 0, 3, "cat", literal(0, 3, "cat", "cat"), [], [0])],
+  [
+    command(0, 0, 3, "cat", literal(0, 3, "cat", "cat"), [], [0]),
+    command(1, 13, 22, "echo done", literal(13, 17, "echo", "echo"), [
+      argument(literal(18, 22, "done", "done")),
+    ]),
+  ],
   [
     heredoc(
       0,
@@ -764,11 +746,6 @@ const heredocRightDocument = document(
       "EOF",
       "EOF",
       false,
-      [],
-      headerCommand(13, 22, "echo done", literal(13, 17, "echo", "echo"), [
-        argument(literal(18, 22, "done", "done")),
-      ]),
-      operator("and", "&&", 10, 12),
     ),
   ],
 );

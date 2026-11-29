@@ -117,41 +117,6 @@ type ParsedShellHereStringRedirect = Readonly<{
   value: ParsedShellWord;
 }>;
 
-type ParsedShellHeaderUnit =
-  | Readonly<{
-      kind: "command";
-      span: ParsedShellSpan;
-      name: ParsedShellWord;
-      arguments: readonly ParsedShellArgument[];
-    }>
-  | Readonly<{
-      kind: "list" | "pipeline";
-      span: ParsedShellSpan;
-      children: readonly ParsedShellHeaderUnit[];
-      operators: readonly ParsedShellOperator[];
-    }>
-  | Readonly<{
-      kind: "redirected_statement";
-      span: ParsedShellSpan;
-      body: ParsedShellHeaderUnit;
-    }>
-  | Readonly<{
-      kind: "opaque";
-      span: ParsedShellSpan;
-      nodeType: string;
-    }>;
-
-type ParsedShellHeredocContinuation =
-  | Readonly<{
-      kind: "right";
-      operator: ParsedShellOperator;
-      unit: ParsedShellHeaderUnit;
-    }>
-  | Readonly<{
-      kind: "pipeline";
-      unit: ParsedShellHeaderUnit;
-    }>;
-
 export type ParsedShellHeredocRedirect = Readonly<{
   kind: "heredoc";
   id: ParsedShellRedirectId;
@@ -172,7 +137,6 @@ export type ParsedShellHeredocRedirect = Readonly<{
   terminatorSpan: ParsedShellSpan;
   header: Readonly<{
     arguments: readonly ParsedShellArgument[];
-    continuation: ParsedShellHeredocContinuation | null;
   }>;
   nestedRedirectIds: readonly ParsedShellRedirectId[];
 }>;
@@ -802,9 +766,39 @@ function commandUnitChildren(node: Node): readonly Node[] {
   return [];
 }
 
+function nativeHeredocContinuation(
+  node: Node,
+): ReturnType<typeof compoundParts> | null {
+  const right = node.childForFieldName("right");
+  if (right === null) {
+    const pipeline = heredocPipeline(node);
+    return pipeline === undefined ? null : compoundParts(pipeline);
+  }
+  const token = node.childForFieldName("operator");
+  const operator = token === null ? null : operatorFromNode(token);
+  if (operator === null) throw new Error("heredoc continuation operator");
+  return { children: [right], operators: [operator] };
+}
+
+function wrapperHeredoc(node: Node): Node | undefined {
+  return node.type === "redirected_statement"
+    ? node
+        .childrenForFieldName("redirect")
+        .find((redirect) => redirect.type === "heredoc_redirect")
+    : undefined;
+}
+
+function normalizationChildren(node: Node): readonly Node[] {
+  const body = commandUnitChildren(node);
+  const heredoc = wrapperHeredoc(node);
+  const continuation =
+    heredoc === undefined ? null : nativeHeredocContinuation(heredoc);
+  return continuation === null ? body : [...body, ...continuation.children];
+}
+
 function collectCommandNodes(node: Node, result: Node[]): void {
   for (const child of walkNodes(node, (unit) =>
-    unit.type === "ERROR" ? unit.namedChildren : commandUnitChildren(unit),
+    unit.type === "ERROR" ? unit.namedChildren : normalizationChildren(unit),
   )) {
     if (child.type === "command") result.push(child);
   }
@@ -850,7 +844,6 @@ function collectHeredocNodes(root: Node, result: Node[]): void {
 type NativeRedirect = {
   node: Node;
   owner: Node | null;
-  inHeredoc: boolean;
 };
 
 function collectRedirectNodes(root: Node): NativeRedirect[] {
@@ -860,11 +853,10 @@ function collectRedirectNodes(root: Node): NativeRedirect[] {
     node: Node;
     parent: Node;
     wrapper: Node | null;
-    inHeredoc: boolean;
-  }[] = [{ node: root, parent: root, wrapper: null, inHeredoc: false }];
+  }[] = [{ node: root, parent: root, wrapper: null }];
   while (pending.length > 0) {
     const entry = pending.pop()!;
-    const { node, wrapper, inHeredoc } = entry;
+    const { node, wrapper } = entry;
     if (
       node.type === "file_redirect" ||
       node.type === "heredoc_redirect" ||
@@ -873,7 +865,6 @@ function collectRedirectNodes(root: Node): NativeRedirect[] {
       redirects.push({
         node,
         owner: redirectOwner(entry.parent, wrapper, wrapperOwners),
-        inHeredoc,
       });
     const children = shellSyntaxChildren(node);
     for (let index = children.length - 1; index >= 0; index--)
@@ -881,7 +872,6 @@ function collectRedirectNodes(root: Node): NativeRedirect[] {
         node: children[index]!,
         parent: node,
         wrapper: node.type === "redirected_statement" ? node : wrapper,
-        inHeredoc: inHeredoc || node.type === "heredoc_redirect",
       });
   }
   return redirects;
@@ -1341,7 +1331,6 @@ type RedirectTemp =
       terminatorSpan: ParsedShellSpan;
       header: Readonly<{
         arguments: readonly ParsedShellArgument[];
-        continuation: ParsedShellHeredocContinuation | null;
       }>;
       nestedNativeIds: readonly number[];
     };
@@ -1438,56 +1427,6 @@ function compoundParts(node: Node): {
     current = left;
   }
   return { children: children.reverse(), operators: operators.reverse() };
-}
-
-function headerUnit(
-  node: Node,
-  state: NormalizationState,
-): ParsedShellHeaderUnit {
-  const span = nodeSpan(node);
-  if (node.type === "command") {
-    const command = state.commandByNativeId.get(node.id);
-    if (command !== undefined) {
-      return {
-        kind: "command",
-        span: command.span,
-        name: command.name,
-        arguments: command.arguments,
-      };
-    }
-    const commandNameNode = node.childForFieldName("name");
-    if (commandNameNode === null) throw new Error("command header has no name");
-    const wordNode = commandNameNode.namedChildren[0] ?? commandNameNode;
-    const args = node.childrenForFieldName("argument").map((child) => ({
-      word: decodeWordNode(child, state.source),
-      synthetic: false,
-    }));
-    return {
-      kind: "command",
-      span,
-      name: decodeWordNode(wordNode, state.source),
-      arguments: args,
-    };
-  }
-  if (node.type === "list" || node.type === "pipeline") {
-    const { children, operators } = compoundParts(node);
-    return {
-      kind: node.type,
-      span,
-      children: children.map((child) => headerUnit(child, state)),
-      operators,
-    };
-  }
-  if (node.type === "redirected_statement") {
-    const body = node.childForFieldName("body");
-    if (body !== null)
-      return {
-        kind: "redirected_statement",
-        span,
-        body: headerUnit(body, state),
-      };
-  }
-  return { kind: "opaque", span, nodeType: node.type };
 }
 
 function redirectOperator(node: Node): Node {
@@ -1783,21 +1722,6 @@ function ensureRedirect(
     word: decodeWordNode(child, state.source),
     synthetic: false,
   }));
-  const pipelineNode = heredocPipeline(node);
-  const rightNode = node.childForFieldName("right");
-  const operatorField = node.childForFieldName("operator");
-  let continuation: ParsedShellHeredocContinuation | null = null;
-  if (rightNode !== null && operatorField !== null) {
-    const operator = operatorFromNode(operatorField);
-    if (operator === null) throw new Error("heredoc right has no operator");
-    continuation = {
-      kind: "right",
-      operator,
-      unit: headerUnit(rightNode, state),
-    };
-  } else if (pipelineNode !== undefined) {
-    continuation = { kind: "pipeline", unit: headerUnit(pipelineNode, state) };
-  }
   const nestedRedirectNodes = node.childrenForFieldName("redirect");
   const nestedTrailing = nestedRedirectNodes.flatMap((child) =>
     nativeFileRedirectLayout(child, state.source).suffixNodes.map(
@@ -1830,7 +1754,7 @@ function ensureRedirect(
     rawBodySpan,
     contentSpan: sourceSpan(state.source, rawBodySpan.start, contentEnd),
     terminatorSpan,
-    header: { arguments: headerArguments, continuation },
+    header: { arguments: headerArguments },
     nestedNativeIds,
   };
   if (publish) {
@@ -1923,10 +1847,117 @@ function normalizeUnit(root: Node, state: NormalizationState): ParsedShellUnit {
   return reduceTree<ReturnType<typeof unitFor>, ParsedShellUnit>(
     unitFor(root),
     ({ node, compound }) =>
-      (compound?.children ?? commandUnitChildren(node)).map(unitFor),
+      (compound?.children ?? normalizationChildren(node)).map(unitFor),
     ({ node, compound }, children) =>
       normalizeUnitFromChildren(node, children, compound, state),
   );
+}
+
+// The grammar's special heredoc pipeline may nest a list inside a pipeline.
+// Reassemble the infix sequence with pipe precedence and left-to-right lists.
+function normalizeContinuedHeredoc(
+  left: ParsedShellUnit,
+  right: readonly ParsedShellUnit[],
+  operators: readonly ParsedShellOperator[],
+  redirectIds: readonly number[],
+  span: ParsedShellSpan,
+  state: NormalizationState,
+): ParsedShellUnit {
+  if (right.length === 0 || operators.length !== right.length)
+    throw new Error("heredoc continuation arity");
+  const tokens: (ParsedShellUnit | ParsedShellOperator)[] = [];
+  function append(unit: ParsedShellUnit): void {
+    const pending: (ParsedShellUnit | ParsedShellOperator)[] = [unit];
+    while (pending.length > 0) {
+      const entry = pending.pop()!;
+      if (
+        entry.kind === "redirected_statement" &&
+        entry.redirectIds.length > 0 &&
+        (entry.body.kind === "pipeline" || entry.body.kind === "list")
+      ) {
+        const last = entry.body.children.at(-1)!;
+        pending.push({
+          ...entry.body,
+          span: entry.span,
+          children: [
+            ...entry.body.children.slice(0, -1),
+            {
+              ...entry,
+              span: sourceSpan(state.source, last.span.start, entry.span.end),
+              body: last,
+            },
+          ],
+        });
+      } else if (
+        (entry.kind === "pipeline" || entry.kind === "list") &&
+        entry.span.end === entry.children.at(-1)!.span.end
+      ) {
+        for (let i = entry.children.length - 1; i >= 0; i--) {
+          pending.push(entry.children[i]!);
+          if (i > 0) pending.push(entry.operators[i - 1]!);
+        }
+      } else tokens.push(entry);
+    }
+  }
+
+  append(left);
+  const owner = tokens.pop()! as ParsedShellUnit;
+  const end = operators[0]!.span.start;
+  tokens.push({
+    kind: "redirected_statement",
+    body: owner,
+    redirectIds,
+    span: sourceSpan(state.source, owner.span.start, end),
+  });
+  for (const [i, unit] of right.entries()) {
+    tokens.push(operators[i]!);
+    append(unit);
+  }
+
+  const listChildren: ParsedShellUnit[] = [];
+  const listOperators: ParsedShellOperator[] = [];
+  let pipelineChildren = [tokens[0]! as ParsedShellUnit];
+  let pipelineOperators: ParsedShellOperator[] = [];
+  function finishPipeline(): void {
+    listChildren.push(
+      pipelineOperators.length === 0
+        ? pipelineChildren[0]!
+        : {
+            kind: "pipeline",
+            span: sourceSpan(
+              state.source,
+              pipelineChildren[0]!.span.start,
+              pipelineChildren.at(-1)!.span.end,
+            ),
+            children: pipelineChildren,
+            operators: pipelineOperators,
+          },
+    );
+  }
+  for (let i = 1; i < tokens.length; i += 2) {
+    const operator = tokens[i]! as ParsedShellOperator;
+    const unit = tokens[i + 1]! as ParsedShellUnit;
+    if (operator.kind === "pipe" || operator.kind === "pipe_stderr") {
+      pipelineOperators.push(operator);
+      pipelineChildren.push(unit);
+    } else {
+      finishPipeline();
+      listOperators.push(operator);
+      pipelineChildren = [unit];
+      pipelineOperators = [];
+    }
+  }
+  finishPipeline();
+  const compound: ParsedShellUnit =
+    listOperators.length === 0
+      ? listChildren[0]!
+      : {
+          kind: "list",
+          span,
+          children: listChildren,
+          operators: listOperators,
+        };
+  return { ...compound, span };
 }
 
 function normalizeUnitFromChildren(
@@ -1998,6 +2029,18 @@ function normalizeUnitFromChildren(
           redirectedSpan.start,
           state,
         ),
+      );
+    const heredoc = wrapperHeredoc(node);
+    const continuation =
+      heredoc === undefined ? null : nativeHeredocContinuation(heredoc);
+    if (continuation !== null)
+      return normalizeContinuedHeredoc(
+        bodyUnit,
+        children.slice(1),
+        continuation.operators,
+        redirectIds,
+        redirectedSpan,
+        state,
       );
     return {
       kind: "redirected_statement",
@@ -2157,6 +2200,7 @@ type ParsedUnitProvenance = {
     Extract<ParsedShellUnit, { kind: "redirected_statement" }>
   >;
   wrapperRedirectIds: Set<number>;
+  parentUnits: Map<ParsedShellUnit, { parent: ParsedShellUnit; index: number }>;
 };
 
 type ParsedUnitStarts = {
@@ -2198,8 +2242,11 @@ function assertParsedShellDocument(document: ParsedShellDocument): void {
     ),
     redirectedUnits: new Map(),
     wrapperRedirectIds: new Set(),
+    parentUnits: new Map(),
   };
   assertParsedUnit(document, document.program, "program", unitProvenance);
+  const continuedHeredocs = parsedContinuedHeredocs(document, unitProvenance);
+  assertParsedRedirectExclusivity(document, continuedHeredocs, unitProvenance);
   assertParsedCommandUnitReferences(document, unitProvenance.commandUnitIds);
   const unitStarts: ParsedUnitStarts = {
     command: new Map(),
@@ -2746,16 +2793,23 @@ function assertParsedRedirects(document: ParsedShellDocument): void {
       parsedShellDocumentInvariant("redirect kind");
     assertParsedHeredocRedirect(document, redirect);
   }
-  assertParsedRedirectExclusivity(document);
 }
 
 function spansOverlap(left: ParsedShellSpan, right: ParsedShellSpan): boolean {
   return left.start < right.end && right.start < left.end;
 }
 
-function assertParsedRedirectExclusivity(document: ParsedShellDocument): void {
+function assertParsedRedirectExclusivity(
+  document: ParsedShellDocument,
+  continuedHeredocs: ReadonlyMap<
+    number,
+    { operator: ParsedShellOperator; statement: ParsedShellUnit }
+  >,
+  provenance: ParsedUnitProvenance,
+): void {
   let heredoc: ParsedShellHeredocRedirect | undefined;
   let nested = new Set<number>();
+  let continuation: ReturnType<typeof continuedHeredocs.get>;
   let previous: ParsedShellRedirect | undefined;
   for (const redirect of document.redirects) {
     if (redirect.kind === "heredoc") {
@@ -2766,14 +2820,22 @@ function assertParsedRedirectExclusivity(document: ParsedShellDocument): void {
         parsedShellDocumentInvariant("redirect overlap");
       heredoc = redirect;
       nested = new Set(redirect.nestedRedirectIds);
+      continuation = continuedHeredocs.get(redirect.id);
       continue;
     }
     if (
       heredoc !== undefined &&
       spansOverlap(heredoc.span, redirect.span) &&
-      (!nested.has(redirect.id) ||
-        redirect.span.start < heredoc.headerSpan.start ||
-        redirect.span.end > heredoc.headerSpan.end)
+      (redirect.span.start < heredoc.headerSpan.start ||
+        redirect.span.end > heredoc.headerSpan.end ||
+        (!nested.has(redirect.id) &&
+          (continuation === undefined ||
+            redirect.span.start < continuation.operator.span.end ||
+            !isWithinUnit(
+              provenance.commandUnits.get(redirect.ownerId)!,
+              continuation.statement,
+              provenance.parentUnits,
+            ))))
     )
       parsedShellDocumentInvariant("redirect overlap");
     if (previous !== undefined && spansOverlap(previous.span, redirect.span))
@@ -2902,46 +2964,6 @@ function assertParsedHeredocRedirect(
       "heredoc header argument span",
     );
   }
-  const continuation = redirect.header.continuation;
-  if (continuation !== null) {
-    if (continuation.kind === "right") {
-      assertParsedOperator(
-        source,
-        continuation.operator,
-        "heredoc continuation",
-      );
-      assertParsedContains(
-        redirect.headerSpan,
-        continuation.operator.span,
-        "heredoc continuation span",
-      );
-      if (continuation.operator.span.end > continuation.unit.span.start)
-        parsedShellDocumentInvariant("heredoc continuation position");
-      assertParsedHeaderUnit(
-        source,
-        continuation.unit,
-        redirect.headerSpan,
-        "heredoc continuation",
-      );
-    } else {
-      if ((continuation.kind as unknown) !== "pipeline")
-        parsedShellDocumentInvariant("heredoc continuation");
-      if (
-        continuation.unit.kind !== "pipeline" ||
-        continuation.unit.operators.length !==
-          continuation.unit.children.length ||
-        (continuation.unit.operators[0]?.kind !== "pipe" &&
-          continuation.unit.operators[0]?.kind !== "pipe_stderr")
-      )
-        parsedShellDocumentInvariant("heredoc continuation");
-      assertParsedHeaderUnit(
-        source,
-        continuation.unit,
-        redirect.headerSpan,
-        "heredoc continuation",
-      );
-    }
-  }
   if (!isParsedArray(redirect.nestedRedirectIds))
     parsedShellDocumentInvariant("nested redirect ids");
   const nested = new Set<number>();
@@ -3006,8 +3028,11 @@ function assertParsedUnit(
       provenance,
     );
     const children = parsedUnitChildren(current);
-    for (let index = children.length - 1; index >= 0; index--)
-      pending.push(children[index]!);
+    for (let index = children.length - 1; index >= 0; index--) {
+      const child = children[index]!;
+      provenance.parentUnits.set(child, { parent: current, index });
+      pending.push(child);
+    }
   }
 }
 
@@ -3068,7 +3093,13 @@ function assertParsedUnitNode(
       const redirect = parsedRedirectForId(document, redirectId);
       if (ownerId === null || redirect.ownerId !== ownerId)
         parsedShellDocumentInvariant(field + " redirect owner");
-      assertParsedContains(unit.span, redirect.span, field + " redirect span");
+      assertParsedContains(
+        unit.span,
+        redirect.kind === "heredoc"
+          ? redirect.delimiter.rawSpan
+          : redirect.span,
+        field + " redirect span",
+      );
       if (provenance.redirectedUnits.has(redirect.id))
         parsedShellDocumentInvariant("redirect unit envelope");
       provenance.redirectedUnits.set(redirect.id, unit);
@@ -3276,6 +3307,56 @@ function parsedRedirectUnitEnvelopes(
   return envelopes;
 }
 
+function isWithinUnit(
+  unit: ParsedShellUnit,
+  ancestor: ParsedShellUnit,
+  parents: ParsedUnitProvenance["parentUnits"],
+): boolean {
+  for (
+    let current: ParsedShellUnit | undefined = unit;
+    current !== undefined;
+    current = parents.get(current)?.parent
+  )
+    if (current === ancestor) return true;
+  return false;
+}
+
+function parsedContinuedHeredocs(
+  document: ParsedShellDocument,
+  { redirectedUnits, parentUnits }: ParsedUnitProvenance,
+) {
+  const continued = new Map<
+    number,
+    { operator: ParsedShellOperator; statement: ParsedShellUnit }
+  >();
+  for (const redirect of document.redirects) {
+    if (redirect.kind !== "heredoc") continue;
+    const owner = redirectedUnits.get(redirect.id);
+    if (owner === undefined || redirect.span.end <= owner.span.end) continue;
+    let operator: ParsedShellOperator | undefined;
+    let statement: ParsedShellUnit = owner;
+    for (
+      let edge = parentUnits.get(statement);
+      edge !== undefined && edge.parent.kind !== "program";
+      edge = parentUnits.get(statement)
+    ) {
+      const { parent, index } = edge;
+      if (parent.kind === "list" || parent.kind === "pipeline")
+        operator ??= parent.operators[index];
+      statement = parent;
+    }
+    if (
+      operator === undefined ||
+      owner.span.end !== operator.span.start ||
+      operator.span.end >= redirect.headerSpan.end ||
+      redirect.span.end > statement.span.end
+    )
+      parsedShellDocumentInvariant("heredoc continuation anchor");
+    continued.set(redirect.id, { operator, statement });
+  }
+  return continued;
+}
+
 function assertParsedHeredocHeaderAnchors(
   document: ParsedShellDocument,
   redirectUnitEnvelopes: ReadonlyMap<number, number>,
@@ -3315,70 +3396,6 @@ function parsedRightEdgeCommandId(unit: ParsedShellUnit): number | null {
     current = parsedUnitChildren(current).at(-1);
   }
   return null;
-}
-
-function assertParsedHeaderUnit(
-  source: string,
-  unit: ParsedShellHeaderUnit,
-  outerSpan: ParsedShellSpan,
-  field: string,
-): void {
-  assertParsedSpan(source, unit.span, field + " span");
-  assertParsedContains(outerSpan, unit.span, field + " span");
-  if (unit.kind === "command") {
-    assertParsedWord(source, unit.name, field + " name");
-    assertParsedContains(unit.span, unit.name.rawSpan, field + " name span");
-    for (const argument of unit.arguments) {
-      assertParsedArgument(source, argument, field + " argument");
-      assertParsedContains(
-        unit.span,
-        argument.word.rawSpan,
-        field + " argument span",
-      );
-    }
-    return;
-  }
-  if (unit.kind === "opaque") {
-    if (typeof unit.nodeType !== "string" || unit.nodeType.length === 0)
-      parsedShellDocumentInvariant(field + " opaque");
-    return;
-  }
-  if (unit.kind === "redirected_statement") {
-    assertParsedHeaderUnit(source, unit.body, unit.span, field + " body");
-    if (
-      unit.body.span.start === unit.span.start &&
-      unit.body.span.end === unit.span.end
-    )
-      parsedShellDocumentInvariant(field + " redirects");
-    return;
-  }
-  const kind: unknown = unit.kind;
-  if (
-    (kind !== "list" && kind !== "pipeline") ||
-    unit.children.length < 1 ||
-    (unit.operators.length !== unit.children.length - 1 &&
-      unit.operators.length !== unit.children.length)
-  )
-    parsedShellDocumentInvariant(field + " operator count");
-  for (let index = 0; index < unit.children.length; index++) {
-    const child = unit.children[index]!;
-    assertParsedHeaderUnit(source, child, unit.span, field + " child");
-    if (index > 0 && child.span.start < unit.children[index - 1]!.span.end)
-      parsedShellDocumentInvariant(field + " child order");
-  }
-  for (let index = 0; index < unit.operators.length; index++) {
-    const operator = unit.operators[index]!;
-    assertParsedOperator(source, operator, field + " operator");
-    assertParsedContains(unit.span, operator.span, field + " operator span");
-    const leading = unit.operators.length === unit.children.length;
-    const before = unit.children[leading ? index - 1 : index];
-    const after = unit.children[leading ? index : index + 1];
-    if (
-      (before !== undefined && operator.span.start < before.span.end) ||
-      (after !== undefined && operator.span.end > after.span.start)
-    )
-      parsedShellDocumentInvariant(field + " operator position");
-  }
 }
 
 function assertParsedSyntheticStdinArgument(
@@ -3423,7 +3440,11 @@ function finalizeDocument(
   const trailingArgumentsByCommandId = new Map<number, Node[]>();
   for (const entry of nativeRedirects) {
     const redirectNode = entry.node;
-    if (redirectNode.type !== "file_redirect" || entry.inHeredoc) continue;
+    if (
+      redirectNode.type !== "file_redirect" ||
+      redirectNode.parent?.type === "heredoc_redirect"
+    )
+      continue;
     const trailing = nativeFileRedirectLayout(redirectNode, source).suffixNodes;
     if (trailing.length === 0) continue;
     const { owner } = entry;
@@ -3490,6 +3511,8 @@ function finalizeDocument(
         }
         ancestor = ancestor.parent;
       }
+      if (ownerNode !== null && nativeHeredocContinuation(heredocNode) !== null)
+        headerStart = ownerNode.startIndex;
       const publish = ownerNode !== null && state.commandIds.has(ownerNode.id);
       ensureRedirect(heredocNode, ownerNativeId, headerStart, state, publish);
       if (ownerNode === null)
