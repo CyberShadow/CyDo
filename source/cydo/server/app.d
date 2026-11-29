@@ -75,7 +75,7 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evalu
 import cydo.workflow.sessions.task_runner : TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
-	LiveFileLookupResult, LiveFileLookupStatus, LiveFileReady,
+	SandboxReadResult, SandboxReadStatus, SandboxReadReady,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
 	RawSourceReady, TransportAdapter, WebSocketCallbacks;
 import cydo.workflow.usage.service : ClaudeUsageService;
@@ -1411,33 +1411,37 @@ class App
 		}, &unavailable).ignoreResult();
 	}
 
-	private void lookupLiveFile(int tid, string path, LiveFileReady ready)
+	private void lookupLiveFile(int tid, string path, SandboxReadReady ready)
 	{
 		import cydo.workflow.show : readShownFile, ShownFile;
 
-		alias Status = LiveFileLookupStatus;
+		readInSandbox(tid, () => readShownFile(&taskSessionRunner.runInTaskSandbox, tid, path)
+			.then((ShownFile file) => SandboxReadResult(SandboxReadStatus.ok, file.mediaType, file.bytes)), ready);
+	}
+
+	private void readInSandbox(int tid, Promise!SandboxReadResult delegate() start, SandboxReadReady ready)
+	{
+		alias Status = SandboxReadStatus;
 		auto reason = unavailableShownTaskReason(tid);
 		if (reason.length)
 		{
-			ready(LiveFileLookupResult(status: tid in tasks ? Status.unavailable : Status.taskNotFound,
+			ready(SandboxReadResult(status: tid in tasks ? Status.unavailable : Status.taskNotFound,
 				reason: reason));
 			return;
 		}
 		void unavailable(Exception e)
 		{
-			ready(LiveFileLookupResult(status: Status.unavailable, reason: e.msg));
+			ready(SandboxReadResult(status: Status.unavailable, reason: e.msg));
 		}
-		Promise!ShownFile read;
+		Promise!SandboxReadResult read;
 		try
-			read = readShownFile(&taskSessionRunner.runInTaskSandbox, tid, path);
+			read = start();
 		catch (Exception e)
 		{
 			unavailable(e);
 			return;
 		}
-		read.then((ShownFile file) {
-			ready(LiveFileLookupResult(Status.ok, file.mediaType, file.bytes));
-		}, &unavailable).ignoreResult();
+		read.then(ready, &unavailable).ignoreResult();
 	}
 
 	private void lookupRawSource(int tid, size_t seq, RawSourceReady ready)
@@ -13194,37 +13198,37 @@ unittest // Live-file lookup reads through the task's existing launch.
 		},
 	));
 
-	LiveFileLookupResult lookup(string path)
+	SandboxReadResult lookup(string path)
 	{
-		Nullable!LiveFileLookupResult result;
-		app.lookupLiveFile(tid, path, (LiveFileLookupResult value) { result = value; });
+		Nullable!SandboxReadResult result;
+		app.lookupLiveFile(tid, path, (SandboxReadResult value) { result = value; });
 		socketManager.loop();
 		assert(!result.isNull, "Live-file lookup did not settle for " ~ path);
 		return result.get;
 	}
 
 	auto missingResult = lookup(missing);
-	assert(missingResult.status == LiveFileLookupStatus.unavailable);
+	assert(missingResult.status == SandboxReadStatus.unavailable);
 	assert(missingResult.reason.canFind(missing)
 		&& missingResult.reason.canFind("No such file or directory"), missingResult.reason);
 
 	auto binaryResult = lookup(binary);
-	assert(binaryResult.status == LiveFileLookupStatus.unavailable);
+	assert(binaryResult.status == SandboxReadStatus.unavailable);
 	assert(binaryResult.reason == binary ~ " is neither a PNG/JPEG/GIF/WebP image nor UTF-8 text",
 		binaryResult.reason);
 
 	auto markdownResult = lookup(markdown);
-	assert(markdownResult.status == LiveFileLookupStatus.ok, markdownResult.reason);
+	assert(markdownResult.status == SandboxReadStatus.ok, markdownResult.reason);
 	assert(markdownResult.mediaType == "text/plain; charset=utf-8");
 	assert(markdownResult.bytes == cast(immutable(ubyte)[]) markdownText);
 
 	auto pngResult = lookup(png);
-	assert(pngResult.status == LiveFileLookupStatus.ok, pngResult.reason);
+	assert(pngResult.status == SandboxReadStatus.ok, pngResult.reason);
 	assert(pngResult.mediaType == "image/png");
 	assert(pngResult.bytes == pngBytes);
 
 	auto directoryResult = lookup(directory);
-	assert(directoryResult.status == LiveFileLookupStatus.ok, directoryResult.reason);
+	assert(directoryResult.status == SandboxReadStatus.ok, directoryResult.reason);
 	assert(directoryResult.mediaType == "application/json");
 	auto listing = jsonParse!DirectoryListing(cast(string) directoryResult.bytes);
 	assert(listing.total == 1);
@@ -13236,14 +13240,14 @@ unittest // Live-file lookup reads through the task's existing launch.
 	}
 	injectSandboxOutput("file\ncontrol");
 	auto controlResult = lookup(markdown);
-	assert(controlResult.status == LiveFileLookupStatus.ok, controlResult.reason);
+	assert(controlResult.status == SandboxReadStatus.ok, controlResult.reason);
 	assert(controlResult.bytes == cast(immutable(ubyte)[]) "control");
 
 	foreach (output; ["unknown\n{}", "directory\n{\"entries\":[],\"total\":\"invalid\"}"])
 	{
 		injectSandboxOutput(output);
 		auto invalidResult = lookup(directory);
-		assert(invalidResult.status == LiveFileLookupStatus.unavailable, output);
+		assert(invalidResult.status == SandboxReadStatus.unavailable, output);
 	}
 }
 
@@ -13268,11 +13272,11 @@ unittest // An archived task refuses live-file reads before building a launch or
 		},
 	));
 
-	Nullable!LiveFileLookupResult result;
-	app.lookupLiveFile(tid, "/tmp/file.md", (LiveFileLookupResult value) { result = value; });
+	Nullable!SandboxReadResult result;
+	app.lookupLiveFile(tid, "/tmp/file.md", (SandboxReadResult value) { result = value; });
 
 	assert(!result.isNull);
-	assert(result.get.status == LiveFileLookupStatus.unavailable);
+	assert(result.get.status == SandboxReadStatus.unavailable);
 	assert(result.get.reason == "The task is archived");
 	assert(!task.history.isLoaded && !task.history.isLoading);
 }

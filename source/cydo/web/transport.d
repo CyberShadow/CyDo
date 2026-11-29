@@ -62,16 +62,16 @@ struct RawSourceLookupResult
 	string raw;
 }
 
-enum LiveFileLookupStatus
+enum SandboxReadStatus
 {
 	ok,
 	taskNotFound,
 	unavailable,
 }
 
-struct LiveFileLookupResult
+struct SandboxReadResult
 {
-	LiveFileLookupStatus status;
+	SandboxReadStatus status;
 	string mediaType;
 	immutable(ubyte)[] bytes;
 	string reason;
@@ -93,7 +93,7 @@ struct McpCallbacks
 }
 
 alias RawSourceReady = void delegate(RawSourceLookupResult);
-alias LiveFileReady = void delegate(LiveFileLookupResult);
+alias SandboxReadReady = void delegate(SandboxReadResult);
 struct ContentFileResult
 {
 	bool ok;
@@ -153,7 +153,7 @@ class TransportAdapter
 	private bool tls_;
 	private WebSocketCallbacks websocketCallbacks_;
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
-	private void delegate(int tid, string path, LiveFileReady ready) liveFileLookup_;
+	private void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup_;
 	private McpCallbacks mcpCallbacks_;
 	private ContentRoutes content_;
 	private ContentGrants grants_;
@@ -162,7 +162,7 @@ class TransportAdapter
 		string webDistDir,
 		WebSocketCallbacks websocketCallbacks,
 		void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup,
-		void delegate(int tid, string path, LiveFileReady ready) liveFileLookup,
+		void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup,
 		McpCallbacks mcpCallbacks,
 		AuthGate auth,
 		ContentRoutes content = ContentRoutes.init,
@@ -658,22 +658,22 @@ class TransportAdapter
 		}
 
 		conn.conn.handleReadData = null;
-		liveFileLookup_(tid, path, (LiveFileLookupResult result) {
+		liveFileLookup_(tid, path, (SandboxReadResult result) {
 			if (!conn.connected)
 				return;
 			final switch (result.status)
 			{
-			case LiveFileLookupStatus.ok:
+			case SandboxReadStatus.ok:
 				response.headers["X-Content-Type-Options"] = "nosniff";
 				response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'";
 				response.headers["Cache-Control"] = "no-store";
 				conn.sendResponse(response.serveData(Data(result.bytes), result.mediaType));
 				return;
-			case LiveFileLookupStatus.taskNotFound:
+			case SandboxReadStatus.taskNotFound:
 				response.setStatus(HttpStatusCode.NotFound);
 				conn.sendResponse(response.serveText("Task not found"));
 				return;
-			case LiveFileLookupStatus.unavailable:
+			case SandboxReadStatus.unavailable:
 				response.setStatus(HttpStatusCode.UnprocessableContent);
 				break;
 			}
@@ -1273,9 +1273,9 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 			assert(tid == 17 && seq == 0);
 			ready(RawSourceLookupResult(RawSourceLookupStatus.ok, `{"event":true}`));
 		},
-		(int tid, string path, LiveFileReady ready) {
+		(int tid, string path, SandboxReadReady ready) {
 			assert(tid == 17 && path == "/missing");
-			ready(LiveFileLookupResult(LiveFileLookupStatus.taskNotFound));
+			ready(SandboxReadResult(SandboxReadStatus.taskNotFound));
 		}, McpCallbacks.init, gate);
 	adapter.startHttpServer(null, null);
 	adapter.tls_ = tls;
@@ -1479,7 +1479,7 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	}
 
 	auto adapter = new TransportAdapter("", WebSocketCallbacks.init, null,
-		(int tid, string path, LiveFileReady ready) {
+		(int tid, string path, SandboxReadReady ready) {
 			assert(tid == 17);
 			lookups ~= path;
 			switch (path)
@@ -1488,14 +1488,14 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 				request("tid=17&path=/unknown", "HEAD", true);
 				setTimeout({
 					assert(lookups == ["/file"], "The pending reply must keep its request");
-					ready(LiveFileLookupResult(LiveFileLookupStatus.ok, "image/png", bytes));
+					ready(SandboxReadResult(SandboxReadStatus.ok, "image/png", bytes));
 				}, 100.msecs);
 				break;
 			case "/unknown":
-				ready(LiveFileLookupResult(LiveFileLookupStatus.taskNotFound));
+				ready(SandboxReadResult(SandboxReadStatus.taskNotFound));
 				break;
 			case "/archived":
-				ready(LiveFileLookupResult(status: LiveFileLookupStatus.unavailable, reason: reason));
+				ready(SandboxReadResult(status: SandboxReadStatus.unavailable, reason: reason));
 				break;
 			default:
 				assert(0, path);
@@ -2097,7 +2097,7 @@ unittest // The content host routes only scoped files and never enters the app r
 		string[] lookups;
 
 		auto adapter = new TransportAdapter("", WebSocketCallbacks.init, null,
-			(int, string, LiveFileReady) { assert(0, "The app live-file lookup was called"); },
+			(int, string, SandboxReadReady) { assert(0, "The app live-file lookup was called"); },
 			McpCallbacks.init, gate, ContentRoutes(
 				taskUnavailable: (int tid) => tid != 7 ? "Task not found" : archived ? "The task is archived" : null,
 				lookup: (int tid, string root, string relative, ContentFileReady ready) {
