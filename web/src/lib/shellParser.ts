@@ -966,27 +966,92 @@ function isWordContinuationGap(
   return pairs > 0 && index === end;
 }
 
-// Quoted words, substitutions, assignments, comments and heredoc bodies
-// are atomic here. Only a newline in the gaps can end a logical line.
-function isShellLineToken(node: Node): boolean {
-  return (
-    node.childCount === 0 ||
-    node.type === "heredoc_body" ||
-    isWordBoundaryToken(node)
-  );
-}
+type ShellLineToken = Pick<Node, "type" | "startIndex" | "endIndex">;
 
-function shellLineTokens(root: Node): Node[] {
-  const tokens: Node[] = [];
-  for (const node of walkNodes(root, (current) =>
-    isShellLineToken(current) ? [] : current.children,
-  )) {
-    if (isShellLineToken(node)) tokens.push(node);
+// Direct regions check their own token gaps; child regions are visited
+// separately. Heredoc headers instead follow Bash's outer lexer through
+// nested statements. Bash reads words and arithmetic with matched-pair
+// tokenization, so their internal newlines do not trigger heredoc reads.
+const shellLinePolicy = {
+  regions: new Map<string, "direct" | "header">([
+    ["command", "direct"],
+    ["file_redirect", "direct"],
+    ["herestring_redirect", "direct"],
+    ["redirected_statement", "direct"],
+    ["variable_assignments", "direct"],
+    ["heredoc_redirect", "header"],
+  ]),
+  lexer: new Map<
+    string,
+    "atomic" | "arithmetic" | "arithmetic-prefix" | "assignment"
+  >([
+    ["command_name", "atomic"],
+    ["variable_assignment", "assignment"],
+    ["heredoc_start", "atomic"],
+    ["heredoc_body", "atomic"],
+    ["word", "atomic"],
+    ["number", "atomic"],
+    ["string", "atomic"],
+    ["raw_string", "atomic"],
+    ["ansi_c_string", "atomic"],
+    ["translated_string", "atomic"],
+    ["concatenation", "atomic"],
+    ["expansion", "atomic"],
+    ["simple_expansion", "atomic"],
+    ["command_substitution", "atomic"],
+    ["process_substitution", "atomic"],
+    ["arithmetic_expansion", "atomic"],
+    ["compound_statement", "arithmetic"],
+    ["c_style_for_statement", "arithmetic-prefix"],
+  ]),
+};
+
+function shellLineTokens(root: Node): ShellLineToken[] {
+  const tokens: ShellLineToken[] = [];
+  const pending: (Node | ShellLineToken)[] = [root];
+  while (pending.length > 0) {
+    const token = pending.pop()!;
+    if (!("children" in token)) {
+      tokens.push(token);
+      continue;
+    }
+    const policy = shellLinePolicy.lexer.get(token.type);
+    if (
+      token.childCount === 0 ||
+      policy === "atomic" ||
+      (policy === "arithmetic" && token.firstChild?.type === "((") ||
+      (policy === "assignment" &&
+        !token
+          .childrenForFieldName("value")
+          .some(({ type }) => type === "array"))
+    ) {
+      tokens.push(token);
+      continue;
+    }
+    const children = token.children;
+    if (policy === "arithmetic-prefix") {
+      const open = children.findIndex(({ type }) => type === "((");
+      const close = children.findIndex(({ type }) => type === "))");
+      if (open >= 0 && close > open) {
+        pending.push(
+          ...children.slice(close + 1).reverse(),
+          {
+            type: "arithmetic",
+            startIndex: children[open]!.startIndex,
+            endIndex: children[close]!.endIndex,
+          },
+          ...children.slice(0, open).reverse(),
+        );
+        continue;
+      }
+    }
+    for (let index = children.length - 1; index >= 0; index--)
+      pending.push(children[index]!);
   }
   return tokens;
 }
 
-function shellLineTokenEnd(token: Node, source: string): number {
+function shellLineTokenEnd(token: ShellLineToken, source: string): number {
   // The native comment includes the CR but cannot continue across the LF.
   return token.type === "comment" &&
     source.startsWith("\r\n", token.endIndex - 1)
@@ -995,7 +1060,7 @@ function shellLineTokenEnd(token: Node, source: string): number {
 }
 
 function firstShellLineBreak(
-  tokens: readonly Node[],
+  tokens: readonly ShellLineToken[],
   source: string,
   start: number,
   end: number,
@@ -3547,6 +3612,41 @@ function isWordBoundaryToken(node: Node): boolean {
   }
 }
 
+function findStatementLineBreak(
+  node: Node,
+  source: string,
+): ParsedShellSpan | null {
+  switch (shellLinePolicy.regions.get(node.type)) {
+    case "direct":
+      return firstShellLineBreak(
+        node.children,
+        source,
+        node.startIndex,
+        node.endIndex,
+      );
+    case "header": {
+      const body = node.children.find(({ type }) => type === "heredoc_body");
+      if (body === undefined) return null;
+      const tokens = shellLineTokens(node);
+      const lastHeader = tokens
+        .filter(
+          (token) =>
+            token.startIndex < body.startIndex &&
+            token.endIndex <= body.startIndex,
+        )
+        .at(-1)!;
+      return firstShellLineBreak(
+        tokens,
+        source,
+        node.startIndex,
+        shellLineTokenEnd(lastHeader, source),
+      );
+    }
+    default:
+      return null;
+  }
+}
+
 function findWordBoundaryDisagreement(
   root: Node,
   source: string,
@@ -3560,12 +3660,22 @@ function findWordBoundaryDisagreement(
     return droppedSpace.test(gap);
   };
   let end = 0;
+  let folded: ParsedShellSpan | null = null;
   for (const node of walkNodes(root, shellSyntaxChildren)) {
+    const lineBreak = findStatementLineBreak(node, source);
+    if (
+      lineBreak !== null &&
+      (folded === null || lineBreak.start < folded.start)
+    )
+      folded = lineBreak;
     if (node.type !== "heredoc_body" && node.childCount !== 0) continue;
     if (gapHasDroppedSpace(end, node.startIndex))
-      return sourceSpan(source, end, node.startIndex);
+      return folded !== null && folded.start <= end
+        ? folded
+        : sourceSpan(source, end, node.startIndex);
     end = node.endIndex;
   }
+  if (folded !== null) return folded;
   if (gapHasDroppedSpace(end, source.length))
     return sourceSpan(source, end, source.length);
 

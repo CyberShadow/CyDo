@@ -1760,6 +1760,55 @@ describe("heredoc writes", () => {
   );
 
   it.each([
+    ">\nf X=1 cat <<A\nx\nA",
+    "cat >\nf",
+    "cat <<<\nz",
+    "<<<\nz X=1 Y=2 cat > a.md <<A\nx\nA",
+  ])("rejects a folded redirect in %j without throwing", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: false,
+      code: "unsafe_shell_syntax",
+      reason: "shell parser rejected syntax: word_boundary",
+    });
+  });
+
+  it.each([
+    "2>out \\\nX=1 Y=2 cat > a.md <<A\nx\nA",
+    "X=1 \\\r\nY=2 cat > a.md <<A\r\nx\r\nA",
+    "X=$(\nfoo\n) cat > a.md <<A\nx\nA",
+    "X='a\nb' cat > a.md <<A\nx\nA",
+    "cat > 'a\nb' <<A\nx\nA",
+    "cd d &&\ncat > a.md <<A\nx\nA",
+    "X=1 # c\nY=2 cat > a.md <<A\nx\nA",
+  ])(
+    "preserves heredoc writes with valid multiline syntax in %j",
+    async (command) => {
+      await expect(parseShellSemantic(command)).resolves.toEqual({
+        ok: true,
+        value: { kind: "write", command, output: undefined },
+      });
+    },
+  );
+
+  it("preserves a heredoc write with a trailing timed multiline subshell", async () => {
+    const command = "cat > a.md <<A\nx\nA\ntime (\n:\n)";
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: { kind: "write", command, output: undefined },
+    });
+  });
+
+  it("rejects a native assignment fold before a later writer", async () => {
+    const command =
+      "cat > a.md <<A\nx\nA\nX=1 Y=$(printf x)\ncat > b.py <<B\nprint(1)\nB";
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: false,
+      code: "unsafe_shell_syntax",
+      reason: "shell parser rejected syntax: word_boundary",
+    });
+  });
+
+  it.each([
     "cat >café.md <<EOF",
     "cat >漢字.md <<EOF",
     "cat >🧪.md <<EOF",
