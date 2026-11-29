@@ -251,7 +251,8 @@ export type ParseResult =
         | "multiple"
         | "indented"
         | "unsupported_delimiter"
-        | "missing_owner";
+        | "missing_owner"
+        | "terminator_mismatch";
       span: ParsedShellSpan;
     }>;
 
@@ -1380,12 +1381,10 @@ class TypedNormalizationFailure extends Error {
 }
 
 function throwInvalid(
-  issue:
-    | "incomplete"
-    | "multiple"
-    | "indented"
-    | "unsupported_delimiter"
-    | "missing_owner",
+  issue: Exclude<
+    Extract<ParseResult, { reason: "invalid_heredoc" }>["issue"],
+    "same_line"
+  >,
   span: ParsedShellSpan,
 ): never {
   throw new TypedNormalizationFailure({
@@ -1513,6 +1512,29 @@ function redirectDescriptor(
     },
     start: node.startIndex,
   };
+}
+
+function matchesLogicalHeredocTerminator(
+  source: string,
+  bodyStart: number,
+  nativeTerminator: ParsedShellSpan,
+  delimiter: string,
+): boolean {
+  let start = bodyStart;
+  while (start <= nativeTerminator.start) {
+    const lineBreak = firstShellLineBreak(
+      [],
+      source,
+      start,
+      nativeTerminator.end,
+    );
+    const end = lineBreak?.start ?? nativeTerminator.end;
+    const line = source.slice(start, end).replace(/\\\r?\n/g, "");
+    if (line === delimiter) return start === nativeTerminator.start;
+    if (lineBreak === null) return false;
+    start = lineBreak.end;
+  }
+  return false;
 }
 
 function ensureRedirect(
@@ -1722,6 +1744,17 @@ function ensureRedirect(
     terminatorSpan.start,
   );
   const bodyText = state.source.slice(rawBodySpan.start, rawBodySpan.end);
+  if (
+    !quoted &&
+    /\\\r?\n/.test(bodyText) &&
+    !matchesLogicalHeredocTerminator(
+      state.source,
+      rawBodySpan.start,
+      terminatorSpan,
+      delimiterValue,
+    )
+  )
+    throwInvalid("terminator_mismatch", terminatorSpan);
   const contentEnd = bodyText.endsWith("\r\n")
     ? rawBodySpan.end - 2
     : bodyText.endsWith("\n")

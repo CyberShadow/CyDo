@@ -3223,6 +3223,48 @@ describe.sequential("shell parser service", () => {
     },
   );
 
+  it.each([
+    ["cat >a <<A\nx\\\nA\nA", { start: 14, end: 15 }],
+    ["cat >a <<A\r\nx\\\r\nA\r\nA", { start: 16, end: 17 }],
+    ["cat >a <<AB\nA\\\nB\nAB", { start: 17, end: 19 }],
+  ])(
+    "rejects a native terminator that disagrees with logical body lines in %j",
+    async (source, span) => {
+      const service = await freshRealByteService();
+      await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+        ok: false,
+        reason: "invalid_heredoc",
+        issue: "terminator_mismatch",
+        span,
+      });
+    },
+  );
+
+  it.each([
+    ["cat >a <<'A'\nx\\\nA\n", "x\\\n", "A"],
+    ["cat >a <<A\nx\\\\\nA\n", "x\\\\\n", "A"],
+    ["cat >a <<A\r\nx\\\\\r\nA\r\n", "x\\\\\r\n", "A"],
+  ])(
+    "keeps physical body bytes when Bash agrees in %j",
+    async (source, body, delimiter) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      const redirect = document.redirects.find(
+        ({ kind }) => kind === "heredoc",
+      );
+      if (redirect?.kind !== "heredoc") throw new Error("expected a heredoc");
+      expect(
+        source.slice(redirect.rawBodySpan.start, redirect.rawBodySpan.end),
+      ).toBe(body);
+      expect(
+        source.slice(
+          redirect.terminatorSpan.start,
+          redirect.terminatorSpan.end,
+        ),
+      ).toBe(delimiter);
+    },
+  );
+
   it("rejects a heredoc header that crosses an array assignment newline", async () => {
     const service = await freshRealByteService();
     await expect(
