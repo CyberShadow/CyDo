@@ -1,3 +1,4 @@
+import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import { h, render } from "preact";
 import renderToString from "preact-render-to-string";
@@ -224,6 +225,7 @@ describe("task event batches", () => {
       flush(() => {
         connection.onControlMessage({
           type: "server_status",
+          protocol_fingerprint: PROTOCOL_FINGERPRINT,
           dev_mode: false,
           build_id: "",
           ui: {

@@ -23,6 +23,6 @@ subPackage {
 	targetPath "build"
 	sourcePaths "source/cydo/agent/codegen_only"
 	importPaths "source"
-	sourceFiles "source/cydo/protocol/package.d" "source/cydo/agent/protocol_codegen.d"
+	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/typescript.d" "source/cydo/agent/protocol_codegen.d"
 	dependency "ae" version="~>0.0.3817"
 }

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ItemStartedEvent } from "../generated/protocol";
+import {
+  PROTOCOL_FINGERPRINT,
+  type ItemStartedEvent,
+} from "../generated/protocol";
 import type { ControlMessage, TaskListEntry } from "../protocol";
 import type { TaskState } from "../types";
 import { TaskModel } from "./taskModel";
@@ -341,6 +344,7 @@ it("learns dev mode from server status", () => {
   model.applyControl({
     type: "server_status",
     build_id: "test",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },
@@ -353,6 +357,7 @@ it("learns dev mode from server status", () => {
   model.applyControl({
     type: "server_status",
     build_id: "test",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },

@@ -216,6 +216,12 @@ JSONFragment extrasToFragment(JSONExtras extras)
 
 // ── Agnostic protocol struct definitions ───────────────────────────────────
 
+/// Bump when existing fields or values change meaning, message ordering or the
+/// handshake changes, browser-to-server WsMessage requests change, or fields
+/// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
+/// Then run npm run generate.
+enum protocolRevision = 1;
+
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
 enum SidebarOrder : string { oldest_first = "oldest_first", newest_first = "newest_first" }
@@ -252,6 +258,7 @@ struct ServerStatusMessage
 	bool auth_enabled;
 	bool dev_mode;
 	string build_id;
+	string protocol_fingerprint;
 	ServerUi ui;
 	HeicConversionStatus heic_conversion;
 	@JSONOptional string custom_css;

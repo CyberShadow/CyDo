@@ -134,6 +134,7 @@ All source in `web/src/`. Pure functional components with hooks.
 - `useSessionManager.ts` — Central custom hook: WebSocket connection, session state map, message dispatch
 - `sessionReducer.ts` — Pure reducers for processing Claude output into display state
 - Protocol DTOs are authored in `source/cydo/protocol/package.d`, generated into `web/src/generated/protocol.ts`, and assembled into the frontend event union in `protocol.ts`
+- The protocol fingerprint is derived automatically from the generated types and `protocolRevision`. Bump the revision for changes to field or value semantics, message ordering or the handshake, browser-to-server `WsMessage` requests, or fields parsed by hand in `web/src/connection.ts` or `web/src/frameDispatch.ts`, then run `npm run generate`.
 - `connection.ts` — WebSocket client class
 - `ansi.ts` — ANSI escape sequence parser for colored Bash output
 - `highlight.ts` — Shiki-based syntax highlighting for code blocks

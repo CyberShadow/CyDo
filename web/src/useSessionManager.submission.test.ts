@@ -1,6 +1,7 @@
 import { taskStateFromEntry } from "./taskFrames";
 /** @vitest-environment jsdom */
 
+import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import type { Connection } from "./connection";
 import { DraftSessionView } from "./components/SessionView";
@@ -3749,6 +3750,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "server_status",
+        protocol_fingerprint: PROTOCOL_FINGERPRINT,
         dev_mode: false,
         build_id: "",
         ui: {

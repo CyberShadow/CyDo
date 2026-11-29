@@ -105,6 +105,7 @@ export interface ServerStatusMessage {
   auth_enabled: boolean;
   dev_mode: boolean;
   build_id: string;
+  protocol_fingerprint: string;
   ui: ServerUi;
   heic_conversion: HeicConversionStatus;
   custom_css?: string;
@@ -491,3 +492,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
+export const PROTOCOL_FINGERPRINT = "d058213dbe035b4f";

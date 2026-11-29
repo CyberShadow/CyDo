@@ -17,6 +17,7 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byNam
 
 import cydo.protocol : TaskSettingsDefaults;
 import cydo.runtime.config : UiConfig;
+import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
@@ -220,6 +221,7 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 		authEnabled,
 		devMode,
 		readBuildId(webDistDir),
+		protocolFingerprint,
 		ServerUi(ServerUsageUi(ui.usage.coloring, ui.usage.remaining),
 			ServerSidebarUi(ui.sidebar.order, ui.sidebar.sort)),
 		heicConversion,
@@ -230,9 +232,13 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 unittest
 {
 	import std.algorithm : canFind;
+	import ae.utils.json : JSONPartial, jsonParse;
+
+	@JSONPartial static struct StatusFingerprint { string protocol_fingerprint; }
 
 	auto status = buildServerStatus(false, false, "/nonexistent", UiConfig.init,
 		HeicConversionStatus(false, "not configured"));
+	assert(status.jsonParse!StatusFingerprint.protocol_fingerprint == protocolFingerprint);
 	assert(status.canFind(`"ui":{"usage":{"coloring":"pace","remaining":false},"sidebar":{"order":"oldest_first","sort":"creation"}}`), status);
 	assert(status.canFind(`"heic_conversion":{"available":false,"reason":"not configured"}`), status);
 	assert(!status.canFind(`"custom_css"`), status);
