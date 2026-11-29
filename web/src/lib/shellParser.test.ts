@@ -848,6 +848,21 @@ describe.sequential("shell parser service", () => {
     },
   );
 
+  it.each([
+    ["cd d; \\\ncat > f.md <<A\nx\nA", "semicolon", ";", 4, 5],
+    ["cd d \\\n\ncat > f.md <<A\nx\nA", "newline", "\n", 7, 8],
+    ["a # c\r\nb", "newline", "\r\n", 5, 7],
+  ])(
+    "records only logical program boundaries in %j",
+    async (source, kind, text, start, end) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      expect(document.program.boundaries).toEqual([
+        { kind, text, span: { start, end } },
+      ]);
+    },
+  );
+
   it.each(["café.md", "漢字.md", "🧪.md"])(
     "normalizes the bare argument %s as a literal",
     async (path) => {

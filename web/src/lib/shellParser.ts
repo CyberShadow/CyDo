@@ -1822,17 +1822,19 @@ function normalizeUnitFromChildren(
     const boundaries: ParsedShellBoundary[] = node.children
       .map((child) => boundaryFromNode(child))
       .filter((boundary): boundary is ParsedShellBoundary => boundary !== null);
+    const tokens = shellLineTokens(node);
     for (let i = 0; i + 1 < children.length; i++) {
-      const previous = children[i]!.span.end;
-      const next = children[i + 1]!.span.start;
-      const gap = state.source.slice(previous, next);
-      const newline = gap.match(/\r?\n/);
+      const newline = firstShellLineBreak(
+        tokens,
+        state.source,
+        children[i]!.span.end,
+        children[i + 1]!.span.start,
+      );
       if (newline !== null) {
-        const start = previous + newline.index!;
         boundaries.push({
           kind: "newline",
-          text: newline[0] as "\n" | "\r\n",
-          span: sourceSpan(state.source, start, start + newline[0].length),
+          text: state.source.slice(newline.start, newline.end) as "\n" | "\r\n",
+          span: newline,
         });
       }
     }

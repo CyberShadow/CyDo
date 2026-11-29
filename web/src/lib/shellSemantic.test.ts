@@ -1668,6 +1668,14 @@ describe("echo in lists (R6: unified classifier)", () => {
 // ---------------------------------------------------------------------------
 
 describe("heredoc writes", () => {
+  it("accepts a write after a semicolon and escaped line break", async () => {
+    const command = "cd d; \\\ncat > f.md <<A\nx\nA";
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: { kind: "write", command, output: undefined },
+    });
+  });
+
   it("accepts standalone literal assignment setup before a Markdown heredoc write", async () => {
     const command = "X=1\ncat >f.md <<'EOF'\n# Title\nEOF";
     await expect(parseShellSemantic(command)).resolves.toEqual({
