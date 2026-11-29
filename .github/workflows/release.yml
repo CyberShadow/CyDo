@@ -15,10 +15,13 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+      # actions/checkout runs `git submodule foreach`, which aborts on the
+      # docs/tools/screenshots/fixtures gitlink (no .gitmodules entry).
+      # A full clone gives Nix the history it counts for the version.
+      - name: Check out full history
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet --detach "$GITHUB_SHA"
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         with:
           extra_nix_config: sandbox = true
