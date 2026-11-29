@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
+import { lastAssistantText } from "../lib/rendered-fixtures";
 
 function assistantSaid(client: HarnessClient, tid: number, text: string) {
   return [...(client.tasks.get(tid)?.blocks.values() ?? [])].some(
@@ -18,7 +21,21 @@ async function finishTurn(client: HarnessClient, tid: number) {
 
 harnessTest("basic message and response", {}, async ({ client, agentType }) => {
   const tid = await client.createTask(agentType, 'Please reply with "OK"');
-  await client.waitFor("assistant OK", () => assistantSaid(client, tid, "OK"));
+  const view = taskView(client, tid);
+  // master basic-flow.spec.ts:49
+  await expect(view.locator(".message.user-message")).toBeVisible();
+  // strengthen: S2 master basic-flow.spec.ts:49 (submitted prompt)
+  await expect(
+    view.locator(`${view.pane} .message.user-message`, {
+      hasText: 'Please reply with "OK"',
+    }),
+  ).toBeVisible();
+  // master basic-flow.spec.ts:51
+  await expect(lastAssistantText(view, "OK")).toBeVisible();
+  // master basic-flow.spec.ts:54
+  await expect(view.locator(".task-bar:visible .task-bar-agent")).toHaveText(
+    agentType,
+  );
   await finishTurn(client, tid);
   assert.ok(
     client.tasks.get(tid)?.messages.some((message) => message.type === "user"),

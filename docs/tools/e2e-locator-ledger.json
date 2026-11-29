@@ -75,6 +75,26 @@
     "ruling": "S1"
   },
   {
+    "site": "basic-flow.spec.ts:42",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "basic-flow.spec.ts:45",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "basic-flow.spec.ts:46",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "basic-flow.spec.ts:47",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
     "site": "fd-leak.spec.ts:72",
     "ruling": "composer",
     "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"

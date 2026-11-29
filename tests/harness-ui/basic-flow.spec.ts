@@ -9,24 +9,6 @@ import {
 } from "./fixtures";
 import { writeTestConfig } from "../lib/config";
 
-test("basic message and response", async ({ page, agentType }) => {
-  await enterSession(page);
-
-  const input = page.locator(".input-textarea");
-  await expect(input).toBeEnabled();
-  await input.fill('Please reply with "OK"');
-  await page.getByRole("button", { name: "Send" }).click();
-
-  await expect(page.locator(".message.user-message")).toBeVisible();
-
-  await expect(lastAssistantText(page, "OK")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-  await expect(page.locator(".task-bar:visible .task-bar-agent")).toHaveText(
-    agentType,
-  );
-});
-
 test("tool call flow", async ({ page, agentType }) => {
   await enterSession(page);
 

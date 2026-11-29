@@ -318,11 +318,13 @@
     "project-memory": {},
     "basic-flow": {
       "harness-ui": {
-        "registrations": [
+        "moved": [
           {
             "title": "basic message and response",
             "tags": []
-          },
+          }
+        ],
+        "registrations": [
           {
             "title": "tool call flow",
             "tags": []
