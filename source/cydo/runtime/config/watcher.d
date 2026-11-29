@@ -1,6 +1,6 @@
 module cydo.runtime.config.watcher;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 import core.stdc.errno : ENOENT, ENOTDIR;
 import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK;
@@ -395,13 +395,10 @@ unittest
 	import cydo.domain.task_types.catalog : TaskTypeCatalog;
 	import cydo.domain.task_types.definition : byName;
 
-	auto root = buildPath(tempDir, "cydo-test-config-pack-watcher");
+	auto scratch = TestDir("cw");
+	auto root = scratch.path;
 	auto home = buildPath(root, "home");
 	auto env = ScopedEnv(["HOME": home]);
-	scope (exit)
-	{
-		rmdirRecurse(root);
-	}
 
 	auto userConfig = dirName(configPath());
 	auto userPacks = buildPath(userConfig, "packs");
@@ -705,13 +702,13 @@ unittest // Creating a rejected stylesheet reloads the candidate without another
 	import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 	import cydo.server.config_resolution : loadRuntimeConfig;
 
-	auto root = buildPath(tempDir, "cydo-stylesheet-watcher-" ~ randomUUID().toString());
+	auto scratch = TestDir("sw");
+	auto root = scratch.path;
 	auto homeEnv = ScopedEnv(["HOME": root]);
 	auto path = configPath();
 	auto cssDir = buildPath(root, "styles");
 	mkdirRecurse(dirName(path));
 	mkdirRecurse(cssDir);
-	scope (exit) rmdirRecurse(root);
 
 	auto initialCssPath = buildPath(root, "original.css");
 	auto cssPath = buildPath(cssDir, "new.css");
@@ -765,14 +762,11 @@ unittest // Config reloads observe completed saves and settled removals.
 
 	import cydo.server.config_resolution : loadRuntimeConfig;
 
-	auto root = buildPath(tempDir, "cydo-config-watcher-" ~ randomUUID().toString());
+	auto scratch = TestDir("cw");
+	auto root = scratch.path;
 	auto env = ScopedEnv(["HOME": root]);
 	auto path = configPath();
 	mkdirRecurse(dirName(path));
-	scope (exit)
-	{
-		rmdirRecurse(root);
-	}
 
 	enum initial = "workspaces: {}\ndefault_agent: codex\n";
 	enum replacement = "workspaces: {}\ndefault_agent: copilot\n";
@@ -1066,9 +1060,9 @@ version (unittest) private void testWatchAttribution(bool structural)
 	void run(string name, void delegate() setup, void delegate() mutate, string[][] expected)
 	{
 		row = name;
-		root = buildPath(tempDir, "cydo-watch-batch-" ~ randomUUID().toString());
+		auto scratch = TestDir("cw");
+		root = scratch.path;
 		environment["HOME"] = root;
-		scope (exit) rmdirRecurse(root);
 		cfg = configPath();
 		dir = dirName(cfg);
 		user = userTaskTypesPath();

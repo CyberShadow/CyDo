@@ -1,6 +1,6 @@
 module cydo.runtime.storage.nix_roots_tests;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 version (unittest)
 {
@@ -46,17 +46,18 @@ exit "$status"
 
     private struct Fixture
     {
-        private string container;
+        private TestDir scratch;
         string root;
         string executable;
         string store;
         string target;
 
-        this(string parent, int status = 0)
+        this(int status)
         {
             import std.conv : to;
 
-            container = buildPath(parent, "cydo-nix-roots-" ~ randomUUID().toString());
+            scratch = TestDir("nr");
+            auto container = scratch.path;
             enum physical = "physical-\"\\'";
             mkdirRecurse(buildPath(container, physical));
             auto aliasPath = buildPath(container, "alias");
@@ -82,13 +83,12 @@ exit "$status"
             respond(payload.toString());
         }
 
-        ~this() { rmdirRecurse(container); }
     }
 }
 
 @("nix roots resolve arbitrary link names and relative targets, then deduplicate") unittest
 {
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     auto target = fixture.target;
     auto storeRoot = dirName(dirName(target));
     fixture.respond(closureResponse(storeRoot, 123));
@@ -112,7 +112,7 @@ exit "$status"
 
 @("nix roots ignore non-store targets without invoking nix") unittest
 {
-    auto fixture = Fixture(tempDir(), 99);
+    auto fixture = Fixture(99);
     fixture.respond(closureResponse(dirName(dirName(fixture.target)), 1));
     auto ordinary = buildPath(fixture.root, "ordinary");
     write(ordinary, "data");
@@ -126,7 +126,7 @@ exit "$status"
 
 @("nix roots return empty when the optional executable is unavailable") unittest
 {
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     fixture.respond(closureResponse(dirName(dirName(fixture.target)), 1));
     auto links = [DiskSymlink("/tmp/named", fixture.target)];
     assert(reportNixClosures(links, fixture.store, fixture.executable).entries.length == 1);
@@ -136,7 +136,7 @@ exit "$status"
 
 @("nix roots skip unsuccessful commands") unittest
 {
-    auto fixture = Fixture(tempDir(), 1);
+    auto fixture = Fixture(1);
     fixture.respond(closureResponse(dirName(dirName(fixture.target)), 1));
     auto link = DiskSymlink("/tmp/arbitrary-name", fixture.target);
     assert(reportNixClosures([link], fixture.store, fixture.executable).entries.length == 0);
@@ -147,7 +147,7 @@ exit "$status"
 {
     import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
 
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     assert(mkfifo((fixture.executable ~ ".wait").toStringz, S_IRUSR | S_IWUSR) == 0);
     auto link = DiskSymlink("/tmp/arbitrary-name", fixture.target);
     assert(reportNixClosures([link], fixture.store, fixture.executable, 1000).entries.length == 0);
@@ -155,7 +155,7 @@ exit "$status"
 
 @("nix roots query a shared store path once for distinct targets") unittest
 {
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     fixture.respond(closureResponse(dirName(dirName(fixture.target)), 9));
     auto fileTarget = fixture.target;
     auto binDir = dirName(fileTarget);
@@ -180,11 +180,11 @@ exit "$status"
 
 @("nix roots reject malformed successful responses and ignore JSON null") unittest
 {
-    auto storeFixture = Fixture(tempDir());
+    auto storeFixture = Fixture(0);
     auto target = storeFixture.target;
     auto storeRoot = dirName(dirName(target));
     auto link = DiskSymlink("/tmp/arbitrary-name", target);
-    auto garbage = Fixture(tempDir());
+    auto garbage = Fixture(0);
     garbage.respond("garbage");
     auto diagnostic = "Invalid nix path-info response for " ~ storeRoot ~ ":";
     assert(collectExceptionMsg(reportNixClosures([link], storeFixture.store, garbage.executable))
@@ -201,19 +201,19 @@ exit "$status"
         JSONValue(["info": closureResponse(storeRoot, 1)]),
     ])
     {
-        auto fixture = Fixture(tempDir());
+        auto fixture = Fixture(0);
         fixture.respond(payload);
         assert(collectExceptionMsg(reportNixClosures([link], storeFixture.store, fixture.executable))
             .startsWith(diagnostic));
     }
-    auto nullFixture = Fixture(tempDir());
+    auto nullFixture = Fixture(0);
     nullFixture.respond(JSONValue([storeRoot: JSONValue.init]));
     assert(reportNixClosures([link], storeFixture.store, nullFixture.executable).entries.length == 0);
     assert(exists(nullFixture.executable ~ ".calls"));
-    auto formatOne = Fixture(tempDir());
+    auto formatOne = Fixture(0);
     formatOne.respond(JSONValue([storeRoot: JSONValue(["narSize": JSONValue(7), "closureSize": JSONValue(23)])]));
     assert(reportNixClosures([link], storeFixture.store, formatOne.executable).entries[0].closureSize == 23);
-    auto warning = Fixture(tempDir());
+    auto warning = Fixture(0);
     warning.respond(closureResponse(storeRoot, 5));
     write(warning.executable ~ ".warning", "warning: something\n");
     auto warned = reportNixClosures([link], storeFixture.store, warning.executable);
@@ -224,7 +224,7 @@ exit "$status"
 @("disk worker returns owned usage and Nix report together") unittest
 {
     import cydo.runtime.storage.nix_roots : NixClosureEntry, NixClosureReport;
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     auto task = buildPath(fixture.root, "task");
     mkdirRecurse(task);
     write(buildPath(task, "data"), "abc");
@@ -286,7 +286,7 @@ exit "$status"
 
 @("disk worker keeps apparent bytes unchanged when Nix reporting is unavailable") unittest
 {
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     DiskScanInput input;
     input.taskDir = buildPath(fixture.root, "task");
     input.temporaryDir = buildPath(fixture.root, "temporary");
@@ -304,7 +304,7 @@ exit "$status"
         return paths;
     };
     auto baseline = measureDiskUsage(input, list);
-    auto failed = Fixture(tempDir(), 1);
+    auto failed = Fixture(1);
     failed.respond(closureResponse(target, 1));
     foreach (executable; [null, failed.executable])
     {
@@ -333,7 +333,7 @@ exit "$status"
 
 @("nix roots ignore stale links and zero candidates") unittest
 {
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     fixture.respond(closureResponse(dirName(dirName(fixture.target)), 1));
     auto missing = buildPath(fixture.store, "stale");
     symlink("missing-target", missing);
@@ -354,7 +354,7 @@ exit "$status"
 
 @("disk worker rejects reporter diagnostics") unittest
 {
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     auto task = buildPath(fixture.root, "task");
     mkdirRecurse(task);
     DiskScanInput input;
@@ -396,7 +396,7 @@ exit "$status"
         "NIX_LOG_DIR": buildPath(state, "logs"),
     ]);
 
-    auto fixture = Fixture(tempDir());
+    auto fixture = Fixture(0);
     auto link = buildPath(fixture.root, "deps-link");
     symlink(target, link);
     auto report = reportNixClosures([DiskSymlink(link, target)], "/nix/store", nix);

@@ -1,6 +1,6 @@
 module cydo.runtime.launch.sandbox_resolver;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
@@ -581,9 +581,8 @@ unittest // File contents can be piped through trim.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = scratch.path;
 	auto path = buildPath(root, "value");
 	write(path, " \t sandbox value \r\n");
 
@@ -597,9 +596,8 @@ unittest // Expand literal text while preserving expression paths and results.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = scratch.path;
 	auto home = buildPath(root, `h"o\me{{x}}`);
 	mkdir(home);
 
@@ -662,9 +660,8 @@ unittest // Reading a missing file fails template rendering.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = scratch.path;
 	auto path = buildPath(root, "missing");
 
 	auto error = collectException!FileException(
@@ -680,9 +677,8 @@ unittest // read_file requires an absolute path.
 	import std.path : buildPath, relativePath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath("/tmp", "cydo-sandbox-env-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = scratch.path;
 	auto path = buildPath(root, "value");
 	write(path, "sandbox value");
 
@@ -700,15 +696,11 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink;
 	import std.path : buildPath;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-ws-root");
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 	auto wsRoot = buildPath(root, "workspace");
 	auto wsLink = buildPath(root, "workspace-link");
 	auto projectDir = buildPath(wsRoot, "project");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
 
 	mkdirRecurse(projectDir);
 	symlink(wsRoot, wsLink);
@@ -741,18 +733,14 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse;
 	import std.path : buildPath;
 
-	auto root = buildPath("/tmp", "cydo-sandbox-agent-config");
+	auto scratch = TestDir("sv");
+	auto root = scratch.path;
 	auto wsRoot = buildPath(root, "workspace");
 	auto projectDir = buildPath(wsRoot, "project");
 	auto globalDir = buildPath(root, "global");
 	auto agentTypeDir = buildPath(root, "agent-type");
 	auto workspaceDir = buildPath(root, "workspace-layer");
 	auto agentStateDir = buildPath(root, "agent-state");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
 
 	foreach (path; [projectDir, globalDir, agentTypeDir, workspaceDir, agentStateDir])
 		mkdirRecurse(path);
@@ -818,12 +806,8 @@ unittest
 	import std.file : exists, mkdirRecurse, rmdirRecurse;
 	import std.path : buildPath;
 
-	auto root = buildPath("/tmp", "cydo-sandbox-declaration-order");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = scratch.path;
 	auto sharedPath = buildPath(root, "shared");
 	auto agentOnlyPath = buildPath(root, "selected-agent-only");
 	mkdirRecurse(sharedPath);
@@ -993,12 +977,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-symlink");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	// ws/.cydo/tasks is an absolute symlink whose target spelling traverses
 	// another (relative) symlink, mirroring a tasks directory relocated to
@@ -1234,12 +1214,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-plan-order");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	auto parent = buildPath(root, "tree");
 	auto alpha = buildPath(parent, "alpha");
@@ -1282,12 +1258,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-plan-coalesce");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	auto target = buildPath(root, "target");
 	auto aliasA = buildPath(root, "alias-a");
@@ -1350,12 +1322,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-plan-conflict");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	auto target = buildPath(root, "target");
 	auto logicalRw = buildPath(root, "logical-rw");
@@ -1394,12 +1362,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-plan-missing");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	auto present = buildPath(root, "present");
 	auto missing = buildPath(root, "missing");
@@ -1433,12 +1397,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-plan-detached");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	auto mounted = buildPath(root, "mounted");
 	mkdirRecurse(mounted);
@@ -1473,12 +1433,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.sandbox_paths : SandboxPathOriginKind;
 
-	auto root = buildPath(realPath("/tmp"), "cydo-sandbox-plan-masked-children");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope(exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
 
 	auto parent = buildPath(root, "masked");
 	auto alpha = buildPath(parent, "alpha");

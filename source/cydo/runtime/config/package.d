@@ -1,6 +1,6 @@
 module cydo.runtime.config;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 import configy.attributes : ConfigParser, Key, Optional, SetInfo;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
@@ -420,14 +420,11 @@ version (unittest)
 		import std.path : dirName;
 		import std.uuid : randomUUID;
 
-		auto root = buildPath(tempDir(), "cydo-config-load-" ~ randomUUID().toString());
+		auto scratch = TestDir("cfg");
+		auto root = scratch.path;
 		auto env = ScopedEnv(["HOME": root]);
 		auto path = configPath();
 		mkdirRecurse(dirName(path));
-		scope (exit)
-		{
-			rmdirRecurse(root);
-		}
 		body(path);
 	}
 
@@ -728,12 +725,8 @@ version (unittest)
 
 	unittest
 	{
-		auto root = buildPath(realPath("/tmp"), "cydo-test-workspace-config-path");
-		if (exists(root))
-			rmdirRecurse(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
+		auto scratch = TestDir("cfg");
+		auto root = realPath(scratch.path);
 
 		auto workspace = buildPath(root, "workspace");
 		auto workspaceLink = buildPath(root, "workspace-link");

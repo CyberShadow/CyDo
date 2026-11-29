@@ -1,6 +1,6 @@
 module cydo.runtime.launch.memory_scope;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 version (linux):
 
@@ -220,9 +220,8 @@ unittest // The user manager must identify this process as MainPID.
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto bin = buildPath(tempDir(), "cydo-mainpid-" ~ randomUUID().toString());
-	mkdir(bin);
-	scope (exit) rmdirRecurse(bin);
+	auto scratch = TestDir("ms");
+	auto bin = scratch.path;
 	auto env = ScopedEnv(["PATH": bin]);
 	auto systemctl = buildPath(bin, "systemctl");
 	auto argsFile = buildPath(bin, "args");
@@ -273,9 +272,8 @@ unittest // Aggregate limits still place the agent in a scope tied to the servic
 	import std.process : environment;
 	import std.uuid : randomUUID;
 
-	auto bin = buildPath(tempDir(), "cydo-scope-prefix-" ~ randomUUID().toString());
-	mkdir(bin);
-	scope (exit) rmdirRecurse(bin);
+	auto scratch = TestDir("ms");
+	auto bin = scratch.path;
 	auto env = ScopedEnv(["PATH": bin]);
 	auto systemdRun = buildPath(bin, "systemd-run");
 	write(systemdRun, "#!/bin/sh\nexit 0\n");
@@ -306,9 +304,8 @@ unittest // Resetting the slice clears every memory limit and reports systemctl 
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto bin = buildPath(tempDir(), "cydo-reset-slice-" ~ randomUUID().toString());
-	mkdir(bin);
-	scope (exit) rmdirRecurse(bin);
+	auto scratch = TestDir("ms");
+	auto bin = scratch.path;
 	auto env = ScopedEnv(["PATH": bin]);
 	auto systemctl = buildPath(bin, "systemctl");
 	auto argsFile = buildPath(bin, "args");

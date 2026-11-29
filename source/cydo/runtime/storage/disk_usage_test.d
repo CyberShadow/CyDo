@@ -1,15 +1,14 @@
 module cydo.runtime.storage.disk_usage_test;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, checkedTestGit, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, checkedTestGit, testGitEnvironment, TestDir;
 
 version (unittest)
 {
     import cydo.runtime.storage.disk_usage;
     import std.algorithm : canFind;
     import std.conv : to;
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.file : mkdirRecurse, rmdirRecurse, write;
     import std.path : buildPath;
-    import std.uuid : randomUUID;
 
     private DiskEntry diskEntry(DiskCategory category, string path, long bytes,
         ulong device = 1, ulong inode = 0)
@@ -22,22 +21,6 @@ version (unittest)
         entry.device = device;
         entry.inode = inode;
         return entry;
-    }
-
-    private struct DiskFixture
-    {
-        string root;
-
-        this(string name)
-        {
-            root = buildPath(tempDir(), "cydo-disk-" ~ name ~ "-" ~ randomUUID().toString());
-            mkdirRecurse(root);
-        }
-
-        ~this()
-        {
-            rmdirRecurse(root);
-        }
     }
 }
 
@@ -145,9 +128,9 @@ unittest
     import core.sys.posix.unistd : close, ftruncate;
     import std.string : toStringz;
 
-    DiskFixture fixture = DiskFixture("sparse");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(buildPath(task, "nested"));
     mkdirRecurse(temporary);
     write(buildPath(task, "nested", "file"), "abc");
@@ -173,9 +156,9 @@ unittest
     import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath, tmpRuntimeDirName;
     import std.file : symlink;
 
-    DiskFixture fixture = DiskFixture("shared-tmp");
-    auto task = buildPath(fixture.root, "task");
-    auto sharedTmp = buildPath(fixture.root, "shared");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto sharedTmp = buildPath(fixture.path, "shared");
     auto temporary = taskTmpHostPath(sharedTmp, 1);
     auto siblingTmp = taskTmpHostPath(sharedTmp, 2);
     auto runtime = buildPath(sharedTmp, tmpRuntimeDirName());
@@ -241,10 +224,10 @@ unittest
 // An entry created immediately after the launch snapshot counts.
 unittest
 {
-    DiskFixture fixture = DiskFixture("shared-tmp-launch-boundary");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
-    auto sharedTmp = buildPath(fixture.root, "shared");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
+    auto sharedTmp = buildPath(fixture.path, "shared");
     mkdirRecurse(task);
     mkdirRecurse(temporary);
     mkdirRecurse(sharedTmp);
@@ -262,10 +245,10 @@ unittest
     import std.file : remove, rename;
     import std.stdio : File;
 
-    DiskFixture fixture = DiskFixture("shared-tmp-replacements");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
-    auto sharedTmp = buildPath(fixture.root, "shared");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
+    auto sharedTmp = buildPath(fixture.path, "shared");
     auto replaced = buildPath(sharedTmp, "replaced");
     auto renamed = buildPath(sharedTmp, "renamed-src");
     auto overwritten = buildPath(sharedTmp, "overwritten");
@@ -303,10 +286,10 @@ unittest
     import std.string : toStringz;
 
     requireUnprivilegedTestRunner();
-    DiskFixture fixture = DiskFixture("shared-tmp-blocked");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
-    auto sharedTmp = buildPath(fixture.root, "shared");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
+    auto sharedTmp = buildPath(fixture.path, "shared");
     auto blocked = buildPath(sharedTmp, "blocked");
     mkdirRecurse(task);
     mkdirRecurse(temporary);
@@ -367,13 +350,13 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    DiskFixture fixture = DiskFixture("git-base");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
     auto repo = buildPath(task, "repo");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(repo);
     mkdirRecurse(temporary);
-    initTestRepo(gitEnv, repo, ["--separate-git-dir", buildPath(fixture.root, "git-metadata")]);
+    initTestRepo(gitEnv, repo, ["--separate-git-dir", buildPath(fixture.path, "git-metadata")]);
     write(buildPath(repo, "same"), "abc");
     write(buildPath(repo, "grow"), "abc");
     write(buildPath(repo, "delete"), "abcdef");
@@ -382,7 +365,7 @@ unittest
     checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
     auto base = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
     auto input = DiskScanInput(task, temporary, repo, base,
-        buildPath(fixture.root, "git-metadata"));
+        buildPath(fixture.path, "git-metadata"));
     auto pointerBytes = cast(long) getSize(buildPath(repo, ".git"));
     // Base checkout: unchanged blobs and the tracked link net to zero.
     auto unchanged = measureDiskUsage(input);
@@ -423,9 +406,9 @@ unittest
     import core.sys.posix.unistd : link;
     import std.string : toStringz;
 
-    DiskFixture fixture = DiskFixture("links");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(task);
     mkdirRecurse(temporary);
     auto source = buildPath(task, "file");
@@ -489,9 +472,9 @@ unittest
 // A missing task or temporary root is a failed scan, not a zero report.
 unittest
 {
-    DiskFixture fixture = DiskFixture("missing-root");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(task);
     foreach (missingTask; [false, true])
     {
@@ -517,10 +500,10 @@ unittest
 {
     import std.path : baseName;
 
-    DiskFixture fixture = DiskFixture("trailing-fork");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
     auto fork = buildPath(task, "fork");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(fork);
     mkdirRecurse(temporary);
     foreach (badRoot; [fork ~ "/", task ~ "/.",
@@ -543,9 +526,9 @@ unittest
 // A root disappearing between lstat and listing rejects with its path.
 unittest
 {
-    DiskFixture fixture = DiskFixture("vanishing-root");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(task);
     mkdirRecurse(temporary);
     string[] delegate(string) vanish = (string dir) {
@@ -567,10 +550,10 @@ unittest
 {
     import std.file : remove;
 
-    DiskFixture fixture = DiskFixture("vanishing-shared-entries");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
-    auto sharedTmp = buildPath(fixture.root, "shared");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
+    auto sharedTmp = buildPath(fixture.path, "shared");
     auto missing = buildPath(sharedTmp, "file");
     auto vanishing = buildPath(sharedTmp, "dir");
     mkdirRecurse(task);
@@ -619,10 +602,10 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    DiskFixture fixture = DiskFixture("linked-worktree");
-    auto repo = buildPath(fixture.root, "project");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto fixture = TestDir("du");
+    auto repo = buildPath(fixture.path, "project");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
     auto fork = buildPath(task, "fork");
     mkdirRecurse(repo);
     mkdirRecurse(task);
@@ -684,13 +667,13 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    DiskFixture fixture = DiskFixture("vanished");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
     auto fork = buildPath(task, "fork");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(fork);
     mkdirRecurse(temporary);
-    initTestRepo(gitEnv, fork, ["--separate-git-dir", buildPath(fixture.root, "git-metadata")]);
+    initTestRepo(gitEnv, fork, ["--separate-git-dir", buildPath(fixture.path, "git-metadata")]);
     write(buildPath(fork, "vanished"), "12345");
     checkedTestGit(["-C", fork, "add", "."]);
     checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
@@ -704,7 +687,7 @@ unittest
         return paths;
     };
     auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base,
-        buildPath(fixture.root, "git-metadata")), list);
+        buildPath(fixture.path, "git-metadata")), list);
     assert(result.taskBytes == getSize(buildPath(fork, ".git")) - 2);
 }
 
@@ -716,10 +699,10 @@ unittest
     import std.string : toStringz;
 
     requireUnprivilegedTestRunner();
-    DiskFixture fixture = DiskFixture("unreadable-subtree");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
     auto blocked = buildPath(task, "nested", "blocked");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(blocked);
     mkdirRecurse(temporary);
     write(buildPath(blocked, "hidden"), "unmeasured bytes");
@@ -752,9 +735,9 @@ unittest
     import std.string : toStringz;
 
     requireUnprivilegedTestRunner();
-    DiskFixture fixture = DiskFixture("unreadable-root");
-    auto task = buildPath(fixture.root, "task");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(task);
     mkdirRecurse(temporary);
     write(buildPath(task, "file"), "task bytes");
@@ -782,22 +765,22 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    DiskFixture fixture = DiskFixture("unreadable-baseline");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
     auto fork = buildPath(task, "fork");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     auto blocked = buildPath(fork, "foo");
     auto deleted = buildPath(fork, "foobar");
     mkdirRecurse(blocked);
     mkdirRecurse(temporary);
-    initTestRepo(gitEnv, fork, ["--separate-git-dir", buildPath(fixture.root, "git-metadata")]);
+    initTestRepo(gitEnv, fork, ["--separate-git-dir", buildPath(fixture.path, "git-metadata")]);
     write(buildPath(blocked, "tracked"), new ubyte[1000]);
     write(deleted, "12345");
     checkedTestGit(["-C", fork, "add", "."]);
     checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
     auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
     auto input = DiskScanInput(task, temporary, fork, base,
-        buildPath(fixture.root, "git-metadata"));
+        buildPath(fixture.path, "git-metadata"));
     auto readable = measureDiskUsage(input);
     string[] delegate(string) list = (string dir) {
         if (dir == blocked) throw new FileException(dir, EACCES);
@@ -828,11 +811,11 @@ unittest
 
     auto gitEnv = testGitEnvironment();
 
-    DiskFixture fixture = DiskFixture("blocked-fork-baseline");
-    auto project = buildPath(fixture.root, "project");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto project = buildPath(fixture.path, "project");
+    auto task = buildPath(fixture.path, "task");
     auto fork = buildPath(task, "fork");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(project);
     mkdirRecurse(task);
     mkdirRecurse(temporary);
@@ -852,7 +835,7 @@ unittest
     auto badRevision = collectException(measureDiskUsage(invalid));
     assert(badRevision && badRevision.msg.canFind(fork));
     auto invalidRepository = input;
-    invalidRepository.forkRepository = buildPath(fixture.root, "no-such-repo");
+    invalidRepository.forkRepository = buildPath(fixture.path, "no-such-repo");
     assertThrown(measureDiskUsage(invalidRepository));
     invalidRepository.forkRepository = "";
     auto emptyRepository = collectException(measureDiskUsage(invalidRepository));
@@ -896,11 +879,11 @@ unittest
     auto gitEnv = testGitEnvironment();
 
     requireUnprivilegedTestRunner();
-    DiskFixture fixture = DiskFixture("blocked-worktree-metadata");
-    auto task = buildPath(fixture.root, "task");
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
     auto primary = buildPath(task, "primary");
     auto fork = buildPath(task, "fork");
-    auto temporary = buildPath(fixture.root, "tmp");
+    auto temporary = buildPath(fixture.path, "tmp");
     mkdirRecurse(primary);
     mkdirRecurse(temporary);
     initTestRepo(gitEnv, primary);

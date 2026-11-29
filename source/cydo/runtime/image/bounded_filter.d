@@ -1,5 +1,7 @@
 module cydo.runtime.image.bounded_filter;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import core.time : Duration, MonoTime, seconds;
 
 import ae.utils.promise : Promise;
@@ -169,7 +171,8 @@ version (Posix) version (unittest)
 		import std.string : lineSplitter;
 		import std.uuid : randomUUID;
 
-		auto pidFile = buildPath(tempDir, "cydo-bounded-filter-" ~ randomUUID().toString());
+		auto scratch = TestDir("bf");
+		auto pidFile = buildPath(scratch.path, "pids");
 		scope (exit)
 		{
 			if (exists(pidFile))
@@ -248,7 +251,8 @@ version (Posix) version (unittest)
 		import std.string : splitLines;
 		import std.uuid : randomUUID;
 
-		auto pidFile = buildPath(tempDir, "cydo-bounded-filter-" ~ randomUUID().toString());
+		auto scratch = TestDir("bf");
+		auto pidFile = buildPath(scratch.path, "pids");
 		scope (exit)
 		{
 			if (exists(pidFile))
@@ -312,7 +316,8 @@ version (Posix) version (unittest)
 
 	unittest
 	{
-		auto observation = observeFilter(["/nonexistent/cydo-filter"],
+		auto scratch = TestDir("bf");
+		auto observation = observeFilter([scratch.path ~ "/missing-filter"],
 			new immutable(ubyte)[4 * 1024 * 1024], testLimits);
 		auto failure = cast(FilterFailure) observation.failure;
 		assert(failure !is null && failure.kind == FilterFailureKind.failed);

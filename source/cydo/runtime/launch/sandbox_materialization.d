@@ -203,18 +203,19 @@ package(cydo.runtime.launch) string emptyFilePath(RuntimeDirBase runtimeBase)
 }
 
 /// Create a temp file containing the current user's /etc/passwd entry.
-string createPasswdTempFile(lazy string tempPath = tempDir())
+string createPasswdTempFile(string accountDir, lazy string tempPath = tempDir())
 {
 	import std.string : lineSplitter;
 
-	if (!exists("/etc/passwd"))
+	auto path = buildPath(accountDir, "passwd");
+	if (!exists(path))
 		return "";
 
 	auto user = environment.get("USER", "");
 	if (user.length == 0)
 		return "";
 
-	auto content = readText("/etc/passwd");
+	auto content = readText(path);
 	auto prefix = user ~ ":";
 
 	foreach (line; content.lineSplitter())
@@ -229,12 +230,13 @@ string createPasswdTempFile(lazy string tempPath = tempDir())
 /// Create a temp file containing the current user's relevant /etc/group entries.
 /// Includes the user's primary group (matched by GID) and any supplementary
 /// groups where the username appears in the member list.
-string createGroupTempFile(lazy string tempPath = tempDir())
+string createGroupTempFile(string accountDir, lazy string tempPath = tempDir())
 {
 	import std.conv : to;
 	import std.string : lineSplitter, split;
 
-	if (!exists("/etc/group"))
+	auto path = buildPath(accountDir, "group");
+	if (!exists(path))
 		return "";
 
 	auto user = environment.get("USER", "");
@@ -242,7 +244,7 @@ string createGroupTempFile(lazy string tempPath = tempDir())
 		return "";
 
 	auto primaryGid = to!string(getgid());
-	auto content = readText("/etc/group");
+	auto content = readText(path);
 
 	string result;
 	foreach (line; content.lineSplitter())
@@ -398,13 +400,9 @@ unittest
 {
 	import std.file : exists, mkdirRecurse, readText, remove, rmdirRecurse, write;
 
-	auto home = buildPath("/tmp", "cydo-sandbox-git-home");
+	auto scratch = TestDir("sm");
+	auto home = scratch.path;
 	auto gitDir = buildPath(home, ".config", "git");
-	if (exists(home))
-		rmdirRecurse(home);
-	scope(exit)
-		if (exists(home))
-			rmdirRecurse(home);
 
 	mkdirRecurse(gitDir);
 	write(buildPath(gitDir, "config"), "[core]\n\teditor = vim\n");

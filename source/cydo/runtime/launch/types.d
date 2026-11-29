@@ -67,6 +67,9 @@ struct ResolvedSandbox
 	string[] tempFiles;
 	string sharedTmpPath;
 	RuntimeDirBase runtimeBase;
+	Nullable!(string[]) bwrapCandidates;
+	/// Directory holding the host passwd and group databases copied into isolated sandboxes.
+	string accountDir = "/etc";
 	Nullable!AgentMemoryScope memoryScope;
 
 	@property bool useBwrap() const { return isolate_filesystem || isolate_processes; }
@@ -101,6 +104,7 @@ struct ProcessLaunch
 	NativeHistoryProfile nativeHistoryProfile;
 	string workDir;
 	string requestedExecutable;
+	string prefixTempDir;
 	string[] wrapperPrefix;
 	string[] cmdPrefix;
 	string[] sandboxPrefix;
