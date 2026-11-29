@@ -147,6 +147,11 @@ export function taskStateFromEntry(
     (entry.status || existing?.status) === "importable"
       ? !importWorkspaces?.length
       : entry.browse_only;
+  const resource = {
+    resourceKind: entry.resource_kind || undefined,
+    resourceId: entry.resource_id || undefined,
+    resourceMissing: entry.resource_missing || false,
+  };
   if (!existing || !existingUuid) {
     const base = makeTaskState(
       entry.tid,
@@ -184,7 +189,7 @@ export function taskStateFromEntry(
       firstSubmissionAccepted: entry.first_submission_accepted ?? false,
       endRequested: entry.end_requested ?? false,
       capabilities: entry.capabilities,
-      resourceKind: entry.resource_kind || undefined,
+      ...resource,
       usageProfile,
       effectiveCwd: entry.effective_cwd || undefined,
       usageModel,
@@ -207,7 +212,7 @@ export function taskStateFromEntry(
     existing.historyLoaded;
   return {
     ...existing,
-    resourceKind: entry.resource_kind || undefined,
+    ...resource,
     capabilities: entry.capabilities,
     alive: entry.alive,
     resumable: entry.resumable,

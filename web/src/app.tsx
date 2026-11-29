@@ -20,6 +20,7 @@ import {
 import { BROWSE_ONLY_REASON } from "./browseOnly";
 import { Modal, OverlayProvider } from "./overlay";
 import { TaskRoutesContext } from "./components/TaskLink";
+import { ResourceTaskNotice } from "./components/ResourceTaskNotice";
 import { AccountMenu } from "./components/AccountMenu";
 import { ThemeToggle } from "./components/ThemeToggle";
 import {
@@ -272,6 +273,7 @@ function TaskPaneHost({
     const pane = panes.get(uuid);
     return (
       pane !== undefined &&
+      !pane.resourceMissing &&
       (draftTid === null || pane.tid !== draftTid) &&
       !pane.pendingEmpty &&
       (pane.everLoaded ||
@@ -490,6 +492,7 @@ function AppContent() {
     null;
   const activeTaskPaneRenderable =
     active !== null &&
+    !active.resourceMissing &&
     !active.pendingEmpty &&
     !(draftRoute?.kind === "resolved" && draftRoute.remoteTid === active.tid);
 
@@ -780,7 +783,9 @@ function AppContent() {
 
   const browseOnlyPlaceholder = active?.browseOnly || projectBrowseOnly;
 
-  const placeholderContent = activeTaskId?.startsWith("archive") ? (
+  const placeholderContent = active?.resourceMissing ? (
+    <ResourceTaskNotice task={active} missing />
+  ) : activeTaskId?.startsWith("archive") ? (
     <span class="archive-placeholder">Archived tasks</span>
   ) : activeTaskId === "import" ? (
     <div class="import-placeholder">

@@ -1,3 +1,4 @@
+import type { TaskState } from "../types";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
 import type { TaskHref } from "../routing";
@@ -18,6 +19,41 @@ export function useTaskRoutes(): TaskRoutes {
   if (routes === null)
     throw new Error("Task link rendered outside TaskRoutesContext");
   return routes;
+}
+
+type ResourceLinkEntry = Pick<TaskState, "tid" | "parentTid" | "resourceKind" | "resourceId">;
+
+export function resourceOwnerTid(
+  task: ResourceLinkEntry,
+  getTask: (tid: number) => ResourceLinkEntry | undefined,
+): number | undefined {
+  let current: ResourceLinkEntry | undefined = task;
+  while (current?.resourceKind && current.parentTid) {
+    current = getTask(current.parentTid);
+  }
+  return current && !current.resourceKind
+    ? (current.tid ?? undefined)
+    : undefined;
+}
+
+export function findResourceTask<T extends ResourceLinkEntry>(
+  directory: {
+    tasks: ReadonlyMap<string, T>;
+    getTask: (tid: number) => T | undefined;
+  },
+  ownerTid: number,
+  resourceKind: NonNullable<TaskState["resourceKind"]>,
+  resourceId: string,
+): T | undefined {
+  for (const task of directory.tasks.values()) {
+    if (
+      task.resourceKind === resourceKind &&
+      task.resourceId === resourceId &&
+      resourceOwnerTid(task, directory.getTask) === ownerTid
+    )
+      return task;
+  }
+  return undefined;
 }
 
 export function TaskIdentity({

@@ -75,6 +75,7 @@ function session(
   props: Partial<
     Omit<ComponentProps<typeof SessionView>, "exportMode" | "draftImageUploads">
   > = {},
+  tasks?: Map<string, TaskState>,
 ) {
   const task = { ...makeTaskState(7), capabilities: testTaskCapabilities, ...state };
   return withTaskLinks(
@@ -118,7 +119,7 @@ function session(
         {...props}
       />
     </OverlayProvider>,
-    { tasks: new Map([[task.uuid, task]]) },
+    { tasks: new Map([...(tasks ?? []), [task.uuid, task]]) },
   );
 }
 
@@ -2621,4 +2622,40 @@ it("explains browse-only access on failed, non-resumable tasks", () => {
   expect(root.querySelector(".input-textarea")).toBeNull();
   expect(root.textContent).toContain(priorError);
   expect(root.textContent).toContain(BROWSE_ONLY_REASON);
+});
+
+
+it("shows the read-only resource notice and links to the whole-session owner", () => {
+  const owner = makeTaskState(1, false, false, "Original session");
+  const parent = {
+    ...makeTaskState(2),
+    parentTid: 1,
+    resourceKind: "claude_subagent" as const,
+  };
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(
+    session(
+      {
+        historyLoaded: true,
+        parentTid: 2,
+        resourceKind: "claude_subagent",
+        capabilities: { ...testTaskCapabilities, send: false, draft: false },
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      {},
+      new Map([
+        ["1", owner],
+        ["2", parent],
+      ]),
+    ),
+  );
+
+  const link = root.querySelector('[data-testid="resource-owner-link"]');
+  expect(link?.getAttribute("href")).toBe("/task/1");
+  expect(link?.textContent).toContain("Original session");
+  expect(link?.parentElement?.textContent).toContain("read-only");
+  expect(root.querySelector("textarea")).toBeNull();
 });

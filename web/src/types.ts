@@ -450,6 +450,8 @@ export interface TaskState {
   /** Parent task ID (0 or undefined = no parent). */
   parentTid?: number;
   resourceKind?: Exclude<TaskResourceKind, "whole_session">;
+  resourceId?: string;
+  resourceMissing?: boolean;
   /** Number of direct children in the current full task snapshot. */
   childCount: number;
   /** Relation type to parent (e.g. "fork"). */

@@ -1006,6 +1006,40 @@ describe("server command errors", () => {
     expect(renderToString(h(App, {}))).not.toContain("Command failed");
   });
 
+  it("shows the missing resource in the task placeholder pane", () => {
+    const owner = {
+      ...makeTaskState(1, false, false, "Original session"),
+      status: "completed" as const,
+    };
+    const task = {
+      ...makeTaskState(2),
+      status: "completed" as const,
+      parentTid: 1,
+      resourceKind: "codex_thread" as const,
+      resourceMissing: true,
+      historyLoaded: true,
+    };
+    state.activeTaskId = "2";
+    state.tasks = new Map([
+      [owner.uuid, owner],
+      [task.uuid, task],
+    ]);
+    state.getByTid.mockImplementation((tid: number) =>
+      tid === 1 ? owner : task,
+    );
+
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(h(App, {}));
+    const pane = root.querySelector(".session-empty");
+    expect(pane?.textContent).toContain(
+      "This child thread no longer exists in Codex.",
+    );
+    expect(
+      pane?.querySelector('[data-testid="resource-owner-link"]')?.textContent,
+    ).toContain("Original session");
+    expect(componentProps.sessionView.some(({ tid }) => tid === 2)).toBe(false);
+  });
+
   it.each([false, true])(
     "renders the attached draft and reflects worker killability %s",
     (canKill) => {

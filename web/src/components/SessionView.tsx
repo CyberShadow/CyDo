@@ -77,6 +77,7 @@ import {
 } from "./AgentPicker";
 import { AskUserForm } from "./AskUserForm";
 import { PermissionPromptForm } from "./PermissionPromptForm";
+import { ResourceTaskNotice } from "./ResourceTaskNotice";
 import {
   FileViewer,
   firstTreePath,
@@ -1448,6 +1449,9 @@ const ComposerArea = memo(function ComposerArea({
     <>
       {browseOnlyReason && task.status !== "importable" && (
         <div class="resume-bar">{browseOnlyReason}</div>
+      )}
+      {!exportMode && !task.canCompose && task.resourceKind && (
+        <ResourceTaskNotice task={{ tid, resourceKind: task.resourceKind, parentTid: task.parentTid }} />
       )}
       {content}
     </>

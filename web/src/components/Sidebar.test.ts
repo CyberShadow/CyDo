@@ -1334,3 +1334,15 @@ it("keeps the fork inside the archived ordinary owner's subtree", () => {
     ["4", 3],
   ]);
 });
+
+it("keeps nested virtual resources under their immediate parents", () => {
+  const owner = task(1);
+  const parent = task(2, { parentTid: 1, resourceKind: "claude_subagent" });
+  const child = task(3, { parentTid: 2, resourceKind: "claude_subagent" });
+  expect(buildTree([child, owner, parent])).toMatchObject([
+    {
+      id: "1",
+      children: [{ id: "2", children: [{ id: "3", children: [] }] }],
+    },
+  ]);
+});

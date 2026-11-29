@@ -1,3 +1,10 @@
+const resourceIcons = {
+  claude_subagent: "subtasks",
+  claude_pre_undo: "archive",
+  codex_thread: "conversation",
+  copilot_subagent: "work",
+} as const;
+
 import { DraftIndicator } from "./TaskTypeIcon";
 import { createContext } from "preact";
 import type { AgentUsageMessage, UiConfig } from "../protocol";
@@ -27,6 +34,7 @@ import { isPlainLeftClick } from "../utils";
 import relSubtaskIcon from "../icons/rel-subtask.svg?raw";
 import relForkIcon from "../icons/rel-fork.svg?raw";
 import relUndoBackupIcon from "../icons/rel-undo-backup.svg?raw";
+import relNativeSubagentIcon from "../icons/rel-native-subagent.svg?raw";
 import relContinuationIcon from "../icons/rel-continuation.svg?raw";
 import cydoIcon from "../icons/cydo.svg?raw";
 
@@ -42,6 +50,7 @@ const relationIcons: Record<string, string> = {
   subtask: relSubtaskIcon,
   fork: relForkIcon,
   "undo-backup": relUndoBackupIcon,
+  "native-subagent": relNativeSubagentIcon,
   continuation: relContinuationIcon,
 };
 
@@ -256,7 +265,9 @@ const SidebarItem = memo(function SidebarItem({
     summaryHasPendingQuestion ?? row?.hasPendingQuestion;
   const taskType = row?.taskType;
   const archiving = !!row?.archiving;
-  const iconName = row
+  const iconName = row?.resourceKind
+    ? resourceIcons[row.resourceKind]
+    : row
     ? (taskTypes.find((type) => type.name === row.taskType)?.icon ??
       row.taskType)
     : summaryIconName;

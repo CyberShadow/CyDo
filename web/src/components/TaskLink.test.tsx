@@ -6,7 +6,9 @@ import { taskLinkStatus } from "../taskProjections";
 import { TaskStore } from "../taskStore";
 import { makeTaskState, type TaskState } from "../types";
 import { TaskStoreContext } from "../useTaskStore";
-import { TaskLink, TaskRoutesContext } from "./TaskLink";
+import { findResourceTask, TaskLink, TaskRoutesContext } from "./TaskLink";
+import { ResourceTaskNotice } from "./ResourceTaskNotice";
+import { withTaskLinks } from "../test-support/taskLinks";
 
 describe("taskLinkStatus", () => {
   const cases: [
@@ -187,5 +189,73 @@ describe("TaskLink", () => {
     } finally {
       window.removeEventListener("click", onClick);
     }
+  });
+});
+
+describe("resource task links", () => {
+  const resource = (tid: number, parentTid: number, resourceId: string) => ({
+    ...makeTaskState(tid),
+    parentTid,
+    resourceId,
+    resourceKind: "claude_subagent" as const,
+  });
+  const nested = resource(5, 4, "shared-id");
+  const other = resource(3, 2, "shared-id");
+  const tasks = new Map<string, TaskState>([
+    ["3", other],
+    ["5", nested],
+    ["4", resource(4, 1, "parent")],
+    ["1", makeTaskState(1, false, false, "Original session")],
+    ["2", makeTaskState(2)],
+  ]);
+  const roots = ownedRoots();
+
+  it("finds a nested native ID within the requested owner", () => {
+    const directory = {
+      tasks,
+      getTask: (tid: number) => tasks.get(String(tid)),
+    };
+    expect(findResourceTask(directory, 1, "claude_subagent", "shared-id")).toBe(
+      nested,
+    );
+    expect(findResourceTask(directory, 2, "claude_subagent", "shared-id")).toBe(
+      other,
+    );
+    expect(
+      findResourceTask(directory, 4, "claude_subagent", "shared-id"),
+    ).toBeUndefined();
+  });
+
+  it("distinguishes resource kinds that share an owner and native ID", () => {
+    const backup: TaskState = {
+      ...resource(6, 1, "shared-id"),
+      resourceKind: "claude_pre_undo",
+    };
+    const mixed = new Map([["6", backup], ...tasks]);
+    const directory = {
+      tasks: mixed,
+      getTask: (tid: number) => mixed.get(String(tid)),
+    };
+    expect(findResourceTask(directory, 1, "claude_subagent", "shared-id")).toBe(
+      nested,
+    );
+    expect(findResourceTask(directory, 1, "claude_pre_undo", "shared-id")).toBe(
+      backup,
+    );
+  });
+
+  it("keeps a link to the owner on the missing-resource tombstone", () => {
+    const root = roots.create();
+    roots.render(
+      withTaskLinks(<ResourceTaskNotice task={nested} missing />, { tasks }),
+      root,
+    );
+
+    expect(root.textContent).toContain(
+      "This subagent no longer exists in Claude.",
+    );
+    const link = root.querySelector('[data-testid="resource-owner-link"]');
+    expect(link?.getAttribute("href")).toBe("/task/1");
+    expect(link?.textContent).toContain("Original session");
   });
 });

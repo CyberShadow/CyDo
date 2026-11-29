@@ -151,6 +151,7 @@ export function sidebarRow(task: TaskState) {
     }),
     statusClass: taskStatusClass(task),
     taskType: task.taskType,
+    resourceKind: task.resourceKind,
     hasPendingQuestion: task.hasPendingQuestion,
     archiving: task.archiving,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
@@ -232,6 +233,9 @@ export const taskIndexKeys = {
     uuid: task.uuid,
     tid: task.tid,
     browseOnly: task.browseOnly,
+    resourceKind: task.resourceKind,
+    resourceMissing: task.resourceMissing,
+    parentTid: task.parentTid,
     pendingEmpty:
       task.status === "pending" &&
       task.messages.length === 0 &&
@@ -243,6 +247,8 @@ export const taskIndexKeys = {
     tid: task.tid,
     parentTid: task.parentTid,
     relationType: task.relationType,
+    resourceKind: task.resourceKind,
+    resourceId: task.resourceId,
     status: task.status,
   }),
   attention: (task: TaskState) => ({
@@ -384,6 +390,8 @@ export function composer(task: TaskState) {
     canInterrupt: !!caps?.interrupt,
     canManage: !!caps?.manage,
     canPromote: !!caps?.promote,
+    resourceKind: task.resourceKind,
+    parentTid: task.parentTid,
     alive: task.alive,
     driver: task.driver,
     ending: task.ending,
