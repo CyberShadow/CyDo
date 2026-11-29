@@ -203,7 +203,7 @@ package(cydo.runtime.launch) string emptyFilePath(RuntimeDirBase runtimeBase)
 }
 
 /// Create a temp file containing the current user's /etc/passwd entry.
-string createPasswdTempFile()
+string createPasswdTempFile(lazy string tempPath = tempDir())
 {
 	import std.string : lineSplitter;
 
@@ -220,7 +220,7 @@ string createPasswdTempFile()
 	foreach (line; content.lineSplitter())
 	{
 		if (line.length > prefix.length && line[0 .. prefix.length] == prefix)
-			return writeTempFile("cydo-passwd-", line ~ "\n");
+			return writeTempFile(tempPath, "cydo-passwd-", line ~ "\n");
 	}
 
 	return "";
@@ -229,7 +229,7 @@ string createPasswdTempFile()
 /// Create a temp file containing the current user's relevant /etc/group entries.
 /// Includes the user's primary group (matched by GID) and any supplementary
 /// groups where the username appears in the member list.
-string createGroupTempFile()
+string createGroupTempFile(lazy string tempPath = tempDir())
 {
 	import std.conv : to;
 	import std.string : lineSplitter, split;
@@ -271,11 +271,11 @@ string createGroupTempFile()
 	if (result.length == 0)
 		return "";
 
-	return writeTempFile("cydo-group-", result);
+	return writeTempFile(tempPath, "cydo-group-", result);
 }
 
 /// Create a temp file with the host git config + identity overrides.
-string createGitConfigTempFile(string gitName, string gitEmail)
+string createGitConfigTempFile(string gitName, string gitEmail, lazy string tempPath = tempDir())
 {
 	if (gitName.length == 0 && gitEmail.length == 0)
 		return "";
@@ -295,18 +295,17 @@ string createGitConfigTempFile(string gitName, string gitEmail)
 	content ~= "\tsigningkey =\n";
 	content ~= "[commit]\n\tgpgsign = false\n";
 
-	return writeTempFile("cydo-gitconfig-", content);
+	return writeTempFile(tempPath, "cydo-gitconfig-", content);
 }
 
 private:
 
 /// Write content to a temp file and return its path.
-string writeTempFile(string prefix, string content)
+string writeTempFile(string dir, string prefix, string content)
 {
 	import std.conv : to;
 
 	// Generate a unique temp file path
-	auto dir = tempDir();
 	string path;
 	foreach (_; 0 .. 100)
 	{

@@ -1527,6 +1527,7 @@ EOF
               fileset = lib.fileset.unions [
                 backendFiles
                 ./defs
+                ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
               ];
             };
@@ -1546,7 +1547,6 @@ EOF
             CYDO_TEST_CLAUDE_BIN = "${pkgs.claude-code}/bin/claude";
             CYDO_TEST_NIX_BIN = "${nixForUnitTests}/bin/nix";
             CYDO_TEST_NIX_STORE_FIXTURE = "${pkgs.hello}";
-            CYDO_TEST_PWA_MANIFEST = "${./web/public/manifest.json}";
 
             buildPhase = ''
               runHook preBuild

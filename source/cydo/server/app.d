@@ -19435,7 +19435,7 @@ version (unittest) private final class AgentChangeFixture
 		app.config.sandbox.isolate_environment = SetInfo!bool(false);
 		profileRoot = buildPath(root, "profile");
 		transcript = buildPath(profileRoot, "projects", "checkout", sessionId ~ ".jsonl");
-		app.config.agents["claude"].sandbox.env = ["CLAUDE_CONFIG_DIR": profileRoot];
+		app.config.agents["claude"].sandbox.env = ["HOME": root, "CLAUDE_CONFIG_DIR": profileRoot];
 		app.config.agents["target"] = app.config.agents["claude"];
 		app.agentsByName["claude"] = new ClaudeCodeAgent;
 		target = new ClaudeCodeAgent;
@@ -19522,7 +19522,7 @@ unittest
 		{
 		case "profile":
 			auto otherRoot = buildPath(root, "other-profile");
-			fixture.app.config.agents["target"].sandbox.env = ["CLAUDE_CONFIG_DIR": otherRoot];
+			fixture.app.config.agents["target"].sandbox.env = ["HOME": root, "CLAUDE_CONFIG_DIR": otherRoot];
 			details = ["Agent 'target' keeps native history in a different location."
 				~ "\nProposed location: " ~ otherRoot ~ "\nSession location: " ~ fixture.profileRoot];
 			break;

@@ -39,6 +39,9 @@ nix develop -ic env -C tests CYDO_TEST_AGENT=claude playwright ...        # Invo
 
 Set `CYDO_TEST_EXTERNAL=1` to enable external unit tests. They require the
 absolute fixture paths provided by the Nix unit check.
+The runner clears the environment to PATH and the declared test inputs, unsets
+HOME, and runs from an empty private cwd with a private TMPDIR, so tests that
+need HOME or other variables set them through `ScopedEnv` or `sandbox.env`.
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,

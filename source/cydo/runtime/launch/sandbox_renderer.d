@@ -4,7 +4,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind, splitter, startsWith;
 import std.exception : enforce;
-import std.file : exists, isDir, isFile, isSymlink, mkdirRecurse, readLink;
+import std.file : exists, isDir, isFile, isSymlink, mkdirRecurse, readLink, tempDir;
 import std.logger : tracef;
 import std.path : buildPath, dirName, expandTilde, isAbsolute;
 import std.process : environment;
@@ -131,7 +131,8 @@ private string[] buildScopePrefix(const ref ResolvedSandbox sandbox)
 }
 
 private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
-	string currentSystem, string[] bwrapCandidates = systemBwrapCandidates())
+	string currentSystem, string[] bwrapCandidates = systemBwrapCandidates(),
+	lazy string prefixTempDir = tempDir())
 {
 	if (!sandbox.useBwrap)
 		return buildEnvPrefix(sandbox, workDir);
@@ -264,7 +265,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 			args ~= ["--symlink", symlink.target, symlink.location];
 
 		// /etc/passwd injection
-		auto passwdTmp = createPasswdTempFile();
+		auto passwdTmp = createPasswdTempFile(prefixTempDir);
 		if (passwdTmp.length > 0)
 		{
 			sandbox.tempFiles ~= passwdTmp;
@@ -272,7 +273,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		}
 
 		// /etc/group injection
-		auto groupTmp = createGroupTempFile();
+		auto groupTmp = createGroupTempFile(prefixTempDir);
 		if (groupTmp.length > 0)
 		{
 			sandbox.tempFiles ~= groupTmp;
@@ -280,7 +281,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		}
 
 		// Git config injection
-		auto gitTmp = createGitConfigTempFile(sandbox.gitName, sandbox.gitEmail);
+		auto gitTmp = createGitConfigTempFile(sandbox.gitName, sandbox.gitEmail, prefixTempDir);
 		if (gitTmp.length > 0)
 		{
 			sandbox.tempFiles ~= gitTmp;
@@ -329,14 +330,14 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 /// Materialize a reusable process launch from a resolved sandbox and cwd.
 ProcessLaunch prepareProcessLaunch(ResolvedSandbox sandbox,
 	const ref NativeHistoryRule rule, const ref NativeHistoryProfile profile,
-	string workDir, string executable = "")
+	string workDir, string executable = "", lazy string prefixTempDir = tempDir())
 {
 	auto evaluatedProfile = resolveNativeHistoryProfile(sandbox, rule);
 	enforce(profile.driver == rule.driver,
 		"Native history profile driver does not match its launch rule");
 	enforce(profile.driver == evaluatedProfile.driver && profile.root == evaluatedProfile.root,
 		"Native history profile does not match the rendered launch sandbox");
-	return materializeProcessLaunch(sandbox, rule, profile, workDir, executable);
+	return materializeProcessLaunch(sandbox, rule, profile, workDir, executable, prefixTempDir);
 }
 
 /// Return a launch clone with an additional runtime environment variable.
@@ -359,7 +360,7 @@ private:
 
 ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	const ref NativeHistoryRule rule, const ref NativeHistoryProfile profile,
-	string workDir, string executable)
+	string workDir, string executable, lazy string prefixTempDir = tempDir())
 {
 	ProcessLaunch launch;
 	launch.preProfileSandbox = sandbox;
@@ -377,7 +378,8 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	materializeNativeHistoryProfile(launch.sandbox, rule, profile);
 	launch.executablePath = resolveExecutablePath(executable, launch.sandbox.env);
 	auto scopePrefix = buildScopePrefix(launch.sandbox);
-	auto sandboxWrapper = buildSandboxPrefix(launch.sandbox, workDir, resolveNixCurrentSystem());
+	auto sandboxWrapper = buildSandboxPrefix(launch.sandbox, workDir, resolveNixCurrentSystem(),
+		systemBwrapCandidates(), prefixTempDir);
 	auto initArgs = sandboxInitArgs(Nullable!int.init);
 	launch.wrapperPrefix = scopePrefix ~ sandboxWrapper;
 	launch.sandboxPrefix = sandboxWrapper ~ initArgs;
@@ -685,7 +687,6 @@ unittest
 
 	auto env = ScopedEnv([
 		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
-		"TMPDIR": prefixTempDir,
 	]);
 
 	auto sandboxRuntime = TestDir("rt");
@@ -705,7 +706,7 @@ unittest
 
 	bool rejected;
 	try
-		prepareProcessLaunch(sandbox, rule, profile, "");
+		prepareProcessLaunch(sandbox, rule, profile, "", "", prefixTempDir);
 	catch (Exception e)
 	{
 		rejected = true;
@@ -718,8 +719,9 @@ unittest
 
 unittest
 {
-	import std.exception : assertThrown;
-	import std.file : SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse, write;
+	import core.stdc.errno : EISDIR;
+	import std.exception : collectException;
+	import std.file : FileException, SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
 	import std.process : environment;
 	import cydo.runtime.config : AgentDriver;
@@ -738,7 +740,8 @@ unittest
 	auto retainedTemp = buildPath(root, "retained-temp");
 	mkdirRecurse(fakeBin);
 	mkdirRecurse(prefixTempDir);
-	mkdirRecurse(buildPath(hostHome, ".config", "git", "config"));
+	auto gitConfig = buildPath(hostHome, ".config", "git", "config");
+	mkdirRecurse(gitConfig);
 	mkdirRecurse(childHome);
 	write(buildPath(fakeBin, "bwrap"), "");
 	write(retainedTemp, "retained");
@@ -746,7 +749,6 @@ unittest
 	auto env = ScopedEnv([
 		"HOME": hostHome,
 		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
-		"TMPDIR": prefixTempDir,
 		"USER": "root",
 	]);
 
@@ -760,7 +762,10 @@ unittest
 	sandbox.tempFiles = [retainedTemp];
 	auto rule = NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	assertThrown!Exception(prepareProcessLaunch(sandbox, rule, profile, ""));
+	auto error = collectException!FileException(
+		prepareProcessLaunch(sandbox, rule, profile, "", "", prefixTempDir));
+	assert(error !is null, "Expected reading the Git config directory to fail");
+	assert(error.errno == EISDIR && error.msg.startsWith(gitConfig ~ ":"), error.msg);
 	assert(exists(retainedTemp));
 	foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
 		assert(false, "failed prefix materialization leaked temp file: " ~ entry.name);

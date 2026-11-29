@@ -1370,12 +1370,11 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
 	string contentType = "application/x-www-form-urlencoded")
 {
-	import std.file : mkdir, rmdirRecurse, write;
-	import std.uuid : randomUUID;
+	import std.file : mkdir, write;
+	import cydo.foundation.testing : TestDir;
 
-	auto webDistDir = buildPath(tempDir(), "cydo-http-" ~ randomUUID().toString());
-	mkdir(webDistDir);
-	scope (exit) rmdirRecurse(webDistDir);
+	auto fixture = TestDir("http");
+	auto webDistDir = fixture.path;
 	write(buildPath(webDistDir, "index.html"), "<html>CyDo</html>");
 	mkdir(buildPath(webDistDir, "assets"));
 	write(buildPath(webDistDir, "assets", "app.js"), "export {};");
@@ -1983,9 +1982,9 @@ unittest // Every icon in the shipped manifest is accessible before login.
 	import std.algorithm : canFind;
 	import std.file : readText;
 	import std.json : parseJSON;
-	import std.process : environment;
+	import cydo.foundation.testing : repositoryTestPath;
 
-	auto path = environment.get("CYDO_TEST_PWA_MANIFEST", "web/public/manifest.json");
+	auto path = repositoryTestPath("web/public/manifest.json");
 	foreach (icon; parseJSON(readText(path))["icons"].array)
 	{
 		auto src = icon["src"].str;

@@ -244,28 +244,8 @@ string checkedTestGit(string[] args, int expectedStatus = 0)
 
 ScopedEnv testGitEnvironment()
 {
-	import std.string : splitLines;
-
-	// Interim until the U4 runner baseline unsets HOME and XDG variables
-	// and sets GIT_CONFIG_NOSYSTEM. U4 removes this config suppression.
-	string[string] overrides = [
-		"GIT_CONFIG_GLOBAL": "/dev/null",
-		"GIT_CONFIG_NOSYSTEM": "1",
-		"GIT_CONFIG": null,
-		"GIT_CONFIG_COUNT": null,
-		"GIT_CONFIG_PARAMETERS": null,
-		"GIT_ATTR_NOSYSTEM": "1",
-	];
-	string[] localVars;
-	{
-		auto discoveryEnv = ScopedEnv(overrides);
-		localVars = checkedTestGit(["rev-parse", "--local-env-vars"]).splitLines();
-	}
-	foreach (name; localVars)
-		overrides[name] = null;
-	overrides["GIT_NAMESPACE"] = null;
-	overrides["GIT_CEILING_DIRECTORIES"] = null;
-	return ScopedEnv(overrides);
+	// System attributes are separate from the Git configuration disabled by the runner.
+	return ScopedEnv(["GIT_ATTR_NOSYSTEM": "1"]);
 }
 
 void requireUnprivilegedTestRunner()
