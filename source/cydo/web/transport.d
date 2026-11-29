@@ -493,8 +493,8 @@ class TransportAdapter
 					break;
 			}
 
-			response.headers["Content-Type"] = "application/json";
-			conn.sendResponse(response.serveData(result.raw !is null ? result.raw : "null"));
+			response.headers["X-Content-Type-Options"] = "nosniff";
+			conn.sendResponse(response.serveData(result.raw !is null ? result.raw : "null", "application/json"));
 		});
 	}
 
@@ -1142,7 +1142,8 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 {
 	import std.algorithm.searching : endsWith;
-	import std.string : indexOf;
+	import std.string : indexOf, splitLines;
+	import std.uni : toLower;
 
 	auto socketPath = mcpTransportTestSocketPath("raw-source");
 	if (exists(socketPath))
@@ -1197,6 +1198,12 @@ version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 	assert(lookups == [1, 2]);
 	auto second = received.indexOf("HTTP/1.1 404");
 	assert(received.indexOf("HTTP/1.1 200") == 0 && second > 0, received);
+	auto headerEnd = received.indexOf("\r\n\r\n");
+	assert(headerEnd > 0 && headerEnd < second, received);
+	auto headers = received[0 .. headerEnd].splitLines;
+	assert(headers.any!(line => line.toLower.startsWith("content-type: ")
+		&& line["content-type: ".length .. $] == "application/json"), received);
+	assert(headers.any!(line => line.toLower == "x-content-type-options: nosniff"), received);
 	assert(received[0 .. second].endsWith(`{"first":true}`), received);
 	assert(received[second .. $].endsWith("\r\n\r\n"), received);
 }
