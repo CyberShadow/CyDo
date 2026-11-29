@@ -16,6 +16,7 @@ import {
 } from "./controlledImageStore";
 import type { OutboxEntry } from "./outbox";
 import type { AgnosticEvent, ControlMessage } from "./protocol";
+import { parseRoute } from "./routing";
 import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
@@ -46,8 +47,8 @@ const testState = vi.hoisted(() => {
       byTid: vi.fn(),
     },
     route: {
-      workspace: "source",
-      project: "project",
+      workspace: "source" as string | null,
+      project: "project" as string | null,
       tid: null as string | null,
     },
     navigate: vi.fn(),
@@ -94,8 +95,8 @@ const testState = vi.hoisted(() => {
   });
   const renderedPath = () => {
     const { workspace, project, tid } = renderedRoute;
-    const scope = `/${workspace}/${project}`;
-    return tid === null ? scope : `${scope}/task/${tid}`;
+    const scope = workspace && project ? `/${workspace}/${project}` : "";
+    return tid === null ? scope || "/" : `${scope}/task/${tid}`;
   };
   vi.stubGlobal("location", {
     get pathname() {
@@ -680,6 +681,42 @@ describe("submission acknowledgement routing", () => {
     vi.useRealTimers();
     testState.hidden = true;
     testState.animationFrames.clear();
+  });
+
+  it("keeps the sidebar project scope when selecting an importable session", async () => {
+    await bootstrapProject();
+    await act(() => {
+      testState.connection!.onControlMessage?.(
+        tasksList([
+          {
+            ...activeSnapshot(42),
+            alive: false,
+            resumable: true,
+            isProcessing: false,
+            status: "importable",
+            workspace: "",
+          },
+          {
+            ...activeSnapshot(43),
+            workspace: "other",
+            project_path: "/other-project",
+          },
+        ]),
+      );
+    });
+
+    const projectView = await renderManager();
+    expect(projectView.sidebarTasks.map(({ tid }) => tid)).toEqual([42]);
+
+    const href = projectView.getTaskHref("42");
+    Object.assign(testState.route, parseRoute(href));
+    const sessionView = await renderManager();
+
+    expect(sessionView.activeTaskId).toBe("42");
+    expect({
+      href,
+      sidebarTids: sessionView.sidebarTasks.map(({ tid }) => tid),
+    }).toEqual({ href: "/source/project/task/42", sidebarTids: [42] });
   });
 
   it("reconciles a harness receipt by native UUID alone", async () => {

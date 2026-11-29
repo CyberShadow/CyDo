@@ -747,7 +747,13 @@ export function useTaskManager(
 
   const taskContext = useCallback(
     (t: TaskState | undefined): [string | null, string | null] => {
-      if (!t || !t.workspace || !t.projectPath) return [null, null];
+      if (!t?.projectPath) return [null, null];
+      if (t.status === "importable") {
+        const project = resolveRouteProject(readBrowserRoute());
+        if (project?.projectPath === t.projectPath)
+          return [project.workspace, project.projectName];
+      }
+      if (!t.workspace) return [null, null];
       const projName = findProjectName(
         workspacesRef.current,
         t.workspace,
@@ -755,7 +761,7 @@ export function useTaskManager(
       );
       return projName ? [t.workspace, projName] : [null, null];
     },
-    [],
+    [resolveRouteProject],
   );
 
   const getProjectHref = useCallback(
@@ -2513,9 +2519,8 @@ export function useTaskManager(
     ordinaryDraftStore,
   ]);
 
-  // The workspace/project segments of a task URL are derived from the task; enforce
-  // that. The URL is the source of truth for which task is open, so correct the URL
-  // rather than teaching its consumers to tolerate a mismatch.
+  // Task URLs use persisted ownership after promotion. An importable preview
+  // can carry its destination in the URL until the offer is promoted.
   //
   // `tasks` and `workspaces` are load-bearing dependencies and must not be removed
   // by a later cleanup. The task and workspace lookups read refs, so

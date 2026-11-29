@@ -110,12 +110,13 @@ function runClaude(
   profileRoot: string,
   prompt: string,
   args: string[],
+  cwd = projectPath,
 ): void {
   execFileSync(
     "claude",
     ["-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits", ...args],
     {
-      cwd: projectPath,
+      cwd,
       env: { ...process.env, HOME: workerHome, CLAUDE_CONFIG_DIR: profileRoot },
       timeout: 120_000,
     },
@@ -127,9 +128,10 @@ function createClaudeSession(
   profileRoot: string,
   marker: string,
   sessionId = randomUUID(),
+  cwd = projectPath,
 ): string {
-  runClaude(workerHome, profileRoot, `${marker}: reply with OK`, ["--session-id", sessionId]);
-  const history = `${profileRoot}/projects/${projectPath.replace(/\//g, "-")}/${sessionId}.jsonl`;
+  runClaude(workerHome, profileRoot, `${marker}: reply with OK`, ["--session-id", sessionId], cwd);
+  const history = `${profileRoot}/projects/${cwd.replace(/\//g, "-")}/${sessionId}.jsonl`;
   expect(readFileSync(history, "utf8")).toContain(marker);
   return history;
 }
@@ -186,20 +188,36 @@ test(
 // ---------------------------------------------------------------------------
 
 // Claude only: uses native Claude JSONL discovery and import (815218ed).
-test("Import group node in sidebar expands on click and navigates correctly", { tag: "@claude-only" }, async ({
+test("sidebar import preview keeps project scope and can promote the session", { tag: "@claude-only" }, async ({
   page,
 }) => {
   const { workDir, workerHome } = createWorkDir("sidebar");
-  createClaudeSession(workerHome, `${workerHome}/.claude`, "sidebar import group test");
+  const profileRoot = `${workerHome}/.claude`;
+  const otherProjectPath = `${workDir}/other-project`;
+  const otherMarker = "other project import session";
+  mkdirSync(otherProjectPath);
+  execFileSync("git", ["init", "-q"], { cwd: otherProjectPath });
+  createClaudeSession(workerHome, profileRoot, "sidebar import group test");
+  createClaudeSession(workerHome, profileRoot, otherMarker, randomUUID(), otherProjectPath);
 
   writeTestConfig(
     `${workerHome}/.config/cydo/config.yaml`,
-    ["workspaces:", "  testws:", `    root: ${projectPath}`].join("\n") + "\n",
+    `workspaces:
+  testws:
+    root: ${projectPath}
+  otherws:
+    root: ${otherProjectPath}
+`,
   );
 
   const proc = spawnBackend(workDir, workerHome);
   try {
     await waitForBackend(proc);
+
+    await page.goto(BACKEND_URL + "/");
+    await expect(
+      page.locator(".project-card-sessions .sidebar-label", { hasText: otherMarker }),
+    ).toBeVisible();
 
     // Navigate to the project view (shows sidebar with tasks).
     await page.goto(BACKEND_URL + "/testws/cydo-test-workspace");
@@ -231,10 +249,9 @@ test("Import group node in sidebar expands on click and navigates correctly", { 
     // Click the importable session to load its history.
     await importableEntry.click();
 
-    // An unresolvable imported task keeps the honest, unscoped task URL.
     await expect
       .poll(() => new URL(page.url()).pathname)
-      .toMatch(/^\/task\/\d+$/);
+      .toMatch(/^\/testws\/cydo-test-workspace\/task\/\d+$/);
 
     // History loads.
     await expect(
@@ -245,13 +262,16 @@ test("Import group node in sidebar expands on click and navigates correctly", { 
 
     // Group remains expanded because a descendant is active.
     await expect(importableEntry).toBeVisible();
+    await expect(importGroupNode).toHaveText("Import (1)");
+    await expect(
+      page.locator(".sidebar .sidebar-label", { hasText: otherMarker }),
+    ).toHaveCount(0);
 
-    // Click the Import group node again — must stay on /import (not navigate to /).
-    await importGroupNode.click();
-    await expect(page).toHaveURL(/\/import/);
-
-    // Group is still visible and expanded.
-    await expect(importGroupNode).toBeVisible();
+    const importButton = page.getByRole("button", { name: "Import Session" });
+    await importButton.click();
+    await expect(importButton).not.toBeVisible();
+    await expect(page.locator(".btn-banner-resume")).toBeVisible();
+    await expect(importGroupNode).not.toBeVisible();
     await expect(importableEntry).toBeVisible();
   } finally {
     await killBackend(proc);
@@ -292,7 +312,7 @@ test("importable session appears on startup, history loads, Import Session promo
     );
     await expect(importableLabel).toBeVisible();
 
-    // Click the importable session to navigate to its unscoped task URL.
+    // Click the importable session to navigate to its project-scoped task URL.
     await importableLabel.click();
 
     // Session view with sidebar should now be visible.
