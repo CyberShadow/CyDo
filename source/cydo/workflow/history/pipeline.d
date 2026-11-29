@@ -492,16 +492,9 @@ class HistoryEventPipeline
 		}
 		else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
 		{
-			// Loading is a pipeline-owned invariant that must hold regardless
-			// of who reports: callers such as finalReconcileJsonlIfPresent
-			// require td.history.isLoaded once this returns. Reporting (the
-			// diagnostic append + reload broadcast) is a separate, optional
-			// concern gated by reportUnavailable. On the reporting path
-			// reportUnavailableHistory resets and loads again; the repeat is
-			// idempotent (empty store both times) and the extra generation
-			// bump is inert, so it is left unconditional rather than
-			// coupling this branch to the reporter's internals.
-			td.history.reset(Watermark.unreadable());
+			// Complete the local load without changing lineage. The reporter
+			// owns the public reset, or the exit path will resolve it again.
+			td.history.reload(Watermark.unreadable());
 			td.history.load((ulong) => LoadedHistory.init);
 			if (reportUnavailable)
 				host_.reportUnavailableHistory(tid, resolution);
@@ -752,7 +745,8 @@ class HistoryEventPipeline
 				// The row is Copilot's events.jsonl format, so undo can cut a
 				// Copilot history at it. Other agents' files neither use this
 				// format nor are CyDo's to append to.
-				if (jsonlPath.length > 0 && ta.driver == AgentDriver.copilot)
+				const copilot = jsonlPath.length > 0 && ta.driver == AgentDriver.copilot;
+				if (copilot)
 				{
 					mkdirRecurse(dirName(jsonlPath));
 					append(jsonlPath,
@@ -761,9 +755,13 @@ class HistoryEventPipeline
 				}
 				auto synEv = buildSyntheticUserEvent(text);
 				synEv.uuid = uuid;
-				td.history.appendLive(Data(
-					toJson(TaskEventEnvelope(tid, Clock.currStdTime,
-						JSONFragment(toJsonWithSyntheticUserMeta(text, synEv, tid)))).representation), null);
+				auto translated = toJsonWithSyntheticUserMeta(text, synEv, tid);
+				auto now = Clock.currStdTime;
+				if (copilot)
+					appendAndBroadcastTaskEvent(tid, TranslatedEvent(translated, null, AbsTime(now)));
+				else
+					td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
+						JSONFragment(translated))).representation), null);
 			}
 		}
 		rebuildVisibleTurnAnchors(tid);
@@ -1004,19 +1002,14 @@ class HistoryEventPipeline
 		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
 	}
 
-	string appendTaskDiagnostic(int tid, string subject, string body)
+	void appendTaskDiagnostic(int tid, string subject, string body)
 	{
 		import std.datetime : Clock;
 
-		auto td = host_.getTask(tid);
-		if (td is null)
-			return null;
-
-		auto translated = host_.makeTaskDiagnosticEventJson(subject, body);
-		auto envelope = toJson(TaskEventEnvelope(tid, Clock.currStdTime,
-			JSONFragment(translated)));
-		td.history.appendLive(Data(envelope.representation), null);
-		return translated;
+		if (host_.getTask(tid) is null)
+			return;
+		appendAndBroadcastTaskEvent(tid, TranslatedEvent(
+			host_.makeTaskDiagnosticEventJson(subject, body), null, AbsTime(Clock.currStdTime)));
 	}
 
 	private static bool isSessionInit(const(char)[] event)
@@ -1925,7 +1918,7 @@ unittest
 	assert(replayMismatches.length == 0, replayMismatches.join("\n"));
 }
 
-version (unittest) private class StubWebSocketAdapter : WebSocketAdapter
+version (unittest) package(cydo) class StubWebSocketAdapter : WebSocketAdapter
 {
 	import ae.net.asockets : DisconnectType, IConnection;
 	import ae.sys.dataset : joinData;
@@ -1943,6 +1936,7 @@ version (unittest) private class StubWebSocketAdapter : WebSocketAdapter
 			void send(scope Data[] data, int priority) {}
 			void disconnect(string reason, DisconnectType type)
 			{
+				assert(state_ == ConnectionState.connected);
 				state_ = ConnectionState.disconnected;
 				disconnectHandler(reason, type);
 			}
@@ -1968,6 +1962,7 @@ unittest
 	import ae.utils.json : JSONFragment, jsonParse, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
+	import cydo.web.client_hub : ClientHub;
 
 	// A synthesized diagnostic is an in-memory history event, rather than a
 	// transient broadcast. Keep its typed payload intact so request_history can
@@ -1977,7 +1972,11 @@ unittest
 	enum body = "The Codex session is unavailable.";
 	auto td = TaskData(tid, "local", "/tmp");
 	td.history.reset(Watermark.none());
-	Data[] sent;
+	auto ws = new StubWebSocketAdapter();
+	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto hub = new ClientHub();
+	hub.add(ws);
+	hub.subscribe(ws, tid);
 	HistoryEventPipelineHost host;
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.noSession();
@@ -1992,7 +1991,7 @@ unittest
 		diagnostic.body = actualBody;
 		return toJson(diagnostic);
 	};
-	host.sendToSubscribed = (int t, Data data) { sent ~= data; };
+	host.sendToSubscribed = &hub.sendToSubscribed;
 	host.subscribe = (WebSocketAdapter ws, int t, Nullable!HistoryOperations) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
@@ -2001,16 +2000,19 @@ unittest
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
 	auto pipeline = new HistoryEventPipeline(host);
+	pipeline.appendAndBroadcastTaskEvent(tid,
+		TranslatedEvent(`{"type":"process/stderr","text":"before diagnostic"}`,
+			null, AbsTime(4241)));
 	pipeline.appendTaskDiagnostic(tid, subject, body);
 	pipeline.appendAndBroadcastTaskEvent(tid,
 		TranslatedEvent(`{"type":"process/stderr","text":"after diagnostic"}`,
 			null, AbsTime(4242)));
 
-	assert(td.history.length == 2, "diagnostic must precede later task output");
-	assert(td.history.rawAt(0) is null, "synthesized diagnostic must have no raw agent line");
-	assert(td.history.sourceLineAt(0) == 0, "synthesized diagnostic must not claim a JSONL line");
+	assert(td.history.length == 3, "diagnostic must precede later task output");
+	assert(td.history.rawAt(1) is null, "synthesized diagnostic must have no raw agent line");
+	assert(td.history.sourceLineAt(1) == 0, "synthesized diagnostic must not claim a JSONL line");
 
-	auto persisted = cast(string) td.history[0].toGC();
+	auto persisted = cast(string) td.history[1].toGC();
 	assert(parseRawTaskEnvelope(persisted).ts > 0,
 		"synthesized diagnostic must receive an append timestamp");
 	auto persistedEvent = parseRawTaskEnvelope(persisted).event;
@@ -2035,19 +2037,16 @@ unittest
 	assert(replayed.subject == subject && replayed.body == body);
 	assert(replayed.severity == "error");
 
-	auto later = cast(string) td.history[1].toGC();
+	auto later = cast(string) td.history[2].toGC();
 	assert(parseRawTaskEnvelope(later).ts == 4242,
 		"later task event must retain its producer timestamp");
-	assert(sent.length == 1, "only the ordinary task event is broadcast here");
-	assert(cast(string) sent[0].toGC() == toJson(TaskEventSeqEnvelope(tid, 1,
-		4242, JSONFragment(`{"type":"process/stderr","text":"after diagnostic"}`))));
-
-	// Request history through the same generic replay path used by the browser.
-	// The replay must retain the typed event rather than construct an item shape.
-	auto ws = new StubWebSocketAdapter();
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	assert(ws.sent.length == 3, "the subscribed socket must receive the stored diagnostic");
+	auto live = ws.sent;
+	ws.sent = null;
 	pipeline.handleRequestHistory(ws, tid);
-	assert(ws.sent.length == 4, "replay must send start, both events, and end");
+	assert(ws.sent.length == 5, "replay must send start, three events, and end");
+	assert(ws.sent[1 .. $ - 1] == live,
+		"live and replay must have the same stderr and intervening diagnostic");
 	@JSONPartial static struct ReplayProbe
 	{
 		int tid;
@@ -2055,9 +2054,9 @@ unittest
 		long ts;
 		JSONFragment event;
 	}
-	auto replayEnvelope = jsonParse!ReplayProbe(ws.sent[1]);
+	auto replayEnvelope = jsonParse!ReplayProbe(ws.sent[2]);
 	auto replayedDiagnostic = jsonParse!DiagnosticProbe(replayEnvelope.event.json);
-	assert(replayEnvelope.tid == tid && replayEnvelope.seq == 0,
+	assert(replayEnvelope.tid == tid && replayEnvelope.seq == 1,
 		"diagnostic must replay before later task output");
 	assert(replayEnvelope.ts == envelope.ts,
 		"replay must preserve the diagnostic timestamp");
@@ -2482,6 +2481,43 @@ unittest
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[4]).type == "task_history_end");
 }
 
+@("A Copilot pending prompt synthesized during exit loading is published live")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : readText, write;
+	import std.path : buildPath;
+
+	auto dir = TestDir("pipeline");
+	auto path = buildPath(dir.path, "events.jsonl");
+	write(path, "");
+	auto agent = new CopilotAgent;
+	enum tid = 1;
+	auto task = TaskData(tid, "local", dir.path);
+	task.agentSessionId = "session";
+	task.history.reset(Watermark.atBytes(0));
+	task.pendingSubmissions ~= PendingSubmission("accepted prompt", null);
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir.path),
+		task.agentSessionId, path);
+	string[] live;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int id) => &task,
+		resolveTaskHistory: (int id) => TaskHistoryResolution.access(access),
+		broadcastHistoryOperations: (int id) {},
+		normalizeKnownSystemMessageMeta: (string event, int id) => event,
+		sendToSubscribed: (int id, Data data) { live ~= cast(string) data.toGC(); },
+	));
+
+	pipeline.ensureHistoryLoadedForExit(tid);
+	assert(task.history.length == 1 && live.length == 1);
+	auto frame = jsonParse!TaskEventSeqEnvelope(live[0]);
+	auto stored = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
+	assert(frame.tid == tid && frame.seq == 0 && frame.event.json == stored.event.json);
+	assert(frame.event.json.canFind("accepted prompt"));
+	assert(readText(path).canFind("accepted prompt"));
+}
+
 version (unittest) private final class DriverHistoryPipelineFixture
 {
 	enum tid = 1;
@@ -2675,6 +2711,7 @@ unittest
 	import cydo.agent.drivers.codex.rpc : ThreadMetadata, Turn;
 	import cydo.agent.drivers.codex.thread_items : translateThreadHistory;
 	import cydo.protocol : SessionInitEvent, SessionMetadataEvent;
+	import cydo.web.client_hub : ClientHub;
 
 	foreach (status; ["completed", "inProgress"])
 	foreach (resumeBeforeLoad; [true, false])
@@ -2685,7 +2722,6 @@ unittest
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
-		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 		pipeline.host_.onHistorySubscribed = (int) {};
 
 		auto recordUnavailable = pipeline.host_.reportUnavailableHistory;
@@ -2697,6 +2733,14 @@ unittest
 		};
 		auto ws = new StubWebSocketAdapter();
 		scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+		auto hub = new ClientHub;
+		hub.add(ws);
+		pipeline.host_.subscribe = &hub.subscribe;
+		auto recordBroadcast = pipeline.host_.sendToSubscribed;
+		pipeline.host_.sendToSubscribed = (int t, Data data) {
+			recordBroadcast(t, data);
+			hub.sendToSubscribed(t, data);
+		};
 		pipeline.handleRequestHistory(ws, tid);
 
 		void resume()
@@ -2730,6 +2774,7 @@ unittest
 			fixture.reads[0].reject(failure);
 		}
 		drainNextTicks();
+		auto replayFrames = ws.sent;
 		if (!resumeBeforeLoad)
 			resume();
 
@@ -2741,8 +2786,8 @@ unittest
 		}
 		else
 			assert(fixture.reports.length == 0);
-		assert(ws.sent[0].canFind("task_history_start"));
-		assert(ws.sent[$ - 1].canFind("task_history_end"));
+		assert(jsonParse!TaskHistoryStartMessage(replayFrames[0]).type == "task_history_start");
+		assert(jsonParse!TaskHistoryEndMessage(replayFrames[$ - 1]).type == "task_history_end");
 
 		string[] types(string[] frames)
 		{
@@ -2758,17 +2803,27 @@ unittest
 			return result;
 		}
 
-		auto replay = types(ws.sent);
+		auto replay = types(replayFrames);
 		auto broadcastTypes = types(fixture.sent);
 		auto prefix = status == "completed" ? ["session/init", "turn/result"] : [];
 		auto resumed = ["session/init", "session/metadata"];
 		if (status == "completed")
 			resumed = resumed[1 .. $];
 		auto expectedReplay = resumeBeforeLoad ? prefix ~ resumed : prefix;
+		string[] expectedBroadcasts;
 		if (status == "inProgress")
+		{
 			expectedReplay ~= "cydo/task_diagnostic";
+			expectedBroadcasts ~= "cydo/task_diagnostic";
+			// Start precedes the replay events, so the final event's frame
+			// index equals the number of replay events.
+			assert(fixture.sent[0] == replayFrames[expectedReplay.length]);
+		}
+		auto expectedLive = resumeBeforeLoad ? [] : resumed;
+		expectedBroadcasts ~= expectedLive;
 		assert(replay == expectedReplay, format("%s", replay));
-		assert(broadcastTypes == (resumeBeforeLoad ? [] : resumed), format("%s", broadcastTypes));
+		assert(broadcastTypes == expectedBroadcasts, format("%s", broadcastTypes));
+		assert(types(ws.sent[replayFrames.length .. $]) == expectedLive);
 		assert(fixture.task.history.rawAt(status == "inProgress" && !resumeBeforeLoad ? 1 : 0) ==
 			(status == "completed" ? toJson(thread) : "resume raw"));
 		assert(fixture.task.history.rawAt(fixture.task.history.length
@@ -3678,6 +3733,7 @@ JSONL");
 
 	auto agent = new ClaudeCodeAgent;
 	auto profile = NativeHistoryProfile(agent.driver, dir);
+	string[] published;
 	HistoryEventPipelineHost host;
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
@@ -3686,11 +3742,19 @@ JSONL");
 	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
 		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
 
+	host.sendToSubscribed = (int t, Data data) {
+		assert(t == tid);
+		published ~= cast(string) data.toGC();
+	};
+
 	auto pipeline = new HistoryEventPipeline(host);
 	bool loaded;
 	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
 	assert(loaded && task.history.isLoaded && task.history.length == 1);
 	auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
+	assert(published.length == 1);
+	auto live = jsonParse!TaskEventSeqEnvelope(published[0]);
+	assert(live.seq == 0 && live.ts == envelope.ts && live.event.json == envelope.event.json);
 	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
@@ -3740,6 +3804,7 @@ JSONL");
 	tracker.resolveLiveHistoryWatch = (int) =>
 		LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(live, path));
 	HistoryEventPipelineHost host;
+	host.sendToSubscribed = (int, Data) {};
 	host.latchClaudeHistoryRejection = &tracker.latchClaudeHistoryRejection;
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
@@ -3842,6 +3907,7 @@ unittest
 			injectAgentNameIntoSessionInit: (string translated, string) => translated,
 			latchClaudeHistoryRejection: &tracker.latchClaudeHistoryRejection,
 			broadcastHistoryOperations: (int) {},
+			sendToSubscribed: (int, Data) {},
 			makeTaskDiagnosticEventJson: (string subject, string body) =>
 				toJson(Diagnostic("cydo/task_diagnostic", subject, body)),
 		));
@@ -4012,6 +4078,7 @@ unittest
 		task.history.reset(Watermark.atBytes(getSize(path)));
 
 		@JSONPartial static struct Diagnostic { string type, subject, body; }
+		size_t published;
 		HistoryEventPipelineHost host;
 		host.getTask = (int t) => t == tid ? &task : null;
 		host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
@@ -4021,6 +4088,11 @@ unittest
 		host.broadcastHistoryOperations = (int) {};
 		host.makeTaskDiagnosticEventJson = (string subject, string body) =>
 			toJson(Diagnostic("cydo/task_diagnostic", subject, body));
+
+		host.sendToSubscribed = (int t, Data data) {
+			assert(t == tid);
+			published++;
+		};
 
 		auto pipeline = new HistoryEventPipeline(host);
 		pipeline.ensureHistoryLoaded(tid);
@@ -4056,6 +4128,7 @@ unittest
 		}
 
 		assert(diagnostics == (expectedDiagnostic.length ? 1 : 0), label);
+		assert(published == diagnostics, label);
 		assert(confirmations.length == (consumedAs.length ? 1 : 0), label);
 		if (consumedAs.length)
 		{
@@ -5020,6 +5093,7 @@ unittest
 	auto agent = new ClaudeCodeAgent;
 	auto profile = NativeHistoryProfile(agent.driver, dir);
 	HistoryEventPipelineHost host;
+	host.sendToSubscribed = (int, Data) {};
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));

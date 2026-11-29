@@ -2991,6 +2991,7 @@ unittest
 			transitionTaskFrom: (int, TaskStatus[], TaskStatus status, TaskNotificationChange) { task.status = status; },
 			emitTaskReload: (int) {},
 			resetHistoryWatermarkAfterExit: (int) => false,
+			unsubscribeTaskHistorySubscribers: (int) {},
 			resetHistoryWatermarkOnly: (int) {
 				task.history.reset(watermarkFromPath(path));
 				return false;

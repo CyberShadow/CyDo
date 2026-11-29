@@ -740,8 +740,7 @@ class App
 			},
 			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject,
 				string body) {
-				auto translated = historyPipeline.appendTaskDiagnostic(tid, subject, body);
-				broadcastAppendedTaskEvent(tid, translated);
+				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 				broadcastTaskUpdate(tid);
 			},
 			taskAlive: &taskAlive,
@@ -913,9 +912,8 @@ class App
 				historyPipeline.broadcastTask(tid, ev);
 			},
 			appendTaskDiagnostic: (int tid, string subject, string body) {
-				return historyPipeline.appendTaskDiagnostic(tid, subject, body);
+				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 			},
-			broadcastAppendedTaskEvent: &broadcastAppendedTaskEvent,
 			publishTaskSnapshot: &broadcastTaskUpdate,
 			onTaskTurnCompletedAlive: &onTaskTurnCompletedAlive,
 			sendBackgroundWorkReminder: &sendBackgroundWorkReminder,
@@ -1074,8 +1072,7 @@ class App
 		jsonlTracker.sendToSubscribed = (int tid, string msg) =>
 			clientHub.sendToSubscribed(tid, Data(msg.representation));
 		jsonlTracker.onHistoryError = (int tid, string body) {
-			auto translated = historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
-			broadcastAppendedTaskEvent(tid, translated);
+			historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		};
 		jsonlTracker.onBoundaryResolved = (int tid, size_t seq, HistoryBoundary boundary,
 			bool publish, ulong generation) {
@@ -2555,9 +2552,8 @@ class App
 				failed.resultText = e.msg;
 				transitionTask(tid, failed.status, TaskStatus.failed,
 					TaskNotificationChange.preserve);
-				auto translated = historyPipeline.appendTaskDiagnostic(tid,
+				historyPipeline.appendTaskDiagnostic(tid,
 					"Failed to submit initial message", e.msg);
-				broadcastAppendedTaskEvent(tid, translated);
 				workflowTools.recordChildTerminal(tid);
 				broadcastTaskUpdate(tid);
 			}
@@ -2822,8 +2818,7 @@ class App
 	private void reportSendOrderingViolation(int tid, SendOrderingViolation e)
 	{
 		errorf("Send ordering violation: %s", e.msg);
-		auto translated = historyPipeline.appendTaskDiagnostic(tid, "Send ordering violation", e.msg);
-		broadcastAppendedTaskEvent(tid, translated);
+		historyPipeline.appendTaskDiagnostic(tid, "Send ordering violation", e.msg);
 	}
 
 	/// Refusal text for a task whose native undo forbids delivery, or
@@ -3119,9 +3114,8 @@ class App
 			&& kind != BrowserSubmissionRejectionKind.history_cancelled
 			&& task.status != TaskStatus.failed)
 		{
-			auto translated = historyPipeline.appendTaskDiagnostic(tid,
+			historyPipeline.appendTaskDiagnostic(tid,
 				"Failed to submit message", e.msg);
-			broadcastAppendedTaskEvent(tid, translated);
 			broadcastTaskUpdate(tid);
 		}
 		sendBrowserSubmissionRejected(ws, msgNonce, tid, kind, browserSubmissionRejectionReason(e));
@@ -3211,8 +3205,7 @@ class App
 			taskSessionRunner.preflightRetryableTaskLaunch(tid);
 		catch (PrivilegedTaskOverrideRefusal e)
 		{
-			auto diagnostic = historyPipeline.appendTaskDiagnostic(tid, "Failed to resume session", e.msg);
-			broadcastAppendedTaskEvent(tid, diagnostic);
+			historyPipeline.appendTaskDiagnostic(tid, "Failed to resume session", e.msg);
 			return;
 		}
 		void markAlive()
@@ -3942,9 +3935,8 @@ class App
 				assert(rejected !is null,
 					"Compaction reminder task disappeared during submission");
 				rejected.compactionReminderInFlight = false;
-				auto translated = historyPipeline.appendTaskDiagnostic(tid,
+				historyPipeline.appendTaskDiagnostic(tid,
 					"Failed to deliver post-compaction reminder", e.msg);
-				broadcastAppendedTaskEvent(tid, translated);
 				broadcastTaskUpdate(tid);
 			}).except(&failFast).ignoreResult();
 		return preparation.rejection is null;
@@ -4175,12 +4167,9 @@ class App
 			{
 				if (!entry.historyChanged)
 					continue;
-				auto history = &tasks[entry.tid].history;
-				auto touched = history.isLoaded || history.isLoading;
 				jsonlTracker.invalidateLineage(entry.tid);
 				resetSubmissionLineage(entry.tid, entry.watermark);
-				if (touched)
-					emitTaskReload(entry.tid, TaskReloadReason.history_lineage);
+				emitTaskReload(entry.tid, TaskReloadReason.history_lineage);
 			}
 			foreach (tid; removed)
 				publishTaskDeletion(tid);
@@ -4358,8 +4347,8 @@ class App
 		else
 			resetSubmissionLineage(tid, Watermark.unreadable());
 		td.history.load((ulong) => LoadedHistory.init);
-		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		emitTaskReload(tid, TaskReloadReason.history_unavailable);
+		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 	}
 
 	private HistoryForkDestination prepareHistoryForkDestination(int sourceTid)
@@ -4919,8 +4908,7 @@ class App
 			assert(failed.turns.yielded && workflowTools.hasLiveBatchOwner(tid));
 			failed.error = failureNote(e.msg, failureDiagnostic);
 			taskSessionRunner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
-			auto translated = historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
-			broadcastAppendedTaskEvent(tid, translated);
+			historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
 			broadcastTaskUpdate(tid);
 		}).except(&failFast).ignoreResult();
 	}
@@ -7005,8 +6993,7 @@ version (unittest) private final class GatedSubmissionFixture
 			return task.history.generation;
 		};
 		app.jsonlTracker.onHistoryError = (int tid, string body) {
-			auto event = app.historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
-			app.broadcastAppendedTaskEvent(tid, event);
+			app.historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		};
 		app.jsonlTracker.onBoundaryResolved = (int resolvedTid, size_t seq,
 			HistoryBoundary boundary, bool publish, ulong generation) {
@@ -7027,10 +7014,17 @@ version (unittest) private final class GatedSubmissionFixture
 		));
 		void captureSubmission(int broadcastTid, Data data)
 		{
+			auto payload = cast(string) data.toGC().as!string;
+			auto event = jsonParse!TestPublicationProbe(payload).event.json;
+			if (event.length > 0 && jsonParse!TestPublicationProbe(event).type == "cydo/task_diagnostic")
+			{
+				app.clientHub.sendToSubscribed(broadcastTid, data);
+				return;
+			}
 			if (submissionPublicationFailure !is null)
 				throw submissionPublicationFailure;
 			submissionTids ~= broadcastTid;
-			submissionMessages ~= cast(string) data.toGC().as!string;
+			submissionMessages ~= payload;
 			publicationOrder ~= "unconfirmed";
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -8255,6 +8249,8 @@ unittest // A privileged refusal during restart settles the restored batch.
 			shuttingDown: () => false,
 			taskTypeCatalog: app.taskTypeCatalog,
 			resetHistoryWatermarkOnly: (int id) => false,
+			unsubscribeTaskHistorySubscribers: (int) {},
+			emitTaskReload: (int) {},
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: (int id, TaskStatus[] expected, TaskStatus to, TaskNotificationChange) {
 				assert(id == f.deleted && expected.canFind(child.status));
@@ -8263,9 +8259,9 @@ unittest // A privileged refusal during restart settles the restored batch.
 			},
 			appendTaskDiagnostic: (int id, string subject, string body) {
 				assert(id == f.deleted && subject == "Failed to resume session");
-				return body;
+
+				diagnostic = body;
 			},
-			broadcastAppendedTaskEvent: (int id, string body) { diagnostic = body; },
 			recordChildTerminal: &app.workflowTools.recordChildTerminal,
 		));
 		child.processQueue = new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(f.deleted));
@@ -8448,7 +8444,8 @@ unittest
 		auto uuid = fixture.session.nativeSubmissionUuids[0];
 		app.historyPipeline.broadcastTask(tid,
 			fixture.session.nativeUserEcho("early echo", null, uuid));
-		assert(fixture.liveProvenances == [LocalUserProvenance.registeredLocal]);
+		assert(fixture.liveProvenances ==
+			[LocalUserProvenance.ordinary, LocalUserProvenance.registeredLocal]);
 		auto published = jsonParse!TaskEventEnvelope(app.tasks[tid].history.lastEventContents());
 		auto user = jsonParse!ItemStartedEvent(published.event.json);
 		assert(user.uuid == uuid && user.correlation_id == nonce && user.browser_nonce == nonce);
@@ -8483,17 +8480,32 @@ unittest
 		assert(jsonParse!TestPublicationProbe(historyEvent.event.json).type == "turn/stop");
 
 		@JSONPartial static struct DiagnosticProbe { string subject, severity, body; }
-		DiagnosticProbe[] diagnostics;
+		TaskEventSeqEnvelope[] diagnostics;
 		foreach (payload; fixture.socket.sent)
 		{
 			auto event = jsonParse!TestPublicationProbe(payload).event.json;
 			if (event.length > 0 && jsonParse!TestPublicationProbe(event).type == "cydo/task_diagnostic")
-				diagnostics ~= jsonParse!DiagnosticProbe(event);
+				diagnostics ~= jsonParse!TaskEventSeqEnvelope(payload);
 		}
 		assert(diagnostics.length == 1);
-		assert(diagnostics[0].subject == "Send ordering violation"
-			&& diagnostics[0].severity == "error");
-		auto body = diagnostics[0].body;
+		auto publication = diagnostics[0];
+		size_t storedDiagnostics;
+		foreach (seq, ref entry; app.tasks[tid].history)
+		{
+			auto stored = parseRawTaskEnvelope(cast(string) entry.toGC());
+			if (stored.isUnconfirmed
+				|| jsonParse!TestPublicationProbe(stored.event).type != "cydo/task_diagnostic")
+				continue;
+			storedDiagnostics++;
+			assert(seq == publication.seq && stored.ts == publication.ts
+				&& stored.event == publication.event.json);
+		}
+		assert(storedDiagnostics == 1);
+
+		auto diagnostic = jsonParse!DiagnosticProbe(publication.event.json);
+		assert(diagnostic.subject == "Send ordering violation"
+			&& diagnostic.severity == "error");
+		auto body = diagnostic.body;
 		assert(body.canFind(format("tid=%s uuid=%s browser_nonce=%s generation=%s",
 			tid, uuid, nonce, app.tasks[tid].history.generation)), body);
 		assert(body.canFind("stdout echo before receipt")
@@ -9972,9 +9984,10 @@ unittest
 			fixture.app.taskLifecycle.transitionTask(tid, from, to, notification);
 		},
 		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
-		broadcastAppendedTaskEvent: &fixture.app.broadcastAppendedTaskEvent,
 		recordChildTerminal: (int tid) => false,
 		resetHistoryWatermarkOnly: &fixture.app.resetHistoryWatermarkOnly,
+		unsubscribeTaskHistorySubscribers: (int) {},
+		emitTaskReload: (int) {},
 	));
 	fixture.app.taskSessionRunner = failingRunner;
 
@@ -11019,7 +11032,7 @@ unittest
 				app.taskLifecycle.transitionTask(tid, from, to, notification);
 			},
 			appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
-			broadcastAppendedTaskEvent: &app.broadcastAppendedTaskEvent,
+
 			recordChildTerminal: (int tid) => false,
 		));
 		app.taskSessionRunner = blockedLaunchRunner;
@@ -11759,9 +11772,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		appendTaskDiagnostic: (int tid, string subject, string body) {
 			launchDiagnostics ~= subject;
 			launchDiagnosticBody = body;
-			return "";
 		},
-		broadcastAppendedTaskEvent: (int tid, string event) {},
+
 		unsubscribeTaskHistorySubscribers: (int tid) {},
 		stopJsonlWatch: (int tid) {},
 		shuttingDown: () => shuttingDown,
@@ -15484,6 +15496,7 @@ unittest
 			resolveTaskHistory: &app.resolveTaskHistory,
 			reportUnavailableHistory: &app.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
+			sendToSubscribed: &app.clientHub.sendToSubscribed,
 		));
 		app.jsonlTracker.getTask = (int lookupTid) {
 			auto task = lookupTid in app.tasks;
@@ -15560,6 +15573,7 @@ unittest
 		app.tasks[tid].history.reset(Watermark.unreadable());
 		app.tasks[tid].history.load((ulong) => LoadedHistory.init);
 		assert(app.tasks[tid].history.isLoaded);
+		app.clientHub.subscribe(socket, tid);
 
 		auto historyResolution = app.historyPipeline.ensureHistoryLoadedForExit(tid);
 		assert(historyResolution.isNull, "already-loaded history must short-circuit");
@@ -15569,6 +15583,11 @@ unittest
 		auto reloadEmitted = reset(app, tid);
 		assert(reloadEmitted);
 		assert(*reloadCount == 1, "post-exit reset must report exactly once: " ~ dbSuffix);
+		assert(socket.sent.length == 1);
+		@JSONPartial struct ReloadProbe { string type; int tid; string reason; }
+		auto reload = jsonParse!ReloadProbe(socket.sent[0]);
+		assert(reload.type == "task_reload" && reload.tid == tid && reload.reason == TaskReloadReason.history_unavailable);
+		assert(app.tasks[tid].history.length == 1);
 	}
 
 	// resetHistoryWatermarkAfterExit — the default onExit branch.
@@ -16407,7 +16426,7 @@ unittest
 	fixture.assertTaskFrames([TaskFrame("task_updated", tid)]);
 }
 
-@("Changed importable locator resets deferred history silently")
+@("Changed importable locator announces a deferred history reset")
 unittest
 {
 	auto scratch = TestDir("a");
@@ -16425,7 +16444,7 @@ unittest
 	auto history = &app.tasks[tid].history;
 	assert(history.generation == generation + 1);
 	assert(history.watermark == App.historyWatermark(app.resolveTaskHistory(tid).requireAccess()));
-	fixture.assertTaskFrames([]);
+	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_reload", tid)]);
 }
 
 @("Changed importable locator reloads history that was already requested")
@@ -16558,7 +16577,7 @@ unittest
 	assert(app.importableScanRecords_[tid].scanGeneration == 1);
 	assert(app.tasks[tid].history.watermark == App.historyWatermark(
 		app.resolveTaskHistory(tid).requireAccess()));
-	fixture.assertTaskFrames([]);
+	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_reload", tid)]);
 }
 
 @("The same importable session under a changed profile gets a new task ID")
@@ -17392,8 +17411,8 @@ unittest
 		assert(published.tid == tid && merged.type == "user_message/merged");
 		assert(merged.uuid == first && merged.merged_uuids == [member]);
 
-		auto rejected = jsonParse!TaskEventEnvelope(payloads[1]);
-		auto diagnostic = jsonParse!DiagnosticProbe(rejected.event.json);
+		auto rejected = parseRawTaskEnvelope(payloads[1]);
+		auto diagnostic = jsonParse!DiagnosticProbe(rejected.event);
 		assert(rejected.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 		assert(diagnostic.severity == "error" && diagnostic.subject == "Failed to load session history");
 		assert(diagnostic.body.canFind("Live mirror row " ~ second ~ ": "), diagnostic.body);
@@ -17503,8 +17522,8 @@ unittest
 		foreach (payload; [fixture.socket.sent[firstBroadcast],
 			cast(string) td.history.opIndex(firstAppend).unsafeContents])
 		{
-			auto envelope = jsonParse!TaskEventEnvelope(payload);
-			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
+			auto envelope = parseRawTaskEnvelope(payload);
+			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event);
 			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
 			assert(diagnostic.severity == "error" && diagnostic.subject == "Failed to load session history",
 				scenario.name);
@@ -17635,8 +17654,8 @@ unittest
 		foreach (payload; [fixture.socket.sent[firstBroadcast],
 			cast(string) td.history.opIndex(firstAppend).unsafeContents])
 		{
-			auto envelope = jsonParse!TaskEventEnvelope(payload);
-			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
+			auto envelope = parseRawTaskEnvelope(payload);
+			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event);
 			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
 			assert(diagnostic.severity == "error", scenario.name);
 			assert(diagnostic.subject == "Failed to load session history", scenario.name);
@@ -17686,7 +17705,7 @@ unittest
 	@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
 	auto payloads = fixture.socket.sent[firstBroadcast .. $];
 	assert(payloads.length == 1);
-	auto envelope = jsonParse!TaskEventEnvelope(payloads[0]);
+	auto envelope = jsonParse!TaskEventSeqEnvelope(payloads[0]);
 	auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
@@ -18158,9 +18177,11 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		persistResultText: &app.persistence.setResultText,
 		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
 		resetHistoryWatermarkOnly: &app.resetHistoryWatermarkOnly,
+		unsubscribeTaskHistorySubscribers: (int) {},
+		emitTaskReload: (int) {},
 		transitionTaskFrom: &app.transitionTask,
 		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
-		broadcastAppendedTaskEvent: &app.broadcastAppendedTaskEvent,
+
 		recordChildTerminal: &app.workflowTools.recordChildTerminal,
 		finalizeCompletedSubTask: &app.workflowTools.finalizeCompletedSubTask,
 	);

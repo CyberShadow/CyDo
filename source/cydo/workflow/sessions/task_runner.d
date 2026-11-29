@@ -339,8 +339,7 @@ struct TaskSessionRunnerHost
 	Agent delegate(int tid) tryAgentForTask;
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
-	string delegate(int tid, string subject, string body) appendTaskDiagnostic;
-	void delegate(int tid, string translated) broadcastAppendedTaskEvent;
+	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) publishTaskSnapshot;
 	void delegate(int tid) onTaskTurnCompletedAlive;
 	bool delegate(int tid) pump;
@@ -611,9 +610,8 @@ class TaskSessionRunner
 		auto task = host_.getTask(tid);
 		task.error = failureNote(e.msg, subject);
 		settleFailedOutcome(tid, e.msg, subject);
-		auto diagnostic = host_.appendTaskDiagnostic(tid, subject, task.error);
-		host_.broadcastAppendedTaskEvent(tid, diagnostic);
 		host_.emitTaskReload(tid);
+		host_.appendTaskDiagnostic(tid, subject, task.error);
 	}
 
 	private void finishTaskExit(int tid, int exitCode, bool reloadEmitted)
@@ -1792,7 +1790,10 @@ public:
 				&& (current.undoStopInProgress || current.nativeUndoState == NativeUndoState.inFlight);
 			bool reloadEmitted;
 			if (failedStartup)
-				reloadEmitted = host_.resetHistoryWatermarkOnly(tid);
+			{
+				resetFailedStartupHistory(tid);
+				reloadEmitted = true;
+			}
 			else if (revertOwnsHistory)
 				reloadEmitted = true;
 			else
@@ -1817,9 +1818,6 @@ public:
 				else
 					finalizeLaunchFailure(tid, startupFailure,
 						"Agent startup failed", markdownLiteral(startupFailure), session.startupFailureReport);
-				host_.unsubscribeTaskHistorySubscribers(tid);
-				if (!reloadEmitted)
-					host_.emitTaskReload(tid);
 				return;
 			}
 
@@ -2002,6 +2000,14 @@ public:
 			assert(task.processQueue.deadPending);
 	}
 
+	private void resetFailedStartupHistory(int tid)
+	{
+		auto reloadEmitted = host_.resetHistoryWatermarkOnly(tid);
+		host_.unsubscribeTaskHistorySubscribers(tid);
+		if (!reloadEmitted)
+			host_.emitTaskReload(tid);
+	}
+
 	private Promise!ProcessState transitionToAlive(int tid)
 	{
 		auto td = host_.getTask(tid);
@@ -2020,7 +2026,7 @@ public:
 			started = startTaskSession(tid);
 		catch (Exception e)
 		{
-			host_.resetHistoryWatermarkOnly(tid);
+			resetFailedStartupHistory(tid);
 			finalizeLaunchFailure(tid, e.msg,
 				"Failed to resume session", buildLaunchFailureBody(e));
 			return reject!ProcessState(e);
@@ -2480,8 +2486,7 @@ private:
 
 	private void publishLaunchFailure(int tid, string subject, string body)
 	{
-		auto event = host_.appendTaskDiagnostic(tid, subject, body);
-		host_.broadcastAppendedTaskEvent(tid, event);
+		host_.appendTaskDiagnostic(tid, subject, body);
 	}
 
 	private static string buildLaunchFailureBody(Exception e)
@@ -3531,9 +3536,7 @@ unittest
 			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
 				assert(tid == 1 && subject == "Agent startup failed" && body == markdownLiteral(session.startupFailure));
 				++diagnostics;
-				return body;
 			};
-			runner.host_.broadcastAppendedTaskEvent = (int tid, string event) {};
 			runner.host_.unsubscribeTaskHistorySubscribers = (int tid) {};
 			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			bool publishedEnding;
@@ -3777,9 +3780,7 @@ unittest
 			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
 				assert(subject == "Agent startup failed" && body == failure);
 				++diagnostics;
-				return body;
 			};
-			runner.host_.broadcastAppendedTaskEvent = (int tid, string event) {};
 			runner.host_.unsubscribeTaskHistorySubscribers = (int tid) {};
 			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			session.onEnding = (EndingCause cause, string reason) {
@@ -5216,9 +5217,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						? "Failed to request disk cleanup" : "Disk usage evaluation failed"));
 					assert(body == (diskRetryFails
 						? "simulated disk retry failure" : "simulated disk scan failure"));
-					return body;
 				},
-				broadcastAppendedTaskEvent: (int tid, string event) {},
 				publishTaskSnapshot: (int tid) {},
 				hasLiveBatchOwner: (int tid) =>
 					backend is null ? consumerWaiting : backend.hasLiveBatchOwner(tid),
@@ -6336,8 +6335,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				return highDisk || deferScan || ending == RecordedYieldEnd.diskError
 					? scan : resolve(DiskEvaluation.init);
 			},
-			appendTaskDiagnostic: (int tid, string subject, string body) => body,
-			broadcastAppendedTaskEvent: (int tid, string event) {},
+			appendTaskDiagnostic: (int tid, string subject, string body) {},
+
 			markYieldGateNagged: (int tid, YieldGate gate) {
 				assert(Persistence(dbPath, Durability.fast).loadTasks()[1].resultText == expectedAtRefusal);
 				child.naggedYieldGates.mark(gate);
@@ -7346,7 +7345,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	Nullable!ExecFailure execFailureAtExit = Nullable!ExecFailure.init,
 	string startupFailure = "The CyDo MCP server failed to connect.",
 	bool stoppedByUser = false, string expectedExecMessage = null,
-	TranslatedEvent startupReport = TranslatedEvent.init)
+	TranslatedEvent startupReport = TranslatedEvent.init, bool deferredReset = false)
 {
 	import core.stdc.errno : ENOENT;
 	import core.stdc.string : strerror;
@@ -7355,10 +7354,16 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import std.string : fromStringz;
 	import std.uuid : randomUUID;
 
+
+	import ae.sys.data : Data;
+	import ae.net.asockets : DisconnectType;
+	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.web.client_hub : ClientHub;
+	import cydo.workflow.history.operations : HistoryOperations;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
-	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope;
-	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEventHead;
-	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
+	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
+	import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventPipelineHost, StubWebSocketAdapter;
 
 	auto scratch = TestDir("tr");
 	auto root = buildPath(scratch.path, "cydo-startup-failure");
@@ -7401,16 +7406,24 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		},
 	);
 	TaskStatus[] terminalOutcomes;
-	string[] liveDiagnostics;
-	string[] liveReports;
+	auto hub = new ClientHub;
+	auto ws = new StubWebSocketAdapter;
+	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	hub.add(ws);
+	hub.subscribe(ws, 1);
 	int startupHistoryResets;
 	int historyUnsubscriptions;
+	int historyReloads;
 	task.history.reset(Watermark.none());
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: runner.host_.getTask,
-		sendToSubscribed: (tid, data) {
-			liveReports ~= cast(string) data.toGC();
-		},
+		planBroadcast: (int tid, TranslatedEvent event) => HistoryBroadcastPlan.init,
+		sendToSubscribed: &hub.sendToSubscribed,
+		subscribe: &hub.subscribe,
+		resolveTaskHistory: (int tid) => TaskHistoryResolution.noSession(),
+		normalizeKnownSystemMessageMeta: (string event, int tid) => event,
+		sendReplaySupplementalState: (WebSocketAdapter ws, int tid) {},
+		onHistorySubscribed: (int tid) {},
 		makeTaskDiagnosticEventJson: (string subject, string body) =>
 			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
 				TaskDiagnosticSeverity.error, subject, body)),
@@ -7438,7 +7451,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		cancelExitBackgroundWork = (int tid) {};
 		resetHistoryWatermarkOnly = (int tid) {
 			startupHistoryResets++;
-			task.history.reset(Watermark.none());
+			task.history.reset(deferredReset ? Watermark.atBytes(42) : Watermark.none());
 			return false;
 		};
 		resetHistoryWatermarkAfterExit = (int tid) {
@@ -7449,13 +7462,16 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		transitionTask = &lifecycle.transitionTask;
 		transitionTaskFrom = &lifecycle.transitionTask;
 		appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
-		broadcastAppendedTaskEvent = (int tid, string event) { liveDiagnostics ~= event; };
-		unsubscribeTaskHistorySubscribers = (int tid) { historyUnsubscriptions++; };
+
+		unsubscribeTaskHistorySubscribers = (int tid) { historyUnsubscriptions++; hub.unsubscribeAll(tid); };
 		recordChildTerminal = (int tid) {
 			terminalOutcomes ~= task.status;
 			return true;
 		};
-		emitTaskReload = (int tid) {};
+		emitTaskReload = (int tid) {
+			historyReloads++;
+			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
+		};
 	}
 
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
@@ -7542,7 +7558,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(!task.ending);
 		drainNextTicks();
 		assert(task.history.generation > generation);
-		assert(task.history.watermark == Watermark.none());
+		assert(task.history.watermark == (deferredReset ? Watermark.atBytes(42) : Watermark.none()));
 		assert(startupHistoryResets == (genericExit ? 0 : 1));
 		assert(historyUnsubscriptions == (genericExit ? 0 : 1));
 		if (genericExit)
@@ -7568,25 +7584,28 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure;
 	assert(publications == expectedPublications);
 	assert(terminalOutcomes == [TaskStatus.failed]);
+	assert(historyReloads == 1 && historyUnsubscriptions == (genericExit ? 0 : 1));
+	assert(ws.sent.length == 1);
+	assert(jsonParse!TaskReloadMessage(ws.sent[0]).reason == TaskReloadReason.exit);
 	if (genericExit)
 	{
-		assert(liveDiagnostics.length == 0);
 		assert(task.history.length == 0);
 		return;
 	}
+	historyPipeline.handleRequestHistory(ws, 1);
+	assert(ws.sent.length == 4);
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[3]).type == "task_history_end");
+	assert(parseRawTaskEnvelope(ws.sent[2]).event ==
+		parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event);
 	assert(task.history.length == 1);
 	auto replayEvent = parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event;
 	if (startupReport.translated.length)
 	{
-		assert(liveDiagnostics.length == 0);
-		assert(liveReports.length == 1);
 		assert(replayEvent == startupReport.translated);
 		assert(task.history.rawAt(0) == startupReport.raw);
 		return;
 	}
-	assert(liveReports.length == 0);
-	assert(liveDiagnostics.length == 1);
-	assert(replayEvent == liveDiagnostics[0]);
 	static struct Diagnostic
 	{
 		string type;
@@ -7634,6 +7653,24 @@ unittest
 	testStartupFailureAtExit(null, TaskStatus.pending,
 		startupFailure: "Claude refused to start (proxy_invalid): Invalid proxy URL",
 		startupReport: report);
+}
+
+@("Runner reloads subscribed history after synchronous resume setup fails")
+unittest
+{
+	testStartupFailureAtExit("existing-session", TaskStatus.active,
+		failDuringCreate: true, deferredReset: true);
+}
+
+@("Runner reloads subscribed history after a deferred failed-resume reset")
+unittest
+{
+	import core.stdc.errno : ENOENT;
+
+	testStartupFailureAtExit("existing-session", TaskStatus.active,
+		execFailureAtExit: Nullable!ExecFailure(ExecFailure("custom-claude", ENOENT)),
+		startupFailure: null, expectedExecMessage: "Failed to execute `custom-claude`: No such file or directory",
+		deferredReset: true);
 }
 
 @("Runner persists a typed startup failure from a fresh session")
@@ -8084,9 +8121,8 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			appendTaskDiagnostic = (int tid, string subject, string body) {
 				diagnosticSubjects ~= subject;
 				diagnosticBodies ~= body;
-				return body;
 			};
-			broadcastAppendedTaskEvent = (int tid, string event) {};
+
 			unsubscribeTaskHistorySubscribers = (int tid) {};
 		}
 
@@ -8452,6 +8488,8 @@ unittest
 						assert(false, "Unexpected separate result write");
 					};
 					resetHistoryWatermarkOnly = (int tid) => false;
+					unsubscribeTaskHistorySubscribers = (int tid) {};
+					emitTaskReload = (int tid) {};
 					transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
 						TaskNotificationChange notification) {
 						assert(failsDuringFinalization && to == TaskStatus.failed);
@@ -8459,8 +8497,8 @@ unittest
 						failedTransitions++;
 						throw failure;
 					};
-					appendTaskDiagnostic = (int tid, string subject, string body) => "";
-					broadcastAppendedTaskEvent = (int tid, string event) {};
+					appendTaskDiagnostic = (int tid, string subject, string body) {};
+
 					recordChildTerminal = (int tid) {
 						terminalCalls++;
 						return true;
