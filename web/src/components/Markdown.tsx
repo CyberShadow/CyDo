@@ -4,7 +4,7 @@ import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { createIncremarkParser } from "@incremark/core";
 import { useHighlight, renderHighlightedSource } from "../highlight";
-import { MdastRenderer } from "./MdastRenderer";
+import { MdastRenderer, StaticMarkdownContext } from "./MdastRenderer";
 import { CodePre } from "./CopyButton";
 import sourceOnIcon from "../icons/source-on.svg?raw";
 import sourceOffIcon from "../icons/source-off.svg?raw";
@@ -14,6 +14,7 @@ interface Props {
   text: string;
   class?: string;
   enableSourceToggle?: boolean;
+  staticRendering?: boolean;
   documentMode?: boolean;
   "data-testid"?: string;
   "data-block-type"?: string;
@@ -29,6 +30,7 @@ export const Markdown: FunctionComponent<Props> = memo(
     text,
     class: className,
     enableSourceToggle = true,
+    staticRendering = false,
     documentMode = false,
     ...rest
   }: Props) => {
@@ -56,16 +58,30 @@ export const Markdown: FunctionComponent<Props> = memo(
       }
       const update = parser.append(source.slice(prevTextRef.current.length));
       prevTextRef.current = source;
-      const blockSource = new Map<RootContent, string>(
-        [...parser.getCompletedBlocks(), ...update.pending].map((block) => [
-          block.node,
-          blockMarkdown(source.slice(block.startOffset, block.endOffset)),
-        ]),
-      );
+      const blockSource = new Map<RootContent, string>();
+      if (!staticRendering) {
+        for (const block of [
+          ...parser.getCompletedBlocks(),
+          ...update.pending,
+        ]) {
+          blockSource.set(
+            block.node,
+            blockMarkdown(source.slice(block.startOffset, block.endOffset)),
+          );
+        }
+      }
       return { ast: update.ast, blockSource };
-    }, [parser, source]);
+    }, [parser, source, staticRendering]);
     const tokens = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
+
+    if (staticRendering) {
+      return (
+        <StaticMarkdownContext.Provider value={true}>
+          <MdastRenderer ast={ast} blockSource={blockSource} />
+        </StaticMarkdownContext.Provider>
+      );
+    }
 
     const containerClass = `markdown${documentMode ? " markdown-document" : ""}${className ? ` ${className}` : ""}`;
 

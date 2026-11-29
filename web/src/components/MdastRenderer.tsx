@@ -44,6 +44,8 @@ import type {
   Parent,
 } from "mdast";
 
+export const StaticMarkdownContext = createContext(false);
+
 interface ReferenceQuote {
   markdown: string;
   definition: readonly [key: string, source: string];
@@ -254,6 +256,7 @@ function BlockNode({
   node: RootContent;
   markdown?: string;
 }): VNode | null {
+  const staticRendering = useContext(StaticMarkdownContext);
   switch (node.type) {
     case "paragraph":
       return <ParagraphNode nodes={node.children} markdown={markdown} />;
@@ -270,6 +273,13 @@ function BlockNode({
       );
     }
     case "code":
+      if (staticRendering) {
+        return (
+          <pre class={node.lang ? `language-${node.lang}` : undefined}>
+            <code>{codeBlockText(node.value)}</code>
+          </pre>
+        );
+      }
       if (node.lang === "mermaid") {
         return <MermaidBlock code={node.value} markdown={markdown} />;
       }
@@ -310,6 +320,13 @@ function BlockNode({
       return <TableNode node={node} markdown={markdown} />;
     case "html":
       // Render raw HTML as escaped text — do NOT inject as innerHTML
+      if (staticRendering) {
+        return (
+          <pre class="html-raw">
+            <code>{node.value}</code>
+          </pre>
+        );
+      }
       return (
         <CodePre
           class="html-raw"
@@ -768,8 +785,9 @@ function linkMarkdown(node: FileLinkNode): string {
 
 function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
   const quote = useContext(ReferenceQuoteContext).get(node);
+  const staticRendering = useContext(StaticMarkdownContext);
   const link = <InlineLink node={node} />;
-  return quote ? (
+  return quote && !staticRendering ? (
     <span
       data-markdown={quote.markdown}
       data-markdown-definition={JSON.stringify(quote.definition)}
@@ -787,6 +805,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   const host = useContext(LinkHostContext);
   if (!host) throw new Error("Markdown link has no host");
   const insideAnchor = useContext(InsideAnchorContext);
+  const staticRendering = useContext(StaticMarkdownContext);
   const link = host.links.get(node);
   if (!link) throw new Error("Markdown link was not classified by its host");
   if (link.kind === "task") {
@@ -800,7 +819,8 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         />
       );
     }
-    if (insideAnchor) return <InlineChildren nodes={node.children} />;
+    if (insideAnchor || staticRendering)
+      return <InlineChildren nodes={node.children} />;
     return <TaskReference node={node} tid={link.tid} />;
   }
   const label =
@@ -849,7 +869,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       <span
         class="local-file-link local-file-link-inert"
         title={title}
-        data-markdown={linkMarkdown(node)}
+        data-markdown={staticRendering ? undefined : linkMarkdown(node)}
       >
         {label}
       </span>

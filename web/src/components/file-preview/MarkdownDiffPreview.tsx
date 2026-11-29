@@ -1,10 +1,11 @@
-import { useMemo } from "preact/hooks";
+import { useLayoutEffect, useState } from "preact/hooks";
 import HtmlDiff from "htmldiff-js";
-import { marked } from "marked";
+import renderToString from "preact-render-to-string";
 import { sanitizeHtml } from "../../sanitize";
 import { useHighlight, renderHighlightedSource } from "../../highlight";
 import { DiffView } from "../diff/DiffView";
 import { CodePre } from "../CopyButton";
+import { Markdown } from "../Markdown";
 import { SourceRenderedToggle } from "./SourceRenderedToggle";
 
 export function MarkdownDiffPreview({
@@ -20,10 +21,17 @@ export function MarkdownDiffPreview({
   sourceText?: string;
   defaultSource?: boolean;
 }) {
-  const diffHtml = useMemo(() => {
-    const oldHtml = marked.parse(oldText, { async: false });
-    const newHtml = marked.parse(newText, { async: false });
-    return sanitizeHtml(HtmlDiff.execute(oldHtml, newHtml));
+  const [diffHtml, setDiffHtml] = useState("");
+  // renderToString runs Preact's hooks and clears the current component.
+  // Serialize after the client render pass.
+  useLayoutEffect(() => {
+    const oldHtml = renderToString(
+      <Markdown text={oldText} staticRendering documentMode />,
+    );
+    const newHtml = renderToString(
+      <Markdown text={newText} staticRendering documentMode />,
+    );
+    setDiffHtml(sanitizeHtml(HtmlDiff.execute(oldHtml, newHtml)));
   }, [oldText, newText]);
 
   const patchTokens = useHighlight(sourceText ?? "", "diff");
@@ -42,7 +50,7 @@ export function MarkdownDiffPreview({
       }
       renderedView={
         <div
-          class="markdown markdown-diff"
+          class="markdown markdown-document markdown-diff"
           dangerouslySetInnerHTML={{ __html: diffHtml }}
         />
       }
