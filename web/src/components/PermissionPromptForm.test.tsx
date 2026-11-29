@@ -1,10 +1,18 @@
 // @vitest-environment jsdom
 import { createRef } from "preact";
 import { act } from "preact/test-utils";
-import { ownedRoots } from "../test-support/preactAct";
-import { describe, expect, it, vi } from "vitest";
+import { toolInputFields } from "../test-support/toolInputFields";
+import { mcpInputCollisions } from "../test-support/mcpInputCollisions";
+import { actPoll, ownedRoots } from "../test-support/preactAct";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
+import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { renderToString } from "preact-render-to-string";
 import { PermissionPromptForm, formatTimeLeft } from "./PermissionPromptForm";
+
+beforeAll(() => {
+  configureTreeSitterAssets(installedTreeSitterBytes);
+});
 
 describe("PermissionPromptForm", () => {
   it("formats the time left before the prompt is denied", () => {
@@ -19,6 +27,7 @@ describe("PermissionPromptForm", () => {
       renderToString(
         <PermissionPromptForm
           toolName="Bash"
+          driver="claude"
           input={{ command: "ls" }}
           expiresAt={expiresAt}
           onAllow={() => {}}
@@ -33,6 +42,110 @@ describe("PermissionPromptForm", () => {
 
 const roots = ownedRoots();
 
+it.each(mcpInputCollisions)(
+  "renders example:$name fields generically",
+  ({ name, input }) => {
+    const root = roots.create();
+    roots.render(
+      <PermissionPromptForm
+        toolName={name}
+        tool_server="example"
+        driver={name === name.toLowerCase() ? "copilot" : "claude"}
+        input={input}
+        onAllow={() => {}}
+        onDeny={() => {}}
+        onCancelTimeout={() => {}}
+      />,
+      root,
+    );
+    expect(
+      Array.from(
+        root.querySelectorAll(".field-label"),
+        (label) => label.textContent,
+      ),
+    ).toEqual(Object.keys(input).map((key) => key + ":"));
+    expect(
+      root.querySelector(".permission-prompt-tool-details")?.textContent,
+    ).toBe("");
+  },
+);
+
+it.each(toolInputFields)(
+  "shows remaining $name inputs",
+  ({ name, toolServer, input, field }) => {
+    const root = roots.create();
+    roots.render(
+      <PermissionPromptForm
+        toolName={name}
+        tool_server={toolServer}
+        driver="claude"
+        input={input}
+        onAllow={() => {}}
+        onDeny={() => {}}
+        onCancelTimeout={() => {}}
+      />,
+      root,
+    );
+    expect(
+      Array.from(
+        root.querySelectorAll(".tool-input-field"),
+        (row) => row.textContent,
+      ),
+    ).toContain(field);
+  },
+);
+
+it("shows the MCP server alongside a built-in tool name", () => {
+  const root = roots.create();
+  roots.render(
+    <PermissionPromptForm
+      toolName="Bash"
+      tool_server="example"
+      driver="claude"
+      input={{ command: "inspect" }}
+      onAllow={() => {}}
+      onDeny={() => {}}
+      onCancelTimeout={() => {}}
+    />,
+    root,
+  );
+  const title = root.querySelector(".permission-prompt-tool");
+  expect(title?.querySelector(".tool-server")?.textContent).toBe("example");
+  expect(title?.querySelector(".tool-name")?.textContent).toBe("Bash");
+});
+
+it("renders an unsandboxed shell prompt with its description, command, cwd, and timeout", async () => {
+  const root = roots.create();
+  const command = 'printf "%s" "$SHELL"';
+  const description =
+    "Check the host execution context outside the task sandbox";
+  const cwd = "/tmp/cydo-test-workspace";
+  roots.render(
+    <PermissionPromptForm
+      toolName="UnsandboxedCommand"
+      tool_server="cydo"
+      driver="claude"
+      input={{ command, description, cwd, timeout: 5 }}
+      onAllow={() => {}}
+      onDeny={() => {}}
+      onCancelTimeout={() => {}}
+    />,
+    root,
+  );
+
+  await actPoll({
+    description: "highlighted shell command",
+    ready: () =>
+      root.querySelector(".permission-prompt-input pre span[style]") !== null,
+  });
+  expect(root.textContent).toContain(description);
+  expect(
+    Array.from(root.querySelectorAll("pre"), (pre) => pre.textContent),
+  ).toContain(command);
+  expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(cwd);
+  expect(root.textContent).toContain("Timeout: 5 s");
+});
+
 it("lets the user cancel the timeout only while the timed prompt accepts input", async () => {
   const root = roots.create();
   const onCancelTimeout = vi.fn();
@@ -40,6 +153,7 @@ it("lets the user cancel the timeout only while the timed prompt accepts input",
     roots.render(
       <PermissionPromptForm
         toolName="Bash"
+        driver="claude"
         input={{ command: "ls" }}
         expiresAt={expiresAt}
         sending={sending}
@@ -76,6 +190,7 @@ function renderPermissionQuoteForm() {
     roots.render(
       <PermissionPromptForm
         toolName="Bash"
+        driver="claude"
         input={{ command: "ls" }}
         sending={sending}
         onAllow={() => {}}

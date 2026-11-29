@@ -1,8 +1,12 @@
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
+import { formatInput, getHeaderSubtitle, ToolCallLabel } from "./ToolCall";
+
 interface Props {
   toolName: string;
+  tool_server?: string;
+  driver?: string;
   input: Record<string, unknown>;
   /** Why the agent's own safety checks flag the call, if they do. */
   reason?: string;
@@ -42,6 +46,8 @@ function PermissionPromptTimeout({ expiresAt }: { expiresAt: number }) {
 
 export function PermissionPromptForm({
   toolName,
+  tool_server,
+  driver,
   input,
   reason,
   expiresAt,
@@ -99,11 +105,16 @@ export function PermissionPromptForm({
           )
         )}
       </div>
-      <div class="permission-prompt-tool">{toolName}</div>
+      <div class="permission-prompt-tool">
+        <ToolCallLabel name={toolName} toolServer={tool_server} />
+      </div>
+      <div class="permission-prompt-tool-details">
+        {getHeaderSubtitle(toolName, tool_server, driver, input)}
+      </div>
       {reason && <div class="permission-prompt-reason">{reason}</div>}
-      <pre class="permission-prompt-input">
-        {JSON.stringify(input, null, 2)}
-      </pre>
+      <div class="permission-prompt-input">
+        {formatInput(toolName, tool_server, driver, input)}
+      </div>
       <div class="permission-prompt-actions">
         {showDenyReason ? (
           <>

@@ -86,6 +86,8 @@ struct PermissionPrompt
 	/// Why the agent's safety checks or the tool put the call to a person.
 	/// Empty when the policy asks.
 	string reason;
+	string toolServer;
+	string toolSource;
 }
 
 struct PermissionDecision

@@ -405,6 +405,9 @@ export interface PermissionPromptControlMessage {
   tid: number;
   tool_use_id: string;
   tool_name: string;
+  name: string;
+  tool_server?: string;
+  tool_source?: string;
   input: Record<string, unknown>;
   /** Why the agent's own safety checks flag the call, if they do. */
   reason?: string;

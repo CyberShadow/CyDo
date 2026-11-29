@@ -19,7 +19,7 @@ import ae.utils.statequeue : StateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : AgentSubmissionReceipt;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : ContentBlock, ItemStartedEvent;
+import cydo.protocol : ContentBlock, ItemStartedEvent, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
@@ -1487,6 +1487,9 @@ struct PermissionPromptMessage
 	int tid;
 	string tool_use_id; // empty: the prompt is resolved
 	string tool_name;
+	string name;
+	@JSONOptional string tool_server;
+	@JSONOptional string tool_source;
 	JSONFragment input;
 	@JSONOptional string reason;
 	/// When CyDo denies the call unanswered, in Unix milliseconds; absent
@@ -1498,8 +1501,13 @@ struct PermissionPromptMessage
 		import std.datetime.systime : unixTimeToStdTime;
 
 		auto prompt = pending.prompt;
+		string name = prompt.toolName;
+		string server = prompt.toolServer;
+		string source = prompt.toolSource;
+		if (server is null)
+			decomposeToolName(prompt.toolName, name, server, source);
 		return PermissionPromptMessage("permission_prompt", tid, prompt.toolUseId,
-			prompt.toolName, prompt.input, prompt.reason,
+			prompt.toolName, name, server, source, prompt.input, prompt.reason,
 			pending.deadline == SysTime.init ? 0
 				: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs");
 	}

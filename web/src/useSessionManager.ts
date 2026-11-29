@@ -1999,7 +1999,9 @@ export function useTaskManager(
           // diagnostics are display events and never settle the outbox.
           const { correlation_id, tid, kind, reason, attachment } = msg;
           const attachmentError = (name?: string) =>
-            `Could not send ${name ?? `image ${(attachment ?? 0) + 1}`}: ${reason}`;
+            `Could not send ${
+              name ?? `image ${(attachment ?? 0) + 1}`
+            }: ${reason}`;
           const editorId =
             submissionCorrelationToEditorRef.current.get(correlation_id) ??
             correlationToEditorRef.current.get(correlation_id);
@@ -2317,15 +2319,23 @@ export function useTaskManager(
           break;
         }
         case "permission_prompt": {
-          const { tid, tool_use_id, tool_name, input, reason, expires_at } =
-            msg;
+          const {
+            tid,
+            tool_use_id,
+            name,
+            tool_server,
+            input,
+            reason,
+            expires_at,
+          } = msg;
           const t = findByTid(tid);
           if (!t) break;
           // Empty tool_use_id signals clear (prompt resolved)
           const pendingPermission = tool_use_id
             ? {
                 toolUseId: tool_use_id,
-                toolName: tool_name,
+                toolName: name,
+                tool_server,
                 input,
                 reason,
                 expiresAt: expires_at,

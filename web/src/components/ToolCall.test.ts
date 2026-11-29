@@ -9,6 +9,8 @@ import {
   vi,
 } from "vitest";
 import { h } from "preact";
+import { toolInputFields } from "../test-support/toolInputFields";
+import { mcpInputCollisions } from "../test-support/mcpInputCollisions";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
@@ -332,6 +334,68 @@ function renderCodexFileChangeInput(
     }),
   );
 }
+
+describe("MCP tool inputs", () => {
+  const roots = ownedRoots();
+
+  it.each(mcpInputCollisions)(
+    "renders example:$name fields generically",
+    async ({ name, input }) => {
+      const root = roots.create();
+      roots.render(
+        h(ToolCall, {
+          name,
+          driver: name === name.toLowerCase() ? "copilot" : "claude",
+          toolServer: "example",
+          toolUseId: "tool-1",
+          input,
+          onViewFile: vi.fn(),
+        }),
+        root,
+      );
+      await act(() => {
+        root.querySelector<HTMLElement>(".tool-header")!.click();
+      });
+      expect(
+        Array.from(
+          root.querySelectorAll(".field-label"),
+          (label) => label.textContent,
+        ),
+      ).toEqual(Object.keys(input).map((key) => key + ":"));
+      expect(
+        root.querySelector(
+          ".tool-subtitle-path, .tool-subtitle-pattern, .tool-view-file",
+        ),
+      ).toBeNull();
+    },
+  );
+});
+
+describe("remaining tool inputs", () => {
+  const roots = ownedRoots();
+
+  it.each(toolInputFields)(
+    "shows remaining $name inputs",
+    async ({ name, toolServer, input, field }) => {
+      const root = roots.create();
+      roots.render(
+        h(ToolCall, { name, driver: "claude", toolServer, input }),
+        root,
+      );
+      if (!root.querySelector(".tool-input-formatted")) {
+        await act(() => {
+          root.querySelector<HTMLElement>(".tool-header")!.click();
+        });
+      }
+      expect(
+        Array.from(
+          root.querySelectorAll(".tool-input-field"),
+          (row) => row.textContent,
+        ),
+      ).toContain(field);
+    },
+  );
+});
 
 describe("claude/Bash subtitle badges", () => {
   it("renders each included Bash edit diff as an openable file row", () => {

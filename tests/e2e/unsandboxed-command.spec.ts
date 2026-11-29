@@ -51,10 +51,18 @@ test("approve a host command and see its output", async ({ page, agentType }) =>
   await expect(form.locator(".permission-prompt-tool")).toHaveText(
     "UnsandboxedCommand",
   );
-  const input = form.locator(".permission-prompt-input");
-  await expect(input).toContainText(JSON.stringify(command));
-  await expect(input).toContainText('"/tmp/cydo-test-workspace"');
-  await expect(input).toContainText('"timeout": 60');
+  await expect(
+    form.getByText("Check the host execution context outside the task sandbox", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(form.locator("pre").filter({ hasText: command })).toHaveText(
+    command,
+  );
+  await expect(form.locator(".tool-subtitle-path")).toHaveText(
+    "/tmp/cydo-test-workspace",
+  );
+  await expect(form.getByText("Timeout: 60 s", { exact: true })).toBeVisible();
 
   await form.locator(".permission-allow-btn").click();
   await expect(form).toHaveCount(0);

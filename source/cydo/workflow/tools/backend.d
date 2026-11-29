@@ -862,7 +862,8 @@ public:
 		}
 		auto prompt = PermissionPrompt(id, "UnsandboxedCommand",
 			JSONFragment(toJson(Input(command, description, cwd, timeout))),
-			format("Runs on the host with %s, outside the task's sandbox, with CyDo's environment", shell));
+			format("Runs on the host with %s, outside the task's sandbox, with CyDo's environment", shell),
+			"cydo", "mcp");
 
 		auto result = new Promise!McpResult;
 		TerminalProcess terminal;

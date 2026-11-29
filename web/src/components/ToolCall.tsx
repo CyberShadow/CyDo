@@ -144,8 +144,27 @@ const isShellTool = (
   );
 
 /** Check if tool is a file write operation across agents. */
-const isFileWriteTool = (name: string, driver?: string): boolean =>
-  toolIs(name, driver, undefined, "claude/Write", "codex/fileChange");
+const isFileWriteTool = (
+  name: string,
+  driver?: string,
+  toolServer?: string,
+): boolean =>
+  toolIs(name, driver, toolServer, "claude/Write", "codex/fileChange");
+
+const isFileSearchTool = (
+  name: string,
+  driver?: string,
+  toolServer?: string,
+): boolean =>
+  toolIs(
+    name,
+    driver,
+    toolServer,
+    "claude/Glob",
+    "claude/Grep",
+    "copilot/glob",
+    "copilot/grep",
+  );
 
 /** Extract plain text from tool result content, regardless of shape. */
 function extractResultText(
@@ -250,6 +269,7 @@ interface Props {
 function getToolCallFilePaths(
   name: string,
   driver: string | undefined,
+  toolServer: string | undefined,
   input: Record<string, unknown>,
 ): string[] {
   const paths: string[] = [];
@@ -260,20 +280,32 @@ function getToolCallFilePaths(
     paths.push(path);
   };
 
-  addPath(typeof input.file_path === "string" ? input.file_path : null);
+  if (
+    toolIs(
+      name,
+      driver,
+      toolServer,
+      "claude/Read",
+      "claude/Edit",
+      "claude/Write",
+    ) &&
+    typeof input.file_path === "string"
+  ) {
+    addPath(input.file_path);
+  }
   addPath(
-    toolIs(name, driver, undefined, "copilot/view") &&
+    toolIs(name, driver, toolServer, "copilot/view") &&
       typeof input.path === "string"
       ? input.path
       : null,
   );
 
-  if (toolIs(name, driver, undefined, "codex/fileChange")) {
+  if (toolIs(name, driver, toolServer, "codex/fileChange")) {
     const parsed = parseCodexFileChanges(input);
     for (const path of getNormalizedFilePaths(parsed.changes)) addPath(path);
   }
 
-  if (toolIs(name, driver, undefined, "codex/apply_patch")) {
+  if (toolIs(name, driver, toolServer, "codex/apply_patch")) {
     const rows = getApplyPatchFileChanges(input);
     for (const path of getNormalizedFilePaths(rows)) addPath(path);
   }
@@ -293,10 +325,8 @@ function EditInput({
   const filePath =
     typeof input.file_path === "string" ? input.file_path : undefined;
   const format = detectRenderableFormat(filePath);
-  const remaining = Object.entries(input).filter(
-    ([k]) =>
-      !["file_path", "old_string", "new_string", "replace_all"].includes(k),
-  );
+  const { file_path, old_string, new_string, replace_all, ...remaining } =
+    input;
   const patchHunks = (result?.toolResult as Record<string, unknown> | undefined)
     ?.structuredPatch;
   const originalFile =
@@ -305,33 +335,31 @@ function EditInput({
       ? ((result!.toolResult as Record<string, unknown>).originalFile as string)
       : null;
 
-  return (
-    <div class="tool-input-formatted">
-      {remaining.map(([k, v]) => (
-        <div key={k} class="tool-input-field">
-          <span class="field-label">{k}:</span>{" "}
-          <span class="field-value">{String(v)}</span>
-        </div>
-      ))}
-      {format === "markdown" ? (
-        <MarkdownDiffPreview
-          oldText={oldString}
-          newText={newString}
-          filePath={filePath}
-        />
-      ) : format === "svg" ? (
-        <SvgDiffPreview
-          oldText={oldString}
-          newText={newString}
-          filePath={filePath}
-          originalFile={originalFile}
-        />
-      ) : Array.isArray(patchHunks) && patchHunks.length > 0 ? (
-        <HunkDiffView hunks={patchHunks as PatchHunk[]} filePath={filePath} />
-      ) : (
-        <DiffView oldStr={oldString} newStr={newString} filePath={filePath} />
-      )}
-    </div>
+  return formatGenericInput(
+    {
+      ...remaining,
+      ...(replace_all === false || (!filePath && "replace_all" in input)
+        ? { replace_all }
+        : {}),
+    },
+    format === "markdown" ? (
+      <MarkdownDiffPreview
+        oldText={oldString}
+        newText={newString}
+        filePath={filePath}
+      />
+    ) : format === "svg" ? (
+      <SvgDiffPreview
+        oldText={oldString}
+        newText={newString}
+        filePath={filePath}
+        originalFile={originalFile}
+      />
+    ) : Array.isArray(patchHunks) && patchHunks.length > 0 ? (
+      <HunkDiffView hunks={patchHunks as PatchHunk[]} filePath={filePath} />
+    ) : (
+      <DiffView oldStr={oldString} newStr={newString} filePath={filePath} />
+    ),
   );
 }
 
@@ -339,24 +367,14 @@ function WriteInput({ input }: { input: Record<string, unknown> }) {
   const content = input.content as string;
   const filePath =
     typeof input.file_path === "string" ? input.file_path : undefined;
-  const remaining = Object.entries(input).filter(
-    ([k]) => !["file_path", "content"].includes(k),
-  );
-
-  return (
-    <div class="tool-input-formatted">
-      {remaining.map(([k, v]) => (
-        <div key={k} class="tool-input-field">
-          <span class="field-label">{k}:</span>{" "}
-          <span class="field-value">{String(v)}</span>
-        </div>
-      ))}
-      <FileContentPreview
-        filePath={filePath}
-        content={content}
-        defaultSource={false}
-      />
-    </div>
+  const { file_path, content: _content, ...remaining } = input;
+  return formatGenericInput(
+    remaining,
+    <FileContentPreview
+      filePath={filePath}
+      content={content}
+      defaultSource={false}
+    />,
   );
 }
 
@@ -380,21 +398,58 @@ function getSingleFileChangeHeaderSubtitle(
 function FileChangeInput({ input }: { input: Record<string, unknown> }) {
   const { changes, unparsed } = parseCodexFileChanges(input);
   if (changes.length === 0) return formatGenericInput(input);
-  const showRowMeta = changes.length > 1 || unparsed.length > 0;
+  const showRowMeta =
+    changes.length > 1 || unparsed.length > 0 || !changes[0]!.path;
 
-  const remaining: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(input)) {
-    if (k !== "changes") remaining[k] = v;
-  }
+  const { changes: _changes, ...remaining } = input;
   if (unparsed.length > 0) {
     remaining.changes = unparsed;
   }
   return formatGenericInput(
     remaining,
     <div class="filechange-list">
-      {changes.map((change, i) => (
-        <FileChangeRow key={i} change={change} showMeta={showRowMeta} />
-      ))}
+      {changes.map((change, i) => {
+        const raw = change.raw as Record<string, unknown>;
+        const { path, file_path, kind, op, ...fields } = raw;
+        if ("path" in raw && path !== change.path) fields.path = path;
+        if (
+          "file_path" in raw &&
+          (typeof path === "string" || file_path !== change.path)
+        )
+          fields.file_path = file_path;
+        if (kind && typeof kind === "object" && !Array.isArray(kind)) {
+          const { type, ...kindFields } = kind as Record<string, unknown>;
+          if (typeof type !== "string" && "type" in kind)
+            kindFields.type = type;
+          if (Object.keys(kindFields).length > 0) fields.kind = kindFields;
+          if ("op" in raw && typeof type === "string") fields.op = op;
+        } else if ("kind" in raw) {
+          if (typeof kind !== "string") fields.kind = kind;
+          if ("op" in raw && typeof kind === "string") fields.op = op;
+        }
+        const renderedText: Record<string, string | undefined> = {
+          old_string: change.oldText,
+          oldString: change.oldText,
+          new_string: change.newText,
+          newString: change.newText,
+          content: change.content,
+          patchText: change.patchText,
+          diff: change.patchText ?? change.content,
+        };
+        const remainingFields = Object.fromEntries(
+          Object.entries(fields).filter(
+            ([key, value]) =>
+              renderedText[key] === undefined || renderedText[key] !== value,
+          ),
+        );
+        return (
+          <Fragment key={i}>
+            <FileChangeRow change={change} showMeta={showRowMeta} />
+            {Object.keys(remainingFields).length > 0 &&
+              formatGenericInput(remainingFields)}
+          </Fragment>
+        );
+      })}
     </div>,
   );
 }
@@ -403,12 +458,10 @@ function ApplyPatchInput({ input }: { input: Record<string, unknown> }) {
   const patchText = parsePatchTextFromInput(input);
   if (!patchText) return formatGenericInput(input);
 
-  const remaining: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(input)) {
-    if (k === "input" || k === "patchText" || k === "patch" || k === "diff")
-      continue;
-    remaining[k] = v;
-  }
+  const patchField = ["input", "patchText", "patch", "diff"].find(
+    (key) => input[key] === patchText,
+  )!;
+  const { [patchField]: _patch, ...remaining } = input;
 
   return formatGenericInput(
     remaining,
@@ -445,13 +498,16 @@ function formatWaitDuration(milliseconds: number): string {
 }
 
 function WaitInput({ input }: { input: Record<string, unknown> }) {
-  const { cell_id, yield_time_ms, max_tokens, ...remaining } = input;
-  const fields: Record<string, unknown> = {};
-  if (typeof cell_id === "string") fields.cell_id = cell_id;
-  if (typeof yield_time_ms === "number")
-    fields.yield_time_ms = formatWaitDuration(yield_time_ms);
-  if (typeof max_tokens === "number") fields.max_tokens = max_tokens;
-  return formatGenericInput({ ...fields, ...remaining });
+  const { yield_time_ms, ...remaining } = input;
+  return formatGenericInput({
+    ...remaining,
+    ...("yield_time_ms" in input && {
+      yield_time_ms:
+        typeof yield_time_ms === "number"
+          ? formatWaitDuration(yield_time_ms)
+          : yield_time_ms,
+    }),
+  });
 }
 
 function ShellCommandInput({
@@ -472,17 +528,11 @@ function ShellCommandInput({
     semantic?.ok === true && semantic.value.kind === "script-exec";
   // All useHighlight calls must be unconditional (hooks rules).
   const tokens = useHighlight(displayCommand ?? "", "bash");
-  const consumedKeys = new Set([
-    "command",
-    "cmd",
-    "description",
-    "timeout",
-    "run_in_background",
-  ]);
-  const remaining: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(input)) {
-    if (!consumedKeys.has(k)) remaining[k] = v;
-  }
+  const { command, cmd, ...remaining } = input;
+  if ("command" in input && (!displayCommand || command !== displayCommand))
+    remaining.command = command;
+  if ("cmd" in input && (!displayCommand || cmd !== displayCommand))
+    remaining.cmd = cmd;
 
   // Heredoc write: render header/content/footer
   if (isHeredocWrite) {
@@ -646,26 +696,20 @@ function renderTaskStatusGlyph(status: string): h.JSX.Element {
 }
 
 function formatTodoWriteInput(input: Record<string, unknown>): h.JSX.Element {
-  const todos = input.todos as TodoItem[];
-  const remaining = Object.entries(input).filter(([k]) => k !== "todos");
-
-  return (
-    <div class="tool-input-formatted">
-      {remaining.map(([k, v]) => (
-        <div key={k} class="tool-input-field">
-          <span class="field-label">{k}:</span>{" "}
-          <span class="field-value">{String(v)}</span>
-        </div>
-      ))}
-      <div class="todo-list">
-        {todos.map((item, i) => (
-          <div key={i} class={`todo-item todo-${item.status}`}>
-            {renderTaskStatusGlyph(item.status)}
-            <span class="todo-content">{item.content}</span>
+  const { todos, ...remaining } = input;
+  return formatGenericInput(
+    remaining,
+    <div class="todo-list">
+      {(todos as TodoItem[]).map(({ status, content, ...fields }, i) => (
+        <Fragment key={i}>
+          <div class={`todo-item todo-${status}`}>
+            {renderTaskStatusGlyph(status)}
+            <span class="todo-content">{content}</span>
           </div>
-        ))}
-      </div>
-    </div>
+          {Object.keys(fields).length > 0 && formatGenericInput(fields)}
+        </Fragment>
+      ))}
+    </div>,
   );
 }
 
@@ -731,9 +775,7 @@ function formatTaskUpdateInput(input: Record<string, unknown>): h.JSX.Element {
           renderTaskStatusGlyph(status)
         ) : null}
       </div>
-      {!isDeleted &&
-        Object.keys(remaining).length > 0 &&
-        formatGenericInput(remaining)}
+      {Object.keys(remaining).length > 0 && formatGenericInput(remaining)}
     </div>
   );
 }
@@ -823,47 +865,53 @@ function formatTaskGetResult(
 }
 
 function TaskSpecsInput({
-  tasks,
+  input,
   spawnedTids,
 }: {
-  tasks: Array<Record<string, unknown>>;
+  input: Record<string, unknown>;
   spawnedTids?: ReadonlyMap<number, number>;
 }) {
   const { taskTypes } = useTaskLinks();
-  return (
-    <div class="tool-input-formatted">
-      {tasks.map((task, i) => {
-        const taskType =
-          typeof task.task_type === "string" ? task.task_type : null;
-        const description =
-          typeof task.description === "string" ? task.description : null;
-        const prompt = typeof task.prompt === "string" ? task.prompt : null;
-        const childTid = spawnedTids?.get(i);
-        return (
-          <div key={i} class="cydo-task-spec">
-            {childTid != null ? (
-              <TaskLink
-                layout="row"
-                tid={childTid}
-                title={description ?? undefined}
+  const { tasks, ...remaining } = input;
+  return formatGenericInput(
+    remaining,
+    (tasks as Array<Record<string, unknown>>).map((task, i) => {
+      const {
+        task_type,
+        description: rawDescription,
+        prompt: rawPrompt,
+        ...fields
+      } = task;
+      const taskType = typeof task_type === "string" ? task_type : null;
+      const description =
+        typeof rawDescription === "string" ? rawDescription : null;
+      const prompt = typeof rawPrompt === "string" ? rawPrompt : null;
+      const childTid = spawnedTids?.get(i);
+      return (
+        <div key={i} class="cydo-task-spec">
+          {childTid != null ? (
+            <TaskLink
+              layout="row"
+              tid={childTid}
+              title={description ?? undefined}
+              taskType={taskType ?? undefined}
+              testId="cydo-task-spec-open"
+            />
+          ) : (
+            <div class="task-link task-link-row task-link-pending">
+              <TaskIdentity
                 taskType={taskType ?? undefined}
-                testId="cydo-task-spec-open"
+                taskTypes={taskTypes}
+                title={description ?? ""}
+                chevron={false}
               />
-            ) : (
-              <div class="task-link task-link-row task-link-pending">
-                <TaskIdentity
-                  taskType={taskType ?? undefined}
-                  taskTypes={taskTypes}
-                  title={description ?? ""}
-                  chevron={false}
-                />
-              </div>
-            )}
-            {prompt && <Markdown text={prompt} />}
-          </div>
-        );
-      })}
-    </div>
+            </div>
+          )}
+          {prompt && <Markdown text={prompt} />}
+          {Object.keys(fields).length > 0 && formatGenericInput(fields)}
+        </div>
+      );
+    }),
   );
 }
 
@@ -959,24 +1007,25 @@ function AskUserQuestionInput({
   input: Record<string, unknown>;
   result?: ToolResult;
 }) {
-  const questions = input.questions as AskQuestion[];
+  const { questions, ...remaining } = input;
   const answers = getAskAnswers(input, result);
 
-  return (
-    <div class="tool-input-formatted">
-      {questions.map((q, qi) => {
-        const answer = answers?.[q.question];
+  return formatGenericInput(
+    remaining,
+    (questions as AskQuestion[]).map(
+      ({ question, header, options, multiSelect, ...fields }, qi) => {
+        const answer = answers?.[question];
         return (
           <div key={qi} class="ask-question">
-            <div class="ask-question-header">{q.header}</div>
-            <div class="ask-question-text">{q.question}</div>
+            <div class="ask-question-header">{header}</div>
+            <div class="ask-question-text">{question}</div>
             <div class="ask-options">
-              {q.options.map((opt, oi) => {
+              {options.map(({ label, description, ...optionFields }, oi) => {
                 const isSelected =
                   answer != null &&
-                  ((q.multiSelect ?? false)
-                    ? answer.split(", ").some((a) => a === opt.label)
-                    : answer === opt.label);
+                  ((multiSelect ?? false)
+                    ? answer.split(", ").some((a) => a === label)
+                    : answer === label);
                 return (
                   <div
                     key={oi}
@@ -984,8 +1033,10 @@ function AskUserQuestionInput({
                       isSelected ? " ask-option-selected" : ""
                     }`}
                   >
-                    <div class="ask-option-label">{opt.label}</div>
-                    <Markdown text={opt.description} class="ask-option-desc" />
+                    <div class="ask-option-label">{label}</div>
+                    <Markdown text={description} class="ask-option-desc" />
+                    {Object.keys(optionFields).length > 0 &&
+                      formatGenericInput(optionFields)}
                   </div>
                 );
               })}
@@ -995,13 +1046,15 @@ function AskUserQuestionInput({
                 <span class="ask-answer-label">Answer:</span> {answer}
               </div>
             )}
-            {!answer && q.multiSelect && (
+            {multiSelect && (
               <div class="ask-multi-hint">Multiple selections allowed</div>
             )}
+            {multiSelect === false && formatGenericInput({ multiSelect })}
+            {Object.keys(fields).length > 0 && formatGenericInput(fields)}
           </div>
         );
-      })}
-    </div>
+      },
+    ),
   );
 }
 
@@ -1660,7 +1713,7 @@ function formatToolUseResult(
   );
 }
 
-function getHeaderSubtitle(
+export function getHeaderSubtitle(
   name: string,
   toolServer: string | undefined,
   driver: string | undefined,
@@ -1673,7 +1726,7 @@ function getHeaderSubtitle(
   ) {
     return <span class="tool-subtitle">{input.to}</span>;
   }
-  const viewPaths = getToolCallFilePaths(name, driver, input);
+  const viewPaths = getToolCallFilePaths(name, driver, toolServer, input);
   const filePath = typeof input.file_path === "string" ? input.file_path : null;
 
   if (toolIs(name, driver, toolServer, "claude/Edit") && filePath) {
@@ -1684,7 +1737,7 @@ function getHeaderSubtitle(
       </Fragment>
     );
   }
-  if (isFileWriteTool(name, driver) && filePath) {
+  if (isFileWriteTool(name, driver, toolServer) && filePath) {
     return <PathDisplay path={filePath} />;
   }
   if (toolIs(name, driver, toolServer, "codex/fileChange")) {
@@ -1745,7 +1798,7 @@ function getHeaderSubtitle(
     );
   }
   if (
-    ["Glob", "Grep", "glob", "grep"].includes(name) &&
+    isFileSearchTool(name, driver, toolServer) &&
     typeof input.pattern === "string"
   ) {
     const glob = typeof input.glob === "string" ? input.glob : null;
@@ -1828,6 +1881,19 @@ function getHeaderSubtitle(
         </Fragment>
       );
     }
+  }
+  if (toolIs(name, driver, toolServer, "cydo:UnsandboxedCommand")) {
+    return (
+      <Fragment>
+        {typeof input.description === "string" && (
+          <span class="tool-subtitle">{input.description}</span>
+        )}
+        {typeof input.cwd === "string" && <PathDisplay path={input.cwd} />}
+        {typeof input.timeout === "number" && (
+          <span class="tool-subtitle-tag">Timeout: {input.timeout} s</span>
+        )}
+      </Fragment>
+    );
   }
   if (
     isShellTool(name, driver, toolServer) &&
@@ -2001,7 +2067,7 @@ function getHeaderSubtitle(
   }
   if (toolIs(name, driver, toolServer, "claude/TaskStop")) {
     const taskId =
-      typeof input.task_id === "string"
+      typeof input.task_id === "string" && input.task_id
         ? input.task_id
         : typeof input.shell_id === "string"
           ? input.shell_id
@@ -2031,7 +2097,7 @@ function getHeaderSubtitle(
   return null;
 }
 
-function formatInput(
+export function formatInput(
   name: string,
   toolServer: string | undefined,
   driver: string | undefined,
@@ -2065,15 +2131,14 @@ function formatInput(
     return <EditInput input={input} result={result} />;
   }
   if (
-    isFileWriteTool(name, driver) &&
+    isFileWriteTool(name, driver, toolServer) &&
     "file_path" in input &&
     "content" in input
   ) {
     return <WriteInput input={input} />;
   }
   if (
-    (toolIs(name, driver, toolServer, "claude/TodoWrite") ||
-      "todos" in input) &&
+    toolIs(name, driver, toolServer, "claude/TodoWrite") &&
     Array.isArray(input.todos)
   ) {
     return formatTodoWriteInput(input);
@@ -2101,30 +2166,28 @@ function formatInput(
     toolIs(name, driver, toolServer, "claude/Task", "copilot/task") &&
     typeof input.prompt === "string"
   ) {
-    const {
-      prompt,
-      description,
-      subagent_type,
-      agent_type,
-      name: taskName,
-      mode,
-      ...remaining
-    } = input;
+    const { prompt, description, subagent_type, agent_type, ...remaining } =
+      input;
+    if (typeof description !== "string") {
+      if ("description" in input) remaining.description = description;
+      if ("subagent_type" in input) remaining.subagent_type = subagent_type;
+      if ("agent_type" in input) remaining.agent_type = agent_type;
+    } else if (typeof subagent_type === "string") {
+      if ("agent_type" in input) remaining.agent_type = agent_type;
+    } else if ("subagent_type" in input) {
+      remaining.subagent_type = subagent_type;
+    }
     return formatGenericInput(remaining, <Markdown text={prompt} />);
   }
   if (
     toolIs(name, driver, toolServer, "claude/Agent") &&
     typeof input.prompt === "string"
   ) {
-    const {
-      prompt,
-      description,
-      agent_type,
-      agentType: _at,
-      name: _name,
-      mode,
-      ...remaining
-    } = input;
+    const { prompt, agent_type, agentType, ...remaining } = input;
+    if (typeof agent_type === "string" && "agentType" in input)
+      remaining.agentType = agentType;
+    if (typeof agent_type !== "string" && "agent_type" in input)
+      remaining.agent_type = agent_type;
     return formatGenericInput(remaining, <Markdown text={prompt} />);
   }
   if (
@@ -2139,6 +2202,8 @@ function formatInput(
     typeof input.url === "string"
   ) {
     const { url, prompt, ...remaining } = input;
+    if ("prompt" in input && typeof prompt !== "string")
+      remaining.prompt = prompt;
     return formatGenericInput(
       remaining,
       typeof prompt === "string" ? <Markdown text={prompt} /> : undefined,
@@ -2148,13 +2213,36 @@ function formatInput(
     isShellTool(name, driver, toolServer) &&
     (typeof input.command === "string" || typeof input.cmd === "string")
   ) {
-    return <ShellCommandInput input={input} result={result} />;
+    const { description, timeout, run_in_background, cwd, ...remaining } =
+      input;
+    const bash = toolIs(name, driver, toolServer, "claude/Bash");
+    const unsandboxed = toolIs(
+      name,
+      driver,
+      toolServer,
+      "cydo:UnsandboxedCommand",
+    );
+    if ("description" in input && typeof description !== "string")
+      remaining.description = description;
+    if (
+      "timeout" in input &&
+      !((bash || unsandboxed) && typeof timeout === "number")
+    )
+      remaining.timeout = timeout;
+    if ("run_in_background" in input && !(bash && run_in_background === true))
+      remaining.run_in_background = run_in_background;
+    if ("cwd" in input && !(unsandboxed && typeof cwd === "string"))
+      remaining.cwd = cwd;
+    return <ShellCommandInput input={remaining} result={result} />;
   }
   if (
     toolIs(name, driver, toolServer, "claude/Read") &&
     typeof input.file_path === "string"
   ) {
     const { file_path, offset, limit, ...remaining } = input;
+    if ("offset" in input && typeof offset !== "number")
+      remaining.offset = offset;
+    if ("limit" in input && typeof limit !== "number") remaining.limit = limit;
     return formatGenericInput(remaining);
   }
   if (
@@ -2162,13 +2250,23 @@ function formatInput(
     typeof input.path === "string"
   ) {
     const { path, view_range, ...remaining } = input;
+    if (
+      "view_range" in input &&
+      !(
+        Array.isArray(view_range) &&
+        (view_range.length === 1 || view_range.length === 2)
+      )
+    )
+      remaining.view_range = view_range;
     return formatGenericInput(remaining);
   }
   if (
-    ["Glob", "Grep", "glob", "grep"].includes(name) &&
+    isFileSearchTool(name, driver, toolServer) &&
     typeof input.pattern === "string"
   ) {
-    const { pattern, glob, path, output_mode, ...remaining } = input;
+    const { pattern, glob, path, ...remaining } = input;
+    if ("glob" in input && typeof glob !== "string") remaining.glob = glob;
+    if ("path" in input && typeof path !== "string") remaining.path = path;
     return formatGenericInput(remaining);
   }
   // --- CyDo MCP tools ---
@@ -2176,10 +2274,8 @@ function formatInput(
     toolIs(name, driver, toolServer, "cydo:CreateTask") &&
     typeof input.prompt === "string"
   ) {
-    return formatGenericInput(
-      typeof input.project === "string" ? { project: input.project } : {},
-      <Markdown text={input.prompt} />,
-    );
+    const { prompt, ...remaining } = input;
+    return formatGenericInput(remaining, <Markdown text={prompt} />);
   }
   if (
     toolIs(
@@ -2199,15 +2295,14 @@ function formatInput(
     toolIs(name, driver, toolServer, "cydo:Task") &&
     Array.isArray(input.tasks)
   ) {
-    return (
-      <TaskSpecsInput
-        tasks={input.tasks as Array<Record<string, unknown>>}
-        spawnedTids={spawnedTids}
-      />
-    );
+    return <TaskSpecsInput input={input} spawnedTids={spawnedTids} />;
   }
   if (toolIs(name, driver, toolServer, "cydo:Handoff")) {
     const { continuation, prompt: handoffPrompt, ...remaining } = input;
+    if ("continuation" in input && typeof continuation !== "string")
+      remaining.continuation = continuation;
+    if ("prompt" in input && typeof handoffPrompt !== "string")
+      remaining.prompt = handoffPrompt;
     return formatGenericInput(
       remaining,
       typeof handoffPrompt === "string" ? (
@@ -2217,18 +2312,26 @@ function formatInput(
   }
   // --- Claude Code built-in tools ---
   if (toolIs(name, driver, toolServer, "claude/SendMessage")) {
-    const { type, recipient, summary, ...remaining } = input;
-    const content = typeof input.content === "string" ? input.content : null;
-    const filteredRemaining = Object.fromEntries(
-      Object.entries(remaining).filter(([k]) => k !== "content"),
-    );
+    const { type, recipient, content, ...remaining } = input;
+    if (!(typeof type === "string" && type) && "type" in input)
+      remaining.type = type;
+    if (
+      !(typeof type === "string" && type && typeof recipient === "string") &&
+      "recipient" in input
+    )
+      remaining.recipient = recipient;
+    if (typeof content !== "string" && "content" in input)
+      remaining.content = content;
     return formatGenericInput(
-      filteredRemaining,
-      content ? <Markdown text={content} /> : undefined,
+      remaining,
+      typeof content === "string" ? <Markdown text={content} /> : undefined,
     );
   }
   if (toolIs(name, driver, toolServer, "claude/Skill")) {
     const { skill, args: skillArgs, ...remaining } = input;
+    if ("skill" in input && typeof skill !== "string") remaining.skill = skill;
+    if ("args" in input && typeof skillArgs !== "string")
+      remaining.args = skillArgs;
     return formatGenericInput(
       remaining,
       typeof skillArgs === "string" ? (
@@ -2247,11 +2350,22 @@ function formatInput(
   }
   if (toolIs(name, driver, toolServer, "claude/TaskOutput")) {
     const { task_id, block, timeout, ...remaining } = input;
+    if (typeof task_id !== "string" || !task_id)
+      return formatGenericInput(input);
+    if (block !== false && "block" in input) remaining.block = block;
+    if (typeof timeout !== "number" && "timeout" in input)
+      remaining.timeout = timeout;
     return formatGenericInput(remaining);
   }
   if (toolIs(name, driver, toolServer, "claude/TaskStop")) {
-    const { task_id, ...remaining } = input;
-    return formatGenericInput(remaining);
+    if (typeof input.task_id === "string" && input.task_id) {
+      const { task_id, ...remaining } = input;
+      return formatGenericInput(remaining);
+    }
+    if (typeof input.shell_id === "string" && input.shell_id) {
+      const { shell_id, ...remaining } = input;
+      return formatGenericInput(remaining);
+    }
   }
   return formatGenericInput(input);
 }
@@ -2691,6 +2805,42 @@ export function callTargetTid(
   }
 }
 
+export function ToolCallLabel({
+  name,
+  toolServer,
+}: {
+  name: string;
+  toolServer?: string;
+}) {
+  return (
+    <>
+      {toolServer === "cydo" && (
+        <svg
+          class="cydo-tool-logo"
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke-width="2"
+          stroke-linecap="round"
+        >
+          <path
+            style={{ stroke: "var(--success)" }}
+            d="M5.5 12L10.5 4L13 8l-2.5 4"
+          />
+          <path style={{ stroke: "var(--processing)" }} d="M5.5 4L3 8l2.5 4" />
+        </svg>
+      )}
+      {toolServer !== undefined && toolServer !== "cydo" && (
+        <span class="tool-server" title={`MCP server ${toolServer}`}>
+          {toolServer}
+        </span>
+      )}
+      <span class="tool-name">{name}</span>
+    </>
+  );
+}
+
 export const ToolCall = memo(
   function ToolCall({
     name,
@@ -2757,10 +2907,11 @@ export const ToolCall = memo(
       getHeaderSubtitle(name, toolServer, driver, input, result)
     );
     const viewPaths = onViewFile
-      ? getToolCallFilePaths(name, driver, input)
+      ? getToolCallFilePaths(name, driver, toolServer, input)
       : [];
 
     const filePath =
+      toolIs(name, driver, toolServer, "claude/Read") &&
       typeof input.file_path === "string"
         ? input.file_path
         : toolIs(name, driver, toolServer, "copilot/view") &&
@@ -3076,32 +3227,7 @@ export const ToolCall = memo(
               </svg>
             )}
           </span>
-          {toolServer === "cydo" && (
-            <svg
-              class="cydo-tool-logo"
-              width="13"
-              height="13"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke-width="2"
-              stroke-linecap="round"
-            >
-              <path
-                style={{ stroke: "var(--success)" }}
-                d="M5.5 12L10.5 4L13 8l-2.5 4"
-              />
-              <path
-                style={{ stroke: "var(--processing)" }}
-                d="M5.5 4L3 8l2.5 4"
-              />
-            </svg>
-          )}
-          {toolServer !== undefined && toolServer !== "cydo" && (
-            <span class="tool-server" title={`MCP server ${toolServer}`}>
-              {toolServer}
-            </span>
-          )}
-          <span class="tool-name">{name}</span>
+          <ToolCallLabel name={name} toolServer={toolServer} />
           {subtitle}
           {targetTid !== undefined && (
             <TaskLink
@@ -3119,7 +3245,7 @@ export const ToolCall = memo(
           )}
           {(toolIs(name, driver, toolServer, "claude/Edit") ||
             toolIs(name, driver, toolServer, "codex/apply_patch") ||
-            isFileWriteTool(name, driver)) &&
+            isFileWriteTool(name, driver, toolServer)) &&
             viewPaths.length > 0 &&
             onViewFile && (
               <ViewFileButton path={viewPaths[0]!} onViewFile={onViewFile} />
@@ -3140,7 +3266,7 @@ export const ToolCall = memo(
           )}
         </div>
         {inputOpen &&
-          name !== "fileChange" &&
+          !toolIs(name, driver, toolServer, "codex/fileChange") &&
           viewPaths.length > 1 &&
           onViewFile && (
             <div class="tool-input-formatted">

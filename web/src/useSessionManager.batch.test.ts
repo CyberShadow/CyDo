@@ -3,7 +3,17 @@ import renderToString from "preact-render-to-string";
 import { SessionView } from "./components/SessionView";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
+import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import type { Connection } from "./connection";
 import {
   reduceAgentAck,
@@ -15,6 +25,10 @@ import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
 import { useTaskManager, type TaskManager } from "./useSessionManager";
 import { WriteBatch } from "./writeBatch";
+
+beforeAll(() => {
+  configureTreeSitterAssets(installedTreeSitterBytes);
+});
 
 const tid = 42;
 const path = "/source/project";
@@ -561,6 +575,7 @@ describe("task event batches", () => {
         tid,
         tool_use_id: permissionToolId,
         tool_name: "Bash",
+        name: "Bash",
         input: { command: "echo test" },
       });
     });

@@ -1533,6 +1533,8 @@ button.task-bar-title {
 
 .tool-path-wrap .btn-copy.copied,
 .tool-header:hover .tool-path-wrap .btn-copy,
+.permission-prompt-form .tool-path-wrap:hover .btn-copy,
+.permission-prompt-form .tool-path-wrap:focus-within .btn-copy,
 .filechange-meta:hover .tool-path-wrap .btn-copy,
 .filechange-meta:focus-within .tool-path-wrap .btn-copy,
 .local-file-expansion-caption:hover .tool-path-wrap .btn-copy,
@@ -5298,8 +5300,19 @@ a.task-link:hover .task-link-title {
   font-variant-numeric: tabular-nums;
 }
 .permission-prompt-tool {
-  font-family: var(--font-mono);
-  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.permission-prompt-tool-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.permission-prompt-tool-details .tool-subtitle {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .permission-prompt-reason {
   margin-top: 4px;
@@ -5307,13 +5320,6 @@ a.task-link:hover .task-link-title {
 }
 .permission-prompt-input {
   margin: 8px 0 12px;
-  padding: 8px;
-  background: var(--tool-bg);
-  border: 1px solid var(--border);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
   max-height: 30vh;
   overflow-y: auto;
 }

@@ -664,7 +664,7 @@ class App
 			clearPermissionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					PermissionPromptMessage("permission_prompt", tid,
-						"", "", JSONFragment("{}"))).representation));
+						"", "", "", null, null, JSONFragment("{}"))).representation));
 			},
 			broadcastTaskCreated: (TaskCreatedMessage message) {
 				clientHub.broadcast(toJson(message));

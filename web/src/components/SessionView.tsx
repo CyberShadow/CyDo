@@ -506,7 +506,10 @@ function SessionViewInner({
               <div
                 class="session-loading-bar"
                 style={{
-                  width: `${Math.min(100, ((task.historyReceived ?? 0) / task.historyTotal) * 100)}%`,
+                  width: `${Math.min(
+                    100,
+                    ((task.historyReceived ?? 0) / task.historyTotal) * 100,
+                  )}%`,
                 }}
               />
             </div>
@@ -584,6 +587,8 @@ function SessionViewInner({
           key={permission.toolUseId}
           insertTextRef={insertTextRef}
           toolName={permission.toolName}
+          tool_server={permission.tool_server}
+          driver={task.driver}
           input={permission.input}
           reason={permission.reason}
           expiresAt={permission.expiresAt}

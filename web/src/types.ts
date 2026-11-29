@@ -313,6 +313,7 @@ export type UndoPending =
 export interface PermissionPromptState {
   toolUseId: string;
   toolName: string;
+  tool_server?: string;
   input: Record<string, unknown>;
   /** Why the agent's own safety checks flag the call, if they do. */
   reason?: string;
