@@ -40,7 +40,8 @@ string threadItemEventType(string type)
 	{
 		case "reasoning":
 			return "thinking";
-		case "commandExecution", "fileChange", "mcpToolCall", "webSearch":
+		case "commandExecution", "fileChange", "mcpToolCall", "webSearch",
+			"collabAgentToolCall", "subAgentActivity":
 			return "tool_use";
 		default:
 			return "text";
@@ -97,6 +98,12 @@ ItemStartedEvent itemStartedEvent(ThreadItem item)
 			if (item.query)
 				ev.input = JSONFragment(`{"query":` ~ toJson(item.query) ~ `}`);
 			break;
+		case "collabAgentToolCall":
+			ev.name = item.tool;
+			break;
+		case "subAgentActivity":
+			ev.name = item.type;
+			break;
 		default:
 			break;
 	}
@@ -110,6 +117,32 @@ ItemStartedEvent itemStartedEvent(ThreadItem item)
 	// Forward Codex extras (fields this driver does not declare) to extras.
 	ev.extras = extrasToFragment(item.extras);
 	return ev;
+}
+
+unittest
+{
+	auto spawn = jsonParse!ThreadItem(`{
+		"type":"collabAgentToolCall","id":"call_mock_00001","tool":"spawnAgent","status":"completed",
+		"senderThreadId":"01a226c8-d971-7153-a970-15754f74eb07",
+		"receiverThreadIds":["01a226c8-db15-79d1-8435-e3edb1a1e409"],
+		"prompt":"SPIKE_CHILD","model":"codex-mini-latest","reasoningEffort":"medium",
+		"agentsStates":{"01a226c8-db15-79d1-8435-e3edb1a1e409":{"status":"pendingInit","message":null}},
+		"startedAtMs":1795947027221,"completedAtMs":1795947027236
+	}`);
+	assert(spawn.extras.length == 0);
+	assert(spawn.agentsStates[spawn.receiverThreadIds[0]].status == "pendingInit");
+	auto started = itemStartedEvent(spawn);
+	assert(started.item_type == "tool_use" && started.name == "spawnAgent");
+
+	auto activity = jsonParse!ThreadItem(`{
+		"type":"subAgentActivity","model":"codex-mini-latest","reasoningEffort":null,
+		"id":"call_mock_00001","kind":"started",
+		"agentThreadId":"01a226c8-da70-7d90-a736-cd64dddadb1d",
+		"agentPath":"/root/spike_child","startedAtMs":1795947027065,"completedAtMs":1795947027065
+	}`);
+	assert(activity.extras.length == 0);
+	started = itemStartedEvent(activity);
+	assert(started.item_type == "tool_use" && started.name == "subAgentActivity");
 }
 
 /// The text of a completed reasoning item: its raw content when Codex has it,

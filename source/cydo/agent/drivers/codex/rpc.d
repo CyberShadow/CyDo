@@ -224,6 +224,13 @@ struct TurnInterruptParams
 
 // ---- Incoming notification params (Codex → CyDo) ----
 
+@JSONPartial
+struct CollabAgentState
+{
+	string status;
+	@JSONOptional string message;
+}
+
 /// One item of a Codex thread. item/started, item/completed and the
 /// thread/items/list pages all carry this object.
 @JSONPartial
@@ -267,6 +274,16 @@ struct ThreadItem
 	@JSONOptional Nullable!bool readOnlyHint;
 	@JSONOptional SO pluginId;             // also commandExecution
 	@JSONOptional SO appContext;
+	// collabAgentToolCall and subAgentActivity:
+	@JSONOptional string prompt;
+	@JSONOptional string model;
+	@JSONOptional string reasoningEffort;
+	@JSONOptional string senderThreadId;
+	@JSONOptional string[] receiverThreadIds;
+	@JSONOptional CollabAgentState[string] agentsStates;
+	@JSONOptional string kind;
+	@JSONOptional string agentThreadId;
+	@JSONOptional string agentPath;
 	// webSearch:
 	@JSONOptional SO query;
 	@JSONOptional SO action;
