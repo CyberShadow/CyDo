@@ -246,9 +246,14 @@ static:
 	{
 		import core.stdc.stdlib : exit;
 		import std.stdio : stdout;
-		import cydo.workflow.show : readShowableFile;
+		import cydo.workflow.show : readShowableEntry;
 
-		try stdout.rawWrite(readShowableFile(path));
+		try
+		{
+			auto entry = readShowableEntry(path);
+			stdout.writeln(entry.kind);
+			stdout.rawWrite(entry.payload);
+		}
 		catch (Exception e)
 		{
 			stderr.writeln(e.msg);

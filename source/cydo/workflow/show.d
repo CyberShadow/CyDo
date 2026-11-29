@@ -1,7 +1,7 @@
 module cydo.workflow.show;
 
 import core.sys.posix.fcntl : open, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY;
-import core.sys.posix.sys.stat : fstat, S_ISREG, stat_t;
+import core.sys.posix.sys.stat : fstat, S_ISDIR, S_ISREG, stat_t;
 import core.sys.posix.unistd : close, read;
 import std.algorithm : min;
 import std.exception : assumeUnique, enforce, errnoEnforce;
@@ -11,20 +11,161 @@ import std.string : toStringz;
 import std.uni : toLower;
 import std.utf : validate, UTFException;
 
+import ae.utils.json : jsonParse, toJson;
 import ae.utils.promise : Promise;
+import cydo.protocol : DirectoryEntry, DirectoryEntryKind, DirectoryListing;
 import cydo.runtime.launch.sandbox : cydoBinaryPath;
 import cydo.workflow.sessions.task_runner : SandboxedCommandResult;
 
 enum size_t showMaxBytes = 16 * 1024 * 1024;
 
-immutable(ubyte)[] readShowableFile(string path)
+enum ShownEntryKind { file, directory }
+
+struct ShownEntry
+{
+	ShownEntryKind kind;
+	immutable(ubyte)[] payload;
+}
+
+ShownEntry readShowableEntry(string path)
 {
 	enforce(isAbsolute(path), path ~ ": expected an absolute path");
 	auto fd = open(path.toStringz, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 	errnoEnforce(fd >= 0, path);
 	scope (exit) close(fd);
 
-	return readShowableDescriptor(fd, path);
+	stat_t info;
+	errnoEnforce(fstat(fd, &info) == 0, path);
+	if (S_ISDIR(info.st_mode))
+		return ShownEntry(ShownEntryKind.directory, cast(immutable(ubyte)[]) toJson(listDirectory(fd)));
+	return ShownEntry(ShownEntryKind.file, readShowableFile(fd, path, info));
+}
+
+private extern (C) nothrow @nogc
+{
+	import core.sys.posix.dirent : DIR;
+	import core.sys.posix.sys.types : ssize_t;
+
+	DIR* fdopendir(int fd);
+	int fstatat(int fd, const(char)* path, stat_t* info, int flags);
+	ssize_t readlinkat(int fd, const(char)* path, char* buffer, size_t size);
+}
+
+private DirectoryListing listDirectory(int fd)
+{
+	import core.stdc.errno : errno, EACCES, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR;
+	import core.sys.posix.dirent : closedir, readdir, DT_DIR, DT_LNK, DT_REG, DT_UNKNOWN;
+	import core.sys.posix.fcntl : AT_SYMLINK_NOFOLLOW;
+	import core.sys.posix.sys.stat : S_ISLNK;
+	import core.sys.posix.unistd : dup;
+	import std.algorithm : among, sort;
+	import std.encoding : sanitize;
+	import std.exception : ErrnoException;
+	import std.string : fromStringz;
+
+	auto dupFd = dup(fd);
+	errnoEnforce(dupFd >= 0, "dup");
+	auto dir = fdopendir(dupFd);
+	if (dir is null)
+	{
+		auto failure = new ErrnoException("fdopendir");
+		close(dupFd);
+		throw failure;
+	}
+	scope (exit) closedir(dir);
+
+	alias Kind = DirectoryEntryKind;
+	Kind modeKind(stat_t info)
+	{
+		if (S_ISDIR(info.st_mode))
+			return Kind.directory;
+		if (S_ISREG(info.st_mode))
+			return Kind.file;
+		return Kind.other;
+	}
+
+	struct Candidate
+	{
+		string name;
+		Kind kind;
+		bool symlink;
+	}
+
+	Candidate[] candidates;
+	while (true)
+	{
+		errno = 0;
+		auto entry = readdir(dir);
+		if (entry is null)
+		{
+			errnoEnforce(errno == 0, "readdir");
+			break;
+		}
+
+		auto rawName = entry.d_name.ptr;
+		auto name = rawName.fromStringz;
+		if (name.among(".", ".."))
+			continue;
+
+		Kind kind = Kind.other;
+		bool symlink = entry.d_type == DT_LNK;
+		stat_t info;
+		switch (entry.d_type)
+		{
+		case DT_DIR: kind = Kind.directory; break;
+		case DT_REG: kind = Kind.file; break;
+		case DT_UNKNOWN:
+			errnoEnforce(fstatat(fd, rawName, &info, AT_SYMLINK_NOFOLLOW) == 0, "fstatat");
+			kind = modeKind(info);
+			symlink = S_ISLNK(info.st_mode);
+			break;
+		default: break;
+		}
+		if (symlink)
+		{
+			if (fstatat(fd, rawName, &info, 0) == 0)
+				kind = modeKind(info);
+			else
+			{
+				errnoEnforce(errno.among(EACCES, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR), "fstatat");
+				kind = Kind.broken_symlink;
+			}
+		}
+		candidates ~= Candidate(name.idup, kind, symlink);
+	}
+
+	candidates.sort!((a, b) {
+		bool aDir = a.kind == Kind.directory;
+		bool bDir = b.kind == Kind.directory;
+		return aDir == bDir ? a.name < b.name : aDir;
+	});
+	enum maxEntries = 500;
+	DirectoryListing listing;
+	listing.total = candidates.length;
+	listing.entries = new DirectoryEntry[min(maxEntries, candidates.length)];
+	char[] targetBuffer = new char[256];
+	foreach (i, candidate; candidates[0 .. listing.entries.length])
+	{
+		auto name = sanitize(candidate.name);
+		string target;
+		if (candidate.symlink)
+		{
+			auto rawName = candidate.name.toStringz;
+			while (true)
+			{
+				auto count = readlinkat(fd, rawName, targetBuffer.ptr, targetBuffer.length);
+				errnoEnforce(count >= 0, "readlinkat");
+				if (count < targetBuffer.length)
+				{
+					target = sanitize(targetBuffer[0 .. count].idup);
+					break;
+				}
+				targetBuffer.length *= 2;
+			}
+		}
+		listing.entries[i] = DirectoryEntry(name, candidate.kind, target, name != candidate.name);
+	}
+	return listing;
 }
 
 version (linux)
@@ -57,14 +198,14 @@ version (linux)
 		auto fd = cast(int) syscall(sysOpenat2, rootFd, relative.toStringz, &how, how.sizeof);
 		errnoEnforce(fd >= 0, "Cannot open " ~ relative ~ " beneath " ~ root);
 		scope (exit) close(fd);
-		return readShowableDescriptor(fd, relative);
+		stat_t info;
+		errnoEnforce(fstat(fd, &info) == 0, relative);
+		return readShowableFile(fd, relative, info);
 	}
 }
 
-private immutable(ubyte)[] readShowableDescriptor(int fd, string path)
+private immutable(ubyte)[] readShowableFile(int fd, string path, ref const stat_t info)
 {
-	stat_t info;
-	errnoEnforce(fstat(fd, &info) == 0, path);
 	enforce(S_ISREG(info.st_mode), path ~ " is not a regular file");
 	enforce(info.st_size <= showMaxBytes,
 		format("%s is %s bytes; at most %s bytes can be shown", path, info.st_size, showMaxBytes));
@@ -93,7 +234,8 @@ struct ShownFile
 Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, string[]) run,
 	int tid, string path)
 {
-	import std.algorithm : canFind;
+	import std.algorithm : canFind, countUntil;
+	import std.conv : to;
 	import std.string : strip;
 
 	enforce(isAbsolute(path), "The file path must be absolute");
@@ -101,7 +243,18 @@ Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, str
 	return run(tid, [cydoBinaryPath, "read-shown-file", "--", path])
 		.then((SandboxedCommandResult result) {
 			enforce(result.status == 0, result.stderr.strip);
-			return classifyShownFile(path, result.stdout);
+			auto headerEnd = result.stdout.countUntil(cast(ubyte) '\n');
+			enforce(headerEnd >= 0, "Missing shown entry kind header");
+			auto kind = (cast(string) result.stdout[0 .. headerEnd]).to!ShownEntryKind;
+			auto payload = result.stdout[headerEnd + 1 .. $];
+			final switch (kind)
+			{
+			case ShownEntryKind.file:
+				return classifyShownFile(path, payload);
+			case ShownEntryKind.directory:
+				auto listing = jsonParse!DirectoryListing(cast(string) payload);
+				return ShownFile("application/json", cast(immutable(ubyte)[]) toJson(listing));
+			}
 		});
 }
 
@@ -172,27 +325,156 @@ unittest
 	scope (exit) rmdirRecurse(temp);
 	auto path = buildPath(temp, "file");
 	write(path, "contents");
-	assert(readShowableFile(path) == cast(immutable(ubyte)[]) "contents");
-	assertThrown(readShowableFile("relative"));
+	auto file = readShowableEntry(path);
+	assert(file.kind == ShownEntryKind.file);
+	assert(file.payload == cast(immutable(ubyte)[]) "contents");
+	assertThrown(readShowableEntry("relative"));
 
 	auto missing = buildPath(temp, "missing");
-	assert(collectException(readShowableFile(missing)).msg.canFind(missing));
-	assert(collectException(readShowableFile(temp)).msg.canFind("not a regular file"));
+	assert(collectException(readShowableEntry(missing)).msg.canFind(missing));
 	auto fifo = buildPath(temp, "fifo");
 	errnoEnforce(mkfifo(fifo.toStringz, 0x180) == 0, fifo);
-	assert(collectException(readShowableFile(fifo)).msg.canFind("not a regular file"));
-	assert(collectException(readShowableFile("/dev/null")).msg.canFind("not a regular file"));
+	assert(collectException(readShowableEntry(fifo)).msg.canFind("not a regular file"));
+	assert(collectException(readShowableEntry("/dev/null")).msg.canFind("not a regular file"));
 
 	errnoEnforce(truncate(path.toStringz, showMaxBytes + 1) == 0, path);
-	assert(collectException(readShowableFile(path)).msg.canFind("16777217 bytes"));
+	assert(collectException(readShowableEntry(path)).msg.canFind("16777217 bytes"));
+}
+
+unittest // Directory listings sort directories first and preserve entry kinds.
+{
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import std.file : mkdir, rmdirRecurse, symlink, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto temp = buildPath(tempDir(), "cydo-list-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	mkdir(buildPath(temp, "b"));
+	mkdir(buildPath(temp, "A"));
+	foreach (name; ["z.txt", "a.txt", ".hidden"])
+		write(buildPath(temp, name), "");
+	symlink("A", buildPath(temp, "link"));
+	symlink("missing", buildPath(temp, "broken"));
+	auto fifo = buildPath(temp, "fifo");
+	errnoEnforce(mkfifo(fifo.toStringz, S_IRUSR | S_IWUSR) == 0, fifo);
+
+	alias Kind = DirectoryEntryKind;
+	auto entry = readShowableEntry(temp);
+	assert(entry.kind == ShownEntryKind.directory);
+	auto listing = jsonParse!DirectoryListing(cast(string) entry.payload);
+	assert(listing.total == 8);
+	assert(listing.entries == [
+		DirectoryEntry("A", Kind.directory),
+		DirectoryEntry("b", Kind.directory),
+		DirectoryEntry("link", Kind.directory, "A"),
+		DirectoryEntry(".hidden", Kind.file),
+		DirectoryEntry("a.txt", Kind.file),
+		DirectoryEntry("broken", Kind.broken_symlink, "missing"),
+		DirectoryEntry("fifo", Kind.other),
+		DirectoryEntry("z.txt", Kind.file),
+	]);
+}
+
+unittest // A symlink with an overlong target component is listed as broken.
+{
+	import std.array : replicate;
+	import std.file : mkdir, rmdirRecurse, symlink, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto temp = buildPath(tempDir(), "cydo-list-long-target-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	auto target = "x".replicate(900);
+	symlink(target, buildPath(temp, "link"));
+
+	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
+	assert(listing.total == 1);
+	assert(listing.entries == [DirectoryEntry("link", DirectoryEntryKind.broken_symlink, target)]);
+}
+
+unittest // A symlink into a directory without search permission is listed as broken.
+{
+	import core.sys.posix.sys.stat : chmod, S_IRWXU;
+	import core.sys.posix.unistd : geteuid;
+	import std.file : mkdir, rmdirRecurse, symlink, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	// Root bypasses the permission check that would return EACCES.
+	if (geteuid() == 0)
+		return;
+
+	auto temp = buildPath(tempDir(), "cydo-list-locked-target-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	auto locked = buildPath(temp, "locked");
+	mkdir(locked);
+	write(buildPath(locked, "child"), "");
+	enum target = "locked/child";
+	symlink(target, buildPath(temp, "link"));
+	errnoEnforce(chmod(locked.toStringz, 0) == 0, locked);
+	scope (exit) errnoEnforce(chmod(locked.toStringz, S_IRWXU) == 0, locked);
+
+	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
+	assert(listing.total == 2);
+	assert(listing.entries == [
+		DirectoryEntry("locked", DirectoryEntryKind.directory),
+		DirectoryEntry("link", DirectoryEntryKind.broken_symlink, target),
+	]);
+}
+
+unittest // A truncated listing reports the number of entries before truncation.
+{
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto temp = buildPath(tempDir(), "cydo-list-limit-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	foreach_reverse (i; 0 .. 501)
+		write(buildPath(temp, format!"file-%03d"(i)), "");
+
+	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
+	assert(listing.total == 501);
+	assert(listing.entries.length == 500);
+	assert(listing.entries[0].name == "file-000");
+	assert(listing.entries[$ - 1].name == "file-499");
+}
+
+unittest // Invalid filename bytes survive the JSON round trip as a lossy display name.
+{
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto temp = buildPath(tempDir(), "cydo-list-lossy-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	write(buildPath(temp, "bad-\xFF.txt"), "");
+
+	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
+	assert(listing.total == 1);
+	assert(listing.entries == [
+		DirectoryEntry("bad-\uFFFD.txt", DirectoryEntryKind.file, null, true),
+	]);
 }
 
 unittest
 {
 	import std.exception : assertThrown;
 
-	assert(classifyShownFile("image.PNG", [0xFF]).mediaType == "image/png");
-	assert(classifyShownFile("image.jpeg", [0xFF]).mediaType == "image/jpeg");
+	foreach (suffix, mediaType; [
+		"PNG": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+		"gif": "image/gif", "webp": "image/webp",
+	])
+		assert(classifyShownFile("image." ~ suffix, [0xFF]).mediaType == mediaType, suffix);
+
+	assert(classifyShownFile("data.json", cast(immutable(ubyte)[]) "{}").mediaType
+		== "text/plain; charset=utf-8");
 	assert(classifyShownFile("text.md", cast(immutable(ubyte)[]) "# Héading")
 		.mediaType == "text/plain; charset=utf-8");
 	assertThrown(classifyShownFile("text.txt", [0xFF]));

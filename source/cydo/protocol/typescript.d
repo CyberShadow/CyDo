@@ -6,7 +6,7 @@ import std.conv : to;
 import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
 import std.typecons : Nullable;
-import std.traits : EnumMembers, Fields, FieldNameTuple, isArray, ForeachType;
+import std.traits : Fields, FieldNameTuple, isArray, ForeachType;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
 import cydo.protocol;
 
@@ -20,7 +20,7 @@ template tsTypeName(T)
 		enum tsTypeName = "string";
 	else static if (is(T == bool))
 		enum tsTypeName = "boolean";
-	else static if (is(T == int) || is(T == double) || is(T == float) || is(T == long))
+	else static if (is(T == int) || is(T == double) || is(T == float) || is(T == long) || is(T == size_t))
 		enum tsTypeName = "number";
 	else static if (is(T == JSONFragment))
 		enum tsTypeName = "unknown";
@@ -245,7 +245,7 @@ string generateStruct(S)() pure
 string generateEnum(E)() pure
 {
 	string out_ = "export type " ~ E.stringof ~ " = ";
-	static foreach (i, member; EnumMembers!E)
+	static foreach (i, member; __traits(allMembers, E))
 	{
 		static if (i > 0)
 			out_ ~= " | ";
@@ -265,10 +265,10 @@ string generateAll() pure
 	static foreach (S; DepStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort))
+	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind))
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerUi,
-		HeicConversionStatus, ServerStatusMessage))
+		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing))
 		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";
@@ -296,6 +296,9 @@ string generateAll() pure
 enum protocolTypeScript = generateAll();
 static assert(protocolTypeScript.indexOf(`export type TaskDiagnosticSeverity = "info" | "warning" | "error";`) >= 0);
 static assert(protocolTypeScript.indexOf("severity: TaskDiagnosticSeverity;") >= 0);
+
+private enum CodegenTestEnum : string { added = "A", deleted = "D" }
+static assert(generateEnum!CodegenTestEnum() == "export type CodegenTestEnum = \"added\" | \"deleted\";\n");
 
 string fnv1a64Hex(string input) pure
 {

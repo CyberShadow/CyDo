@@ -276,6 +276,28 @@ struct HeicConversionStatus
 	@JSONOptional string reason;
 }
 
+enum DirectoryEntryKind
+{
+	directory,
+	file,
+	other,
+	broken_symlink,
+}
+
+struct DirectoryEntry
+{
+	string name;
+	DirectoryEntryKind kind;
+	@JSONOptional string symlink_target;
+	@JSONOptional bool name_lossy;
+}
+
+struct DirectoryListing
+{
+	DirectoryEntry[] entries;
+	size_t total;
+}
+
 struct ServerStatusMessage
 {
 	string type = "server_status";

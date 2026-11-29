@@ -80,6 +80,8 @@ export type SidebarOrder = "oldest_first" | "newest_first";
 
 export type SidebarSort = "creation" | "activity";
 
+export type DirectoryEntryKind = "directory" | "file" | "other" | "broken_symlink";
+
 export interface ServerUsageUi {
   coloring: UsageColoring;
   remaining: boolean;
@@ -109,6 +111,18 @@ export interface ServerStatusMessage {
   ui: ServerUi;
   heic_conversion: HeicConversionStatus;
   custom_css?: string;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  kind: DirectoryEntryKind;
+  symlink_target?: string;
+  name_lossy?: boolean;
+}
+
+export interface DirectoryListing {
+  entries: DirectoryEntry[];
+  total: number;
 }
 
 export interface RequestHistory {
@@ -502,4 +516,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "7af3a17b2ab62318";
+export const PROTOCOL_FINGERPRINT = "03c11d1c786c85ac";

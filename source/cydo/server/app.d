@@ -13146,6 +13146,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 {
 	import std.path : isAbsolute;
 	import std.uuid : randomUUID;
+	import cydo.protocol : DirectoryEntry, DirectoryEntryKind, DirectoryListing;
 
 	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
 	assert(isAbsolute(cli) && exists(cli),
@@ -13159,6 +13160,9 @@ unittest // Live-file lookup reads through the task's existing launch.
 	auto binary = buildPath(tmp, "binary.bin");
 	auto markdown = buildPath(tmp, "a note.md");
 	auto png = buildPath(tmp, "image.png");
+	auto directory = buildPath(tmp, "docs");
+	mkdirRecurse(directory);
+	write(buildPath(directory, "readme.md"), "hello");
 	enum markdownText = "# Héading\n";
 	immutable(ubyte)[] pngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 	write(binary, [cast(ubyte) 0xFF]);
@@ -13218,6 +13222,29 @@ unittest // Live-file lookup reads through the task's existing launch.
 	assert(pngResult.status == LiveFileLookupStatus.ok, pngResult.reason);
 	assert(pngResult.mediaType == "image/png");
 	assert(pngResult.bytes == pngBytes);
+
+	auto directoryResult = lookup(directory);
+	assert(directoryResult.status == LiveFileLookupStatus.ok, directoryResult.reason);
+	assert(directoryResult.mediaType == "application/json");
+	auto listing = jsonParse!DirectoryListing(cast(string) directoryResult.bytes);
+	assert(listing.total == 1);
+	assert(listing.entries == [DirectoryEntry("readme.md", DirectoryEntryKind.file)]);
+
+	void injectSandboxOutput(string output)
+	{
+		task.launch.sandboxPrefix = ["/bin/sh", "-c", `printf '%s' "$1"`, "cydo", output];
+	}
+	injectSandboxOutput("file\ncontrol");
+	auto controlResult = lookup(markdown);
+	assert(controlResult.status == LiveFileLookupStatus.ok, controlResult.reason);
+	assert(controlResult.bytes == cast(immutable(ubyte)[]) "control");
+
+	foreach (output; ["unknown\n{}", "directory\n{\"entries\":[],\"total\":\"invalid\"}"])
+	{
+		injectSandboxOutput(output);
+		auto invalidResult = lookup(directory);
+		assert(invalidResult.status == LiveFileLookupStatus.unavailable, output);
+	}
 }
 
 unittest // An archived task refuses live-file reads before building a launch or loading history.
