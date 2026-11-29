@@ -178,6 +178,8 @@ class CopilotAgent : Agent
 	override @property AgentDriver driver() { return AgentDriver.copilot; }
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
+		if (kind == TaskResourceKind.copilot_subagent)
+			return TaskCapabilities(manage: true);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
 		caps.edit_raw_event = true; // Raw event editing is available for file-backed history.

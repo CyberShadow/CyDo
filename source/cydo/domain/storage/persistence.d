@@ -706,6 +706,11 @@ struct Persistence
 	{
 		import std.typecons : Nullable, nullable;
 
+		import std.exception : enforce;
+
+		foreach (int childTid; db.stmt!"SELECT tid FROM tasks WHERE parent_tid = ? AND resource_kind != '' LIMIT 1"
+			.iterate(tid))
+			enforce(false, "Task has virtual children");
 		db.stmt!"DELETE FROM task_deps WHERE parent_tid = ? OR child_tid = ?".exec(tid, tid);
 		db.stmt!"DELETE FROM questions WHERE asker_tid = ? OR answerer_tid = ?".exec(tid, tid);
 		Nullable!DeletedTaskDraft deleted;

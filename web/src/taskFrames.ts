@@ -184,6 +184,7 @@ export function taskStateFromEntry(
       firstSubmissionAccepted: entry.first_submission_accepted ?? false,
       endRequested: entry.end_requested ?? false,
       capabilities: entry.capabilities,
+      resourceKind: entry.resource_kind || undefined,
       usageProfile,
       effectiveCwd: entry.effective_cwd || undefined,
       usageModel,
@@ -206,6 +207,7 @@ export function taskStateFromEntry(
     existing.historyLoaded;
   return {
     ...existing,
+    resourceKind: entry.resource_kind || undefined,
     capabilities: entry.capabilities,
     alive: entry.alive,
     resumable: entry.resumable,

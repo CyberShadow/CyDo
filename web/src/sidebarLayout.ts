@@ -84,14 +84,18 @@ export function buildTree(
   }
 
   function toNodes(list: SidebarTask[]): TreeNode[] {
-    return list.map((t) => {
+    return list.flatMap((t) => {
       const children = childMap.get(t.tid) || [];
-      return {
+      const node = {
         id: String(t.tid),
         task: t,
         children: toNodes(children),
         knownChildCount: children.length,
       };
+      // A virtual row's archive bit does not apply to its descendants.
+      if (t.archived && t.resourceKind)
+        return [{ ...node, children: [] }, ...node.children];
+      return [node];
     });
   }
 
@@ -99,6 +103,7 @@ export function buildTree(
   // Sort real siblings before grouping so archived descendants count
   // toward their ancestors and the synthetic groups keep their positions.
   if (config?.sort === "activity") sortByActivity(tree);
+  else sortByCreation(tree);
   tree = insertArchiveNodes(tree);
 
   // Handle archived roots
@@ -137,6 +142,11 @@ export function buildTree(
   // end so current tasks stay closest to New Task.
   if (config?.order === "newest_first") reverseLevels(tree);
   return tree;
+}
+
+function sortByCreation(nodes: TreeNode[]): void {
+  nodes.sort((a, b) => a.task.tid - b.task.tid);
+  for (const node of nodes) sortByCreation(node.children);
 }
 
 function sortByActivity(nodes: TreeNode[]): number {

@@ -105,7 +105,7 @@ import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, G
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText, translatedEventAs;
@@ -383,6 +383,7 @@ class App
 	private bool[int] pendingHistoryOperations;
 	private bool[int] liveModelWrites;
 	private TaskData[int] tasks;
+	private int[TaskResource][int] resourceTasks;
 	private Persistence persistence;
 	private TaskLifecycle taskLifecycle;
 	private CydoConfig config;
@@ -620,7 +621,7 @@ class App
 				return resolveNativeHistoryContext(config, configured, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
 			},
 			loadSessionMetaCache: () => persistence.loadSessionMetaCache(),
-			withMutationTransaction: &withDiscoveryMutationTransaction,
+			withMutationTransaction: &withTaskMutationTransaction,
 			reconcileImportableTasks: &reconcileImportableTasks,
 			broadcastWorkspaces: &broadcastDiscoveryWorkspaces,
 			workspacesDiscovered: &broadcastTaskTypeLists,
@@ -1368,6 +1369,11 @@ class App
 			td.taskType = row.taskType;
 			td.agentName = row.agentName;
 			td.parentTid = row.parentTid;
+			if (row.resourceKind.length)
+			{
+				import std.conv : to;
+				td.resource = TaskResource(row.resourceKind.to!TaskResourceKind, row.resourceId);
+			}
 			td.relationType = row.relationType;
 			td.creatorTid = row.creatorTid;
 			td.worktreeTid = row.worktreeTid;
@@ -1385,7 +1391,7 @@ class App
 			if (row.yielded)
 				td.turns.yield();
 			td.needsAttention = row.needsAttention;
-			td.titleGenDone = row.title.length > 0;
+			td.titleGenDone = td.resource.isVirtual || row.title.length > 0;
 			configureHistoryDriver(td);
 			auto rowTid = row.tid;
 			tasks[rowTid] = move(td);
@@ -1403,7 +1409,9 @@ class App
 			{
 				auto td2 = &tasks[rowTid];
 				Watermark wm;
-				if (td2.agentSessionId.length > 0)
+				if (td2.resource.isVirtual)
+					wm = Watermark.unreadable();
+				else if (td2.agentSessionId.length > 0)
 				{
 					auto resolution = resolveTaskHistory(rowTid);
 					if (resolution.kind == TaskHistoryResolutionKind.access)
@@ -1414,6 +1422,7 @@ class App
 				td2.history.reset(wm);
 			}
 		}
+		indexLoadedResources();
 	}
 
 	private void recoverLastActive()
@@ -2071,7 +2080,7 @@ class App
 			return reject("Unknown task type: ");
 		if (destination == td.taskType)
 			return finishTaskWrite(ws, json);
-		if (taskAlive(tid))
+		if (taskRunning(*td))
 			return reject("End the task to change type");
 		if (!td.firstSubmissionAccepted)
 			return reject("Choose an entry point to change a draft's type");
@@ -2142,18 +2151,28 @@ class App
 		task.entryPoint = entryPoint;
 		task.agentName = agentName;
 		task.overrides = overrides;
+		int[] updates = [task.tid];
 		if (agentChanged)
 		{
-			configureHistoryDriver(*task);
-			scheduleHistoryOperations(task.tid);
+			if (auto resources = task.tid in resourceTasks)
+				foreach (resourceTid; *resources)
+				{
+					tasks[resourceTid].agentName = agentName;
+					updates ~= resourceTid;
+				}
+			foreach (tid; updates)
+			{
+				configureHistoryDriver(tasks[tid]);
+				scheduleHistoryOperations(tid);
+			}
 		}
-		broadcastTaskUpdate(task.tid);
+		broadcastTaskUpdates(updates);
 	}
 
 	private bool isUnstartedDraft(TaskData* task)
 	{
-		return task !is null && !task.firstSubmissionAccepted && task.status == TaskStatus.pending
-			&& !task.agentBound && !taskAlive(task.tid);
+		return task !is null && !task.resource.isVirtual && !task.firstSubmissionAccepted
+			&& task.status == TaskStatus.pending && !task.agentBound && !taskRunning(*task);
 	}
 
 	private struct DraftSelectionResult
@@ -2659,7 +2678,7 @@ class App
 				return finishTaskWrite(ws, json);
 			if (td.firstSubmissionAccepted)
 				return finishTaskWrite(ws, json, "The entry point is fixed once the task has started; change its type instead");
-			if (taskAlive(tid))
+			if (taskRunning(*td))
 				return finishTaskWrite(ws, json, "End the task to change entry point");
 		}
 		auto result = applyDraftSelection(td, Nullable!string(json.entry_point), null, Nullable!TaskOverrides.init);
@@ -2678,7 +2697,7 @@ class App
 		if (pool && td.agentBound)
 			return finishTaskWrite(ws, json,
 				"Pick a concrete agent; this task's history lives in one profile.", "agent");
-		if (td.agentName != json.agent_name && taskAlive(tid))
+		if (td.agentName != json.agent_name && taskRunning(*td))
 			return finishTaskWrite(ws, json, "End the task to change agent");
 		if (!isSelectableAgentName(config, json.agent_name))
 			return finishTaskWrite(ws, json, "Unknown agent: " ~ json.agent_name, "agent");
@@ -4415,6 +4434,8 @@ class App
 
 	private void deleteWorkflowTask(int tid)
 	{
+		enforce(tid !in resourceTasks, "Task has virtual children");
+		clientHub.unsubscribeAll(tid);
 		workflowTools.onTaskTerminal(tid, true);
 		auto deleted = persistence.deleteTask(tid);
 		if (!deleted.isNull)
@@ -4901,7 +4922,7 @@ class App
 		if (td is null)
 			return false;
 		task = ArchiveTaskSnapshot(td.tid, td.parentTid, td.archived, td.archiving,
-			taskAlive(tid), td.workspace, td.projectPath);
+			taskRunning(*td), td.workspace, td.projectPath, td.resource.isVirtual, td.worktreeTid);
 		return true;
 	}
 
@@ -4910,7 +4931,7 @@ class App
 		ArchiveTaskSnapshot[int] snapshot;
 		foreach (tid, ref td; tasks)
 			snapshot[tid] = ArchiveTaskSnapshot(td.tid, td.parentTid, td.archived,
-				td.archiving, taskAlive(tid), td.workspace, td.projectPath);
+				td.archiving, taskRunning(td), td.workspace, td.projectPath, td.resource.isVirtual, td.worktreeTid);
 		return snapshot;
 	}
 
@@ -5033,12 +5054,12 @@ class App
 		return contexts;
 	}
 
-	private void withDiscoveryMutationTransaction(scope void delegate() work)
+	private void withTaskMutationTransaction(scope void delegate() work)
 	{
 		persistence.db.db.exec("BEGIN TRANSACTION;");
-		scope(success) persistence.db.db.exec("COMMIT TRANSACTION;");
-		scope(failure) persistence.db.db.exec("ROLLBACK TRANSACTION;");
+		scope (failure) persistence.db.db.exec("ROLLBACK TRANSACTION;");
 		work();
+		persistence.db.db.exec("COMMIT TRANSACTION;");
 	}
 
 
@@ -5253,6 +5274,184 @@ class App
 			makeProcessQueueSF(tid),
 			ProcessState.Dead,
 		);
+	}
+
+	private TaskData* lookupTask(int tid)
+	{
+		return tid in tasks;
+	}
+
+	private void indexLoadedResources()
+	{
+		foreach (tid, ref task; tasks)
+		{
+			if (!task.resource.isVirtual)
+				continue;
+			enforce(task.agentSessionId.length == 0 && task.worktreeTid == 0,
+				"Virtual task must not own a session or use a worktree");
+			enforce(task.status == TaskStatus.completed || task.status == TaskStatus.failed,
+				"Virtual task requires a terminal persisted status");
+			enforce(task.resource.id.length != 0, "Virtual task requires a native resource id");
+			auto owner = ownerTid(task, &lookupTask);
+			auto resources = &resourceTasks.require(owner);
+			enforce(task.resource !in *resources, "Duplicate virtual task resource");
+			(*resources)[task.resource] = tid;
+			task.agentName = tasks[owner].agentName;
+		}
+	}
+
+	private int[] allocateResourceTasks(int owner, ResourceDiscovery[] batch)
+	{
+		import std.datetime : Clock;
+		import std.traits : EnumMembers;
+		import std.algorithm : canFind;
+
+		auto ownerTask = enforce(owner in tasks, "Resource owner does not exist");
+		enforce(!ownerTask.resource.isVirtual && ownerTask.status != TaskStatus.importable,
+			"Resource owner must be a durable whole-session task");
+		enforce(taskSessionRunner.nativeSessionIdForOwnership(*ownerTask).length > 0,
+			"Resource owner must have a native session ID");
+		ResourceDiscovery[TaskResource] discoveries;
+		foreach (ref discovery; batch)
+		{
+			enforce(discovery.resource.isVirtual && discovery.resource.id.length != 0
+				&& [EnumMembers!TaskResourceKind].canFind(discovery.resource.kind),
+				"Discovery requires a kind and durable native id");
+			enforce(discovery.title.length > 0, "Resource discovery requires a title");
+			enforce(discovery.resource !in discoveries, "Duplicate resource discovery in batch");
+			discoveries[discovery.resource] = discovery;
+		}
+
+		auto indexedResources = owner in resourceTasks;
+		int* indexed(TaskResource resource)
+		{
+			return indexedResources is null ? null : resource in *indexedResources;
+		}
+
+		bool[TaskResource] visiting;
+		bool[TaskResource] validated;
+		TaskResource[] ordered;
+		void validate(TaskResource resource)
+		{
+			if (resource in validated)
+				return;
+			enforce(resource !in visiting, "Cycle in resource discoveries");
+			visiting[resource] = true;
+			auto discovery = discoveries[resource];
+			int parent = owner;
+			if (discovery.parentId !is null)
+			{
+				auto parentResource = TaskResource(resource.kind, discovery.parentId);
+				if (auto parentTid = indexed(parentResource))
+					parent = *parentTid;
+				else
+				{
+					enforce(parentResource in discoveries, "Missing parent resource discovery");
+					validate(parentResource);
+					parent = 0;
+				}
+			}
+			if (auto resourceTid = indexed(resource))
+				enforce(parent != 0 && tasks[*resourceTid].parentTid == parent, "Virtual task parent changed");
+			visiting.remove(resource);
+			validated[resource] = true;
+			ordered ~= resource;
+		}
+		foreach (ref discovery; batch)
+			validate(discovery.resource);
+		if (!ordered.length)
+			return null;
+
+		struct AppliedResource
+		{
+			int tid;
+			int parent;
+			TaskStatus status;
+			string relation;
+			bool created;
+		}
+
+		AppliedResource[TaskResource] applied;
+		withTaskMutationTransaction({
+			foreach (resource; ordered)
+			{
+				auto discovery = discoveries[resource];
+				int parent = owner;
+				if (discovery.parentId !is null)
+				{
+					auto parentResource = TaskResource(resource.kind, discovery.parentId);
+					if (auto parentTid = indexed(parentResource))
+						parent = *parentTid;
+					else
+						parent = applied[parentResource].tid;
+				}
+				auto status = discovery.runState == ResourceRunState.failed
+					? TaskStatus.failed : TaskStatus.completed;
+				if (auto resourceTid = indexed(resource))
+				{
+					auto existingStatus = tasks[*resourceTid].status;
+					if (discovery.runState != ResourceRunState.finished
+						&& discovery.runState != ResourceRunState.failed)
+						status = existingStatus;
+					if (existingStatus != status)
+						persistence.setStatus(*resourceTid, status);
+					applied[resource] = AppliedResource(*resourceTid, parent, status);
+				}
+				else
+				{
+					auto relation = resource.kind == TaskResourceKind.claude_pre_undo
+						? "undo-backup" : "native-subagent";
+					auto tid = persistence.allocateResourceTask(owner, parent, resource.kind, resource.id,
+						relation, discovery.title, status);
+					applied[resource] = AppliedResource(tid, parent, status, relation, true);
+				}
+			}
+		});
+
+		auto resources = &resourceTasks.require(owner);
+		int[] updates;
+		foreach (resource; ordered)
+		{
+			auto discovery = discoveries[resource];
+			auto row = applied[resource];
+			auto tid = row.tid;
+			if (row.created)
+			{
+				auto task = TaskData(tid, ownerTask.workspace, ownerTask.projectPath);
+				task.agentName = ownerTask.agentName;
+				task.parentTid = row.parent;
+				task.resource = resource;
+				task.relationType = row.relation;
+				task.title = discovery.title;
+				task.titleGenDone = true;
+				task.createdAt = task.lastActive = Clock.currStdTime;
+				task.history.reset(Watermark.unreadable());
+				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid), ProcessState.Dead);
+				tasks[tid] = move(task);
+				(*resources)[resource] = tid;
+			}
+
+			auto task = &tasks[tid];
+			task.status = row.status;
+			task.resourceRunState = discovery.runState;
+			task.resourceDirectInput = discovery.directInput;
+			task.resourceMissing = discovery.runState == ResourceRunState.missing;
+
+			updates ~= tid;
+		}
+
+		int[] tids;
+		foreach (ref discovery; batch)
+			tids ~= (*resources)[discovery.resource];
+		broadcastTaskUpdates(updates);
+		return tids;
+	}
+
+	private void recordResourceFeedActivity(int tid)
+	{
+		assert(tasks[tid].resource.isVirtual);
+		touchAndPersistLastActive(tid);
+		broadcastTaskUpdate(tid);
 	}
 
 	private TaskHistoryResolution resolveTaskHistory(int tid)
@@ -6946,6 +7145,11 @@ class App
 		return a is null ? "" : to!string(a.driver);
 	}
 
+	private bool taskRunning(ref const TaskData td)
+	{
+		return td.isRunning(taskAlive(td.tid));
+	}
+
 	/// The count `countTaskListChildren` yields for one task, without
 	/// indexing every task.
 	private size_t countTaskListChildrenOf(int parentTid)
@@ -7046,6 +7250,17 @@ class App
 		{
 			auto td = &tasks[tid];
 			publishAvailabilityChange(*td, taskLaunchAvailability(*td, false, &owners));
+		}
+	}
+
+	private void broadcastTaskUpdates(scope const(int)[] tids)
+	{
+		auto childCounts = tids.length > 1 ? countTaskListChildren(captureTaskListScopes()) : null;
+		foreach (tid; tids)
+		{
+			auto task = tid in tasks;
+			assert(task !is null, "Task update requested for missing task");
+			sendTaskUpdate(*task, taskLaunchAvailability(*task), null, childCounts);
 		}
 	}
 
@@ -12392,9 +12607,10 @@ unittest
 				parentTid: task.parentTid,
 				archived: task.archived,
 				archiving: task.archiving,
-				alive: false,
+				running: false,
 				workspace: task.workspace,
 				projectPath: task.projectPath,
+				worktreeTid: task.worktreeTid,
 			);
 			return true;
 		},
@@ -12406,9 +12622,10 @@ unittest
 					parentTid: task.parentTid,
 					archived: task.archived,
 					archiving: task.archiving,
-					alive: false,
+					running: false,
 					workspace: task.workspace,
 					projectPath: task.projectPath,
+					worktreeTid: task.worktreeTid,
 				);
 			return snapshots;
 		},
@@ -20931,7 +21148,7 @@ unittest
 	runner.resolveTaskHistoryOverride = (int) => TaskHistoryResolution.access(access);
 	app.taskSessionRunner = runner;
 	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
-		getTask: (int tid) => tid in app.tasks,
+		getTask: &app.lookupTask,
 		admitTaskAction: &app.admitTaskAction,
 		historyOwner: (int) => HistoryOwner.none,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
@@ -21184,7 +21401,7 @@ version (unittest) private final class CodexOfferFixture
 	void reconcile(ulong generation, ImportableTaskSpec[] specs)
 	{
 		ImportableReconciliationCommit publish;
-		app.withDiscoveryMutationTransaction(() {
+		app.withTaskMutationTransaction(() {
 			publish = app.reconcileImportableTasks(generation, specs);
 		});
 		assert(publish !is null);
@@ -21676,7 +21893,7 @@ unittest
 	auto stale = fixture.specFor(1);
 	stale.title = "Stale title";
 
-	app.withDiscoveryMutationTransaction(() {
+	app.withTaskMutationTransaction(() {
 		assert(app.reconcileImportableTasks(1, [stale]) is null);
 	});
 
@@ -21842,7 +22059,7 @@ unittest
 	assert(fixture.driverReads == 1 && socket.sent.length == 0);
 
 	ImportableReconciliationCommit publish;
-	app.withDiscoveryMutationTransaction(() {
+	app.withTaskMutationTransaction(() {
 		publish = app.reconcileImportableTasks(2, []);
 	});
 	publish();
@@ -21903,7 +22120,7 @@ unittest
 	auto logger = new DraftTestLogger;
 	stdThreadLocalLog = logger;
 
-	assertThrown!AbortReconciliation(app.withDiscoveryMutationTransaction(() {
+	assertThrown!AbortReconciliation(app.withTaskMutationTransaction(() {
 		auto publish = app.reconcileImportableTasks(2, [spec, added]);
 		assert(publish !is null);
 		auto staged = app.persistence.loadTasks();
@@ -21939,7 +22156,7 @@ unittest
 	auto app = fixture.app;
 
 	ImportableReconciliationCommit publish;
-	app.withDiscoveryMutationTransaction(() {
+	app.withTaskMutationTransaction(() {
 		publish = app.reconcileImportableTasks(2, []);
 	});
 	assert(logger.writes.length == 1, "Draft deletion must be audited during publication");
@@ -24456,6 +24673,495 @@ unittest { testUnexpectedFirstPromptFailure(false); }
 
 @("Unexpected first prompt preparation failure leaves a saved draft retryable")
 unittest { testUnexpectedFirstPromptFailure(true); }
+
+
+version (unittest) private App makeResourceTestApp(string configDir)
+{
+	auto app = new App(configDir);
+	app.config.workspaces = [WorkspaceConfig("local", "/repo")];
+	auto definitions = repositoryTestPath("defs");
+	app.taskTypeCatalog = new TaskTypeCatalog(configDir, definitions,
+		buildPath(definitions, "task-types.yaml"), (string name) => [name]);
+	app.persistence = Persistence(":memory:", Durability.fast);
+	app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		getTask: &app.lookupTask,
+		workspaces: () => app.config.workspaces,
+		taskDirTemplate: () => app.taskDirTemplate,
+	));
+	app.initializeDraftImageService();
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		snapshotTaskIds: () => app.tasks.keys,
+		taskAgent: &app.taskAgent,
+	));
+	return app;
+}
+
+version (unittest) private int createResourceTestOwner(App app, string workspace = "local", string project = "")
+{
+	auto tid = app.createTask(workspace, project, "claude");
+	enum sessionId = "test-owner-session";
+	app.persistence.setAgentSessionId(tid, sessionId);
+	app.tasks[tid].agentSessionId = sessionId;
+	return tid;
+}
+
+@("A Claude pre-undo task refuses draft image and prompt draft mutations")
+unittest
+{
+	import ae.net.http.common : HttpStatusCode;
+	import cydo.web.transport : DraftImageUploadResult;
+	import cydo.protocol : DraftImage;
+	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+
+	auto scratch = TestDir("a");
+	auto app = makeResourceTestApp(scratch.path);
+	auto claude = new ClaudeCodeAgent;
+	auto owner = createResourceTestOwner(app);
+	auto tid = app.allocateResourceTasks(owner, [
+		ResourceDiscovery(TaskResource(TaskResourceKind.claude_pre_undo, "cut"), title: "Pre-undo"),
+	])[0];
+	AgentConfig claudeConfig;
+	claudeConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
+	app.config.agents["claude"] = claudeConfig;
+	app.agentsByName["claude"] = claude;
+	auto runner = new GatedSubmissionRunner(app, new YieldGateTestSession);
+	runner.binding.agent = claude;
+	app.taskSessionRunner = runner;
+	auto task = &app.tasks[tid];
+	auto caps = app.currentTaskCapabilities(*task);
+	assert(caps.manage && caps.fork && !caps.draft && !caps.respond);
+
+	enum existing = "00000000-0000-4000-8000-000000000201";
+	enum uploaded = "00000000-0000-4000-8000-000000000202";
+	enum png = cast(immutable(ubyte)[]) "\x89PNG\r\n\x1a\n";
+	app.persistence.addDraftImage(tid, existing, "existing.png", "image/png", png);
+	task.draftImages = [DraftImage(existing, "existing.png", "image/png")];
+
+	auto socket = new SubmissionCaptureWebSocket;
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(socket);
+	auto remove = WsMessage(type: "remove_draft_images", tid: tid, ids: [existing],
+		correlation_id: "remove-image");
+	app.handleWsMessage(socket, toJson(remove));
+	assert(socket.sent.length == 1);
+	assertTaskWriteResult(socket.sent[0], remove, "This task does not support remove_draft_images");
+
+	foreach (command; ["set_ask_user_draft", "set_permission_draft"])
+	{
+		app.handleWsMessage(socket, toJson(WsMessage(type: command, tid: tid)));
+		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == "This task does not support " ~ command);
+	}
+	assert(socket.sent.length == 3);
+
+	bool replied;
+	app.uploadDraftImage(tid, uploaded, "new.png", "image/png", png, (DraftImageUploadResult result) {
+		assert(result.status == HttpStatusCode.Forbidden);
+		replied = true;
+	});
+	assert(replied && socket.sent.length == 3);
+	assert(task.draftImages == [DraftImage(existing, "existing.png", "image/png")]);
+	assert(!app.persistence.loadDraftImage(tid, existing).isNull);
+	assert(app.persistence.loadDraftImage(tid, uploaded).isNull);
+
+	app.config.agents.remove("claude");
+	assert(!app.currentTaskCapabilities(*task).fork);
+	app.config.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["other"], PoolStrategy.round_robin));
+	assert(!app.currentTaskCapabilities(*task).fork);
+}
+
+@("Resource allocation resolves a parent listed after its child")
+unittest
+{
+	import std.algorithm : find;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app, "local", "/repo");
+	auto child = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+		"parent", "Child");
+	auto parent = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "parent"),
+		title: "Parent");
+	auto tids = app.allocateResourceTasks(owner, [child, parent]);
+	assert(tids.length == 2 && tids[0] != tids[1]);
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 3);
+	auto childRow = rows.find!(row => row.tid == tids[0])[0];
+	auto parentRow = rows.find!(row => row.tid == tids[1])[0];
+	assert(childRow.resourceId == "child" && childRow.parentTid == parentRow.tid);
+	assert(parentRow.resourceId == "parent" && parentRow.parentTid == owner);
+	assert(app.tasks[tids[0]].parentTid == tids[1] && app.tasks[tids[1]].parentTid == owner);
+}
+
+@("Resource allocation rejects a parent absent from storage and the batch")
+unittest
+{
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto child = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+		"missing", "Child");
+	auto error = collectException(app.allocateResourceTasks(owner, [child]));
+	assert(error !is null && error.msg == "Missing parent resource discovery");
+	assert(app.persistence.loadTasks().length == 1);
+}
+
+@("Invalid discovery batches leave rows, indexes and snapshots intact")
+unittest
+{
+	import std.algorithm : canFind, find;
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	ResourceDiscovery discovery(string id, string title = null, string parent = null,
+		ResourceRunState state = ResourceRunState.unknown)
+	{
+		return ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id), parent, title, state);
+	}
+	auto existing = app.allocateResourceTasks(owner, [discovery("parent", "Parent"), discovery("existing", "Existing")])[1];
+	auto before = socket.sent.length;
+	auto index = app.resourceTasks[owner].dup;
+	auto valid = discovery("valid", "Valid");
+	auto bad = discovery("bad", "Bad", "absent");
+	auto moved = discovery("existing", "Existing", "parent", ResourceRunState.failed);
+	auto updated = discovery("existing", "Existing", null, ResourceRunState.failed);
+	auto untitled = discovery("untitled");
+	void reject(ResourceDiscovery[] batch, string message)
+	{
+		auto error = collectException(app.allocateResourceTasks(owner, batch));
+		assert(error !is null && error.msg.canFind(message));
+		auto rows = app.persistence.loadTasks();
+		assert(rows.length == 3 && rows.find!(row => row.tid == existing)[0].status == "completed");
+		assert(app.tasks.length == 3 && app.tasks[existing].status == TaskStatus.completed);
+		assert(app.resourceTasks[owner] == index && socket.sent.length == before);
+	}
+	reject([valid, bad], "Missing parent resource discovery");
+	reject([bad, valid], "Missing parent resource discovery");
+	reject([moved, valid], "Virtual task parent changed");
+	reject([updated, valid, untitled], "Resource discovery requires a title");
+	reject([untitled, valid, updated], "Resource discovery requires a title");
+
+	app.persistence.db.db.exec("CREATE TRIGGER reject_resource BEFORE INSERT ON tasks "
+		~ "WHEN NEW.resource_id = 'blocked' BEGIN SELECT RAISE(ABORT, 'blocked resource'); END;");
+	reject([updated, valid, discovery("blocked", "Blocked")], "blocked resource");
+	assert(app.allocateResourceTasks(owner, [updated, valid]).length == 2);
+}
+
+@("Resource reallocation rejects a changed parent")
+unittest
+{
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto parent = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "parent"),
+		title: "Parent");
+	auto child = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+		title: "Child");
+	auto tids = app.allocateResourceTasks(owner, [parent, child]);
+	child.parentId = parent.resource.id;
+	auto error = collectException(app.allocateResourceTasks(owner, [child]));
+	assert(error !is null && error.msg == "Virtual task parent changed");
+	assert(app.tasks[tids[1]].parentTid == owner);
+	assert(app.persistence.loadTasks().length == 3);
+}
+
+version (unittest) private TaskData loadedResource(int tid, int parent, string id)
+{
+	auto task = TaskData(tid, "local", "/repo");
+	task.parentTid = parent;
+	task.resource = TaskResource(TaskResourceKind.claude_subagent, id);
+	task.status = TaskStatus.completed;
+	return task;
+}
+
+@("Deleting a pending owner with persisted virtual children preserves its subtree")
+unittest
+{
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: &app.lookupTask,
+		shuttingDown: () => false,
+	));
+	auto owner = app.createTask("local", "/repo");
+	auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"), title: "Child");
+	auto error = collectException(app.allocateResourceTasks(owner, [discovery]));
+	assert(error !is null && error.msg == "Resource owner must have a native session ID");
+	assert(app.persistence.loadTasks().length == 1);
+
+	// Simulate rows persisted before the allocator required a native session.
+	foreach (kind; [TaskResourceKind.claude_subagent, TaskResourceKind.claude_pre_undo])
+	{
+		auto tid = app.persistence.allocateResourceTask(owner, owner, kind, "child",
+			"native-subagent", "Child", "completed");
+		auto task = loadedResource(tid, owner, "child");
+		task.resource.kind = kind;
+		app.tasks[tid] = move(task);
+	}
+	app.indexLoadedResources();
+
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	auto frames = socket.sent.length;
+	error = collectException(app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: owner)));
+	assert(error !is null && error.msg == "Task has virtual children");
+	assert(socket.sent.length == frames && app.tasks.length == 3 && owner in app.tasks);
+	error = collectException(app.persistence.deleteTask(owner));
+	assert(error !is null && error.msg == "Task has virtual children");
+	assert(app.persistence.loadTasks().length == 3);
+	app.resourceTasks = null;
+	app.indexLoadedResources();
+	assert(app.resourceTasks[owner].length == 2);
+}
+
+@("Loaded virtual resources require a valid chain to a whole-session owner")
+unittest
+{
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.tasks[1] = TaskData(1, "local", "/repo");
+	app.tasks[2] = loadedResource(2, 0, "child");
+	auto error = collectException(app.indexLoadedResources());
+	assert(error !is null && error.msg == "Virtual task requires a parent");
+
+	app.tasks[2].parentTid = 3;
+	error = collectException(app.indexLoadedResources());
+	assert(error !is null && error.msg == "Virtual task parent does not exist");
+
+	app.tasks[3] = loadedResource(3, 2, "parent");
+	error = collectException(app.indexLoadedResources());
+	assert(error !is null && error.msg == "Cycle in virtual task parent chain");
+
+	app.tasks[3].parentTid = 1;
+	app.indexLoadedResources();
+}
+
+@("Loaded resource identities must be unique across branches of an owner")
+unittest
+{
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.tasks[1] = TaskData(1, "local", "/repo");
+	app.tasks[2] = loadedResource(2, 1, "parent");
+	app.tasks[3] = loadedResource(3, 1, "repeated");
+	app.tasks[4] = loadedResource(4, 2, "repeated");
+	auto error = collectException(app.indexLoadedResources());
+	assert(error !is null && error.msg == "Duplicate virtual task resource");
+}
+
+@("Loaded virtual resources cannot own sessions or use worktrees")
+unittest
+{
+	import std.exception : collectException;
+
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.tasks[1] = TaskData(1, "local", "/repo");
+	app.tasks[2] = loadedResource(2, 1, "child");
+
+	app.tasks[2].agentSessionId = "native-session";
+	auto error = collectException(app.indexLoadedResources());
+	assert(error !is null && error.msg == "Virtual task must not own a session or use a worktree");
+
+	app.tasks[2].agentSessionId = "";
+	app.tasks[2].worktreeTid = 1;
+	error = collectException(app.indexLoadedResources());
+	assert(error !is null && error.msg == "Virtual task must not own a session or use a worktree");
+}
+
+@("Running virtual resources appear active without becoming restart candidates")
+unittest
+{
+	import std.algorithm : find;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+		title: "Child", runState: ResourceRunState.running);
+	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto task = &app.tasks[tid];
+	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, null, "", false, 0, TaskCapabilities.init);
+	assert(entry.status == "active" && entry.isProcessing);
+	assert(!entry.alive && !entry.resumable);
+	assert(entry.resource_kind == discovery.resource.kind && entry.resource_id == discovery.resource.id);
+	auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
+	assert(row.status == "completed" && task.status == TaskStatus.completed);
+	assert(row.agentSessionId.length == 0 && row.worktreeTid == 0);
+
+	app.taskSessionRunner.resumeInFlightTasks();
+	assert(!task.processQueue.alivePending);
+	drainNextTicks();
+	assert(app.taskSessionRunner.sessionForTask(tid) is null);
+}
+
+@("A running virtual resource blocks archiving itself and its inactive owner")
+unittest
+{
+	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
+	import std.typecons : Tuple, tuple;
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	Tuple!(int, string)[] errors;
+	Tuple!(int, bool)[] writes;
+	ArchiveExecutionPlan[] plans;
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
+		snapshotTasks: &app.snapshotArchiveTasks,
+		tryTaskDir: (int tid, string workspace, string projectPath) => "",
+		updateTaskState: &app.updateArchiveTaskState,
+		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
+		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		sendError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		markArchiveQueued: &app.markArchiveQueued,
+		pendingBatchParent: (int) => 0,
+	), new TreeTurns, (ArchiveExecutionPlan plan) {
+		plans ~= plan;
+		return resolve(plan.goal);
+	});
+
+	foreach (kind; [TaskResourceKind.claude_subagent, TaskResourceKind.codex_thread])
+	{
+		auto owner = createResourceTestOwner(app);
+		auto discovery = ResourceDiscovery(TaskResource(kind, "child"),
+			title: "Child", runState: ResourceRunState.running);
+		auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+		auto error = format!"Cannot archive: task %d is still running"(tid);
+		assert(!app.taskAlive(owner));
+
+		errors = null;
+		foreach (target; [tid, owner])
+		{
+			app.archiveManager.handleSetArchived(null, target, true);
+			drainNextTicks();
+			assert(!app.tasks[target].archived && !app.tasks[target].archiving);
+		}
+		assert(errors == [tuple(tid, error), tuple(owner, error)]);
+		assert(writes.length == 0);
+		assert(plans.length == 0);
+	}
+}
+
+@("Archiving a virtual resource changes only its archive bit")
+unittest
+{
+	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
+	import std.algorithm : find;
+	import std.typecons : Tuple, tuple;
+
+	auto archiveScratch = TestDir("a");
+	auto root = archiveScratch.path;
+	mkdirRecurse(worktreePathForTaskDir(root));
+
+	auto configScratch = TestDir("a");
+	auto app = makeResourceTestApp(configScratch.path);
+	ArchiveExecutionPlan[] plans;
+	Tuple!(int, string)[] errors;
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
+		snapshotTasks: &app.snapshotArchiveTasks,
+		tryTaskDir: (int id, string workspace, string projectPath) => root,
+		updateTaskState: &app.updateArchiveTaskState,
+		persistArchived: &app.persistence.setArchived,
+		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		sendError: (WebSocketAdapter, int tid, string message) { errors ~= tuple(tid, message); },
+		markArchiveQueued: &app.markArchiveQueued,
+		pendingBatchParent: (int) => 0,
+	), new TreeTurns, (ArchiveExecutionPlan plan) {
+		plans ~= plan;
+		return resolve(plan.goal);
+	});
+
+	auto owner = createResourceTestOwner(app, "local", "/repo");
+	auto session = new GatedSubmissionSession;
+	class ArchiveTestRunner : TaskSessionRunner
+	{
+		SessionBinding binding;
+		this()
+		{
+			super(withTestAdmissionDefaults(TaskSessionRunnerHost(getTask: &app.lookupTask,
+				taskAgent: &app.taskAgent)));
+			binding = SessionBinding(session, new ClaudeCodeAgent);
+		}
+		override const(SessionBinding)* sessionBinding(int tid)
+		{
+			return tid == owner ? &binding : null;
+		}
+	}
+	app.taskSessionRunner = new ArchiveTestRunner;
+	enum sessionId = "running-owner";
+	app.tasks[owner].agentSessionId = sessionId;
+	app.persistence.setAgentSessionId(owner, sessionId);
+	app.tasks[owner].worktreeTid = owner;
+	app.persistence.setWorktreeTid(owner, owner);
+	auto processQueue = new TaskProcessQueue(
+		delegate Promise!ProcessState(ProcessState) { assert(0, "Resource archive changed the owner's process goal"); },
+		ProcessState.Alive);
+	app.tasks[owner].processQueue = processQueue;
+	app.archiveManager.handleSetArchived(null, owner, true);
+	drainNextTicks();
+	assert(errors == [tuple(owner, format!"Cannot archive: task %d is still running"(owner))]);
+	errors = null;
+	assert(!app.tasks[owner].archived && !app.tasks[owner].archiving);
+	assert(plans.length == 0);
+	auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+		title: "Child", runState: ResourceRunState.missing);
+	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto task = &app.tasks[tid];
+	assert(task.agentSessionId.length == 0 && task.worktreeTid == 0);
+
+	foreach (ownerArchived; [false, true])
+	{
+		app.tasks[owner].archived = ownerArchived;
+		app.persistence.setArchived(owner, ownerArchived);
+		foreach (archived; [true, false])
+		{
+			app.archiveManager.handleSetArchived(null, tid, archived);
+			drainNextTicks();
+			assert(task.archived == archived && !task.archiving);
+			assert(app.tasks[owner].archived == ownerArchived && !app.tasks[owner].archiving);
+			auto rows = app.persistence.loadTasks();
+			auto row = rows.find!(row => row.tid == tid)[0];
+			assert(row.archived == archived && row.agentSessionId.length == 0 && row.worktreeTid == 0);
+			auto ownerRow = rows.find!(row => row.tid == owner)[0];
+			assert(ownerRow.archived == ownerArchived && ownerRow.agentSessionId == sessionId);
+			assert(ownerRow.worktreeTid == owner && app.tasks[owner].worktreeTid == owner);
+			assert(exists(worktreePathForTaskDir(root)));
+			assert(app.tasks[owner].agentSessionId == sessionId);
+			assert(app.tasks[owner].processQueue is processQueue && !processQueue.deadPending && !processQueue.alivePending);
+			assert(app.taskSessionRunner.sessionForTask(tid) is null);
+			assert(app.taskSessionRunner.sessionForTask(owner) is session && session.alive);
+		}
+	}
+
+	assert(errors.length == 0);
+	assert(plans.length == 4);
+	foreach (plan; plans)
+	{
+		assert(plan.transitionTid == tid && plan.rootTid == owner);
+		assert(plan.ops.length == 0 && plan.cleanupTmpPath.length == 0);
+	}
+}
 
 @("Stopped task type writes preserve the entry point and carry compatible overrides")
 unittest
@@ -28498,7 +29204,7 @@ unittest
 				&& command != "edit_message" && command != "edit_raw_event";
 		};
 		app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
-			getTask: (int tid) => tid in app.tasks,
+			getTask: &app.lookupTask,
 			historyOwner: &runner.historyOwner,
 			ensureHistoryLoaded: (int id) {
 				auto history = &app.tasks[id].history;

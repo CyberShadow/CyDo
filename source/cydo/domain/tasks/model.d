@@ -23,7 +23,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : PersistedUserIdentities, ReferenceIndex;
@@ -1250,6 +1250,19 @@ unittest
 }
 
 enum ArchiveState : bool { Unarchived = false, Archived = true }
+
+struct TaskArchiveState
+{
+	bool effective;
+	bool inheritedByChildren;
+}
+
+/// A virtual task's archive bit applies only to its own row.
+TaskArchiveState taskArchiveState(bool archived, bool virtualResource, bool ancestorArchived = false) pure
+{
+	return TaskArchiveState(ancestorArchived || archived,
+		ancestorArchived || (archived && !virtualResource));
+}
 enum NativeUndoState { idle, backingUp, inFlight, unverified }
 
 /// Pending SwitchMode or Handoff continuation, set by the tool handler and
@@ -1770,6 +1783,49 @@ bool isHistoryCopyRelation(string relationType)
 	return relationType == "fork" || relationType == "undo-backup";
 }
 
+struct TaskResource
+{
+	TaskResourceKind kind;
+	string id;
+
+	bool isVirtual() const pure
+	{
+		return kind != TaskResourceKind.whole_session;
+	}
+}
+
+enum ResourceRunState
+{
+	unknown,
+	running,
+	finished,
+	failed,
+	missing,
+}
+
+struct ResourceDiscovery
+{
+	TaskResource resource;
+	string parentId;
+	string title;
+	ResourceRunState runState;
+	Nullable!bool directInput;
+}
+
+int ownerTid(scope const ref TaskData task, scope TaskData* delegate(int) lookup)
+{
+	auto current = &task;
+	bool[int] visited;
+	while (current.resource.isVirtual)
+	{
+		enforce(current.tid !in visited, "Cycle in virtual task parent chain");
+		visited[current.tid] = true;
+		enforce(current.parentTid > 0, "Virtual task requires a parent");
+		current = enforce(lookup(current.parentTid), "Virtual task parent does not exist");
+	}
+	return current.tid;
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -1778,6 +1834,11 @@ struct TaskData
 		this.tid = tid;
 		this.workspace = workspace;
 		this.projectPath = projectPath;
+	}
+
+	bool isRunning(bool sessionAlive) const pure
+	{
+		return resource.isVirtual ? resourceRunState == ResourceRunState.running : sessionAlive;
 	}
 
 	int tid;
@@ -1795,6 +1856,10 @@ struct TaskData
 	string taskType = "blank";
 	string agentName = "claude";
 	int parentTid;
+	TaskResource resource;
+	ResourceRunState resourceRunState;
+	Nullable!bool resourceDirectInput;
+	bool resourceMissing;
 	string relationType;
 	int creatorTid;
 	string workspace;
@@ -2537,6 +2602,9 @@ struct TaskListEntry
 	@JSONOptional Nullable!(string[]) import_workspaces;
 	@JSONOptional string import_unavailable_reason;
 	TaskCapabilities capabilities;
+	string resource_kind;
+	string resource_id;
+	bool resource_missing;
 }
 
 struct EntryPointEntry

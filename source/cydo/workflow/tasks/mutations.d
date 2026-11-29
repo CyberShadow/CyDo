@@ -290,7 +290,7 @@ public:
 		if (tid < 0 || td is null)
 			return;
 
-		if (td.agentSessionId.length == 0)
+		if (!td.resource.isVirtual && td.agentSessionId.length == 0)
 		{
 			reply(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;

@@ -83,7 +83,7 @@ export type {
   TaskSettingsMessage,
   TaskTypeChangeChoice,
 } from "./generated/protocol";
-import type { TaskCapabilities } from "./generated/protocol";
+import type { TaskCapabilities, TaskResourceKind } from "./generated/protocol";
 
 import type {
   AgentUsageMessage,
@@ -336,6 +336,9 @@ export interface TaskListEntry {
   last_active?: number;
   overrides?: TaskOverrides;
   capabilities: TaskCapabilities;
+  resource_kind?: Exclude<TaskResourceKind, "whole_session"> | null;
+  resource_id?: string | null;
+  resource_missing?: boolean;
 }
 export interface TasksListMessage {
   type: "tasks_list";

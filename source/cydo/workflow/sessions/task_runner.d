@@ -22,7 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
 import cydo.workflow.tasks.capabilities : taskCapabilities;
-import cydo.protocol : TaskCapabilities;
+import cydo.protocol : TaskCapabilities, TaskResourceKind;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
@@ -53,7 +53,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState,
 	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
-	TaskData, TaskStatus;
+	TaskData, TaskStatus, ownerTid;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -1068,8 +1068,29 @@ class TaskSessionRunner
 		return binding is null ? null : cast(AgentSession) binding.session;
 	}
 
+	private static AgentDriver resourceDriver(TaskResourceKind kind)
+	{
+		final switch (kind)
+		{
+		case TaskResourceKind.claude_subagent, TaskResourceKind.claude_pre_undo:
+			return AgentDriver.claude;
+		case TaskResourceKind.codex_thread:
+			return AgentDriver.codex;
+		case TaskResourceKind.copilot_subagent:
+			return AgentDriver.copilot;
+		case TaskResourceKind.whole_session:
+			assert(0, "Whole sessions have no resource driver");
+		}
+	}
+
 	final Agent taskAgent(int tid, Agent* configured = null, const(SessionBinding)** resolvedBinding = null)
 	{
+		auto task = host_.getTask is null ? null : host_.getTask(tid);
+		if (task !is null && task.resource.isVirtual)
+		{
+			auto agent = taskAgent(ownerTid(*task, host_.getTask), configured, resolvedBinding);
+			return agent !is null && agent.driver == resourceDriver(task.resource.kind) ? agent : null;
+		}
 		auto binding = sessionBinding(tid);
 		if (resolvedBinding !is null)
 			*resolvedBinding = binding;
@@ -1114,13 +1135,16 @@ class TaskSessionRunner
 	{
 		import cydo.workflow.history.operations : supportsMessageEditing, supportsRawEventEditing;
 
-		auto launchTask = &task;
+		auto launchTask = task.resource.isVirtual
+			? host_.getTask(ownerTid(task, host_.getTask)) : &task;
 		auto selected = host_.taskAgent(launchTask);
 		auto binding = sessionBinding(launchTask.tid);
 		auto agent = binding is null ? selected.agent : cast(Agent) binding.agent;
+		if (task.resource.isVirtual && agent !is null && agent.driver != resourceDriver(task.resource.kind))
+			agent = null;
 		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
 		const alive = mappedSession !is null && mappedSession.alive;
-		auto base = taskCapabilities(task, agent);
+		auto base = taskCapabilities(task, agent, alive);
 		if (selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);
@@ -1260,6 +1284,9 @@ class TaskSessionRunner
 	{
 		if (host_.usageProfileForSession is null)
 			return null;
+		auto task = host_.getTask(tid);
+		if (task.resource.isVirtual)
+			return usageProfileForTask(ownerTid(*task, host_.getTask));
 		if (tid in sessions_)
 			return host_.usageProfileForSession(tid);
 
@@ -1274,12 +1301,14 @@ class TaskSessionRunner
 
 	string usageModelForTask(int tid)
 	{
+		auto td = host_.getTask(tid);
+		if (td !is null && td.resource.isVirtual)
+			return usageModelForTask(ownerTid(*td, host_.getTask));
 		if (usageProfileForTask(tid).length == 0)
 			return null;
 		if (auto live = tid in liveUsageBindings_)
 			return usageModelKey(live.driver, live.model).get(null);
 		assert(tid !in sessions_, "Live usage profile has no launch binding");
-		auto td = host_.getTask(tid);
 		try
 		{
 			return usageModelKey(host_.taskAgent(td).agent.driver, launchModelSpec(td).model).get(null);

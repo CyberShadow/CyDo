@@ -97,6 +97,13 @@ package(cydo) void makePrivateDirectory(string path)
 			"Cannot set permissions for " ~ path);
 }
 
+string sharedTmpBasePath(string directory, uint uid = getuid()) pure
+{
+	import std.conv : to;
+
+	return buildPath(directory, "cydo-shared-tmp-" ~ uid.to!string);
+}
+
 /// Return the base directory for sandboxed tasks' shared /tmp trees.
 /// Deliberately not under $XDG_RUNTIME_DIR: /run/user/<uid> is a small tmpfs
 /// unsuited to bulk /tmp data.
@@ -111,7 +118,7 @@ string sharedTmpBaseDir(string directory)
 	import std.exception : enforce, errnoEnforce;
 	import std.string : toStringz;
 
-	auto base = buildPath(directory, "cydo-shared-tmp-" ~ getuid().to!string);
+	auto base = sharedTmpBasePath(directory);
 	auto basez = base.toStringz;
 	auto operatorGuidance = "; remove or fix it: " ~ base;
 	if (mkdir(basez, cast(mode_t) octal!700) != 0 && errno != EEXIST)

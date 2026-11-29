@@ -1258,3 +1258,79 @@ describe("Sidebar draft indicators and tooltips", () => {
     ).toBe("plan — needs attention");
   });
 });
+
+it.each(["claude_pre_undo", "codex_thread"] as const)(
+  "keeps an ordinary fork visible when its %s parent is archived",
+  (resourceKind) => {
+    const tasks = [
+      task(1),
+      task(2, { parentTid: 1 }),
+      task(3, { parentTid: 2, resourceKind, archived: true }),
+      task(4, { parentTid: 3, relationType: "fork" }),
+      task(5, { parentTid: 4 }),
+    ];
+
+    expect(items(tasks, "4").map(({ id, depth }) => [id, depth])).toEqual([
+      ["1", 0],
+      ["2", 1],
+      ["archive:2", 2],
+      ["4", 2],
+      ["5", 3],
+    ]);
+    expect(items(tasks, "3").map(({ id, depth }) => [id, depth])).toEqual([
+      ["1", 0],
+      ["2", 1],
+      ["archive:2", 2],
+      ["3", 3],
+      ["4", 2],
+      ["5", 3],
+    ]);
+  },
+);
+
+it.each([
+  ["creation", "oldest_first", ["archive:1", "3", "4", "5"]],
+  ["creation", "newest_first", ["5", "4", "3", "archive:1"]],
+  ["activity", "oldest_first", ["archive:1", "5", "3", "4"]],
+  ["activity", "newest_first", ["4", "3", "5", "archive:1"]],
+] as const)(
+  "orders a lifted fork among its new siblings by %s with %s",
+  (sort, order, expected) => {
+    const tasks = [
+      task(1),
+      task(2, { parentTid: 1, resourceKind: "codex_thread", archived: true }),
+      task(3, { parentTid: 1, lastActive: 20 }),
+      task(4, { parentTid: 2, relationType: "fork", lastActive: 30 }),
+      task(5, { parentTid: 1, lastActive: 10 }),
+    ];
+    const config = { sort, order };
+
+    expect(
+      flattenTree(buildTree(tasks, config), "4", false)
+        .filter((item) => item.kind === "ordinary")
+        .map(({ id }) => id),
+    ).toEqual(["1", ...expected]);
+    expect(flatTaskOrder(tasks, config)).toEqual([
+      "1",
+      ...expected.flatMap((id) => (id === "archive:1" ? [id, "2"] : [id])),
+    ]);
+  },
+);
+
+it("keeps the fork inside the archived ordinary owner's subtree", () => {
+  const tasks = [
+    task(1, { archived: true }),
+    task(2, { parentTid: 1, resourceKind: "codex_thread", archived: true }),
+    task(3, { parentTid: 2, relationType: "fork" }),
+    task(4, { parentTid: 3 }),
+  ];
+
+  expect(items(tasks, null).map(({ id }) => id)).toEqual(["archive"]);
+  expect(items(tasks, "3").map(({ id, depth }) => [id, depth])).toEqual([
+    ["archive", 0],
+    ["1", 1],
+    ["archive:1", 2],
+    ["3", 2],
+    ["4", 3],
+  ]);
+});

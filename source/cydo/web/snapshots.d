@@ -15,7 +15,7 @@ import ae.utils.serialization.serialization : SerializerOptions;
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage,
 	NoticesListMessage, Notice, ProjectTaskTypesListMessage,
-	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, stdTimeToUnixMillis;
+	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, stdTimeToUnixMillis, taskArchiveState;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
@@ -33,15 +33,17 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	assert(importWorkspaces.isNull == (td.status != "importable"));
 	const browseOnly = importWorkspaces.isNull ? nonOfferBrowseOnly : importWorkspaces.get.length == 0;
 	auto driver = agent is null ? null : to!string(agent.driver);
+	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
 	return TaskListEntry(td.tid, alive,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
 		browseOnly, td.agentBound, td.firstSubmissionAccepted,
-		td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
+		td.processing || runningResource, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
 		td.title, td.workspace, td.projectPath, effectiveCwd, td.parentTid, childCount, td.relationType,
-		td.creatorTid, cast(string) td.status,
+		td.creatorTid, runningResource ? "active" : cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, runtimeAgent is null ? null : to!string(runtimeAgent.driver), usageProfile, usageModel,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, DraftImageList(td.draftImages, draftImagesSeq), td.error,
-		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides, importWorkspaces, importUnavailableReason, capabilities);
+		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides,
+		importWorkspaces, importUnavailableReason, capabilities, cast(string) td.resource.kind, td.resource.id, td.resourceMissing);
 }
 
 unittest
@@ -146,11 +148,11 @@ TaskListBuckets partitionTaskListEntries(TaskListEntry[] entries)
 		bool traversalRoot)
 	{
 		auto entry = entries[indexByTid[tid]];
-		auto effectivelyArchived = ancestorArchived || entry.archived;
+		auto archive = taskArchiveState(entry.archived, entry.resource_kind.length > 0, ancestorArchived);
 		auto stageOne = traversalRoot && entry.parent_tid <= 0
-			&& !effectivelyArchived && entry.status != "importable";
+			&& !archive.effective && entry.status != "importable";
 		size_t bucketIndex;
-		if (effectivelyArchived)
+		if (archive.effective)
 			bucketIndex = 3;
 		else if (stageOne)
 			bucketIndex = 0;
@@ -169,7 +171,7 @@ TaskListBuckets partitionTaskListEntries(TaskListEntry[] entries)
 			: aliveStageOneRoot;
 		if (auto children = tid in childrenByParent)
 			foreach (childTid; *children)
-				emit(childTid, effectivelyArchived, descendantAliveStageOneRoot, false);
+				emit(childTid, archive.inheritedByChildren, descendantAliveStageOneRoot, false);
 	}
 	foreach (rootTid; roots)
 		emit(rootTid, false, false, true);
@@ -524,7 +526,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, "completed", 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false}}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_kind":null,"resource_id":null,"resource_missing":false}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

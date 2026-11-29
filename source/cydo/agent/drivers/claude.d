@@ -86,6 +86,10 @@ class ClaudeCodeAgent : Agent
 	override @property AgentDriver driver() { return AgentDriver.claude; }
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
+		if (kind == TaskResourceKind.claude_subagent)
+			return TaskCapabilities(manage: true, interrupt: state.ownerAlive && state.resourceRunning);
+		if (kind == TaskResourceKind.claude_pre_undo)
+			return TaskCapabilities(manage: true, fork: true);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
 		caps.edit_message = true;

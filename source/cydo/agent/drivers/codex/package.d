@@ -216,6 +216,8 @@ class CodexAgent : DriverServedHistoryAgent
 	override @property AgentDriver driver() { return AgentDriver.codex; }
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
+		if (kind == TaskResourceKind.codex_thread)
+			return TaskCapabilities(manage: true, respond: state.routeAttached);
 		assert(kind == TaskResourceKind.whole_session);
 		return wholeSessionCapabilities;
 	}

@@ -122,6 +122,8 @@ struct ResourceLiveState
 {
 	bool ownerAlive;
 	Nullable!bool canAcceptDirectInput;
+	bool resourceRunning;
+	bool routeAttached;
 }
 
 enum wholeSessionCapabilities = TaskCapabilities(

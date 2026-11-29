@@ -169,6 +169,7 @@ function sidebarKey(task: TaskState) {
     tid: task.tid,
     parentTid: task.parentTid,
     relationType: task.relationType,
+    resourceKind: task.resourceKind,
     archived: task.archived,
     status: task.status,
     workspace: task.workspace,

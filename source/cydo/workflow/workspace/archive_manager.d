@@ -13,8 +13,8 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.runtime.launch.sandbox : sharedTmpBaseDir;
-import cydo.domain.tasks.model : ArchiveState;
+import cydo.runtime.launch.sandbox : sharedTmpBaseDir, sharedTmpBasePath;
+import cydo.domain.tasks.model : ArchiveState, taskArchiveState;
 import cydo.domain.tasks.model : worktreePathForTaskDir;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.worktree : archiveWorktree, hasArchiveRef, unarchiveWorktree;
@@ -27,9 +27,11 @@ struct ArchiveTaskSnapshot
 	int parentTid;
 	bool archived;
 	bool archiving;
-	bool alive;
+	bool running;
 	string workspace;
 	string projectPath;
+	bool virtualResource;
+	int worktreeTid;
 }
 
 struct ArchiveManagerHost
@@ -55,6 +57,14 @@ struct WorktreeOp
 	string taskDir;
 }
 
+enum ArchiveResourceKind { worktree, sharedTmp }
+
+struct ArchiveResource
+{
+	ArchiveResourceKind kind;
+	int tid;
+}
+
 struct ArchiveExecutionPlan
 {
 	int transitionTid;
@@ -62,6 +72,25 @@ struct ArchiveExecutionPlan
 	ArchiveState goal;
 	WorktreeOp[] ops;
 	string cleanupTmpPath;
+
+	ArchiveResource[] resources() const
+	{
+		static assert(ArchiveExecutionPlan.tupleof.length == 5,
+			"Map every filesystem effect to its archive resource");
+		ArchiveResource[] touched;
+		foreach (op; ops)
+			touched ~= ArchiveResource(ArchiveResourceKind.worktree, op.tid);
+		if (cleanupTmpPath.length)
+			touched ~= ArchiveResource(ArchiveResourceKind.sharedTmp, rootTid);
+		return touched;
+	}
+}
+
+private struct ArchivePlanning
+{
+	ArchiveExecutionPlan plan;
+	ArchiveTaskSnapshot[] stateRows;
+	ArchiveTaskSnapshot[] pendingRows;
 }
 
 class ArchiveManager
@@ -97,14 +126,13 @@ class ArchiveManager
 		if (!host_.tryGetTask(tid, task))
 			return;
 
-		infof("archive request: requestedTid=%d goal=%s archived=%s archiving=%s workspace='%s' projectPath='%s' taskDir='%s'",
+		infof("archive request: requestedTid=%d goal=%s archived=%s archiving=%s workspace='%s' projectPath='%s'",
 			tid,
 			archived ? "archived" : "unarchived",
 			task.archived ? "true" : "false",
 			task.archiving ? "true" : "false",
 			task.workspace,
-			task.projectPath,
-			host_.tryTaskDir(task.tid, task.workspace, task.projectPath));
+			task.projectPath);
 		if (task.archiving)
 		{
 			host_.sendError(ws, tid, "Archive operation already in progress");
@@ -147,46 +175,45 @@ class ArchiveManager
 		}
 		assert(task.archived != archived);
 
-		if (archived)
+		Promise!void refuse(string message)
 		{
-			auto tasks = host_.snapshotTasks();
-			auto aliveTid = findInSubtree(tasks, tid, task => task.alive);
-			if (aliveTid >= 0)
-			{
-				if (task.archiving)
-				{
-					host_.updateTaskState(tid, task.archived, false);
-					host_.broadcastTaskUpdate(tid);
-				}
-				host_.sendError(ws, tid, format!"Cannot archive: task %d is still running"(aliveTid));
-				return resolve();
-			}
-			int parentTid;
-			auto childTid = findInSubtree(tasks, tid, (ArchiveTaskSnapshot task) {
-				parentTid = host_.pendingBatchParent(task.tid);
-				return parentTid != 0;
-			});
-			if (childTid >= 0)
-			{
-				if (task.archiving)
-				{
-					host_.updateTaskState(tid, task.archived, false);
-					host_.broadcastTaskUpdate(tid);
-				}
-				host_.sendError(ws, tid,
-					format!"Task %d cannot be archived yet: its parent task %d has not received its result."
-						(childTid, parentTid));
-				return resolve();
-			}
+			if (task.archiving && host_.updateTaskState(tid, task.archived, false))
+				host_.broadcastTaskUpdate(tid);
+			host_.sendError(ws, tid, message);
+			return resolve();
 		}
+
+		auto tasks = host_.snapshotTasks();
+		ArchivePlanning planning;
+		try
+			planning = planArchive(tasks, tid, request.goal);
+		catch (Exception e)
+		{
+			errorf("Archive planning failed for tid=%d: %s", tid, e.msg);
+			return refuse(format!"Archive operation failed: %s"(e.msg));
+		}
+
+		auto verb = archived ? "archive" : "unarchive";
+		if (archived)
+			foreach (candidate; planning.stateRows)
+				if (candidate.running)
+					return refuse(format!"Cannot %s: task %d is still running"(verb, candidate.tid));
+		foreach (resource; planning.plan.resources())
+			foreach (userTid; resourceUsers(tasks, resource))
+				if (tasks[userTid].running)
+					return refuse(format!"Cannot %s: task %d is still running"(verb, userTid));
+		if (archived)
+			foreach (candidate; planning.pendingRows)
+				if (auto parentTid = host_.pendingBatchParent(candidate.tid))
+					return refuse(format!"Task %d cannot be archived yet: its parent task %d has not received its result."
+						(candidate.tid, parentTid));
 
 		if (!host_.updateTaskState(tid, archived, true))
 			return resolve();
 		host_.persistArchived(tid, archived);
 		host_.broadcastTaskUpdate(tid);
 
-		auto plan = buildExecutionPlan(tid, request.goal);
-		return runPlan_(plan).then((ArchiveState _) {
+		return runPlan_(planning.plan).then((ArchiveState _) {
 			if (host_.updateTaskState(tid, archived, false))
 			{
 				infof("archive transition completed: requestedTid=%d goal=%s archived=%s archiving=false",
@@ -213,26 +240,72 @@ class ArchiveManager
 	}
 
 private:
-	ArchiveExecutionPlan buildExecutionPlan(int tid, ArchiveState goal)
+	ArchivePlanning planArchive(const ArchiveTaskSnapshot[int] tasks, int tid, ArchiveState goal)
 	{
-		auto tasks = host_.snapshotTasks();
+		auto task = tasks[tid];
 		auto rootTid = findRootTid(tasks, tid);
-		auto ops = goal == ArchiveState.Archived
-			? collectArchiveOps(tasks, tid)
-			: collectUnarchiveOps(tasks, tid);
+		auto planning = ArchivePlanning(ArchiveExecutionPlan(tid, rootTid, goal), [task], [task]);
+		if (task.virtualResource)
+			return planning;
 
-		string cleanupTmpPath;
-		if (goal == ArchiveState.Archived)
+		void visitChildren(int parentTid, bool affected)
 		{
-			auto rootTask = rootTid in tasks;
-			if (rootTask !is null && (rootTid == tid || rootTask.archived))
-				cleanupTmpPath = buildPath(sharedTmpBaseDir(host_.sharedTmpBase), "tmp-" ~ rootTid.to!string);
+			foreach (childTid, child; tasks)
+				if (child.parentTid == parentTid)
+				{
+					planning.stateRows ~= child;
+					auto archive = taskArchiveState(child.archived, child.virtualResource);
+					if (affected && !archive.effective)
+						planning.pendingRows ~= child;
+					visitChildren(childTid, affected && !archive.inheritedByChildren);
+				}
 		}
+		visitChildren(tid, true);
+		if (isEffectivelyArchivedByAncestor(tasks, tid))
+			return planning;
+
+		foreach (candidate; planning.pendingRows)
+		{
+			if (candidate.virtualResource || (candidate.worktreeTid > 0 && candidate.worktreeTid != candidate.tid))
+				continue;
+			auto taskDir = host_.tryTaskDir(candidate.tid, candidate.workspace, candidate.projectPath);
+			if (taskDir.length == 0)
+				continue;
+			auto wtPath = worktreePathForTaskDir(taskDir);
+			if (goal == ArchiveState.Unarchived || (exists(wtPath) && isDir(wtPath)))
+				planning.plan.ops ~= WorktreeOp(candidate.tid, wtPath, candidate.projectPath, candidate.workspace, taskDir);
+		}
+		if (tid == rootTid && goal == ArchiveState.Archived)
+			planning.plan.cleanupTmpPath = buildPath(sharedTmpBasePath(host_.sharedTmpBase), "tmp-" ~ rootTid.to!string);
 
 		infof("archive transition start: transitionTid=%d rootTid=%d goal=%s operationCount=%d",
 			tid, rootTid, goal == ArchiveState.Archived ? "archived" : "unarchived",
-			cast(int) ops.length);
-		return ArchiveExecutionPlan(tid, rootTid, goal, ops, cleanupTmpPath);
+			cast(int) planning.plan.ops.length);
+		return planning;
+	}
+
+	int[] resourceUsers(const ArchiveTaskSnapshot[int] tasks, ArchiveResource resource)
+	{
+		int[] users;
+		final switch (resource.kind)
+		{
+			case ArchiveResourceKind.sharedTmp:
+				foreach (tid; tasks.byKey)
+					if (findRootTid(tasks, tid) == resource.tid)
+						users ~= tid;
+				break;
+			case ArchiveResourceKind.worktree:
+				foreach (tid, task; tasks)
+				{
+					auto owner = &task;
+					while (owner.virtualResource)
+						owner = &tasks[owner.parentTid];
+					if (tid == resource.tid || owner.worktreeTid == resource.tid)
+						users ~= tid;
+				}
+				break;
+		}
+		return users;
 	}
 
 	package(cydo) Promise!ArchiveState executeTransitionPlan(ArchiveExecutionPlan plan)
@@ -244,6 +317,8 @@ private:
 			{
 				if (plan.goal == ArchiveState.Archived)
 				{
+					if (plan.cleanupTmpPath.length)
+						sharedTmpBaseDir(host_.sharedTmpBase);
 					foreach (op; plan.ops)
 					{
 						auto archiveRef = format!"refs/cydo/worktree-archive/%d"(op.tid);
@@ -297,98 +372,7 @@ private:
 		});
 	}
 
-	int findInSubtree(ArchiveTaskSnapshot[int] tasks, int tid,
-		bool delegate(ArchiveTaskSnapshot) matches)
-	{
-		auto task = tid in tasks;
-		if (task is null)
-			return -1;
-		if (matches(*task))
-			return tid;
-		foreach (childTid, child; tasks)
-			if (child.parentTid == tid)
-			{
-				auto found = findInSubtree(tasks, childTid, matches);
-				if (found >= 0)
-					return found;
-			}
-		return -1;
-	}
-
-	WorktreeOp[] collectArchiveOps(ArchiveTaskSnapshot[int] tasks, int tid)
-	{
-		WorktreeOp[] ops;
-		if (!isEffectivelyArchivedByAncestor(tasks, tid))
-			collectArchiveOpsDFS(tasks, tid, false, ops);
-		return ops;
-	}
-
-	void collectArchiveOpsDFS(ArchiveTaskSnapshot[int] tasks, int tid,
-		bool parentEffectivelyArchived, ref WorktreeOp[] ops)
-	{
-		auto task = tid in tasks;
-		if (task is null)
-			return;
-		if (parentEffectivelyArchived && task.archived)
-			return;
-
-		auto taskDir = host_.tryTaskDir(task.tid, task.workspace, task.projectPath);
-		if (taskDir.length > 0)
-		{
-			auto wtPath = worktreePathForTaskDir(taskDir);
-			if (exists(wtPath) && isDir(wtPath))
-				ops ~= WorktreeOp(tid, wtPath, task.projectPath, task.workspace, taskDir);
-		}
-
-		foreach (childTid, child; tasks)
-			if (child.parentTid == tid)
-			{
-				bool follow = !child.archived;
-				infof("archive transition recurse: op=archive parentTid=%d childTid=%d followed=%s childWorkspace='%s' childProjectPath='%s' childTaskDir='%s'",
-					tid, childTid, follow ? "true" : "false",
-					child.workspace, child.projectPath,
-					host_.tryTaskDir(child.tid, child.workspace, child.projectPath));
-				if (follow)
-					collectArchiveOpsDFS(tasks, childTid, true, ops);
-			}
-	}
-
-	WorktreeOp[] collectUnarchiveOps(ArchiveTaskSnapshot[int] tasks, int tid)
-	{
-		WorktreeOp[] ops;
-		if (!isEffectivelyArchivedByAncestor(tasks, tid))
-			collectUnarchiveOpsDFS(tasks, tid, false, ops);
-		return ops;
-	}
-
-	void collectUnarchiveOpsDFS(ArchiveTaskSnapshot[int] tasks, int tid,
-		bool parentEffectivelyArchived, ref WorktreeOp[] ops)
-	{
-		auto task = tid in tasks;
-		if (task is null)
-			return;
-		if (parentEffectivelyArchived && task.archived)
-			return;
-
-		auto taskDir = host_.tryTaskDir(task.tid, task.workspace, task.projectPath);
-		if (taskDir.length > 0)
-			ops ~= WorktreeOp(tid, worktreePathForTaskDir(taskDir),
-				task.projectPath, task.workspace, taskDir);
-
-		foreach (childTid, child; tasks)
-			if (child.parentTid == tid)
-			{
-				bool follow = !child.archived;
-				infof("archive transition recurse: op=unarchive parentTid=%d childTid=%d followed=%s childWorkspace='%s' childProjectPath='%s' childTaskDir='%s'",
-					tid, childTid, follow ? "true" : "false",
-					child.workspace, child.projectPath,
-					host_.tryTaskDir(child.tid, child.workspace, child.projectPath));
-				if (follow)
-					collectUnarchiveOpsDFS(tasks, childTid, true, ops);
-			}
-	}
-
-	bool isEffectivelyArchivedByAncestor(ArchiveTaskSnapshot[int] tasks, int tid)
+	bool isEffectivelyArchivedByAncestor(const ArchiveTaskSnapshot[int] tasks, int tid)
 	{
 		int current = tid;
 		for (;;)
@@ -402,13 +386,13 @@ private:
 			auto parentTask = parent in tasks;
 			if (parentTask is null)
 				return false;
-			if (parentTask.archived)
+			if (taskArchiveState(parentTask.archived, parentTask.virtualResource).inheritedByChildren)
 				return true;
 			current = parent;
 		}
 	}
 
-	int findRootTid(ArchiveTaskSnapshot[int] tasks, int tid)
+	int findRootTid(const ArchiveTaskSnapshot[int] tasks, int tid)
 	{
 		int current = tid;
 		for (;;)
@@ -800,6 +784,11 @@ private class ArchiveQueueFixture
 	ArchiveTaskSnapshot[int] tasks;
 	string[int] taskDirs;
 	PlanCall[] plans;
+	int failingTaskDirTid;
+	ArchiveExecutionPlan lastPlan;
+	bool executePlans = true;
+	int[int] pendingBatchParents;
+	int[] pendingResultLookups;
 	Tuple!(int, bool)[] writes;
 	Tuple!(int, string)[] errors;
 	bool[int] queuedGoals;
@@ -822,7 +811,11 @@ private class ArchiveQueueFixture
 				return true;
 			},
 			snapshotTasks: () => tasks.dup,
-			tryTaskDir: (int tid, string workspace, string projectPath) => taskDirs[tid],
+			tryTaskDir: (int tid, string workspace, string projectPath) {
+				if (tid == failingTaskDirTid)
+					throw new Exception("Cannot resolve task directory");
+				return taskDirs.get(tid, "");
+			},
 			updateTaskState: (int tid, bool archived, bool archiving) {
 				tasks[tid].archived = archived;
 				tasks[tid].archiving = archiving;
@@ -842,7 +835,8 @@ private class ArchiveQueueFixture
 			},
 			pendingBatchParent: (int tid) {
 				assert(tid in tasks);
-				return 0;
+				pendingResultLookups ~= tid;
+				return pendingBatchParents.get(tid, 0);
 			},
 		);
 		turns = new TreeTurns;
@@ -850,21 +844,34 @@ private class ArchiveQueueFixture
 			latestPlanOps = plan.ops;
 			auto call = tuple(plan.transitionTid, plan.goal);
 			plans ~= call;
+			lastPlan = plan;
+			if (!executePlans)
+				return resolve(plan.goal);
 			if (call == heldPlan)
 				return gate.then(() => manager.executeTransitionPlan(plan));
 			return manager.executeTransitionPlan(plan);
 		});
 	}
 
-	void addTask(int tid, int parentTid = 0)
+	void addTask(int tid, int parentTid = 0, bool virtualResource = false, int worktreeTid = 0)
 	{
 		import std.file : mkdirRecurse;
 		import std.path : dirName;
 
-		tasks[tid] = ArchiveTaskSnapshot(tid, parentTid, false, false, false, "ws", repoDir);
+		if (!virtualResource && worktreeTid == 0)
+			worktreeTid = tid;
+		tasks[tid] = ArchiveTaskSnapshot(tid, parentTid, false, false, false, "ws", repoDir, virtualResource, worktreeTid);
+		if (virtualResource)
+			return;
 		taskDirs[tid] = buildPath(repoDir.dirName, "task-" ~ tid.to!string);
 		mkdirRecurse(taskDirs[tid]);
-		checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", worktreePath(tid)]);
+		if (worktreeTid == tid)
+			checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", worktreePath(tid)]);
+	}
+
+	void addSharingTask(int tid, int parentTid, int worktreeTid)
+	{
+		addTask(tid, parentTid, false, worktreeTid);
 	}
 
 	string worktreePath(int tid)
@@ -946,6 +953,41 @@ unittest // A fork archive waits for the owner's in-flight restore.
 	assert(hasArchiveRef(fixture.repoDir, forkTid));
 }
 
+unittest // A queued planning failure clears the pending state and advances to the next request.
+{
+	import std.typecons : tuple;
+
+	enum owner = 1, forkTid = 2, sibling = 3;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-queued-plan-failure");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(owner);
+	fixture.addTask(forkTid, owner);
+	fixture.addTask(sibling, owner);
+	fixture.archiveOwner(owner, forkTid);
+
+	auto restore = tuple(owner, ArchiveState.Unarchived);
+	fixture.hold(owner, ArchiveState.Unarchived);
+	fixture.request(owner, false);
+	fixture.request(forkTid, true);
+	fixture.request(sibling, true);
+	drainNextTicks();
+	assert(fixture.plans == [restore]);
+	assert(fixture.tasks[forkTid].archiving && fixture.tasks[sibling].archiving);
+
+	fixture.failingTaskDirTid = forkTid;
+	fixture.release();
+	auto error = tuple(forkTid, "Archive operation failed: Cannot resolve task directory");
+	assert(fixture.errors == [error]);
+	auto archiveSibling = tuple(sibling, ArchiveState.Archived);
+	assert(fixture.plans == [restore, archiveSibling]);
+	assert(fixture.writes == [tuple(owner, false), tuple(sibling, true)]);
+	assert(!fixture.tasks[forkTid].archived && !fixture.tasks[forkTid].archiving);
+	assert(exists(fixture.worktreePath(forkTid)));
+	assert(fixture.tasks[sibling].archived && !fixture.tasks[sibling].archiving);
+	assert(!exists(fixture.worktreePath(sibling)) && hasArchiveRef(fixture.repoDir, sibling));
+}
+
 unittest // An owner restore waits for the fork archive and leaves the fork archived.
 {
 	import std.typecons : tuple;
@@ -1023,7 +1065,7 @@ unittest // A queued archive checks whether its subtree is running at the head.
 	drainNextTicks();
 	assert(fixture.errors.length == 0);
 	assert(fixture.tasks[child].archiving);
-	fixture.tasks[descendant].alive = true;
+	fixture.tasks[descendant].running = true;
 
 	fixture.release();
 	assert(fixture.errors == [tuple(child, "Cannot archive: task 3 is still running")]);
@@ -1031,12 +1073,43 @@ unittest // A queued archive checks whether its subtree is running at the head.
 	assert(fixture.plans == [archiveRoot]);
 	assert(fixture.writes == [tuple(root, true)]);
 
+	fixture.tasks[descendant].running = false;
 	fixture.request(root, false);
 	socketManager.loop();
 	assert(fixture.plans == [archiveRoot, tuple(root, ArchiveState.Unarchived)]);
 	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
 	assert(exists(fixture.worktreePath(root)));
 	assert(fixture.errors.length == 1);
+}
+
+unittest // A queued archive under an archived root checks running descendants behind virtual rows.
+{
+	import std.typecons : tuple;
+
+	enum root = 1, child = 2, virtualTid = 3, descendant = 4;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-queued-virtual-admission");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(child, root);
+	fixture.addTask(virtualTid, child, true);
+	fixture.addTask(descendant, virtualTid);
+
+	fixture.hold(root, ArchiveState.Archived);
+	fixture.request(root, true);
+	fixture.request(child, true);
+	drainNextTicks();
+	assert(fixture.errors.length == 0);
+	assert(fixture.tasks[root].archived && fixture.tasks[root].archiving);
+	assert(!fixture.tasks[child].archived && fixture.tasks[child].archiving);
+	fixture.tasks[descendant].running = true;
+
+	fixture.release();
+	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(fixture.errors == [tuple(child, "Cannot archive: task 4 is still running")]);
+	assert(!fixture.tasks[child].archived && !fixture.tasks[child].archiving);
+	assert(fixture.plans == [tuple(root, ArchiveState.Archived)]);
+	assert(fixture.writes == [tuple(root, true)]);
 }
 
 unittest // Either goal is rejected when a request for the task is already queued.
@@ -1162,4 +1235,451 @@ unittest // A second archive request in the same tick is rejected on an initiall
 	assert(fixture.plans == [tuple(root, ArchiveState.Archived)]);
 	assert(fixture.writes == [tuple(root, true)]);
 	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+}
+
+@("Worktree archive ancestry is transparent through virtual task rows")
+unittest
+{
+	import std.algorithm.iteration : map;
+	import std.algorithm.searching : canFind;
+	import std.algorithm.sorting : sort;
+	import std.array : array, join;
+	import std.typecons : tuple;
+	import cydo.domain.tasks.model : TaskListEntry;
+	import cydo.protocol : TaskResourceKind;
+	import cydo.web.snapshots : partitionTaskListEntries;
+
+	enum owner = 1;
+	enum preUndo = 2;
+	enum codexChild = 3;
+	enum preUndoFork = 4;
+	enum codexChildFork = 5;
+	enum forkDescendant = 6;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("am");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(owner);
+	fixture.addTask(preUndo, owner, true);
+	fixture.addTask(codexChild, owner, true);
+	fixture.addTask(preUndoFork, preUndo);
+	fixture.addTask(codexChildFork, codexChild);
+	fixture.addTask(forkDescendant, codexChildFork);
+
+	string[] mismatches;
+	void transition(int tid, bool archived, int[] expectedOps)
+	{
+		auto previousCount = fixture.plans.length;
+		fixture.request(tid, archived);
+		socketManager.loop();
+		assert(fixture.errors.length == 0);
+		assert(fixture.plans.length == previousCount + 1);
+		assert(fixture.tasks[tid].archived == archived && !fixture.tasks[tid].archiving);
+		assert(fixture.writes[$ - 1] == tuple(tid, archived));
+
+		auto plan = fixture.lastPlan;
+		assert(plan.goal == (archived ? ArchiveState.Archived : ArchiveState.Unarchived));
+		auto actualOps = plan.ops.map!(op => op.tid).array;
+		actualOps.sort();
+		if (actualOps != expectedOps)
+			mismatches ~= format!"task %d, archived=%s, owner archived=%s, virtual parents archived=[%s, %s]: expected ops %s, got %s"(
+				tid, archived, fixture.tasks[owner].archived, fixture.tasks[preUndo].archived, fixture.tasks[codexChild].archived,
+				expectedOps, actualOps);
+		if (fixture.tasks[tid].virtualResource)
+			assert(plan.cleanupTmpPath.length == 0);
+		foreach (id, taskDir; fixture.taskDirs)
+		{
+			auto task = fixture.tasks[id];
+			const archived = taskArchiveState(task.archived, task.virtualResource,
+				fixture.manager.isEffectivelyArchivedByAncestor(fixture.tasks, id)).effective;
+			assert(hasArchiveRef(fixture.repoDir, id) == archived, format!"archive ref for %d"(id));
+			assert(exists(worktreePathForTaskDir(taskDir)) != archived, format!"worktree for %d"(id));
+		}
+		TaskListEntry[] entries;
+		foreach (id, task; fixture.tasks)
+		{
+			auto entry = TaskListEntry(tid: id, parent_tid: task.parentTid, archived: task.archived);
+			if (id == preUndo)
+				entry.resource_kind = cast(string) TaskResourceKind.claude_pre_undo;
+			if (id == codexChild)
+				entry.resource_kind = cast(string) TaskResourceKind.codex_thread;
+			entries ~= entry;
+		}
+		foreach (bucket, listed; partitionTaskListEntries(entries))
+			foreach (entry; listed)
+				if (!fixture.tasks[entry.tid].virtualResource && (bucket == 3) != hasArchiveRef(fixture.repoDir, entry.tid))
+					mismatches ~= format!"snapshot and worktree archive state differ for task %d after transitioning task %d to archived=%s"(
+						entry.tid, tid, archived);
+	}
+
+	auto ownerOps = [owner, preUndoFork, codexChildFork, forkDescendant];
+	transition(owner, true, ownerOps);
+	foreach (forkTid; [preUndoFork, codexChildFork])
+	{
+		assert(fixture.manager.isEffectivelyArchivedByAncestor(fixture.tasks, forkTid));
+		transition(forkTid, true, []);
+		transition(forkTid, false, []);
+	}
+	transition(owner, false, ownerOps);
+
+	foreach (virtualTid, forkTid; [preUndo: preUndoFork, codexChild: codexChildFork])
+	{
+		fixture.tasks[forkTid].running = true;
+		fixture.pendingBatchParents[forkTid] = owner;
+		fixture.pendingResultLookups = null;
+		transition(virtualTid, true, []);
+		assert(!fixture.pendingResultLookups.canFind(forkTid));
+		assert(!fixture.tasks[forkTid].archived);
+
+		auto previousCount = fixture.plans.length;
+		fixture.request(owner, true);
+		socketManager.loop();
+		assert(fixture.errors == [tuple(owner, format!"Cannot archive: task %d is still running"(forkTid))]);
+		fixture.errors = null;
+
+		fixture.tasks[forkTid].running = false;
+		fixture.request(owner, true);
+		socketManager.loop();
+		assert(fixture.errors == [
+			tuple(owner, format!"Task %d cannot be archived yet: its parent task %d has not received its result."(
+				forkTid, owner)),
+		]);
+		assert(fixture.plans.length == previousCount);
+		assert(!fixture.tasks[owner].archived && !fixture.tasks[owner].archiving);
+		fixture.errors = null;
+		fixture.pendingBatchParents.remove(forkTid);
+	}
+	foreach (forkTid; [preUndoFork, codexChildFork, forkDescendant])
+		assert(!fixture.manager.isEffectivelyArchivedByAncestor(fixture.tasks, forkTid));
+	transition(preUndoFork, true, [preUndoFork]);
+	transition(preUndoFork, false, [preUndoFork]);
+	transition(codexChildFork, true, [codexChildFork, forkDescendant]);
+	transition(codexChildFork, false, [codexChildFork, forkDescendant]);
+	transition(owner, true, ownerOps);
+	transition(owner, false, ownerOps);
+
+	transition(preUndo, false, []);
+	transition(codexChild, false, []);
+
+	assert(mismatches.length == 0, mismatches.join("\n"));
+}
+
+@("An archived ancestor suppresses filesystem changes during a queued child archive")
+unittest
+{
+	import std.file : mkdirRecurse, write, readText;
+	import std.typecons : tuple;
+
+	enum root = 1, child = 2, virtualTid = 3, descendant = 4;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-probe");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(child, root);
+	fixture.addTask(virtualTid, child, true);
+	fixture.addTask(descendant, virtualTid);
+	fixture.archiveOwner(root, child);
+
+	auto sharedDir = buildPath(sharedTmpBaseDir(scratch.path), "tmp-1");
+	mkdirRecurse(sharedDir);
+	auto sentinel = buildPath(sharedDir, "sentinel");
+	write(sentinel, "keep");
+
+	fixture.hold(child, ArchiveState.Archived);
+	fixture.request(child, true);
+	fixture.request(root, false);
+	drainNextTicks();
+	assert(fixture.plans == [tuple(child, ArchiveState.Archived)]);
+	assert(fixture.lastPlan.ops.length == 0);
+	assert(fixture.lastPlan.cleanupTmpPath.length == 0);
+	assert(fixture.lastPlan.resources().length == 0);
+	assert(fixture.tasks[root].archiving && fixture.tasks[root].archived);
+	fixture.release();
+
+	assert(fixture.errors.length == 0);
+	assert(fixture.plans == [tuple(child, ArchiveState.Archived), tuple(root, ArchiveState.Unarchived)]);
+	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(fixture.tasks[child].archived && !fixture.tasks[child].archiving);
+	assert(fixture.registeredWorktree(root));
+	assert(hasArchiveRef(fixture.repoDir, child) && hasArchiveRef(fixture.repoDir, descendant));
+	assert(exists(sentinel), "Child archive deleted a sentinel from the archived root's shared temp directory");
+	assert(readText(sentinel) == "keep");
+}
+
+@("A queued root archive leaves shared tmp intact while an archived branch is running")
+unittest
+{
+	import std.file : mkdirRecurse, readText, write;
+	import std.typecons : tuple;
+
+	enum root = 1, branch = 2, descendant = 3, sibling = 4;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-running-branch");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(branch, root);
+	fixture.addTask(descendant, branch);
+	fixture.addTask(sibling, root);
+	fixture.request(branch, true);
+	socketManager.loop();
+	assert(fixture.errors.length == 0);
+
+	string branchRef(int tid)
+	{
+		return checkedTestGit(["-C", fixture.repoDir, "rev-parse",
+			format!"refs/cydo/worktree-archive/%d"(tid)]);
+	}
+	auto branchCommit = branchRef(branch);
+	auto descendantCommit = branchRef(descendant);
+	auto tmp = buildPath(sharedTmpBaseDir(scratch.path), "tmp-1");
+	mkdirRecurse(tmp);
+	auto sentinel = buildPath(tmp, "sentinel");
+	write(sentinel, "keep");
+
+	fixture.hold(sibling, ArchiveState.Archived);
+	fixture.request(sibling, true);
+	fixture.request(root, true);
+	drainNextTicks();
+	assert(fixture.tasks[root].archiving && fixture.errors.length == 0);
+	fixture.tasks[descendant].running = true;
+	fixture.release();
+
+	assert(fixture.errors == [tuple(root, "Cannot archive: task 3 is still running")]);
+	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(fixture.writes == [tuple(branch, true), tuple(sibling, true)]);
+	assert(fixture.plans == [tuple(branch, ArchiveState.Archived), tuple(sibling, ArchiveState.Archived)]);
+	assert(readText(sentinel) == "keep");
+	assert(fixture.registeredWorktree(root));
+
+	fixture.tasks[descendant].running = false;
+	fixture.request(root, true);
+	socketManager.loop();
+	assert(fixture.errors.length == 1);
+	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(!exists(sentinel) && !fixture.registeredWorktree(root));
+	assert(fixture.lastPlan.ops.length == 1 && fixture.lastPlan.ops[0].tid == root);
+	assert(branchRef(branch) == branchCommit && branchRef(descendant) == descendantCommit);
+	assert(!exists(fixture.worktreePath(branch)) && !exists(fixture.worktreePath(descendant)));
+}
+
+@("A running archived virtual row blocks queued root tmp cleanup")
+unittest
+{
+	import std.file : mkdirRecurse, readText, write;
+	import std.typecons : tuple;
+
+	enum root = 1, virtualTid = 2, sibling = 3;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-running-virtual");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(virtualTid, root, true);
+	fixture.addTask(sibling, root);
+	fixture.tasks[virtualTid].archived = true;
+
+	auto tmp = buildPath(sharedTmpBaseDir(scratch.path), "tmp-1");
+	mkdirRecurse(tmp);
+	auto sentinel = buildPath(tmp, "sentinel");
+	write(sentinel, "keep");
+
+	fixture.hold(sibling, ArchiveState.Archived);
+	fixture.request(sibling, true);
+	fixture.request(root, true);
+	drainNextTicks();
+	assert(fixture.tasks[root].archiving && fixture.errors.length == 0);
+	fixture.tasks[virtualTid].running = true;
+	fixture.release();
+
+	assert(fixture.errors == [tuple(root, "Cannot archive: task 2 is still running")]);
+	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(fixture.writes == [tuple(sibling, true)]);
+	assert(fixture.plans == [tuple(sibling, ArchiveState.Archived)]);
+	assert(readText(sentinel) == "keep");
+	assert(fixture.registeredWorktree(root));
+}
+
+@("A running sibling sharing the target worktree blocks archive")
+unittest
+{
+	import std.typecons : tuple;
+
+	enum root = 1, owner = 2, sharer = 3;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-outside-sharer");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(owner, root);
+	fixture.addSharingTask(sharer, root, owner);
+	fixture.tasks[sharer].archived = true;
+	fixture.tasks[sharer].running = true;
+
+	fixture.request(owner, true);
+	socketManager.loop();
+	assert(fixture.errors == [tuple(owner, "Cannot archive: task 3 is still running")]);
+	assert(fixture.plans.length == 0 && fixture.writes.length == 0);
+	assert(fixture.registeredWorktree(owner));
+
+	fixture.tasks[sharer].running = false;
+	fixture.request(owner, true);
+	socketManager.loop();
+	assert(fixture.errors.length == 1);
+	assert(fixture.tasks[owner].archived && !fixture.tasks[owner].archiving);
+	assert(!fixture.registeredWorktree(owner) && hasArchiveRef(fixture.repoDir, owner));
+	assert(fixture.lastPlan.ops.length == 1 && fixture.lastPlan.ops[0].tid == owner);
+	assert(!hasArchiveRef(fixture.repoDir, sharer));
+}
+
+@("A running virtual row inherits an outside owner's shared worktree")
+unittest
+{
+	import std.typecons : tuple;
+
+	enum root = 1, owner = 2, sharer = 3, virtualTid = 4;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-outside-virtual-sharer");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(owner, root);
+	fixture.addSharingTask(sharer, root, owner);
+	fixture.addTask(virtualTid, sharer, true);
+	fixture.tasks[virtualTid].archived = true;
+	fixture.tasks[virtualTid].running = true;
+
+	fixture.request(owner, true);
+	socketManager.loop();
+	assert(fixture.errors == [tuple(owner, "Cannot archive: task 4 is still running")]);
+	assert(fixture.plans.length == 0 && fixture.writes.length == 0);
+	assert(fixture.registeredWorktree(owner));
+}
+
+@("A running worktree sharer blocks restore")
+unittest
+{
+	import std.typecons : tuple;
+
+	enum root = 1, owner = 2, sharer = 3;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("restore-running-sharer");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(owner, root);
+	fixture.addSharingTask(sharer, owner, owner);
+	fixture.archiveOwner(root, owner);
+	fixture.tasks[sharer].archived = true;
+	fixture.tasks[sharer].running = true;
+
+	fixture.request(root, false);
+	socketManager.loop();
+	assert(fixture.errors == [tuple(root, "Cannot unarchive: task 3 is still running")]);
+	assert(fixture.plans.length == 0 && fixture.writes.length == 0);
+	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(!fixture.registeredWorktree(owner) && hasArchiveRef(fixture.repoDir, owner));
+}
+
+@("Admission covers each target's archive subtree and planned resource users")
+unittest
+{
+	import std.algorithm.searching : canFind;
+	import std.typecons : tuple;
+
+	enum root = 1, owner = 2, sharer = 3, branch = 4, leaf = 5,
+		virtualTid = 6, archivedVirtual = 7, forkTid = 8, otherRoot = 9;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-admission-matrix");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(owner, root);
+	fixture.addSharingTask(sharer, root, owner);
+	fixture.addTask(branch, root);
+	fixture.addTask(leaf, branch);
+	fixture.addTask(virtualTid, sharer, true);
+	fixture.addTask(archivedVirtual, owner, true);
+	fixture.addTask(forkTid, virtualTid);
+	fixture.addTask(otherRoot);
+	fixture.tasks[branch].archived = true;
+	fixture.tasks[archivedVirtual].archived = true;
+	fixture.executePlans = false;
+
+	// List expectations directly from this tree. Rejected requests never reach runPlan.
+	const int[][int] archiveRows = [
+		root: [root, owner, sharer, branch, leaf, virtualTid, archivedVirtual, forkTid],
+		owner: [owner, archivedVirtual],
+		sharer: [sharer, virtualTid, forkTid],
+		branch: [branch, leaf],
+		leaf: [leaf],
+		virtualTid: [virtualTid],
+		archivedVirtual: [archivedVirtual],
+		forkTid: [forkTid],
+		otherRoot: [otherRoot],
+	];
+	const int[][int] plannedWorktrees = [
+		root: [root, owner, forkTid],
+		owner: [owner],
+		sharer: [forkTid],
+		branch: [branch, leaf],
+		leaf: [],
+		virtualTid: [],
+		archivedVirtual: [],
+		forkTid: [forkTid],
+		otherRoot: [otherRoot],
+	];
+	const int[][int] worktreeUsers = [
+		root: [root],
+		owner: [owner, sharer, virtualTid, archivedVirtual],
+		branch: [branch],
+		leaf: [leaf],
+		forkTid: [forkTid],
+		otherRoot: [otherRoot],
+	];
+	auto initialTasks = fixture.tasks.dup;
+	foreach (target; initialTasks.byKey)
+		foreach (bool archive; [true, false])
+		{
+			ArchiveResource[] expectedResources;
+			foreach (worktreeTid; plannedWorktrees[target])
+				expectedResources ~= ArchiveResource(ArchiveResourceKind.worktree, worktreeTid);
+			bool cleansTmp = archive && (target == root || target == otherRoot);
+			if (cleansTmp)
+				expectedResources ~= ArchiveResource(ArchiveResourceKind.sharedTmp, target);
+
+			// Include a quiescent request to observe the plan for every target and goal.
+			foreach (runningTid; initialTasks.keys ~ 0)
+			{
+				fixture.tasks = initialTasks.dup;
+				fixture.tasks[target].archived = !archive;
+				if (runningTid)
+					fixture.tasks[runningTid].running = true;
+				fixture.errors = null;
+				fixture.plans = null;
+				fixture.writes = null;
+
+				bool usesResource = cleansTmp && archiveRows[target].canFind(runningTid);
+				foreach (worktreeTid; plannedWorktrees[target])
+					usesResource |= worktreeUsers[worktreeTid].canFind(runningTid);
+				bool rejected = usesResource || (archive && archiveRows[target].canFind(runningTid));
+				auto context = format!"target=%d archive=%s running=%d"(target, archive, runningTid);
+				fixture.request(target, archive);
+				socketManager.loop();
+
+				assert(!fixture.tasks[target].archiving, context);
+				if (rejected)
+				{
+					auto verb = archive ? "archive" : "unarchive";
+					assert(fixture.errors == [tuple(target,
+						format!"Cannot %s: task %d is still running"(verb, runningTid))], context);
+					assert(fixture.plans.length == 0 && fixture.writes.length == 0, context);
+					assert(fixture.tasks[target].archived == !archive, context);
+				}
+				else
+				{
+					assert(fixture.errors.length == 0, context);
+					assert(fixture.plans.length == 1 && fixture.writes == [tuple(target, archive)], context);
+					assert(fixture.tasks[target].archived == archive, context);
+					auto actual = fixture.lastPlan.resources();
+					assert(actual.length == expectedResources.length, context);
+					foreach (resource; expectedResources)
+						assert(actual.canFind(resource), context);
+				}
+			}
+		}
 }

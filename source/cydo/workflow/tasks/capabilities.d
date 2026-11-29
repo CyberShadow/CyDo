@@ -2,15 +2,19 @@ module cydo.workflow.tasks.capabilities;
 
 import cydo.agent.contract : Agent, ResourceLiveState;
 import cydo.domain.tasks.model : TaskData, TaskStatus;
-import cydo.protocol : TaskCapabilities, TaskResourceKind;
+import cydo.protocol : TaskCapabilities;
+version (unittest) import cydo.domain.tasks.model : ResourceRunState;
 
-TaskCapabilities taskCapabilities(ref TaskData td, Agent agent) pure
+TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive = false,
+	bool routeAttached = false) pure
 {
 	if (td.status == TaskStatus.importable)
 		return TaskCapabilities(promote: true);
 	if (agent is null)
-		return TaskCapabilities(manage: true, configure: true);
-	return agent.capabilities(TaskResourceKind.whole_session, ResourceLiveState.init);
+		return TaskCapabilities(manage: true, configure: !td.resource.isVirtual);
+	return agent.capabilities(td.resource.kind,
+		ResourceLiveState(ownerAlive, td.resourceDirectInput,
+			td.isRunning(false), routeAttached));
 }
 
 unittest
