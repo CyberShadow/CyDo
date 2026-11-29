@@ -24,6 +24,7 @@ import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.runtime.launch.sandbox : runtimeDir;
+import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile;
 import cydo.web.auth_http : AuthGate;
 import cydo.web.content;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
@@ -103,6 +104,12 @@ struct ContentFileResult
 
 alias ContentFileReady = void delegate(ContentFileResult);
 
+struct GitRoutes
+{
+	void delegate(int tid, GitCommitQuery query, SandboxReadReady ready) commit;
+	void delegate(int tid, GitCommitFileQuery query, SandboxReadReady ready) commitFile;
+}
+
 struct ContentRoutes
 {
 	string host;
@@ -156,6 +163,7 @@ class TransportAdapter
 	private void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup_;
 	private McpCallbacks mcpCallbacks_;
 	private ContentRoutes content_;
+	private GitRoutes git_;
 	private ContentGrants grants_;
 
 	this(
@@ -166,6 +174,7 @@ class TransportAdapter
 		McpCallbacks mcpCallbacks,
 		AuthGate auth,
 		ContentRoutes content = ContentRoutes.init,
+		GitRoutes git = GitRoutes.init,
 	)
 	{
 		webDistDir_ = webDistDir;
@@ -175,6 +184,7 @@ class TransportAdapter
 		mcpCallbacks_ = mcpCallbacks;
 		auth_ = auth;
 		content_ = content;
+		git_ = git;
 		if (content_.clock is null)
 			content_.clock = () => MonoTime.currTime;
 		auth_.onSessionsEnded = &grants_.revoke;
@@ -324,7 +334,10 @@ class TransportAdapter
 		const webSocket = request.path == webSocketResource;
 		const rawSource = request.path == "/api/raw-source";
 		const liveFile = request.path == "/api/live-file";
-		const staticFile = !webSocket && !rawSource && !liveFile && !preview && isStaticFile(resource);
+		const gitCommit = request.path == "/api/git-commit";
+		const gitCommitFile = request.path == "/api/git-commit-file";
+		const staticFile = !webSocket && !rawSource && !liveFile && !gitCommit && !gitCommitFile
+			&& !preview && isStaticFile(resource);
 		auto response = webSocket ? null : new HttpResponseEx();
 		Nullable!string session;
 		if (auth_.enabled)
@@ -357,6 +370,12 @@ class TransportAdapter
 		if (liveFile)
 		{
 			handleLiveFileRequest(request, conn, response);
+			return;
+		}
+
+		if (gitCommit || gitCommitFile)
+		{
+			handleGitRequest(request, conn, response, gitCommit);
 			return;
 		}
 
@@ -657,8 +676,70 @@ class TransportAdapter
 			return;
 		}
 
+		liveFileLookup_(tid, path, serveSandboxRead(conn, response));
+	}
+
+	private void handleGitRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response,
+		bool commitRoute)
+	{
+		if (request.method != "GET" && request.method != "HEAD")
+		{
+			response.headers["Allow"] = "GET, HEAD";
+			response.setStatus(HttpStatusCode.MethodNotAllowed);
+			conn.sendResponse(response);
+			return;
+		}
+
+		int tid;
+		GitCommitQuery commit;
+		GitCommitFileQuery file;
+		try
+		{
+			auto params = request.urlParameters;
+			tid = params.get("tid", "").to!int;
+			if (commitRoute)
+			{
+				commit = GitCommitQuery(params.get("hash", ""), params.valuesOf("repository"));
+				validateGitReference(commit.hash, commit.repositories);
+			}
+			else
+			{
+				import std.exception : enforce;
+				auto repositories = params.valuesOf("repository");
+				enforce(repositories.length == 1, "expected one repository");
+				auto oldPaths = params.valuesOf("old_path");
+				enforce(oldPaths.length <= 1, "expected at most one old path");
+				enforce(!oldPaths.length || oldPaths[0].length, "expected a non-empty relative git path without NUL");
+				string required(string name)
+				{
+					auto values = params.valuesOf(name);
+					enforce(values.length == 1, "expected one " ~ name);
+					return values[0];
+				}
+				file = GitCommitFileQuery(repositories[0], params.get("commit", ""), params.get("path", ""),
+					required("old_mode"), required("new_mode"), required("old_oid"), required("new_oid"),
+					oldPaths.length ? oldPaths[0] : null);
+				validateGitCommitFile(file);
+			}
+		}
+		catch (Exception e)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText(e.msg));
+			return;
+		}
+
+		auto ready = serveSandboxRead(conn, response);
+		if (commitRoute)
+			git_.commit(tid, commit, ready);
+		else
+			git_.commitFile(tid, file, ready);
+	}
+
+	private SandboxReadReady serveSandboxRead(HttpServerConnection conn, HttpResponseEx response)
+	{
 		conn.conn.handleReadData = null;
-		liveFileLookup_(tid, path, (SandboxReadResult result) {
+		return (SandboxReadResult result) {
 			if (!conn.connected)
 				return;
 			final switch (result.status)
@@ -678,7 +759,7 @@ class TransportAdapter
 				break;
 			}
 			conn.sendResponse(response.serveText(result.reason));
-		});
+		};
 	}
 
 	private void handleMcpCall(HttpRequest request, HttpServerConnection conn)
@@ -1239,7 +1320,7 @@ unittest
 version (unittest) private HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
-	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null)
+	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init)
 {
 	import std.file : mkdir, rmdirRecurse, write;
 	import std.uuid : randomUUID;
@@ -1276,7 +1357,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 		(int tid, string path, SandboxReadReady ready) {
 			assert(tid == 17 && path == "/missing");
 			ready(SandboxReadResult(SandboxReadStatus.taskNotFound));
-		}, McpCallbacks.init, gate);
+		}, McpCallbacks.init, gate, ContentRoutes.init, git);
 	adapter.startHttpServer(null, null);
 	adapter.tls_ = tls;
 
@@ -1555,6 +1636,101 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 		unavailable);
 }
 
+unittest // Git routes validate query parameters before dispatching and preserve lookup results.
+{
+	enum commit = "/api/git-commit?";
+	enum file = "/api/git-commit-file?";
+	enum sha1 = "0123456789abcdef0123456789abcdef01234567";
+	enum sha256 = sha1 ~ "0123456789abcdef01234567";
+	enum repositories = "&repository=/second&repository=/first";
+	enum reason = "The task is archived";
+	enum payload = `{"kind":"text","hunks":[]}`;
+	int calls;
+	auto routes = GitRoutes(
+		(int tid, GitCommitQuery query, SandboxReadReady ready) {
+			++calls;
+			assert(query.repositories == ["/second", "/first"]);
+			switch (tid)
+			{
+			case 17:
+				assert(query.hash == "abcd");
+				ready(SandboxReadResult(SandboxReadStatus.ok, "application/json", `{"hash":"abcd"}`.asBytes));
+				break;
+			case 18:
+				assert(query.hash == sha256);
+				ready(SandboxReadResult(SandboxReadStatus.taskNotFound));
+				break;
+			case 19:
+				assert(query.hash == sha1);
+				ready(SandboxReadResult(status: SandboxReadStatus.unavailable, reason: reason));
+				break;
+			default: assert(0);
+			}
+		},
+		(int tid, GitCommitFileQuery query, SandboxReadReady ready) {
+			++calls;
+			assert(tid == 17);
+			if (query.oldPath is null)
+				assert(query == GitCommitFileQuery("/repo", sha1, "new name", "000000", "100755",
+					"0000000000000000000000000000000000000000", sha1));
+			else
+				assert(query == GitCommitFileQuery("/repo", sha1, "new name",
+					"100644", "100755", sha1, sha1, "old name"));
+			ready(SandboxReadResult(SandboxReadStatus.ok, "application/json", payload.asBytes));
+		},
+	);
+	HttpResponse get(string resource)
+	{
+		return requestOverUnixSocket(false, resource, "localhost", null, git: routes);
+	}
+
+	foreach (query; ["hash=abcd&repository=/repo", "tid=17&hash=abcd", "tid=17&hash=abc&repository=/repo",
+		"tid=17&hash=12xz&repository=/repo", "tid=17&hash=ABCD&repository=/repo",
+		"tid=17&hash=abcd&repository=relative", "tid=17&hash=abcd&repository=/with%00nul",
+		"tid=17&hash=" ~ sha1 ~ "a&repository=/repo",
+		"tid=17&hash=abcd&repository=/1&repository=/2&repository=/3&repository=/4&repository=/5"
+			~ "&repository=/6&repository=/7&repository=/8&repository=/9"])
+		assert(get(commit ~ query).status == HttpStatusCode.BadRequest, query);
+
+	import std.algorithm : countUntil;
+	import std.array : replace;
+	enum identity = "&old_mode=100644&new_mode=100755&old_oid=" ~ sha1 ~ "&new_oid=" ~ sha1;
+	enum validFile = "tid=17&repository=/repo&commit=" ~ sha1 ~ "&path=new%20name&old_path=old%20name" ~ identity;
+	foreach (query; [validFile.replace("commit=" ~ sha1, "commit=abcd"),
+		validFile.replace("commit=" ~ sha1, "commit=" ~ sha256),
+		validFile.replace("path=new%20name", "path=/absolute"),
+		validFile.replace("old_path=old%20name", "old_path=with%00nul"),
+		validFile ~ "&old_path=duplicate", validFile ~ "&repository=/duplicate"])
+		assert(get(file ~ query).status == HttpStatusCode.BadRequest, query);
+	foreach (field; ["&old_mode=100644", "&new_mode=100755", "&old_oid=" ~ sha1, "&new_oid=" ~ sha1])
+	{
+		auto key = field[0 .. field.countUntil('=') + 1];
+		foreach (query; [validFile.replace(field, ""), validFile.replace(field, key ~ "invalid"), validFile ~ field])
+			assert(get(file ~ query).status == HttpStatusCode.BadRequest, query);
+	}
+	assert(calls == 0);
+
+	auto success = get(commit ~ "tid=17&hash=abcd" ~ repositories);
+	assert(success.status == HttpStatusCode.OK && responseBody(success) == `{"hash":"abcd"}`);
+	assert(success.headers.get("Content-Type", "") == "application/json");
+	assert(success.headers.get("X-Content-Type-Options", "") == "nosniff");
+	assert(success.headers.get("Content-Security-Policy", "") == "sandbox; default-src 'none'");
+	assert(success.headers.get("Cache-Control", "") == "no-store");
+	auto missing = get(commit ~ "tid=18&hash=" ~ sha256 ~ repositories);
+	assert(missing.status == HttpStatusCode.NotFound && responseBody(missing) == "Task not found");
+	auto unavailable = get(commit ~ "tid=19&hash=" ~ sha1 ~ repositories);
+	assert(unavailable.status == HttpStatusCode.UnprocessableContent && responseBody(unavailable) == reason);
+	auto diff = get(file ~ validFile);
+	assert(diff.status == HttpStatusCode.OK && responseBody(diff) == payload);
+	assert(diff.headers.get("Cache-Control", "") == "no-store");
+	enum unpaired = "tid=17&repository=/repo&commit=" ~ sha1 ~ "&path=new%20name"
+		~ "&old_mode=000000&new_mode=100755&old_oid=0000000000000000000000000000000000000000&new_oid=" ~ sha1;
+	assert(get(file ~ unpaired).status == HttpStatusCode.OK);
+	foreach (suffix; ["&old_path=", "&old_path"])
+		assert(get(file ~ unpaired ~ suffix).status == HttpStatusCode.BadRequest);
+	assert(calls == 5);
+}
+
 unittest // Login redirects are restricted to safe local paths.
 {
 	import cydo.web.auth_http : sanitizeNext;
@@ -1659,7 +1835,8 @@ unittest // Protected routes reject unauthenticated subresource and upgrade requ
 	auto home = auth.get("/");
 	assert(home.status == HttpStatusCode.SeeOther);
 	assert(home.headers.get("Location", "") == "/auth/login?next=%2F");
-	foreach (resource; ["/assets/x.js", "/api/raw-source?tid=1&seq=1", "/api/live-file?tid=1&path=/file", "/ws"])
+	foreach (resource; ["/assets/x.js", "/api/raw-source?tid=1&seq=1", "/api/live-file?tid=1&path=/file",
+		"/api/git-commit", "/api/git-commit-file", "/ws"])
 		assert(auth.get(resource).status == HttpStatusCode.Unauthorized, resource);
 }
 
@@ -1943,6 +2120,13 @@ unittest // Raw source must not be cached.
 unittest // Live-file lookup failures must not be cached.
 {
 	assertAuthenticatedCachePolicy("/api/live-file?tid=17&path=/missing", HttpStatusCode.NotFound, "Task not found");
+}
+
+unittest // Authenticated Git route validation failures must not be cached.
+{
+	assertAuthenticatedCachePolicy("/api/git-commit?tid=17&hash=xyz", HttpStatusCode.BadRequest);
+	assertAuthenticatedCachePolicy("/api/git-commit-file?tid=17&repository=/repo&commit=abcd&path=file",
+		HttpStatusCode.BadRequest);
 }
 
 unittest // Authenticated status must not be cached.

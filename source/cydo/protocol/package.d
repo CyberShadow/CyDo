@@ -298,6 +298,81 @@ struct DirectoryListing
 	size_t total;
 }
 
+enum GitChangeStatus
+{
+	added,
+	copied,
+	deleted,
+	modified,
+	renamed,
+	type_changed,
+}
+
+struct GitPerson
+{
+	string name;
+	string email;
+	string date;
+}
+
+struct GitChangedFile
+{
+	GitChangeStatus status;
+	string path;
+	@JSONOptional string old_path;
+	string old_mode;
+	string new_mode;
+	string old_oid;
+	string new_oid;
+	bool binary;
+	uint added;
+	uint deleted;
+	@JSONOptional bool path_lossy;
+}
+
+struct GitMessageReference
+{
+	string text;
+	string hash;
+}
+
+struct GitCommitView
+{
+	string repository;
+	string hash;
+	string[] parents;
+	GitPerson author;
+	GitPerson committer;
+	string subject;
+	string body;
+	GitMessageReference[] message_references;
+	GitChangedFile[] files;
+	size_t total_files;
+}
+
+enum GitFileDiffKind
+{
+	text,
+	binary,
+	too_large,
+	no_content_change,
+}
+
+struct GitDiffHunk
+{
+	uint old_start;
+	uint old_lines;
+	uint new_start;
+	uint new_lines;
+	string[] lines;
+}
+
+struct GitFileDiff
+{
+	GitFileDiffKind kind;
+	GitDiffHunk[] hunks;
+}
+
 struct ServerStatusMessage
 {
 	string type = "server_status";

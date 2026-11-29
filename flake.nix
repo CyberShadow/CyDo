@@ -1535,6 +1535,7 @@ EOF
             CI = "1";
             # Build the real executable used by the CLI tests as a separate derivation.
             CYDO_TEST_CYDO_BIN = "${backendDebug}/bin/cydo";
+            CYDO_TEST_GIT_BIN = "${pkgs.git}/bin/git";
 
             # The Codex driver's exact-shape grammar transcribes the model
             # catalog compiled into this binary; a unit test reads the catalog

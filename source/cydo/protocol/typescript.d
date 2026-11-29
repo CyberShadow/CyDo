@@ -20,7 +20,7 @@ template tsTypeName(T)
 		enum tsTypeName = "string";
 	else static if (is(T == bool))
 		enum tsTypeName = "boolean";
-	else static if (is(T == int) || is(T == double) || is(T == float) || is(T == long) || is(T == size_t))
+	else static if (is(T == int) || is(T == uint) || is(T == double) || is(T == float) || is(T == long) || is(T == size_t))
 		enum tsTypeName = "number";
 	else static if (is(T == JSONFragment))
 		enum tsTypeName = "unknown";
@@ -265,10 +265,12 @@ string generateAll() pure
 	static foreach (S; DepStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind))
+	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
+		GitChangeStatus, GitFileDiffKind))
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerUi,
-		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing))
+		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing,
+		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileDiff))
 		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";

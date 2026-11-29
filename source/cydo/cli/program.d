@@ -261,6 +261,55 @@ static:
 		}
 	}
 
+	@(`Internal command that reads a Git commit inside a task's sandbox.`)
+	void readGitCommit(Parameter!(string, "Commit hash.") hash,
+		Parameter!(string[], "Absolute repository paths.") repositories)
+	{
+		import core.stdc.stdlib : exit;
+		import std.stdio : stdout;
+		import ae.utils.json : toJson;
+		import cydo.workflow.git_view : readGitCommitView, sandboxGitPath;
+
+		initializeProcessSignals();
+		try stdout.write(toJson(readGitCommitView(sandboxGitPath(), hash, repositories)));
+		catch (Exception e)
+		{
+			stderr.writeln(e.msg);
+			exit(1);
+		}
+	}
+
+	@(`Internal command that reads a Git file diff inside a task's sandbox.`)
+	void readGitDiff(Parameter!(string, "Absolute repository path.") repository,
+		Parameter!(string, "Full commit hash.") commit,
+		Parameter!(string, "Relative file path.") path,
+		Parameter!(string, "Old Git file mode.") oldMode,
+		Parameter!(string, "New Git file mode.") newMode,
+		Parameter!(string, "Old object ID.") oldOid,
+		Parameter!(string, "New object ID.") newOid,
+		Parameter!(string[], "Optional old file path.") oldPath)
+	{
+		import core.stdc.stdlib : exit;
+		import std.exception : enforce;
+		import std.stdio : stdout;
+		import ae.utils.json : toJson;
+		import cydo.workflow.git_view : GitCommitFileQuery, readGitFileDiff, sandboxGitPath;
+
+		initializeProcessSignals();
+		try
+		{
+			enforce(oldPath.length <= 1, "expected at most one old path");
+			enforce(!oldPath.length || oldPath[0].length, "expected a non-empty relative git path without NUL");
+			stdout.write(toJson(readGitFileDiff(sandboxGitPath(), GitCommitFileQuery(repository, commit, path,
+				oldMode, newMode, oldOid, newOid, oldPath.length ? oldPath[0] : null))));
+		}
+		catch (Exception e)
+		{
+			stderr.writeln(e.msg);
+			exit(1);
+		}
+	}
+
 	version (linux)
 	{
 		@(`Internal command that reads a file beneath a directory inside a task's sandbox.`)

@@ -82,6 +82,10 @@ export type SidebarSort = "creation" | "activity";
 
 export type DirectoryEntryKind = "directory" | "file" | "other" | "broken_symlink";
 
+export type GitChangeStatus = "added" | "copied" | "deleted" | "modified" | "renamed" | "type_changed";
+
+export type GitFileDiffKind = "text" | "binary" | "too_large" | "no_content_change";
+
 export interface ServerUsageUi {
   coloring: UsageColoring;
   remaining: boolean;
@@ -123,6 +127,57 @@ export interface DirectoryEntry {
 export interface DirectoryListing {
   entries: DirectoryEntry[];
   total: number;
+}
+
+export interface GitPerson {
+  name: string;
+  email: string;
+  date: string;
+}
+
+export interface GitChangedFile {
+  status: GitChangeStatus;
+  path: string;
+  old_path?: string;
+  old_mode: string;
+  new_mode: string;
+  old_oid: string;
+  new_oid: string;
+  binary: boolean;
+  added: number;
+  deleted: number;
+  path_lossy?: boolean;
+}
+
+export interface GitMessageReference {
+  text: string;
+  hash: string;
+}
+
+export interface GitCommitView {
+  repository: string;
+  hash: string;
+  parents: string[];
+  author: GitPerson;
+  committer: GitPerson;
+  subject: string;
+  body: string;
+  message_references: GitMessageReference[];
+  files: GitChangedFile[];
+  total_files: number;
+}
+
+export interface GitDiffHunk {
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: string[];
+}
+
+export interface GitFileDiff {
+  kind: GitFileDiffKind;
+  hunks: GitDiffHunk[];
 }
 
 export interface RequestHistory {
@@ -516,4 +571,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "03c11d1c786c85ac";
+export const PROTOCOL_FINGERPRINT = "05fb71cec2a0f589";

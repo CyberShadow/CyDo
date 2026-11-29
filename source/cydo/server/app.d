@@ -75,9 +75,10 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evalu
 import cydo.workflow.sessions.task_runner : TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
-	SandboxReadResult, SandboxReadStatus, SandboxReadReady,
+	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
 	RawSourceReady, TransportAdapter, WebSocketCallbacks;
+import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile;
 import cydo.workflow.usage.service : ClaudeUsageService;
 
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
@@ -513,6 +514,7 @@ class App
 			),
 			auth,
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &lookupContentFile),
+			GitRoutes(&lookupGitCommit, &lookupGitCommitFile),
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			tryGetTask: &tryGetArchiveTask,
@@ -1417,6 +1419,20 @@ class App
 
 		readInSandbox(tid, () => readShownFile(&taskSessionRunner.runInTaskSandbox, tid, path)
 			.then((ShownFile file) => SandboxReadResult(SandboxReadStatus.ok, file.mediaType, file.bytes)), ready);
+	}
+
+	private void lookupGitCommit(int tid, GitCommitQuery query, SandboxReadReady ready)
+	{
+		readInSandbox(tid, () => readGitCommit(&taskSessionRunner.runInTaskSandbox, tid, query)
+			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
+			ready);
+	}
+
+	private void lookupGitCommitFile(int tid, GitCommitFileQuery query, SandboxReadReady ready)
+	{
+		readInSandbox(tid, () => readGitCommitFile(&taskSessionRunner.runInTaskSandbox, tid, query)
+			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
+			ready);
 	}
 
 	private void readInSandbox(int tid, Promise!SandboxReadResult delegate() start, SandboxReadReady ready)
@@ -13279,6 +13295,121 @@ unittest // An archived task refuses live-file reads before building a launch or
 	assert(result.get.status == SandboxReadStatus.unavailable);
 	assert(result.get.reason == "The task is archived");
 	assert(!task.history.isLoaded && !task.history.isLoading);
+}
+
+unittest // Git lookups run the internal CLI and isolate Git from inherited settings.
+{
+	import core.sys.posix.sys.stat : chmod;
+	import std.conv : octal;
+	import std.path : dirName, isAbsolute;
+	import cydo.protocol : GitCommitView, GitFileDiff, GitFileDiffKind, GitDiffHunk;
+	import cydo.workflow.git_view : GitViewTestRepo;
+
+	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
+	assert(isAbsolute(cli) && exists(cli),
+		"CYDO_TEST_CYDO_BIN must name an existing absolute path. "
+		~ "Run nix develop -ic dub build and set CYDO_TEST_CYDO_BIN=$PWD/build/cydo.");
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	fixture.put("file", "content\n");
+	auto hash = fixture.commit("A commit from the requested repository");
+	auto other = GitViewTestRepo("sha1");
+	scope (exit) other.cleanup();
+	other.put("other", "different content\n");
+	other.commit("A commit from the inherited repository");
+
+	auto marker = buildPath(fixture.root, "helper-ran");
+	auto helper = buildPath(fixture.root, "helper");
+	write(helper, "#!/bin/sh\n: > '" ~ marker ~ "'\n");
+	assert(chmod((helper ~ "\0").ptr, octal!755) == 0);
+	write(buildPath(fixture.root, ".gitconfig"), "[core]\n\tfsmonitor = " ~ helper ~ "\n");
+
+	enum tid = 43;
+	auto app = new App();
+	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
+	auto task = &app.tasks[tid];
+	task.launch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
+			assert(id == tid);
+			snapshot.tid = id;
+			return true;
+		},
+	));
+	bool allowLaunch = true;
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int id) {
+			assert(id == tid && allowLaunch, "Archived Git reads must be refused before launch");
+			return task;
+		},
+		agentForTask: delegate Agent(int id) {
+			assert(0, "Git reads must reuse the existing launch");
+		},
+	));
+
+	void useGitPath(string path)
+	{
+		// Skip the runner's executable and invoke the freshly built test binary.
+		task.launch.sandboxPrefix = ["/bin/sh", "-c",
+			`export PATH="$2" GIT_DIR="$3" GIT_CONFIG_PARAMETERS="$4" HOME="$5"; cli="$1"; shift 6; exec "$cli" "$@"`,
+			"cydo", cli, path, buildPath(other.repo, ".git"), "'core.fsmonitor'='" ~ helper ~ "'", fixture.root];
+	}
+
+	SandboxReadResult lookup(bool file)
+	{
+		Nullable!SandboxReadResult result;
+		SandboxReadReady ready = (SandboxReadResult value) { result = value; };
+		if (file)
+			app.lookupGitCommitFile(tid, fixture.fileQuery(hash, "file"), ready);
+		else
+			app.lookupGitCommit(tid, GitCommitQuery(hash[0 .. 8], [fixture.repo]), ready);
+		socketManager.loop();
+		assert(!result.isNull, "Git lookup did not settle");
+		return result.get;
+	}
+
+	useGitPath(dirName(fixture.gitPath));
+	auto commit = lookup(false);
+	assert(commit.status == SandboxReadStatus.ok, commit.reason);
+	assert(commit.mediaType == "application/json");
+	auto view = jsonParse!GitCommitView(cast(string) commit.bytes);
+	assert(view.hash == hash && view.repository == fixture.repo);
+	assert(view.subject == "A commit from the requested repository");
+	auto file = lookup(true);
+	assert(file.status == SandboxReadStatus.ok, file.reason);
+	assert(file.mediaType == "application/json");
+	auto diff = jsonParse!GitFileDiff(cast(string) file.bytes);
+	assert(diff.kind == GitFileDiffKind.text);
+	assert(diff.hunks == [GitDiffHunk(0, 0, 1, 1, ["+content"])]);
+	assert(!exists(marker), "Inherited Git configuration invoked its helper");
+
+	auto testPath = buildPath(fixture.root, "bin");
+	mkdirRecurse(testPath);
+	useGitPath(testPath);
+	foreach (readFile; [false, true])
+	{
+		auto missing = lookup(readFile);
+		assert(missing.status == SandboxReadStatus.unavailable);
+		assert(missing.reason.canFind("git is not on PATH in this task's sandbox"), missing.reason);
+	}
+	auto fakeGit = buildPath(testPath, "git");
+	write(fakeGit, "#!/bin/sh\nprintf '%s\\n' 'git version 2.30.2'\n");
+	assert(chmod((fakeGit ~ "\0").ptr, octal!755) == 0);
+	foreach (readFile; [false, true])
+	{
+		auto outdated = lookup(readFile);
+		assert(outdated.status == SandboxReadStatus.unavailable);
+		assert(outdated.reason.canFind("older than 2.31"), outdated.reason);
+	}
+
+	task.archived = true;
+	allowLaunch = false;
+	foreach (readFile; [false, true])
+	{
+		auto archived = lookup(readFile);
+		assert(archived.status == SandboxReadStatus.unavailable);
+		assert(archived.reason == "The task is archived");
+	}
 }
 
 unittest // A draft title cleared during submission falls back to automatic generation.

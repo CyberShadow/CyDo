@@ -32,7 +32,7 @@ nix build         # Build the full application
 nix flake check   # Run all tests — the single "all tests pass" command
 nix eval .#checks.x86_64-linux --apply builtins.attrNames   # List individual checks
 nix build -L .#checks.x86_64-linux.{unittests,typecheck}    # Run selected checks
-nix develop -ic dub build && nix develop -ic env CYDO_TEST_CYDO_BIN=$PWD/build/cydo dub test
+nix develop -ic dub build && nix develop -ic env CYDO_TEST_CYDO_BIN=$PWD/build/cydo CYDO_TEST_GIT_BIN=$(command -v git) dub test
 nix develop -ic env -C tests CYDO_TEST_AGENT=claude playwright ...
 ```
 
