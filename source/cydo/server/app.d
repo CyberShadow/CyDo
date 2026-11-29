@@ -98,7 +98,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PathMode, SandboxConfig, WorkspaceConfig, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
-import cydo.domain.storage.persistence : LoadedHistory, Persistence, openDatabase;
+import cydo.domain.storage.persistence : LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
@@ -232,6 +232,14 @@ class App
 	private TransportAdapter transport;
 	private ControlServer controlServer;
 	private ClientHub clientHub;
+	private struct DraftConnection
+	{
+		ulong id;
+		string buildId;
+	}
+	private ulong nextDraftConnectionId;
+	private DraftConnection[WebSocketAdapter] draftConnections;
+	private ubyte[32][int] acceptanceClearedDrafts;
 	private bool[int] pendingHistoryOperations;
 	private TaskData[int] tasks;
 	private Persistence persistence;
@@ -997,7 +1005,9 @@ class App
 			tasks[rowTid] = move(td);
 			if (tasks[rowTid].status == TaskStatus.importable)
 			{
-				persistence.deleteTask(rowTid);
+				auto deleted = persistence.deleteTask(rowTid);
+				if (!deleted.isNull)
+					logDraftWrite(rowTid, deleted.get.status, "importable-startup-delete", deleted.get.draft, "");
 				taskSessionRunner.discardPendingExit(rowTid);
 				tasks.remove(rowTid);
 				continue;
@@ -1172,8 +1182,12 @@ class App
 		infof("shutdown() complete");
 	}
 
-	private void onWebSocketAccepted(WebSocketAdapter ws)
+	private void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
 	{
+		auto connection = DraftConnection(++nextDraftConnectionId,
+			frontendBuildId.length ? frontendBuildId : "-");
+		draftConnections[ws] = connection;
+		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
 		clientHub.add(ws);
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		ws.send(Data(buildTaskTypesList(
@@ -1204,6 +1218,11 @@ class App
 
 	private void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
 	{
+		if (auto connection = ws in draftConnections)
+		{
+			infof("draft-connection event=close conn=%d build=%s", connection.id, connection.buildId);
+			draftConnections.remove(ws);
+		}
 		clientHub.remove(ws);
 	}
 
@@ -1800,6 +1819,7 @@ class App
 		persistence.setTitle(tid, spec.title);
 		persistence.setCreatorTid(tid, spec.creatorTid);
 		persistence.setDraft(tid, spec.draft);
+		logDraftWrite(tid, task.status, "create-task-seed", "", spec.draft);
 		clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, spec.workspace,
 			spec.projectPath, 0, "")));
 		broadcastTaskUpdate(tid);
@@ -2377,6 +2397,8 @@ class App
 				auto oldDraft = accepted.draft;
 				accepted.draft = "";
 				persistence.setDraft(tid, "");
+				acceptanceClearedDrafts[tid] = draftHash(oldDraft);
+				logDraftWrite(tid, accepted.status, "acceptance-clear", oldDraft, "");
 				auto draftData = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, "")).representation);
 				clientHub.sendToSubscribed(tid, draftData);
 			}
@@ -2652,6 +2674,27 @@ class App
 		auto oldDraft = td.draft;
 		td.draft = draft;
 		persistence.setDraft(tid, draft);
+		auto connection = draftConnections.get(senderWs, DraftConnection(0, "-"));
+		// Diagnostic metadata never needs to deserialize an arbitrary JSON value.
+		auto rawTrigger = json.trigger.json;
+		string trigger;
+		switch (rawTrigger)
+		{
+			case `"mount"`: case `"registration"`: case `"edit"`: case `"blur"`: case `"pagehide"`:
+			case `"unmount"`: case `"submit-clear"`: case `"controlled-edit"`:
+			case `"controlled-task-created"`: case `"controlled-pagehide"`: case `"controlled-teardown"`:
+			case `"controlled-clear"`: case `"recovery"`: case `"recovery-replay"`:
+				trigger = rawTrigger[1 .. $ - 1];
+				break;
+			default:
+				trigger = rawTrigger.length ? "unknown" : "-";
+				break;
+		}
+		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
+		logDraftWrite(tid, td.status, "browser", oldDraft, draft, browser);
+		if (auto clearedHash = tid in acceptanceClearedDrafts)
+			if (td.status != TaskStatus.pending && *clearedHash == draftHash(draft))
+				warningf("draft-writeback tid=%d status=%s%s", tid, td.status, browser);
 		// Broadcast to every other client (not the sender): draft text is task metadata,
 		// not history-subscription-only state.
 		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
@@ -2681,7 +2724,10 @@ class App
 	private void deleteWorkflowTask(int tid)
 	{
 		workflowTools.onTaskTerminal(tid, true);
-		persistence.deleteTask(tid);
+		auto deleted = persistence.deleteTask(tid);
+		if (!deleted.isNull)
+			logDraftWrite(tid, deleted.get.status, "task-delete", deleted.get.draft, "");
+		acceptanceClearedDrafts.remove(tid);
 		taskSessionRunner.discardPendingExit(tid);
 		tasks.remove(tid);
 		workflowTools.removeDeletedBatchChild(tid);
@@ -3175,8 +3221,13 @@ class App
 		TaskData[int] stagedTasks;
 		ImportableScanRecord[int] stagedRecords;
 		int[] created;
+		Persistence.DeletedTaskDraft[int] deletedDrafts;
 		foreach (tid; existing)
-			persistence.deleteTask(tid);
+		{
+			auto deleted = persistence.deleteTask(tid);
+			if (!deleted.isNull)
+				deletedDrafts[tid] = deleted.get;
+		}
 		foreach (i, ref spec; accepted)
 		{
 			auto tid = persistence.createTask("", spec.projectPath, spec.agentName);
@@ -3214,6 +3265,8 @@ class App
 				"A stale discovery generation cannot replace importable session records");
 			foreach (tid; existing)
 			{
+				if (auto deleted = tid in deletedDrafts)
+					logDraftWrite(tid, deleted.status, "importable-refresh-delete", deleted.draft, "");
 				taskSessionRunner.discardPendingExit(tid);
 				tasks.remove(tid);
 			}
@@ -3228,6 +3281,7 @@ class App
 				auto td = tid in tasks;
 				assert(td !is null,
 					"Committed importable task is missing before its broadcast");
+				logDraftWrite(tid, TaskStatus.importable, "importable-create", "", "");
 				clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, "",
 					(*td).projectPath, 0, "")));
 				broadcastTaskUpdate(tid);
@@ -3256,6 +3310,7 @@ class App
 		import std.datetime : Clock;
 		td.createdAt = Clock.currStdTime;
 		td.lastActive = td.createdAt;
+		logDraftWrite(tid, td.status, "task-create", "", "");
 		tasks[tid] = move(td);
 		tasks[tid].processQueue = new StateQueue!ProcessState(
 			makeProcessQueueSF(tid),
@@ -6424,6 +6479,127 @@ unittest
 		.inFlightUiNonceGeneration) !is null);
 }
 
+version (unittest)
+{
+	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
+
+	private final class DraftTestLogger : Logger
+	{
+		string[] writes;
+		string[] warnings;
+		string[] connections;
+
+		this()
+		{
+			super(LogLevel.all);
+		}
+
+		override protected void writeLogMsg(ref LogEntry entry) @safe
+		{
+			import std.algorithm : startsWith;
+
+			if (entry.logLevel == LogLevel.info && entry.msg.startsWith("draft-write "))
+				writes ~= entry.msg.idup;
+			if (entry.logLevel == LogLevel.warning && entry.msg.startsWith("draft-writeback "))
+				warnings ~= entry.msg.idup;
+			if (entry.logLevel == LogLevel.info && entry.msg.startsWith("draft-connection "))
+				connections ~= entry.msg.idup;
+		}
+	}
+}
+
+@("Deleting an unpublished fork audits and removes its persisted draft")
+unittest
+{
+	import cydo.domain.storage.persistence : createForkTask;
+	import std.algorithm : any;
+	import std.conv : to;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	auto childTid = createForkTask(app.persistence, fixture.tid, "fork-session",
+		app.tasks[fixture.tid].projectPath, "local", "Fork source");
+	app.persistence.setDraft(childTid, "fork draft");
+	assert(childTid !in app.tasks);
+	assert(app.persistence.loadTasks().any!(row => row.tid == childTid));
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	app.deleteWorkflowTask(childTid);
+
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 1 && rows[0].tid == fixture.tid);
+	assert(childTid !in app.tasks);
+	assert(logger.writes == [
+		format!"draft-write tid=%d status=completed site=task-delete old_len=10 old_hash=20677293 new_len=0 new_hash=e3b0c442"(childTid),
+	], logger.writes.to!string);
+}
+
+@("Draft writeback warns only when a browser restores the exact accepted draft")
+unittest
+{
+	import std.conv : to;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].agentName = "test";
+	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	auto peer = new SubmissionCaptureWebSocket;
+	peer.handleDisconnect = (string reason, DisconnectType type) {
+		app.onWebSocketDisconnected(peer, reason, type);
+	};
+	app.onWebSocketAccepted(peer, "frontend-test");
+
+	void save(string draft, string rawTrigger)
+	{
+		app.handleWsMessage(peer, format!`{"type":"set_draft","tid":%d,"content":%s,"trigger":%s}`(
+			tid, toJson(draft), rawTrigger));
+		assert(app.persistence.loadTasks()[0].draft == draft);
+	}
+
+	save("seed", `"controlled-edit"`);
+	assert(logger.warnings.length == 0);
+	app.handleUserMessage(fixture.socket,
+		testBrowserSubmission(tid, "seed", "00000000-0000-4000-8000-000000000056"));
+	drainNextTicks();
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].draft == "");
+
+	save("edit", `"edit"`);
+	assert(logger.warnings.length == 0);
+	save("seed", `"blur"`);
+	save("edit", `{"source":"edit"}`);
+	assert(logger.writes == [
+		format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=19b25856 conn=1 build=frontend-test trigger=controlled-edit"(tid),
+		format!"draft-write tid=%d status=active site=acceptance-clear old_len=4 old_hash=19b25856 new_len=0 new_hash=e3b0c442"(tid),
+		format!"draft-write tid=%d status=active site=browser old_len=0 old_hash=e3b0c442 new_len=4 new_hash=262121c5 conn=1 build=frontend-test trigger=edit"(tid),
+		format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=262121c5 new_len=4 new_hash=19b25856 conn=1 build=frontend-test trigger=blur"(tid),
+		format!"draft-write tid=%d status=active site=browser old_len=4 old_hash=19b25856 new_len=4 new_hash=262121c5 conn=1 build=frontend-test trigger=unknown"(tid),
+	], logger.writes.to!string);
+	assert(logger.warnings == [
+		format!"draft-writeback tid=%d status=active conn=1 build=frontend-test trigger=blur"(tid),
+	], logger.warnings.to!string);
+	peer.disconnect("test complete", DisconnectType.requested);
+	assert(logger.connections == [
+		"draft-connection event=open conn=1 build=frontend-test",
+		"draft-connection event=close conn=1 build=frontend-test",
+	], logger.connections.to!string);
+}
+
 unittest
 {
 	auto dbPath = buildPath(tempDir(), "cydo-app-browser-acceptance.sqlite");
@@ -7434,6 +7610,8 @@ unittest
 
 	void assertUserTaskDraft()
 	{
+		import std.conv : to;
+
 		fixture.socket.sent = null;
 		auto sendCount = fixture.session.sendCalls;
 		launchSawAssignedWorktree = false;
@@ -7442,8 +7620,16 @@ unittest
 		auto workspaceAgent = fixture.app.defaultAgentName(spec.workspace);
 		assert(workspaceAgent != fixture.app.tasks[spec.creatorTid].agentName);
 		assert(workspaceAgent != fixture.app.defaultAgentName(""));
+		auto previousLogger = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLogger;
+		auto logger = new DraftTestLogger;
+		stdThreadLocalLog = logger;
 		auto tid = fixture.app.createUserTask(spec);
 		drainNextTicks();
+		assert(logger.writes == [
+			format!"draft-write tid=%d status=pending site=task-create old_len=0 old_hash=e3b0c442 new_len=0 new_hash=e3b0c442"(tid),
+			format!"draft-write tid=%d status=pending site=create-task-seed old_len=0 old_hash=e3b0c442 new_len=25 new_hash=78eefed2"(tid),
+		], logger.writes.to!string);
 
 		auto task = &fixture.app.tasks[tid];
 		assert(task.status == TaskStatus.pending && task.entryPoint == spec.entryPoint);
@@ -7466,6 +7652,12 @@ unittest
 		auto snapshot = updated["task"];
 		assert(snapshot["tid"].integer == tid && snapshot["draft"].str == spec.draft
 			&& snapshot["creator_tid"].integer == spec.creatorTid);
+
+		fixture.app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: tid));
+		assert(tid !in fixture.app.tasks);
+		assert(logger.writes.length == 3);
+		assert(logger.writes[$ - 1] ==
+			format!"draft-write tid=%d status=pending site=task-delete old_len=25 old_hash=78eefed2 new_len=0 new_hash=e3b0c442"(tid));
 	}
 
 	void assertUserTaskStart(string title)
@@ -10637,6 +10829,78 @@ version (unittest) private final class CodexOfferFixture
 		assert(app.importableScanRecords_.length == 1, "Reconciliation must publish the Codex offer");
 		tid = app.importableScanRecords_.keys[0];
 	}
+}
+
+@("Rolling back importable reconciliation emits no draft audit logs")
+unittest
+{
+	import std.algorithm : any;
+	import std.conv : to;
+	import std.exception : assertThrown;
+
+	class AbortReconciliation : Exception
+	{
+		this() { super("Abort reconciliation"); }
+	}
+
+	auto root = buildPath(tempDir(), "cydo-app-codex-offer-rollback");
+	scope (exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto offer = fixture.tid in app.tasks;
+	auto record = app.importableScanRecords_[fixture.tid];
+	auto spec = ImportableTaskSpec(offer.projectPath, offer.agentName, offer.title,
+		offer.lastActive, record);
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	assertThrown!AbortReconciliation(app.withDiscoveryMutationTransaction(() {
+		auto publish = app.reconcileImportableTasks(2, [spec]);
+		assert(publish !is null);
+		auto staged = app.persistence.loadTasks();
+		assert(!staged.any!(row => row.tid == fixture.tid));
+		assert(staged.any!(row => row.status == "importable" && row.tid != fixture.tid));
+		throw new AbortReconciliation;
+	}));
+
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 2 && rows.any!(row => row.tid == fixture.tid && row.status == "importable"));
+	assert(fixture.tid in app.tasks);
+	assert(logger.writes.length == 0, logger.writes.to!string);
+}
+
+@("Refreshing importable tasks logs draft creation and deletion")
+unittest
+{
+	import std.conv : to;
+
+	auto previousLogger = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLogger;
+	auto logger = new DraftTestLogger;
+	stdThreadLocalLog = logger;
+
+	auto root = buildPath(tempDir(), "cydo-app-codex-offer-draft-logs");
+	scope (exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+
+	ImportableReconciliationCommit publish;
+	app.withDiscoveryMutationTransaction(() {
+		publish = app.reconcileImportableTasks(2, []);
+	});
+	assert(logger.writes.length == 1, "Draft deletion must be audited during publication");
+	assert(fixture.tid in app.tasks);
+	publish();
+	assert(fixture.tid !in app.tasks);
+	assert(logger.writes == [
+		format!"draft-write tid=%d status=importable site=importable-create old_len=0 old_hash=e3b0c442 new_len=0 new_hash=e3b0c442"(fixture.tid),
+		format!"draft-write tid=%d status=importable site=importable-refresh-delete old_len=0 old_hash=e3b0c442 new_len=0 new_hash=e3b0c442"(fixture.tid),
+	], logger.writes.to!string);
 }
 
 unittest

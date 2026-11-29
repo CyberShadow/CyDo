@@ -7,6 +7,7 @@ import {
   useMemo,
   useCallback,
 } from "preact/hooks";
+import type { DraftSaveTrigger } from "../connection";
 import { useDevMode } from "../devMode";
 import type { ImageAttachment } from "../draftReconciler";
 import { isHeicType, sniffImageType } from "../imageSniff";
@@ -39,11 +40,12 @@ interface OrdinaryProps extends CommonProps {
   mode?: "ordinary";
   onSend: (text: string, images?: ImageAttachment[]) => void;
   sessionId: string;
+  tid?: number;
   inputDraft?: string;
   onInputDraftConsumed?: () => void;
   serverDraft?: string;
   ordinaryDraftStore: OrdinaryDraftStore;
-  onSaveDraft?: (text: string) => void;
+  onSaveDraft?: (text: string, trigger: DraftSaveTrigger) => boolean;
   suggestions?: string[];
   suggestionsTraceId?: string;
   onSuggestionFeedback?: (traceId: string, note: string) => void;
@@ -66,12 +68,14 @@ export type InputBoxProps = OrdinaryProps | ControlledProps;
 function debounce<A extends unknown[]>(
   fn: (...args: A) => void,
   ms: number,
-): ((...args: A) => void) & { cancel: () => void; flush: () => void } {
+): ((...args: A) => void) & {
+  cancel: () => void;
+  flush: (...overrideArgs: [] | A) => void;
+} {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pendingArgs: A | null = null;
 
-  const invoke = () => {
-    const args = pendingArgs;
+  const invoke = (args = pendingArgs) => {
     timer = null;
     pendingArgs = null;
     if (args === null) throw new Error("Debounced call is missing arguments");
@@ -92,10 +96,10 @@ function debounce<A extends unknown[]>(
     }
     pendingArgs = null;
   };
-  debounced.flush = () => {
+  debounced.flush = (...overrideArgs: [] | A) => {
     if (timer === null) return;
     clearTimeout(timer);
-    invoke();
+    invoke(overrideArgs.length ? (overrideArgs as A) : pendingArgs);
   };
   return debounced;
 }
@@ -500,6 +504,7 @@ function OrdinaryInputBox({
   heicConversion,
   getHeicConversion,
   sessionId,
+  tid,
   inputDraft,
   onInputDraftConsumed,
   serverDraft,
@@ -522,8 +527,12 @@ function OrdinaryInputBox({
   const textareaRef = inputRef ?? internalRef;
   const textRef = useRef(text);
   const draftActive = useRef(false);
+  const userEdited = useRef(false);
+  const serverDraftRef = useRef(serverDraft);
+  serverDraftRef.current = serverDraft;
 
   const applyText = useCallback((next: string) => {
+    if (next !== textRef.current) userEdited.current = false;
     textRef.current = next;
     setText(next);
   }, []);
@@ -554,18 +563,41 @@ function OrdinaryInputBox({
     sessionId,
   );
 
+  const saveDraft = useCallback(
+    (draft: string, trigger: DraftSaveTrigger, edited = userEdited.current) => {
+      if (onSaveDraft?.(draft, trigger) && !edited) {
+        // FNV-1a over UTF-16 code units keeps the warning synchronous.
+        let hash = 2166136261;
+        for (let i = 0; i < draft.length; i++) {
+          hash = Math.imul(hash ^ draft.charCodeAt(i), 16777619);
+        }
+        console.warn("draft-save-without-input", {
+          tid,
+          trigger,
+          draftLength: draft.length,
+          draftHash: (hash >>> 0).toString(16).padStart(8, "0"),
+          editorLength: textRef.current.length,
+          storeLength: ordinaryDraftStore.read(sessionId)?.length,
+          serverLength: serverDraftRef.current?.length,
+          active: draftActive.current,
+        });
+      }
+    },
+    [onSaveDraft, ordinaryDraftStore, sessionId, tid],
+  );
+
   const saveDraftDebounced = useMemo(
     () =>
-      debounce(() => {
-        if (draftActive.current) onSaveDraft?.(textRef.current);
+      debounce((trigger: DraftSaveTrigger) => {
+        if (draftActive.current) saveDraft(textRef.current, trigger);
       }, 500),
-    [onSaveDraft, ordinaryDraftStore, sessionId],
+    [saveDraft],
   );
   const previousOnSaveDraft = useRef(onSaveDraft);
 
   useLayoutEffect(() => {
     const flushDraft = () => {
-      saveDraftDebounced.flush();
+      saveDraftDebounced.flush("pagehide");
     };
     const invalidate = () => {
       draftActive.current = false;
@@ -584,12 +616,12 @@ function OrdinaryInputBox({
     const previous = previousOnSaveDraft.current;
     previousOnSaveDraft.current = onSaveDraft;
     if (textRef.current) {
-      if (!previous && onSaveDraft) onSaveDraft(textRef.current);
-      else saveDraftDebounced();
+      if (!previous && onSaveDraft) saveDraft(textRef.current, "registration");
+      else saveDraftDebounced("mount");
     }
 
     return () => {
-      flushDraft();
+      saveDraftDebounced.flush("unmount");
       invalidate();
       unregister();
     };
@@ -598,6 +630,7 @@ function OrdinaryInputBox({
     applyText,
     onSaveDraft,
     ordinaryDraftStore,
+    saveDraft,
     saveDraftDebounced,
     sessionId,
   ]);
@@ -605,7 +638,8 @@ function OrdinaryInputBox({
   const handleChange = (next: string) => {
     if (!draftActive.current) return;
     writeText(next);
-    saveDraftDebounced();
+    userEdited.current = true;
+    saveDraftDebounced("edit");
   };
 
   useEffect(() => {
@@ -677,10 +711,11 @@ function OrdinaryInputBox({
     if (!draftActive.current) return;
     const trimmed = text.trim();
     if (!trimmed && images.length === 0) return;
+    const edited = userEdited.current;
     writeText("");
     setImages([]);
     saveDraftDebounced.cancel();
-    onSaveDraft?.("");
+    saveDraft("", "submit-clear", edited);
     sendMessage(trimmed, images.length > 0 ? images : undefined);
     textareaRef.current?.focus();
   };
@@ -774,7 +809,7 @@ function OrdinaryInputBox({
           handleChange((event.target as HTMLTextAreaElement).value);
         }}
         onBlur={() => {
-          onSaveDraft?.(textRef.current);
+          saveDraft(textRef.current, "blur");
         }}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}

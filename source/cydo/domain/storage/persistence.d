@@ -4,6 +4,24 @@ import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 
+package(cydo) ubyte[32] draftHash(string text)
+{
+	import std.digest.sha : sha256Of;
+	return sha256Of(text);
+}
+
+package(cydo) void logDraftWrite(int tid, string status, string site,
+	string oldDraft, string newDraft, string browser = "")
+{
+	import std.digest : LetterCase, toHexString;
+	import std.logger : infof;
+
+	auto oldHash = toHexString!(LetterCase.lower)(draftHash(oldDraft));
+	auto newHash = toHexString!(LetterCase.lower)(draftHash(newDraft));
+	infof("draft-write tid=%d status=%s site=%s old_len=%d old_hash=%s new_len=%d new_hash=%s%s",
+		tid, status, site, oldDraft.length, oldHash[0 .. 8], newDraft.length, newHash[0 .. 8], browser);
+}
+
 /// Open the cydo database, preferring the legacy data/cydo.db if present.
 Persistence openDatabase()
 {
@@ -479,11 +497,23 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET draft = ? WHERE tid = ?".exec(draft, tid);
 	}
 
-	void deleteTask(int tid)
+	struct DeletedTaskDraft
 	{
+		string status;
+		string draft;
+	}
+
+	auto deleteTask(int tid)
+	{
+		import std.typecons : Nullable, nullable;
+
 		db.stmt!"DELETE FROM task_deps WHERE parent_tid = ? OR child_tid = ?".exec(tid, tid);
 		db.stmt!"DELETE FROM questions WHERE asker_tid = ? OR answerer_tid = ?".exec(tid, tid);
-		db.stmt!"DELETE FROM tasks WHERE tid = ?".exec(tid);
+		Nullable!DeletedTaskDraft deleted;
+		foreach (string status, string draft;
+			db.stmt!"DELETE FROM tasks WHERE tid = ? RETURNING COALESCE(status, 'completed'), draft".iterate(tid))
+			deleted = nullable(DeletedTaskDraft(status, draft));
+		return deleted;
 	}
 
 	void setYieldedOutcome(int tid, string resultText)

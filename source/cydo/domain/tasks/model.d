@@ -1305,6 +1305,7 @@ struct WsMessage
 	string tool_use_id;
 	string trace_id;
 	string note;
+	@JSONOptional JSONFragment trigger;
 }
 
 struct TaskCreatedMessage

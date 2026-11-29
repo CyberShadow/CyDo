@@ -90,7 +90,7 @@ function installPassiveObserver(page: Page): PageObserver {
   let sequence = 0;
 
   page.on("websocket", (socket) => {
-    if (!socket.url().endsWith("/ws")) return;
+    if (new URL(socket.url()).pathname !== "/ws") return;
     socket.on("framesent", (event) => {
       const frame = parseControlFrame(event.payload.toString());
       if (frame?.type) outbound.push({ sequence: ++sequence, frame });
@@ -137,7 +137,7 @@ async function installOutboundHoldingObserver(
     throw new Error("WebSocket route was not installed");
   };
 
-  await page.routeWebSocket(/\/ws$/, (browserSocket) => {
+  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
     const serverSocket = browserSocket.connectToServer();
 
     const forwardBrowserFrame = (entry: {

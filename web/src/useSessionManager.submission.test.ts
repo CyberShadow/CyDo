@@ -1570,13 +1570,14 @@ describe("submission acknowledgement routing", () => {
         workspace: "source",
         project_path: "/source-project",
       } satisfies ControlMessage);
-      manager!.saveDraft(73, "ordinary local draft");
+      manager!.saveDraft(73, "ordinary local draft", "edit");
     });
 
     const task = (await renderManager()).getByTid(73);
     expect(testState.connection!.saveDraft).toHaveBeenCalledWith(
       73,
       "ordinary local draft",
+      "edit",
     );
     expect(task?.serverDraft).toBeUndefined();
     expect(task?.title).toBe("ordinary local draft");
@@ -1816,6 +1817,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "next local edit",
+      "controlled-edit",
     );
   });
 
@@ -2384,8 +2386,8 @@ describe("submission acknowledgement routing", () => {
     });
     await waitFor(() => {
       expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "local A"],
-        [92, "local B"],
+        [91, "local A", "controlled-edit"],
+        [92, "local B", "controlled-edit"],
       ]);
     });
     expect(connection.createTask).not.toHaveBeenCalled();
@@ -2664,6 +2666,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledWith(
       91,
       "edited before catalog",
+      "controlled-edit",
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
@@ -2916,6 +2919,7 @@ describe("submission acknowledgement routing", () => {
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           95,
           "local edit",
+          "controlled-edit",
         );
       expect(imageStore.entries.get(view.editorId)).toBe(image);
       expect(image.images).toHaveLength(1);
@@ -2974,7 +2978,11 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(96, edit);
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        96,
+        edit,
+        "controlled-edit",
+      );
     },
   );
 
@@ -3021,6 +3029,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       96,
       "merged server text",
+      "controlled-edit",
     );
   });
 
@@ -4065,6 +4074,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         61,
         pending.text,
+        "controlled-edit",
       );
       await act(() => {
         rejectSubmission("submission-uuid", 61);
@@ -4161,7 +4171,11 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
-      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(tid, "");
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        "",
+        "controlled-clear",
+      );
       expect(testState.navigate).not.toHaveBeenCalled();
       expect(testState.route.tid).toBe(String(tid));
       const closed = await renderManager();
@@ -4365,6 +4379,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         901,
         draft,
+        "recovery",
         rejected!.nonce,
       );
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(draft);
@@ -4470,6 +4485,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       901,
       draft,
+      "recovery",
       expect.any(String),
     );
     expect(manager!.getByTid(901)!.messages).toMatchObject([
@@ -4539,13 +4555,13 @@ describe("submission acknowledgement routing", () => {
       const task = manager!.getByTid(901)!;
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
       expect(connection.saveDraft.mock.calls).toEqual([
-        [901, text, nonce],
-        [901, text, nonce],
+        [901, text, "recovery", nonce],
+        [901, text, "recovery-replay", nonce],
       ]);
 
       const edited = text + " edited";
       await act(() => {
-        manager!.saveDraft(901, edited);
+        manager!.saveDraft(901, edited, "edit");
       });
       const replacement = testState.outboxEntries[0]!;
       expect(replacement.nonce).not.toBe(nonce);
@@ -4904,6 +4920,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       903,
       "replay after reset",
+      "recovery",
       "survive-reconnect",
     );
     const task = manager!.getByTid(903)!;
@@ -5046,6 +5063,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledWith(
       tid,
       "latest detached text",
+      "controlled-task-created",
     );
     expect(connection.setEntryPoint.mock.invocationCallOrder[0]).toBeLessThan(
       connection.setAgentName.mock.invocationCallOrder[0]!,
@@ -5560,6 +5578,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         71,
         "detached pagehide edit",
+        "controlled-pagehide",
       );
     } finally {
       await act(() => {
@@ -5569,6 +5588,27 @@ describe("submission acknowledgement routing", () => {
         Object.defineProperty(globalThis, "window", previousWindow);
       else Reflect.deleteProperty(globalThis, "window");
     }
+  });
+
+  it("flushes a pending numeric save when the manager unmounts", async () => {
+    const view = await prepareEditableDraft();
+    const connection = testState.connection!;
+    connection.saveDraft.mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await act(() => {
+      view.onTextChange("pending teardown edit");
+    });
+    expect(connection.saveDraft).not.toHaveBeenCalled();
+
+    await act(() => {
+      render(null, root);
+      vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
+    });
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      71,
+      "pending teardown edit",
+      "controlled-teardown",
+    );
   });
 
   it("drops a detached pending save when the transport epoch closes", async () => {
@@ -5649,6 +5689,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "one local edit",
+      "controlled-edit",
     );
     expect(connection.setEntryPoint).not.toHaveBeenCalled();
     expect(connection.setAgentName).not.toHaveBeenCalled();
@@ -5723,6 +5764,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       71,
       "two route changes",
+      "controlled-edit",
     );
   });
 
@@ -5785,6 +5827,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "latest local edit",
+      "controlled-edit",
     );
   });
 
@@ -5820,6 +5863,7 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
       95,
       "settled local text",
+      "controlled-edit",
     );
   });
 
@@ -5866,7 +5910,11 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
-    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(95, "edit 4");
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      95,
+      "edit 4",
+      "controlled-edit",
+    );
   });
 
   it.each([false, true])(
@@ -5905,8 +5953,8 @@ describe("submission acknowledgement routing", () => {
         });
       }
       expect(connection.saveDraft.mock.calls).toEqual([
-        [95, "first settled edit"],
-        [95, "second settled edit"],
+        [95, "first settled edit", "controlled-edit"],
+        [95, "second settled edit", "controlled-edit"],
       ]);
     },
   );
@@ -6089,6 +6137,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
         95,
         "settled local text",
+        "controlled-edit",
       );
       testState.route.tid = "95";
       const controlled = await renderManager();
@@ -6465,8 +6514,8 @@ describe("submission acknowledgement routing", () => {
         window.dispatchEvent(new Event("pagehide"));
       });
       expect(connection.saveDraft.mock.calls).toEqual([
-        [91, "edit 91"],
-        [92, "edit 92"],
+        [91, "edit 91", "controlled-pagehide"],
+        [92, "edit 92", "controlled-pagehide"],
       ]);
       await act(() => {
         vi.runOnlyPendingTimers();

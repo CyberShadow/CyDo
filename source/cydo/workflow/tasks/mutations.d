@@ -20,7 +20,7 @@ import cydo.agent.contract : Agent, FileRevertPreview, PersistedHistoryBoundary,
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession;
-import cydo.domain.storage.persistence : Persistence, createForkTask;
+import cydo.domain.storage.persistence : Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, ErrorMessage,
 	extractEventFromEnvelope,
@@ -730,7 +730,10 @@ private:
 			host_.setTitle(childTid, newTd.title);
 			newTd.draft = childSpec.draft;
 			if (newTd.draft.length > 0)
+			{
 				host_.persistence().setDraft(childTid, newTd.draft);
+				logDraftWrite(childTid, newTd.status, "fork-seed", "", newTd.draft);
+			}
 			host_.putTask(childTid, move(newTd));
 			auto child = host_.getTask(childTid);
 			assert(child !is null, "Fork child task must exist after insertion");

@@ -26,7 +26,7 @@ import type {
 import type { HeicConversionStatus, Notice } from "../protocol";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { NoticeBar } from "./NoticeBar";
-import type { ConnectionStatus } from "../connection";
+import type { ConnectionStatus, DraftSaveTrigger } from "../connection";
 import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
 import { MessageList } from "./MessageList";
@@ -70,7 +70,11 @@ interface Props {
   onUndoDismiss: (tid: number) => void;
   onClearInputDraft: (tid: number) => void;
   ordinaryDraftStore: OrdinaryDraftStore;
-  onSaveDraft?: (tid: number, draft: string) => void;
+  onSaveDraft?: (
+    tid: number,
+    draft: string,
+    trigger: DraftSaveTrigger,
+  ) => boolean;
   addToast?: (level: ToastEntry["level"], message: string) => void;
   onAskUserResponse: (tid: number, content: string) => void;
   onPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
@@ -254,7 +258,8 @@ function SessionViewInner({
   });
 
   const handleSaveDraft = useCallback(
-    (draft: string) => onSaveDraft?.(tid, draft),
+    (draft: string, trigger: DraftSaveTrigger) =>
+      onSaveDraft?.(tid, draft, trigger) ?? false,
     [onSaveDraft, tid],
   );
 
@@ -631,6 +636,7 @@ function SessionViewInner({
             stdinClosed={task.stdinClosed}
             disabled={connectionStatus !== "connected"}
             sessionId={task.uuid}
+            tid={tid}
             inputDraft={task.inputDraft}
             onInputDraftConsumed={handleInputDraftConsumed}
             serverDraft={task.serverDraft}

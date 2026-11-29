@@ -268,6 +268,7 @@ string generateAll() pure
 		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";
+	out_ ~= generateStruct!SetDraftRequest() ~ "\n";
 
 	// Event structs
 	static foreach (S; EventStructs)

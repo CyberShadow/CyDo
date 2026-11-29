@@ -13,7 +13,11 @@ import {
   useMemo,
 } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import { Connection, type ConnectionStatus } from "./connection";
+import {
+  Connection,
+  type ConnectionStatus,
+  type DraftSaveTrigger,
+} from "./connection";
 import type {
   AgentUsageMessage,
   AgnosticEvent,
@@ -70,6 +74,7 @@ import {
   isActiveObservation,
   reduceDraft,
   type DraftEffect,
+  type DraftFlushTrigger,
   type DraftEvent,
   type EditorState,
   type DraftState,
@@ -227,7 +232,7 @@ export interface TaskManager {
   clearInputDraft: (tid: number) => void;
   setTaskTitle: (tid: number, title: string) => void;
   setArchived: (tid: number, archived: boolean) => void;
-  saveDraft: (tid: number, draft: string) => void;
+  saveDraft: (tid: number, draft: string, trigger: DraftSaveTrigger) => boolean;
   sendAskUserResponse: (tid: number, content: string) => void;
   sendPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   sendPermissionPromptResponse: (
@@ -1237,10 +1242,11 @@ export function useTaskManager(
   );
 
   const saveDraft = useCallback(
-    (tid: number, draft: string) => {
+    (tid: number, draft: string, trigger: DraftSaveTrigger) => {
       const recovery = outbox
         .byTid(tid)
         .find((entry) => entry.recoveredDraft !== undefined);
+      let sent: boolean | undefined;
       if (recovery) {
         const entry =
           recovery.recoveredDraft === draft
@@ -1251,12 +1257,12 @@ export function useTaskManager(
                 recoveredDraft: draft,
               };
         if (entry !== recovery) outbox.add(entry);
-        connRef.current?.saveDraft(tid, draft, entry.nonce);
+        sent = connRef.current?.saveDraft(tid, draft, trigger, entry.nonce);
       } else {
-        connRef.current?.saveDraft(tid, draft);
+        sent = connRef.current?.saveDraft(tid, draft, trigger);
       }
       const task = findByTid(tid);
-      if (!task) return;
+      if (!task) return sent ?? false;
       let updated: TaskState | null = null;
       if (!draft && task.serverDraft !== undefined) {
         updated = { ...task, serverDraft: undefined };
@@ -1267,8 +1273,8 @@ export function useTaskManager(
           updated = { ...(updated ?? task), title };
         }
       }
-      if (!updated) return;
-      commitTask(task.uuid, updated);
+      if (updated) commitTask(task.uuid, updated);
+      return sent ?? false;
     },
     [commitTask],
   );
@@ -1393,11 +1399,11 @@ export function useTaskManager(
             break;
 
           case "set-draft":
-            connRef.current?.saveDraft(effect.tid, effect.text);
+            connRef.current?.saveDraft(effect.tid, effect.text, effect.trigger);
             break;
 
           case "clear-task-draft":
-            saveDraft(effect.tid, "");
+            saveDraft(effect.tid, "", "controlled-clear");
             break;
 
           case "project-draft":
@@ -2059,7 +2065,7 @@ export function useTaskManager(
                 // Replace the replayable entry before attempting the network write.
                 outbox.add({ ...entry, content: [], recoveredDraft: draft });
                 ordinaryDraftStore.write(task.uuid, draft);
-                saveDraft(tid, draft);
+                saveDraft(tid, draft, "recovery");
                 recovered = true;
               }
             }
@@ -2447,7 +2453,7 @@ export function useTaskManager(
   );
 
   useEffect(() => {
-    const conn = new Connection();
+    const conn = new Connection(localBuildId);
     connRef.current = conn;
 
     // Buffer incoming messages and flush on rAF so that hundreds of replay
@@ -2653,17 +2659,21 @@ export function useTaskManager(
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    const flushPendingDraftSaves = () => {
+    const flushPendingDraftSaves = (trigger: DraftFlushTrigger) => {
       for (const runtime of saveRuntimeRef.current.values()) {
         const result = applyDraftEvent({
           type: "flush",
           editorId: runtime.editorId,
+          trigger,
         });
         executeDraftEffects(result.effects);
       }
     };
+    const onPageHide = () => {
+      flushPendingDraftSaves("controlled-pagehide");
+    };
     if (typeof window !== "undefined")
-      window.addEventListener("pagehide", flushPendingDraftSaves);
+      window.addEventListener("pagehide", onPageHide);
 
     const cancelDraftTimers = () => {
       for (const runtime of createRuntimeRef.current.values())
@@ -2786,8 +2796,8 @@ export function useTaskManager(
       cancelPendingFlush();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (typeof window !== "undefined")
-        window.removeEventListener("pagehide", flushPendingDraftSaves);
-      flushPendingDraftSaves();
+        window.removeEventListener("pagehide", onPageHide);
+      flushPendingDraftSaves("controlled-teardown");
       cancelDraftTimers();
       if (controlledImageStore) resetControlledImageStore(controlledImageStore);
       ordinaryDraftStore.clear();
@@ -2881,7 +2891,7 @@ export function useTaskManager(
         const task = findByTid(entry.tid)!;
         ordinaryDraftStore.ensure(task.uuid, task.serverDraft ?? "");
         ordinaryDraftStore.write(task.uuid, entry.recoveredDraft);
-        saveDraft(entry.tid, entry.recoveredDraft);
+        saveDraft(entry.tid, entry.recoveredDraft, "recovery-replay");
         continue;
       }
       if (outboxAttemptedNoncesRef.current.has(entry.nonce)) continue;

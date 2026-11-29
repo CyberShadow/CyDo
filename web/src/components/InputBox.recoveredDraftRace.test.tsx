@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { options, render } from "preact";
 import { act } from "preact/test-utils";
+import type { DraftSaveTrigger } from "../connection";
 import { InputBox } from "./InputBox";
 import {
   createOrdinaryDraftStore,
@@ -55,7 +56,7 @@ interface MountOptions {
   sessionId?: string;
   serverDraft?: string;
   inputDraft?: string;
-  onSaveDraft?: (draft: string) => void;
+  onSaveDraft?: (draft: string, trigger: DraftSaveTrigger) => boolean;
 }
 
 function ordinaryInput(
@@ -74,6 +75,7 @@ function ordinaryInput(
       isProcessing={false}
       disabled={false}
       sessionId={options.sessionId ?? SESSION}
+      tid={42}
       serverDraft={options.serverDraft}
       inputDraft={options.inputDraft}
       onInputDraftConsumed={() => {}}
@@ -157,7 +159,7 @@ describe("ordinary draft scalar delivery", () => {
 
   it("invalidates a composer reset after layout but before passive effects", () => {
     vi.useFakeTimers();
-    const saveDraft = vi.fn();
+    const saveDraft = vi.fn(() => true);
     try {
       actBeforePaint(
         () => {
@@ -246,14 +248,182 @@ describe("ordinary draft scalar delivery", () => {
     expect(textarea().value).toBe("local text");
   });
 
+  it("warns when hydration saves a draft without input", () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const saveDraft = vi.fn(() => true);
+    try {
+      actSync(() => {
+        render(
+          ordinaryInput(store, sent, {
+            serverDraft: "seed",
+            onSaveDraft: saveDraft,
+          }),
+          container,
+        );
+      });
+      actSync(() => {
+        vi.advanceTimersByTime(500);
+      });
+
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("seed", "mount");
+      expect(warn).toHaveBeenCalledExactlyOnceWith("draft-save-without-input", {
+        tid: 42,
+        trigger: "mount",
+        draftLength: 4,
+        draftHash: expect.stringMatching(/^[0-9a-f]{8}$/) as unknown,
+        editorLength: 4,
+        storeLength: 4,
+        serverLength: 4,
+        active: true,
+      });
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not warn when a hydration save cannot be sent", () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const saveDraft = vi.fn(() => false);
+    try {
+      actSync(() => {
+        render(
+          ordinaryInput(store, sent, {
+            serverDraft: "seed",
+            onSaveDraft: saveDraft,
+          }),
+          container,
+        );
+      });
+      actSync(() => {
+        vi.advanceTimersByTime(500);
+      });
+
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("seed", "mount");
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("labels the immediate registration save when saving becomes available", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const saveDraft = vi.fn(() => true);
+    try {
+      actSync(() => {
+        mount("registered draft");
+      });
+      actSync(() => {
+        render(
+          ordinaryInput(store, sent, {
+            serverDraft: "registered draft",
+            onSaveDraft: saveDraft,
+          }),
+          container,
+        );
+      });
+
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
+        "registered draft",
+        "registration",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("saves typed input without a warning", () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const saveDraft = vi.fn(() => true);
+    try {
+      actSync(() => {
+        render(
+          ordinaryInput(store, sent, { onSaveDraft: saveDraft }),
+          container,
+        );
+        fill(textarea(), "typed draft");
+      });
+      expect(saveDraft).not.toHaveBeenCalled();
+      actSync(() => {
+        vi.advanceTimersByTime(500);
+      });
+
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("typed draft", "edit");
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("saves typed input on blur without warning after an identical remote echo", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const saveDraft = vi.fn(() => true);
+    try {
+      actSync(() => {
+        render(
+          ordinaryInput(store, sent, { onSaveDraft: saveDraft }),
+          container,
+        );
+        textarea().focus();
+        fill(textarea(), "typed draft");
+      });
+      actSync(() => {
+        expect(
+          store.applyRemote(SESSION, {
+            old_draft: "typed draft",
+            new_draft: "typed draft",
+          }),
+        ).toBe(true);
+      });
+      actSync(() => {
+        textarea().blur();
+      });
+
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("typed draft", "blur");
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("labels a save triggered by blurring the composer", () => {
+    const saveDraft = vi.fn(() => true);
+    actSync(() => {
+      render(ordinaryInput(store, sent, { onSaveDraft: saveDraft }), container);
+      textarea().focus();
+      fill(textarea(), "draft before blur");
+      textarea().blur();
+    });
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
+      "draft before blur",
+      "blur",
+    );
+  });
+
+  it("labels a queued edit flushed when the composer unmounts", () => {
+    const saveDraft = vi.fn(() => true);
+    actSync(() => {
+      render(ordinaryInput(store, sent, { onSaveDraft: saveDraft }), container);
+      fill(textarea(), "draft before teardown");
+      render(null, container);
+    });
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
+      "draft before teardown",
+      "unmount",
+    );
+  });
+
   it("flushes the current draft on pagehide", () => {
-    const saved: string[] = [];
+    const saveDraft = vi.fn(() => true);
     actSync(() => {
       render(
         ordinaryInput(store, sent, {
-          onSaveDraft: (draft) => {
-            saved.push(draft);
-          },
+          onSaveDraft: saveDraft,
         }),
         container,
       );
@@ -261,18 +431,19 @@ describe("ordinary draft scalar delivery", () => {
     actSync(() => {
       fill(textarea(), "draft typed before reload");
       window.dispatchEvent(new window.Event("pagehide"));
-      expect(saved).toEqual(["draft typed before reload"]);
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith(
+        "draft typed before reload",
+        "pagehide",
+      );
     });
   });
 
   it("does not resurrect a submitted draft on pagehide", () => {
-    const saved: string[] = [];
+    const saveDraft = vi.fn(() => true);
     actSync(() => {
       render(
         ordinaryInput(store, sent, {
-          onSaveDraft: (draft) => {
-            saved.push(draft);
-          },
+          onSaveDraft: saveDraft,
         }),
         container,
       );
@@ -285,7 +456,7 @@ describe("ordinary draft scalar delivery", () => {
     });
     actSync(() => {
       window.dispatchEvent(new window.Event("pagehide"));
-      expect(saved).toEqual([""]);
+      expect(saveDraft).toHaveBeenCalledExactlyOnceWith("", "submit-clear");
     });
   });
 

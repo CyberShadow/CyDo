@@ -317,7 +317,12 @@ describe("identity-keyed draft editors", () => {
         formVersion,
       }),
     ).toEqual([
-      expect.objectContaining({ type: "set-draft", tid: 71, text: "local A" }),
+      expect.objectContaining({
+        type: "set-draft",
+        trigger: "controlled-edit",
+        tid: 71,
+        text: "local A",
+      }),
     ]);
     expect(trace.dispatch({ type: "clear", editorId: "task:71" })).toEqual([
       { type: "delete-task", editorId: "task:71", tid: 71 },
@@ -436,7 +441,13 @@ describe("identity-keyed draft editors", () => {
       snapshot: snapshot(71, "server"),
     });
     const idle = trace.state;
-    expect(trace.dispatch({ type: "flush", editorId })).toEqual([]);
+    expect(
+      trace.dispatch({
+        type: "flush",
+        editorId,
+        trigger: "controlled-pagehide",
+      }),
+    ).toEqual([]);
     expect(trace.state).toBe(idle);
     trace.dispatch({ type: "edit-text", editorId, text: "local edit" });
     const edited = getEditor(trace.state, editorId);
@@ -448,7 +459,13 @@ describe("identity-keyed draft editors", () => {
     ).toEqual([]);
     expect(getEditor(trace.state, editorId)).toBe(edited);
     expect(editorSubmittable(trace.state, editorId)).toBe(false);
-    expect(trace.dispatch({ type: "flush", editorId })).toEqual([
+    expect(
+      trace.dispatch({
+        type: "flush",
+        editorId,
+        trigger: "controlled-pagehide",
+      }),
+    ).toEqual([
       {
         type: "cancel-draft-save",
         editorId,
@@ -457,6 +474,7 @@ describe("identity-keyed draft editors", () => {
       },
       {
         type: "set-draft",
+        trigger: "controlled-pagehide",
         editorId,
         tid: 71,
         text: "local edit",
@@ -675,6 +693,7 @@ describe("identity-keyed draft editors", () => {
     ).toEqual([
       {
         type: "set-draft",
+        trigger: "controlled-edit",
         editorId: "task:72",
         tid: 72,
         formVersion: bVersion,
@@ -1192,7 +1211,11 @@ describe("draft reducer validation and full observations", () => {
 
   it("rejects an unknown editor, duplicate root, bad project, and missing successor", () => {
     const trace = editorTrace();
-    reject(trace, { type: "flush", editorId: a }, "Unknown draft editor");
+    reject(
+      trace,
+      { type: "flush", editorId: a, trigger: "controlled-teardown" },
+      "Unknown draft editor",
+    );
     expect(() => createProjectKey("bad\0workspace", "/ok")).toThrow(
       "cannot contain NUL",
     );

@@ -79,7 +79,7 @@ struct LiveFileLookupResult
 
 struct WebSocketCallbacks
 {
-	void delegate(WebSocketAdapter ws) onAccepted;
+	void delegate(WebSocketAdapter ws, string frontendBuildId) onAccepted;
 	void delegate(WebSocketAdapter ws, string text) onMessage;
 	void delegate(WebSocketAdapter ws, string reason, DisconnectType type) onDisconnected;
 }
@@ -428,7 +428,20 @@ class TransportAdapter
 		if (!session.isNull)
 			auth_.register(ws, session.get);
 		ws.sendBinary = true;
-		websocketCallbacks_.onAccepted(ws);
+		string frontendBuildId;
+		foreach (parameter; request.queryString.representation.splitter(cast(ubyte) '&'))
+		{
+			enum prefix = "build_id=";
+			if (!parameter.startsWith(prefix.representation))
+				continue;
+			auto value = parameter[prefix.length .. $];
+			import std.ascii : isAlphaNum;
+			import std.algorithm : all;
+			if (value.length <= 64 && value.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
+				frontendBuildId = cast(string) value;
+			break;
+		}
+		websocketCallbacks_.onAccepted(ws, frontendBuildId);
 		ws.handleReadData = (Data data) {
 			if (!session.isNull)
 				auth_.touch(ws);
@@ -1226,7 +1239,7 @@ unittest
 version (unittest) private HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
-	string extraCookieField = null, bool tls = false)
+	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null)
 {
 	import std.file : mkdir, rmdirRecurse, write;
 	import std.uuid : randomUUID;
@@ -1247,7 +1260,11 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	int accepted;
 	string websocketDisconnectReason;
 	WebSocketCallbacks callbacks;
-	callbacks.onAccepted = (WebSocketAdapter ws) { accepted++; };
+	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId) {
+		accepted++;
+		if (acceptedBuildId !is null)
+			*acceptedBuildId = frontendBuildId;
+	};
 	callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
 		websocketDisconnectReason = reason;
 	};
@@ -1297,7 +1314,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 		server.close();
 	};
 
-	if (resource == webSocketResource)
+	if (resource == webSocketResource || acceptedBuildId !is null)
 	{
 		auto client = new WebSocketClient(2.seconds, new UnixConnector(socketPath));
 		client.handleResponse = finish;
@@ -1342,6 +1359,20 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	else
 		assert(accepted == (observedResponse.status == HttpStatusCode.SwitchingProtocols ? 1 : 0));
 	return observedResponse;
+}
+
+@("Accept WebSocket upgrades with malformed or Vite-format build IDs")
+unittest
+{
+	foreach (rawId, expected; ["\xFF": null, "f2PFf_-j": "f2PFf_-j"])
+	{
+		string acceptedBuildId = "callback not called";
+		auto response = requestOverUnixSocket(false, webSocketResource ~ "?build_id=" ~ rawId,
+			"localhost:3940", "http://localhost:3940", "GET", null, null, null, null, null, false,
+			&acceptedBuildId);
+		assert(response.status == HttpStatusCode.SwitchingProtocols);
+		assert(acceptedBuildId == expected);
+	}
 }
 
 // A cross-origin WebSocket request is rejected before session authentication.

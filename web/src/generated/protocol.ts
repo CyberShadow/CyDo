@@ -116,6 +116,14 @@ export interface RequestHistory {
   workspace?: string;
 }
 
+export interface SetDraftRequest {
+  type: "set_draft";
+  tid: number;
+  content?: string;
+  correlation_id?: string;
+  trigger?: string;
+}
+
 export interface SessionInitEvent {
   type: "session/init";
   session_id: string;

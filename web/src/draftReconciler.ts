@@ -206,6 +206,10 @@ export type DraftEffect =
     }
   | {
       type: "set-draft";
+      trigger:
+        | "controlled-edit"
+        | "controlled-task-created"
+        | DraftFlushTrigger;
       editorId: EditorId;
       tid: number;
       text: string;
@@ -264,7 +268,7 @@ export type DraftEvent =
       messageCorrelationId?: string;
       images: readonly ImageAttachment[];
     }
-  | { type: "flush"; editorId: EditorId }
+  | { type: "flush"; editorId: EditorId; trigger: DraftFlushTrigger }
   | {
       type: "create-timer-due";
       editorId: EditorId;
@@ -417,7 +421,7 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
     case "submit":
       return submit(state, event);
     case "flush":
-      return flush(state, event.editorId);
+      return flush(state, event);
     case "create-timer-due":
       return createTimerDue(state, event);
     case "save-timer-due":
@@ -936,7 +940,12 @@ function rejectSubmission(
   return { state: next, effects: [] };
 }
 
-function flush(state: DraftState, editorId: EditorId): DraftResult {
+export type DraftFlushTrigger = "controlled-pagehide" | "controlled-teardown";
+
+function flush(
+  state: DraftState,
+  { editorId, trigger }: Extract<DraftEvent, { type: "flush" }>,
+): DraftResult {
   const current = getEditor(state, editorId);
   if (!isPresentEditing(current) || current.saveSchedule === null)
     return { state, effects: [] };
@@ -951,6 +960,7 @@ function flush(state: DraftState, editorId: EditorId): DraftResult {
       ...cancelSaveEffect(current, editorId),
       {
         type: "set-draft",
+        trigger,
         editorId,
         tid: current.remote.tid,
         text: current.desired.text,
@@ -1022,6 +1032,7 @@ function saveTimerDue(
     effects: [
       {
         type: "set-draft",
+        trigger: "controlled-edit",
         editorId: event.editorId,
         tid: event.tid,
         text: current.desired.text,
@@ -1104,6 +1115,7 @@ function taskCreated(
       { type: "set-agent", editorId, tid, agent: current.desired.agent },
       {
         type: "set-draft",
+        trigger: "controlled-task-created",
         editorId,
         tid,
         text: current.desired.text,

@@ -706,6 +706,15 @@ struct RequestHistory
 	@JSONOptional string workspace;
 }
 
+struct SetDraftRequest
+{
+	string type = "set_draft";
+	int tid = -1;
+	@JSONOptional string content;
+	@JSONOptional string correlation_id;
+	@JSONOptional string trigger;
+}
+
 /// Envelope wrapping a translated event with its task ID.
 struct TaskEventEnvelope
 {

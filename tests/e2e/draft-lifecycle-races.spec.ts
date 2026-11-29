@@ -182,7 +182,7 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
     return observed;
   };
 
-  await page.routeWebSocket(/\/ws$/, (browserSocket) => {
+  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
     const serverSocket = browserSocket.connectToServer();
 
     const deliverServerFrame = (message: SocketMessage) => {

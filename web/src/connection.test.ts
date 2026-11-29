@@ -14,7 +14,7 @@ class MockWebSocket {
   readonly send = vi.fn();
   readonly close = vi.fn();
 
-  constructor() {
+  constructor(readonly url: string) {
     MockWebSocket.instances.push(this);
   }
 
@@ -138,6 +138,47 @@ describe("Connection client behavior", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("reports the frontend build ID in the websocket handshake", () => {
+    const conn = new Connection("build+branch & revision");
+    conn.connect();
+
+    const url = new URL(MockWebSocket.instances[0]!.url);
+    expect(url.pathname).toBe("/ws");
+    expect(url.searchParams.get("build_id")).toBe("build+branch & revision");
+    conn.disconnect();
+  });
+
+  it("sends a draft trigger alongside the recovery correlation ID", () => {
+    const conn = new Connection();
+    conn.connect();
+    const socket = MockWebSocket.instances[0]!;
+    expect(
+      conn.saveDraft(42, "rejected draft", "recovery", "submission-id"),
+    ).toBe(true);
+
+    expect(socket.send).toHaveBeenCalledExactlyOnceWith(
+      JSON.stringify({
+        type: "set_draft",
+        tid: 42,
+        content: "rejected draft",
+        correlation_id: "submission-id",
+        trigger: "recovery",
+      }),
+    );
+    conn.disconnect();
+  });
+
+  it("reports a draft frame as unsent when the socket is closed", () => {
+    const conn = new Connection();
+    conn.connect();
+    const socket = MockWebSocket.instances[0]!;
+    socket.readyState = 3; // WebSocket.CLOSED
+
+    expect(conn.saveDraft(42, "local draft", "mount")).toBe(false);
+    expect(socket.send).not.toHaveBeenCalled();
+    conn.disconnect();
   });
 
   it("reports the first open after an unsuccessful initial attempt", async () => {

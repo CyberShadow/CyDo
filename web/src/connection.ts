@@ -1,4 +1,4 @@
-import type { RequestHistory } from "./generated/protocol";
+import type { RequestHistory, SetDraftRequest } from "./generated/protocol";
 import type { AgnosticEvent, ControlMessage, ContentBlock } from "./protocol";
 
 function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
@@ -40,7 +40,25 @@ if (import.meta.hot) import.meta.hot.invalidate();
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
+export type DraftSaveTrigger =
+  | "mount"
+  | "registration"
+  | "edit"
+  | "blur"
+  | "pagehide"
+  | "unmount"
+  | "submit-clear"
+  | "controlled-edit"
+  | "controlled-task-created"
+  | "controlled-pagehide"
+  | "controlled-teardown"
+  | "controlled-clear"
+  | "recovery"
+  | "recovery-replay";
+
 export class Connection {
+  constructor(private readonly frontendBuildId = "") {}
+
   private status: ConnectionStatus = "connecting";
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,7 +108,10 @@ export class Connection {
     const generation = ++this.socketGeneration;
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const buildQuery = this.frontendBuildId
+      ? `?build_id=${encodeURIComponent(this.frontendBuildId)}`
+      : "";
+    const ws = new WebSocket(`${proto}//${location.host}/ws${buildQuery}`);
     this.ws = ws;
     ws.binaryType = "arraybuffer";
 
@@ -456,15 +477,20 @@ export class Connection {
     );
   }
 
-  saveDraft(tid: number, draft: string, correlation_id?: string) {
-    this.send(
-      JSON.stringify({
-        type: "set_draft",
-        tid,
-        content: draft,
-        correlation_id,
-      }),
-    );
+  saveDraft(
+    tid: number,
+    draft: string,
+    trigger: DraftSaveTrigger,
+    correlation_id?: string,
+  ) {
+    const request: SetDraftRequest = {
+      type: "set_draft",
+      tid,
+      content: draft,
+      correlation_id,
+      trigger,
+    };
+    return this.send(JSON.stringify(request));
   }
 
   deleteTask(tid: number) {
