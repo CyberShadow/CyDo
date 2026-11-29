@@ -35,6 +35,8 @@ import type {
   PhrasingContent,
   LinkReference,
   ImageReference,
+  FootnoteDefinition,
+  FootnoteReference,
   ListItem as MdastListItem,
   Table,
   TableRow,
@@ -225,6 +227,15 @@ function resolveChildren(
   );
 }
 
+function FootnoteMarker({
+  node,
+}: {
+  node: FootnoteDefinition | FootnoteReference;
+}) {
+  const marker = `[^${node.label ?? node.identifier}]${node.type === "footnoteDefinition" ? ":" : ""}`;
+  return <span data-markdown={marker}>{marker}</span>;
+}
+
 // Render a block-level node
 function BlockNode({
   node,
@@ -298,6 +309,25 @@ function BlockNode({
           <code>{node.value}</code>
         </CodePre>
       );
+    case "footnoteDefinition": {
+      const marker = (
+        <>
+          <FootnoteMarker node={node} />{" "}
+        </>
+      );
+      return (
+        <div data-markdown={markdown}>
+          {node.children[0]?.type !== "paragraph" && <p>{marker}</p>}
+          {node.children.map((child, i) =>
+            i === 0 && child.type === "paragraph" ? (
+              <ParagraphNode key={i} nodes={child.children} prefix={marker} />
+            ) : (
+              <BlockNode key={i} node={child} />
+            ),
+          )}
+        </div>
+      );
+    }
     case "definition":
       return null; // metadata, not rendered
     default:
@@ -519,6 +549,8 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
       );
     case "inlineCode":
       return <code>{node.value}</code>;
+    case "footnoteReference":
+      return <FootnoteMarker node={node} />;
     case "link":
     case "image":
       return <AnnotatedInlineLink node={node} />;
@@ -534,15 +566,17 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
       return <br />;
     case "html":
       return h(Fragment, null, node.value);
-    default:
+    default: {
       // Fallback for unknown inline types
       if (isParent(node)) {
         return <InlineChildren nodes={node.children as PhrasingContent[]} />;
       }
-      if ("value" in node && typeof node.value === "string") {
-        return h(Fragment, null, node.value);
+      const value = (node as { value?: unknown }).value;
+      if (typeof value === "string") {
+        return h(Fragment, null, value);
       }
       return null;
+    }
   }
 }
 
@@ -697,16 +731,20 @@ function labelMarkdown(node: PhrasingContent): string {
       return encodeLinkLabelText(
         `![${node.alt ?? ""}]${referenceSuffix(node)}`,
       );
+    case "footnoteReference":
+      return encodeLinkLabelText(`[^${node.label ?? node.identifier}]`);
     case "break":
       return "\\\n";
-    default:
+    default: {
       if (isParent(node)) {
         return (node.children as PhrasingContent[]).map(labelMarkdown).join("");
       }
-      if ("value" in node && typeof node.value === "string") {
-        return encodeLinkLabelText(node.value);
+      const value = (node as { value?: unknown }).value;
+      if (typeof value === "string") {
+        return encodeLinkLabelText(value);
       }
       return "";
+    }
   }
 }
 
