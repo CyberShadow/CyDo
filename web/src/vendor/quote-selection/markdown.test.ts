@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it } from "vitest";
-import { MarkdownQuote } from "./index";
+import { mockMultiRangeSelection } from "../../test-support/multiRangeSelection";
+import { MarkdownQuote, rangeToMarkdown, selectionToMarkdown } from "./index";
 import { extractFragment, insertMarkdownSyntax } from "./markdown";
 
 function mount(html: string) {
@@ -15,7 +16,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-function contents(element: Element) {
+function contents(element: Node) {
   const range = document.createRange();
   range.selectNodeContents(element);
   return range;
@@ -227,4 +228,159 @@ it("allocates supplementary markers when every BMP private code point is occupie
 
   expect(fragment.firstElementChild!.textContent).toBe(bmp);
   expect(fragment.lastElementChild!.textContent).toBe(source);
+});
+
+it("returns unquoted Markdown while preserving a backward selection", () => {
+  const root = mount(
+    '<p data-markdown="*first*&#10;last"><em>first</em> last</p>',
+  );
+  const start = root.querySelector("em")!.firstChild!;
+  const end = root.querySelector("p")!.lastChild!;
+  const selection = window.getSelection()!;
+  selection.setBaseAndExtent(end, 5, start, 0);
+
+  expect(rangeToMarkdown(selection.getRangeAt(0))).toBe("*first*\nlast");
+  expect(selection.rangeCount).toBe(1);
+  expect(selection.anchorNode).toBe(end);
+  expect(selection.anchorOffset).toBe(5);
+  expect(selection.focusNode).toBe(start);
+  expect(selection.focusOffset).toBe(0);
+});
+
+it.each(["first", "last"] as const)(
+  "restores all ranges when the %s range in document order is backward",
+  (activePosition) => {
+    const root = mount("<p>First range</p><p>Unselected</p><p>Last range</p>");
+    const first = contents(root.firstElementChild!.firstChild!);
+    const last = contents(root.lastElementChild!.firstChild!);
+    const [active, inactive] =
+      activePosition === "first" ? [first, last] : [last, first];
+    const multi = mockMultiRangeSelection();
+    const { selection } = multi;
+    try {
+      const { startContainer, endContainer, endOffset } = active;
+      active.setStart(startContainer, 1);
+      selection.addRange(inactive);
+      const anchor = active.cloneRange();
+      anchor.collapse(false);
+      selection.addRange(anchor);
+      selection.extend(startContainer, 1);
+
+      rangeToMarkdown(selection.getRangeAt(0));
+
+      expect(selection.rangeCount).toBe(2);
+      const restored = [selection.getRangeAt(0), selection.getRangeAt(1)].sort(
+        (a, b) => a.compareBoundaryPoints(Range.START_TO_START, b),
+      );
+      for (const [index, original] of [first, last].entries()) {
+        expect(restored[index]!.startContainer).toBe(original.startContainer);
+        expect(restored[index]!.startOffset).toBe(original.startOffset);
+        expect(restored[index]!.endContainer).toBe(original.endContainer);
+        expect(restored[index]!.endOffset).toBe(original.endOffset);
+      }
+      expect(selection.anchorNode).toBe(endContainer);
+      expect(selection.anchorOffset).toBe(endOffset);
+      expect(selection.focusNode).toBe(startContainer);
+      expect(selection.focusOffset).toBe(1);
+      expect(selection.direction).toBe("backward");
+    } finally {
+      multi.restore();
+    }
+  },
+);
+
+it.each(["backward", "none"] as const)(
+  "restores all ranges and active endpoints for a %s multi-range selection",
+  (direction) => {
+    const root = mount("<p>First range</p><p>Last range</p>");
+    const first = contents(root.firstElementChild!.firstChild!);
+    const last = contents(root.lastElementChild!.firstChild!);
+    const multi = mockMultiRangeSelection();
+    const { selection } = multi;
+    try {
+      if (direction === "backward") {
+        selection.setBaseAndExtent(
+          first.endContainer,
+          first.endOffset,
+          first.startContainer,
+          first.startOffset,
+        );
+        last.setStart(last.startContainer, 3);
+        last.collapse(true);
+      } else {
+        selection.addRange(first);
+      }
+      selection.addRange(last);
+      if (direction === "none") multi.markDirectionless();
+      expect(selection.direction).toBe(direction);
+      const expectedActive = last.cloneRange();
+      const expected = [first.cloneRange(), expectedActive];
+
+      rangeToMarkdown(first);
+
+      expect(selection.rangeCount).toBe(2);
+      const restored = [selection.getRangeAt(0), selection.getRangeAt(1)].sort(
+        (a, b) => a.compareBoundaryPoints(Range.START_TO_START, b),
+      );
+      for (const [index, original] of expected.entries()) {
+        expect(
+          restored[index]!.compareBoundaryPoints(
+            Range.START_TO_START,
+            original,
+          ),
+        ).toBe(0);
+        expect(
+          restored[index]!.compareBoundaryPoints(Range.END_TO_END, original),
+        ).toBe(0);
+      }
+      expect(selection.anchorNode).toBe(expectedActive.startContainer);
+      expect(selection.anchorOffset).toBe(expectedActive.startOffset);
+      expect(selection.focusNode).toBe(expectedActive.endContainer);
+      expect(selection.focusOffset).toBe(expectedActive.endOffset);
+      if (direction === "backward") {
+        expect(selection.direction).toBe("backward");
+      }
+    } finally {
+      multi.restore();
+    }
+  },
+);
+
+it("joins all selected ranges in document order before prefixing the quote", () => {
+  const root = mount(
+    '<p data-markdown="*First*">First</p><p>Unselected</p><p data-markdown="**Last**">Last</p>',
+  );
+  const multi = mockMultiRangeSelection();
+  try {
+    multi.selection.addRange(contents(root.lastElementChild!));
+    multi.selection.addRange(contents(root.firstElementChild!));
+
+    expect(new MarkdownQuote().quotedText).toBe(
+      "> *First*\n> \n> **Last**\n\n",
+    );
+  } finally {
+    multi.restore();
+  }
+});
+
+it("omits collapsed Firefox ranges from selection markdown and quotes", () => {
+  const text = mount("abcdef").firstChild!;
+  const multi = mockMultiRangeSelection();
+  try {
+    for (const [start, end] of [
+      [0, 0],
+      [0, 1],
+      [1, 1],
+    ] as const) {
+      const range = document.createRange();
+      range.setStart(text, start);
+      range.setEnd(text, end);
+      multi.selection.addRange(range);
+    }
+
+    expect(selectionToMarkdown(window.getSelection()!)).toBe("a");
+    expect(new MarkdownQuote().quotedText).toBe("> a\n\n");
+  } finally {
+    multi.restore();
+  }
 });

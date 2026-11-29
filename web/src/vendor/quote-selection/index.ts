@@ -2,48 +2,116 @@
 
 import { extractFragment, insertMarkdownSyntax } from "./markdown";
 
-class Quote {
-  selection = window.getSelection();
+export function rangeToMarkdown(range: Range): string {
+  return selectionToMarkdown(window.getSelection()!, range);
+}
 
-  get range(): Range {
-    return this.selection?.rangeCount
-      ? this.selection.getRangeAt(0)
-      : new Range();
-  }
-
-  get selectionText(): string {
-    return this.selection?.toString().trim() || "";
-  }
-
-  get quotedText(): string {
-    return `> ${this.selectionText.replace(/\n/g, "\n> ")}\n\n`;
+// Selection.toString preserves the browser's rendered line breaks and skips
+// unselectable text. Restore the user's selection before returning.
+export function selectionToMarkdown(
+  selection: Selection,
+  range?: Range,
+): string {
+  const ranges = Array.from({ length: selection.rangeCount }, (_, index) =>
+    selection.getRangeAt(index),
+  );
+  const input = (range ? [range] : ranges)
+    .filter((range) => !range.collapsed)
+    .sort((a, b) => a.compareBoundaryPoints(Range.START_TO_START, b));
+  if (input.length === 0) return "";
+  const { anchorNode, anchorOffset, focusNode, focusOffset, direction } =
+    selection;
+  const active = ranges.find(
+    (range) =>
+      (range.startContainer === anchorNode &&
+        range.startOffset === anchorOffset &&
+        range.endContainer === focusNode &&
+        range.endOffset === focusOffset) ||
+      (range.endContainer === anchorNode &&
+        range.endOffset === anchorOffset &&
+        range.startContainer === focusNode &&
+        range.startOffset === focusOffset),
+  );
+  const renderedRange = document.createRange();
+  const div = document.createElement("div");
+  div.style.cssText = "position:absolute;left:-9999px;";
+  document.body.appendChild(div);
+  try {
+    return input
+      .map((range) => {
+        const fragment = extractFragment(range, "");
+        insertMarkdownSyntax(fragment);
+        div.replaceChildren(fragment);
+        renderedRange.selectNodeContents(div);
+        selection.removeAllRanges();
+        selection.addRange(renderedRange);
+        return selection.toString().trim();
+      })
+      .join("\n\n");
+  } finally {
+    selection.removeAllRanges();
+    div.remove();
+    // Firefox exposes direction as read-only. A noncollapsed "none" comes
+    // from Gecko's internal click flags and replays as a forward selection.
+    // Replay restores noncollapsed ranges. Carets in Firefox multi-range
+    // selections created via the Selection API may merge or lose direction.
+    // A collapsed active range inherits the direction of an earlier range.
+    const backward =
+      direction === "backward" && active?.collapsed
+        ? ranges.find((range) => !range.collapsed)
+        : undefined;
+    if (backward) {
+      addDirectedRange(
+        selection,
+        backward.endContainer,
+        backward.endOffset,
+        backward.startContainer,
+        backward.startOffset,
+      );
+    }
+    for (const original of ranges) {
+      if (original !== active && original !== backward) {
+        selection.addRange(original);
+      }
+    }
+    // Adding a range makes it active, so replay the active range last.
+    if (active) {
+      if (
+        direction === undefined ||
+        (direction === "backward" && !active.collapsed)
+      ) {
+        addDirectedRange(
+          selection,
+          anchorNode!,
+          anchorOffset,
+          focusNode!,
+          focusOffset,
+        );
+      } else {
+        selection.addRange(active);
+      }
+    }
   }
 }
 
-export class MarkdownQuote extends Quote {
-  get selectionText() {
-    if (!this.selection) return "";
-    const fragment = extractFragment(this.range, "");
-    insertMarkdownSyntax(fragment);
-    const body = document.body;
-    if (!body) return "";
+function addDirectedRange(
+  selection: Selection,
+  anchorNode: Node,
+  anchorOffset: number,
+  focusNode: Node,
+  focusOffset: number,
+): void {
+  const anchor = document.createRange();
+  anchor.setStart(anchorNode, anchorOffset);
+  anchor.collapse(true);
+  selection.addRange(anchor);
+  selection.extend(focusNode, focusOffset);
+}
 
-    const div = document.createElement("div");
-    div.appendChild(fragment);
-    div.style.cssText = "position:absolute;left:-9999px;";
-    body.appendChild(div);
-    let selectionText = "";
-    try {
-      const range = document.createRange();
-      range.selectNodeContents(div);
-      this.selection.removeAllRanges();
-      this.selection.addRange(range);
-      selectionText = this.selection.toString();
-      this.selection.removeAllRanges();
-      range.detach();
-    } finally {
-      body.removeChild(div);
-    }
-    return selectionText.trim();
+export class MarkdownQuote {
+  get quotedText(): string {
+    const selection = window.getSelection();
+    const text = selection ? selectionToMarkdown(selection) : "";
+    return `> ${text.replace(/\n/g, "\n> ")}\n\n`;
   }
 }
