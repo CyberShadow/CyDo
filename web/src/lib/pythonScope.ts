@@ -134,7 +134,7 @@ export function parameterNames(node: Node): Node[] {
   return names;
 }
 
-export function isReference(node: Node, parent: Node): boolean {
+function isReference(node: Node, parent: Node): boolean {
   return (
     parent.type !== "dotted_name" &&
     parent.type !== "global_statement" &&
@@ -325,6 +325,9 @@ function legacySyntax(
   }
 }
 
+type BindingOccurrence = "bind" | "clear" | "load-store";
+type IdentifierOccurrence = BindingOccurrence | "load" | "other";
+
 export type Census = {
   gate: "ok" | "disabled" | NonNullable<ReturnType<typeof legacySyntax>>;
   scopes: ReadonlyMap<number, ScopeInfo>;
@@ -334,6 +337,7 @@ export type Census = {
   clobbered: ReadonlySet<string>;
   size: number;
   loopBreaks: ReadonlySet<number>;
+  identifierOccurrence(node: Node, parent: Node | null): IdentifierOccurrence;
 };
 
 function importedName(node: Node, context: string | null): string {
@@ -397,7 +401,13 @@ export function buildCensus(root: Node): Census {
   const modeledImports = new Map<number, Map<string, Canonical>>();
   const clobbers: string[][] = [];
   const refs = new Map<ScopeInfo, Set<string>>();
-  const targets = new Set<number>();
+  const targets = new Map<number, BindingOccurrence>();
+  const identifierOccurrence = (
+    node: Node,
+    parent: Node | null,
+  ): IdentifierOccurrence =>
+    targets.get(node.id) ??
+    (parent === null || isReference(node, parent) ? "load" : "other");
   const clearedAliases = new Set<number>();
   const loopBreaks = new Set<number>();
   let disabled = root.type === "ERROR";
@@ -471,11 +481,19 @@ export function buildCensus(root: Node): Census {
         if (/^__.*__$/.test(name) && name !== "__init__") disabled = true;
       }
     };
-    const bindTargets = (target: Node, clears = false) => {
+    const bindTargets = (
+      target: Node,
+      occurrence: BindingOccurrence = "bind",
+    ) => {
       for (const leaf of targetLeaves(target)) {
         if (leaf.type === "identifier") {
-          targets.add(leaf.id);
-          bind(pythonName(leaf, context), scope, leaf.startIndex, clears);
+          targets.set(leaf.id, occurrence);
+          bind(
+            pythonName(leaf, context),
+            scope,
+            leaf.startIndex,
+            occurrence === "clear",
+          );
         } else {
           clobbers.push(mutationRoute(leaf, context));
         }
@@ -488,7 +506,7 @@ export function buildCensus(root: Node): Census {
           name = semanticChildren(semanticChildren(name)[0]!)[0];
         if (name?.type === "splat_type") name = semanticChildren(name)[0];
         if (name?.type === "identifier") {
-          targets.add(name.id);
+          targets.set(name.id, "bind");
           bind(pythonName(name, context), owner);
         }
       }
@@ -519,22 +537,27 @@ export function buildCensus(root: Node): Census {
     } else {
       switch (bindingKind(node) ?? node.type) {
         case "assignment":
-        case "augmented-assignment":
         case "for":
         case "comprehension":
           bindTargets(field(node, "left"));
           break;
+        case "augmented-assignment":
+          bindTargets(field(node, "left"), "load-store");
+          break;
         case "delete_statement":
-          bindTargets(semanticChildren(node)[0]!, true);
+          bindTargets(semanticChildren(node)[0]!, "clear");
           break;
         case "as_pattern_target":
-          bindTargets(semanticChildren(node)[0]!, clearedAliases.has(node.id));
+          bindTargets(
+            semanticChildren(node)[0]!,
+            clearedAliases.has(node.id) ? "clear" : "bind",
+          );
           break;
         case "walrus": {
           const target = field(node, "name");
           const owner = walrusOwner;
           const name = pythonName(target, context);
-          targets.add(target.id);
+          targets.set(target.id, "bind");
           bind(name, owner);
           owner.unstable.add(name);
           owner.escaping.add(name);
@@ -545,7 +568,7 @@ export function buildCensus(root: Node): Census {
         case "lambda": {
           const name = node.childForFieldName("name");
           if (name !== null) {
-            targets.add(name.id);
+            targets.set(name.id, "bind");
             bind(pythonName(name, context));
           }
           const typeParameters = node.childForFieldName("type_parameters");
@@ -593,7 +616,7 @@ export function buildCensus(root: Node): Census {
           if (parameters !== null) {
             for (const target of parameterNames(parameters)) {
               if (target.type !== "identifier") continue;
-              targets.add(target.id);
+              targets.set(target.id, "bind");
               const name = pythonName(target, context);
               nested.parameters.add(name);
               bind(name, nested, body.startIndex);
@@ -620,7 +643,7 @@ export function buildCensus(root: Node): Census {
               target.type === "dotted_name"
                 ? semanticChildren(target)[0]!
                 : target;
-            targets.add(leaf.id);
+            targets.set(leaf.id, "bind");
             bind(pythonName(leaf, context));
           }
           break;
@@ -630,7 +653,7 @@ export function buildCensus(root: Node): Census {
             node,
             context,
           )) {
-            if (alias !== null) targets.add(alias.id);
+            if (alias !== null) targets.set(alias.id, "bind");
             bind(name);
             if (parent?.id === root.id && canonical !== null) {
               imports.set(name, canonical);
@@ -647,7 +670,7 @@ export function buildCensus(root: Node): Census {
         }
         case "except": {
           const alias = node.childForFieldName("alias");
-          if (alias !== null) bindTargets(alias, true);
+          if (alias !== null) bindTargets(alias, "clear");
           for (const value of node.childrenForFieldName("value")) {
             if (value.type === "as_pattern")
               clearedAliases.add(field(value, "alias").id);
@@ -668,11 +691,7 @@ export function buildCensus(root: Node): Census {
           break;
         }
         case "identifier":
-          if (
-            !targets.has(node.id) &&
-            parent !== null &&
-            isReference(node, parent)
-          ) {
+          if (identifierOccurrence(node, parent) === "load") {
             let names = refs.get(scope);
             if (names === undefined) refs.set(scope, (names = new Set()));
             names.add(pythonName(node, context));
@@ -781,6 +800,7 @@ export function buildCensus(root: Node): Census {
     loopBreaks,
     clobbered,
     modeledImports,
+    identifierOccurrence,
     builtin(name) {
       return (name === "open" || name === "len") && !globalCounts.has(name)
         ? name

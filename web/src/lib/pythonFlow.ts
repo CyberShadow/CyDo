@@ -16,7 +16,6 @@ import {
   captures,
   field,
   importBindings,
-  isReference,
   isStarredExcept,
   modules,
   pythonName,
@@ -738,15 +737,15 @@ class PythonAnalysis {
     while (pending.length > 0) {
       this.step();
       const { part, parent } = pending.pop()!;
-      if (
-        part.type === "identifier" &&
-        (parent === null || isReference(part, parent))
-      ) {
-        const name = this.name(part, state);
-        this.poison(this.read(state, name));
-        if (mayClear?.has(name)) {
-          const fallback = this.classFallback(state, name);
-          if (fallback !== undefined) this.poison(fallback);
+      if (part.type === "identifier") {
+        const occurrence = this.census.identifierOccurrence(part, parent);
+        if (occurrence === "load" || occurrence === "load-store") {
+          const name = this.name(part, state);
+          this.poison(this.read(state, name));
+          if (mayClear?.has(name)) {
+            const fallback = this.classFallback(state, name);
+            if (fallback !== undefined) this.poison(fallback);
+          }
         }
       }
       for (const child of semanticChildren(part))

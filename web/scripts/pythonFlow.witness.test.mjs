@@ -28,10 +28,28 @@ function row(name, script, files = ["actual.py"], required = false) {
   return { name, script, files, required };
 }
 
-function parameter(name, signature, args, path = "p") {
+function parameter(name, signature, args) {
   return row(
     name,
-    `def f(${signature}):\n    if False: p = "wrong.md"\n    ${output(path)}\nf(${args})`,
+    `def f(${signature}):\n    if False: p = "wrong.md"\n    ${output("p")}\nf(${args})`,
+  );
+}
+
+const afterWrite = output('"after.py"', '"AFTER_WITNESS"');
+
+function withoutClaim(name, script, files = ["actual.py"]) {
+  return {
+    ...row(name, script + "\n" + afterWrite, ["after.py", ...files].sort()),
+    claims: { WITNESS: [], AFTER_WITNESS: ["after.py"] },
+  };
+}
+
+function variadicParameter(name, signature, args) {
+  // Missing the local parameter would resolve p to pathlib.Path.
+  return withoutClaim(
+    name,
+    `from pathlib import Path as p\ndef f(${signature}):\n    if callable(p): p("wrong.md").write_text("WITNESS")\nf(${args})`,
+    [],
   );
 }
 
@@ -51,18 +69,8 @@ export const bindingWitnessCases = [
   parameter("binder / keyword-only parameter", "*, p", 'p="actual.py"'),
   parameter("binder / parameter with default", 'p="actual.py"', ""),
   parameter("binder / annotated parameter", "p: str", '"actual.py"'),
-  parameter(
-    "binder / variadic positional parameter",
-    "*p",
-    '"actual.py"',
-    "p[0]",
-  ),
-  parameter(
-    "binder / variadic keyword parameter",
-    "**p",
-    'k="actual.py"',
-    'p["k"]',
-  ),
+  variadicParameter("binder / variadic positional parameter", "*p", "0"),
+  variadicParameter("binder / variadic keyword parameter", "**p", "k=0"),
   row(
     "binder / lambda parameter",
     `(lambda p: ${output('"wrong.md" if False else p')})("actual.py")`,
@@ -83,10 +91,10 @@ export const bindingWitnessCases = [
     "binder / nonlocal declaration",
     `def outer():\n    p = "actual.py"\n    def save():\n        nonlocal p\n        if False: p = "wrong.md"\n        ${output("p")}\n    save()\nouter()`,
   ),
-  row(
+  withoutClaim(
     "binder / module dunder",
-    `if False: __name__ = "wrong"\n${output('__name__ + ".py"')}`,
-    ["__main__.py"],
+    `p: str\nif False: __annotate__ = "wrong.md"\nif isinstance(__annotate__, str): ${output("__annotate__")}`,
+    [],
   ),
   row(
     "binder / implicit class __module__",
@@ -201,6 +209,8 @@ export const bindingWitnessCases = [
   row(
     "read / module U raises",
     `p: str\ntry:\n    ${output("p")}\nexcept NameError:\n    ${output()}`,
+    ["actual.py"],
+    true,
   ),
   row(
     "read / module U falls back to a never-bound builtin",
@@ -223,6 +233,8 @@ export const bindingWitnessCases = [
   row(
     "read / function U raises",
     `def save():\n    p: str\n    try:\n        ${output("p")}\n    except UnboundLocalError:\n        ${output()}\nsave()`,
+    ["actual.py"],
+    true,
   ),
   row(
     "read / function M keeps the only bound value",
@@ -239,6 +251,8 @@ export const bindingWitnessCases = [
   row(
     "read / class U falls back to module B",
     `p = "actual.py"\nclass C:\n    p: str\n    ${output("p")}`,
+    ["actual.py"],
+    true,
   ),
   row(
     "read / class M with absent module fallback",
@@ -246,11 +260,11 @@ export const bindingWitnessCases = [
     ["actual.py"],
     true,
   ),
-  row(
+  withoutClaim(
     "read / class M with bound-unknown module fallback",
     `p = "actual.py".upper().lower()\nclass C:\n    if False: p = "wrong.md"\n    ${output("p")}`,
   ),
-  row(
+  withoutClaim(
     "read / class M with maybe-bound module fallback",
     `if True: p = "actual.py"\nclass C:\n    if False: p = "wrong.md"\n    ${output("p")}`,
   ),
@@ -277,7 +291,7 @@ function nestedLoops(body) {
 
 const deletingRegion = nestedLoops(sparseDeletes + "\ndel p");
 bindingWitnessCases.push(
-  row(
+  withoutClaim(
     "binder / degraded deletion still exposes the class fallback",
     'p = "WITNESS"\n' +
       output('"first.md"', "p") +
@@ -319,8 +333,6 @@ function analyzeWithTightTryBudget(root, script) {
     count.mockRestore();
   }
 }
-
-const afterWrite = output('"after.py"', '"AFTER_WITNESS"');
 
 bindingWitnessCases.push(
   {
@@ -417,6 +429,77 @@ bindingWitnessCases.push(
     },
   })),
 );
+
+bindingWitnessCases.push(
+  ...[
+    ["del", "del p"],
+    ["except-as", "try: raise ValueError()\nexcept ValueError as p: pass"],
+    ["except*-as", "try: raise ValueError()\nexcept* ValueError as p: pass"],
+    ["augmented assignment after del", 'del p\np += "!"'],
+  ].map(([name, statement]) => {
+    const readsFallback = name === "augmented assignment after del";
+    return {
+      ...row(
+        `budget / degraded class ${name}`,
+        [
+          'p = "WITNESS"',
+          output('"first.md"', "p"),
+          "class C:",
+          indent(
+            [
+              'p = "LOCAL"',
+              "try:",
+              indent("pass\n".repeat(64) + "raise TypeError()"),
+              "except TypeError:",
+              indent(statement),
+            ].join("\n"),
+          ),
+          // Observe the stored value outside the recovered region.
+          ...(readsFallback ? [output('"inside.py"', "C.p")] : []),
+          afterWrite,
+        ].join("\n"),
+        readsFallback
+          ? ["after.py", "first.md", "inside.py"]
+          : ["after.py", "first.md"],
+      ),
+      ...(readsFallback ? { contents: { "inside.py": "WITNESS!" } } : {}),
+      analyze: analyzeWithTightTryBudget,
+      claims: {
+        AFTER_WITNESS: ["after.py"],
+        WITNESS: readsFallback ? [] : ["first.md"],
+      },
+    };
+  }),
+);
+
+bindingWitnessCases.push({
+  ...row(
+    "budget / degraded class import alias",
+    [
+      'p = "WITNESS"',
+      output('"first.md"', "p"),
+      "class C:",
+      indent(
+        [
+          "try:",
+          indent("pass\n".repeat(64) + "raise TypeError()"),
+          "except TypeError:",
+          indent(
+            "from os import path as p\n" + output('"inner.py"', '"INNER_WITNESS"'),
+          ),
+        ].join("\n"),
+      ),
+      afterWrite,
+    ].join("\n"),
+    ["after.py", "first.md", "inner.py"],
+  ),
+  analyze: analyzeWithTightTryBudget,
+  claims: {
+    AFTER_WITNESS: ["after.py"],
+    INNER_WITNESS: [],
+    WITNESS: ["first.md"],
+  },
+});
 
 const builtinScript = [
   's = "WITNESS"',
