@@ -1503,6 +1503,7 @@ class PythonAnalysis {
     const { summaries, log } = state.frame;
     const previous = new Map<number, Summary | undefined>();
     const bound = new Map<number, string>();
+    const clears = new Set<string>();
     const since = log.length;
     try {
       for (const part of repeated) {
@@ -1510,12 +1511,12 @@ class PythonAnalysis {
           this.step();
           bound.set(state.frame.slot(name), name);
         }
+        for (const name of state.scope.boundIn(part, true)) clears.add(name);
       }
       body.env = state.frame.tree.update(
         state.env,
         bound,
         (prior, name, slot) => {
-          const value = valuePart(prior);
           const initial = provenance(this.read(state, name, false, prior));
           const summary: Summary = {
             kind: "summary",
@@ -1528,9 +1529,9 @@ class PythonAnalysis {
           outer?.children.push(summary);
           summaries.set(slot, summary);
           const preset: Value = { kind: "other", taint: summary };
-          return prior === value
-            ? preset
-            : { kind: "maybe-unbound", value: preset };
+          return clears.has(name) || prior !== valuePart(prior)
+            ? state.frame.combine(unbound, preset)
+            : preset;
         },
       );
       if (isFor) this.store(field(node, "left"), unknown, body);

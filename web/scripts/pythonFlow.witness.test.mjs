@@ -325,6 +325,25 @@ const afterWrite = output('"after.py"', '"AFTER_WITNESS"');
 bindingWitnessCases.push(
   {
     ...row(
+      "read / class-local deletion exposes the module binding on the next iteration",
+      [
+        'p = "WITNESS"',
+        output('"first.md"', "p"),
+        "class C:",
+        '    p = "LOCAL"',
+        "    for i in (1, 2):",
+        '        open("loop.py", "a").write(p)',
+        '        p = "LOCAL"',
+        "        del p",
+        afterWrite,
+      ].join("\n"),
+      ["after.py", "first.md", "loop.py"],
+    ),
+    contents: { "loop.py": "LOCALWITNESS" },
+    claims: { WITNESS: [], AFTER_WITNESS: ["after.py"] },
+  },
+  {
+    ...row(
       "budget / degraded try invalidates a class fallback exposed by del",
       [
         'p = "WITNESS"',
@@ -458,6 +477,7 @@ it.each(bindingWitnessCases)(
     script,
     files,
     required,
+    contents,
     claims,
     analyze = analyzePythonScript,
   }) => {
@@ -481,6 +501,9 @@ it.each(bindingWitnessCases)(
         )
         .sort();
       expect(written).toEqual(files);
+      for (const [file, expected] of Object.entries(contents ?? {})) {
+        expect(readFileSync(join(cwd, file), "utf8"), file).toBe(expected);
+      }
       const flow = await withTreeSitterTree("python", script, (root) =>
         analyze(root, script),
       );
