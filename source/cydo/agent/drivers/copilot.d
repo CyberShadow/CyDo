@@ -1,6 +1,6 @@
 module cydo.agent.drivers.copilot;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.conv : to;
 import std.exception : enforce;
@@ -398,13 +398,8 @@ class CopilotAgent : Agent
 	{
 		import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir, write;
 
-		auto root = buildPath(tempDir(), "cydo-copilot-persisted-history");
-		if (exists(root))
-			rmdirRecurse(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
-		mkdirRecurse(root);
+		auto scratch = TestDir("cp");
+		auto root = scratch.path;
 		auto eventsPath = buildPath(root, "events.jsonl");
 		auto agent = new CopilotAgent;
 		DiscoveredSession session;
@@ -891,12 +886,8 @@ unittest
 	import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
 	import cydo.runtime.launch.types : AgentSandboxConfig;
 
-	auto root = buildPath(tempDir(), "cydo-copilot-configure-sandbox");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cp");
+	auto root = scratch.path;
 
 	auto home = buildPath(root, "home");
 	auto copilotHome = buildPath(home, "configured-copilot-home");
@@ -3779,9 +3770,8 @@ unittest
 	assert(test.order == ["accepted", "user_message"] && test.rejections.length == 0);
 	assert(test.session.inFlightMessages.length == 0);
 
-	auto root = buildPath(tempDir(), "cydo-copilot-echo-undo-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cp");
+	auto root = scratch.path;
 	auto path = buildPath(root, "events.jsonl");
 	enum retained = `{"type":"user.message","id":"first","data":{"content":"retained"}}`;
 	enum removed = `{"type":"user.message","id":"native","data":{"content":"prompt"}}`;
@@ -4451,12 +4441,8 @@ unittest
 	import std.file : exists, readText, rmdirRecurse;
 	import std.path : buildPath;
 
-	auto root = buildPath("/tmp", "cydo-copilot-mcp-native-profile");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cp");
+	auto root = scratch.path;
 	auto profile = NativeHistoryProfile(AgentDriver.copilot,
 		buildPath(root, "supplied-profile"));
 	auto placeholders = [
@@ -4716,9 +4702,8 @@ unittest
 	auto ping = connection.takeRequest("ping");
 	import std.file : mkdir, rmdirRecurse, tempDir;
 	import std.uuid : randomUUID;
-	auto root = buildPath(tempDir(), "cydo-copilot-one-shot-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cp");
+	auto root = scratch.path;
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.copilot, root);
 	launch.executablePath = "/dev/null";
@@ -5021,8 +5006,8 @@ unittest
 	import std.file : remove, tempDir, write;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-copilot-malformed-meta-" ~ randomUUID().toString() ~ ".jsonl");
-	scope(exit) remove(path);
+	auto scratch = TestDir("cp");
+	auto path = buildPath(scratch.path, "events.jsonl");
 	auto agent = new CopilotAgent;
 	DiscoveredSession session;
 	session.exactHistoryPath = path;
@@ -5190,9 +5175,8 @@ unittest
 
 	auto previous = signal(SIGPIPE, SIG_IGN);
 	scope (exit) signal(SIGPIPE, previous);
-	auto root = buildPath(tempDir(), "cydo-copilot-writer-loss-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cp");
+	auto root = scratch.path;
 	auto termMarker = buildPath(root, "term");
 	auto doneMarker = buildPath(root, "done");
 	auto release = buildPath(root, "release");

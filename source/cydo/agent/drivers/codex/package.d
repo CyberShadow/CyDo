@@ -942,10 +942,8 @@ class CodexAgent : DriverServedHistoryAgent
 		import std.range : repeat;
 		import std.uuid : randomUUID;
 
-		auto path = buildPath(tempDir(), "cydo-codex-session-meta-" ~ randomUUID().toString ~ ".jsonl");
-		scope (exit)
-			if (exists(path))
-				remove(path);
+		auto scratch = TestDir("cx");
+		auto path = buildPath(scratch.path, "meta.jsonl");
 		auto session = DiscoveredSession("019fd6d2-f60f-7850-8924-e3566e56f9e6", 0, path);
 		auto agent = new CodexAgent();
 
@@ -1172,12 +1170,8 @@ unittest
 	import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
 	import cydo.runtime.launch.types : AgentSandboxConfig;
 
-	auto root = buildPath(tempDir(), "cydo-codex-configure-sandbox");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
 
 	auto home = buildPath(root, "home");
 	auto codexHome = buildPath(home, "configured-codex-home");
@@ -1300,44 +1294,40 @@ unittest
 		resolveNativeHistoryProfile;
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
-	auto root = buildPath("/tmp", "cydo-codex-oneshot-native-profile-clone");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
-	auto fakeBin = buildPath(root, "bin");
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
+	auto fakeBwrap = buildPath(root, "bwrap");
 	auto prefixTempDir = buildPath(root, "prefix-temps");
 	auto childHome = buildPath(root, "child-home");
 	auto suppliedProfile = buildPath(root, "supplied-profile");
 	auto hostProfile = buildPath(root, "host-profile");
-	mkdirRecurse(fakeBin);
 	mkdirRecurse(prefixTempDir);
 	mkdirRecurse(childHome);
 	mkdirRecurse(suppliedProfile);
 	mkdirRecurse(hostProfile);
-	write(buildPath(fakeBin, "bwrap"), "");
+	write(fakeBwrap, "");
 	write(buildPath(suppliedProfile, "config.toml"), "provider = \"supplied\"\n");
 	write(buildPath(hostProfile, "config.toml"), "provider = \"host\"\n");
 
 	auto env = ScopedEnv([
 		"CODEX_HOME": hostProfile,
 		"HOME": childHome,
-		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
-		"TMPDIR": prefixTempDir,
-		"USER": "root",
 	]);
 
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
 	ResolvedSandbox sandbox;
+	sandbox.bwrapCandidates = [fakeBwrap];
 	auto runtime = TestDir("rt");
 	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	sandbox.isolate_filesystem = true;
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = suppliedProfile;
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	auto source = prepareProcessLaunch(sandbox, rule, profile, buildPath(root, "workdir"));
+	sandbox.gitName = "source clone ownership";
+	auto source = prepareProcessLaunch(sandbox, rule, profile, buildPath(root, "workdir"), prefixTempDir: prefixTempDir);
+	auto rendered = source.sandbox.tempFiles.dup;
+	assert(rendered.length == 1 && dirName(rendered[0]) == prefixTempDir && exists(rendered[0]));
 	bool sourceCleaned;
 	scope (exit)
 		if (!sourceCleaned)
@@ -1353,7 +1343,7 @@ unittest
 	auto sourcePreProfilePaths = source.preProfileSandbox.paths.snapshot;
 	auto sourcePreProfileEnv = source.preProfileSandbox.env.dup;
 	auto sourcePreProfileTempFiles = source.preProfileSandbox.tempFiles.dup;
-	assert(sourceTempFiles.length > 0);
+	assert(sourceTempFiles == rendered ~ sourceOwnedTemp);
 	assert(sourceTempFiles.canFind(sourceOwnedTemp));
 	assert(sourcePreProfileTempFiles.canFind(sourceOwnedTemp));
 
@@ -1370,7 +1360,7 @@ unittest
 	assert(clone.sandbox.env["CODEX_HOME"] == oneShotHome);
 	assert(clone.sandbox.paths.exact(suppliedProfile).isNull);
 	assert(clone.sandbox.paths.exact(oneShotHome).get.effectiveMode == PathMode.rw);
-	assert(clone.sandbox.tempFiles.length > 0);
+	assert(cloneTempFiles.length == 1 && dirName(cloneTempFiles[0]) == prefixTempDir);
 	foreach (tempFile; cloneTempFiles)
 		assert(!sourceTempFiles.canFind(tempFile));
 	assert(!cloneTempFiles.canFind(sourceOwnedTemp));
@@ -1658,15 +1648,12 @@ unittest
 		SandboxPathOriginKind;
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
-	auto root = buildPath("/tmp", "cydo-codex-oneshot-clone-temp-ownership");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
 	auto fakeBin = buildPath(root, "bin");
 	auto fakeBwrap = buildPath(fakeBin, "bwrap");
 	auto fakeCodex = buildPath(fakeBin, "codex");
+	auto prefixTempDir = scratch.sub("prefix");
 	auto hostHome = buildPath(root, "host-home");
 	auto childHome = buildPath(root, "child-home");
 	auto profileRoot = buildPath(root, "profile");
@@ -1698,13 +1685,12 @@ unittest
 
 	auto env = ScopedEnv([
 		"HOME": hostHome,
-		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
-		"USER": "root",
 	]);
 
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
 	ResolvedSandbox sandbox;
+	sandbox.bwrapCandidates = [fakeBwrap];
 	auto runtime = TestDir("rt");
 	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	sandbox.isolate_filesystem = true;
@@ -1716,7 +1702,7 @@ unittest
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
 			"one-shot clone temp ownership", "test root"));
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	auto source = prepareProcessLaunch(sandbox, rule, profile, "", fakeCodex);
+	auto source = prepareProcessLaunch(sandbox, rule, profile, "", fakeCodex, prefixTempDir);
 	bool sourceCleaned;
 	scope (exit)
 		if (!sourceCleaned)
@@ -1738,7 +1724,7 @@ unittest
 	string[] tempEntries()
 	{
 		string[] entries;
-		foreach (entry; dirEntries(tempDir(), SpanMode.shallow))
+		foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
 			entries ~= entry.name;
 		return entries;
 	}
@@ -1762,7 +1748,7 @@ unittest
 		if (exists(oneShotParent))
 			foreach (entry; dirEntries(oneShotParent, SpanMode.shallow))
 				assert(false, outcome ~ " leaked one-shot home: " ~ entry.name);
-		foreach (entry; dirEntries(tempDir(), SpanMode.shallow))
+		foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
 			assert(tempEntriesBefore.canFind(entry.name),
 				outcome ~ " leaked clone prefix temp file: " ~ entry.name);
 		assertSourceUnchanged();
@@ -1770,6 +1756,7 @@ unittest
 
 	auto tempEntriesBeforeSuccess = tempEntries();
 	auto success = agent.completeOneShot("one-shot-success", "small", source);
+	assert(tempEntries().length > tempEntriesBeforeSuccess.length);
 	bool fulfilled;
 	bool successRejected;
 	bool baselineAtSuccess;
@@ -1790,6 +1777,7 @@ unittest
 
 	auto tempEntriesBeforeFailure = tempEntries();
 	auto failure = agent.completeOneShot("one-shot-failure", "small", source);
+	assert(tempEntries().length > tempEntriesBeforeFailure.length);
 	bool failureFulfilled;
 	bool rejected;
 	bool baselineAtFailure;
@@ -1818,12 +1806,8 @@ unittest
 	import std.path : buildPath;
 	import cydo.runtime.launch.types : NativeHistoryProfile, ProcessLaunch;
 
-	auto root = buildPath("/tmp", "cydo-codex-oneshot-settings-copy-failure");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
 	auto profileRoot = buildPath(root, "profile");
 	mkdirRecurse(buildPath(profileRoot, "config.toml"));
 
@@ -1845,6 +1829,8 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
+	import ae.sys.inotify : INotify;
+	import cydo.foundation.platform.inotify : KernelINotify;
 	import std.algorithm : canFind;
 	import std.file : SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath;
@@ -1853,42 +1839,39 @@ unittest
 		resolveNativeHistoryProfile;
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
-	auto root = buildPath("/tmp", "cydo-codex-oneshot-clone-materialization-failure");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
-	auto fakeBin = buildPath(root, "bin");
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
+	auto etc = scratch.sub("etc");
+	write(buildPath(etc, "passwd"), "cydo-u5:x:1:1::/:/bin/sh\n");
+	auto fakeBwrap = buildPath(root, "bwrap");
 	auto prefixTempDir = buildPath(root, "prefix-temps");
 	auto hostHome = buildPath(root, "host-home");
 	auto childHome = buildPath(root, "child-home");
 	auto profileRoot = buildPath(root, "profile");
-	mkdirRecurse(fakeBin);
 	mkdirRecurse(prefixTempDir);
 	mkdirRecurse(hostHome);
 	mkdirRecurse(childHome);
 	mkdirRecurse(profileRoot);
-	write(buildPath(fakeBin, "bwrap"), "");
+	write(fakeBwrap, "");
 	write(buildPath(profileRoot, "config.toml"), "provider = \"configured\"\n");
 
 	auto env = ScopedEnv([
 		"HOME": hostHome,
-		"PATH": fakeBin ~ ":" ~ environment.get("PATH", ""),
-		"TMPDIR": prefixTempDir,
-		"USER": "root",
+		"USER": "cydo-u5",
 	]);
 
 	auto agent = new CodexAgent();
 	auto rule = agent.nativeHistoryRule;
 	ResolvedSandbox sandbox;
+	sandbox.accountDir = etc;
+	sandbox.bwrapCandidates = [fakeBwrap];
 	auto runtime = TestDir("rt");
 	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	sandbox.isolate_filesystem = true;
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = profileRoot;
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	auto source = prepareProcessLaunch(sandbox, rule, profile, "");
+	auto source = prepareProcessLaunch(sandbox, rule, profile, "", prefixTempDir: prefixTempDir);
 	cleanup(source.sandbox);
 	source.preProfileSandbox.gitName = "clone materialization failure";
 	mkdirRecurse(buildPath(hostHome, ".config", "git", "config"));
@@ -1910,7 +1893,14 @@ unittest
 		if (!sourceBaselineCleaned)
 			cleanup(source.sandbox);
 
-	auto handle = agent.completeOneShot("prompt", "small", source);
+	auto handle = () {
+		auto watch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
+		scope (exit) watch.close();
+		watch.add(prefixTempDir, INotify.Mask.create);
+		auto result = agent.completeOneShot("prompt", "small", source);
+		assert(watch.pendingBytes() > 0, "failed clone never allocated a prefix file");
+		return result;
+	}();
 	bool rejected;
 	handle.except((Exception e) {
 		rejected = true;
@@ -6716,8 +6706,8 @@ unittest
 	import std.file : mkdirRecurse, rmdirRecurse, setTimes, tempDir, write;
 	import std.process : thisProcessID;
 
-	auto root = buildPath(tempDir, "cydo-codex-discovery-" ~ thisProcessID.to!string);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
 	auto day = buildPath(root, "sessions", "2026", "11", "22");
 	mkdirRecurse(day);
 	enum thread = "01a1feac-c4fb-7600-9ec5-7f31ac22c94a";
@@ -7479,9 +7469,8 @@ unittest
 
 	foreach (queueFirst; [false, true])
 	{
-		auto home = buildPath(tempDir(), "cydo-codex-retiring-" ~ randomUUID().toString());
-		mkdir(home);
-		scope (exit) rmdirRecurse(home);
+		auto scratch = TestDir("cx");
+		auto home = scratch.path;
 		auto release = buildPath(home, "release");
 		ProcessLaunch launch;
 		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, home);
@@ -7544,9 +7533,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-codex-ending-order-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
 	auto previous = signal(SIGPIPE, SIG_IGN);
 	scope (exit) signal(SIGPIPE, previous);
 	foreach (reapFirst; [false, true])
@@ -7668,9 +7656,8 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.agent.process : closeAgentProcesses, withAgentProcessRegistryForTest;
 
-	auto root = buildPath(tempDir(), "cydo-shutdown-codex-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cx");
+	auto root = scratch.path;
 	auto release = buildPath(root, "release");
 	withAgentProcessRegistryForTest({
 		auto agent = new CodexAgent;

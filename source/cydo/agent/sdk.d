@@ -1,6 +1,7 @@
 module cydo.agent.sdk;
 
-import std.typecons : Nullable;
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import std.exception : enforce;
 import std.typecons : Nullable;
 
@@ -562,8 +563,8 @@ unittest
 
 	foreach (unsupportedVersion; [false, true])
 	{
-		auto marker = buildPath(tempDir, "cydo-sdk-startup-" ~ thisProcessID.to!string);
-		scope (exit) if (exists(marker)) remove(marker);
+		auto scratch = TestDir("sdk");
+		auto marker = buildPath(scratch.path, "marker");
 		auto action = unsupportedVersion ? q"SH
 			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":1}}'
 			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"

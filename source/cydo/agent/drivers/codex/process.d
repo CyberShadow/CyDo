@@ -1,6 +1,6 @@
 module cydo.agent.drivers.codex.process;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.exception : enforce;
 import std.logger : warningf;
@@ -634,8 +634,8 @@ unittest
 	import std.process : thisProcessID;
 	import std.string : startsWith;
 
-	auto marker = buildPath(tempDir, "cydo-codex-startup-eof-" ~ thisProcessID.to!string);
-	scope (exit) if (exists(marker)) remove(marker);
+	auto scratch = TestDir("rpc");
+	auto marker = buildPath(scratch.path, "marker");
 	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c",
 		`trap 'exit 42' TERM; read -r request; exec 1>&-;` ~ rpcChildSurvivalProbe,
 		"test", marker]));
@@ -672,8 +672,8 @@ unittest
 
 	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
 
-	auto marker = buildPath(tempDir, "cydo-codex-ready-eof-" ~ thisProcessID.to!string);
-	scope (exit) if (exists(marker)) remove(marker);
+	auto scratch = TestDir("rpc");
+	auto marker = buildPath(scratch.path, "marker");
 	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
 		trap 'exit 42' TERM
 		read -r initialize

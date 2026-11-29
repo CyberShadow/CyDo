@@ -1,5 +1,7 @@
 module cydo.agent.process;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import core.sys.posix.signal : SIGKILL;
 import core.sys.posix.unistd : close, dup, setsid;
 import core.time : Duration, MonoTime, seconds;
@@ -834,8 +836,8 @@ unittest
 	import std.path : buildPath;
 	import std.process : thisProcessID;
 
-	auto marker = buildPath(tempDir, "cydo-rpc-eof-" ~ thisProcessID.to!string);
-	scope (exit) if (exists(marker)) remove(marker);
+	auto scratch = TestDir("rpc");
+	auto marker = buildPath(scratch.path, "marker");
 	auto child = new AgentProcess(["sh", "-c",
 		`trap 'exit 42' TERM; exec 1>&-;` ~ rpcChildSurvivalProbe, "test", marker]);
 	int disconnects;
@@ -862,9 +864,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-retire-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("ap");
+	auto root = scratch.path;
 	auto marker = buildPath(root, "child");
 	auto child = new AgentProcess(["sh", "-c",
 		`trap 'touch "$1.term"' TERM; echo ready; cat >/dev/null; sleep 1.5; touch "$1.done"`,
@@ -978,20 +979,12 @@ version (linux)
 	unittest
 	{
 		import core.stdc.errno : EACCES;
-		import core.sys.posix.stdlib : mkstemp;
-		import std.exception : errnoEnforce;
-		import std.file : remove, tempDir;
+		import std.file : write;
 		import std.path : buildPath;
 
-		// mkstemp creates the file without execute permissions.
-		char[] template_;
-		template_ ~= buildPath(tempDir(), "cydo-noexec-XXXXXX");
-		template_ ~= '\0';
-		auto fd = mkstemp(template_.ptr);
-		errnoEnforce(fd >= 0, "Create non-executable agent fixture");
-		auto executable = template_[0 .. $ - 1].idup;
-		scope (exit) remove(executable);
-		close(fd);
+		auto scratch = TestDir("ap");
+		auto executable = buildPath(scratch.path, "non-executable");
+		write(executable, "");
 
 		checkSandboxInitExit([executable], 127, Nullable!ExecFailure(ExecFailure(executable, EACCES)));
 	}
@@ -1291,9 +1284,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-process-eof-first-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("ap");
+	auto root = scratch.path;
 	auto release = buildPath(root, "release");
 	auto child = new AgentProcess(["sh", "-c",
 		`trap 'exit 42' TERM; echo ready; while ! test -f "$1"; do sleep 0.05; done; exit 23`,
@@ -1335,9 +1327,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-process-flush-loss-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("ap");
+	auto root = scratch.path;
 	auto breakInput = buildPath(root, "break-input");
 	auto releaseStdout = buildPath(root, "release-stdout");
 	auto releaseExit = buildPath(root, "release-exit");

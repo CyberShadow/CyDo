@@ -1,6 +1,6 @@
 module cydo.agent.drivers.claude;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import core.time : seconds;
 
@@ -462,12 +462,8 @@ class ClaudeCodeAgent : Agent
 		import std.file : exists, mkdirRecurse, rmdirRecurse, setTimes, write;
 		import std.path : buildPath;
 
-		auto root = buildPath("/tmp", "cydo-claude-history-path-cache");
-		if (exists(root))
-			rmdirRecurse(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
+		auto scratch = TestDir("cl");
+		auto root = scratch.path;
 		auto logicalDir = buildPath(root, "projects", "-home-user-proj");
 		auto sandboxDir = buildPath(root, "projects", "-mnt-scratch-home-user-proj");
 		mkdirRecurse(logicalDir);
@@ -532,12 +528,8 @@ class ClaudeCodeAgent : Agent
 		import std.file : exists, mkdirRecurse, rmdirRecurse, setTimes, write;
 		import std.path : buildPath;
 
-		auto root = buildPath("/tmp", "cydo-claude-live-history-path");
-		if (exists(root))
-			rmdirRecurse(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
+		auto scratch = TestDir("cl");
+		auto root = scratch.path;
 		enum created = "/home/user/proj";
 		enum resumed = "/home/user/proj-moved";
 		auto createdDir = buildPath(root, "projects", "-home-user-proj");
@@ -1740,12 +1732,8 @@ unittest
 	import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
 	import cydo.runtime.launch.types : AgentSandboxConfig;
 
-	auto root = buildPath(tempDir(), "cydo-claude-configure-sandbox");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 
 	auto home = buildPath(root, "home");
 	auto profileRoot = buildPath(root, "configured-claude-profile");
@@ -2055,8 +2043,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		import std.file : mkdirRecurse, rmdirRecurse, symlink, tempDir;
 		import std.path : buildPath;
 
-		auto root = buildPath(tempDir, "cydo-claude-tasks-dir-args");
-		scope (exit) rmdirRecurse(root);
+		auto scratch = TestDir("cl");
+		auto root = scratch.path;
 		auto physical = buildPath(root, "volume", "tasks");
 		mkdirRecurse(physical);
 		mkdirRecurse(buildPath(root, "project", ".cydo"));
@@ -4661,9 +4649,8 @@ unittest
 	import std.uuid : randomUUID;
 
 	// Record stdin so the assertions can inspect the actual framed request.
-	auto root = buildPath(tempDir(), "cydo-claude-usage-" ~ randomUUID().toString());
-	mkdir(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
@@ -4778,9 +4765,8 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-claude-background-tool-call-" ~ randomUUID().toString());
-	mkdir(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
@@ -4835,9 +4821,8 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-claude-rewind-preview-" ~ randomUUID().toString());
-	mkdir(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 	auto transcript = buildPath(root, "stdin.jsonl");
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
@@ -4965,7 +4950,8 @@ unittest
 
 	enum tid = 1;
 	enum seq = 7;
-	enum path = "/tmp/cydo-claude-queue-word-echo-mirror-only.jsonl";
+	auto scratch = TestDir("cl");
+	auto path = scratch.path ~ "/mirror.jsonl";
 	enum enqueue = `{"type":"queue/operation","operation":"enqueue","content":"queue-operation"}`;
 	enum dequeue = `{"type":"queue/operation","operation":"dequeue"}`;
 	enum liveEcho = `{"type":"user","uuid":"prompt","isReplay":true,"message":{"role":"user","content":"queue-operation"}}`;
@@ -5565,12 +5551,8 @@ unittest
 	import std.file : exists, readText, rmdirRecurse;
 	import std.path : buildPath;
 
-	auto root = buildPath("/tmp", "cydo-claude-mcp-native-profile");
-	if (exists(root))
-		rmdirRecurse(root);
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 	auto profile = NativeHistoryProfile(AgentDriver.claude,
 		buildPath(root, "supplied-profile"));
 	auto placeholders = [
@@ -6987,9 +6969,8 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-claude-end-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 
 	foreach (mode; [EndMode.finishTurn, EndMode.cancelTurn])
 	{
@@ -7046,9 +7027,8 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-claude-startup-failure-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 	void checkStartupFailure(string init, string failure, bool afterEOF)
 	{
 		auto transcript = buildPath(root, afterEOF ? "after-eof.jsonl" : "writable.jsonl");
@@ -7257,9 +7237,8 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-claude-ending-order-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("cl");
+	auto root = scratch.path;
 	foreach (reapFirst; [false, true])
 	{
 		auto transcript = buildPath(root, "input");
@@ -9814,9 +9793,9 @@ version (unittest)
 		import std.file : remove, tempDir, write;
 		import std.path : buildPath;
 
-		auto path = buildPath(tempDir(), "cydo-claude-read-session-meta.jsonl");
+		auto scratch = TestDir("cl");
+		auto path = buildPath(scratch.path, "meta.jsonl");
 		write(path, lines.join("\n") ~ "\n");
-		scope (exit) remove(path);
 
 		DiscoveredSession session;
 		session.sessionId = metaTestSessionId;
@@ -11089,9 +11068,8 @@ unittest
 	])
 	{
 		const label = case_.label;
-		auto root = buildPath(tempDir(), "cydo-claude-model-" ~ randomUUID().toString());
-		mkdir(root);
-		scope(exit) rmdirRecurse(root);
+		auto scratch = TestDir("cl");
+		auto root = scratch.path;
 		auto transcript = buildPath(root, "stdin.jsonl");
 		auto session = new ClaudeCodeSession("cat",
 			wrapperPrefix: ["sh", "-c", "exec cat > \"$1\"", "record-stdin", transcript],
@@ -11345,9 +11323,8 @@ unittest
 
 	foreach (invalidate; [false, true])
 	{
-		auto root = buildPath(tempDir(), "cydo-claude-held-" ~ randomUUID().toString());
-		mkdir(root);
-		scope(exit) rmdirRecurse(root);
+		auto scratch = TestDir("cl");
+		auto root = scratch.path;
 		auto transcript = buildPath(root, "stdin.jsonl");
 		auto session = new ClaudeCodeSession("cat",
 			wrapperPrefix: ["sh", "-c", "exec cat > \"$1\"", "record-stdin", transcript],
