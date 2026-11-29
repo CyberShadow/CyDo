@@ -1026,7 +1026,7 @@ class HistoryEventPipeline
 	@JSONPartial private static struct LiveEventProbe
 	{
 		string type;
-		@JSONOptional string item_type, item_id, uuid, parent_tool_use_id, status;
+		@JSONOptional string item_type, item_id, uuid, parent_tool_use_id, status, delta_type;
 		@JSONOptional bool is_meta, is_steering, pending, is_sidechain;
 		@JSONOptional JSONFragment content;
 	}
@@ -1063,7 +1063,7 @@ class HistoryEventPipeline
 		auto historyData = Data(toJson(TaskEventEnvelope(tid, ev.ts.stdTime,
 			JSONFragment(ev.translated))).representation);
 		auto merged = event.type == "item/delta"
-			&& mergeStreamingDelta(*td, event.item_id, event.content);
+			&& mergeStreamingDelta(*td, event.item_id, event.delta_type, event.content);
 		auto generation = td.history.generation;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
@@ -1362,7 +1362,7 @@ private:
 		return filtered;
 	}
 
-	private bool mergeStreamingDelta(ref TaskData td, string itemId, JSONFragment content)
+	private bool mergeStreamingDelta(ref TaskData td, string itemId, string deltaType, JSONFragment content)
 	{
 		import std.json : parseJSON;
 
@@ -1373,13 +1373,13 @@ private:
 		@JSONPartial static struct DeltaHead
 		{
 			string type;
-			@JSONOptional string item_id;
+			@JSONOptional string item_id, delta_type;
 		}
 		auto previous = parseTaskEnvelope!DeltaHead(lastEntry);
 		if (previous.isUnconfirmed)
 			return false;
 		auto head = previous.event;
-		if (head.type != "item/delta" || itemId.length == 0 || head.item_id != itemId)
+		if (head.type != "item/delta" || itemId.length == 0 || head.item_id != itemId || head.delta_type != deltaType)
 			return false;
 
 		string merged;
@@ -3501,6 +3501,64 @@ unittest
 	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
 
 	assertThrown!AssertError(fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid, TranslatedEvent(delta, null)));
+}
+
+// Replay can combine fragments only when their delta types match.
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.protocol : ItemDeltaEvent;
+	import cydo.web.client_hub : ClientHub;
+
+	auto f = new DriverHistoryPipelineFixture;
+	auto hub = new ClientHub;
+	auto ws = new StubWebSocketAdapter;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	hub.add(ws);
+	auto pipeline = f.pipeline;
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) => event;
+	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter ws, int tid) {};
+	pipeline.host_.onHistorySubscribed = (int tid) {};
+	pipeline.host_.subscribe = &hub.subscribe;
+	pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
+
+	pipeline.handleRequestHistory(ws, f.tid);
+	finishEnrichmentHistoryRead(f, []);
+	ws.sent = null;
+
+	void append(string deltaType, string content)
+	{
+		auto delta = ItemDeltaEvent(item_id: "x", delta_type: deltaType, content: content);
+		pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(toJson(delta), null));
+	}
+
+	void assertDelta(string frame, int seq, string deltaType, string content)
+	{
+		auto envelope = jsonParse!TaskEventSeqEnvelope(frame);
+		assert(envelope.tid == f.tid);
+		assert(envelope.seq == seq, "each new delta type must have its own sequence number");
+		auto delta = jsonParse!ItemDeltaEvent(envelope.event.json);
+		assert(delta.type == "item/delta" && delta.item_id == "x");
+		assert(delta.delta_type == deltaType && delta.content == content);
+	}
+
+	append("text_delta", "first ");
+	append("text_delta", "second");
+	append("output_delta", "tool output");
+
+	assert(ws.sent.length == 3);
+	assertDelta(ws.sent[0], 0, "text_delta", "first ");
+	assertDelta(ws.sent[1], 0, "text_delta", "second");
+	auto mixedTypeLiveFrame = ws.sent[2];
+
+	ws.sent = null;
+	pipeline.handleRequestHistory(ws, f.tid);
+	auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+	assert(header.total == 2, "replay must keep different delta types in separate frames");
+	assertDelta(ws.sent[1], 0, "text_delta", "first second");
+	assertDelta(ws.sent[2], 1, "output_delta", "tool output");
+	assertDelta(mixedTypeLiveFrame, 1, "output_delta", "tool output");
 }
 
 // A delta inside unconfirmed user content cannot absorb the next live delta.
