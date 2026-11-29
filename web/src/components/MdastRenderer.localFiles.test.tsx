@@ -695,7 +695,7 @@ describe("Markdown local file quote source", () => {
       "a [b]",
     );
     const source = link.getAttribute("data-markdown")!;
-    expect(source).toBe(String.raw`[a \[b\]](./file.txt)`);
+    expect(source).toBe("[a &#91;b&#93;](./file.txt)");
 
     const reparsed = await mount(`${source}\n\n[b]: x`);
     const labels = reparsed.querySelectorAll(".local-file-link-label");
@@ -812,9 +812,7 @@ describe("Markdown local file quote source", () => {
 
     const fragment = extractFragment(range, "");
     insertMarkdownSyntax(fragment);
-    expect(fragment.textContent).toBe(
-      `fore [log](${label.getAttribute("href")})`,
-    );
+    expect(fragment.textContent).toBe('fore [log](./log.txt "/w/log.txt")');
   });
 
   it("falls back when a selection ends partway through a split paragraph", async () => {

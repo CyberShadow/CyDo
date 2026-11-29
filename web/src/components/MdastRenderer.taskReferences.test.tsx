@@ -84,6 +84,7 @@ it("renders a bare task reference with the live title, status and destination", 
     true,
   );
   expect(chip.getAttribute("href")).toBe("#task/7");
+  expect(chip.getAttribute("data-markdown-destination")).toBe("/task/7");
   expect(chip.title).toBe(title);
   expect(chip.querySelector(".task-link-title")?.textContent).toBe(title);
   expect(chip.querySelector(".task-link-status")?.textContent).toBe("Running");

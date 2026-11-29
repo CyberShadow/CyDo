@@ -91,6 +91,7 @@ it("resolves WebFetch result links against the fetched URL without local preview
     ["Absolute", "https://example.net/other.md"],
   ]);
   for (const link of links) {
+    expect(link.getAttribute("data-markdown-destination")).toBe(link.href);
     expect(link.target).toBe("_blank");
     expect(link.relList.contains("noopener")).toBe(true);
     expect(link.relList.contains("noreferrer")).toBe(true);
@@ -98,6 +99,11 @@ it("resolves WebFetch result links against the fetched URL without local preview
   expect(result.querySelector('img[alt="Diagram"]')?.getAttribute("src")).toBe(
     "https://example.org/docs/diagram.png",
   );
+  expect(
+    result
+      .querySelector('img[alt="Diagram"]')
+      ?.getAttribute("data-markdown-destination"),
+  ).toBe("https://example.org/docs/diagram.png");
   expect(
     result.querySelector("button[aria-expanded], .local-file-expansion"),
   ).toBeNull();

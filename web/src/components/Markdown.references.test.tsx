@@ -265,3 +265,61 @@ it("leaves an undefined inner reference literal", async () => {
   );
   expect(markdown.querySelector("a em")?.textContent).toBe("inner");
 });
+
+it.each([
+  [
+    "link",
+    "[Label](HTTPS://Example.org/a/../x)",
+    "",
+    "[Label](HTTPS://Example.org/a/../x)",
+  ],
+  [
+    "image",
+    "![Label](HTTPS://Example.org/a/../x)",
+    "",
+    "![Label](HTTPS://Example.org/a/../x)",
+  ],
+  [
+    "reference link",
+    "[Label][doc]",
+    "\n\n[doc]: HTTPS://Example.org/a/../x",
+    "[doc]: HTTPS://Example.org/a/../x",
+  ],
+  [
+    "reference image",
+    "![Label][doc]",
+    "\n\n[doc]: HTTPS://Example.org/a/../x",
+    "[doc]: HTTPS://Example.org/a/../x",
+  ],
+  [
+    "linked image",
+    "[![Label](HTTPS://Example.org/a/../x)](HTTPS://Example.net/a/../y)",
+    "",
+    "[![Label](HTTPS://Example.org/a/../x)](HTTPS://Example.net/a/../y)",
+  ],
+])(
+  "keeps authored destinations in a partial %s quote",
+  async (_kind, inline, definition, expected) => {
+    const markdown = await renderMarkdown(
+      `Before ${inline} after.${definition}`,
+    );
+    const paragraph = markdown.querySelector("p")!;
+    const destinations = [...paragraph.querySelectorAll("a, img")];
+    expect(destinations).not.toHaveLength(0);
+    for (const el of destinations) {
+      const authored = el.getAttribute("data-markdown-destination");
+      expect(authored).toMatch(/^HTTPS:\/\/Example\.(org|net)\/a\/\.\.\//);
+      expect(el.getAttribute("href") ?? el.getAttribute("src")).toMatch(
+        /^https:\/\/example\.(org|net)\/[xy]$/,
+      );
+    }
+
+    const range = document.createRange();
+    range.setStart(paragraph.firstChild!, 7);
+    range.setEnd(paragraph.lastChild!, 1);
+    const fragment = extractFragment(range, "");
+    insertMarkdownSyntax(fragment);
+    expect(fragment.textContent).toContain(expected);
+    expect(fragment.textContent).not.toContain("https://example.org/x");
+  },
+);

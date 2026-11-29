@@ -93,12 +93,14 @@ export function TaskLink({
   tid,
   layout,
   testId,
+  markdownDestination,
   title: titleOverride,
   taskType: typeOverride,
 }: {
   tid: number;
   layout: "chip" | "row";
   testId: string;
+  markdownDestination?: string;
   title?: string;
   taskType?: string;
 }) {
@@ -114,6 +116,7 @@ export function TaskLink({
     <a
       class={`task-link task-link-${layout}${tint}`}
       href={getTaskHref(String(tid))}
+      data-markdown-destination={markdownDestination}
       data-testid={testId}
       title={title}
     >

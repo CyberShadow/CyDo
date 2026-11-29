@@ -1,3 +1,9 @@
+import {
+  encodeMarkdownDefinitionDestination,
+  encodeMarkdownDestination,
+  encodeMarkdownText,
+  encodeMarkdownTitle,
+} from "../lib/markdownSerialization";
 import { decodeString } from "micromark-util-decode-string";
 import viewFileIcon from "../icons/view-file.svg?raw";
 import {
@@ -94,11 +100,9 @@ function collectDefinitions(
   }
 }
 
-function decodeInlineDestination(url: string): string {
-  // Incremark already processes inline backslash escapes. Protect the
-  // remaining literal backslashes so the decoder only touches references.
-  // Incremark has already lost the distinction between \&amp; and &amp;.
-  return decodeString(url.replaceAll("\\", "\\\\"));
+function decodeCharacterReferences(value: string): string {
+  // Protect literal backslashes so the decoder only touches references.
+  return decodeString(value.replaceAll("\\", "\\\\"));
 }
 
 // Incremark's marked engine exposes marked strings with references still encoded.
@@ -113,6 +117,7 @@ function decodeInlineDestination(url: string): string {
 // A5: Autolink entities decode just as they do in marked's rendered HTML.
 // A6: Unresolved image alt and reference labels are plain strings with literal markup.
 // A7: Prefer the outer link for nested anchors; some inner references arrive flattened as text.
+// A9: Raw inline tags that Incremark emits as text show decoded character references.
 // A10: Inline Markdown in image alt remains literal without re-parsing.
 // A11: Web URLs use browser serialization, which can differ from marked's encodeURI.
 // A12: A definition's escaped entity remains literal where marked would decode it.
@@ -126,8 +131,22 @@ function resolveDestinations(
   quotes: Map<FileLinkNode, ReferenceQuote>,
   insideLink = false,
 ): RootContent {
+  if (node.type === "text") {
+    return { ...node, value: decodeCharacterReferences(node.value) };
+  }
+  if (
+    (node.type === "image" || node.type === "imageReference") &&
+    node.alt != null
+  ) {
+    node = { ...node, alt: decodeString(node.alt) };
+  }
   if (node.type === "link" || node.type === "image") {
-    node = { ...node, url: decodeInlineDestination(node.url) };
+    node = {
+      ...node,
+      url: decodeCharacterReferences(node.url),
+      title:
+        node.title == null ? node.title : decodeCharacterReferences(node.title),
+    };
   }
   let reference: LinkReference | ImageReference | undefined;
   let resolvedDefinition: Definition | undefined;
@@ -139,7 +158,11 @@ function resolveDestinations(
     if (definition) {
       reference = node;
       resolvedDefinition = definition;
-      const { url, title } = definition;
+      const { url } = definition;
+      const title =
+        definition.title == null
+          ? definition.title
+          : decodeString(definition.title);
       // Incremark leaves definition escapes and references raw, along
       // with the angle delimiters on explicit definitions.
       const destination = decodeString(
@@ -172,10 +195,9 @@ function resolveDestinations(
     const content =
       node.type === "link"
         ? node.children.map(labelMarkdown).join("")
-        : escapeLabel(node.alt ?? "");
+        : encodeMarkdownText(node.alt ?? "");
     const markdown = `${node.type === "image" ? "!" : ""}[${content}][${label}]`;
-    const { title, url } = resolvedDefinition;
-    const definition = `[${resolvedDefinition.label ?? resolvedDefinition.identifier}]: ${url}${title == null ? "" : ` "${title}"`}`;
+    const definition = `[${resolvedDefinition.label ?? resolvedDefinition.identifier}]: ${encodeMarkdownDefinitionDestination(node.url)}${encodeMarkdownTitle(node.title)}`;
     quotes.set(node, {
       markdown,
       definition: [referenceKey(resolvedDefinition), definition],
@@ -456,7 +478,7 @@ function referenceSuffix(node: LinkReference | ImageReference): string {
     case "collapsed":
       return "[]";
     case "full":
-      return `[${node.label ?? node.identifier}]`;
+      return `[${decodeString(node.label ?? node.identifier)}]`;
   }
 }
 
@@ -616,15 +638,19 @@ function LinkHost({
   );
 }
 
-function escapeLabel(value: string): string {
-  return value.replace(/[\\`*_~[\]<>]/g, "\\$&");
+function encodeLinkLabelText(value: string): string {
+  // Incremark can re-tokenize backslash-escaped brackets inside a link label.
+  return encodeMarkdownText(value).replace(
+    /\\([[\]])/g,
+    (_, bracket: string) => (bracket === "[" ? "&#91;" : "&#93;"),
+  );
 }
 
 function labelMarkdown(node: PhrasingContent): string {
   switch (node.type) {
     case "text":
     case "html":
-      return escapeLabel(node.value);
+      return encodeLinkLabelText(node.value);
     case "strong":
     case "emphasis":
     case "delete": {
@@ -651,12 +677,14 @@ function labelMarkdown(node: PhrasingContent): string {
       return linkMarkdown(node);
     case "linkReference":
       return (
-        escapeLabel("[") +
+        encodeLinkLabelText("[") +
         node.children.map(labelMarkdown).join("") +
-        escapeLabel("]" + referenceSuffix(node))
+        encodeLinkLabelText("]" + referenceSuffix(node))
       );
     case "imageReference":
-      return escapeLabel(`![${node.alt ?? ""}]${referenceSuffix(node)}`);
+      return encodeLinkLabelText(
+        `![${node.alt ?? ""}]${referenceSuffix(node)}`,
+      );
     case "break":
       return "\\\n";
     default:
@@ -664,7 +692,7 @@ function labelMarkdown(node: PhrasingContent): string {
         return (node.children as PhrasingContent[]).map(labelMarkdown).join("");
       }
       if ("value" in node && typeof node.value === "string") {
-        return escapeLabel(node.value);
+        return encodeLinkLabelText(node.value);
       }
       return "";
   }
@@ -673,18 +701,9 @@ function labelMarkdown(node: PhrasingContent): string {
 function linkMarkdown(node: FileLinkNode): string {
   const label =
     node.type === "image"
-      ? "!" + "[" + escapeLabel(node.alt ?? "") + "]"
+      ? "!" + "[" + encodeMarkdownText(node.alt ?? "") + "]"
       : "[" + node.children.map(labelMarkdown).join("") + "]";
-  const escapedUrl = node.url
-    .replaceAll("&", "&amp;")
-    .replaceAll("\r", "&#13;")
-    .replaceAll("\n", "&#10;");
-  const url = /[\s()<>]/.test(escapedUrl)
-    ? "<" + escapedUrl.replace(/[\\<>]/g, "\\$&") + ">"
-    : escapedUrl.replaceAll("\\", "\\\\");
-  const title =
-    node.title == null ? "" : ' "' + node.title.replace(/[\\"]/g, "\\$&") + '"';
-  return label + "(" + url + title + ")";
+  return `${label}(${encodeMarkdownDestination(node.url)}${encodeMarkdownTitle(node.title)})`;
 }
 
 function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
@@ -704,6 +723,7 @@ function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
 
 function InlineLink({ node }: { node: FileLinkNode }) {
   const access = useLocalFileAccess();
+  const base = useContext(LocalFileContext);
   const host = useContext(LinkHostContext);
   if (!host) throw new Error("Markdown link has no host");
   const insideAnchor = useContext(InsideAnchorContext);
@@ -714,6 +734,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       return (
         <img
           src={node.url}
+          data-markdown-destination={node.url}
           alt={node.alt ?? ""}
           title={node.title ?? undefined}
         />
@@ -730,9 +751,15 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     );
   if (link.kind === "web") {
     const { url } = link;
+    const quoteDestination = base && "webUrl" in base ? url : node.url;
     if (node.type === "image") {
       return (
-        <img src={url} alt={node.alt ?? ""} title={node.title ?? undefined} />
+        <img
+          src={url}
+          data-markdown-destination={quoteDestination}
+          alt={node.alt ?? ""}
+          title={node.title ?? undefined}
+        />
       );
     }
     if (insideAnchor) return <>{label}</>;
@@ -740,6 +767,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       <>
         <a
           href={url}
+          data-markdown-destination={quoteDestination}
           title={node.title ?? undefined}
           target="_blank"
           rel="noopener noreferrer"
@@ -796,6 +824,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         <a
           class="local-file-link-label"
           href={fileTabUrl(access.tid, path)}
+          data-markdown-destination={node.url}
           title={title}
           target="_blank"
           rel="noopener noreferrer"
@@ -840,7 +869,12 @@ function TaskReference({ node, tid }: { node: Link; tid: number }) {
           </span>{" "}
         </>
       )}
-      <TaskLink tid={tid} layout="chip" testId="markdown-task-reference" />
+      <TaskLink
+        tid={tid}
+        layout="chip"
+        testId="markdown-task-reference"
+        markdownDestination={node.url}
+      />
     </span>
   );
 }

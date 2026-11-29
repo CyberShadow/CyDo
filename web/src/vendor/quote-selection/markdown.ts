@@ -1,5 +1,11 @@
 // Vendored from https://github.com/github/quote-selection (MIT license)
-// CyDo extension: use source annotations for fully selected Markdown.
+// CyDo extensions: preserve annotated source and escape entities in fallback quotes.
+
+import {
+  encodeMarkdownDestination,
+  encodeMarkdownText,
+  encodeMarkdownTitle,
+} from "../../lib/markdownSerialization";
 
 function indexInList(li: Element): number {
   const parent = li.parentNode;
@@ -20,12 +26,30 @@ function indexInList(li: Element): number {
   return start;
 }
 
+function quoteDestination(el: HTMLElement): string | null {
+  // Markdown provides its authored destination. Other DOM producers only
+  // have a destination attribute, which already contains the authored value.
+  return (
+    el.getAttribute("data-markdown-destination") ??
+    el.getAttribute(el instanceof HTMLImageElement ? "src" : "href")
+  );
+}
+
 // Skip processing links that only link to the src of image within.
 function skipNode(node: Node): boolean {
   if (node instanceof HTMLAnchorElement && node.childNodes.length === 1) {
     const first = node.childNodes[0];
     if (first instanceof HTMLImageElement) {
-      return first.src === node.href;
+      const image = quoteDestination(first);
+      const link = quoteDestination(node);
+      if (image === null || link === null) return false;
+      try {
+        return (
+          new URL(image, node.baseURI).href === new URL(link, node.baseURI).href
+        );
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+      }
     }
   }
   return false;
@@ -95,10 +119,7 @@ const filters: Filters = {
   P(el) {
     const pElement = document.createElement("p");
     const text = el.textContent || "";
-    pElement.textContent = text.replace(
-      /<(\/?)(pre|strong|weak|em)>/g,
-      "\\<$1$2\\>",
-    );
+    pElement.textContent = text;
     return pElement;
   },
   STRONG(el) {
@@ -118,21 +139,17 @@ const filters: Filters = {
   },
   A(el) {
     const text = el.textContent || "";
-    const href = el.getAttribute("href");
+    const href = quoteDestination(el);
 
-    if (/^https?:/.test(text) && text === href) {
+    const title = el.getAttribute("title");
+    if (!href || (text === href && /^https?:/.test(href) && title === null))
       return text;
-    } else {
-      if (href) {
-        return `[${text}](${href})`;
-      } else {
-        return text;
-      }
-    }
+    return `[${text}](${encodeMarkdownDestination(href)}${encodeMarkdownTitle(title)})`;
   },
   IMG(el) {
     const alt = el.getAttribute("alt") || "";
-    const src = el.getAttribute("src");
+    const src = quoteDestination(el);
+    const title = el.getAttribute("title");
     if (!src) throw new Error();
 
     const widthAttr = el.hasAttribute("width")
@@ -145,9 +162,9 @@ const filters: Filters = {
     if (widthAttr || heightAttr) {
       return `<img alt="${escapeAttribute(
         alt,
-      )}"${widthAttr}${heightAttr} src="${escapeAttribute(src)}">`;
+      )}"${widthAttr}${heightAttr} src="${escapeAttribute(src)}"${title === null ? "" : ` title="${escapeAttribute(title)}"`}>`;
     } else {
-      return `![${alt}](${src})`;
+      return `![${encodeMarkdownText(alt)}](${encodeMarkdownDestination(src)}${encodeMarkdownTitle(title)})`;
     }
   },
   LI(el) {
@@ -385,6 +402,14 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
     if (!definitions.has(key)) definitions.set(key, source);
   }
   const sources = replaceMarkdownSource(root);
+  root.normalize();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node as Text;
+    if (!text.parentElement?.closest("code, pre")) {
+      text.data = encodeMarkdownText(text.data);
+    }
+  }
   const nodeIterator = document.createNodeIterator(
     root,
     NodeFilter.SHOW_ELEMENT,
