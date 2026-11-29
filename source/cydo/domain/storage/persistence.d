@@ -47,6 +47,7 @@ struct PersistedBatch
 	int parentTid;
 	ulong batchId;
 	int[] childTids;
+	string[] results;
 }
 
 private enum sessionMetaCacheSchema =
@@ -200,6 +201,10 @@ struct Persistence
 			"ALTER TABLE auth_sessions ADD COLUMN peer_address TEXT NOT NULL DEFAULT '';" ~
 			"UPDATE auth_sessions SET id = lower(hex(randomblob(16)));" ~
 			"CREATE UNIQUE INDEX auth_sessions_id ON auth_sessions(id);",
+			// Migration 30: preserve recorded batch results through restart.
+			"ALTER TABLE task_deps ADD COLUMN result TEXT;",
+			// Migration 31: mark the outcome when it is yielded.
+			"ALTER TABLE tasks ADD COLUMN yielded INTEGER NOT NULL DEFAULT 0;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -229,15 +234,23 @@ struct Persistence
 		db.stmt!"UPDATE task_deps SET child_tid = ? WHERE batch_id = ? AND child_tid = ?".exec(newTid, batchId, oldTid);
 	}
 
+	void setTaskDepResult(ulong batchId, int childTid, string result)
+	{
+		db.stmt!"UPDATE task_deps SET result = ? WHERE batch_id = ? AND child_tid = ?".exec(result, batchId, childTid);
+		if (db.db.changes != 1)
+			assert(0, "Recorded result must have a persisted batch slot");
+	}
+
 	PersistedBatch[] loadTaskDeps()
 	{
 		PersistedBatch[] batches;
-		foreach (int parentTid, int childTid, long batchId;
-			db.stmt!"SELECT parent_tid, child_tid, batch_id FROM task_deps ORDER BY batch_id, ordinal".iterate())
+		foreach (int parentTid, int childTid, long batchId, string result;
+			db.stmt!"SELECT parent_tid, child_tid, batch_id, COALESCE(result, '') FROM task_deps ORDER BY batch_id, ordinal".iterate())
 		{
 			if (!batches.length || batches[$ - 1].batchId != cast(ulong) batchId)
 				batches ~= PersistedBatch(parentTid, cast(ulong) batchId);
 			batches[$ - 1].childTids ~= childTid;
+			batches[$ - 1].results ~= result;
 		}
 		return batches;
 	}
@@ -305,6 +318,15 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET status = ? WHERE tid = ?".exec(status, tid);
 	}
 
+	void setLifecycleStatus(int tid, string status, string resultText)
+	{
+		if (status == "failed")
+			db.stmt!"UPDATE tasks SET status = ?, result_text = ? WHERE tid = ?"
+				.exec(status, resultText, tid);
+		else
+			setStatus(tid, status);
+	}
+
 	void promoteImportableTask(int tid, string workspace)
 	{
 		db.stmt!"UPDATE tasks SET workspace = ?, status = 'completed' WHERE tid = ? AND status = 'importable'"
@@ -314,6 +336,11 @@ struct Persistence
 	void setTaskType(int tid, string taskType)
 	{
 		db.stmt!"UPDATE tasks SET task_type = ? WHERE tid = ?".exec(taskType, tid);
+	}
+
+	void setAssignmentTaskType(int tid, string taskType)
+	{
+		db.stmt!"UPDATE tasks SET task_type = ?, yielded = 0, result_text = '' WHERE tid = ?".exec(taskType, tid);
 	}
 
 	void setEntryPoint(int tid, string entryPoint)
@@ -390,6 +417,7 @@ struct Persistence
 		bool needsAttention;
 		NaggedYieldGates naggedYieldGates;
 		int creatorTid;
+		bool yielded;
 	}
 
 	TaskRow[] loadTasks()
@@ -398,11 +426,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0);
 		}
 		return result;
 	}
@@ -456,6 +484,13 @@ struct Persistence
 		db.stmt!"DELETE FROM task_deps WHERE parent_tid = ? OR child_tid = ?".exec(tid, tid);
 		db.stmt!"DELETE FROM questions WHERE asker_tid = ? OR answerer_tid = ?".exec(tid, tid);
 		db.stmt!"DELETE FROM tasks WHERE tid = ?".exec(tid);
+	}
+
+	void setYieldedOutcome(int tid, string resultText)
+	{
+		db.stmt!"UPDATE tasks SET result_text = ?, yielded = 1 WHERE tid = ?".exec(resultText, tid);
+		if (db.db.changes != 1)
+			assert(0, "Yielded outcome must belong to a persisted task");
 	}
 
 	void setResultText(int tid, string resultText)
@@ -710,7 +745,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 30);
+	assert(userVersion == 32);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -746,7 +781,7 @@ unittest
 		"relation_type", "workspace", "project_path", "title", "status",
 		"worktree_path", "has_worktree", "agent_type", "archived", "draft",
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
-		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid",
+		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -818,7 +853,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 30);
+	assert(userVersion == 32);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -844,6 +879,8 @@ unittest
 		);
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
+		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		legacy.db.db.exec("PRAGMA user_version = 25;");
 	}
 
@@ -851,7 +888,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 30);
+	assert(userVersion == 32);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
 }
@@ -878,6 +915,8 @@ unittest
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN batch_id;");
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN ordinal;");
 		old.db.db.exec("DROP TABLE auth_sessions;");
+		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
+		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		old.db.db.exec("PRAGMA user_version = 23;");
 	}
 	auto upgraded = Persistence(path);
@@ -916,7 +955,7 @@ unittest
 	}
 
 	auto persistence = Persistence(dbPath);
-	assert(persistence.loadTaskDeps() == [PersistedBatch(7, 8, [8, 9])]);
+	assert(persistence.loadTaskDeps() == [PersistedBatch(7, 8, [8, 9], ["", ""])]);
 	int[] ordinals;
 	foreach (int ordinal; persistence.db.stmt!"SELECT ordinal FROM task_deps ORDER BY child_tid".iterate())
 		ordinals ~= ordinal;
@@ -940,6 +979,8 @@ unittest
 		tid = legacy.createTask("workspace", "project");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
+		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		legacy.db.db.exec("PRAGMA user_version = 26;");
 	}
 
@@ -947,7 +988,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 30);
+	assert(userVersion == 32);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -985,6 +1026,30 @@ unittest
 	]);
 }
 
+@("migration 30 leaves legacy batch results null")
+unittest
+{
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto path = buildPath(tempDir(), "cydo-task-result-" ~ randomUUID().toString() ~ ".sqlite");
+	scope(exit) remove(path);
+	{
+		auto legacy = Database(path);
+		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER, batch_id INTEGER, ordinal INTEGER);");
+		legacy.db.exec("INSERT INTO task_deps VALUES (1, 2, 2, 0);");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY);");
+		legacy.db.exec("PRAGMA user_version = 30;");
+	}
+	auto persistence = Persistence(path);
+	assert(persistence.loadTaskDeps() == [PersistedBatch(1, 2, [2], [""])]);
+	int[] nullResults;
+	foreach (int isNull; persistence.db.stmt!"SELECT result IS NULL FROM task_deps".iterate())
+		nullResults ~= isNull;
+	assert(nullResults == [1]);
+}
+
 unittest
 {
 	auto persistence = Persistence(":memory:");
@@ -992,14 +1057,24 @@ unittest
 	persistence.addTaskDep(1, 8, 8, 0);
 	persistence.addTaskDep(1, 3, 3, 0);
 	assert(persistence.loadTaskDeps() == [
-		PersistedBatch(1, 3, [3, 4]), PersistedBatch(1, 8, [8]),
+		PersistedBatch(1, 3, [3, 4], ["", ""]), PersistedBatch(1, 8, [8], [""]),
+	]);
+
+	enum result = `{"summary":"work completed","status":"success"}`;
+	persistence.setTaskDepResult(3, 4, result);
+	assert(persistence.loadTaskDeps() == [
+		PersistedBatch(1, 3, [3, 4], ["", result]), PersistedBatch(1, 8, [8], [""]),
 	]);
 
 	// Handoff replaces the first child without changing the batch ID or slot.
 	persistence.replaceTaskDepChild(3, 3, 9);
 	assert(persistence.loadTaskDeps() == [
-		PersistedBatch(1, 3, [9, 4]), PersistedBatch(1, 8, [8]),
+		PersistedBatch(1, 3, [9, 4], ["", result]), PersistedBatch(1, 8, [8], [""]),
 	]);
+	int[] nullResults;
+	foreach (int isNull; persistence.db.stmt!"SELECT result IS NULL FROM task_deps WHERE child_tid = 9".iterate())
+		nullResults ~= isNull;
+	assert(nullResults == [1]);
 }
 
 unittest
@@ -1040,6 +1115,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 		scope (exit) remove(path);
 		{
 			auto legacy = Database(path);
+			legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
 			legacy.db.exec("CREATE TABLE auth_sessions ("
 				~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
 				~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
@@ -1051,6 +1127,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 				legacy.db.exec("ALTER TABLE auth_sessions ADD COLUMN persistent INTEGER NOT NULL DEFAULT 1;");
 				legacy.db.exec("UPDATE auth_sessions SET persistent = 0 WHERE token_hash = 'legacy-a';");
 			}
+			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY);");
 			legacy.db.exec(versionNumber == 28 ? "PRAGMA user_version = 28;" : "PRAGMA user_version = 29;");
 		}
 
@@ -1075,4 +1152,45 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 		assert(rows[0] == Row("legacy-a", "epoch", "password", 100, 200, versionNumber == 28 ? 1 : 0, firstId, "", ""));
 		assert(rows[1] == Row("legacy-b", "epoch", "login_link", 300, 400, 1, secondId, "", ""));
 	}
+}
+
+@("migration 31 preserves legacy report and nag bits without opening a yield")
+unittest
+{
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto path = buildPath(tempDir(), "cydo-yielded-" ~ randomUUID().toString ~ ".sqlite");
+	scope (exit) remove(path);
+	{
+		auto legacy = Persistence(path);
+		auto tid = legacy.createTask();
+		legacy.setResultText(tid, "legacy report");
+		legacy.setYieldGatesNagged(tid, NaggedYieldGates(1));
+		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
+		legacy.db.db.exec("PRAGMA user_version = 31;");
+	}
+	auto row = Persistence(path).loadTasks()[0];
+	assert(!row.yielded && row.resultText == "legacy report" && row.naggedYieldGates.bits == 1);
+}
+
+@("persisting a yielded outcome stores the report and marker on its task")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto persistence = Persistence(":memory:");
+	auto tid = persistence.createTask();
+	auto otherTid = persistence.createTask();
+	// Reject an intermediate row in which only one column has changed.
+	persistence.db.db.exec("CREATE TRIGGER require_atomic_yield AFTER UPDATE ON tasks "
+		~ "WHEN (NEW.result_text IS 'yielded report') IS NOT (NEW.yielded = 1) "
+		~ "BEGIN SELECT RAISE(ABORT, 'partial yielded outcome'); END;");
+	persistence.setYieldedOutcome(tid, "yielded report");
+	auto rows = persistence.loadTasks();
+	assert(rows[0].tid == tid && rows[0].yielded && rows[0].resultText == "yielded report");
+	assert(rows[1].tid == otherTid && !rows[1].yielded && rows[1].resultText.length == 0);
+	assertThrown!AssertError(persistence.setYieldedOutcome(otherTid + 1, "missing task"));
 }

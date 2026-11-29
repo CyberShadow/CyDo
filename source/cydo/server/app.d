@@ -71,7 +71,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
@@ -370,7 +370,7 @@ class App
 			persistence = openDatabase();
 			taskLifecycle = TaskLifecycle(
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-				persistStatus: (int tid, string status) => persistence.setStatus(tid, status),
+				persistStatus: &persistence.setLifecycleStatus,
 				persistNeedsAttention: (int tid, bool needsAttention) =>
 					persistence.setNeedsAttention(tid, needsAttention),
 				publishSnapshot: &broadcastTaskUpdate,
@@ -498,8 +498,9 @@ class App
 			createTask: (string workspace, string projectPath, string agentName) {
 				return createTask(workspace, projectPath, agentName);
 			},
-			persistTaskType: (int tid, string taskType) {
-				persistence.setTaskType(tid, taskType);
+			persistTaskType: &persistence.setAssignmentTaskType,
+			settleFailedOutcome: (int tid, string reason, string fallback) {
+				taskSessionRunner.settleFailedOutcome(tid, reason, fallback);
 			},
 			persistDescription: (int tid, string description) {
 				persistence.setDescription(tid, description);
@@ -637,6 +638,7 @@ class App
 				sendPreparedKnownSystemMessage(tid, blocks, cydoMeta, nonce),
 			persistAddTaskDep: &persistence.addTaskDep,
 			persistReplaceTaskDepChild: &persistence.replaceTaskDepChild,
+			persistTaskDepResult: &persistence.setTaskDepResult,
 			persistRemoveTaskBatch: &persistence.removeTaskBatch,
 			loadTaskDeps: &persistence.loadTaskDeps,
 			loadQuestions: &persistence.loadQuestions,
@@ -776,7 +778,6 @@ class App
 			sendBackgroundWorkReminder: &sendBackgroundWorkReminder,
 			pump: &workflowTools.pump,
 			hasLiveBatchOwner: &workflowTools.hasLiveBatchOwner,
-			hasBatchChild: &workflowTools.hasBatchChild,
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
 			sendPendingChildAnswerReminder: &workflowTools.sendPendingChildAnswerReminder,
 			failPresentedChildQuestions: &workflowTools.failPresentedChildQuestions,
@@ -803,6 +804,7 @@ class App
 			transitionTask: &transitionTask,
 			transitionTaskFrom: &transitionTask,
 			applyTaskTransition: &taskLifecycle.applyTransition,
+			persistYieldedOutcome: &persistence.setYieldedOutcome,
 			persistResultText: (int tid, string resultText) {
 				persistence.setResultText(tid, resultText);
 			},
@@ -987,6 +989,7 @@ class App
 			td.createdAt = row.createdAt;
 			td.lastActive = row.lastActive;
 			td.naggedYieldGates = row.naggedYieldGates;
+			td.yielded = row.yielded;
 			td.needsAttention = row.needsAttention;
 			td.titleGenDone = row.title.length > 0;
 			auto rowTid = row.tid;
@@ -1874,7 +1877,6 @@ class App
 				"Initial message submission failed outside a pending or active task");
 			failed.error = e.msg;
 			failed.resultText = e.msg;
-			persistence.setResultText(tid, failed.resultText);
 			transitionTask(tid, failed.status, TaskStatus.failed,
 				TaskNotificationChange.preserve);
 			auto translated = historyPipeline.appendTaskDiagnostic(tid,
@@ -3880,14 +3882,11 @@ class App
 				return;
 			assert(failed.status == TaskStatus.active,
 				"Missing-output retry failed outside an active task");
-			failed.error = e.msg;
-			failed.resultText = e.msg;
-			persistence.setResultText(tid, failed.resultText);
-			transitionTask(tid, TaskStatus.active, TaskStatus.failed,
-				TaskNotificationChange.preserve);
-			auto translated = historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, e.msg);
+			assert(failed.yielded && workflowTools.hasLiveBatchOwner(tid));
+			failed.error = failureNote(e.msg, failureDiagnostic);
+			taskSessionRunner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
+			auto translated = historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
 			broadcastAppendedTaskEvent(tid, translated);
-			workflowTools.recordChildTerminal(tid);
 			broadcastTaskUpdate(tid);
 		}).except(&failFast).ignoreResult();
 	}
@@ -5163,9 +5162,10 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 	/// tests that need `resolveTaskHistory` to resolve some other kind.
 	TaskHistoryResolution delegate(int tid) resolveTaskHistoryOverride;
 
-	this(AgentSession session, bool deferSessionUntilAlive = false)
+	this(AgentSession session, bool deferSessionUntilAlive = false,
+		TaskSessionRunnerHost host = TaskSessionRunnerHost.init)
 	{
-		super(TaskSessionRunnerHost.init);
+		super(host);
 		session_ = session;
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
 	}
@@ -5574,7 +5574,7 @@ version (unittest) private final class GatedSubmissionFixture
 		));
 		app.taskLifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in app.tasks,
-			persistStatus: (int tid, string status) => app.persistence.setStatus(tid, status),
+			persistStatus: &app.persistence.setLifecycleStatus,
 			persistNeedsAttention: (int tid, bool needsAttention) =>
 				app.persistence.setNeedsAttention(tid, needsAttention),
 			publishSnapshot: &app.broadcastTaskUpdate,
@@ -5967,6 +5967,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 			broadcastFocusHint: (int fromTid, int toTid) {
 				focusHints ~= [fromTid, toTid];
 			},
+			persistTaskDepResult: &app.persistence.setTaskDepResult,
 			loadTaskDeps: &app.persistence.loadTaskDeps,
 			loadQuestions: &app.persistence.loadQuestions,
 			persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
@@ -6940,9 +6941,7 @@ unittest
 			auto task = lookupTid in fixture.app.tasks;
 			return task is null ? null : task;
 		},
-		persistStatus: (int lookupTid, string status) {
-			fixture.app.persistence.setStatus(lookupTid, status);
-		},
+		persistStatus: &fixture.app.persistence.setLifecycleStatus,
 		persistNeedsAttention: (int lookupTid, bool needsAttention) {
 			fixture.app.persistence.setNeedsAttention(lookupTid, needsAttention);
 		},
@@ -7759,9 +7758,7 @@ unittest
 			auto task = tid in fixture.app.tasks;
 			return task is null ? null : task;
 		},
-		persistStatus: (int tid, string status) {
-			fixture.app.persistence.setStatus(tid, status);
-		},
+		persistStatus: &fixture.app.persistence.setLifecycleStatus,
 		persistNeedsAttention: (int tid, bool needsAttention) {
 			fixture.app.persistence.setNeedsAttention(tid, needsAttention);
 		},
@@ -7801,7 +7798,6 @@ unittest
 		},
 		pump: (int tid) => false,
 		hasLiveBatchOwner: (int tid) => false,
-		hasBatchChild: (int tid) => false,
 		hasPendingChildQuestion: (int tid) => false,
 		recordChildTerminal: (int tid) => false,
 		failPendingAskUserQuestionOnExit: (int tid) {},
@@ -8462,7 +8458,9 @@ unittest
 	assert(body == "Your task type declares outputs that were not produced:\n"
 		~ details ~ "\n\n"
 		~ "Please produce the missing output(s) before finishing. "
-		~ "Write your report to your output file if you haven't already.");
+		~ "Write your report to your output file if you haven't already.\n\n"
+		~ "Your earlier final message stays your result. End this turn with a one-line\n"
+		~ "note about what you did in response to this check.\n");
 	auto message = wrapKnownSystemMessage("SYSTEM",
 		KnownSystemMessageKind.missingRequiredOutputs, body);
 	assert(message == "[SYSTEM: Missing required outputs]\n\n" ~ body ~ "\n\n[/SYSTEM]");
@@ -9852,7 +9850,7 @@ version (unittest) private final class DriverHistoryTurnFixture
 		));
 		app.taskLifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in app.tasks,
-			persistStatus: (int tid, string status) => app.persistence.setStatus(tid, status),
+			persistStatus: &app.persistence.setLifecycleStatus,
 			persistNeedsAttention: (int tid, bool needsAttention) =>
 				app.persistence.setNeedsAttention(tid, needsAttention),
 			publishSnapshot: (int tid) => app.broadcastTaskUpdate(tid),
@@ -11101,7 +11099,38 @@ unittest
 				app.submitInitialMessage(fixture.tid, [ContentBlock("text", "first message")],
 					MessageSource.user).then((SubmissionOutcome outcome) { outcomes ~= outcome; }).ignoreResult();
 			else
-				app.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing report"));
+			{
+				auto child = fixture.tid;
+				auto parent = app.persistence.createTask();
+				app.tasks[parent] = TaskData(parent, "local", root);
+				app.tasks[parent].status = TaskStatus.active;
+				app.tasks[parent].isProcessing = true;
+				td.parentTid = parent;
+				td.relationType = "subtask";
+				td.resultText = "main report";
+				td.yielded = true;
+				app.persistence.setYieldedOutcome(child, td.resultText);
+				app.markYieldGateNagged(child, YieldGate.outputs);
+				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
+				app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+					getTask: (int tid) => tid in app.tasks,
+					persistTaskDepResult: &app.persistence.setTaskDepResult,
+					loadTaskDeps: &app.persistence.loadTaskDeps,
+					loadQuestions: &app.persistence.loadQuestions,
+					shuttingDown: () => false,
+				));
+				app.workflowTools.rebuildWaits();
+				app.taskLifecycle.onTaskTerminal = (int tid) => app.workflowTools.onTaskTerminal(tid);
+				app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, false, TaskSessionRunnerHost(
+					getTask: (int tid) => tid in app.tasks,
+					hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
+					persistResultText: &app.persistence.setResultText,
+					persistYieldedOutcome: &app.persistence.setYieldedOutcome,
+					transitionTaskFrom: &app.transitionTask,
+					recordChildTerminal: &app.workflowTools.recordChildTerminal,
+				));
+				app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+			}
 			drainNextTicks();
 			assert(fixture.session.sendCalls == 1);
 			auto error = new Exception("injected sender failure");
@@ -11119,11 +11148,17 @@ unittest
 			{
 				fixture.session.gates[0].reject(error);
 				drainNextTicks();
-				assert(td.status == TaskStatus.failed && td.resultText == error.msg);
+				auto summary = initial ? error.msg
+					: "main report\n\nNote added after a pre-yield check: " ~ error.msg;
+				assert(td.status == TaskStatus.failed && td.resultText == summary);
 				assert(td.history.lastEventContents().canFind(subject));
 				if (initial)
 					assert(outcomes.length == 1 && outcomes[0].rejection is error);
+				else
+					assert(app.persistence.loadTaskDeps()[0].results[0].length > 0);
 			}
+			if (!initial)
+				assert(app.persistence.loadTasks()[0].yielded);
 		}
 }
 
@@ -11231,16 +11266,21 @@ unittest
 		}
 }
 
-@("Missing yield-gate template fails the child and delivers its batch result")
-unittest
+version (unittest) private enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure }
+
+version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRetry retry)
 {
 	import std.exception : collectException;
+	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, YieldGateTestAgent,
+		configureControllableSessionHost;
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
 
 	auto root = buildPath(tempDir(), "cydo-app-missing-yield-template");
-	mkdirRecurse(root);
+	mkdirRecurse(buildPath(root, "prompts"));
 	scope (exit) rmdirRecurse(root);
+	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
 	auto configPath = buildPath(root, "task-types.yaml");
-	write(configPath, "task_types: {}\n");
+	write(configPath, "task_types:\n  test:\n    model_class: large\n");
 	auto fixture = new GatedSubmissionFixture(":memory:");
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
@@ -11256,6 +11296,7 @@ unittest
 	string[] results;
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 		getTask: (int tid) => tid in app.tasks,
+		persistTaskDepResult: &app.persistence.setTaskDepResult,
 		loadTaskDeps: &app.persistence.loadTaskDeps,
 		loadQuestions: &app.persistence.loadQuestions,
 		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
@@ -11272,18 +11313,123 @@ unittest
 			return resolve(SubmissionOutcome());
 		},
 	));
+	app.taskLifecycle.onTaskTerminal = (int tid) => app.workflowTools.onTaskTerminal(tid);
 	app.workflowTools.rebuildWaits();
+	auto task = child in app.tasks;
+	task.resultText = "main report";
+	task.yielded = true;
+	app.persistence.setYieldedOutcome(child, task.resultText);
+	app.markYieldGateNagged(child, YieldGate.outputs);
+
+	bool launchFails = retry == RejectedYieldRetry.launchFailure || retry == RejectedYieldRetry.blankLaunchFailure;
+	bool liveSession = retry == RejectedYieldRetry.missingTemplate || retry == RejectedYieldRetry.stopped;
+	enum launchError = "simulated gate reminder launch failure";
+	auto launchReason = retry == RejectedYieldRetry.blankLaunchFailure ? "" : launchError;
+	auto host = TaskSessionRunnerHost(
+		getTask: (int tid) => tid in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
+		shuttingDown: () => false,
+		hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
+		hasPendingChildQuestion: &app.workflowTools.hasPendingChildQuestion,
+		persistResultText: &app.persistence.setResultText,
+		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
+		transitionTaskFrom: &app.transitionTask,
+		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+		broadcastAppendedTaskEvent: &app.broadcastAppendedTaskEvent,
+		recordChildTerminal: &app.workflowTools.recordChildTerminal,
+	);
+	auto agent = new YieldGateTestAgent;
+	if (liveSession)
+	{
+		configureControllableSessionHost(host, agent);
+		app.taskSessionRunner = new FollowUpExitRunner(root, host);
+		app.taskSessionRunner.spawnTaskSession(child);
+	}
+	else if (launchFails)
+	{
+		host.agentForTask = delegate Agent(int tid) {
+			assert(tid == child);
+			throw new Exception(launchReason);
+		};
+		app.taskSessionRunner = new TaskSessionRunner(host);
+		task.processQueue = new StateQueue!ProcessState(
+			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Dead);
+	}
+	else
+	{
+		app.taskSessionRunner = new TaskSessionRunner(host);
+		task.processQueue = new StateQueue!ProcessState(
+			(ProcessState state) => reject!ProcessState(new Exception("")), ProcessState.Dead);
+	}
 	app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
 	auto escaped = collectException(drainNextTicks());
 	assert(escaped is null, escaped.toString());
 
-	enum reason = "Prompt file not found: gates/missing_outputs.md";
+	auto subject = launchFails ? "Failed to resume session" : "Failed to request missing outputs";
+	string reason;
+	final switch (retry)
+	{
+		case RejectedYieldRetry.missingTemplate, RejectedYieldRetry.stopped:
+			reason = "Prompt file not found: gates/missing_outputs.md";
+			break;
+		case RejectedYieldRetry.launchFailure:
+			reason = launchError;
+			break;
+		case RejectedYieldRetry.blankRejection, RejectedYieldRetry.blankLaunchFailure:
+			reason = subject;
+			break;
+	}
+	auto expected = "main report\n\nNote added after a pre-yield check: " ~ reason;
 	assert(fixture.session.sendCalls == 0);
-	assert(app.tasks[child].status == TaskStatus.failed && app.tasks[child].resultText == reason);
-	assert(app.tasks[child].history.lastEventContents().canFind("Failed to request missing outputs"));
-	assert(results.length == 1 && results[0].canFind(reason));
+	assert(task.status == TaskStatus.failed && task.resultText == expected);
+	@JSONPartial static struct DiagnosticProbe
+	{
+		string type;
+		string subject;
+	}
+	auto event = task.history.lastEventContents().jsonParse!TestPublicationProbe.event;
+	auto diagnostic = event.json.jsonParse!DiagnosticProbe;
+	assert(diagnostic.type == "cydo/task_diagnostic" && diagnostic.subject == subject);
+	assert(results.length == 1);
+	auto outcomes = parseRecoveredBatchResults(results[0]);
+	assert(outcomes.length == 1);
+	assert(outcomes[0].tid == child && outcomes[0].status == "error"
+		&& outcomes[0].summary == expected);
 	assert(app.persistence.loadTaskDeps().length == 0);
+	if (liveSession)
+	{
+		assert(app.taskSessionRunner.sessionForTask(child) is agent.session);
+		if (retry == RejectedYieldRetry.stopped)
+		{
+			WsMessage stop;
+			stop.tid = child;
+			app.handleStopMsg(stop);
+			assert(task.wasKilledByUser);
+		}
+		agent.session.exit(0);
+		drainNextTicks();
+		assert(app.taskSessionRunner.sessionForTask(child) is null);
+		assert(task.status == TaskStatus.failed && task.resultText == expected);
+		auto row = app.persistence.loadTasks()[0];
+		assert(row.status == "failed" && row.resultText == expected);
+		assert(results.length == 1 && app.persistence.loadTaskDeps().length == 0);
+	}
 }
+
+@("a missing gate template records failure even when the session exits cleanly")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.missingTemplate); }
+
+@("stopping after a rejected gate reminder preserves the recorded failure")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.stopped); }
+
+@("a blank gate reminder rejection uses the diagnostic subject")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.blankRejection); }
+
+@("a failed gate reminder launch records the saved outcome with one error note")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.launchFailure); }
+
+@("a blank gate reminder launch failure uses the launch diagnostic subject")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.blankLaunchFailure); }
 
 @("Transcript snapshot I/O failure stays with the mailbox delivery owner")
 unittest
@@ -11316,6 +11462,7 @@ unittest
 	string[] diagnostics;
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 		getTask: (int tid) => tid in app.tasks,
+		persistTaskDepResult: &app.persistence.setTaskDepResult,
 		loadTaskDeps: &app.persistence.loadTaskDeps,
 		loadQuestions: &app.persistence.loadQuestions,
 		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,

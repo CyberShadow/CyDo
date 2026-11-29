@@ -28,6 +28,18 @@ string renderBatchResults(string[] resultJsons)
 		~ "Continue your work using these results, as you would with a Task tool result.";
 }
 
+version (unittest) TaskResult[] parseRecoveredBatchResults(string message)
+{
+	import ae.utils.json : jsonParse;
+	import std.algorithm.searching : findSplit;
+
+	auto opening = message.findSplit("<task_results>\n");
+	assert(opening[1].length > 0, message);
+	auto closing = opening[2].findSplit("\n</task_results>");
+	assert(closing[1].length > 0, message);
+	return closing[0].jsonParse!(TaskResult[]);
+}
+
 struct SubtaskResultDeliveryHost
 {
 	TaskData* delegate(int tid) getTask;

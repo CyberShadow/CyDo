@@ -76,6 +76,7 @@ struct WorkflowToolsHost
 	void delegate(int tid, bool needsAttention) persistNeedsAttention;
 	void delegate(int tid, long lastActive) persistLastActive;
 	void delegate(int tid, string resultText) persistResultText;
+	void delegate(int tid, string reason, string fallback) settleFailedOutcome;
 	void delegate(int tid, string taskStartHead) persistTaskStartHead;
 	void delegate(int tid) touchTask;
 
@@ -131,6 +132,7 @@ struct WorkflowToolsHost
 
 	void delegate(int parentTid, int childTid, ulong batchId, size_t ordinal) persistAddTaskDep;
 	void delegate(ulong batchId, int oldTid, int newTid) persistReplaceTaskDepChild;
+	void delegate(ulong batchId, int childTid, string result) persistTaskDepResult;
 	void delegate(ulong batchId) persistRemoveTaskBatch;
 	PersistedBatch[] delegate() loadTaskDeps;
 	QuestionRecord[] delegate() loadQuestions;
@@ -242,6 +244,7 @@ unittest
 		sendKnownSystemMessage: (int tid, KnownSystemMessageKind kind, string body) { return resolve(SubmissionOutcome()); },
 		persistAddTaskDep: (int parentTid, int childTid, ulong batchId, size_t ordinal) {},
 		persistReplaceTaskDepChild: (ulong, int, int) {},
+		persistTaskDepResult: (ulong, int, string) {},
 		persistRemoveTaskBatch: (ulong) {},
 		loadTaskDeps: () => cast(PersistedBatch[]) null,
 		loadQuestions: () => cast(QuestionRecord[]) null,
@@ -1645,9 +1648,17 @@ public:
 		size_t slot;
 		if (!batchRegistry_.findOwnerOfChild(tid, handle, slot))
 			return batchRegistry_.isRecorded(tid);
-		if (batchRegistry_.recordChildDone(handle, slot, tid, childResult(tid)))
+		if (recordSlot(handle, slot, tid))
 			deliverCompletedBatch(handle);
 		return true;
+	}
+
+
+	private bool recordSlot(BatchHandle handle, size_t slot, int tid)
+	{
+		auto result = recordedResult(childResult(tid));
+		host_.persistTaskDepResult(handle.batchId, tid, result.text);
+		return batchRegistry_.recordChildDone(handle, slot, tid, result);
 	}
 
 	void removeDeletedBatchChild(int tid)
@@ -1736,14 +1747,15 @@ public:
 		auto repairedInterruptionUuid = td.pendingContinuation.repairedInterruptionUuid;
 		// The session that made the SwitchMode call ended before the call's
 		// result reached its agent.
-		auto acceptedSwitchMode = td.pendingContinuation.kind == PendingContinuation.Kind.switchMode
+		bool modeSwitch = td.pendingContinuation.kind == PendingContinuation.Kind.switchMode;
+		auto acceptedSwitchMode = modeSwitch
 			? td.pendingContinuation.resultText : null;
 		td.pendingContinuation = null;
 
 		if (typeDef is null)
 		{
 			failContinuation(tid, "Continuation failed",
-				format!"Unknown task type '%s'"(td.taskType));
+				format!"Unknown task type '%s'"(td.taskType), modeSwitch);
 			return;
 		}
 
@@ -1751,7 +1763,7 @@ public:
 		if (contDefP is null)
 		{
 			failContinuation(tid, "Continuation failed",
-				format!"Unknown continuation '%s' for type '%s'"(contKey, td.taskType));
+				format!"Unknown continuation '%s' for type '%s'"(contKey, td.taskType), modeSwitch);
 			return;
 		}
 
@@ -1773,9 +1785,8 @@ public:
 			"on_yield");
 	}
 
-	// Rebuild recorded child results from current task state. If a follow-up
-	// Ask revived the child, the batch can wait for that turn or carry its
-	// newer result text. The parent can Ask the child to clarify or resend.
+	// Recover the recorded outcome even if a follow-up revived the child
+	// or changed its result text.
 	// A legacy pending child keeps its slot until it is started manually or
 	// deleted. Startup resumes only children that had already started.
 	void rebuildWaits()
@@ -1788,8 +1799,11 @@ public:
 			foreach (slot, childTid; batch.childTids)
 			{
 				auto child = requireTask(childTid, "Persisted batch child must exist");
-				if (child.status == TaskStatus.completed || child.status == TaskStatus.failed)
-					batchRegistry_.recordChildDone(handle, slot, childTid, childResult(childTid));
+				auto stored = batch.results[slot];
+				if (stored.length)
+					batchRegistry_.recordChildDone(handle, slot, childTid, recordedResult(stored));
+				else if (child.status == TaskStatus.completed || child.status == TaskStatus.failed)
+					recordSlot(handle, slot, childTid);
 			}
 		}
 
@@ -1878,10 +1892,14 @@ private:
 		}, failed).except(&failFast).ignoreResult();
 	}
 
-	McpResult childResult(int tid)
+	private string childResult(int tid)
 	{
-		auto result = subtaskResultDelivery_.taskResult(tid);
-		return McpResult.structured(toJson(result), result.status == "error");
+		return toJson(subtaskResultDelivery_.taskResult(tid));
+	}
+
+	private static McpResult recordedResult(string json)
+	{
+		return McpResult.structured(json, json.jsonParse!TaskResult.status == "error");
 	}
 
 	void rebuildMailbox(QuestionRecord[] questions, PersistedBatch[] batches)
@@ -2346,7 +2364,6 @@ private:
 	{
 		child.error = message;
 		child.resultText = message;
-		host_.persistResultText(childTid, message);
 		host_.transitionTaskFrom(childTid,
 			[TaskStatus.pending, TaskStatus.active], TaskStatus.failed,
 			TaskNotificationChange.preserve);
@@ -2382,13 +2399,22 @@ private:
 		return message;
 	}
 
-	void failContinuation(int tid, string subject, string message)
+	void failContinuation(int tid, string subject, string message, bool modeSwitch = false)
 	{
 		auto td = requireTask(tid, "Task must exist when continuation fails");
+		if (modeSwitch && td.yielded && hasLiveBatchOwner(tid) && td.status != TaskStatus.failed)
+		{
+			import cydo.workflow.sessions.yield_gates : failureNote;
+
+			enum fallback = "Mode switch failed";
+			td.error = failureNote(message, fallback);
+			host_.settleFailedOutcome(tid, message, fallback);
+			host_.appendTaskDiagnostic(tid, subject, td.error);
+			return;
+		}
 		if (td.status != TaskStatus.failed)
 		{
 			td.error = td.resultText = message;
-			host_.persistResultText(tid, message);
 			host_.transitionTaskFrom(tid,
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
@@ -2411,7 +2437,7 @@ private:
 		if (newTypeDef is null)
 		{
 			failContinuation(tid, "Continuation failed",
-				format!"Unknown successor type '%s'"(contDef.task_type));
+				format!"Unknown successor type '%s'"(contDef.task_type), contDef.keep_context);
 			return;
 		}
 
@@ -2428,13 +2454,17 @@ private:
 					newTypeDef, contDef, edgeName, acceptedSwitchMode, correction);
 			catch (Exception e)
 			{
-				failContinuation(tid, "Continuation failed", e.msg);
+				failContinuation(tid, "Continuation failed", e.msg, true);
 				return;
 			}
 
 			auto sourceTaskType = td.taskType;
 			auto wasActive = td.status == TaskStatus.active;
+			// A committed SwitchMode starts a new assignment on this task.
+			// Resume and gate retry keep the existing assignment and its yield.
 			td.taskType = contDef.task_type;
+			td.yielded = false;
+			td.resultText = "";
 			host_.persistTaskType(tid, contDef.task_type);
 
 			if (!wasActive)
@@ -2709,6 +2739,7 @@ unittest
 		},
 		persistAddTaskDep: &persistence.addTaskDep,
 		persistReplaceTaskDepChild: (ulong, int, int) {},
+		persistTaskDepResult: (ulong, int, string) {},
 		persistRemoveTaskBatch: (ulong) {},
 		loadTaskDeps: () => cast(PersistedBatch[]) null,
 		loadQuestions: () => cast(QuestionRecord[]) null,
@@ -2932,6 +2963,17 @@ version (unittest)
 			];
 		}
 
+		// Seed a held batch without registering an awaiting MCP call.
+		BatchHandle createHeldBatch(WorkflowToolsBackend backend, int parentTid, int[] childTids)
+		{
+			BatchHandle handle;
+			string error;
+			assert(backend.batchRegistry_.create(parentTid, childTids, handle, error), error);
+			foreach (ordinal, tid; childTids)
+				persistence.addTaskDep(parentTid, tid, handle.batchId, ordinal);
+			return handle;
+		}
+
 		WorkflowToolsBackend makeBackend()
 		{
 			return new WorkflowToolsBackend(WorkflowToolsHost(
@@ -3065,6 +3107,7 @@ version (unittest)
 				},
 				persistAddTaskDep: &persistence.addTaskDep,
 				persistReplaceTaskDepChild: &persistence.replaceTaskDepChild,
+				persistTaskDepResult: &persistence.setTaskDepResult,
 				persistRemoveTaskBatch: &persistence.removeTaskBatch,
 				loadTaskDeps: &persistence.loadTaskDeps,
 				loadQuestions: &persistence.loadQuestions,
@@ -3432,7 +3475,7 @@ unittest
 
 		b.spawnContinuation(2);
 		assert(f.tasks[2].status == TaskStatus.completed);
-		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [3])]);
+		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [3], [""])]);
 
 		if (outcome == HandoffOutcome.started)
 		{
@@ -3457,6 +3500,7 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 	import cydo.domain.task_types.definition : SingletonAudience;
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
 
 	// A persisted preparation failure can be rebuilt without its paths.
 	{
@@ -3477,9 +3521,11 @@ unittest
 		b.awaitEvent(1).then((McpResult r) { result = r; }).ignoreResult();
 		drainNextTicks();
 		assert(result.isError);
-		auto slot = result.text.jsonParse!BatchResultEnvelope.tasks[0].json.jsonParse!TaskResult;
+		auto json = result.text.jsonParse!BatchResultEnvelope.tasks[0].json;
+		auto slot = json.jsonParse!TaskResult;
 		assert(slot.tid == 2 && slot.error == "unresolvable launch path");
 		assert(slot.worktree.length == 0 && slot.output_file.length == 0);
+		assert(f.persistence.loadTaskDeps()[0].results[0] == json);
 	}
 
 	// Startup delivers incoming questions, recorded answers, then completed batches.
@@ -3542,8 +3588,12 @@ unittest
 		b.pumpRestoredMailboxes();
 		drainNextTicks();
 		assert(f.wakeCalls == 1 && f.sentTids == [1]);
-		assert(f.sentBodies[0].canFind("successor result"));
-		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [3])]);
+		auto results = parseRecoveredBatchResults(f.sentBodies[0]);
+		assert(results.length == 1 && results[0].tid == 3
+			&& results[0].status == "success" && results[0].summary == "successor result");
+		auto deps = f.persistence.loadTaskDeps();
+		assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].batchId == 2
+			&& deps[0].childTids == [3]);
 
 		f.tasks[1].status = TaskStatus.failed;
 		f.preparedSendGate.fulfill(SubmissionOutcome(new Exception("restored batch submission rejected")));
@@ -3555,7 +3605,7 @@ unittest
 		assert(f.waitingToActiveTransitions == 0 && f.activeToWaitingTransitions == 0);
 		assert(f.recoveryDiagnosticTids.length == 0 && f.diagnosticSubjects.length == 0);
 		assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, 2)]);
-		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [3])]);
+		assert(f.persistence.loadTaskDeps() == deps);
 	}
 
 	// Startup discards outgoing questions and undelivered answers for terminal askers.
@@ -3698,6 +3748,7 @@ unittest
 		}
 		f.persistence.addTaskDep(batchParent, runningChild, runningChild, 0);
 		f.tasks[completedChild].status = TaskStatus.completed;
+		f.tasks[completedChild].resultText = "completed before restart";
 		f.persistence.addTaskDep(completeBatchParent, completedChild, completedChild, 0);
 		f.persistence.insertQuestion(waitingAsker, runningChild, "still unanswered");
 		auto cancelledQid = f.persistence.insertQuestion(cancelledAsker, runningChild, "cancelled");
@@ -3708,6 +3759,9 @@ unittest
 		// Leave the failure notice queued in the old backend when it shuts down.
 		auto beforeRestart = f.makeBackend();
 		beforeRestart.rebuildWaits();
+		auto result = f.persistence.loadTaskDeps()[1].results[0].jsonParse!TaskResult;
+		assert(result.tid == completedChild && result.status == "success"
+			&& result.summary == "completed before restart");
 		f.shuttingDown = true;
 		f.tasks[failedAnswerer].status = TaskStatus.failed;
 		beforeRestart.onTaskTerminal(failedAnswerer);
@@ -3932,7 +3986,6 @@ unittest
 		f.tasks[3].resultText = secondResult;
 		f.persistence.addTaskDep(1, 2, 2, 0);
 		f.persistence.addTaskDep(1, 3, 2, 1);
-		auto deps = [PersistedBatch(1, 2, [2, 3])];
 
 		auto b = f.makeBackend();
 		auto send = b.host_.sendPreparedKnownSystemMessage;
@@ -3956,6 +4009,7 @@ unittest
 				});
 			};
 		b.rebuildWaits();
+		auto deps = f.persistence.loadTaskDeps();
 		assert(b.pump(1), caseName);
 		drainNextTicks();
 		assert(offeredTids == [1], caseName);
@@ -4014,9 +4068,8 @@ unittest
 		auto f = new BatchInvariantFixture;
 		f.tasks[1].isProcessing = true;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error), error);
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "completed before shutdown";
 		assert(b.finalizeCompletedSubTask(2));
 		f.tasks[1].isProcessing = false;
@@ -4053,10 +4106,10 @@ unittest
 		f.tasks[3].resultText = "failed before shutdown";
 		f.persistence.addTaskDep(1, 2, 2, 0);
 		f.persistence.addTaskDep(1, 3, 2, 1);
-		auto deps = [PersistedBatch(1, 2, [2, 3])];
 		auto handle = BatchHandle(1, 2);
 		auto b = f.makeBackend();
 		b.rebuildWaits();
+		auto deps = f.persistence.loadTaskDeps();
 
 		f.shuttingDown = true;
 		assert(!b.pump(1));
@@ -4094,13 +4147,11 @@ unittest
 		f.tasks[4].status = TaskStatus.active;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
 		bool firstResolved, secondResolved;
 		b.handleAsk("1", new RecordingEnricher, "first held question", 2).then((McpResult r) {
 			firstResolved = true;
 		}).ignoreResult();
-		assert(b.batchRegistry_.create(2, [4], handle, error), error);
+		auto handle = f.createHeldBatch(b, 2, [4]);
 		f.tasks[4].resultText = "held batch result";
 		assert(b.finalizeCompletedSubTask(4));
 		b.handleAsk("3", new RecordingEnricher, "second held question", 2).then((McpResult r) {
@@ -4287,7 +4338,6 @@ unittest
 		finishFollowUpSession((2 in f.tasks), TaskSessionRunnerHost(
 			getTask: (int tid) => tid in f.tasks,
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
-			hasBatchChild: &b.hasBatchChild,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
 			failPresentedChildQuestions: &b.failPresentedChildQuestions,
 			sendPendingChildAnswerReminder: (int tid) {
@@ -4339,9 +4389,13 @@ unittest
 		f.tasks[1].status = TaskStatus.waiting;
 		f.tasks[2].status = TaskStatus.completed;
 		f.persistence.addTaskDep(1, 2, 2, 0);
+		f.tasks[2].resultText = "completed before restart";
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
 		b.rebuildWaits();
+		auto result = f.persistence.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
+		assert(result.tid == 2 && result.status == "success"
+			&& result.summary == "completed before restart");
 		b.pumpRestoredMailboxes();
 		drainNextTicks();
 		assert(f.sentTids == [1] && f.focusHints.length == 0);
@@ -4425,9 +4479,8 @@ unittest
 		f.tasks[1].isProcessing = true;
 		auto b = f.makeBackend();
 		b.handleAsk("3", new RecordingEnricher, "first", 1).ignoreResult();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error));
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "done";
 		assert(b.finalizeCompletedSubTask(2));
 		McpResult first, second;
@@ -4464,9 +4517,8 @@ unittest
 		f.tasks[1].isProcessing = true;
 		f.tasks[2].isProcessing = true;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(2, [3], handle, error));
+
+		auto handle = f.createHeldBatch(b, 2, [3]);
 		b.handleAsk("1", new RecordingEnricher, "blocked", 2).ignoreResult();
 		McpResult presented, answerResult;
 		bool answerDone;
@@ -4528,9 +4580,8 @@ unittest
 		f.tasks[1].isProcessing = true;
 		auto b = f.makeBackend();
 		b.handleAsk("3", new RecordingEnricher, "held question", 1).ignoreResult();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error));
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "held result";
 		assert(b.finalizeCompletedSubTask(2));
 		assert(f.sendCalls == 0);
@@ -4696,9 +4747,8 @@ unittest
 		f.tasks[2].isProcessing = true;
 		f.wakeGate = new Promise!void;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(2, [4], handle, error));
+
+		auto handle = f.createHeldBatch(b, 2, [4]);
 		f.tasks[4].resultText = "batch result";
 		assert(b.finalizeCompletedSubTask(4));
 		f.tasks[2].isProcessing = false;
@@ -4752,9 +4802,8 @@ unittest
 		f.wakeGate = new Promise!void;
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(2, [4], handle, error));
+
+		auto handle = f.createHeldBatch(b, 2, [4]);
 		f.tasks[4].resultText = "batch result";
 		assert(b.finalizeCompletedSubTask(4));
 		f.tasks[2].isProcessing = false;
@@ -4824,9 +4873,8 @@ unittest
 		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error), error);
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "older batch";
 		assert(b.finalizeCompletedSubTask(2));
 		auto older = b.mailbox(1).events[0];
@@ -4898,9 +4946,8 @@ unittest
 		auto f = new BatchInvariantFixture;
 		f.tasks[1].isProcessing = true;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error));
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "result";
 		assert(b.finalizeCompletedSubTask(2));
 		McpResult first, second;
@@ -4924,10 +4971,9 @@ unittest
 		f.tasks[3] = TaskData(3, "local", "/tmp/cydo-batch-invariants");
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
-		BatchHandle firstBatch, secondBatch;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], firstBatch, error), error);
-		assert(b.batchRegistry_.create(1, [3], secondBatch, error), error);
+
+		auto firstBatch = f.createHeldBatch(b, 1, [2]);
+		auto secondBatch = f.createHeldBatch(b, 1, [3]);
 		f.tasks[2].resultText = "first batch result";
 		f.tasks[3].resultText = "second batch result";
 		assert(b.finalizeCompletedSubTask(2));
@@ -5058,9 +5104,8 @@ unittest
 		auto f = new BatchInvariantFixture;
 		f.tasks[1].isProcessing = true;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error), error);
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "accepted batch";
 		assert(b.finalizeCompletedSubTask(2));
 		McpResult result;
@@ -5089,9 +5134,8 @@ unittest
 		b.handleAsk("3", new RecordingEnricher, "wake question", 1).then((McpResult r) {
 			askResult = r;
 		}).ignoreResult();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error));
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "batch result";
 		assert(b.finalizeCompletedSubTask(2));
 		f.tasks[1].isProcessing = false;
@@ -5202,9 +5246,8 @@ unittest
 		addThirdTask(f);
 		f.tasks[1].isProcessing = true;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error), error);
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		McpResult batch;
 		b.handleAsk("1", new RecordingEnricher, "question", 3).then((McpResult r) { batch = r; }).ignoreResult();
 		assert(b.finalizeCompletedSubTask(2));
@@ -5268,9 +5311,8 @@ unittest
 		import std.exception : collectException;
 		auto f = new BatchInvariantFixture;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2], handle, error), error);
+
+		auto handle = f.createHeldBatch(b, 1, [2]);
 		auto failure = new Exception("dependency removal failed");
 		b.host_.persistRemoveTaskBatch = (ulong) { throw failure; };
 		assert(b.finalizeCompletedSubTask(2));
@@ -5529,7 +5571,9 @@ unittest
 	assert(f.tasks[3].worktreeTid == 3 && f.tasks[3].status == TaskStatus.active);
 	assert(f.tasks[4].worktreeTid == 0 && f.tasks[4].status == TaskStatus.failed);
 	assert(sent == [3]);
-	assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 3, [3, 4])]);
+	auto deps = f.persistence.loadTaskDeps();
+	assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].batchId == 3
+		&& deps[0].childTids == [3, 4]);
 	f.tasks[3].resultText = "first agent returned";
 	assert(b.finalizeCompletedSubTask(3));
 	drainNextTicks();
@@ -5591,12 +5635,20 @@ unittest
 				taskProducesCommitOutput: b.host_.taskProducesCommitOutput,
 			));
 		auto commitFailure = new Exception("accepted submission publication failed");
-		auto persistFailure = new Exception("could not persist rejected child result");
+		auto persistFailure = new Exception("could not persist rejected child failure");
 		if (failure == Failure.persist)
-			b.host_.persistResultText = (int tid, string result) {
-				assert(tid == 4 && result == "second child submission rejected");
-				throw persistFailure;
+		{
+			auto transition = b.host_.transitionTaskFrom;
+			b.host_.transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
+				TaskNotificationChange change) {
+				if (to == TaskStatus.failed)
+				{
+					assert(tid == 4 && f.tasks[tid].resultText == "second child submission rejected");
+					throw persistFailure;
+				}
+				transition(tid, from, to, change);
 			};
+		}
 		if (failure == Failure.submission || failure == Failure.commit || failure == Failure.persist)
 			b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
 				const(ContentBlock)[] broadcastContent, string meta, string nonce) {
@@ -5628,7 +5680,9 @@ unittest
 		assert(results.length == 0, results.length ? results[0].text : null);
 		assert(f.tasks[3].title == "first" && f.tasks[4].title == "second");
 		assert(f.tasks[1].status == TaskStatus.waiting);
-		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 3, [3, 4])]);
+		auto deps = f.persistence.loadTaskDeps();
+		assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].batchId == 3
+			&& deps[0].childTids == [3, 4]);
 
 		if (failure == Failure.none)
 		{
@@ -5772,9 +5826,8 @@ unittest
 	auto f = new BatchInvariantFixture;
 	f.tasks[1].isProcessing = true;
 	auto b = f.makeBackend();
-	BatchHandle handle;
-	string error;
-	assert(b.batchRegistry_.create(1, [2], handle, error), error);
+
+	auto handle = f.createHeldBatch(b, 1, [2]);
 	McpResult[] carrier, nextCarrier;
 	b.awaitEvent(1).then((McpResult r) { carrier ~= r; }).ignoreResult();
 	drainNextTicks();
@@ -5845,9 +5898,8 @@ unittest
 		f.tasks[3].parentTid = 1;
 		f.tasks[3].status = TaskStatus.active;
 		auto b = f.makeBackend();
-		BatchHandle handle;
-		string error;
-		assert(b.batchRegistry_.create(1, [2, 3], handle, error), error);
+
+		auto handle = f.createHeldBatch(b, 1, [2, 3]);
 
 		// Keep the live-task guard out of the way while the sibling slot is pending.
 		ArchiveTaskSnapshot[int] tasks;
@@ -7218,16 +7270,12 @@ version (unittest) private WorkflowToolsBackend restoreContinuationBatch(
 version (unittest) private void assertContinuationFailureDelivered(
 	BatchInvariantFixture f, string error)
 {
-	import std.algorithm.searching : findSplit;
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
 
 	assert(f.tasks[2].status == TaskStatus.failed);
 	drainNextTicks();
 	assert(f.sentTids == [1] && f.sentBodies.length == 1);
-	auto opening = f.sentBodies[0].findSplit("<task_results>\n");
-	assert(opening[1].length > 0, f.sentBodies[0]);
-	auto closing = opening[2].findSplit("\n</task_results>");
-	assert(closing[1].length > 0, f.sentBodies[0]);
-	auto results = closing[0].jsonParse!(TaskResult[]);
+	auto results = parseRecoveredBatchResults(f.sentBodies[0]);
 	assert(results.length == 1);
 	assert(results[0].tid == 2 && results[0].status == "error");
 	assert(results[0].error.canFind(error), results[0].error);
@@ -7365,7 +7413,10 @@ unittest
 			assert(f.tasks[3].status == TaskStatus.failed);
 		}
 		assert(replacements == 0 && !b.hasBatchChild(3));
-		assert(f.persistence.loadTaskDeps() == [PersistedBatch(1, 2, [2])]);
+		auto deps = f.persistence.loadTaskDeps();
+		assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].batchId == 2
+			&& deps[0].childTids == [2]);
+		assert((deps[0].results[0].length == 0) == (failure == Failure.ownership));
 		if (failure != Failure.ownership)
 			assertContinuationFailureDelivered(f, failure == Failure.systemPrompt
 				? "successor system prompt unavailable" : "already exists");
@@ -7395,3 +7446,139 @@ unittest
 		assert(f.nextTid == 3 && f.sendCalls == 1);
 	}
 }
+
+version (unittest) private enum RecordedFollowUp { success, failure, running }
+
+version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp, bool restart, bool replaceSibling = false)
+{
+	import cydo.domain.tasks.model : parseTaskStatus;
+	import cydo.domain.tasks.yield_gate : YieldGate;
+	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost, finishFollowUpSession;
+	import cydo.workflow.sessions.yield_gates : YieldGateFinding;
+
+	auto f = new BatchInvariantFixture;
+	foreach (tid; 1 .. (replaceSibling ? 6 : 5))
+		assert(f.persistence.createTask("local", f.tasks[1].projectPath) == tid);
+	foreach (tid; 3 .. (replaceSibling ? 6 : 5))
+	{
+		f.tasks[tid] = TaskData(tid, "local", f.tasks[1].projectPath);
+		f.tasks[tid].status = TaskStatus.active;
+	}
+	f.tasks[3].parentTid = 1;
+	f.tasks[2].relationType = "subtask";
+	f.tasks[2].resultText = "original success";
+
+	auto b = f.makeBackend();
+	b.host_.persistResultText = &f.persistence.setResultText;
+	McpResult[] batches, answers;
+	void collectBatch(McpResult result) { batches ~= result; }
+	b.registerBatchAndAwait("1", [LaunchedTask(2), LaunchedTask(3)])
+		.then(&collectBatch).ignoreResult();
+	assert(b.finalizeCompletedSubTask(2));
+	drainNextTicks();
+	assert(batches.length == 0);
+	auto original = f.persistence.loadTaskDeps()[0].results[0];
+	assert(original.length != 0);
+	if (replaceSibling)
+	{
+		f.tasks[5].parentTid = 1;
+		BatchHandle owner;
+		size_t slot;
+		assert(b.batchRegistry_.findOwnerOfChild(3, owner, slot));
+		f.persistence.replaceTaskDepChild(owner.batchId, 3, 5);
+		auto row = f.persistence.loadTaskDeps()[0];
+		assert(row.childTids == [2, 5] && row.results == [original, ""]);
+	}
+
+	b.handleAsk("4", new RecordingEnricher, "follow up", 2)
+		.then((McpResult result) { answers ~= result; }).ignoreResult();
+	drainNextTicks();
+	auto qid = b.presentedQuestionFor(2, 4);
+	assert(qid > 0);
+	f.tasks[2].status = TaskStatus.active;
+	f.persistence.setStatus(2, "active");
+	if (followUp != RecordedFollowUp.running)
+	{
+		bool failed = followUp == RecordedFollowUp.failure;
+		if (!failed)
+		{
+			b.handleAnswer("2", new RecordingEnricher, qid, "follow-up answer").ignoreResult();
+			drainNextTicks();
+		}
+		int gateChecks;
+		finishFollowUpSession(2 in f.tasks, TaskSessionRunnerHost(
+			getTask: (int tid) => tid in f.tasks,
+			hasLiveBatchOwner: &b.hasLiveBatchOwner,
+			hasPendingChildQuestion: &b.hasPendingChildQuestion,
+			failPresentedChildQuestions: &b.failPresentedChildQuestions,
+			sendPendingChildAnswerReminder: (int tid) { assert(false, "Unexpected reminder"); },
+			checkOutputGate: (int tid) {
+				gateChecks++;
+				return YieldGateFinding(YieldGate.outputs, "missing report");
+			},
+			recordChildTerminal: &b.recordChildTerminal,
+			persistResultText: &f.persistence.setResultText,
+			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange n) {
+				b.host_.transitionTaskFrom(tid, from, to, n);
+				f.persistence.setStatus(tid, to == TaskStatus.completed ? "completed" : "failed");
+				b.onTaskTerminal(tid);
+			},
+		), failed, false, "follow-up text");
+		drainNextTicks();
+		assert(answers.length == 1 && answers[0].isError == failed);
+		if (failed)
+			assert(answers[0].text == format!"Question %d: first detail\nπ second detail"(qid));
+		else
+			assert(answers[0].text.jsonParse!AnswerResult.message == "follow-up answer");
+		b.onToolCallDelivered("4", answers[0]);
+		assert(gateChecks == 0 && f.tasks[2].naggedYieldGates.bits == 0);
+		assert(f.tasks[2].status == TaskStatus.completed);
+		assert(f.tasks[2].resultText == "follow-up text");
+		assert(f.persistence.loadTasks()[1].resultText == "follow-up text");
+	}
+
+	assert(batches.length == 0);
+	if (restart)
+	{
+		auto row = f.persistence.loadTasks()[1];
+		assert(row.tid == 2);
+		f.tasks[2].resultText = row.resultText;
+		f.tasks[2].yielded = row.yielded;
+		f.tasks[2].status = row.status.parseTaskStatus;
+		b = f.makeBackend();
+		b.rebuildWaits();
+		b.awaitEvent(1).then(&collectBatch).ignoreResult();
+	}
+	auto siblingTid = replaceSibling ? 5 : 3;
+	f.tasks[siblingTid].resultText = "sibling success";
+	assert(b.finalizeCompletedSubTask(siblingTid));
+	drainNextTicks();
+	assert(batches.length == 1 && !batches[0].isError);
+	auto tasks = batches[0].text.jsonParse!BatchResultEnvelope.tasks;
+	assert(tasks.length == 2);
+	assert(tasks[0].json == original);
+	auto child = tasks[0].json.jsonParse!TaskResult;
+	auto sibling = tasks[1].json.jsonParse!TaskResult;
+	assert(child.tid == 2 && child.summary == "original success" && child.status == "success");
+	assert(sibling.tid == siblingTid && sibling.summary == "sibling success");
+	b.onToolCallDelivered("1", batches[0]);
+	assert(batches.length == 1);
+}
+
+@("successful follow-up leaves the original result in an undelivered batch")
+unittest { assertRecordedFollowUp(RecordedFollowUp.success, false); }
+
+@("failed follow-up leaves the original result in an undelivered batch")
+unittest { assertRecordedFollowUp(RecordedFollowUp.failure, false); }
+
+@("restart preserves the batch result after a successful follow-up")
+unittest { assertRecordedFollowUp(RecordedFollowUp.success, true); }
+
+@("restart preserves the batch result after a failed follow-up")
+unittest { assertRecordedFollowUp(RecordedFollowUp.failure, true); }
+
+@("restart can deliver a recorded batch slot while its child is active")
+unittest { assertRecordedFollowUp(RecordedFollowUp.running, true); }
+
+@("restart preserves a held result when its unrecorded sibling is replaced")
+unittest { assertRecordedFollowUp(RecordedFollowUp.failure, true, true); }

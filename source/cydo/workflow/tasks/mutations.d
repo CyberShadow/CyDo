@@ -129,6 +129,23 @@ struct TaskMutationServiceHost
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
 }
 
+version (unittest) void rejectBusyCodexRevertForTest(TaskData* task)
+{
+	string reply;
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		getTask: (int tid) => task,
+		historyOperationsChanged: (int tid) {},
+		unsubscribeTaskHistorySubscribers: (int tid) {},
+		emitTaskReload: (int tid, string reason) {},
+		broadcastTaskUpdate: (int tid) {},
+	));
+	auto socket = MutationReplySocket((Data data) { reply = cast(string) data.toGC(); });
+	auto revert = service.new CodexRevert(socket, task.tid, TaskMutationService.CodexRevertKind.busy);
+	revert.settle(new Exception("revert rejected"));
+	assert(jsonParse!ErrorMessage(reply).message == "Undo failed: revert rejected");
+	assert(task.applyCodexUndoStopStatus is null);
+}
+
 private final class FallbackUndoTransaction
 {
 	private bool finalized_;

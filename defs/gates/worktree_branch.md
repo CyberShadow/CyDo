@@ -7,3 +7,6 @@ If the current HEAD holds the work that belongs on the branch,
 Otherwise bring the work onto `{{branch}}` first, then `git switch {{branch}}`.
 
 This request is sent once per task and will not be repeated.
+
+Your earlier final message stays your result. End this turn with a one-line
+note about what you did in response to this check.

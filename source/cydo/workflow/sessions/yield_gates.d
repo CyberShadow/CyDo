@@ -24,6 +24,48 @@ struct YieldGateFinding
 	}
 }
 
+private enum yieldNotePrefix = "\n\nNote added after a pre-yield check: ";
+
+string appendYieldNote(string outcome, string text)
+{
+	import std.string : strip;
+
+	return text.strip.length ? outcome ~ yieldNotePrefix ~ text : outcome;
+}
+
+string failureNote(string reason, string fallback)
+{
+	import std.string : strip;
+
+	assert(fallback.strip.length);
+	return reason.strip.length ? reason : fallback;
+}
+
+string appendYieldFailure(string outcome, string reason, string fallback)
+{
+	return outcome ~ yieldNotePrefix ~ failureNote(reason, fallback);
+}
+
+@("yield notes preserve the outcome and omit blank text")
+unittest
+{
+	assert(appendYieldNote("main report", "") == "main report");
+	assert(appendYieldNote("main report", " \t\n") == "main report");
+	assert(appendYieldNote("main report", "first\nsecond")
+		== "main report\n\nNote added after a pre-yield check: first\nsecond");
+}
+
+@("failure notes retain the reason or use a nonblank diagnostic subject")
+unittest
+{
+	enum subject = "Disk usage evaluation failed";
+	assert(failureNote("", subject) == subject);
+	assert(failureNote(" \t", subject) == subject);
+	assert(failureNote("disk unavailable", subject) == "disk unavailable");
+	assert(appendYieldFailure("main report", " \t", subject)
+		== "main report\n\nNote added after a pre-yield check: " ~ subject);
+}
+
 YieldGateFinding checkYieldGates(NaggedYieldGates nagged, int tid,
 	YieldGateFinding delegate(int tid) checkOutputs,
 	YieldGateFinding delegate(int tid) checkWorktreeBranch)

@@ -637,6 +637,9 @@ struct TaskData
 	long createdAt;    // StdTime; 0 = not set
 	long lastActive;   // StdTime; 0 = not set
 	NaggedYieldGates naggedYieldGates;
+	/// The outcome was yielded to a batch slot and is persisted in result_text.
+	/// Set by TaskSessionRunner.beginYieldWindow.
+	bool yielded;
 
 	/// Git repository root for the selected project.
 	/// Falls back to projectPath if git resolution fails.

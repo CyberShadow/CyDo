@@ -44,7 +44,7 @@ import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.policy.unsandboxed_command : evaluateUnsandboxedCommandExecution;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, checkYieldGates,
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, failureNote, checkYieldGates,
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate;
 import cydo.runtime.storage.disk_usage : SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
@@ -221,7 +221,6 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) onTaskTurnCompletedAlive;
 	bool delegate(int tid) pump;
 	bool delegate(int tid) hasLiveBatchOwner;
-	bool delegate(int tid) hasBatchChild;
 	bool delegate(int tid) hasPendingChildQuestion;
 	void delegate(int tid) sendPendingChildAnswerReminder;
 	void delegate(int tid, string reason) failPresentedChildQuestions;
@@ -259,6 +258,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) applyTaskTransition;
 	void delegate(int tid, string resultText) persistResultText;
+	void delegate(int tid, string resultText) persistYieldedOutcome;
 	void delegate(int tid, YieldGate gate) markYieldGateNagged;
 	void delegate(int tid, YieldGateFinding finding) requestYieldGateRetry;
 	void delegate(int tid) spawnContinuation;
@@ -419,23 +419,78 @@ class TaskSessionRunner
 			&& task.processQueue.oldState == ProcessState.Dead
 			&& task.processQueue.newState == ProcessState.Dead
 			&& task.processQueue.goalState != ProcessState.Alive
-			&& host_.hasBatchChild(tid);
+			&& host_.hasLiveBatchOwner(tid);
+	}
+
+	// Persist the outcome and the marker that opens the gate window together.
+	private void beginYieldWindow(TaskData* task)
+	{
+		if (task.yielded)
+			return;
+		host_.persistYieldedOutcome(task.tid, task.resultText);
+		task.yielded = true;
+	}
+
+	private bool inYieldGateWindow(const TaskData* task)
+	{
+		return task.yielded && host_.hasLiveBatchOwner(task.tid);
+	}
+
+	private void applySessionFailure(TaskData* task, string reason, string fallback)
+	{
+		task.resultText = inYieldGateWindow(task)
+			? appendYieldFailure(task.resultText, reason, fallback)
+			: failureNote(reason, fallback);
+	}
+
+	void settleFailedOutcome(int tid, string reason, string fallback)
+	{
+		auto task = requireTask(tid, "Settled outcome task must exist");
+		applySessionFailure(task, reason, fallback);
+		host_.transitionTaskFrom(tid,
+			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
+				TaskStatus.completed], TaskStatus.failed, TaskNotificationChange.preserve);
+		host_.recordChildTerminal(tid);
+	}
+
+	private enum failedTurnSubject = "Agent turn failed";
+
+	private static string turnFailureReason(string translated, string turnText)
+	{
+		import std.array : join;
+
+		@JSONPartial struct ErrorDetails
+		{
+			@JSONOptional string subtype;
+			@JSONOptional string[] errors;
+		}
+
+		auto details = jsonParse!ErrorDetails(translated);
+		return failureNote(details.errors.join("\n"),
+			failureNote(turnText, failureNote(details.subtype, failedTurnSubject)));
+	}
+
+	private void applyUnexpectedExit(TaskData* task)
+	{
+		enum subject = "Process exited unexpectedly";
+		task.error = failureNote(task.error, subject);
+		applySessionFailure(task, task.error, subject);
+	}
+
+	private void refuseYield(int tid, YieldGateFinding finding)
+	{
+		host_.markYieldGateNagged(tid, finding.gate);
+		host_.requestYieldGateRetry(tid, finding);
 	}
 
 	private void failDiskGateEvaluation(int tid, Exception e,
 		string subject = "Disk usage evaluation failed")
 	{
 		auto task = host_.getTask(tid);
-		task.error = e.msg;
-		task.resultText = e.msg;
-		host_.persistResultText(tid, e.msg);
-		host_.transitionTaskFrom(tid,
-			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-				TaskStatus.waiting], TaskStatus.failed,
-			TaskNotificationChange.preserve);
-		auto diagnostic = host_.appendTaskDiagnostic(tid, subject, e.msg);
+		task.error = failureNote(e.msg, subject);
+		settleFailedOutcome(tid, e.msg, subject);
+		auto diagnostic = host_.appendTaskDiagnostic(tid, subject, task.error);
 		host_.broadcastAppendedTaskEvent(tid, diagnostic);
-		host_.recordChildTerminal(tid);
 		host_.emitTaskReload(tid);
 	}
 
@@ -444,7 +499,7 @@ class TaskSessionRunner
 		auto current = host_.getTask(tid);
 		bool deliveredPendingSubTask = false;
 		bool statusWasAlreadyTarget;
-		if (current.status == TaskStatus.completed)
+		if (exitKeepsStatus(current.status))
 		{
 			statusWasAlreadyTarget = true;
 			deliveredPendingSubTask = host_.recordChildTerminal(tid);
@@ -1215,10 +1270,34 @@ public:
 				return;
 			}
 
-			current.resultText = taskAgent.extractResultText(ev.translated);
+			auto turnText = taskAgent.extractResultText(ev.translated);
 			current.lastTurnFailed = isErrorTurnResult(ev.translated);
+			bool hasOnYield = taskHasOnYield(current);
+			bool batchWaiting = host_.hasLiveBatchOwner(tid);
+			bool awaited = batchWaiting && current.pendingContinuation is null && !hasOnYield;
+			auto failureReason = current.lastTurnFailed
+				? turnFailureReason(ev.translated, turnText) : null;
+			bool failedYield = inYieldGateWindow(current) && current.lastTurnFailed && awaited;
+			if (failedYield)
+			{
+				// Terminal cleanup fails unpresented Asks with the child-ended notice.
+				// Presented questions get the turn failure reason first.
+				if (host_.hasPendingChildQuestion(tid))
+					host_.failPresentedChildQuestions(tid, failureReason);
+				settleFailedOutcome(tid, failureReason, failedTurnSubject);
+			}
+			else if (inYieldGateWindow(current))
+			{
+				if (current.lastTurnFailed)
+					applySessionFailure(current, failureReason, failedTurnSubject);
+				else
+					current.resultText = appendYieldNote(current.resultText, turnText);
+				host_.persistResultText(tid, current.resultText);
+			}
+			else
+				current.resultText = turnText;
 
-			if (host_.pump(tid))
+			if (current.isProcessing || host_.pump(tid))
 			{
 				host_.publishTaskSnapshot(tid);
 				return;
@@ -1253,27 +1332,14 @@ public:
 				return;
 			}
 
-			bool hasOnYield = taskHasOnYield(current);
-			bool consumerWaiting = host_.hasBatchChild(tid)
+			bool consumerWaiting = batchWaiting
 				|| current.pendingContinuation !is null || hasOnYield;
 			bool completesOnIdle = !consumerWaiting && current.relationType == "subtask"
 				&& !host_.shuttingDown();
 			// An accepted continuation owns the turn result and any owed question.
-			if (current.lastTurnFailed && current.pendingContinuation is null
+			if (!failedYield && current.lastTurnFailed && current.pendingContinuation is null
 				&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
-			{
-				import std.array : join;
-
-				@JSONPartial struct ErrorDetails
-				{
-					@JSONOptional string subtype;
-					@JSONOptional string[] errors;
-				}
-
-				auto details = jsonParse!ErrorDetails(ev.translated);
-				auto reason = details.errors.length ? details.errors.join("\n") : current.resultText;
-				host_.failPresentedChildQuestions(tid, reason.length ? reason : details.subtype);
-			}
+				host_.failPresentedChildQuestions(tid, failureReason);
 
 			bool canRemind = !current.lastTurnFailed && (completesOnIdle
 				|| (consumerWaiting && current.pendingContinuation is null));
@@ -1281,9 +1347,17 @@ public:
 				host_.sendPendingChildAnswerReminder(tid);
 			else if (consumerWaiting)
 			{
-				current.processQueue.setGoal(ProcessState.Dead).ignoreResult();
-				closeSessionStdin(tid, session);
-				session.killAfterTimeout(5.seconds);
+				if (awaited && current.lastTurnFailed && !failedYield)
+					settleFailedOutcome(tid, failureReason, failedTurnSubject);
+				else if (awaited && !current.lastTurnFailed)
+					beginYieldWindow(current);
+				// Terminal cleanup can claim a mailbox delivery during settlement.
+				if (!current.isProcessing)
+				{
+					current.processQueue.setGoal(ProcessState.Dead).ignoreResult();
+					closeSessionStdin(tid, session);
+					session.killAfterTimeout(5.seconds);
+				}
 			}
 			else if (host_.shuttingDown()) return;
 			else if (completesOnIdle)
@@ -1417,7 +1491,7 @@ public:
 
 			auto onYieldDef = currentOnYieldDef(current);
 			bool hasOnYield = onYieldDef !is null;
-			auto cleanExit = !failedStartup
+			auto cleanExit = !failedStartup && current.status != TaskStatus.failed
 				&& (exitCode == 0 || current.pendingContinuation !is null || hasOnYield)
 				&& !current.wasKilledByUser;
 			if (cleanExit && (current.pendingContinuation !is null || hasOnYield))
@@ -1530,13 +1604,9 @@ public:
 				return;
 			}
 
-			if (!intentionalExit && current.status != TaskStatus.completed
-				&& current.status != TaskStatus.failed)
+			if (!intentionalExit && !exitKeepsStatus(current.status))
 			{
-				if (current.error.length == 0)
-					current.error = "Process exited unexpectedly";
-				current.resultText = current.error;
-				host_.persistResultText(tid, current.resultText);
+				applyUnexpectedExit(current);
 				if (!reloadEmitted && !revertOwnsHistory)
 					host_.emitTaskReload(tid);
 				host_.transitionTaskFrom(tid,
@@ -1561,15 +1631,15 @@ public:
 				return;
 			}
 
-			bool consumerWaiting = host_.hasBatchChild(tid);
+			bool consumerWaiting = host_.hasLiveBatchOwner(tid);
 			if (cleanExit && consumerWaiting && !current.lastTurnFailed)
 			{
+				beginYieldWindow(current);
 				auto finding = checkYieldGates(current.naggedYieldGates,
 					tid, host_.checkOutputGate, host_.checkWorktreeBranchGate);
 				if (shouldRetryYieldGate(current.naggedYieldGates, finding))
 				{
-					host_.markYieldGateNagged(tid, finding.gate);
-					host_.requestYieldGateRetry(tid, finding);
+					refuseYield(tid, finding);
 					return;
 				}
 				if (shouldEvaluateDiskCleanup(current.naggedYieldGates))
@@ -1609,8 +1679,7 @@ public:
 							taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir);
 						if (shouldRetryYieldGate(task.naggedYieldGates, finding))
 						{
-							host_.markYieldGateNagged(tid, finding.gate);
-							host_.requestYieldGateRetry(tid, finding);
+							refuseYield(tid, finding);
 						}
 						else
 						{
@@ -1643,23 +1712,26 @@ public:
 			host_.publishTaskSnapshot(tid);
 	}
 
+	// A follow-up reactivates the task before its turn. Exit preserves settled status.
+	private static bool exitKeepsStatus(TaskStatus status)
+	{
+		return status == TaskStatus.completed || status == TaskStatus.failed;
+	}
+
 	/// An ordinary stop and a failed Codex busy undo use the same exit status.
 	private bool applyStoppedTaskStatus(int tid, TaskData* task, int exitCode,
 		void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) transition)
 	{
-		if (task.status == TaskStatus.completed)
+		if (exitKeepsStatus(task.status))
 			return true;
 		auto targetStatus = exitCode == 0 && !task.lastTurnFailed
 			? TaskStatus.completed : TaskStatus.failed;
-		host_.persistResultText(tid, task.resultText);
-		if (task.status == targetStatus)
-			return true;
+		if (exitCode != 0 && !task.wasKilledByUser && inYieldGateWindow(task))
+			applyUnexpectedExit(task);
+		if (targetStatus == TaskStatus.completed)
+			host_.persistResultText(tid, task.resultText);
 		transition(tid,
-			targetStatus == TaskStatus.completed
-				? [TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.failed]
-				: [TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.completed],
+			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting],
 			targetStatus, TaskNotificationChange.preserve);
 		return false;
 	}
@@ -1937,10 +2009,13 @@ private:
 	private void finalizeLaunchFailure(int tid, string message, string subject, string body)
 	{
 		auto td = requireTask(tid, "Task must exist when launch fails");
-		td.error = td.resultText = message;
-		host_.persistResultText(tid, message);
+		td.error = failureNote(message, subject);
+		applySessionFailure(td, message, subject);
 		if (td.status == TaskStatus.failed)
+		{
+			host_.persistResultText(tid, td.resultText);
 			host_.publishTaskSnapshot(tid);
+		}
 		else
 			host_.transitionTaskFrom(tid,
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
@@ -2829,7 +2904,6 @@ version (unittest) private void assertRunnerMcpConfigCleanup(
 				publishTaskSnapshot: (int tid) {},
 				pump: (int tid) => false,
 				hasLiveBatchOwner: (int tid) => false,
-				hasBatchChild: (int tid) => false,
 				hasPendingChildQuestion: (int tid) => false,
 				touchAndPersistLastActive: (int tid) { assert(tid == 1); lifecycle ~= "last-active"; },
 					ensureHistoryLoadedForExit: (int tid) => Nullable!TaskHistoryResolution.init,
@@ -2857,6 +2931,7 @@ version (unittest) private void assertRunnerMcpConfigCleanup(
 				resetHistoryWatermarkAfterExit: (int tid) => false,
 				recordChildTerminal: (int tid) => false,
 				persistResultText: (int tid, string resultText) {},
+				persistYieldedOutcome: (int tid, string resultText) {},
 				transitionTask: (int tid, TaskStatus expectedFrom, TaskStatus to,
 					TaskNotificationChange notification) {
 					assert(tasks[tid].status == expectedFrom);
@@ -3889,7 +3964,7 @@ unittest
 		});
 }
 
-version (unittest) private class YieldGateTestSession : AgentSession
+version (unittest) class YieldGateTestSession : AgentSession
 {
 	void delegate(TranslatedEvent) outputCallback;
 	void delegate(int) exitCallback;
@@ -3914,18 +3989,20 @@ version (unittest) private class YieldGateTestSession : AgentSession
 	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
 	@property string startupFailure() { return null; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
-	@property void onStderr(void delegate(string) callback) {}
+	void delegate(string) stderr;
+	@property void onStderr(void delegate(string) callback) { stderr = callback; }
 	@property void onExit(void delegate(int) callback) { exitCallback = callback; }
 	@property void onToolCallsAbandoned(void delegate() dg) {}
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool alive() { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 
-	void result(bool failed = false)
+	void result(bool failed = false, string text = "done",
+		string errorFields = `"subtype":"error","is_error":true,"errors":["first detail","π second detail"]`)
 	{
-		outputCallback(TranslatedEvent(failed
-			? `{"type":"turn/result","subtype":"error","is_error":true,"result":"stale summary","errors":["first detail","π second detail"]}`
-			: `{"type":"turn/result","subtype":"success","result":"done"}`, null));
+		enum successFields = `"subtype":"success"`;
+		outputCallback(TranslatedEvent(`{"type":"turn/result",`
+			~ (failed ? errorFields : successFields) ~ `,"result":` ~ toJson(text) ~ "}", null));
 	}
 
 	void exit(int code)
@@ -3968,9 +4045,12 @@ version (unittest) private final class SynchronousCloseTestAgent : ClaudeCodeAge
 	}
 }
 
-version (unittest) private final class YieldGateTestAgent : ClaudeCodeAgent
+version (unittest) final class YieldGateTestAgent : ClaudeCodeAgent
 {
 	YieldGateTestSession session;
+	AgentDriver testDriver = AgentDriver.claude;
+
+	override @property AgentDriver driver() { return testDriver; }
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
@@ -4107,8 +4187,6 @@ version (unittest) private void assertYieldGateRunnerCase(
 				publishTaskSnapshot: (int tid) {},
 				hasLiveBatchOwner: (int tid) =>
 					backend is null ? consumerWaiting : backend.hasLiveBatchOwner(tid),
-				hasBatchChild: (int tid) =>
-					backend is null ? consumerWaiting : backend.hasBatchChild(tid),
 				hasPendingChildQuestion: (int tid) =>
 					backend !is null && backend.hasPendingChildQuestion(tid),
 				failPresentedChildQuestions: (int tid, string reason) {
@@ -4155,7 +4233,8 @@ version (unittest) private void assertYieldGateRunnerCase(
 					TaskNotificationChange change) { tasks[tid].status = to; },
 				transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 					TaskNotificationChange change) { tasks[tid].status = to; },
-				persistResultText: (int tid, string text) {},
+				persistResultText: &persistence.setResultText,
+				persistYieldedOutcome: &persistence.setYieldedOutcome,
 				markYieldGateNagged: (int tid, YieldGate gate) {
 					auto mask = tasks[tid].naggedYieldGates;
 					mask.mark(gate);
@@ -4332,6 +4411,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				backend = new WorkflowToolsBackend(WorkflowToolsHost(
 					getTask: (int tid) => tid in tasks,
 					shuttingDown: () => false,
+					persistTaskDepResult: &persistence.setTaskDepResult,
 					loadTaskDeps: &persistence.loadTaskDeps,
 					loadQuestions: &persistence.loadQuestions,
 					persistRemoveTaskBatch: &persistence.removeTaskBatch,
@@ -4512,7 +4592,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					import ae.net.asockets : socketManager;
 					socketManager.loop();
 					assert(tasks[1].status == TaskStatus.failed);
-					assert(tasks[1].resultText == "simulated disk scan failure");
+					assert(tasks[1].resultText == "done\n\nNote added after a pre-yield check: simulated disk scan failure");
 					assert(failedDeliveries == 1 && deliveries == 0 && retries == 0);
 					return;
 				}
@@ -4743,7 +4823,7 @@ unittest
 
 /// Avoid process-launch setup while retaining TaskSessionRunner's production
 /// session callback wiring and exit handling.
-version (unittest) private final class FollowUpExitRunner : TaskSessionRunner
+version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 {
 	private string sharedTmpPath_;
 
@@ -4763,9 +4843,894 @@ version (unittest) private final class FollowUpExitRunner : TaskSessionRunner
 	}
 }
 
+version (unittest) void configureControllableSessionHost(
+	ref TaskSessionRunnerHost host, YieldGateTestAgent agent)
+{
+	host.agentForTask = (int tid) => cast(Agent) agent;
+	host.tryAgentForTask = host.agentForTask;
+	host.broadcastTask = (int tid, TranslatedEvent event) {};
+	host.publishTaskSnapshot = (int tid) {};
+	host.failPendingAskUserQuestionOnExit = (int tid) {};
+	host.failPendingPermissionPromptOnExit = (int tid) {};
+	host.abandonToolCalls = (int tid) {};
+	host.closeToolCalls = (int tid) {};
+	host.openToolCalls = (int tid) {};
+	host.cancelExitBackgroundWork = (int tid) {};
+	host.resetHistoryWatermarkAfterExit = (int tid) => false;
+	host.touchAndPersistLastActive = (int tid) {};
+	host.emitTaskReload = (int tid) {};
+	host.ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
+	host.finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
+	host.stopJsonlWatch = (int tid) {};
+	host.shuttingDown = () => false;
+	host.ingestTranscriptRows = (int tid, const(string)[] rows) {};
+	host.startJsonlWatch = (int tid) {};
+	host.broadcastHistoryOperations = (int tid) {};
+}
+
+version (unittest) private enum RecordedYieldEnd
+{
+	success, failedTurn, crash, diskError, crashAfterResult, codexExit143, userStop,
+}
+
+version (unittest) private enum RecordedSwitch
+{
+	none, successorReport, rejectedPrompt, restartBeforeSuccessorResult,
+}
+
+version (unittest) private struct RecordedYieldProbe
+{
+	bool restartAfterResult;
+	bool interruptBeforeSlot;
+	bool observeFirstDiskYield;
+	bool restartDuringDiskScan;
+	bool restartBeforeExit;
+	RecordedSwitch modeSwitch;
+	bool missingSwitchTemplate;
+	bool blankSwitchFailure;
+	bool failedFirstTurn;
+	bool queuedAsk;
+	bool presentedAsk;
+	bool nestedBatch;
+	bool settledWithOnYield;
+	string diskError = "simulated disk scan failure";
+	string stderr;
+}
+
+version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] notes,
+	string expected, bool restart = false, RecordedYieldEnd ending = RecordedYieldEnd.success,
+	RecordedYieldProbe probe = RecordedYieldProbe.init)
+{
+	import ae.utils.statequeue : StateQueue;
+	import std.algorithm : canFind;
+	import std.string : strip;
+	static import std.file;
+	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.domain.tasks.model : parseTaskStatus;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
+	import cydo.mcp.payloads : TaskResult;
+	import cydo.mcp : McpResult;
+	import cydo.mcp.tools : LaunchedTask, ToolCallEnricher;
+	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent;
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
+	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
+
+	withGitMetadataLaunchFixture("cydo-recorded-yield", (GitMetadataLaunchFixture fixture) {
+		enum mainReport = "main report";
+		enum nestedReport = "nested child report";
+		enum continuedReport = "continuing";
+		enum switchReport = "new mode report";
+		enum blankError = `"subtype":" ","is_error":true,"errors":[" ", "\t"]`;
+		enum interrupted = "Interrupted before recording the batch slot";
+		enum switchPrompt = "Source report: {{ result_text }}";
+		enum rejectedPrompt = "Successor prompt rejected";
+		auto dbPath = buildPath(fixture.root, "recorded-yield.db");
+		auto persistence = Persistence(dbPath);
+		TaskData[int] tasks;
+		foreach (tid; 1 .. (probe.queuedAsk || probe.presentedAsk || probe.nestedBatch ? 4 : 3))
+		{
+			assert(persistence.createTask("local", fixture.linkedCheckout) == tid);
+			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
+			tasks[tid].status = TaskStatus.active;
+		}
+		persistence.setStatus(2, "active");
+		auto child = 2 in tasks;
+		child.taskType = "runner";
+		persistence.setTaskType(2, child.taskType);
+		child.parentTid = 1;
+		child.relationType = "subtask";
+		auto outputPath = buildPath(fixture.root, "output.md");
+		auto config = new CydoConfig;
+		auto parentSend = new Promise!SubmissionOutcome;
+		string[] restoredDeliveries;
+		WorkflowToolsBackend backend;
+		FollowUpExitRunner runner;
+		void delegate() wakeFailedChild;
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n  runner:\n    model_class: large\n"
+			~ (probe.settledWithOnYield
+				? "    on_yield: {task_type: successor, prompt_template: prompts/blank.md}\n" : "")
+			~ "    continuations:\n      next:\n        task_type: successor\n"
+			~ "        keep_context: true\n        prompt_template: prompts/switch.md\n"
+			~ "  successor:\n    model_class: large\n");
+		auto defs = buildPath(fixture.root, "defs");
+		auto prompts = buildPath(defs, "prompts");
+		std.file.write(buildPath(prompts, "switch.md"), switchPrompt);
+		string[] childSubmissions;
+		auto successorSubmission = new Promise!SubmissionOutcome;
+		auto lifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in tasks,
+			persistStatus: &persistence.setLifecycleStatus,
+			publishSnapshot: (int tid) {},
+			onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
+		);
+		void transition(int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change)
+		{
+			lifecycle.transitionTask(tid, from, to, change);
+		}
+		WorkflowToolsBackend makeBackend()
+		{
+			return new WorkflowToolsBackend(WorkflowToolsHost(
+				getTask: (int tid) => tid in tasks,
+				tasksShareWorkspace: (int from, int to) => true,
+				persistInsertQuestion: &persistence.insertQuestion,
+				persistDeleteQuestion: &persistence.deleteQuestion,
+				persistAnswerQuestion: &persistence.answerQuestion,
+				broadcastTaskUpdate: (int tid) {},
+				appendTaskDiagnostic: (int tid, string subject, string body) {},
+				settleFailedOutcome: (int tid, string reason, string fallback) =>
+					runner.settleFailedOutcome(tid, reason, fallback),
+				emitTaskReload: (int tid, string reason, string excludedUuid) {},
+				persistTaskType: &persistence.setAssignmentTaskType,
+				taskTypesForProject: &catalog.getTaskTypesForProject,
+				promptSearchPath: (string path) => [defs],
+				taskDir: (const TaskData* td) => fixture.root,
+				taskSystemPromptForMessage: (int tid, TaskTypeDef* def) {
+					if (probe.blankSwitchFailure)
+						throw new Exception(" \t");
+					return "";
+				},
+				readPromptFile: (string file, string path, string[string] vars) => vars["message"],
+				onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
+				sendTaskMessage: (int tid, const(ContentBlock)[] blocks, const(ContentBlock)[] broadcast,
+					string meta, string nonce) {
+					assert(tid == 2 && blocks.length == 1);
+					childSubmissions ~= blocks[0].text;
+					return probe.modeSwitch == RecordedSwitch.rejectedPrompt
+						? successorSubmission : resolve(SubmissionOutcome());
+				},
+				outputPath: (const TaskData* td) => outputPath,
+				taskProducesCommitOutput: (string path, string type) => false,
+				transitionTask: (int tid, TaskStatus from, TaskStatus to,
+					TaskNotificationChange change) { transition(tid, [from], to, change); },
+				transitionTaskFrom: &transition,
+				shuttingDown: () => false,
+				persistResultText: &persistence.setResultText,
+				persistAddTaskDep: &persistence.addTaskDep,
+				persistTaskDepResult: &persistence.setTaskDepResult,
+				persistRemoveTaskBatch: &persistence.removeTaskBatch,
+				loadTaskDeps: &persistence.loadTaskDeps,
+				loadQuestions: &persistence.loadQuestions,
+				broadcastFocusHint: (int from, int to) {},
+				systemKeyword: () => "SYSTEM",
+				ensureProcessQueueAlive: (int tid) {
+					if (tid == 2 && child.status == TaskStatus.failed && !probe.nestedBatch)
+						wakeFailedChild();
+					return resolve();
+				},
+				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
+					string subject, string[string] vars, string bodyVar) => "{}",
+				sendPreparedKnownSystemMessage: (int tid, const(ContentBlock)[] blocks,
+					string meta, string nonce) {
+					assert(blocks.length == 1);
+					if (tid == 2)
+					{
+						childSubmissions ~= blocks[0].text;
+						if (child.status == TaskStatus.failed)
+							transition(tid, [TaskStatus.failed], TaskStatus.active, TaskNotificationChange.preserve);
+						return resolve(SubmissionOutcome());
+					}
+					assert(tid == 1);
+					restoredDeliveries ~= blocks[0].text;
+					return parentSend;
+				},
+			));
+		}
+		backend = makeBackend();
+		McpResult[] delivered;
+		if (probe.nestedBatch)
+		{
+			tasks[3].parentTid = 2;
+			tasks[3].relationType = "subtask";
+			persistence.addTaskDep(1, 2, 1, 0);
+			persistence.addTaskDep(2, 3, 2, 0);
+			backend.rebuildWaits();
+		}
+		else
+			backend.registerBatchAndAwait("1", [LaunchedTask(2)])
+				.then((McpResult result) { delivered ~= result; }).ignoreResult();
+
+		void queueNestedResult()
+		{
+			child.isProcessing = true;
+			tasks[3].resultText = nestedReport;
+			assert(backend.finalizeCompletedSubTask(3));
+			child.isProcessing = false;
+			assert(childSubmissions.length == 0);
+		}
+
+		auto agent = new YieldGateTestAgent;
+		if (ending == RecordedYieldEnd.codexExit143)
+			agent.testDriver = AgentDriver.codex;
+		auto scan = new Promise!DiskEvaluation;
+		bool highDisk = gates.canFind(YieldGate.diskCleanup);
+		bool deferScan = probe.observeFirstDiskYield || probe.restartDuringDiskScan;
+		int scanCount;
+		bool outputMissing = gates.canFind(YieldGate.outputs);
+		bool branchOff = gates.canFind(YieldGate.worktreeBranch);
+		bool answerOwed = gates.length == 0 && ending == RecordedYieldEnd.success
+			&& !probe.restartBeforeExit && !deferScan;
+		int reminders;
+		bool pumpedFirstFailure;
+		int gateChecks;
+		bool interruptBeforeSlot;
+		YieldGate[] refused;
+		string expectedAtRefusal = mainReport;
+		TaskSessionRunnerHost host = TaskSessionRunnerHost(
+			getTask: (int tid) => tid in tasks,
+			taskTypeCatalog: catalog,
+			taskDir: (const TaskData* td) => fixture.root,
+			resolveSharedTmpPath: (int tid) => buildPath(fixture.root, "shared-tmp"),
+			currentConfig: () => config,
+			hasLiveBatchOwner: (int tid) => backend.hasLiveBatchOwner(tid),
+			pump: (int tid) {
+				if (probe.failedFirstTurn && !pumpedFirstFailure)
+				{
+					assert(child.status == TaskStatus.active && backend.hasLiveBatchOwner(2));
+					pumpedFirstFailure = true;
+					auto claimed = backend.pump(tid);
+					// Model a nested result arriving after the initial mailbox check.
+					if (probe.nestedBatch)
+						queueNestedResult();
+					return claimed;
+				}
+				return backend.pump(tid);
+			},
+			hasPendingChildQuestion: (int tid) => answerOwed || backend.hasPendingChildQuestion(tid),
+			failPresentedChildQuestions: (int tid, string reason) =>
+				backend.failPresentedChildQuestions(tid, reason),
+			spawnContinuation: (int tid) => backend.spawnContinuation(tid),
+			spawnOnYieldContinuation: (int tid) { assert(false, "Failed task dispatched on_yield"); },
+			sendPendingChildAnswerReminder: (int tid) { reminders++; },
+			transitionTaskFrom: &transition,
+			persistResultText: (int tid, string text) { persistence.setResultText(tid, text); },
+			persistYieldedOutcome: (int tid, string text) { persistence.setYieldedOutcome(tid, text); },
+			checkOutputGate: (int tid) {
+				gateChecks++;
+				return YieldGateFinding(YieldGate.outputs, outputMissing ? "missing report" : null);
+			},
+			checkWorktreeBranchGate: (int tid) => YieldGateFinding(YieldGate.worktreeBranch,
+				branchOff ? "detached HEAD" : null),
+			evaluateDiskUsage: (int tid) {
+				scanCount++;
+				return highDisk || deferScan || ending == RecordedYieldEnd.diskError
+					? scan : resolve(DiskEvaluation.init);
+			},
+			appendTaskDiagnostic: (int tid, string subject, string body) => body,
+			broadcastAppendedTaskEvent: (int tid, string event) {},
+			markYieldGateNagged: (int tid, YieldGate gate) {
+				assert(Persistence(dbPath).loadTasks()[1].resultText == expectedAtRefusal);
+				child.naggedYieldGates.mark(gate);
+				persistence.setYieldGatesNagged(tid, child.naggedYieldGates);
+			},
+			requestYieldGateRetry: (int tid, YieldGateFinding finding) {
+				refused ~= finding.gate;
+				assert(Persistence(dbPath).loadTasks()[1].naggedYieldGates.contains(finding.gate));
+			},
+			finalizeCompletedSubTask: (int tid) => backend.finalizeCompletedSubTask(tid),
+			recordChildTerminal: (int tid) {
+				if (interruptBeforeSlot)
+					throw new Exception(interrupted);
+				return backend.recordChildTerminal(tid);
+			},
+		);
+		configureControllableSessionHost(host, agent);
+		runner = new FollowUpExitRunner(fixture.root, host);
+		void spawn()
+		{
+			child.processQueue = new StateQueue!ProcessState(
+				(ProcessState goal) => resolve(goal), ProcessState.Alive);
+			runner.spawnTaskSession(2);
+		}
+		wakeFailedChild = &spawn;
+		void reload()
+		{
+			persistence = Persistence(dbPath);
+			auto row = persistence.loadTasks()[1];
+			assert(row.tid == 2);
+			tasks[2] = TaskData(2, row.workspace, row.projectPath);
+			child = 2 in tasks;
+			child.taskType = row.taskType;
+			child.parentTid = 1;
+			child.relationType = "subtask";
+			child.status = row.status.parseTaskStatus;
+			child.resultText = row.resultText;
+			child.naggedYieldGates = row.naggedYieldGates;
+			child.yielded = row.yielded;
+			backend = makeBackend();
+			backend.rebuildWaits();
+			runner = new FollowUpExitRunner(fixture.root, host);
+		}
+
+		void assertFailedSlot(string summary)
+		{
+			if (probe.nestedBatch)
+			{
+				assert(child.isProcessing);
+				assert(runner.sessionForTask(2) is agent.session && !agent.session.stdinClosed);
+				assert(child.processQueue.goalState == ProcessState.Alive);
+			}
+			else
+				assert(child.status == TaskStatus.failed && agent.session.stdinClosed);
+			auto db = Persistence(dbPath);
+			assert(db.loadTasks()[1].status == "failed");
+			auto outcome = db.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
+			assert(outcome.tid == 2 && outcome.status == "error" && outcome.summary == summary);
+		}
+
+		void assertNestedSubmission()
+		{
+			drainNextTicks();
+			assert(childSubmissions.length == 1);
+			auto results = parseRecoveredBatchResults(childSubmissions[0]);
+			assert(results.length == 1 && results[0].tid == 3
+				&& results[0].status == "success" && results[0].summary == nestedReport);
+			assert(child.status == TaskStatus.active && child.isProcessing);
+			assert(runner.sessionForTask(2) is agent.session && !agent.session.stdinClosed);
+		}
+
+		spawn();
+		if (probe.settledWithOnYield)
+			runner.settleFailedOutcome(2, expected, expected);
+		else
+			agent.session.result(probe.failedFirstTurn, mainReport);
+		if (probe.failedFirstTurn)
+		{
+			assert(pumpedFirstFailure);
+			assertFailedSlot(expected);
+			if (probe.nestedBatch)
+				assertNestedSubmission();
+		}
+		if (answerOwed)
+		{
+			assert(reminders == 1 && !agent.session.stdinClosed && refused.length == 0);
+			assert(!Persistence(dbPath).loadTasks()[1].yielded);
+			answerOwed = false;
+			agent.session.result(false, "second turn");
+		}
+		if (probe.restartBeforeExit)
+		{
+			assert(agent.session.stdinClosed);
+			reload();
+			assert(child.yielded && child.resultText == mainReport);
+			spawn();
+			agent.session.result(false, continuedReport);
+		}
+		if (!probe.nestedBatch || !probe.failedFirstTurn)
+			agent.session.exit(probe.failedFirstTurn ? -9 : 0);
+		if (probe.settledWithOnYield)
+			assert(gateChecks == 0 && scanCount == 0);
+		if (highDisk || deferScan || ending == RecordedYieldEnd.diskError)
+		{
+			assert(refused.length == 0 && delivered.length == 0);
+			if (deferScan)
+			{
+				assert(scanCount == 1);
+				auto db = Persistence(dbPath);
+				auto row = db.loadTasks()[1];
+				assert(row.yielded && row.resultText == mainReport);
+				assert(row.naggedYieldGates.bits == 0 && db.loadTaskDeps()[0].results == [""]);
+			}
+			if (probe.restartDuringDiskScan)
+			{
+				reload();
+				scan = new Promise!DiskEvaluation;
+				spawn();
+				agent.session.result(false, continuedReport);
+				agent.session.exit(0);
+				assert(scanCount == 2 && restoredDeliveries.length == 0);
+				assert(persistence.loadTaskDeps()[0].results == [""]);
+			}
+			if (ending == RecordedYieldEnd.diskError)
+				scan.reject(new Exception(probe.diskError));
+			else
+			{
+				DiskEvaluation evaluation;
+				if (highDisk)
+					evaluation.usage.totalBytes = config.disk_cleanup_threshold_bytes;
+				scan.fulfill(evaluation);
+			}
+		}
+		socketManager.loop();
+
+		foreach (i, gate; gates)
+		{
+			assert(refused == gates[0 .. i + 1] && delivered.length == 0);
+			assert(persistence.loadTaskDeps()[0].results == [""]);
+			if (restart)
+				reload();
+			if (gate == YieldGate.outputs)
+				outputMissing = false;
+			if (gate == YieldGate.worktreeBranch)
+				branchOff = false;
+			highDisk = false;
+			spawn();
+			bool switching = probe.modeSwitch != RecordedSwitch.none;
+			bool switchFails = probe.missingSwitchTemplate || probe.blankSwitchFailure;
+			if (switching || switchFails)
+				child.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.switchMode, "next");
+			if (switching)
+			{
+				// Reject any intermediate row during the assignment change.
+				persistence.db.db.exec("CREATE TRIGGER require_atomic_switch AFTER UPDATE ON tasks "
+					~ "WHEN OLD.tid = 2 AND OLD.task_type = 'runner' AND OLD.yielded = 1 "
+					~ "AND ((NEW.task_type = 'successor') IS NOT (NEW.yielded = 0) "
+					~ "OR (NEW.task_type = 'successor') IS NOT (NEW.result_text = '')) "
+					~ "BEGIN SELECT RAISE(ABORT, 'partial mode switch'); END;");
+			}
+			if (probe.missingSwitchTemplate)
+				std.file.remove(buildPath(prompts, "switch.md"));
+			if (probe.interruptBeforeSlot)
+			{
+				// Guard both possible intermediate rows, including inside a transaction.
+				persistence.db.db.exec("CREATE TRIGGER require_atomic_failure AFTER UPDATE ON tasks "
+					~ "WHEN OLD.tid = 2 AND OLD.status = 'active' "
+					~ "AND (NEW.status = 'failed') IS NOT (NEW.result_text IS NOT OLD.result_text) "
+					~ "BEGIN SELECT RAISE(ABORT, 'partial failure'); END;");
+				interruptBeforeSlot = true;
+				string caught;
+				try agent.session.result(true, notes[i]);
+				catch (Exception e) caught = e.msg;
+				assert(caught == interrupted, caught);
+				interruptBeforeSlot = false;
+
+				auto db = Persistence(dbPath);
+				auto row = db.loadTasks()[1];
+				assert(row.yielded && row.status == "failed" && row.resultText == expected);
+				assert(db.loadTaskDeps()[0].results == [""]);
+				reload();
+				backend.pumpRestoredMailboxes();
+				socketManager.loop();
+				break;
+			}
+			McpResult[] answers;
+			int qid;
+			if (probe.queuedAsk || probe.presentedAsk)
+			{
+				child.isProcessing = probe.queuedAsk;
+				backend.handleAsk("3", null, "question for child", 2)
+					.then((McpResult answer) { answers ~= answer; }).ignoreResult();
+				drainNextTicks();
+				qid = persistence.loadQuestions()[0].qid;
+				assert(answers.length == 0);
+				assert(backend.hasPendingChildQuestion(2) == probe.presentedAsk);
+			}
+			if (probe.nestedBatch)
+				queueNestedResult();
+			if (ending != RecordedYieldEnd.crash && ending != RecordedYieldEnd.codexExit143)
+			{
+				bool failedTurn = (ending == RecordedYieldEnd.failedTurn && !switchFails) || switching;
+				if (probe.presentedAsk)
+					agent.session.result(true, notes[i], blankError);
+				else
+					agent.session.result(failedTurn, notes[i]);
+				if (ending == RecordedYieldEnd.failedTurn && !switchFails && !switching)
+				{
+					assertFailedSlot(expected);
+					if (probe.nestedBatch)
+					{
+						assertNestedSubmission();
+						break;
+					}
+				}
+				else
+				{
+					if (notes[i].strip.length)
+						expectedAtRefusal ~= recordedYieldNote ~ notes[i];
+					auto expectedBeforeExit = switching
+						? mainReport ~ recordedYieldNote ~ "first detail\nπ second detail" : expectedAtRefusal;
+					assert(child.status == TaskStatus.active && child.resultText == expectedBeforeExit);
+					auto beforeExit = Persistence(dbPath);
+					assert(beforeExit.loadTaskDeps()[0].results == [""]);
+					assert(beforeExit.loadTasks()[1].resultText == expectedBeforeExit);
+				}
+			}
+			if (probe.queuedAsk || probe.presentedAsk)
+			{
+				import std.format : format;
+				drainNextTicks();
+				auto reason = probe.presentedAsk ? "Agent turn failed" : "Session ended while waiting for Ask response";
+				assert(answers.length == 1 && answers[0].isError
+					&& answers[0].text == format!"Question %d: %s"(qid, reason));
+				backend.onToolCallDelivered("3", answers[0]);
+				assert(childSubmissions.length == (probe.presentedAsk ? 1 : 0));
+			}
+			if (probe.restartAfterResult)
+			{
+				reload();
+				if (ending == RecordedYieldEnd.failedTurn)
+				{
+					assert(child.status == TaskStatus.failed && child.resultText == expected);
+					backend.pumpRestoredMailboxes();
+					socketManager.loop();
+					break;
+				}
+				assert(child.yielded && child.resultText == expectedAtRefusal);
+				spawn();
+				agent.session.result(false, "");
+			}
+			if (probe.stderr.length)
+				agent.session.stderr(probe.stderr);
+			int exitCode;
+			switch (ending)
+			{
+				case RecordedYieldEnd.crash:
+					exitCode = 1;
+					break;
+				case RecordedYieldEnd.codexExit143:
+					assert(child.processQueue.goalState == ProcessState.Alive);
+					exitCode = 143;
+					break;
+				case RecordedYieldEnd.userStop:
+					child.wasKilledByUser = true;
+					goto case;
+				case RecordedYieldEnd.crashAfterResult:
+					assert(child.processQueue.goalState == ProcessState.Dead && agent.session.stdinClosed);
+					exitCode = -9;
+					break;
+				default:
+					break;
+			}
+			auto preSwitchReport = child.resultText;
+			agent.session.exit(switching ? -9 : exitCode);
+			socketManager.loop();
+			if (switchFails)
+			{
+				auto row = Persistence(dbPath).loadTasks()[1];
+				assert(row.taskType == "runner" && row.yielded);
+				assert(childSubmissions.length == 0);
+			}
+			if (switching)
+			{
+				assert(child.status == TaskStatus.active && backend.hasLiveBatchOwner(2));
+				assert(delivered.length == 0 && persistence.loadTaskDeps()[0].results == [""]);
+				assert(childSubmissions.length == 1 && childSubmissions[0].canFind("Source report: " ~ preSwitchReport));
+				auto row = Persistence(dbPath).loadTasks()[1];
+				assert(child.taskType == "successor" && !child.yielded && child.resultText == "");
+				assert(row.taskType == "successor" && !row.yielded && row.resultText == "");
+				assert(row.naggedYieldGates.contains(YieldGate.outputs));
+				if (probe.modeSwitch == RecordedSwitch.rejectedPrompt)
+				{
+					persistence.db.db.exec("CREATE TRIGGER require_atomic_successor_failure AFTER UPDATE ON tasks "
+						~ "WHEN OLD.tid = 2 AND OLD.task_type = 'successor' AND OLD.status = 'active' "
+						~ "AND (NEW.status = 'failed') IS NOT (NEW.result_text IS NOT OLD.result_text) "
+						~ "BEGIN SELECT RAISE(ABORT, 'partial successor failure'); END;");
+					successorSubmission.fulfill(SubmissionOutcome(new Exception(rejectedPrompt)));
+					socketManager.loop();
+					break;
+				}
+				bool restartSuccessor = probe.modeSwitch == RecordedSwitch.restartBeforeSuccessorResult;
+				if (restartSuccessor)
+					reload();
+				spawn();
+				if (restartSuccessor)
+					child.processQueue.setGoal(ProcessState.Dead).ignoreResult();
+				else
+					agent.session.result(false, switchReport);
+				agent.session.exit(0);
+				socketManager.loop();
+			}
+		}
+
+		bool failed = ending != RecordedYieldEnd.success;
+		assert(child.status == (probe.nestedBatch ? TaskStatus.active
+			: failed ? TaskStatus.failed : TaskStatus.completed));
+		auto stored = persistence.loadTaskDeps()[0].results[0];
+		auto outcome = stored.jsonParse!TaskResult;
+		assert(outcome.tid == 2 && outcome.status == (failed ? "error" : "success"));
+		assert(outcome.summary == expected, outcome.summary);
+		assert(persistence.loadTasks()[1].resultText == expected);
+		if (probe.nestedBatch || restart || probe.interruptBeforeSlot || probe.restartAfterResult
+			|| probe.restartBeforeExit || probe.restartDuringDiskScan
+			|| probe.modeSwitch == RecordedSwitch.restartBeforeSuccessorResult)
+		{
+			assert(restoredDeliveries.length == 1);
+			auto results = parseRecoveredBatchResults(restoredDeliveries[0]);
+			assert(results.length == 1);
+			assert(results[0].tid == 2 && results[0].status == (failed ? "error" : "success")
+				&& results[0].summary == expected);
+			parentSend.fulfill(SubmissionOutcome());
+			socketManager.loop();
+		}
+		else
+		{
+			assert(delivered.length == 1 && delivered[0].isError == failed);
+			auto envelope = delivered[0].text.jsonParse!BatchResultEnvelope;
+			assert(envelope.tasks.length == 1 && envelope.tasks[0].json == stored);
+			auto result = envelope.tasks[0].json.jsonParse!TaskResult;
+			assert(result.tid == 2 && result.status == (failed ? "error" : "success")
+				&& result.summary == expected);
+			backend.onToolCallDelivered("1", delivered[0]);
+		}
+		assert(persistence.loadTaskDeps().length == 0);
+		if (probe.queuedAsk)
+		{
+			final class TestEnricher : ToolCallEnricher
+			{
+				void enrich(CydoItemEnrichedEvent event) {}
+			}
+
+			assert(child.status == TaskStatus.failed && persistence.loadQuestions().length == 0);
+			enum question = "follow-up after failure";
+			enum reply = "follow-up answer";
+			auto failedSession = agent.session;
+			McpResult[] answers;
+			backend.handleAsk("3", null, question, 2)
+				.then((McpResult answer) { answers ~= answer; }).ignoreResult();
+			drainNextTicks();
+			assert(child.status == TaskStatus.active && agent.session !is failedSession);
+			assert(runner.sessionForTask(2) is agent.session);
+			assert(childSubmissions.length == 1 && childSubmissions[0].canFind(question));
+			assert(answers.length == 0 && backend.hasPendingChildQuestion(2));
+			auto qid = persistence.loadQuestions()[0].qid;
+			backend.handleAnswer("2", new TestEnricher, qid, reply).ignoreResult();
+			drainNextTicks();
+			assert(answers.length == 1 && !answers[0].isError);
+			auto answer = answers[0].text.jsonParse!AnswerResult;
+			assert(answer.status == "answered" && answer.tid == 2 && answer.qid == qid
+				&& answer.message == reply);
+			backend.onToolCallDelivered("3", answers[0]);
+			assert(persistence.loadQuestions().length == 0);
+		}
+	});
+}
+
+version (unittest) private enum recordedYieldNote = "\n\nNote added after a pre-yield check: ";
+
+@("restart backfills an unwritten batch slot from the atomic failure transition")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["gate failed"],
+		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(interruptBeforeSlot: true));
+}
+
+@("missing keep-context SwitchMode template preserves the original yielded report")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["switching"],
+		"main report" ~ recordedYieldNote ~ "switching"
+		~ recordedYieldNote ~ "Continuation prompt template not found: prompts/switch.md",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(missingSwitchTemplate: true));
+}
+
+@("blank keep-context SwitchMode preparation failure appends the fallback")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["switching"],
+		"main report" ~ recordedYieldNote ~ "switching" ~ recordedYieldNote ~ "Mode switch failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(blankSwitchFailure: true));
+}
+
+@("outputs gate preserves the original report and appends the gate turn")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
+		"main report" ~ recordedYieldNote ~ "wrote output.md");
+}
+
+@("worktree branch gate preserves the original report and appends the gate turn")
+unittest
+{
+	assertRecordedYield([YieldGate.worktreeBranch], ["restored branch"],
+		"main report" ~ recordedYieldNote ~ "restored branch");
+}
+
+@("deferred disk gate preserves the original report and appends the gate turn")
+unittest
+{
+	assertRecordedYield([YieldGate.diskCleanup], ["removed temporary files"],
+		"main report" ~ recordedYieldNote ~ "removed temporary files");
+}
+
+@("an empty gate turn leaves the original report intact")
+unittest { assertRecordedYield([YieldGate.outputs], [" \t"], "main report"); }
+
+@("successive yield gates append notes in turn order")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs, YieldGate.worktreeBranch],
+		["wrote output.md", "restored branch"],
+		"main report" ~ recordedYieldNote ~ "wrote output.md" ~ recordedYieldNote ~ "restored branch");
+}
+
+@("a restarted child appends its gate note to the persisted report")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
+		"main report" ~ recordedYieldNote ~ "wrote output.md", true);
+}
+
+@("a turn after an answer reminder replaces the report before any yield refusal")
+unittest { assertRecordedYield([], [], "second turn"); }
+
+@("a failing gate turn records an error outcome with the original report")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
+		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail", false, RecordedYieldEnd.failedTurn);
+}
+
+@("a crashed gate turn records an error outcome with the original report")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], [],
+		"main report" ~ recordedYieldNote ~ "Process exited unexpectedly", false, RecordedYieldEnd.crash);
+}
+
+@("a disk evaluation failure on the first yield appends an error to the report")
+unittest
+{
+	assertRecordedYield([], [],
+		"main report" ~ recordedYieldNote ~ "simulated disk scan failure", false, RecordedYieldEnd.diskError);
+}
+
+@("nonzero exit after a successful gate turn appends a process failure note")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
+		"main report" ~ recordedYieldNote ~ "wrote output.md"
+		~ recordedYieldNote ~ "Process exited unexpectedly", false, RecordedYieldEnd.crashAfterResult);
+}
+
+@("Codex exit 143 with an Alive goal appends a process failure note")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], [],
+		"main report" ~ recordedYieldNote ~ "Process exited unexpectedly",
+		false, RecordedYieldEnd.codexExit143);
+}
+
+@("explicit user stop keeps the saved gate outcome")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
+		"main report" ~ recordedYieldNote ~ "wrote output.md", false, RecordedYieldEnd.userStop);
+}
+
+
+@("a failed gate turn remains failed when its recorded outcome is restored")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
+		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(restartAfterResult: true));
+}
+
+@("a failed gate turn ends a queued Ask and a second Ask revives the child")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
+		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(queuedAsk: true));
+}
+
+@("terminal cleanup delivers a nested batch without closing the failed gate session")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
+		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(nestedBatch: true));
+}
+
+@("a nested batch arriving after the first mailbox check keeps the failed first-yield session open")
+unittest
+{
+	assertRecordedYield([], [], "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(failedFirstTurn: true, nestedBatch: true));
+}
+
+@("clean exit preserves an independently settled failure with on_yield")
+unittest
+{
+	assertRecordedYield([], [], "independently settled failure", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(settledWithOnYield: true));
+}
+
+@("a failed first turn settles before process exit")
+unittest
+{
+	assertRecordedYield([], [], "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(failedFirstTurn: true));
+}
+
+@("keep-context SwitchMode receives the saved report and yields the successor report")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["switching"], "new mode report",
+		false, RecordedYieldEnd.success, RecordedYieldProbe(modeSwitch: RecordedSwitch.successorReport));
+}
+
+@("rejection of a committed SwitchMode prompt records failure and summary atomically")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["switching"], "Successor prompt rejected",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(modeSwitch: RecordedSwitch.rejectedPrompt));
+}
+
+@("a restarted SwitchMode successor that exits before reporting records an empty summary")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["switching"], "",
+		false, RecordedYieldEnd.success, RecordedYieldProbe(modeSwitch: RecordedSwitch.restartBeforeSuccessorResult));
+}
+
+@("restarting after each successful gate result preserves both notes")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs, YieldGate.worktreeBranch], ["π output", "branch"],
+		"main report" ~ recordedYieldNote ~ "π output" ~ recordedYieldNote ~ "branch",
+		true, RecordedYieldEnd.success, RecordedYieldProbe(restartAfterResult: true));
+}
+
+@("the first yield is durable while disk evaluation is pending")
+unittest
+{
+	assertRecordedYield([], [], "main report",
+		false, RecordedYieldEnd.success, RecordedYieldProbe(observeFirstDiskYield: true));
+}
+
+@("restarting during the first disk check preserves the yielded report")
+unittest
+{
+	assertRecordedYield([], [], "main report" ~ recordedYieldNote ~ "continuing",
+		false, RecordedYieldEnd.success, RecordedYieldProbe(restartDuringDiskScan: true));
+}
+
+@("restarting before the first process exit preserves the yielded report")
+unittest
+{
+	assertRecordedYield([], [], "main report" ~ recordedYieldNote ~ "continuing",
+		false, RecordedYieldEnd.success, RecordedYieldProbe(restartBeforeExit: true));
+}
+
+@("a blank disk error adds the diagnostic subject to the yielded report")
+unittest
+{
+	assertRecordedYield([], [], "main report" ~ recordedYieldNote ~ "Disk usage evaluation failed",
+		false, RecordedYieldEnd.diskError, RecordedYieldProbe(diskError: "   "));
+}
+
+@("a nonzero exit with blank stderr adds the unexpected exit diagnostic")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], [],
+		"main report" ~ recordedYieldNote ~ "Process exited unexpectedly",
+		false, RecordedYieldEnd.crash, RecordedYieldProbe(stderr: " \t"));
+}
+
+@("a blank failed turn reports the same fallback to the batch and a presented Ask")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], [" \t"], "main report" ~ recordedYieldNote ~ "Agent turn failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(presentedAsk: true));
+}
+
 // Drive the production completion and exit handlers with a controllable session.
 version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunnerHost host,
-	bool failed = false, bool onYield = false)
+	bool failed = false, bool onYield = false, string text = "done")
 {
 	import ae.net.asockets : socketManager;
 	import ae.utils.statequeue : StateQueue;
@@ -4778,27 +5743,9 @@ version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunner
 					~ "  next:\n    model_class: large\n";
 			host.taskTypeCatalog = gitMetadataTaskCatalog(fixture, yaml);
 			auto agent = new YieldGateTestAgent;
-			host.agentForTask = (int tid) => cast(Agent) agent;
-			host.tryAgentForTask = host.agentForTask;
-			host.broadcastTask = (int tid, TranslatedEvent event) {};
-			host.publishTaskSnapshot = (int tid) {};
-			host.failPendingAskUserQuestionOnExit = (int tid) {};
-			host.failPendingPermissionPromptOnExit = (int tid) {};
-			host.abandonToolCalls = (int tid) {};
-			host.closeToolCalls = (int tid) {};
-			host.openToolCalls = (int tid) {};
-			host.cancelExitBackgroundWork = (int tid) {};
-			host.resetHistoryWatermarkAfterExit = (int tid) => false;
-			host.touchAndPersistLastActive = (int tid) {};
-			host.persistResultText = (int tid, string resultText) {};
-			host.emitTaskReload = (int tid) {};
-			host.ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
-			host.finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
-			host.stopJsonlWatch = (int tid) {};
-			host.shuttingDown = () => false;
-			host.ingestTranscriptRows = (int tid, const(string)[] rows) {};
-			host.startJsonlWatch = (int tid) {};
-			host.broadcastHistoryOperations = (int tid) {};
+			configureControllableSessionHost(host, agent);
+			if (host.persistResultText is null)
+				host.persistResultText = (int tid, string resultText) {};
 			host.pump = (int tid) => false;
 
 			assert(child.status == TaskStatus.active);
@@ -4810,7 +5757,7 @@ version (unittest) void finishFollowUpSession(TaskData* child, TaskSessionRunner
 			auto runner = new FollowUpExitRunner(fixture.root, host);
 			runner.spawnTaskSession(child.tid);
 			auto awaitingAnswer = host.hasPendingChildQuestion(child.tid);
-			agent.session.result(failed);
+			agent.session.result(failed, text);
 			if (failed || !awaitingAnswer)
 				assert(agent.session.stdinClosed);
 			if (awaitingAnswer && !failed)
@@ -4846,7 +5793,6 @@ unittest
 	finishFollowUpSession(&child, TaskSessionRunnerHost(
 		getTask: (int tid) => tid == 2 ? &child : null,
 		hasLiveBatchOwner: (int tid) => false,
-		hasBatchChild: (int tid) => false,
 		hasPendingChildQuestion: (int tid) => false,
 		recordChildTerminal: (int tid) {
 			assert(tid == 2);
@@ -4983,8 +5929,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	string[] publications;
 	auto lifecycle = TaskLifecycle(
 		getTask: runner.host_.getTask,
-		persistStatus: (int tid, string status) {
-			publications ~= "status:" ~ status;
+		persistStatus: (int tid, string status, string resultText) {
+			publications ~= status == "failed" ? "status:failed:" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
 			publications ~= "snapshot:" ~ cast(string) task.status
@@ -5088,9 +6034,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 
 	assert(task.status == TaskStatus.failed);
 	assert(task.error == failure && task.resultText == failure);
-	string[] expectedPublications = ["result:" ~ failure];
-	if (initialStatus != TaskStatus.failed)
-		expectedPublications ~= "status:failed";
+	string[] expectedPublications = [initialStatus == TaskStatus.failed
+		? "result:" ~ failure : "status:failed:" ~ failure];
 	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure;
 	assert(publications == expectedPublications);
 	assert(terminalOutcomes == [TaskStatus.failed]);
@@ -5266,8 +6211,8 @@ unittest
 		shuttingDown = () => false;
 		publishTaskSnapshot = (int tid) {};
 		broadcastTask = (int tid, TranslatedEvent event) {};
-		hasLiveBatchOwner = (int tid) => false;
-		hasBatchChild = (int tid) => true;
+		hasLiveBatchOwner = (int tid) => true;
+		persistYieldedOutcome = (int tid, string result) {};
 		checkOutputGate = (int tid) => YieldGateFinding(YieldGate.outputs, null);
 		checkWorktreeBranchGate = (int tid) => YieldGateFinding(YieldGate.worktreeBranch);
 		hasPendingChildQuestion = (int tid) => false;
@@ -5424,6 +6369,7 @@ version (unittest) private final class BusyUndoTestCodexAgent : CodexAgent
 	}
 }
 
+@("busy undo exit preserves history and a rejected Codex revert preserves a settled failure")
 unittest
 {
 	import std.conv : to;
@@ -5431,7 +6377,9 @@ unittest
 	import std.process : thisProcessID;
 
 	import ae.utils.statequeue : StateQueue;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark;
+	import cydo.workflow.tasks.mutations : rejectBusyCodexRevertForTest;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	auto root = buildPath(tempDir(), "cydo-undo-stop-exit-" ~ thisProcessID.to!string);
@@ -5442,7 +6390,7 @@ unittest
 	auto catalog = gitMetadataTaskCatalog(fixture,
 		"task_types:\n  runner:\n    model_class: large\n");
 
-	void exercise(Agent agent)
+	void exercise(Agent agent, bool settledFailure = false)
 	{
 		TaskData[int] tasks;
 		tasks[1] = TaskData(1, "local", "");
@@ -5453,16 +6401,32 @@ unittest
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", workspace, driver: agent.driver);
 		scope (exit) runner.cleanupTaskLaunch(task);
+		string persistedStatus, persistedResult;
+		auto lifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in tasks,
+			persistStatus: (int tid, string status, string result) {
+				persistedStatus = status;
+				persistedResult = result;
+			},
+		);
 		int watermarkOnlyResets;
 		int fullHistoryResets;
 		int reloads;
+		int[] exitCodes;
 		with (runner.host_)
 		{
 			agentForTask = (int tid) => agent;
+			applyTaskTransition = &lifecycle.applyTransition;
+			persistResultText = (int tid, string result) { persistedResult = result; };
 			tryAgentForTask = agentForTask;
 			shuttingDown = () => false;
 			publishTaskSnapshot = (int tid) {};
-			broadcastTask = (int tid, TranslatedEvent event) {};
+			broadcastTask = (int tid, TranslatedEvent event) {
+				import std.json : parseJSON;
+				auto fields = parseJSON(event.translated);
+				if (fields["type"].str == ProcessExitEvent.init.type)
+					exitCodes ~= cast(int) fields["code"].integer;
+			};
 			hasPendingChildQuestion = (int tid) => false;
 			pump = (int tid) => false;
 			touchAndPersistLastActive = (int tid) {};
@@ -5494,6 +6458,14 @@ unittest
 		assert(session !is null && session.alive);
 		auto generation = task.history.generation;
 		task.undoStopInProgress = true;
+		enum failure = "independently settled child failure";
+		if (settledFailure)
+		{
+			task.resultText = failure;
+			lifecycle.applyTransition(1, [TaskStatus.alive], TaskStatus.failed,
+				TaskNotificationChange.preserve);
+			assert(!task.lastTurnFailed);
+		}
 
 		bool stopped;
 		task.processQueue.setGoal(ProcessState.Dead)
@@ -5508,9 +6480,13 @@ unittest
 		}
 		else
 		{
-			runner.stopTask(1);
-			drainNextTicks();
-			assert(!stopped, "the stop must wait for confirmed exit");
+			// An explicit stop makes the Codex app-server report exit 143.
+			if (!settledFailure)
+			{
+				runner.stopTask(1);
+				drainNextTicks();
+				assert(!stopped, "the stop must wait for confirmed exit");
+			}
 			(cast(BusyUndoTestCodexAgent) agent).confirmedExit(0);
 		}
 		drainNextTicksAndDueTimers();
@@ -5525,11 +6501,20 @@ unittest
 		{
 			assert(watermarkOnlyResets == 0 && task.history.generation == generation,
 				"Codex busy undo must preserve history until the revert settles");
+			if (settledFailure)
+			{
+				assert(exitCodes == [0] && !task.lastTurnFailed);
+				assert(task.status == TaskStatus.failed && task.applyCodexUndoStopStatus !is null);
+				rejectBusyCodexRevertForTest(task);
+				assert(task.status == TaskStatus.failed && task.resultText == failure);
+				assert(persistedStatus == "failed" && persistedResult == failure);
+			}
 		}
 	}
 
 	exercise(new DeferredExitTestAgent);
 	exercise(new BusyUndoTestCodexAgent);
+	exercise(new BusyUndoTestCodexAgent, true);
 }
 
 unittest
@@ -5653,7 +6638,7 @@ unittest
 				bool failsDuringFinalization = site == Site.finalizeAfterDead;
 				if (failsDuringFinalization)
 					agent.createFailure = "session creation failed";
-				int terminalCalls, activateCalls, publishCalls, persistCalls;
+				int terminalCalls, activateCalls, publishCalls, failedTransitions;
 				with (runner.host_)
 				{
 					agentForTask = (int tid) => agent;
@@ -5670,15 +6655,15 @@ unittest
 							throw failure;
 					};
 					persistResultText = (int tid, string result) {
-						persistCalls++;
-						if (failsDuringFinalization)
-						{
-							assert(result == agent.createFailure);
-							throw failure;
-						}
+						assert(false, "Unexpected separate result write");
 					};
 					transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
-						TaskNotificationChange notification) { task.status = to; };
+						TaskNotificationChange notification) {
+						assert(failsDuringFinalization && to == TaskStatus.failed);
+						assert(task.resultText == agent.createFailure);
+						failedTransitions++;
+						throw failure;
+					};
 					appendTaskDiagnostic = (int tid, string subject, string body) => "";
 					broadcastAppendedTaskEvent = (int tid, string event) {};
 					recordChildTerminal = (int tid) {
@@ -5709,7 +6694,7 @@ unittest
 				assert(collectException(drainNextTicks()) is failure);
 				assert(activateCalls == (site == Site.activate ? 1 : 0));
 				assert(publishCalls == (site == Site.publish || site == Site.publishAfterDead ? 1 : 0));
-				assert(persistCalls == (failsDuringFinalization ? 1 : 0));
+				assert(failedTransitions == (failsDuringFinalization ? 1 : 0));
 				assert(task.status == initialStatus && terminalCalls == 0);
 				if (failsDuringFinalization)
 					assert(agent.sessions.length == 0 && runner.sessionForTask(1) is null);

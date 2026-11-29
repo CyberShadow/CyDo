@@ -36,7 +36,7 @@ bool isLegalTaskStatusTransition(TaskStatus from, TaskStatus to)
 struct TaskLifecycle
 {
 	TaskData* delegate(int tid) getTask;
-	void delegate(int tid, string status) persistStatus;
+	void delegate(int tid, string status, string resultText) persistStatus;
 	void delegate(int tid, bool needsAttention) persistNeedsAttention;
 	void delegate(int tid) publishSnapshot;
 	void delegate(int tid) onTaskTerminal;
@@ -87,7 +87,7 @@ struct TaskLifecycle
 			break;
 		}
 
-		persistStatus(tid, cast(string) to);
+		persistStatus(tid, cast(string) to, td.resultText);
 		if (to == TaskStatus.completed || to == TaskStatus.failed)
 			if (onTaskTerminal !is null)
 				onTaskTerminal(tid);
@@ -129,7 +129,7 @@ unittest
 	string[] events;
 	auto lifecycle = TaskLifecycle(
 		getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-		persistStatus: (int tid, string status) {
+		persistStatus: (int tid, string status, string resultText) {
 			assert(cast(string) tasks[tid].status == status);
 			events ~= "status:" ~ status;
 		},
