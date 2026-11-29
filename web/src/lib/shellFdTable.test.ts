@@ -8,6 +8,7 @@ import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
   commandOutput,
+  resolveOutputPath,
   shellArgumentWords,
   shellFdTable,
   shellDescriptors,
@@ -88,6 +89,19 @@ async function expectBindings(
   ).toEqual(expected);
 }
 
+describe("resolveOutputPath", () => {
+  it.each([
+    ["", "a/../../dev/stdout", "unsupported-device"],
+    ["", "/dev/stdout", "descriptor"],
+    ["/dev", "null", "discard"],
+    ["/dev", "../tmp/x", "file"],
+    ["dev", "null", "unsupported-device"],
+    ["sub", "dev/null", "file"],
+  ])("resolves cwd %j and operand %j as %s", (cwd, path, kind) => {
+    expect(resolveOutputPath(path, "overwrite", cwd).kind).toBe(kind);
+  });
+});
+
 describe("shell fd table", () => {
   it("starts with inherited stdin and tool output for stdout and stderr", async () => {
     await expectBindings("cat", []);
@@ -119,6 +133,13 @@ describe("shell fd table", () => {
       ],
     ],
     ["cat 1>out.md", [[1, file("out.md")]]],
+    ["cat > dev/null", [[1, { kind: "unknown" }]]],
+    ["cat > ../../dev/stdout", [[1, { kind: "unknown" }]]],
+    ["cat > proc/self/fd/1", [[1, { kind: "unknown" }]]],
+    ["cat > sub/f.md", [[1, file("sub/f.md")]]],
+    ["cat > ../f.md", [[1, file("../f.md")]]],
+    ["cat > out/", [[1, { kind: "unknown" }]]],
+    ["cat > out/.", [[1, { kind: "unknown" }]]],
     ["cat >$OUT", [[1, { kind: "unknown" }]]],
     ["cat >first.md >later.py", [[1, file("later.py")]]],
     ["cat >first.py >&2", []],
@@ -244,6 +265,7 @@ describe("shell fd table", () => {
 
   it.each([
     ["cat >/dev/null", [[1, discard]]],
+    ["cat >//dev//null", [[1, discard]]],
     ["cat 1>/dev/null", [[1, discard]]],
     ["cat >|/dev/null", [[1, discard]]],
     [
@@ -371,7 +393,10 @@ describe("command output context", () => {
     ["cat >a >b", 0, unknown],
     ["exec >f; cat", 1, unknown],
     ["cat >/dev/stdout", 0, inherited.stdout],
+    ["cat >//dev/stdout", 0, inherited.stdout],
+    ["cat >/./dev/stdout", 0, inherited.stdout],
     ["cat 2>e >/dev/stderr", 0, file("e")],
+    ["cat 2>e >/dev/../dev/stderr", 0, file("e")],
     ["cat 1>&2", 0, inherited.stderr],
     ["cat 1</dev/stderr <<EOF\nx\nEOF", 0, inherited.stderr],
     ["cat 1</dev/stdout", 0, inherited.stdout],
@@ -409,3 +434,32 @@ it("preserves the input pipe through /dev/stdout while MULTIOS obscures stdout",
   expect(consumer.table.get(0)).toBe(producer.table.get(1));
   expect(consumer.output.stdout).toEqual({ kind: "unknown" });
 });
+
+it.each([
+  [
+    "cat 1>out.md 2>/dev/fd/1",
+    [
+      [1, file("out.md")],
+      [2, file("out.md")],
+    ],
+  ],
+  [
+    "cat 2>/dev/null 1>/dev/fd/2",
+    [
+      [1, discard],
+      [2, discard],
+    ],
+  ],
+] as const)(
+  "binds redirect aliases to the current descriptor in %s",
+  async (source, bindings) => {
+    await expectBindings(source, bindings);
+  },
+);
+
+it.each(["/dev/tty", "/proc/self/fd/1", "//proc/self/fd/1"])(
+  "gives a redirect to %s an unknown binding",
+  async (target) => {
+    await expectBindings(`cat >${target}`, [[1, { kind: "unknown" }]]);
+  },
+);

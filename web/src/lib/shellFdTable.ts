@@ -3,6 +3,7 @@ import {
   type OutputBinding,
   type ProcessOutput,
 } from "./contentFlow";
+import { resolvePosixPath } from "./localFileLinks";
 import {
   assertValidParsedShellDocument,
   foldParsedShellUnit,
@@ -79,13 +80,49 @@ function describeRedirect(redirect: ParsedShellRedirect) {
   return { descriptor, fd, path, duplicates, duplicateFd, combined };
 }
 
-export function fileSink(
+export function resolveOutputPath(
   path: string,
   mode: "overwrite" | "append",
-): OutputBinding {
-  return path === "/dev/null"
-    ? { kind: "discard" }
-    : { kind: "file", path, mode };
+  cwd: string,
+):
+  | OutputBinding
+  | { kind: "descriptor"; fd: 1 | 2 }
+  | { kind: "unsupported-device" }
+  | { kind: "unsupported-directory" } {
+  if (/(?:\/|(?:^|\/)\.{1,2})$/.test(path)) {
+    return { kind: "unsupported-directory" };
+  }
+  const normalized = resolvePosixPath("/" + cwd, path);
+  const absolute = path.startsWith("/") || cwd.startsWith("/");
+  let device: OutputBinding | { kind: "descriptor"; fd: 1 | 2 };
+  switch (normalized) {
+    case "/dev/null":
+      device = { kind: "discard" };
+      break;
+    case "/dev/stdout":
+    case "/dev/fd/1":
+      device = { kind: "descriptor", fd: 1 };
+      break;
+    case "/dev/stderr":
+    case "/dev/fd/2":
+      device = { kind: "descriptor", fd: 2 };
+      break;
+    default:
+      return normalized.startsWith("/dev/") || normalized.startsWith("/proc/")
+        ? { kind: "unsupported-device" }
+        : { kind: "file", path, mode };
+  }
+  return absolute ? device : { kind: "unsupported-device" };
+}
+
+export function bindOutputPath(
+  target: Exclude<
+    ReturnType<typeof resolveOutputPath>,
+    { kind: "unsupported-device" | "unsupported-directory" }
+  >,
+  table: ReadonlyMap<number, ShellFdBinding>,
+): ShellFdBinding {
+  return target.kind === "descriptor" ? table.get(target.fd)! : target;
 }
 
 export function shellFdTable(
@@ -104,7 +141,7 @@ export function commandOutput(
   return shellDescriptors(document, inherited).forCommand(commandId).output;
 }
 
-function outputBinding(fd: ShellFdBinding): OutputBinding {
+export function outputBinding(fd: ShellFdBinding): OutputBinding {
   switch (fd.kind) {
     case "pipe":
     case "source":
@@ -215,19 +252,21 @@ function replayRedirects(
       table.set(fd, table.get(duplicateFd) ?? unknown);
       continue;
     }
-    const binding =
+    const target =
       typeof path === "string" && (!duplicates || both)
-        ? path === "/dev/stdout"
-          ? table.get(1)!
-          : path === "/dev/stderr"
-            ? table.get(2)!
-            : redirect.operator === "<"
-              ? unknown
-              : fileSink(
-                  path,
-                  redirect.operator.endsWith(">>") ? "append" : "overwrite",
-                )
-        : unknown;
+        ? resolveOutputPath(
+            path,
+            redirect.operator.endsWith(">>") ? "append" : "overwrite",
+            "", // Flow does not track cwd.
+          )
+        : null;
+    const binding =
+      target === null ||
+      target.kind === "unsupported-device" ||
+      target.kind === "unsupported-directory" ||
+      (redirect.operator === "<" && target.kind !== "descriptor")
+        ? unknown
+        : bindOutputPath(target, table);
     if (both) {
       table.set(1, binding);
       table.set(2, binding);

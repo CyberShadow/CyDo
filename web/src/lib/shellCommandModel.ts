@@ -1,7 +1,7 @@
 import {
   basename,
   resolveInterpreter,
-  stdinPassThrough,
+  parseCatOrTeeStage,
   supportsInterpreterFlag,
   usesInterpreterStdin,
   type ParsedShellInterpreter,
@@ -17,7 +17,12 @@ import {
   type ParsedShellOperator,
   type ParsedShellUnit,
 } from "./shellParser";
-import { shellDescriptors, fileSink, shellArgumentWords } from "./shellFdTable";
+import {
+  bindOutputPath,
+  outputBinding,
+  shellDescriptors,
+  shellArgumentWords,
+} from "./shellFdTable";
 
 type ParsedShellPayloadQuoteKind = "single" | "double" | "projected";
 
@@ -254,20 +259,32 @@ export function stdinConsumerSinks(
       [...owner.arguments, ...(heredoc?.header.arguments ?? [])],
       redirects,
     );
-    const routing = stdinPassThrough(basename(owner.name.value), args);
-    if (routing === null) break;
-    if (routing.kind === "fan-out") {
-      for (const path of routing.paths)
-        sinks.push(path === null ? unknownSink : fileSink(path, routing.mode));
+    const stage = parseCatOrTeeStage(
+      basename(owner.name.value),
+      args.map((word) => (word.kind === "literal" ? word.value : null)),
+      "",
+    );
+    if (
+      !stage?.ok ||
+      stage.value.op.kind !== "identity" ||
+      stage.value.operands.some((operand) => operand !== null)
+    ) {
+      break;
+    }
+    const next =
+      consumerId === undefined ? undefined : descriptorsFor(consumerId);
+    const outgoing = table.get(1)!;
+    const followsPipe = next !== undefined && next.table.get(0) === outgoing;
+    for (const target of stage.value.writes ?? []) {
+      const binding = bindOutputPath(target, table);
+      if (followsPipe && binding === outgoing) continue;
+      sinks.push(outputBinding(binding));
     }
 
-    if (consumerId !== undefined) {
-      const next = descriptorsFor(consumerId);
-      if (next.table.get(0) === table.get(1)) {
-        commandId = consumerId;
-        descriptors = next;
-        continue;
-      }
+    if (followsPipe) {
+      commandId = consumerId!;
+      descriptors = next;
+      continue;
     }
     sinks.push(output.stdout);
     return sinks;

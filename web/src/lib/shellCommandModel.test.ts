@@ -414,3 +414,54 @@ it.each([false, true])(
     expect(sinks).toEqual([pythonStdin]);
   },
 );
+
+it.each(["/dev/stdout", "/dev/fd/1"])(
+  "routes tee heredoc copies through %s to the redirected stdout file",
+  async (alias) => {
+    const document = await loadDocument(
+      `tee ${alias} >out.md 2>/dev/null <<EOF\nx\nEOF`,
+    );
+    const file = { kind: "file", path: "out.md", mode: "overwrite" };
+    expect(
+      analyzeShellDocument(document, toolOutput).sources[0]?.sinks,
+    ).toEqual([file, file]);
+  },
+);
+
+it.each(["/dev/stderr", "/dev/fd/2"])(
+  "routes tee heredoc copies through %s to the redirected stderr file",
+  async (alias) => {
+    const document = await loadDocument(
+      `tee ${alias} >/dev/null 2>err.md <<EOF\nx\nEOF`,
+    );
+    expect(
+      analyzeShellDocument(document, toolOutput).sources[0]?.sinks,
+    ).toEqual([
+      { kind: "file", path: "err.md", mode: "overwrite" },
+      { kind: "discard" },
+    ]);
+  },
+);
+
+it("routes a tee heredoc through the stdout alias into a downstream program", async () => {
+  const document = await loadDocument("tee /dev/fd/1 <<EOF | python3\nx\nEOF");
+  expect(analyzeShellDocument(document, toolOutput).sources[0]?.sinks).toEqual([
+    pythonStdin,
+  ]);
+});
+
+it("gives a tee heredoc with an unsupported device an unknown sink", async () => {
+  const document = await loadDocument("tee /dev/tty <<EOF\nx\nEOF");
+  expect(analyzeShellDocument(document, toolOutput).sources[0]?.sinks).toEqual([
+    unknown,
+  ]);
+});
+
+it("routes a heredoc piped through tee with a relative device to an unknown sink", async () => {
+  const document = await loadDocument(
+    "cat <<EOF | tee dev/stdout | cat\nx\nEOF",
+  );
+  expect(analyzeShellDocument(document, toolOutput).sources[0]?.sinks).toEqual([
+    unknown,
+  ]);
+});

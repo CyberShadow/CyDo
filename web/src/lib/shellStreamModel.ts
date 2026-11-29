@@ -1,6 +1,10 @@
 import type { OutputSegment, ReadRange, RowsSegment } from "./shellOutput";
 import type { ParsedShellCommand, ParsedShellRedirect } from "./shellParser";
-import { redirectEffect, type shellArgumentWords } from "./shellFdTable";
+import {
+  redirectEffect,
+  resolveOutputPath,
+  type shellArgumentWords,
+} from "./shellFdTable";
 
 export type RejectCode =
   | "empty"
@@ -95,13 +99,18 @@ export type StageOp =
   | { kind: "search"; lineNumbers: boolean; context: boolean }
   | { kind: "opaque"; commandName: string };
 
-type ParsedStage =
-  | { kind: "source"; stream: ShellStream }
-  | {
-      kind: "filter";
-      operands: string[];
-      op: StageOp;
-    };
+type FilterStage = {
+  kind: "filter";
+  // A null operand reads stdin. An empty list reads stdin implicitly.
+  operands: (string | null)[];
+  op: StageOp;
+  writes?: Exclude<
+    ReturnType<typeof resolveOutputPath>,
+    { kind: "unsupported-device" | "unsupported-directory" }
+  >[];
+};
+
+type ParsedStage = { kind: "source"; stream: ShellStream } | FilterStage;
 
 export type ParseResult<T> =
   | { ok: true; value: T }
@@ -117,37 +126,103 @@ function parsePositiveDecimal(text: string): number | undefined {
   return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
-function parseCatArgs(
-  cmd: SimpleCommand,
-  requireFile: boolean,
-): ParseResult<{ operands: string[]; numberLines: boolean }> {
-  const operands: string[] = [];
-  let options = true;
-  let numberLines = false;
-  for (const { text, kind } of cmd.args) {
-    if (options && text === "--") {
-      options = false;
-      continue;
-    }
-    if (options && kind === "flag") {
-      if (text === "-n" || text === "--number") {
-        numberLines = true;
-        continue;
+export function parseCatOrTeeStage(
+  executable: string,
+  args: (string | null)[],
+  cwd: string,
+): ParseResult<FilterStage> | null {
+  switch (executable) {
+    case "cat": {
+      const operands: (string | null)[] = [];
+      let options = true;
+      let numberLines = false;
+      for (const arg of args) {
+        if (arg === null) return reject("variable_path", "dynamic cat operand");
+        if (arg === "-") {
+          operands.push(null);
+        } else if (options && arg === "--") {
+          options = false;
+        } else if (options && arg.startsWith("-")) {
+          if (arg !== "-n" && arg !== "--number")
+            return reject(
+              "unsupported_option",
+              `unsupported cat option ${arg}`,
+            );
+          numberLines = true;
+        } else if (arg.length === 0) {
+          return reject("missing_path", 'invalid cat file operand ""');
+        } else {
+          operands.push(arg);
+        }
       }
-      return reject("unsupported_option", `unsupported cat option ${text}`);
+      return {
+        ok: true,
+        value: {
+          kind: "filter",
+          operands,
+          op: numberLines
+            ? {
+                kind: "number-lines",
+                options: {},
+                lastRowMayBeUnterminated: true,
+              }
+            : { kind: "identity" },
+        },
+      };
     }
-    if (!isFileOperand(text)) {
-      return reject(
-        "missing_path",
-        `invalid cat file operand ${JSON.stringify(text)}`,
-      );
+    case "tee": {
+      let mode: "overwrite" | "append" = "overwrite";
+      let options = true;
+      const paths: (string | null)[] = [];
+      for (const arg of args) {
+        if (options && arg === "--") {
+          options = false;
+        } else if (options && (arg === "-a" || arg === "--append")) {
+          mode = "append";
+        } else if (
+          options &&
+          arg !== null &&
+          arg.startsWith("-") &&
+          arg !== "-"
+        ) {
+          return reject("unsupported_option", `unsupported tee option ${arg}`);
+        } else {
+          paths.push(arg);
+        }
+      }
+      const writes: NonNullable<FilterStage["writes"]> = [];
+      for (const path of paths) {
+        const target =
+          path === null
+            ? ({ kind: "unknown" } as const)
+            : resolveOutputPath(path, mode, cwd);
+        if (target.kind === "unsupported-directory") {
+          return reject(
+            "unsupported_command",
+            "unsupported tee directory operand",
+          );
+        }
+        if (target.kind === "unsupported-device") {
+          return reject(
+            "unsupported_command",
+            "unsupported tee device operand",
+          );
+        }
+        writes.push(target);
+      }
+      return {
+        ok: true,
+        value: {
+          kind: "filter",
+          operands: [],
+          op: { kind: "identity" },
+          writes,
+        },
+      };
     }
-    operands.push(text);
+    default:
+      return null;
   }
-  if (requireFile && operands.length === 0) {
-    return reject("missing_path", "expected one file path");
-  }
-  return { ok: true, value: { operands, numberLines } };
 }
 
 function parseLineCountArgs(
@@ -527,6 +602,7 @@ export function parseStage(
   cmd: SimpleCommand,
   position: "first" | "later",
   gitSource: (command: SimpleCommand) => ParseResult<ShellStream>,
+  cwd: string,
 ): ParseResult<ParsedStage> {
   const name = cmd.name;
   if (!name) return reject("empty", "empty command");
@@ -535,32 +611,42 @@ export function parseStage(
   const redirectRejection = rejectRedirectEffect(cmd);
   if (redirectRejection) return redirectRejection;
 
-  function filter(op: StageOp, operands: string[]): ParseResult<ParsedStage> {
-    if (first && operands.length === 0) {
+  function validateFilter(stage: FilterStage): ParseResult<ParsedStage> {
+    if (first && stage.writes !== undefined) {
+      return reject(
+        "unsafe_shell_syntax",
+        "pipeline has no recognized file-reading, search, or diff stage",
+      );
+    }
+    if (stage.writes?.some((target) => target.kind === "descriptor")) {
+      return reject("unsafe_shell_syntax", "tee device operand aliases output");
+    }
+    if (first && stage.operands.includes(null)) {
+      return reject("missing_path", 'invalid cat file operand "-"');
+    }
+    if (first && stage.operands.length === 0) {
       return reject("missing_path", "expected one file path");
     }
-    if (!first && operands.length !== 0) {
+    if (!first && stage.operands.some((operand) => operand !== null)) {
       return reject("unsafe_shell_syntax", "pipeline has multiple read stages");
     }
-    return { ok: true, value: { kind: "filter", operands, op } };
+    return { ok: true, value: stage };
+  }
+
+  function filter(op: StageOp, operands: string[]): ParseResult<ParsedStage> {
+    return validateFilter({ kind: "filter", operands, op });
+  }
+
+  const streamFilter = parseCatOrTeeStage(
+    name,
+    cmd.args.map(({ text }) => text),
+    cwd,
+  );
+  if (streamFilter !== null) {
+    return streamFilter.ok ? validateFilter(streamFilter.value) : streamFilter;
   }
 
   switch (name) {
-    case "cat": {
-      const parsed = parseCatArgs(cmd, first);
-      if (!parsed.ok) return parsed;
-      const { operands, numberLines } = parsed.value;
-      return filter(
-        numberLines
-          ? {
-              kind: "number-lines",
-              options: {},
-              lastRowMayBeUnterminated: true,
-            }
-          : { kind: "identity" },
-        operands,
-      );
-    }
     case "head": {
       const parsed = parseHeadArgs(cmd, first);
       if (!parsed.ok) return parsed;
@@ -636,8 +722,6 @@ export function parseStage(
   }
 
   if (
-    // The output planner historically treats tee as opaque for rows.
-    name === "tee" ||
     OPAQUE_TRANSFORM_COMMANDS.has(name) ||
     (name === "awk" &&
       cmd.args.every((a) => a.kind === "flag" || a.text.startsWith("{")))
@@ -872,49 +956,4 @@ export function usesInterpreterStdin(
     word.kind === "literal" &&
     word.value === "-u"
   );
-}
-
-type StdinPassThrough =
-  | { kind: "identity" }
-  | { kind: "fan-out"; mode: "overwrite" | "append"; paths: (string | null)[] };
-
-export function stdinPassThrough(
-  executable: string,
-  args: ArgumentWords,
-): StdinPassThrough | null {
-  switch (executable) {
-    case "cat":
-      // Stdin flow accepts explicit stdin operands; the file planner does not.
-      return args.every((word) => word.kind === "literal" && word.value === "-")
-        ? { kind: "identity" }
-        : null;
-    case "tee": {
-      let mode: "overwrite" | "append" = "overwrite";
-      let options = true;
-      const paths: (string | null)[] = [];
-      for (const word of args) {
-        if (word.kind !== "literal") {
-          paths.push(null);
-        } else if (options && word.value === "--") {
-          options = false;
-        } else if (
-          options &&
-          (word.value === "-a" || word.value === "--append")
-        ) {
-          mode = "append";
-        } else if (
-          options &&
-          word.value.startsWith("-") &&
-          word.value !== "-"
-        ) {
-          return null;
-        } else {
-          paths.push(word.value);
-        }
-      }
-      return { kind: "fan-out", mode, paths };
-    }
-    default:
-      return null;
-  }
 }

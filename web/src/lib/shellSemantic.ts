@@ -444,7 +444,7 @@ function buildPipelineStream(
     }
     return applyStage(stream, op, inputRowBound);
   }
-  const first = parseStage(stages[0]!, "first", gitSource);
+  const first = parseStage(stages[0]!, "first", gitSource, cdPath);
   if (!first.ok) return first;
   const source = first.value;
   let stream: ShellStream;
@@ -476,7 +476,7 @@ function buildPipelineStream(
     stream = opened.value;
   }
   for (let index = 1; index < stages.length; index++) {
-    const parsed = parseStage(stages[index]!, "later", gitSource);
+    const parsed = parseStage(stages[index]!, "later", gitSource, cdPath);
     if (!parsed.ok) return parsed;
     if (parsed.value.kind !== "filter")
       throw new Error("Expected a pipeline filter");

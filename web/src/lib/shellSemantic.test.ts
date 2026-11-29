@@ -578,6 +578,94 @@ describe("pipe reads (should reject)", () => {
 
 describe("stream composition", () => {
   it.each([
+    "cat f.md | tee copy.md",
+    "cat f.md | tee -a copy.md",
+    "cat f.md | tee -- copy.md",
+    "cat f.md | tee ../out.log",
+    "cat f.md | cat -",
+    "cat f.md | cat - -",
+  ])("%s preserves the source file rows", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: { kind: "output", command, output: [fileRows("f.md")] },
+    });
+  });
+
+  it.each([
+    ["cd /dev && cat /tmp/f.md | tee null | cat", "/tmp/f.md"],
+    ["cd sub && cat f.md | tee out.log | cat", "sub/f.md"],
+  ])("%s preserves the source file rows", async (command, path) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: true,
+      value: { kind: "output", output: [fileRows(path)] },
+    });
+  });
+
+  it.each(["/dev/stdout/", "copy.md/", ".", ".."])(
+    "rejects the tee directory operand %s",
+    async (target) => {
+      await expect(
+        parseShellSemantic(`cat f.md | tee ${target} | cat`),
+      ).resolves.toEqual(
+        unsupportedScript("unsupported tee directory operand"),
+      );
+    },
+  );
+
+  it.each([
+    [
+      "cat f.md | tee /tmp/../dev/stdout | cat",
+      "tee device operand aliases output",
+    ],
+    [
+      "cd /dev && cat /tmp/f.md | tee stdout | cat",
+      "tee device operand aliases output",
+    ],
+    [
+      "cd /dev && cat /tmp/f.md | tee ./stdout | cat",
+      "tee device operand aliases output",
+    ],
+    [
+      "cd /dev && cat /tmp/f.md | tee ../dev/stdout | cat",
+      "tee device operand aliases output",
+    ],
+    [
+      "cd / && cat /tmp/f.md | tee dev/stdout | cat",
+      "tee device operand aliases output",
+    ],
+    [
+      "cd /proc/self && cat /tmp/f.md | tee fd/1 | cat",
+      "unsupported tee device operand",
+    ],
+    [
+      "cd ../.. && cat /tmp/f.md | tee dev/stdout | cat",
+      "unsupported tee device operand",
+    ],
+    ["cat f.md | tee dev/stdout | cat", "unsupported tee device operand"],
+    [
+      "cat f.md | tee ../../../../../../dev/stdout | cat",
+      "unsupported tee device operand",
+    ],
+    ["cat f.md | tee dev/null | cat", "unsupported tee device operand"],
+  ])("rejects %s", async (command, reason) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+      reason,
+    });
+  });
+
+  it.each([
+    "cat f.md | tee -x copy.md",
+    "git diff | tee -x d.patch",
+    "cat -",
+    "cat - f.md",
+  ])("rejects %s", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+    });
+  });
+
+  it.each([
     ["tail -n +1 f.d | sed -n 1,5p", { type: "lines", start: 1, end: 5 }],
     ["sed -n 2,6p f.d | tail -n +1", { type: "lines", start: 2, end: 6 }],
   ] as const)("preserves the sed range for %s", async (command, range) => {
@@ -744,6 +832,7 @@ describe("stream composition", () => {
   it.each([
     "git diff | nl | sed -n 1,5p",
     "git diff | sed -n 1,5p | nl",
+    "git diff | tee d.patch",
     "git diff | cat",
   ])("%s preserves the diff semantic", async (command) => {
     await expect(parseShellSemantic(command)).resolves.toEqual({
@@ -4915,6 +5004,49 @@ it.each(["tee f.md", "cat > f.md"])(
       ok: false,
       code: "unsupported_command",
       reason: "unsupported heredoc command",
+    });
+  },
+);
+
+it.each([
+  "/dev/stdout",
+  "/dev/stderr",
+  "/dev/fd/1",
+  "/dev/fd/2",
+  "//dev/stdout",
+  "/./dev/stdout",
+  "/dev/../dev/stderr",
+])(
+  "rejects a file read through tee with the output alias %s",
+  async (alias) => {
+    await expect(
+      parseShellSemantic(`cat f.md | tee ${alias} | cat`),
+    ).resolves.toMatchObject({ ok: false });
+  },
+);
+
+it.each(["/dev/tty", "/proc/self/fd/1", "//proc/self/fd/1"])(
+  "rejects a file read through tee with the unsupported device %s",
+  async (device) => {
+    await expect(
+      parseShellSemantic(`cat f.md | tee ${device} | cat`),
+    ).resolves.toMatchObject({ ok: false });
+  },
+);
+
+it("rejects a pipeline that mixes piped stdin and a file operand", async () => {
+  await expect(
+    parseShellSemantic("cat f.md | cat - g.md"),
+  ).resolves.toMatchObject({ ok: false });
+});
+
+it.each(["/dev/null", "//dev//null"])(
+  "preserves file rows when tee discards its copy to %s",
+  async (target) => {
+    const command = `cat f.md | tee ${target}`;
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: { kind: "output", command, output: [fileRows("f.md")] },
     });
   },
 );
