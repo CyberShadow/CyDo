@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
+import { expect } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
-import {
-  all,
-  one,
-  renderSidebar,
-  renderTaskPane,
-} from "../../web/src/headless/render";
+import { follow, taskView } from "../../web/src/headless/render";
+import { assistantText, activeStatusBand } from "../lib/rendered-fixtures";
 import { harnessTest } from "../lib/harness";
 import {
   fillComposer,
   sendFromComposer,
   stopTask,
-  waitForPaneElement,
 } from "../lib/session-lifecycle";
 
 async function resumeIdleTask(
@@ -19,18 +15,13 @@ async function resumeIdleTask(
   tid: number,
   checkProcessingBanner = false,
 ) {
-  await waitForPaneElement(client, tid, ".btn-banner-resume", true);
+  const view = taskView(client, tid);
+  await expect(view.locator(".btn-banner-resume")).toBeEnabled();
   client.resumeTask(tid);
-  await waitForPaneElement(client, tid, ".btn-banner-stop");
+  await expect(view.locator(".btn-banner-stop")).toBeVisible();
   if (checkProcessingBanner)
-    await client.waitFor(
-      "rendered status band to show idle",
-      () => one(renderTaskPane(client, tid), ".status-band")?.getAttribute("data-status") === "idle",
-    );
-  await client.waitFor(
-    "rendered .btn-stop to disappear",
-    () => !one(renderTaskPane(client, tid), ".btn-stop"),
-  );
+    await expect(activeStatusBand(view)).toHaveAttribute("data-status", "idle");
+  await expect(view.locator(".btn-stop")).toHaveCount(0);
 }
 
 harnessTest(
@@ -41,27 +32,26 @@ harnessTest(
       agentType,
       'Please reply with "nodups"',
     );
-    await client.waitForAssistantText(tid, "nodups");
+    await expect(
+      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+        hasText: "nodups",
+      }),
+    ).toBeVisible();
     await stopTask(client, tid);
 
-    const userSelector = ".message.user-message";
-    const countUserRows = () =>
-      client.waitFor("rendered user message nodups", () => {
-        const pane = renderTaskPane(client, tid);
-        return (
-          one(pane, userSelector, "nodups") && all(pane, userSelector).length
-        );
-      });
+    const view = taskView(client, tid);
+    const countUserRows = async () => {
+      const rows = view.locator(".message.user-message");
+      await expect(rows.filter({ hasText: "nodups" })).toBeVisible();
+      return rows.count();
+    };
     const before = await countUserRows();
 
     client.disconnect();
     await client.reconnect();
-    const label = await client.waitFor("rendered sidebar label nodups", () =>
-      one(renderSidebar(client), ".sidebar-item .sidebar-label", "nodups"),
-    );
-    assert.equal(
-      label.closest(".sidebar-item")?.getAttribute("data-tid"),
-      String(tid),
+    await follow(
+      view.locator(".sidebar-item .sidebar-label", { hasText: "nodups" }),
+      tid,
     );
 
     await client.reloadHistory(tid);
@@ -81,7 +71,11 @@ harnessTest(
       agentType,
       'Please reply with "resume-idle"',
     );
-    await client.waitForAssistantText(tid, "resume-idle");
+    await expect(
+      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+        hasText: "resume-idle",
+      }),
+    ).toBeVisible();
     await stopTask(client, tid);
     await resumeIdleTask(client, tid, true);
     await fillComposer(client, tid, "hello");
@@ -96,11 +90,19 @@ harnessTest(
       agentType,
       'Please reply with "pre-resume"',
     );
-    await client.waitForAssistantText(tid, "pre-resume");
+    await expect(
+      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+        hasText: "pre-resume",
+      }),
+    ).toBeVisible();
     await stopTask(client, tid);
     await resumeIdleTask(client, tid);
     await sendFromComposer(client, tid, 'Please reply with "post-resume"');
-    await client.waitForAssistantText(tid, "post-resume");
+    await expect(
+      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+        hasText: "post-resume",
+      }),
+    ).toBeVisible();
   },
 );
 
@@ -112,10 +114,14 @@ harnessTest(
       agentType,
       'Please reply with "before-auto"',
     );
-    await client.waitForAssistantText(tid, "before-auto");
+    const view = taskView(client, tid);
+    // master session-lifecycle.spec.ts:136
+    await expect(assistantText(view, "before-auto")).toBeVisible();
+    // master session-lifecycle.spec.ts:140
     await stopTask(client, tid);
 
     await sendFromComposer(client, tid, 'Please reply with "after-auto"');
-    await client.waitForAssistantText(tid, "after-auto");
+    // master session-lifecycle.spec.ts:145
+    await expect(assistantText(view, "after-auto")).toBeVisible();
   },
 );

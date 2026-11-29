@@ -258,6 +258,12 @@
     },
     "session-lifecycle": {
       "harness-ui": {
+        "mirrored": [
+          {
+            "title": "sending message to stopped session auto-resumes it",
+            "tags": []
+          }
+        ],
         "registrations": [
           {
             "title": "sending message to stopped session auto-resumes it",

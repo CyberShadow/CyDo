@@ -8,27 +8,6 @@ import {
   assistantText,
 } from "./fixtures";
 
-test("sending message to stopped session auto-resumes it", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-  await sendMessage(page, 'Please reply with "before-auto"');
-
-  await expect(assistantText(page, "before-auto")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
-  await killSession(page, agentType);
-
-  // Instead of clicking Resume, send a message directly via the input box
-  await sendMessage(page, 'Please reply with "after-auto"');
-
-  await expect(assistantText(page, "after-auto")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-});
-
 // Checks replay of Codex’s native fileChange item.
 test(
   "codex reload replays a file change",
@@ -70,3 +49,24 @@ test(
     );
   },
 );
+
+test("sending message to stopped session auto-resumes it", async ({
+  page,
+  agentType,
+}) => {
+  await enterSession(page);
+  await sendMessage(page, 'Please reply with "before-auto"');
+
+  await expect(assistantText(page, "before-auto")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+
+  await killSession(page, agentType);
+
+  // Instead of clicking Resume, send a message directly via the input box
+  await sendMessage(page, 'Please reply with "after-auto"');
+
+  await expect(assistantText(page, "after-auto")).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+});

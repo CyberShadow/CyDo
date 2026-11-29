@@ -150,6 +150,21 @@
     "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
   },
   {
+    "site": "session-lifecycle.spec.ts:133",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "session-lifecycle.spec.ts:134",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "session-lifecycle.spec.ts:143",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/session-lifecycle.spec.ts:67"
+  },
+  {
     "site": "subtask-result.spec.ts:4",
     "ruling": "composer",
     "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
