@@ -1029,6 +1029,12 @@ button.task-bar-title {
   opacity: 0;
 }
 
+/* The queued spinner reaches 20px in from the right edge. */
+.message-wrapper:has(> .user-message.ack-4)
+  > .message-actions:not(.message-actions-bottom) {
+  right: 24px;
+}
+
 .message-actions-bottom {
   top: auto;
   bottom: 0;
