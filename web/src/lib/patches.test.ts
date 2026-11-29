@@ -2,19 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   parseApplyPatchSections,
   parsePatchHunksFromText,
-  parsePatchTextFromInput,
   toUnifiedPatch,
 } from "./patches";
 
 describe("patches", () => {
-  it("extracts patch text from supported input keys", () => {
-    expect(parsePatchTextFromInput({ input: "a" })).toBe("a");
-    expect(parsePatchTextFromInput({ patchText: "b" })).toBe("b");
-    expect(parsePatchTextFromInput({ patch: "c" })).toBe("c");
-    expect(parsePatchTextFromInput({ diff: "d" })).toBe("d");
-    expect(parsePatchTextFromInput({})).toBeNull();
-  });
-
   it("parses multi-file apply_patch sections with add/update/delete ops", () => {
     const patchText = [
       "*** Begin Patch",

@@ -59,13 +59,22 @@ import {
 } from "./SemanticShellOutput";
 import { detectRenderableFormat } from "../lib/fileFormats";
 import {
-  getApplyPatchFileChanges,
+  decodeCodexFileChange,
   getBashEditDiff,
   getBashEditDiffFileChanges,
   getNormalizedFilePaths,
-  parseCodexFileChanges,
+  decodeApplyPatchInput,
 } from "../lib/fileChanges";
-import { parsePatchTextFromInput, type PatchHunk } from "../lib/patches";
+import type { PatchHunk } from "../lib/patches";
+import {
+  InputFields,
+  arrayOf,
+  number,
+  object,
+  oneOf,
+  string,
+  text,
+} from "../lib/inputFields";
 import { shellOutputView } from "../lib/shellOutput";
 import { useShellSemantic } from "../lib/shellSemantic";
 import { splitOutputRows } from "../lib/outputPlan";
@@ -153,22 +162,6 @@ const isFileWriteTool = (
 ): boolean =>
   toolIs(name, driver, toolServer, "claude/Write", "codex/fileChange");
 
-const isFileSearchTool = (
-  name: string,
-  driver?: string,
-  toolServer?: string,
-): boolean =>
-  toolIs(
-    name,
-    driver,
-    toolServer,
-    "claude/Glob",
-    "claude/Grep",
-    "copilot/glob",
-    "copilot/grep",
-  );
-
-/** Extract plain text from tool result content, regardless of shape. */
 function extractResultText(
   content: ToolResultContent | null | undefined,
 ): string | null {
@@ -219,24 +212,10 @@ function extractShellActionCommand(
   return null;
 }
 
-function extractShellDisplayCommand(
-  input: Record<string, unknown>,
-  actionCommand?: ShellActionCommand | null,
-): string | null {
-  const base = extractShellInputCommand(input);
-  if (!actionCommand) return base;
-  if (!base) return actionCommand.command;
-  // Only Codex's sole unknown action is a lossless full-command fallback.
-  if (actionCommand.isSole && actionCommand.isUnknown)
-    return actionCommand.command;
-  return base;
-}
-
 function extractSemanticShellCommand(
-  input: Record<string, unknown>,
+  base: string | null,
   actionCommand?: ShellActionCommand | null,
 ): string | null {
-  const base = extractShellInputCommand(input);
   if (!actionCommand) return base;
   if (!base) return actionCommand.command;
   const actionLooksLikeShellWrapper =
@@ -302,33 +281,21 @@ function getToolCallFilePaths(
       : null,
   );
 
-  if (toolIs(name, driver, toolServer, "codex/fileChange")) {
-    const parsed = parseCodexFileChanges(input);
-    for (const path of getNormalizedFilePaths(parsed.changes)) addPath(path);
-  }
-
-  if (toolIs(name, driver, toolServer, "codex/apply_patch")) {
-    const rows = getApplyPatchFileChanges(input);
-    for (const path of getNormalizedFilePaths(rows)) addPath(path);
-  }
-
   return paths;
 }
 
 function EditInput({
-  input,
+  oldString,
+  newString,
+  filePath,
   result,
 }: {
-  input: Record<string, unknown>;
+  oldString: string;
+  newString: string;
+  filePath?: string;
   result?: ToolResult;
 }) {
-  const oldString = input.old_string as string;
-  const newString = input.new_string as string;
-  const filePath =
-    typeof input.file_path === "string" ? input.file_path : undefined;
   const format = detectRenderableFormat(filePath);
-  const { file_path, old_string, new_string, replace_all, ...remaining } =
-    input;
   const patchHunks = (result?.toolResult as Record<string, unknown> | undefined)
     ?.structuredPatch;
   const originalFile =
@@ -337,231 +304,71 @@ function EditInput({
       ? ((result!.toolResult as Record<string, unknown>).originalFile as string)
       : null;
 
-  return formatGenericInput(
-    {
-      ...remaining,
-      ...(replace_all === false || (!filePath && "replace_all" in input)
-        ? { replace_all }
-        : {}),
-    },
-    format === "markdown" ? (
-      <MarkdownDiffPreview
-        oldText={oldString}
-        newText={newString}
-        filePath={filePath}
-      />
-    ) : format === "svg" ? (
-      <SvgDiffPreview
-        oldText={oldString}
-        newText={newString}
-        filePath={filePath}
-        originalFile={originalFile}
-      />
-    ) : Array.isArray(patchHunks) && patchHunks.length > 0 ? (
-      <HunkDiffView hunks={patchHunks as PatchHunk[]} filePath={filePath} />
-    ) : (
-      <DiffView oldStr={oldString} newStr={newString} filePath={filePath} />
-    ),
-  );
-}
-
-function WriteInput({ input }: { input: Record<string, unknown> }) {
-  const content = input.content as string;
-  const filePath =
-    typeof input.file_path === "string" ? input.file_path : undefined;
-  const { file_path, content: _content, ...remaining } = input;
-  return formatGenericInput(
-    remaining,
-    <FileContentPreview
+  return format === "markdown" ? (
+    <MarkdownDiffPreview
+      oldText={oldString}
+      newText={newString}
       filePath={filePath}
-      content={content}
-      defaultSource={false}
-    />,
+    />
+  ) : format === "svg" ? (
+    <SvgDiffPreview
+      oldText={oldString}
+      newText={newString}
+      filePath={filePath}
+      originalFile={originalFile}
+    />
+  ) : Array.isArray(patchHunks) && patchHunks.length > 0 ? (
+    <HunkDiffView hunks={patchHunks as PatchHunk[]} filePath={filePath} />
+  ) : (
+    <DiffView oldStr={oldString} newStr={newString} filePath={filePath} />
   );
 }
 
-function getSingleFileChangeHeaderSubtitle(
-  input: Record<string, unknown>,
-): h.JSX.Element | null {
-  const { changes, unparsed } = parseCodexFileChanges(input);
-  if (changes.length !== 1 || unparsed.length > 0) return null;
-
-  const change = changes[0]!;
-  if (!change.path) return null;
-
-  return (
-    <Fragment>
-      <span class="tool-subtitle-tag">{change.label}</span>
-      <FileChangePathDisplay path={change.path} />
-    </Fragment>
-  );
-}
-
-function FileChangeInput({ input }: { input: Record<string, unknown> }) {
-  const { changes, unparsed } = parseCodexFileChanges(input);
-  if (changes.length === 0) return formatGenericInput(input);
-  const showRowMeta =
-    changes.length > 1 || unparsed.length > 0 || !changes[0]!.path;
-
-  const { changes: _changes, ...remaining } = input;
-  if (unparsed.length > 0) {
-    remaining.changes = unparsed;
-  }
-  return formatGenericInput(
-    remaining,
-    <div class="filechange-list">
-      {changes.map((change, i) => {
-        const raw = change.raw as Record<string, unknown>;
-        const { path, file_path, kind, op, ...fields } = raw;
-        if ("path" in raw && path !== change.path) fields.path = path;
-        if (
-          "file_path" in raw &&
-          (typeof path === "string" || file_path !== change.path)
-        )
-          fields.file_path = file_path;
-        if (kind && typeof kind === "object" && !Array.isArray(kind)) {
-          const { type, ...kindFields } = kind as Record<string, unknown>;
-          if (typeof type !== "string" && "type" in kind)
-            kindFields.type = type;
-          if (Object.keys(kindFields).length > 0) fields.kind = kindFields;
-          if ("op" in raw && typeof type === "string") fields.op = op;
-        } else if ("kind" in raw) {
-          if (typeof kind !== "string") fields.kind = kind;
-          if ("op" in raw && typeof kind === "string") fields.op = op;
-        }
-        const renderedText: Record<string, string | undefined> = {
-          old_string: change.oldText,
-          oldString: change.oldText,
-          new_string: change.newText,
-          newString: change.newText,
-          content: change.content,
-          patchText: change.patchText,
-          diff: change.patchText ?? change.content,
-        };
-        const remainingFields = Object.fromEntries(
-          Object.entries(fields).filter(
-            ([key, value]) =>
-              renderedText[key] === undefined || renderedText[key] !== value,
-          ),
-        );
-        return (
-          <Fragment key={i}>
-            <FileChangeRow change={change} showMeta={showRowMeta} />
-            {Object.keys(remainingFields).length > 0 &&
-              formatGenericInput(remainingFields)}
-          </Fragment>
-        );
-      })}
-    </div>,
-  );
-}
-
-function ApplyPatchInput({ input }: { input: Record<string, unknown> }) {
-  const patchText = parsePatchTextFromInput(input);
-  if (!patchText) return formatGenericInput(input);
-
-  const patchField = ["input", "patchText", "patch", "diff"].find(
-    (key) => input[key] === patchText,
-  )!;
-  const { [patchField]: _patch, ...remaining } = input;
-
-  return formatGenericInput(
-    remaining,
-    <ApplyPatchChanges patchText={patchText} alwaysShowMeta={false} />,
-  );
-}
-
-function ExecInput({ input }: { input: Record<string, unknown> }) {
-  const script = input.input as string;
+function ExecInput({ script }: { script: string }) {
   const tree = useSourceTree("codex-code-mode", script)?.tree ?? null;
   const tokens = useHighlight(tree === null ? script : null, "javascript");
-  const { input: _consumed, ...remaining } = input;
-  return formatGenericInput(
-    remaining,
-    tree !== null ? (
-      renderSourceTreeCommand(tree)
-    ) : (
-      <CodePre class="write-content" copyText={script}>
-        {renderHighlightedSource(script, tokens)}
-      </CodePre>
-    ),
+  return tree !== null ? (
+    renderSourceTreeCommand(tree)
+  ) : (
+    <CodePre class="write-content" copyText={script}>
+      {renderHighlightedSource(script, tokens)}
+    </CodePre>
   );
-}
-
-function formatWaitDuration(milliseconds: number): string {
-  const rounded = (value: number) => Math.round(value * 10) / 10;
-  const roundedMilliseconds = rounded(milliseconds);
-  if (roundedMilliseconds < 1000) return `${roundedMilliseconds}ms`;
-  const seconds = rounded(milliseconds / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = rounded(milliseconds / 60_000);
-  if (minutes < 60) return `${minutes}m`;
-  return `${rounded(milliseconds / 3_600_000)}h`;
-}
-
-function WaitInput({ input }: { input: Record<string, unknown> }) {
-  const { yield_time_ms, ...remaining } = input;
-  return formatGenericInput({
-    ...remaining,
-    ...("yield_time_ms" in input && {
-      yield_time_ms:
-        typeof yield_time_ms === "number"
-          ? formatWaitDuration(yield_time_ms)
-          : yield_time_ms,
-    }),
-  });
 }
 
 function ShellCommandInput({
-  input,
-  result,
+  displayCommand,
+  semanticCommand,
 }: {
-  input: Record<string, unknown>;
-  result?: ToolResult;
+  displayCommand: string;
+  semanticCommand: string | null;
 }) {
-  const actionCommand = extractShellActionCommand(result);
-  const displayCommand = extractShellDisplayCommand(input, actionCommand);
-  const semanticCommand = extractSemanticShellCommand(input, actionCommand);
   const semantic = useShellSemantic(semanticCommand);
   const parsedSourceTree = useSourceTree("bash", displayCommand);
-  const isHeredocWrite =
-    semantic?.ok === true && semantic.value.kind === "write";
-  // All useHighlight calls must be unconditional (hooks rules).
-  const tokens = useHighlight(displayCommand ?? "", "bash");
-  const { command, cmd, ...remaining } = input;
-  if ("command" in input && (!displayCommand || command !== displayCommand))
-    remaining.command = command;
-  if ("cmd" in input && (!displayCommand || cmd !== displayCommand))
-    remaining.cmd = cmd;
-
-  if (displayCommand && parsedSourceTree) {
+  const tokens = useHighlight(displayCommand, "bash");
+  if (parsedSourceTree) {
     const rendered = renderSourceTreeCommand(parsedSourceTree.tree);
-    if (isHeredocWrite) {
-      return formatGenericInput(
-        remaining,
+    if (semantic?.ok && semantic.value.kind === "write") {
+      return (
         <div class="semantic-shell-command" data-testid="semantic-shell-write">
           {rendered}
-        </div>,
+        </div>
       );
     }
     if (hasProgramStdinBlock(parsedSourceTree.flow)) {
-      return formatGenericInput(
-        remaining,
+      return (
         <div class="semantic-shell-command" data-testid="semantic-shell-script">
           {rendered}
-        </div>,
+        </div>
       );
     }
-    return formatGenericInput(remaining, rendered);
+    return rendered;
   }
 
-  return formatGenericInput(
-    remaining,
-    displayCommand ? (
-      <CodePre class="write-content" copyText={displayCommand}>
-        {renderHighlightedSource(displayCommand, tokens)}
-      </CodePre>
-    ) : undefined,
+  return (
+    <CodePre class="write-content" copyText={displayCommand}>
+      {renderHighlightedSource(displayCommand, tokens)}
+    </CodePre>
   );
 }
 
@@ -649,13 +456,8 @@ function ReadResult({
   return sourceView;
 }
 
-interface TodoItem {
-  content: string;
-  status: string;
-  activeForm?: string;
-}
-
-type TaskStatus = "pending" | "in_progress" | "completed";
+const taskStatus = oneOf("pending", "in_progress", "completed");
+type TaskStatus = NonNullable<ReturnType<typeof taskStatus>>;
 
 const TASK_STATUS_GLYPH: Record<TaskStatus, string> = {
   completed: "\u2713",
@@ -663,97 +465,11 @@ const TASK_STATUS_GLYPH: Record<TaskStatus, string> = {
   pending: "\u25CB",
 };
 
-function renderTaskStatusGlyph(status: string): h.JSX.Element {
-  const known = (
-    status in TASK_STATUS_GLYPH ? status : "pending"
-  ) as TaskStatus;
+function renderTaskStatusGlyph(status: TaskStatus): h.JSX.Element {
   return (
-    <span class={`todo-status todo-${known}`}>{TASK_STATUS_GLYPH[known]}</span>
-  );
-}
-
-function formatTodoWriteInput(input: Record<string, unknown>): h.JSX.Element {
-  const { todos, ...remaining } = input;
-  return formatGenericInput(
-    remaining,
-    <div class="todo-list">
-      {(todos as TodoItem[]).map(({ status, content, ...fields }, i) => (
-        <Fragment key={i}>
-          <div class={`todo-item todo-${status}`}>
-            {renderTaskStatusGlyph(status)}
-            <span class="todo-content">{content}</span>
-          </div>
-          {Object.keys(fields).length > 0 && formatGenericInput(fields)}
-        </Fragment>
-      ))}
-    </div>,
-  );
-}
-
-function formatTaskCreateInput(
-  input: Record<string, unknown>,
-  result: ToolResult | undefined,
-): h.JSX.Element {
-  const subject = typeof input.subject === "string" ? input.subject : null;
-  const description =
-    typeof input.description === "string" ? input.description : null;
-  const activeForm =
-    typeof input.activeForm === "string" ? input.activeForm : null;
-  const taskResult =
-    result && !result.isError && result.toolResult != null
-      ? (result.toolResult as Record<string, unknown>)
-      : null;
-  const taskObj =
-    taskResult?.task != null && typeof taskResult.task === "object"
-      ? (taskResult.task as Record<string, unknown>)
-      : null;
-  const taskId =
-    taskObj != null &&
-    (typeof taskObj.id === "string" || typeof taskObj.id === "number")
-      ? String(taskObj.id)
-      : null;
-
-  const { subject: _s, description: _d, activeForm: _a, ...remaining } = input;
-
-  return (
-    <div class="tool-input-formatted">
-      <div class="tool-input-field">
-        {taskId != null && <span class="tool-subtitle-tag">#{taskId}</span>}{" "}
-        {subject && <span class="field-value">{subject}</span>}
-      </div>
-      {activeForm && (
-        <div class="tool-input-field">
-          <span class="field-label">\u2192</span>{" "}
-          <span class="field-value">{activeForm}</span>
-        </div>
-      )}
-      {description && <Markdown text={description} />}
-      {Object.keys(remaining).length > 0 && formatGenericInput(remaining)}
-    </div>
-  );
-}
-
-function formatTaskUpdateInput(input: Record<string, unknown>): h.JSX.Element {
-  const taskId =
-    typeof input.taskId === "string" || typeof input.taskId === "number"
-      ? String(input.taskId)
-      : null;
-  const status = typeof input.status === "string" ? input.status : null;
-  const isDeleted = status === "deleted";
-  const { taskId: _tid, status: _st, ...remaining } = input;
-
-  return (
-    <div class="tool-input-formatted">
-      <div class="tool-input-field">
-        {taskId != null && <span class="tool-subtitle-tag">#{taskId}</span>}{" "}
-        {isDeleted ? (
-          <span class="field-value">(deleted)</span>
-        ) : status != null ? (
-          renderTaskStatusGlyph(status)
-        ) : null}
-      </div>
-      {Object.keys(remaining).length > 0 && formatGenericInput(remaining)}
-    </div>
+    <span class={`todo-status todo-${status}`}>
+      {TASK_STATUS_GLYPH[status]}
+    </span>
   );
 }
 
@@ -783,7 +499,7 @@ function formatTaskListResult(
             : null;
           return (
             <div key={i} class={`todo-item todo-${status}`}>
-              {renderTaskStatusGlyph(status)}
+              {renderTaskStatusGlyph(taskStatus(status) ?? "pending")}
               <span class="todo-content">
                 {id != null && <span class="tool-subtitle-tag">#{id}</span>}{" "}
                 {subject}
@@ -830,7 +546,7 @@ function formatTaskGetResult(
   return (
     <div class="tool-input-formatted">
       <div class={`todo-item todo-${status}`}>
-        {renderTaskStatusGlyph(status)}
+        {renderTaskStatusGlyph(taskStatus(status) ?? "pending")}
         <span class="todo-content">
           {id != null && <span class="tool-subtitle-tag">#{id}</span>} {subject}
         </span>
@@ -841,72 +557,83 @@ function formatTaskGetResult(
   );
 }
 
+const decodeTaskSpec = object((fields) => ({
+  taskType: fields.take("task_type", text),
+  description: fields.take("description", text),
+  prompt: fields.take("prompt", text),
+}));
+
 function TaskSpecsInput({
-  input,
+  tasks,
   spawnedTids,
 }: {
-  input: Record<string, unknown>;
+  tasks: NonNullable<ReturnType<typeof decodeTaskSpec>>[];
   spawnedTids?: ReadonlyMap<number, number>;
 }) {
   const { taskTypes } = useTaskLinks();
-  const { tasks, ...remaining } = input;
-  return formatGenericInput(
-    remaining,
-    (tasks as Array<Record<string, unknown>>).map((task, i) => {
-      const {
-        task_type,
-        description: rawDescription,
-        prompt: rawPrompt,
-        ...fields
-      } = task;
-      const taskType = typeof task_type === "string" ? task_type : null;
-      const description =
-        typeof rawDescription === "string" ? rawDescription : null;
-      const prompt = typeof rawPrompt === "string" ? rawPrompt : null;
-      const childTid = spawnedTids?.get(i);
-      return (
-        <div key={i} class="cydo-task-spec">
-          {childTid != null ? (
-            <TaskLink
-              layout="row"
-              tid={childTid}
-              title={description ?? undefined}
-              taskType={taskType ?? undefined}
-              testId="cydo-task-spec-open"
-            />
-          ) : (
-            <div class="task-link task-link-row task-link-pending">
-              <TaskIdentity
-                taskType={taskType ?? undefined}
-                taskTypes={taskTypes}
-                title={description ?? ""}
-                chevron={false}
+  return (
+    <Fragment>
+      {tasks.map(({ taskType, description, prompt, rest }, i) => {
+        const childTid = spawnedTids?.get(i);
+        return (
+          <div key={i} class="cydo-task-spec">
+            {childTid != null ? (
+              <TaskLink
+                layout="row"
+                tid={childTid}
+                title={description}
+                taskType={taskType}
+                testId="cydo-task-spec-open"
               />
-            </div>
-          )}
-          {prompt && <Markdown text={prompt} />}
-          {Object.keys(fields).length > 0 && formatGenericInput(fields)}
-        </div>
-      );
-    }),
+            ) : (
+              <div class="task-link task-link-row task-link-pending">
+                <TaskIdentity
+                  taskType={taskType}
+                  taskTypes={taskTypes}
+                  title={description ?? ""}
+                  chevron={false}
+                />
+              </div>
+            )}
+            {taskType && subtitleTag(taskType)}
+            {prompt && <Markdown text={prompt} />}
+            {Object.keys(rest).length > 0 && formatGenericInput(rest)}
+          </div>
+        );
+      })}
+    </Fragment>
   );
 }
 
-interface AskQuestion {
-  question: string;
-  header: string;
-  options: Array<{ label: string; description: string }>;
-  multiSelect?: boolean;
-}
+const decodeAskOption = object((fields) => {
+  const label = fields.take("label", text);
+  if (label === undefined) return undefined;
+  return { label, description: fields.take("description", text) };
+});
+
+const decodeAskQuestion = object((fields) => {
+  const question = fields.take("question", text);
+  const options = fields.take(
+    "options",
+    arrayOf(decodeAskOption, { nonEmpty: true }),
+  );
+  if (question === undefined || options === undefined) return undefined;
+  return {
+    question,
+    options,
+    header: fields.take("header", text),
+    multiSelect: fields.take("multiSelect", oneOf(true)),
+  };
+});
 
 function getAskAnswers(
-  input: Record<string, unknown>,
+  questions: string[],
   result?: ToolResult,
-): Record<string, string> | null {
+): ReadonlyMap<string, unknown> | null {
   // Built-in AskUserQuestion: answers in toolResult
   const tur = result?.toolResult as Record<string, unknown> | undefined;
   if (tur?.answers && typeof tur.answers === "object") {
-    return tur.answers as Record<string, string>;
+    return new Map(Object.entries(tur.answers));
   }
   // MCP AskUserQuestion: parse from result text
   // Format: User has answered your questions: "Q"="A". "Q2"="A2".
@@ -915,19 +642,11 @@ function getAskAnswers(
     if (text == null) return null;
     const prefix = "User has answered your questions: ";
     if (text.startsWith(prefix)) {
-      const answers: Record<string, string> = {};
+      const answers = new Map<string, string>();
       const body = text.slice(prefix.length);
 
-      const questions = Array.isArray(input.questions) ? input.questions : null;
-      if (questions) {
-        for (const q of questions) {
-          const question =
-            q &&
-            typeof q === "object" &&
-            typeof (q as AskQuestion).question === "string"
-              ? (q as AskQuestion).question
-              : null;
-          if (question == null) continue;
+      if (questions.length > 0) {
+        for (const question of questions) {
           const marker = `"${question}"="`;
           const start = body.indexOf(marker);
           if (start < 0) continue;
@@ -936,12 +655,12 @@ function getAskAnswers(
             if (body[i] !== '"') continue;
             const next = body[i + 1];
             if (next === "." || next === undefined) {
-              answers[question] = body.slice(valueStart, i);
+              answers.set(question, body.slice(valueStart, i));
               break;
             }
           }
         }
-        if (Object.keys(answers).length > 0) return answers;
+        if (answers.size > 0) return answers;
       }
 
       let cursor = 0;
@@ -965,41 +684,42 @@ function getAskAnswers(
         if (valueEnd < 0) break;
 
         const value = body.slice(valueStart, valueEnd);
-        answers[key] = value;
+        answers.set(key, value);
 
         cursor = valueEnd + 1;
         if (body[cursor] === ".") cursor++;
         if (body[cursor] === " ") cursor++;
       }
-      if (Object.keys(answers).length > 0) return answers;
+      if (answers.size > 0) return answers;
     }
   }
   return null;
 }
 
 function AskUserQuestionInput({
-  input,
+  questions,
   result,
 }: {
-  input: Record<string, unknown>;
+  questions: NonNullable<ReturnType<typeof decodeAskQuestion>>[];
   result?: ToolResult;
 }) {
-  const { questions, ...remaining } = input;
-  const answers = getAskAnswers(input, result);
+  const answers = getAskAnswers(
+    questions.map(({ question }) => question),
+    result,
+  );
 
-  return formatGenericInput(
-    remaining,
-    (questions as AskQuestion[]).map(
-      ({ question, header, options, multiSelect, ...fields }, qi) => {
-        const answer = answers?.[question];
+  return (
+    <Fragment>
+      {questions.map(({ question, header, options, multiSelect, rest }, qi) => {
+        const answer = answers?.get(question);
         return (
           <div key={qi} class="ask-question">
             <div class="ask-question-header">{header}</div>
             <div class="ask-question-text">{question}</div>
             <div class="ask-options">
-              {options.map(({ label, description, ...optionFields }, oi) => {
+              {options.map(({ label, description, rest: optionFields }, oi) => {
                 const isSelected =
-                  answer != null &&
+                  typeof answer === "string" &&
                   ((multiSelect ?? false)
                     ? answer.split(", ").some((a) => a === label)
                     : answer === label);
@@ -1011,14 +731,16 @@ function AskUserQuestionInput({
                     }`}
                   >
                     <div class="ask-option-label">{label}</div>
-                    <Markdown text={description} class="ask-option-desc" />
+                    {description && (
+                      <Markdown text={description} class="ask-option-desc" />
+                    )}
                     {Object.keys(optionFields).length > 0 &&
                       formatGenericInput(optionFields)}
                   </div>
                 );
               })}
             </div>
-            {answer != null && (
+            {typeof answer === "string" && (
               <div class="ask-answer">
                 <span class="ask-answer-label">Answer:</span> {answer}
               </div>
@@ -1026,12 +748,11 @@ function AskUserQuestionInput({
             {multiSelect && (
               <div class="ask-multi-hint">Multiple selections allowed</div>
             )}
-            {multiSelect === false && formatGenericInput({ multiSelect })}
-            {Object.keys(fields).length > 0 && formatGenericInput(fields)}
+            {Object.keys(rest).length > 0 && formatGenericInput(rest)}
           </div>
         );
-      },
-    ),
+      })}
+    </Fragment>
   );
 }
 
@@ -1373,7 +1094,8 @@ function formatGenericInput(
   return (
     <div class="tool-input-formatted">
       {entries.map(([k, v]) => {
-        const str = typeof v === "string" ? v : JSON.stringify(v, null, 2);
+        const str =
+          typeof v === "string" && v !== "" ? v : JSON.stringify(v, null, 2);
         const isMultiline = str.includes("\n");
         return (
           <div key={k} class="tool-input-field">
@@ -1690,99 +1412,357 @@ function formatToolUseResult(
   );
 }
 
-export function getHeaderSubtitle(
-  name: string,
-  toolServer: string | undefined,
-  driver: string | undefined,
-  input: Record<string, unknown>,
-  result?: ToolResult,
-): h.JSX.Element | null {
-  if (
-    toolIs(name, driver, toolServer, "cydo:Request") &&
-    typeof input.to === "string"
-  ) {
-    return <span class="tool-subtitle">{input.to}</span>;
-  }
-  const viewPaths = getToolCallFilePaths(name, driver, toolServer, input);
-  const filePath = typeof input.file_path === "string" ? input.file_path : null;
+type ToolInputContext = {
+  result?: ToolResult;
+  spawnedTids?: ReadonlyMap<number, number>;
+};
 
-  if (toolIs(name, driver, toolServer, "claude/Edit") && filePath) {
-    return (
-      <Fragment>
-        <PathDisplay path={filePath} />
-        {input.replace_all && <span class="tool-subtitle-tag">all</span>}
-      </Fragment>
-    );
-  }
-  if (isFileWriteTool(name, driver, toolServer) && filePath) {
-    return <PathDisplay path={filePath} />;
-  }
-  if (toolIs(name, driver, toolServer, "codex/fileChange")) {
-    const singleFileSubtitle = getSingleFileChangeHeaderSubtitle(input);
-    if (singleFileSubtitle) return singleFileSubtitle;
-    if (viewPaths.length > 1) {
-      return <span class="tool-subtitle">{viewPaths.length} files</span>;
+type ToolInputView = (
+  fields: InputFields,
+  ctx: ToolInputContext,
+  input: Record<string, unknown>,
+) => {
+  subtitle?: ComponentChildren;
+  body?: ComponentChildren;
+  filePaths?: string[];
+} | null;
+
+function subtitleText(value: ComponentChildren) {
+  return <span class="tool-subtitle">{value}</span>;
+}
+
+function subtitleTag(value: ComponentChildren) {
+  return <span class="tool-subtitle-tag">{value}</span>;
+}
+
+const textSubtitle =
+  (key: string): ToolInputView =>
+  (fields) => {
+    const value = fields.take(key, text);
+    return value === undefined ? null : { subtitle: subtitleText(value) };
+  };
+
+const markdownView =
+  (key: string, subtitleKey?: string): ToolInputView =>
+  (fields) => {
+    const value = fields.take(key, text);
+    const caption =
+      subtitleKey === undefined ? undefined : fields.take(subtitleKey, text);
+    return {
+      subtitle: caption && subtitleText(caption),
+      body: value && <Markdown text={value} />,
+    };
+  };
+
+const fileChangeView: ToolInputView = (fields) => {
+  const changes = fields.take("changes", (raw) => {
+    if (!Array.isArray(raw)) return undefined;
+    const parsed = [];
+    const unparsed = [];
+    for (const item of raw) {
+      const decoded = decodeCodexFileChange(item);
+      if (decoded === undefined) unparsed.push(item);
+      else parsed.push(decoded);
     }
-  }
-  if (toolIs(name, driver, toolServer, "codex/apply_patch")) {
-    if (viewPaths.length === 1) {
-      return <PathDisplay path={viewPaths[0]!} />;
-    }
-    if (viewPaths.length > 1) {
-      return <span class="tool-subtitle">{viewPaths.length} files</span>;
-    }
-  }
-  if (
-    toolIs(name, driver, toolServer, "codex/wait") &&
-    typeof input.cell_id === "string"
-  ) {
-    return <span class="tool-subtitle-tag">cell {input.cell_id}</span>;
-  }
-  if (toolIs(name, driver, toolServer, "claude/Read") && filePath) {
-    const offset = typeof input.offset === "number" ? input.offset : null;
-    const limit = typeof input.limit === "number" ? input.limit : null;
-    const range =
-      offset != null && limit != null
-        ? `(${offset}\u2013${offset + limit - 1})`
-        : offset != null
-          ? `(${offset}\u2013)`
-          : limit != null
-            ? `(1\u2013${limit})`
-            : null;
-    return (
+    return parsed.length > 0 ? { parsed, unparsed } : undefined;
+  });
+  if (changes === undefined) return null;
+  const { parsed, unparsed } = changes;
+  const first = parsed[0]!.change;
+  const single = parsed.length === 1 && unparsed.length === 0;
+  const paths = getNormalizedFilePaths(parsed.map(({ change }) => change));
+  return {
+    filePaths: paths,
+    subtitle: single ? (
       <Fragment>
-        <PathDisplay path={filePath} />
-        {range && <span class="tool-subtitle">{range}</span>}
+        {subtitleTag(first.label)}
+        <FileChangePathDisplay path={first.path} />
       </Fragment>
-    );
-  }
-  if (
-    toolIs(name, driver, toolServer, "copilot/view") &&
-    typeof input.path === "string"
-  ) {
-    const vr = Array.isArray(input.view_range) ? input.view_range : null;
-    const range =
-      vr && vr.length === 2
-        ? `(${vr[0]}\u2013${vr[1]})`
-        : vr && vr.length === 1
-          ? `(${vr[0]}\u2013)`
-          : null;
-    return (
+    ) : paths.length > 1 ? (
+      subtitleText(`${paths.length} files`)
+    ) : undefined,
+    body: (
       <Fragment>
-        <PathDisplay path={input.path} />
-        {range && <span class="tool-subtitle">{range}</span>}
+        {unparsed.length > 0 && formatGenericInput({ changes: unparsed })}
+        <div class="filechange-list">
+          {parsed.map(({ change, diff, rest, kindRest }, i) => (
+            <FileChangeRow
+              key={i}
+              change={change}
+              source={diff}
+              showMeta={!single}
+            >
+              {Object.keys(kindRest).length > 0 && (
+                <div class="tool-input-field">
+                  <span class="field-label">kind:</span>
+                  {formatGenericInput(kindRest)}
+                </div>
+              )}
+              {Object.keys(rest).length > 0 && formatGenericInput(rest)}
+            </FileChangeRow>
+          ))}
+        </div>
       </Fragment>
-    );
-  }
-  if (
-    isFileSearchTool(name, driver, toolServer) &&
-    typeof input.pattern === "string"
-  ) {
-    const glob = typeof input.glob === "string" ? input.glob : null;
-    const path = typeof input.path === "string" ? input.path : null;
-    return (
+    ),
+  };
+};
+
+const applyPatchView: ToolInputView = (fields) => {
+  const decoded = decodeApplyPatchInput(fields);
+  if (decoded === undefined) return null;
+  const { patchText, changes } = decoded;
+  const paths = getNormalizedFilePaths(changes);
+  return {
+    filePaths: paths,
+    subtitle:
+      paths.length === 1 ? (
+        <PathDisplay path={paths[0]!} />
+      ) : paths.length > 1 ? (
+        subtitleText(`${paths.length} files`)
+      ) : undefined,
+    body: (
+      <ApplyPatchChanges
+        patchText={patchText}
+        alwaysShowMeta={false}
+        changes={changes}
+      />
+    ),
+  };
+};
+
+const execView: ToolInputView = (fields) => {
+  const script = fields.take("input", text);
+  return script === undefined ? null : { body: <ExecInput script={script} /> };
+};
+
+const waitView: ToolInputView = (fields) => {
+  const cellId = fields.take("cell_id", text);
+  return cellId === undefined
+    ? null
+    : { subtitle: subtitleTag(`cell ${cellId}`) };
+};
+
+const editView: ToolInputView = (fields, { result }) => {
+  const oldString = fields.take("old_string", string);
+  const newString = fields.take("new_string", string);
+  if (oldString === undefined || newString === undefined) return null;
+  const filePath = fields.take("file_path", text);
+  const replaceAll = fields.take("replace_all", oneOf(true));
+  return {
+    subtitle: (
       <Fragment>
-        <code class="tool-subtitle-pattern">{input.pattern}</code>
+        {filePath && <PathDisplay path={filePath} />}
+        {replaceAll && subtitleTag("all")}
+      </Fragment>
+    ),
+    body: (
+      <EditInput
+        oldString={oldString}
+        newString={newString}
+        filePath={filePath}
+        result={result}
+      />
+    ),
+  };
+};
+
+const writeView: ToolInputView = (fields) => {
+  const filePath = fields.take("file_path", text);
+  const content = fields.take("content", string);
+  if (filePath === undefined || content === undefined) return null;
+  return {
+    subtitle: <PathDisplay path={filePath} />,
+    body: (
+      <FileContentPreview
+        filePath={filePath}
+        content={content}
+        defaultSource={false}
+      />
+    ),
+  };
+};
+
+const decodeTodo = object((fields) => {
+  const content = fields.take("content", text);
+  const status = fields.take("status", taskStatus);
+  if (content === undefined) return undefined;
+  return { content, status };
+});
+
+const todoView: ToolInputView = (fields) => {
+  const todos = fields.take("todos", arrayOf(decodeTodo, { nonEmpty: true }));
+  if (todos === undefined) return null;
+  return {
+    body: (
+      <div class="todo-list">
+        {todos.map(({ status, content, rest }, i) => (
+          <div key={i}>
+            <div class={status ? `todo-item todo-${status}` : "todo-item"}>
+              {status && renderTaskStatusGlyph(status)}
+              <span class="todo-content">{content}</span>
+            </div>
+            {Object.keys(rest).length > 0 && formatGenericInput(rest)}
+          </div>
+        ))}
+      </div>
+    ),
+  };
+};
+
+const askQuestionView: ToolInputView = (fields, { result }) => {
+  const questions = fields.take("questions", arrayOf(decodeAskQuestion));
+  if (questions === undefined) return null;
+  const caption =
+    questions.length === 1
+      ? questions[0]!.header
+      : `${questions.length} questions`;
+  return {
+    subtitle: caption && subtitleText(caption),
+    body: <AskUserQuestionInput questions={questions} result={result} />,
+  };
+};
+
+const taskPromptView =
+  (typeKey: string, alternativeKey: string, agent = false): ToolInputView =>
+  (fields) => {
+    const prompt = fields.take("prompt", text);
+    if (prompt === undefined) return null;
+    const taskType =
+      fields.take(typeKey, text) ?? fields.take(alternativeKey, text);
+    const description = agent
+      ? prompt.length > 80
+        ? prompt.slice(0, 80) + "…"
+        : prompt
+      : fields.take("description", text);
+    return {
+      subtitle: (
+        <Fragment>
+          {taskType && subtitleTag(taskType)}
+          {description && subtitleText(description)}
+        </Fragment>
+      ),
+      body: <Markdown text={prompt} />,
+    };
+  };
+
+const webFetchView: ToolInputView = (fields) => {
+  const url = fields.take("url", text);
+  if (url === undefined) return null;
+  const prompt = fields.take("prompt", text);
+  return {
+    subtitle: (
+      <a
+        class="tool-subtitle"
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => {
+          event.stopPropagation();
+        }}
+      >
+        {url}
+      </a>
+    ),
+    body: prompt && <Markdown text={prompt} />,
+  };
+};
+
+function timeoutTag(timeout: number | undefined) {
+  if (timeout === undefined) return undefined;
+  return subtitleTag(timeout >= 1000 ? `${timeout / 1000}s` : `${timeout}ms`);
+}
+
+const shellView =
+  (variant?: "bash" | "unsandboxed"): ToolInputView =>
+  (fields, { result }) => {
+    const action = extractShellActionCommand(result);
+    let semanticBase: string | null = null;
+    const commandDecoder = (raw: unknown) => {
+      const command = text(raw);
+      semanticBase ??= command ?? null;
+      if (!action?.isSole || !action.isUnknown || action.command === command)
+        return command;
+      return undefined;
+    };
+    const command =
+      fields.take("command", commandDecoder) ??
+      fields.take("cmd", commandDecoder);
+    const displayCommand = command ?? action?.command;
+    if (displayCommand === undefined) return null;
+    const description = fields.take("description", text);
+    const timeout =
+      variant === undefined ? undefined : fields.take("timeout", number);
+    const background =
+      variant === "bash" && fields.take("run_in_background", oneOf(true));
+    const cwd = variant === "unsandboxed" && fields.take("cwd", text);
+    return {
+      subtitle: (
+        <Fragment>
+          {description && subtitleText(description)}
+          {background && subtitleTag("background")}
+          {cwd && <PathDisplay path={cwd} />}
+          {variant === "unsandboxed"
+            ? timeout !== undefined && subtitleTag(`Timeout: ${timeout} s`)
+            : timeoutTag(timeout)}
+        </Fragment>
+      ),
+      body: (
+        <ShellCommandInput
+          displayCommand={displayCommand}
+          semanticCommand={extractSemanticShellCommand(semanticBase, action)}
+        />
+      ),
+    };
+  };
+
+const readView: ToolInputView = (fields) => {
+  const path = fields.take("file_path", text);
+  if (path === undefined) return null;
+  const offset = fields.take("offset", number);
+  const limit = fields.take("limit", number);
+  const range =
+    offset !== undefined
+      ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
+      : limit !== undefined
+        ? `(first ${limit} lines)`
+        : undefined;
+  return {
+    subtitle: (
+      <Fragment>
+        <PathDisplay path={path} />
+        {range && subtitleText(range)}
+      </Fragment>
+    ),
+  };
+};
+
+const decodeRange = arrayOf(number);
+const copilotView: ToolInputView = (fields) => {
+  const path = fields.take("path", text);
+  if (path === undefined) return null;
+  const range = fields.take("view_range", (raw) => {
+    const decoded = decodeRange(raw);
+    return decoded?.length === 1 || decoded?.length === 2 ? decoded : undefined;
+  });
+  return {
+    subtitle: (
+      <Fragment>
+        <PathDisplay path={path} />
+        {range && subtitleText(`(${range[0]}–${range[1] ?? ""})`)}
+      </Fragment>
+    ),
+  };
+};
+
+const fileSearchView: ToolInputView = (fields) => {
+  const pattern = fields.take("pattern", text);
+  if (pattern === undefined) return null;
+  const glob = fields.take("glob", text);
+  const path = fields.take("path", text);
+  return {
+    subtitle: (
+      <Fragment>
+        <code class="tool-subtitle-pattern">{pattern}</code>
         {glob && (
           <Fragment>
             {" in "}
@@ -1796,555 +1776,271 @@ export function getHeaderSubtitle(
           </Fragment>
         )}
       </Fragment>
-    );
-  }
-  if (
-    toolIs(
-      name,
-      driver,
-      toolServer,
-      "claude/AskUserQuestion",
-      "cydo:AskUserQuestion",
-    ) &&
-    Array.isArray(input.questions)
-  ) {
-    const questions = input.questions as AskQuestion[];
-    if (questions.length === 1) {
-      return <span class="tool-subtitle">{questions[0]!.header}</span>;
-    }
-    return <span class="tool-subtitle">{questions.length} questions</span>;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/WebSearch", "codex/webSearch") &&
-    typeof input.query === "string"
-  ) {
-    return <span class="tool-subtitle">{input.query}</span>;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/WebFetch") &&
-    typeof input.url === "string"
-  ) {
-    return (
-      <a
-        class="tool-subtitle"
-        href={input.url}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => {
-          e.stopPropagation();
-        }}
-      >
-        {input.url}
-      </a>
-    );
-  }
-  if (toolIs(name, driver, toolServer, "claude/Bash")) {
-    const description =
-      typeof input.description === "string" ? input.description : null;
-    const timeout = typeof input.timeout === "number" ? input.timeout : null;
-    const timeoutStr =
-      timeout != null
-        ? timeout >= 1000
-          ? `${timeout / 1000}s`
-          : `${timeout}ms`
-        : null;
-    const background = input.run_in_background === true;
-    if (description || timeoutStr || background) {
-      return (
-        <Fragment>
-          {description && <span class="tool-subtitle">{description}</span>}
-          {background && <span class="tool-subtitle-tag">background</span>}
-          {timeoutStr && <span class="tool-subtitle-tag">{timeoutStr}</span>}
-        </Fragment>
-      );
-    }
-  }
-  if (toolIs(name, driver, toolServer, "cydo:UnsandboxedCommand")) {
-    return (
-      <Fragment>
-        {typeof input.description === "string" && (
-          <span class="tool-subtitle">{input.description}</span>
-        )}
-        {typeof input.cwd === "string" && <PathDisplay path={input.cwd} />}
-        {typeof input.timeout === "number" && (
-          <span class="tool-subtitle-tag">Timeout: {input.timeout} s</span>
-        )}
-      </Fragment>
-    );
-  }
-  if (
-    isShellTool(name, driver, toolServer) &&
-    typeof input.description === "string"
-  ) {
-    return <span class="tool-subtitle">{input.description}</span>;
-  }
-  if (
-    toolIs(name, driver, toolServer, "copilot/report_intent") &&
-    typeof input.intent === "string"
-  ) {
-    return <span class="tool-subtitle">{input.intent}</span>;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Task", "copilot/task") &&
-    typeof input.description === "string"
-  ) {
-    const subdriver =
-      typeof input.subagent_type === "string"
-        ? input.subagent_type
-        : typeof input.agent_type === "string"
-          ? input.agent_type
-          : null;
-    return (
-      <Fragment>
-        {subdriver && <span class="tool-subtitle-tag">{subdriver}</span>}
-        <span class="tool-subtitle">{input.description}</span>
-      </Fragment>
-    );
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Agent") &&
-    typeof input.prompt === "string"
-  ) {
-    const agentType =
-      typeof input.agent_type === "string"
-        ? input.agent_type
-        : typeof input.agentType === "string"
-          ? input.agentType
-          : null;
-    return (
-      <Fragment>
-        {agentType && <span class="tool-subtitle-tag">{agentType}</span>}
-        <span class="tool-subtitle">
-          {input.prompt.length > 80
-            ? input.prompt.slice(0, 80) + "…"
-            : input.prompt}
-        </span>
-      </Fragment>
-    );
-  }
-  // --- CyDo MCP tools ---
-  if (
-    toolIs(name, driver, toolServer, "cydo:SwitchMode") &&
-    typeof input.continuation === "string"
-  ) {
-    return <span class="tool-subtitle">{input.continuation}</span>;
-  }
-  if (
-    toolIs(name, driver, toolServer, "cydo:Handoff") &&
-    typeof input.continuation === "string"
-  ) {
-    return <span class="tool-subtitle">{input.continuation}</span>;
-  }
-  if (toolIs(name, driver, toolServer, "cydo:Task")) {
-    const tasks = input.tasks as
-      | Array<{ task_type?: string; description?: string }>
-      | undefined;
-    if (Array.isArray(tasks)) {
-      if (tasks.length === 1 && tasks[0]!.description) {
-        return <span class="tool-subtitle">{tasks[0]!.description}</span>;
-      }
-      return <span class="tool-subtitle">{tasks.length} tasks</span>;
-    }
-  }
-  // --- Claude Code built-in tools ---
-  if (toolIs(name, driver, toolServer, "claude/SendMessage")) {
-    const type = typeof input.type === "string" ? input.type : null;
-    const recipient =
-      typeof input.recipient === "string" ? input.recipient : null;
-    if (type && recipient) {
-      return (
-        <span class="tool-subtitle">
-          {type} → {recipient}
-        </span>
-      );
-    }
-    if (type) {
-      return <span class="tool-subtitle">{type}</span>;
-    }
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskCreate")) {
-    const taskResult =
-      result && !result.isError && result.toolResult != null
-        ? (result.toolResult as Record<string, unknown>)
-        : null;
-    const taskObj =
-      taskResult?.task != null && typeof taskResult.task === "object"
-        ? (taskResult.task as Record<string, unknown>)
-        : null;
-    const taskId =
-      taskObj != null &&
-      (typeof taskObj.id === "string" || typeof taskObj.id === "number")
-        ? String(taskObj.id)
-        : null;
-    const subject = typeof input.subject === "string" ? input.subject : null;
-    if (subject || taskId != null) {
-      return (
-        <Fragment>
-          {taskId != null && <span class="tool-subtitle-tag">#{taskId}</span>}
-          {subject && <span class="tool-subtitle">{subject}</span>}
-        </Fragment>
-      );
-    }
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskGet")) {
-    const taskId =
-      typeof input.taskId === "string" || typeof input.taskId === "number"
-        ? String(input.taskId)
-        : null;
-    if (taskId != null) {
-      return <span class="tool-subtitle">#{taskId}</span>;
-    }
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskList")) {
-    const taskResult =
-      result && !result.isError && result.toolResult != null
-        ? (result.toolResult as Record<string, unknown>)
-        : null;
-    const tasks = taskResult?.tasks;
-    const count = Array.isArray(tasks) ? tasks.length : null;
-    if (count != null) {
-      return <span class="tool-subtitle">{count} tasks</span>;
-    }
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskUpdate")) {
-    const rawId = input.task_id ?? input.taskId;
-    const idStr =
-      typeof rawId === "string" || typeof rawId === "number"
-        ? String(rawId)
-        : null;
-    const status = typeof input.status === "string" ? input.status : null;
-    if (idStr !== null && status) {
-      return (
-        <span class="tool-subtitle">
-          #{idStr} → {status}
-        </span>
-      );
-    }
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskOutput")) {
-    const taskId = typeof input.task_id === "string" ? input.task_id : null;
-    if (taskId) {
-      const timeout = typeof input.timeout === "number" ? input.timeout : null;
-      const timeoutStr =
-        timeout != null
-          ? timeout >= 1000
-            ? `${timeout / 1000}s`
-            : `${timeout}ms`
-          : null;
-      return (
-        <Fragment>
-          <span class="tool-subtitle">{taskId}</span>
-          {input.block === false && (
-            <span class="tool-subtitle-tag">non-blocking</span>
-          )}
-          {timeoutStr && <span class="tool-subtitle-tag">{timeoutStr}</span>}
-        </Fragment>
-      );
-    }
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskStop")) {
-    const taskId =
-      typeof input.task_id === "string" && input.task_id
-        ? input.task_id
-        : typeof input.shell_id === "string"
-          ? input.shell_id
-          : null;
-    if (taskId) {
-      return <span class="tool-subtitle">{taskId}</span>;
-    }
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Skill") &&
-    typeof input.skill === "string"
-  ) {
-    return <span class="tool-subtitle">{input.skill}</span>;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/TeamCreate") &&
-    typeof input.team_name === "string"
-  ) {
-    return <span class="tool-subtitle">{input.team_name}</span>;
-  }
-  if (toolIs(name, driver, toolServer, "claude/EnterWorktree")) {
-    const wName = typeof input.name === "string" ? input.name : null;
-    if (wName) {
-      return <span class="tool-subtitle">{wName}</span>;
-    }
-  }
-  return null;
-}
+    ),
+  };
+};
 
-export function formatInput(
+const sendMessageView: ToolInputView = (fields) => {
+  const type = fields.take("type", text);
+  const recipient = fields.take("recipient", text);
+  const content = fields.take("content", text);
+  return {
+    subtitle: (
+      <Fragment>
+        {type && subtitleTag(type)}
+        {recipient && subtitleText(` → ${recipient}`)}
+      </Fragment>
+    ),
+    body: content && <Markdown text={content} />,
+  };
+};
+
+const skillView: ToolInputView = (fields) => {
+  const skill = fields.take("skill", text);
+  const args = fields.take("args", text);
+  return {
+    subtitle: skill && subtitleText(skill),
+    body: args && <pre class="write-content">{args}</pre>,
+  };
+};
+
+const taskCreateView: ToolInputView = (fields, { result }) => {
+  const subject = fields.take("subject", text);
+  const description = fields.take("description", text);
+  const activeForm = fields.take("activeForm", text);
+  const taskResult =
+    result && !result.isError && result.toolResult != null
+      ? (result.toolResult as Record<string, unknown>)
+      : null;
+  const task = taskResult?.task;
+  const id =
+    task !== null && typeof task === "object" && "id" in task
+      ? (text(task.id) ?? number(task.id))
+      : undefined;
+  const identity = (
+    <Fragment>
+      {id !== undefined && subtitleTag(`#${id}`)}{" "}
+      {subject && subtitleText(subject)}
+    </Fragment>
+  );
+  return {
+    subtitle: identity,
+    body: (
+      <Fragment>
+        <div class="tool-input-field">{identity}</div>
+        {activeForm && (
+          <div class="tool-input-field">
+            <span class="field-label">→</span>{" "}
+            <span class="field-value">{activeForm}</span>
+          </div>
+        )}
+        {description && <Markdown text={description} />}
+      </Fragment>
+    ),
+  };
+};
+
+const deletedStatus = oneOf("deleted");
+const taskUpdateView: ToolInputView = (fields) => {
+  const id = fields.take("taskId", text) ?? fields.take("task_id", text);
+  const status = fields.take(
+    "status",
+    (raw) => taskStatus(raw) ?? deletedStatus(raw),
+  );
+  const subject = fields.take("subject", text);
+  const description = fields.take("description", text);
+  const activeForm = fields.take("activeForm", text);
+  return {
+    subtitle: (
+      <Fragment>
+        {id !== undefined && subtitleText(`#${id}`)}
+        {status && subtitleText(` → ${status}`)}
+      </Fragment>
+    ),
+    body: (
+      <Fragment>
+        <div class="tool-input-field">
+          {id !== undefined && subtitleTag(`#${id}`)}{" "}
+          {status === "deleted" ? (
+            <span class="field-value">(deleted)</span>
+          ) : (
+            status && renderTaskStatusGlyph(status)
+          )}
+          {subject && <span class="field-value">{subject}</span>}
+        </div>
+        {activeForm && (
+          <div class="tool-input-field">
+            <span class="field-label">→</span>{" "}
+            <span class="field-value">{activeForm}</span>
+          </div>
+        )}
+        {description && <Markdown text={description} />}
+      </Fragment>
+    ),
+  };
+};
+
+const taskOutputView: ToolInputView = (fields) => {
+  const id = fields.take("task_id", text);
+  if (id === undefined) return null;
+  const block = fields.take("block", oneOf(false));
+  const timeout = fields.take("timeout", number);
+  return {
+    subtitle: (
+      <Fragment>
+        {subtitleText(id)}
+        {block === false && subtitleTag("non-blocking")}
+        {timeoutTag(timeout)}
+      </Fragment>
+    ),
+  };
+};
+
+const taskStopView: ToolInputView = (fields) => {
+  const id = fields.take("task_id", text) ?? fields.take("shell_id", text);
+  return id === undefined ? null : { subtitle: subtitleText(id) };
+};
+
+const taskGetView: ToolInputView = (fields) => {
+  const id = fields.take("taskId", text);
+  return id === undefined ? null : { subtitle: subtitleText(`#${id}`) };
+};
+
+const taskListView: ToolInputView = (_fields, { result }) => {
+  const taskResult =
+    result && !result.isError && result.toolResult != null
+      ? (result.toolResult as Record<string, unknown>)
+      : null;
+  const tasks = taskResult?.tasks;
+  return Array.isArray(tasks)
+    ? { subtitle: subtitleText(`${tasks.length} tasks`) }
+    : null;
+};
+
+const taskSpecsView: ToolInputView = (fields, { spawnedTids }) => {
+  const tasks = fields.take("tasks", arrayOf(decodeTaskSpec));
+  if (tasks === undefined) return null;
+  const caption =
+    (tasks.length === 1 && tasks[0]!.description) || `${tasks.length} tasks`;
+  return {
+    subtitle: subtitleText(caption),
+    body: <TaskSpecsInput tasks={tasks} spawnedTids={spawnedTids} />,
+  };
+};
+
+const createTaskView: ToolInputView = (fields, { result }, input) => {
+  const title = fields.take("title", text);
+  const prompt = fields.take("prompt", text);
+  const createdTask =
+    result && !result.isError
+      ? (parseCreatedTaskResult(result.toolResult) ??
+        parseCreatedTaskResult(extractResultText(result.content)))
+      : undefined;
+  const entryPoint = createdTask?.entry_point ?? text(input.entry_point);
+  const status =
+    createdTask?.status ?? (input.start === true ? "started" : "draft");
+  return {
+    subtitle: (
+      <Fragment>
+        <span class="tool-subtitle">
+          {entryPoint && subtitleTag(entryPoint)}{" "}
+          {!createdTask && (title ?? prompt?.split("\n", 1)[0])}{" "}
+          {subtitleTag(status)}
+        </span>
+        {createdTask && (
+          <TaskLink
+            layout="chip"
+            tid={createdTask.tid}
+            testId="cydo-create-task-open"
+          />
+        )}
+      </Fragment>
+    ),
+    body: (
+      <Fragment>
+        {createdTask && title && (
+          <div class="tool-input-field">
+            <span class="field-value">{title}</span>
+          </div>
+        )}
+        {prompt && <Markdown text={prompt} />}
+      </Fragment>
+    ),
+  };
+};
+
+export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
+  "codex/fileChange": fileChangeView,
+  "codex/apply_patch": applyPatchView,
+  "codex/exec": execView,
+  "codex/wait": waitView,
+  "codex/webSearch": textSubtitle("query"),
+  "codex/commandExecution": shellView(),
+  "codex/local_shell_call": shellView(),
+  "codex/exec_command": shellView(),
+  "claude/Edit": editView,
+  "claude/Write": writeView,
+  "claude/TodoWrite": todoView,
+  "claude/AskUserQuestion": askQuestionView,
+  "claude/ExitPlanMode": markdownView("plan"),
+  "claude/Task": taskPromptView("subagent_type", "agent_type"),
+  "claude/Agent": taskPromptView("agent_type", "agentType", true),
+  "claude/WebSearch": textSubtitle("query"),
+  "claude/WebFetch": webFetchView,
+  "claude/Bash": shellView("bash"),
+  "claude/Read": readView,
+  "claude/Glob": fileSearchView,
+  "claude/Grep": fileSearchView,
+  "claude/SendMessage": sendMessageView,
+  "claude/Skill": skillView,
+  "claude/TaskCreate": taskCreateView,
+  "claude/TaskUpdate": taskUpdateView,
+  "claude/TaskOutput": taskOutputView,
+  "claude/TaskStop": taskStopView,
+  "claude/TaskGet": taskGetView,
+  "claude/TaskList": taskListView,
+  "claude/TeamCreate": textSubtitle("team_name"),
+  "claude/EnterWorktree": textSubtitle("name"),
+  "copilot/task": taskPromptView("subagent_type", "agent_type"),
+  "copilot/bash": shellView(),
+  "copilot/view": copilotView,
+  "copilot/glob": fileSearchView,
+  "copilot/grep": fileSearchView,
+  "copilot/report_intent": textSubtitle("intent"),
+  "cydo:Bash": shellView(),
+  "cydo:UnsandboxedCommand": shellView("unsandboxed"),
+  "cydo:AskUserQuestion": askQuestionView,
+  "cydo:CreateTask": createTaskView,
+  "cydo:Ask": markdownView("message"),
+  "cydo:Answer": markdownView("message"),
+  "cydo:Request": markdownView("message", "to"),
+  "cydo:Task": taskSpecsView,
+  "cydo:Handoff": markdownView("prompt", "continuation"),
+  "cydo:SwitchMode": textSubtitle("continuation"),
+};
+
+export function toolInputView(
   name: string,
   toolServer: string | undefined,
   driver: string | undefined,
   input: Record<string, unknown>,
-  result?: ToolResult,
-  spawnedTids?: ReadonlyMap<number, number>,
-): h.JSX.Element {
-  if (
-    toolIs(name, driver, toolServer, "codex/fileChange") &&
-    Array.isArray(input.changes)
-  ) {
-    return <FileChangeInput input={input} />;
-  }
-  if (toolIs(name, driver, toolServer, "codex/apply_patch")) {
-    return <ApplyPatchInput input={input} />;
-  }
-  if (
-    toolIs(name, driver, toolServer, "codex/exec") &&
-    typeof input.input === "string"
-  ) {
-    return <ExecInput input={input} />;
-  }
-  if (toolIs(name, driver, toolServer, "codex/wait")) {
-    return <WaitInput input={input} />;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Edit") &&
-    "old_string" in input &&
-    "new_string" in input
-  ) {
-    return <EditInput input={input} result={result} />;
-  }
-  if (
-    isFileWriteTool(name, driver, toolServer) &&
-    "file_path" in input &&
-    "content" in input
-  ) {
-    return <WriteInput input={input} />;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/TodoWrite") &&
-    Array.isArray(input.todos)
-  ) {
-    return formatTodoWriteInput(input);
-  }
-  if (
-    toolIs(
-      name,
-      driver,
-      toolServer,
-      "claude/AskUserQuestion",
-      "cydo:AskUserQuestion",
-    ) &&
-    Array.isArray(input.questions)
-  ) {
-    return <AskUserQuestionInput input={input} result={result} />;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/ExitPlanMode") &&
-    typeof input.plan === "string"
-  ) {
-    const { plan, ...remaining } = input;
-    return formatGenericInput(remaining, <Markdown text={plan} />);
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Task", "copilot/task") &&
-    typeof input.prompt === "string"
-  ) {
-    const { prompt, description, subagent_type, agent_type, ...remaining } =
-      input;
-    if (typeof description !== "string") {
-      if ("description" in input) remaining.description = description;
-      if ("subagent_type" in input) remaining.subagent_type = subagent_type;
-      if ("agent_type" in input) remaining.agent_type = agent_type;
-    } else if (typeof subagent_type === "string") {
-      if ("agent_type" in input) remaining.agent_type = agent_type;
-    } else if ("subagent_type" in input) {
-      remaining.subagent_type = subagent_type;
-    }
-    return formatGenericInput(remaining, <Markdown text={prompt} />);
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Agent") &&
-    typeof input.prompt === "string"
-  ) {
-    const { prompt, agent_type, agentType, ...remaining } = input;
-    if (typeof agent_type === "string" && "agentType" in input)
-      remaining.agentType = agentType;
-    if (typeof agent_type !== "string" && "agent_type" in input)
-      remaining.agent_type = agent_type;
-    return formatGenericInput(remaining, <Markdown text={prompt} />);
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/WebSearch", "codex/webSearch") &&
-    typeof input.query === "string"
-  ) {
-    const { query, ...remaining } = input;
-    return formatGenericInput(remaining);
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/WebFetch") &&
-    typeof input.url === "string"
-  ) {
-    const { url, prompt, ...remaining } = input;
-    if ("prompt" in input && typeof prompt !== "string")
-      remaining.prompt = prompt;
-    return formatGenericInput(
-      remaining,
-      typeof prompt === "string" ? <Markdown text={prompt} /> : undefined,
-    );
-  }
-  if (
-    isShellTool(name, driver, toolServer) &&
-    (typeof input.command === "string" || typeof input.cmd === "string")
-  ) {
-    const { description, timeout, run_in_background, cwd, ...remaining } =
-      input;
-    const bash = toolIs(name, driver, toolServer, "claude/Bash");
-    const unsandboxed = toolIs(
-      name,
-      driver,
-      toolServer,
-      "cydo:UnsandboxedCommand",
-    );
-    if ("description" in input && typeof description !== "string")
-      remaining.description = description;
-    if (
-      "timeout" in input &&
-      !((bash || unsandboxed) && typeof timeout === "number")
-    )
-      remaining.timeout = timeout;
-    if ("run_in_background" in input && !(bash && run_in_background === true))
-      remaining.run_in_background = run_in_background;
-    if ("cwd" in input && !(unsandboxed && typeof cwd === "string"))
-      remaining.cwd = cwd;
-    return <ShellCommandInput input={remaining} result={result} />;
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/Read") &&
-    typeof input.file_path === "string"
-  ) {
-    const { file_path, offset, limit, ...remaining } = input;
-    if ("offset" in input && typeof offset !== "number")
-      remaining.offset = offset;
-    if ("limit" in input && typeof limit !== "number") remaining.limit = limit;
-    return formatGenericInput(remaining);
-  }
-  if (
-    toolIs(name, driver, toolServer, "copilot/view") &&
-    typeof input.path === "string"
-  ) {
-    const { path, view_range, ...remaining } = input;
-    if (
-      "view_range" in input &&
-      !(
-        Array.isArray(view_range) &&
-        (view_range.length === 1 || view_range.length === 2)
-      )
-    )
-      remaining.view_range = view_range;
-    return formatGenericInput(remaining);
-  }
-  if (
-    isFileSearchTool(name, driver, toolServer) &&
-    typeof input.pattern === "string"
-  ) {
-    const { pattern, glob, path, ...remaining } = input;
-    if ("glob" in input && typeof glob !== "string") remaining.glob = glob;
-    if ("path" in input && typeof path !== "string") remaining.path = path;
-    return formatGenericInput(remaining);
-  }
-  // --- CyDo MCP tools ---
-  if (
-    toolIs(name, driver, toolServer, "cydo:CreateTask") &&
-    typeof input.prompt === "string"
-  ) {
-    const { prompt, ...remaining } = input;
-    return formatGenericInput(remaining, <Markdown text={prompt} />);
-  }
-  if (
-    toolIs(
-      name,
-      driver,
-      toolServer,
-      "cydo:Ask",
-      "cydo:Answer",
-      "cydo:Request",
-    ) &&
-    typeof input.message === "string"
-  ) {
-    const { message, ...remaining } = input;
-    return formatGenericInput(remaining, <Markdown text={message} />);
-  }
-  if (
-    toolIs(name, driver, toolServer, "cydo:Task") &&
-    Array.isArray(input.tasks)
-  ) {
-    return <TaskSpecsInput input={input} spawnedTids={spawnedTids} />;
-  }
-  if (toolIs(name, driver, toolServer, "cydo:Handoff")) {
-    const { continuation, prompt: handoffPrompt, ...remaining } = input;
-    if ("continuation" in input && typeof continuation !== "string")
-      remaining.continuation = continuation;
-    if ("prompt" in input && typeof handoffPrompt !== "string")
-      remaining.prompt = handoffPrompt;
-    return formatGenericInput(
-      remaining,
-      typeof handoffPrompt === "string" ? (
-        <Markdown text={handoffPrompt} />
-      ) : undefined,
-    );
-  }
-  // --- Claude Code built-in tools ---
-  if (toolIs(name, driver, toolServer, "claude/SendMessage")) {
-    const { type, recipient, content, ...remaining } = input;
-    if (!(typeof type === "string" && type) && "type" in input)
-      remaining.type = type;
-    if (
-      !(typeof type === "string" && type && typeof recipient === "string") &&
-      "recipient" in input
-    )
-      remaining.recipient = recipient;
-    if (typeof content !== "string" && "content" in input)
-      remaining.content = content;
-    return formatGenericInput(
-      remaining,
-      typeof content === "string" ? <Markdown text={content} /> : undefined,
-    );
-  }
-  if (toolIs(name, driver, toolServer, "claude/Skill")) {
-    const { skill, args: skillArgs, ...remaining } = input;
-    if ("skill" in input && typeof skill !== "string") remaining.skill = skill;
-    if ("args" in input && typeof skillArgs !== "string")
-      remaining.args = skillArgs;
-    return formatGenericInput(
-      remaining,
-      typeof skillArgs === "string" ? (
-        <pre class="write-content">{skillArgs}</pre>
-      ) : undefined,
-    );
-  }
-  if (
-    toolIs(name, driver, toolServer, "claude/TaskCreate") &&
-    typeof input.subject === "string"
-  ) {
-    return formatTaskCreateInput(input, result);
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskUpdate")) {
-    return formatTaskUpdateInput(input);
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskOutput")) {
-    const { task_id, block, timeout, ...remaining } = input;
-    if (typeof task_id !== "string" || !task_id)
-      return formatGenericInput(input);
-    if (block !== false && "block" in input) remaining.block = block;
-    if (typeof timeout !== "number" && "timeout" in input)
-      remaining.timeout = timeout;
-    return formatGenericInput(remaining);
-  }
-  if (toolIs(name, driver, toolServer, "claude/TaskStop")) {
-    if (typeof input.task_id === "string" && input.task_id) {
-      const { task_id, ...remaining } = input;
-      return formatGenericInput(remaining);
-    }
-    if (typeof input.shell_id === "string" && input.shell_id) {
-      const { shell_id, ...remaining } = input;
-      return formatGenericInput(remaining);
-    }
-  }
-  return formatGenericInput(input);
+  ctx: ToolInputContext,
+): {
+  subtitle: ComponentChildren | null;
+  body: h.JSX.Element;
+  filePaths?: string[];
+} {
+  const key = qualifiedToolKey(name, toolServer, driver);
+  const fields = new InputFields(input);
+  const decoded = Object.hasOwn(toolInputViews, key)
+    ? toolInputViews[key]!(fields, ctx, input)
+    : null;
+  if (!decoded) return { subtitle: null, body: formatGenericInput(input) };
+  return {
+    subtitle: decoded.subtitle ?? null,
+    filePaths: decoded.filePaths,
+    body: formatGenericInput(fields.rest(), decoded.body),
+  };
 }
 
 /**
@@ -2857,34 +2553,13 @@ export const ToolCall = memo(
       boolean | null
     >(null);
     const userToggledInput = useRef(false);
-    const isCreateTask = toolIs(name, driver, toolServer, "cydo:CreateTask");
-    const createdTask =
-      isCreateTask && result && !result.isError
-        ? (parseCreatedTaskResult(result.toolResult) ??
-          parseCreatedTaskResult(extractResultText(result.content)))
-        : undefined;
-    const entryPoint = createdTask?.entry_point ?? input.entry_point;
-    const createTaskTitle =
-      typeof input.title === "string" && input.title
-        ? input.title
-        : typeof input.prompt === "string"
-          ? input.prompt.split("\n", 1)[0]
-          : undefined;
-    const subtitle = isCreateTask ? (
-      <span class="tool-subtitle">
-        {typeof entryPoint === "string" && entryPoint && (
-          <span class="tool-subtitle-tag">{entryPoint}</span>
-        )}{" "}
-        {!createdTask && createTaskTitle}{" "}
-        <span class="tool-subtitle-tag">
-          {createdTask?.status ?? (input.start === true ? "started" : "draft")}
-        </span>
-      </span>
-    ) : (
-      getHeaderSubtitle(name, toolServer, driver, input, result)
-    );
+    const inputView = toolInputView(name, toolServer, driver, input, {
+      result,
+      spawnedTids: enrichment?.spawnedTids,
+    });
     const viewPaths = onViewFile
-      ? getToolCallFilePaths(name, driver, toolServer, input)
+      ? (inputView.filePaths ??
+        getToolCallFilePaths(name, driver, toolServer, input))
       : [];
 
     const filePath =
@@ -2990,7 +2665,10 @@ export const ToolCall = memo(
       ? extractShellActionCommand(result)
       : null;
     const semanticCommand = isShellTool(name, driver, toolServer)
-      ? extractSemanticShellCommand(input, shellActionCommand)
+      ? extractSemanticShellCommand(
+          extractShellInputCommand(input),
+          shellActionCommand,
+        )
       : null;
     const shellSemantic = useShellSemantic(semanticCommand);
     const semantic = shellSemantic?.ok === true ? shellSemantic.value : null;
@@ -3114,6 +2792,7 @@ export const ToolCall = memo(
       >
         <div
           class="tool-header"
+          aria-expanded={inputOpen}
           onClick={(e) => {
             if ((e.target as Element).closest("a")) return;
             userToggledInput.current = true;
@@ -3204,19 +2883,12 @@ export const ToolCall = memo(
             )}
           </span>
           <ToolCallLabel name={name} toolServer={toolServer} />
-          {subtitle}
+          {inputView.subtitle}
           {targetTid !== undefined && (
             <TaskLink
               layout="chip"
               tid={targetTid}
               testId="cydo-call-target-open"
-            />
-          )}
-          {createdTask && (
-            <TaskLink
-              layout="chip"
-              tid={createdTask.tid}
-              testId="cydo-create-task-open"
             />
           )}
           {(toolIs(name, driver, toolServer, "claude/Edit") ||
@@ -3263,15 +2935,7 @@ export const ToolCall = memo(
               ))}
             </div>
           )}
-        {inputOpen &&
-          formatInput(
-            name,
-            toolServer,
-            driver,
-            input,
-            result,
-            enrichment?.spawnedTids,
-          )}
+        {inputOpen && inputView.body}
         {children}
         {result && hasResultContent && (
           <div class="tool-result-section">

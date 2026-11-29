@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
 import { createRef } from "preact";
 import { act } from "preact/test-utils";
-import { toolInputFields } from "../test-support/toolInputFields";
-import { mcpInputCollisions } from "../test-support/mcpInputCollisions";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { renderToString } from "preact-render-to-string";
 import { PermissionPromptForm, formatTimeLeft } from "./PermissionPromptForm";
+import { ToolCall } from "./ToolCall";
 
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
@@ -42,67 +41,14 @@ describe("PermissionPromptForm", () => {
 
 const roots = ownedRoots();
 
-it.each(mcpInputCollisions)(
-  "renders example:$name fields generically",
-  ({ name, input }) => {
-    const root = roots.create();
-    roots.render(
-      <PermissionPromptForm
-        toolName={name}
-        tool_server="example"
-        driver={name === name.toLowerCase() ? "copilot" : "claude"}
-        input={input}
-        onAllow={() => {}}
-        onDeny={() => {}}
-        onCancelTimeout={() => {}}
-      />,
-      root,
-    );
-    expect(
-      Array.from(
-        root.querySelectorAll(".field-label"),
-        (label) => label.textContent,
-      ),
-    ).toEqual(Object.keys(input).map((key) => key + ":"));
-    expect(
-      root.querySelector(".permission-prompt-tool-details")?.textContent,
-    ).toBe("");
-  },
-);
-
-it.each(toolInputFields)(
-  "shows remaining $name inputs",
-  ({ name, toolServer, input, field }) => {
-    const root = roots.create();
-    roots.render(
-      <PermissionPromptForm
-        toolName={name}
-        tool_server={toolServer}
-        driver="claude"
-        input={input}
-        onAllow={() => {}}
-        onDeny={() => {}}
-        onCancelTimeout={() => {}}
-      />,
-      root,
-    );
-    expect(
-      Array.from(
-        root.querySelectorAll(".tool-input-field"),
-        (row) => row.textContent,
-      ),
-    ).toContain(field);
-  },
-);
-
-it("shows the MCP server alongside a built-in tool name", () => {
+it("renders an example:Read prompt generically and identifies the MCP server", () => {
   const root = roots.create();
   roots.render(
     <PermissionPromptForm
-      toolName="Bash"
+      toolName="Read"
       tool_server="example"
       driver="claude"
-      input={{ command: "inspect" }}
+      input={{ file_path: "/sample/read.txt", limit: 5 }}
       onAllow={() => {}}
       onDeny={() => {}}
       onCancelTimeout={() => {}}
@@ -111,7 +57,91 @@ it("shows the MCP server alongside a built-in tool name", () => {
   );
   const title = root.querySelector(".permission-prompt-tool");
   expect(title?.querySelector(".tool-server")?.textContent).toBe("example");
-  expect(title?.querySelector(".tool-name")?.textContent).toBe("Bash");
+  expect(title?.querySelector(".tool-name")?.textContent).toBe("Read");
+  expect(
+    root.querySelector(".permission-prompt-tool-details")?.textContent,
+  ).toBe("");
+  expect(
+    Array.from(
+      root.querySelectorAll(".permission-prompt-input .tool-input-field"),
+      (row) => row.textContent,
+    ),
+  ).toEqual(["file_path: /sample/read.txt", "limit: 5"]);
+});
+
+it("shows the Claude Read path in the prompt details and the extra field in the body", () => {
+  const root = roots.create();
+  roots.render(
+    <PermissionPromptForm
+      toolName="Read"
+      driver="claude"
+      input={{ file_path: "/sample/read.txt", extra: "sample value" }}
+      onAllow={() => {}}
+      onDeny={() => {}}
+      onCancelTimeout={() => {}}
+    />,
+    root,
+  );
+  expect(
+    root.querySelector(".permission-prompt-tool-details .tool-subtitle-path")
+      ?.textContent,
+  ).toBe("/sample/read.txt");
+  expect(
+    root.querySelector(".permission-prompt-input .tool-input-field")
+      ?.textContent,
+  ).toBe("extra: sample value");
+});
+
+it("shows the same pending CreateTask subtitle in the prompt and transcript", () => {
+  const root = roots.create();
+  const input = {
+    title: "Review the build",
+    entry_point: "agentic",
+    start: false,
+    prompt: "Inspect the build output",
+  };
+  roots.render(
+    <PermissionPromptForm
+      toolName="CreateTask"
+      tool_server="cydo"
+      driver="claude"
+      input={input}
+      onAllow={() => {}}
+      onDeny={() => {}}
+      onCancelTimeout={() => {}}
+    />,
+    root,
+  );
+  const transcript = roots.create();
+  roots.render(
+    <ToolCall
+      name="CreateTask"
+      toolServer="cydo"
+      driver="claude"
+      input={input}
+    />,
+    transcript,
+  );
+
+  const details = root.querySelector(".permission-prompt-tool-details");
+  expect(details?.textContent).toContain(input.title);
+  expect(
+    Array.from(
+      details!.querySelectorAll(".tool-subtitle-tag"),
+      (tag) => tag.textContent,
+    ),
+  ).toEqual(["agentic", "draft"]);
+  expect(details?.textContent).toBe(
+    transcript.querySelector(".tool-header .tool-subtitle")?.textContent,
+  );
+  const body = root.querySelector(".permission-prompt-input");
+  expect(body?.textContent).toContain(input.prompt);
+  expect(
+    Array.from(
+      body!.querySelectorAll(".tool-input-field"),
+      (row) => row.textContent,
+    ),
+  ).toEqual(["entry_point: agentic", "start: false"]);
 });
 
 it("renders an unsandboxed shell prompt with its description, command, cwd, and timeout", async () => {

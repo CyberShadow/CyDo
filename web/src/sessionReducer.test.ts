@@ -6,6 +6,8 @@ import {
   rejectOrdinarySubmission,
 } from "./sessionReducer";
 import { makeTaskState, TaskState } from "./types";
+import { toolInputView } from "./components/ToolCall";
+import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
 import bashEditDiff from "./testFixtures/claude-bash-edit-diff.json";
 
 function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
@@ -1647,6 +1649,25 @@ describe("tracked file edits", () => {
       mode: "patch_text",
       patchText: "*** Update File: docs/readme.md\n@@ -1 +1 @@\n-old\n+new",
     });
+  });
+
+  it("tracks the path offered by View File for competing apply_patch aliases", () => {
+    const input = applyPatchCompetingAliases;
+    const next = reduceMessage(
+      { ...makeState(), agentName: "work-codex", driver: "codex" },
+      asEvent({
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "ap-competing-aliases",
+        name: "apply_patch",
+        input,
+      }),
+    );
+    const [viewPath] =
+      toolInputView("apply_patch", undefined, "codex", input, {}).filePaths ??
+      [];
+    expect(viewPath).toBe("/first.txt");
+    expect([...next.trackedFiles.keys()]).toEqual([viewPath]);
   });
 
   it("keeps claude Write tracking behavior", () => {

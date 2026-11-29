@@ -1,9 +1,10 @@
+import { InputFields, object, oneOf, string, text } from "./inputFields";
 import type { BashEditDiff, FileChangePayload, FileEditOp } from "../types";
 import {
   looksLikePatchText,
   parseApplyPatchSections,
+  type ApplyPatchSection,
   parsePatchHunksFromText,
-  parsePatchTextFromInput,
   type PatchHunk,
 } from "./patches";
 
@@ -71,196 +72,99 @@ export function getBashEditDiffFileChanges(
   });
 }
 
-function parseFileChangeOperation(
-  kind: unknown,
-  op: unknown,
-  diffText: string | null,
-): {
-  label: string;
-  type: "add" | "update" | "delete" | "other";
-} {
-  const opType = typeof op === "string" ? op : null;
-  const kindType =
-    kind &&
-    typeof kind === "object" &&
-    !Array.isArray(kind) &&
-    typeof (kind as Record<string, unknown>).type === "string"
-      ? ((kind as Record<string, unknown>).type as string)
-      : typeof kind === "string"
-        ? kind
-        : null;
-  const normalized = (kindType ?? opType)?.trim().toLowerCase();
+const decodeCodexPatchKind = object((fields) => {
+  const op = fields.take("type", oneOf("add", "delete", "update"));
+  // Codex app-server v2 FileUpdateChange.kind uses PatchChangeKind.
+  // The update variant's optional move_path has no destination when null.
+  if (op === "update") fields.take("move_path", oneOf(null));
+  return op === undefined ? undefined : { op };
+});
 
-  if (normalized === "add" || normalized === "create" || normalized === "new") {
-    return { label: "Add", type: "add" };
+export function decodeCodexFileChange(raw: unknown):
+  | {
+      change: NormalizedFileChange;
+      diff: string;
+      rest: Record<string, unknown>;
+      kindRest: Record<string, unknown>;
+    }
+  | undefined {
+  const decoded = decodeCodexChange(raw);
+  if (decoded === undefined) return undefined;
+  const { path, kind, diff, rest } = decoded;
+  const { op } = kind;
+  const change: NormalizedFileChange = {
+    path,
+    op,
+    label: { add: "Add", delete: "Delete", update: "Patch" }[op],
+    raw,
+  };
+  if (op === "add") {
+    change.oldText = "";
+    change.newText = change.content = diff;
+  } else if (op === "delete") {
+    change.oldText = change.content = diff;
+    change.newText = "";
+  } else if (looksLikePatchText(diff)) {
+    change.patchText = diff;
+    change.patchHunks = parsePatchHunksFromText(diff) ?? undefined;
+  } else {
+    change.content = diff;
   }
-  if (
-    normalized === "update" ||
-    normalized === "patch" ||
-    normalized === "modify" ||
-    normalized === "edit"
-  ) {
-    return { label: "Patch", type: "update" };
-  }
-  if (normalized === "delete" || normalized === "remove") {
-    return { label: "Delete", type: "delete" };
-  }
-
-  if (diffText && looksLikePatchText(diffText)) {
-    return { label: "Patch", type: "update" };
-  }
-  if (normalized && normalized.length > 0) {
-    const label = normalized[0]!.toUpperCase() + normalized.slice(1);
-    return { label, type: "other" };
-  }
-  return { label: "Change", type: "other" };
+  return { change, diff, rest, kindRest: kind.rest };
 }
+
+const decodeCodexChange = object((fields) => {
+  const path = fields.take("path", text);
+  const kind = fields.take("kind", decodeCodexPatchKind);
+  const diff = fields.take("diff", string);
+  if (path === undefined || kind === undefined || diff === undefined)
+    return undefined;
+  return { path, kind, diff };
+});
 
 export function parseCodexFileChanges(input: Record<string, unknown>): {
   changes: NormalizedFileChange[];
   unparsed: unknown[];
 } {
-  if (!Array.isArray(input.changes)) return { changes: [], unparsed: [] };
-
   const changes: NormalizedFileChange[] = [];
   const unparsed: unknown[] = [];
-
-  for (const rawChange of input.changes) {
-    if (
-      !rawChange ||
-      typeof rawChange !== "object" ||
-      Array.isArray(rawChange)
-    ) {
-      unparsed.push(rawChange);
-      continue;
+  if (Array.isArray(input.changes)) {
+    for (const raw of input.changes) {
+      const decoded = decodeCodexFileChange(raw);
+      if (decoded === undefined) unparsed.push(raw);
+      else changes.push(decoded.change);
     }
-    const change = rawChange as Record<string, unknown>;
-    const path =
-      typeof change.path === "string"
-        ? change.path
-        : typeof change.file_path === "string"
-          ? change.file_path
-          : null;
-    const diffText = typeof change.diff === "string" ? change.diff : null;
-    const patchText =
-      typeof change.patchText === "string" ? change.patchText : null;
-    const contentText =
-      typeof change.content === "string" ? change.content : null;
-    const oldString =
-      typeof change.old_string === "string"
-        ? change.old_string
-        : typeof change.oldString === "string"
-          ? change.oldString
-          : null;
-    const newString =
-      typeof change.new_string === "string"
-        ? change.new_string
-        : typeof change.newString === "string"
-          ? change.newString
-          : null;
-    const hasOperation =
-      typeof change.op === "string" ||
-      typeof change.kind === "string" ||
-      (change.kind &&
-        typeof change.kind === "object" &&
-        !Array.isArray(change.kind) &&
-        typeof (change.kind as Record<string, unknown>).type === "string");
-    const hasBodyLike =
-      typeof diffText === "string" ||
-      typeof patchText === "string" ||
-      typeof contentText === "string" ||
-      typeof oldString === "string" ||
-      typeof newString === "string";
-
-    if (!path && !hasOperation && !hasBodyLike) {
-      unparsed.push(rawChange);
-      continue;
-    }
-
-    const bodyText = diffText ?? patchText ?? contentText;
-    const body = typeof bodyText === "string" ? bodyText : null;
-    const operation = parseFileChangeOperation(
-      change.kind,
-      change.op,
-      bodyText,
-    );
-
-    if (operation.type === "add") {
-      const newText = newString ?? contentText ?? diffText ?? patchText ?? "";
-      changes.push({
-        path,
-        op: "add",
-        label: operation.label,
-        oldText: "",
-        newText,
-        content: newText,
-        raw: rawChange,
-      });
-      continue;
-    }
-
-    if (operation.type === "delete") {
-      const oldText = oldString ?? diffText ?? contentText ?? patchText ?? "";
-      changes.push({
-        path,
-        op: "delete",
-        label: operation.label,
-        oldText,
-        newText: "",
-        content: oldText,
-        raw: rawChange,
-      });
-      continue;
-    }
-
-    if (typeof oldString === "string" && typeof newString === "string") {
-      changes.push({
-        path,
-        op: operation.type === "update" ? "update" : "other",
-        label: operation.label,
-        oldText: oldString,
-        newText: newString,
-        raw: rawChange,
-      });
-      continue;
-    }
-
-    if (body && looksLikePatchText(body)) {
-      changes.push({
-        path,
-        op: operation.type === "update" ? "update" : "other",
-        label: operation.label,
-        patchText: body,
-        patchHunks: parsePatchHunksFromText(body) ?? undefined,
-        raw: rawChange,
-      });
-      continue;
-    }
-
-    if (body) {
-      changes.push({
-        path,
-        op: operation.type === "update" ? "update" : "other",
-        label: operation.label,
-        content: body,
-        raw: rawChange,
-      });
-      continue;
-    }
-
-    unparsed.push(rawChange);
   }
-
   return { changes, unparsed };
+}
+
+export function decodeApplyPatchInput(
+  fields: InputFields,
+): { patchText: string; changes: NormalizedFileChange[] } | undefined {
+  const patchText =
+    fields.take("input", text) ??
+    fields.take("patchText", text) ??
+    fields.take("patch", text) ??
+    fields.take("diff", text);
+  return patchText === undefined
+    ? undefined
+    : { patchText, changes: applyPatchChanges(patchText) };
+}
+
+export function applyPatchChanges(patchText: string): NormalizedFileChange[] {
+  return normalizeApplyPatchSections(parseApplyPatchSections(patchText));
 }
 
 export function getApplyPatchFileChanges(
   input: Record<string, unknown>,
 ): NormalizedFileChange[] {
-  const patchText = parsePatchTextFromInput(input);
-  if (!patchText) return [];
+  return decodeApplyPatchInput(new InputFields(input))?.changes ?? [];
+}
 
-  return parseApplyPatchSections(patchText).map((section) => ({
+function normalizeApplyPatchSections(
+  sections: ApplyPatchSection[],
+): NormalizedFileChange[] {
+  return sections.map((section) => ({
     path: section.path,
     op: section.op,
     label:

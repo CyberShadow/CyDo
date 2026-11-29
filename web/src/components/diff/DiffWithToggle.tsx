@@ -11,7 +11,7 @@ export function DiffWithToggle({
 }: {
   children: ComponentChildren;
   rawText: string;
-  rawLanguage?: string;
+  rawLanguage?: string | null;
   defaultSource?: boolean;
 }) {
   const tokens = useHighlight(rawText, rawLanguage);

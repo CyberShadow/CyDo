@@ -8,9 +8,17 @@ import {
   it,
   vi,
 } from "vitest";
-import { h } from "preact";
-import { toolInputFields } from "../test-support/toolInputFields";
-import { mcpInputCollisions } from "../test-support/mcpInputCollisions";
+import { Fragment, h } from "preact";
+import { ApplyPatchChanges } from "./FileChangeRow";
+import {
+  getApplyPatchFileChanges,
+  getNormalizedFilePaths,
+} from "../lib/fileChanges";
+import {
+  applyPatchCompetingAliases,
+  toolInputFixtures,
+  type ToolInputFixture,
+} from "../test-support/toolInputFixtures";
 import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
@@ -34,6 +42,8 @@ import {
   callTargetTid,
   formatCydoTaskResultItem,
   getCydoTaskResultItems,
+  toolInputView,
+  toolInputViews,
 } from "./ToolCall";
 
 beforeAll(() => {
@@ -320,66 +330,937 @@ function renderCodexFileChangeInput(
   );
 }
 
-describe("MCP tool inputs", () => {
+function fieldLabels(root: HTMLElement): string[] {
+  return Array.from(
+    root.querySelectorAll(".field-label"),
+    (label) => label.textContent,
+  );
+}
+
+function fieldRows(root: HTMLElement, key: string): Element[] {
+  return Array.from(root.querySelectorAll(".field-label"))
+    .filter((label) => label.textContent === key + ":")
+    .map((label) => label.parentElement!);
+}
+
+function inputLeaves(
+  value: unknown,
+  path: string[] = [],
+): Array<[string[], unknown]> {
+  if (value === null || typeof value !== "object") return [[path, value]];
+  return Object.entries(value).flatMap(([key, child]) =>
+    inputLeaves(child, [...path, key]),
+  );
+}
+
+function inputObject(
+  input: Record<string, unknown>,
+  path: string[],
+): Record<string, unknown> {
+  return path.reduce(
+    (value, key) => value[key] as Record<string, unknown>,
+    input,
+  );
+}
+
+describe("tool input views", () => {
   const roots = ownedRoots();
 
-  it.each(mcpInputCollisions)(
-    "renders example:$name fields generically",
-    async ({ name, input }) => {
+  function renderInput(
+    root: HTMLDivElement,
+    fixture: ToolInputFixture,
+    input = fixture.sample,
+    toolServer = fixture.toolServer,
+  ) {
+    const view = toolInputView(
+      fixture.name,
+      toolServer,
+      fixture.driver,
+      input,
+      fixture.ctx ?? {},
+    );
+    roots.render(
+      withTaskLinks(h(Fragment, null, view.subtitle, view.body)),
+      root,
+    );
+    return view;
+  }
+
+  function expectSpecialized(
+    root: HTMLElement,
+    sample: Record<string, unknown>,
+  ) {
+    for (const key of Object.keys(sample)) {
+      expect(fieldLabels(root)).not.toContain(key + ":");
+    }
+  }
+
+  it("has a fixture for every registered view", () => {
+    expect(Object.keys(toolInputFixtures).sort()).toEqual(
+      Object.keys(toolInputViews).sort(),
+    );
+  });
+
+  function showsDerived(
+    root: HTMLElement,
+    rendering: ReturnType<NonNullable<ToolInputFixture["derived"]>[string]>,
+  ): boolean {
+    return (
+      rendering !== undefined &&
+      (rendering.absent === undefined ||
+        root.querySelector(rendering.absent) === null) &&
+      Array.from(root.querySelectorAll(rendering.selector)).some(
+        (element) =>
+          rendering.text === undefined ||
+          element.textContent === rendering.text,
+      )
+    );
+  }
+
+  describe.each(Object.entries(toolInputFixtures))("%s", (_key, fixture) => {
+    const { sample, nested = [], derived = {} } = fixture;
+    const leaves = inputLeaves(sample);
+
+    it("shows the sample in the specialized view", async () => {
       const root = roots.create();
+      renderInput(root, fixture);
+      expectSpecialized(root, sample);
+      for (const [path, value] of leaves) {
+        const expectation = derived[path.join(".")];
+        if (expectation) {
+          const rendering = expectation(value);
+          expect(showsDerived(root, rendering), path.join(".")).toBe(true);
+          expect(fieldRows(root, path.at(-1)!), path.join(".")).toHaveLength(0);
+        }
+      }
+      const visible = leaves.filter(
+        ([path, value]) =>
+          !derived[path.join(".")] &&
+          (typeof value === "string" || typeof value === "number"),
+      );
+      await actPoll({
+        description: "sample values in the tool input",
+        ready: () =>
+          visible.every(([, value]) =>
+            root.textContent.includes(String(value)),
+          ),
+      });
+      for (const [path, value] of visible) {
+        expect(root.textContent, path.join(".")).toContain(String(value));
+      }
+    });
+
+    it("shows an unknown field without falling back", () => {
+      const root = roots.create();
+      renderInput(root, fixture, { ...sample, zz_unknown: "zz-sentinel" });
+      expectSpecialized(root, sample);
+      expect(
+        fieldRows(root, "zz_unknown").map((row) => row.textContent),
+      ).toEqual(["zz_unknown: zz-sentinel"]);
+    });
+
+    for (const path of nested) {
+      it(`shows an unknown field inside ${path}`, () => {
+        const input = structuredClone(sample);
+        inputObject(input, path.split(".")).zz_nested = "zz-nested-sentinel";
+        const root = roots.create();
+        renderInput(root, fixture, input);
+        const nesting: Record<string, string> = {
+          "changes.0": ".filechange-change",
+          "changes.0.kind":
+            ".filechange-change .tool-input-field:has(> .field-label)",
+          "todos.0": ".todo-list > div:has(> .todo-item)",
+          "questions.0": ".ask-question",
+          "questions.0.options.0": ".ask-question .ask-option",
+          "tasks.0": ".cydo-task-spec",
+        };
+        const row = fieldRows(root, "zz_nested")[0];
+        expect(row?.textContent).toBe("zz_nested: zz-nested-sentinel");
+        expect(row?.closest(nesting[path]!)).not.toBeNull();
+        if (path === "changes.0.kind") {
+          expect(fieldRows(root, "kind")).toHaveLength(1);
+          expect(fieldRows(root, "kind")[0]?.contains(row!)).toBe(true);
+        }
+      });
+    }
+
+    for (const [path, original] of leaves) {
+      const dottedPath = path.join(".");
+      const ownerPath = path.slice(0, -1);
+      const key = path.at(-1)!;
+      it(`preserves unexpected values at ${dottedPath}`, async () => {
+        const root = roots.create();
+        for (const value of [null, "", " \t  ", 0, true, {}, [], "zz-other"]) {
+          if (JSON.stringify(value) === JSON.stringify(original)) continue;
+          const input = structuredClone(sample);
+          inputObject(input, ownerPath)[key] = value;
+          renderInput(root, fixture, input);
+          const hasRemainder = () =>
+            fieldRows(root, key).length > 0 ||
+            ownerPath.some((ancestor, index) =>
+              fieldRows(root, ancestor).some((row) => {
+                const block = row.querySelector(".field-value-block");
+                if (!block) return false;
+                const displayed: unknown = JSON.parse(block.textContent);
+                const leaf = path
+                  .slice(index + 1)
+                  .reduce<unknown>(
+                    (parent, segment) =>
+                      parent !== null && typeof parent === "object"
+                        ? (parent as Record<string, unknown>)[segment]
+                        : undefined,
+                    displayed,
+                  );
+                return JSON.stringify(leaf) === JSON.stringify(value);
+              }),
+            );
+          const expectation = derived[dottedPath];
+          const derivedRendering = expectation?.(value);
+          const visible = () =>
+            expectation
+              ? derivedRendering === undefined
+                ? hasRemainder()
+                : showsDerived(root, derivedRendering)
+              : hasRemainder() ||
+                ((typeof value === "number" ||
+                  (typeof value === "string" && value !== "")) &&
+                  root.textContent.includes(String(value)));
+          if (
+            !visible() &&
+            expectation === undefined &&
+            (typeof value === "number" ||
+              (typeof value === "string" && value !== ""))
+          ) {
+            await actPoll({
+              description: `${dottedPath} = ${JSON.stringify(value)} in the tool input`,
+              ready: visible,
+            });
+          }
+          expect(
+            visible(),
+            `${dottedPath} = ${JSON.stringify(value)} rendered as ${root.textContent}`,
+          ).toBe(true);
+        }
+      });
+    }
+
+    it("renders an MCP tool with the same name generically", () => {
+      const root = roots.create();
+      const view = renderInput(root, fixture, sample, "example");
+      expect(view.subtitle).toBeNull();
+      expect(fieldLabels(root)).toEqual(
+        Object.keys(sample).map((key) => key + ":"),
+      );
+    });
+  });
+
+  it.each([
+    {
+      tool: "claude/Read",
+      input: { file_path: "", offset: 5 },
+      fields: ['file_path: ""', "offset: 5"],
+    },
+    {
+      tool: "claude/Grep",
+      input: { pattern: "p", glob: "" },
+      fields: ['glob: ""'],
+    },
+    {
+      tool: "claude/Task",
+      input: { prompt: "x", subagent_type: "" },
+      fields: ['subagent_type: ""'],
+    },
+    {
+      tool: "claude/SendMessage",
+      input: { type: "message", recipient: "" },
+      fields: ['recipient: ""'],
+    },
+    {
+      tool: "codex/fileChange",
+      input: {
+        changes: [
+          { path: "/a", kind: { type: "add" }, diff: "x", old_string: "y" },
+        ],
+      },
+      fields: ["old_string: y"],
+    },
+    {
+      tool: "claude/Edit",
+      input: { file_path: "/f", old_string: null, new_string: "t" },
+      fields: ["file_path: /f", "old_string: null", "new_string: t"],
+    },
+  ])(
+    "keeps rejected or unhandled $tool fields visible ($fields)",
+    ({ tool, input, fields }) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures[tool]!, input);
+      const rows = Array.from(
+        root.querySelectorAll(".field-label"),
+        (label) => label.parentElement!.textContent,
+      );
+      expect(rows).toEqual(fields);
+    },
+  );
+
+  it("distinguishes a limit-only Read from a Read with an explicit offset", () => {
+    const root = roots.create();
+    const fixture = toolInputFixtures["claude/Read"]!;
+    const input = { file_path: "/sample/read.txt", limit: 5 };
+    renderInput(root, fixture, input);
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+      "(first 5 lines)",
+    );
+    expectSpecialized(root, input);
+    renderInput(root, fixture, { ...input, offset: 1 });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe("(1–5)");
+    expectSpecialized(root, { ...input, offset: 1 });
+  });
+
+  const updateDiff = "@@ -1 +1 @@\n-old content\n+new content\n";
+
+  it.each([
+    {
+      type: "add",
+      tag: "Add",
+      diff: "added content",
+      selector: ".diff-added",
+      content: "added content",
+    },
+    {
+      type: "delete",
+      tag: "Delete",
+      diff: "deleted content",
+      selector: ".diff-removed",
+      content: "deleted content",
+    },
+    {
+      type: "update",
+      tag: "Patch",
+      diff: updateDiff,
+      selector: ".diff-added",
+      content: "new content",
+    },
+  ])(
+    "renders the Codex $type operation distinctly",
+    ({ type, tag, diff, selector, content }) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures["codex/fileChange"]!, {
+        changes: [{ path: "/sample/change.txt", kind: { type }, diff }],
+      });
+      expect(root.querySelector(".tool-subtitle-tag")?.textContent).toBe(tag);
+      expect(root.querySelector(selector)?.textContent).toContain(content);
+      if (type === "update") {
+        expect(root.querySelector(".diff-header")?.textContent).toContain(
+          "@@ -1,1 +1,1 @@",
+        );
+        expect(root.querySelector(".diff-removed")?.textContent).toContain(
+          "old content",
+        );
+      }
+      expect(root.querySelector("pre.write-content")).toBeNull();
+      expect(fieldLabels(root)).toEqual([]);
+    },
+  );
+
+  describe("taken patch text stays exactly reachable", () => {
+    async function reachableSourceTexts(root: HTMLElement): Promise<string[]> {
+      const sources = new Set<string>();
+      const collect = () => {
+        for (const pre of root.querySelectorAll("pre"))
+          sources.add(pre.textContent);
+      };
+      collect();
+      let toggle: HTMLButtonElement | null;
+      while ((toggle = root.querySelector('[title="Show source"]')) !== null) {
+        const button = toggle;
+        await act(() => {
+          button.click();
+        });
+        collect();
+      }
+      return [...sources];
+    }
+
+    const patchStart = "*** Begin Patch";
+    const patchEnd = "*** End Patch";
+    const section = "*** Add File: x.txt\n+patch content";
+    const framedPatch = [patchStart, section, patchEnd].join("\n");
+    const implicitDiff = "@@ -1 +1 @@\n-a\n+b";
+    const explicitDiff = "@@ -1,1 +1,1 @@\n-a\n+b";
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg">\n<text>old</text>\n</svg>';
+    const markdownDiff =
+      "@@ -1,3 +1,3 @@\n # Heading\n-old paragraph\n+new paragraph\n keep line\n";
+    const svgDiff =
+      '@@ -1,3 +1,3 @@\n <svg xmlns="http://www.w3.org/2000/svg">\n-<text>old</text>\n+<text>new</text>\n </svg>';
+    const fileChange = (type: string, path: string, diff: string) => ({
+      changes: [{ path, kind: { type }, diff }],
+    });
+
+    const applyRows = [
+      { name: "trailing spaces", source: framedPatch + "\n   " },
+      {
+        name: "leading spaces",
+        source: "  \n--- a/x\n+++ b/x\n" + implicitDiff,
+      },
+      {
+        name: "preamble and trailer",
+        source: [
+          patchStart,
+          "sentinel preamble",
+          section,
+          patchEnd,
+          "sentinel trailer",
+        ].join("\n"),
+      },
+      { name: "missing end", source: [patchStart, section].join("\n") },
+      { name: "missing begin", source: [section, patchEnd].join("\n") },
+      {
+        name: "repeated begin",
+        source: [patchStart, patchStart, section, patchEnd].join("\n"),
+      },
+      {
+        name: "truncated hunk",
+        source: "--- a/wrong.txt\n+++ b/wrong.txt\n@@ -1,2 +1,2 @@\n-old\n+new",
+      },
+    ].map(({ name, source }) => ({
+      name,
+      key: "codex/apply_patch",
+      input: { input: source },
+      source,
+      field: "input",
+      preview: ".filechange-list",
+      rendered: undefined,
+    }));
+
+    type RenderedContent = {
+      selector: string;
+      text: string;
+      svgImage?: boolean;
+    };
+    const beforeImage = ".svg-diff-side:first-child img";
+    const afterImage = ".svg-diff-side:last-child img";
+
+    const fileRows: Array<{
+      name: string;
+      type?: string;
+      path?: string;
+      source: string;
+      preview?: string;
+      rendered?: RenderedContent[];
+    }> = [
+      { name: "implicit hunk counts", source: implicitDiff },
+      { name: "final newline", source: implicitDiff + "\n" },
+      { name: "explicit hunk counts", source: explicitDiff },
+      {
+        name: "large original line number",
+        source: "@@ -9007199254740993 +1 @@\n-old\n+new",
+      },
+      {
+        name: "preamble",
+        source: "sentinel before first hunk\n" + implicitDiff,
+      },
+      {
+        name: "index metadata",
+        source: "index a1234..b9876 100644\n" + implicitDiff,
+      },
+      {
+        name: "hunk header suffix",
+        source: implicitDiff.replace("@@\n", "@@ function name\n"),
+      },
+      {
+        name: "missing newline marker",
+        source: implicitDiff + "\n\\ No newline at end of file",
+      },
+      {
+        name: "move trailer",
+        source: implicitDiff + "\n\nMoved to: /sample/new.txt",
+        preview: "pre.write-content",
+      },
+      {
+        name: "file headers",
+        source: "--- /x.txt\n+++ /x.txt\n" + implicitDiff,
+      },
+      {
+        name: "incomplete hunk",
+        source: implicitDiff.replace("-1 +1", "-1,2 +1,2"),
+      },
+      { name: "add with LF", type: "add", source: "a\nb" },
+      { name: "add with CRLF", type: "add", source: "a\r\nb" },
+      { name: "delete with CRLF", type: "delete", source: "a\r\nb" },
+      {
+        name: "delete Markdown",
+        type: "delete",
+        path: "/x.md",
+        source: "# Heading\n",
+        preview: ".markdown-diff-wrap",
+        rendered: [{ selector: ".markdown-diff h1", text: "Heading" }],
+      },
+      {
+        name: "delete SVG",
+        type: "delete",
+        path: "/x.svg",
+        source: svg,
+        preview: ".markdown-diff-wrap",
+        rendered: [
+          { selector: beforeImage, text: "<text>old</text>", svgImage: true },
+        ],
+      },
+      {
+        name: "add Markdown",
+        type: "add",
+        path: "/x.md",
+        source: "# Heading\n",
+        preview: ".write-content-markdown",
+      },
+      {
+        name: "add SVG",
+        type: "add",
+        path: "/x.svg",
+        source: svg,
+        preview: "img",
+      },
+      {
+        name: "update Markdown",
+        path: "/x.md",
+        source: markdownDiff,
+        preview: ".markdown-diff-wrap",
+        rendered: [
+          { selector: ".markdown-diff h1", text: "Heading" },
+          { selector: ".markdown-diff", text: "new paragraph" },
+        ],
+      },
+      {
+        name: "update SVG",
+        path: "/x.svg",
+        source: svgDiff,
+        preview: ".markdown-diff-wrap",
+        rendered: [
+          { selector: beforeImage, text: "<text>old</text>", svgImage: true },
+          { selector: afterImage, text: "<text>new</text>", svgImage: true },
+        ],
+      },
+    ];
+    const codexRows = fileRows.map(
+      ({
+        name,
+        type = "update",
+        path = "/x.txt",
+        source,
+        preview = ".diff-view",
+        rendered,
+      }) => ({
+        name,
+        key: "codex/fileChange",
+        input: fileChange(type, path, source),
+        source,
+        field: "diff",
+        preview,
+        rendered,
+      }),
+    );
+
+    it.each([...applyRows, ...codexRows])(
+      "preserves $key source for $name",
+      async ({ key, input, source, field, preview, rendered }) => {
+        const root = roots.create();
+        renderInput(root, toolInputFixtures[key]!, input);
+        expect(root.querySelector(preview)).not.toBeNull();
+        expect(fieldRows(root, field)).toHaveLength(0);
+        if (rendered) {
+          const toggle = root.querySelector<HTMLButtonElement>(
+            '[title="Show rendered"]',
+          );
+          if (toggle) {
+            await act(() => {
+              toggle.click();
+            });
+          }
+          for (const { selector, text, svgImage } of rendered) {
+            const element = root.querySelector(selector);
+            const content = svgImage
+              ? decodeURIComponent(element?.getAttribute("src") ?? "")
+              : element?.textContent;
+            expect(content).toContain(text);
+          }
+        }
+        expect(await reachableSourceTexts(root)).toContain(source);
+      },
+    );
+
+    it.each([
+      { type: "update", left: implicitDiff, right: implicitDiff + "\n" },
+      { type: "update", left: implicitDiff, right: explicitDiff },
+      { type: "add", left: "a\nb", right: "a\r\nb" },
+    ])(
+      "distinguishes exact $type sources that have equivalent previews",
+      async ({ type, left, right }) => {
+        const leftRoot = roots.create();
+        const rightRoot = roots.create();
+        const fixture = toolInputFixtures["codex/fileChange"]!;
+        renderInput(leftRoot, fixture, fileChange(type, "/x.txt", left));
+        renderInput(rightRoot, fixture, fileChange(type, "/x.txt", right));
+        const leftSources = await reachableSourceTexts(leftRoot);
+        const rightSources = await reachableSourceTexts(rightRoot);
+        expect(leftSources).toContain(left);
+        expect(rightSources).toContain(right);
+        expect(leftSources).not.toEqual(rightSources);
+      },
+    );
+
+    it("preserves the exact patch in the shared shell preview", async () => {
+      const root = roots.create();
+      const patchText = framedPatch + "\nsentinel trailer";
       roots.render(
-        h(ToolCall, {
-          name,
-          driver: name === name.toLowerCase() ? "copilot" : "claude",
-          toolServer: "example",
-          toolUseId: "tool-1",
-          input,
-          onViewFile: vi.fn(),
-        }),
+        h(ApplyPatchChanges, { patchText, alwaysShowMeta: true }),
         root,
       );
-      await act(() => {
-        root.querySelector<HTMLElement>(".tool-header")!.click();
+      expect(root.querySelector(".filechange-list")).not.toBeNull();
+      expect(await reachableSourceTexts(root)).toContain(patchText);
+    });
+  });
+
+  const validAliasPatch =
+    "*** Begin Patch\n*** Add File: /alias.txt\n+content\n*** End Patch";
+  it.each([
+    { input: applyPatchCompetingAliases, chosen: "input" },
+    {
+      input: { input: "   ", patchText: validAliasPatch },
+      chosen: "patchText",
+    },
+    { input: { input: 5, patch: validAliasPatch }, chosen: "patch" },
+    {
+      input: {
+        patch: validAliasPatch,
+        diff: applyPatchCompetingAliases.patchText,
+      },
+      chosen: "patch",
+    },
+    { input: {}, chosen: undefined },
+  ])(
+    "shares apply_patch alias selection with file tracking ($chosen)",
+    ({ input, chosen }) => {
+      const root = roots.create();
+      const view = renderInput(
+        root,
+        toolInputFixtures["codex/apply_patch"]!,
+        input,
+      );
+      const trackedPaths = getNormalizedFilePaths(
+        getApplyPatchFileChanges(input),
+      );
+      expect(view.filePaths ?? []).toEqual(trackedPaths);
+      expect(fieldLabels(root)).toEqual(
+        Object.keys(input)
+          .filter((key) => key !== chosen)
+          .map((key) => key + ":"),
+      );
+    },
+  );
+
+  it("keeps the complete Codex patch source available for rendered Markdown", async () => {
+    const root = roots.create();
+    const diff =
+      "@@ -1,3 +1,3 @@\n # Heading\n-old paragraph\n+new paragraph\n keep line\n";
+    renderInput(root, toolInputFixtures["codex/fileChange"]!, {
+      changes: [{ path: "/sample/change.md", kind: { type: "update" }, diff }],
+    });
+    expect(root.querySelector("pre.write-content")?.textContent).toBe(diff);
+    await act(() => {
+      root.querySelector<HTMLButtonElement>('[title="Show rendered"]')!.click();
+    });
+    expect(root.textContent).toContain("new paragraph");
+  });
+
+  it("keeps the Write source available when the Markdown preview omits it", async () => {
+    const root = roots.create();
+    const content = "# Sample heading\n\n<!-- source-only sentinel -->\n";
+    renderInput(root, toolInputFixtures["claude/Write"]!, {
+      file_path: "/sample/write.md",
+      content,
+    });
+    expect(root.textContent).toContain("Sample heading");
+    await act(() => {
+      root.querySelector<HTMLButtonElement>('[title="Show source"]')!.click();
+    });
+    expect(root.querySelector("pre.write-content")?.textContent).toBe(content);
+  });
+
+  it.each([
+    { status: "pending", glyph: "○" },
+    { status: "in_progress", glyph: "▶" },
+    { status: "completed", glyph: "✓" },
+  ])(
+    "displays the $status glyph in TodoWrite and TaskUpdate",
+    ({ status, glyph }) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures["claude/TodoWrite"]!, {
+        todos: [{ content: "sample task", status }],
       });
       expect(
-        Array.from(
-          root.querySelectorAll(".field-label"),
-          (label) => label.textContent,
-        ),
-      ).toEqual(Object.keys(input).map((key) => key + ":"));
+        root.querySelector(`.todo-status.todo-${status}`)?.textContent,
+      ).toBe(glyph);
+      expect(fieldLabels(root)).not.toContain("status:");
+      renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, { status });
       expect(
-        root.querySelector(
-          ".tool-subtitle-path, .tool-subtitle-pattern, .tool-view-file",
-        ),
-      ).toBeNull();
-    },
-  );
-});
-
-describe("remaining tool inputs", () => {
-  const roots = ownedRoots();
-
-  it.each(toolInputFields)(
-    "shows remaining $name inputs",
-    async ({ name, toolServer, input, field }) => {
-      const root = roots.create();
-      roots.render(
-        h(ToolCall, { name, driver: "claude", toolServer, input }),
-        root,
+        root.querySelector(`.todo-status.todo-${status}`)?.textContent,
+      ).toBe(glyph);
+      expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+        ` → ${status}`,
       );
-      if (!root.querySelector(".tool-input-formatted")) {
-        await act(() => {
-          root.querySelector<HTMLElement>(".tool-header")!.click();
-        });
-      }
-      expect(
-        Array.from(
-          root.querySelectorAll(".tool-input-field"),
-          (row) => row.textContent,
-        ),
-      ).toContain(field);
+      expect(fieldLabels(root)).not.toContain("status:");
     },
   );
+
+  it("displays the deleted TaskUpdate status distinctly", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, {
+      status: "deleted",
+    });
+    expect(root.querySelector(".field-value")?.textContent).toBe("(deleted)");
+    expect(fieldLabels(root)).not.toContain("status:");
+  });
+
+  it("leaves an empty TodoWrite array in the remainder", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["claude/TodoWrite"]!, { todos: [] });
+    expect(fieldRows(root, "todos")[0]?.textContent).toBe("todos: []");
+    expect(root.querySelector(".todo-list")).toBeNull();
+  });
+
+  it.each([
+    {
+      key: "copilot/view",
+      field: "view_range",
+      input: { path: "/sample/view.txt", view_range: [] },
+    },
+    { key: "codex/fileChange", field: "changes", input: { changes: [] } },
+  ])(
+    "keeps an unrenderable empty array visible for $key",
+    ({ key, field, input }) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures[key]!, input);
+      expect(fieldRows(root, field)[0]?.textContent).toBe(field + ": []");
+    },
+  );
+
+  it("keeps an empty AskUserQuestion options array visible", () => {
+    const root = roots.create();
+    const questions = [{ question: "Sample question", options: [] }];
+    renderInput(root, toolInputFixtures["claude/AskUserQuestion"]!, {
+      questions,
+    });
+    expect(
+      fieldRows(root, "questions")[0]?.querySelector("pre")?.textContent,
+    ).toBe(JSON.stringify(questions, null, 2));
+  });
+
+  it.each([
+    { key: "claude/AskUserQuestion", field: "questions", label: "0 questions" },
+    { key: "cydo:Task", field: "tasks", label: "0 tasks" },
+  ])("shows the empty array count for $key", ({ key, field, label }) => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures[key]!, { [field]: [] });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(label);
+    expect(fieldLabels(root)).not.toContain(field + ":");
+  });
+
+  it("renders an empty Codex update in the file preview", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["codex/fileChange"]!, {
+      changes: [
+        {
+          path: "/sample/empty.txt",
+          kind: { type: "update", move_path: null },
+          diff: "",
+        },
+      ],
+    });
+    expect(root.querySelector("pre.write-content")?.textContent).toBe("");
+    expect(fieldLabels(root)).toEqual([]);
+  });
+
+  it("shows a Codex rename destination", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["codex/fileChange"]!, {
+      changes: [
+        {
+          path: "/a",
+          kind: { type: "update", move_path: "/b" },
+          diff: "@@ -1 +1 @@\n-a\n+b",
+        },
+      ],
+    });
+    const kind = fieldRows(root, "kind")[0]!;
+    expect(fieldRows(root, "move_path").map((row) => row.textContent)).toEqual([
+      "move_path: /b",
+    ]);
+    expect(kind.contains(fieldRows(root, "move_path")[0]!)).toBe(true);
+  });
+
+  it("distinguishes nested and change-level Codex move_path values", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["codex/fileChange"]!, {
+      changes: [
+        {
+          path: "/a",
+          kind: { type: "update", move_path: "/nested" },
+          move_path: "/change",
+          diff: updateDiff,
+        },
+      ],
+    });
+    const kind = fieldRows(root, "kind")[0]!;
+    const [nested, topLevel] = fieldRows(root, "move_path");
+    expect(nested?.textContent).toBe("move_path: /nested");
+    expect(kind.contains(nested!)).toBe(true);
+    expect(topLevel?.textContent).toBe("move_path: /change");
+    expect(kind.contains(topLevel!)).toBe(false);
+  });
+
+  it("renders a whitespace-only Copilot intent as a generic field", () => {
+    const root = roots.create();
+    const intent = " \t  ";
+    const view = renderInput(
+      root,
+      toolInputFixtures["copilot/report_intent"]!,
+      { intent },
+    );
+    expect(view.subtitle).toBeNull();
+    expect(fieldRows(root, "intent").map((row) => row.textContent)).toEqual([
+      "intent: " + intent,
+    ]);
+  });
+
+  it("exposes the header expansion state for subtitle wrapping", async () => {
+    const root = roots.create();
+    roots.render(
+      h(ToolCall, {
+        name: "report_intent",
+        driver: "copilot",
+        input: { intent: "First line\nSecond  line" },
+      }),
+      root,
+    );
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    await act(() => {
+      header.click();
+    });
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+    expect(header.querySelector(".tool-subtitle")?.textContent).toBe(
+      "First line\nSecond  line",
+    );
+  });
+
+  it("opens the apply_patch file from the alias that the subtitle decoded", async () => {
+    const root = roots.create();
+    const onViewFile = vi.fn();
+    roots.render(
+      h(ToolCall, {
+        name: "apply_patch",
+        driver: "codex",
+        input: applyPatchCompetingAliases,
+        onViewFile,
+      }),
+      root,
+    );
+    expect(
+      root.querySelector(".tool-header .tool-subtitle-path")?.textContent,
+    ).toBe("/first.txt");
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(".tool-view-file")!.click();
+    });
+    expect(onViewFile).toHaveBeenCalledExactlyOnceWith("/first.txt");
+  });
+
+  it("opens the Codex fileChange path accepted by the view", async () => {
+    const root = roots.create();
+    const onViewFile = vi.fn();
+    roots.render(
+      h(ToolCall, {
+        name: "fileChange",
+        driver: "codex",
+        input: {
+          changes: [
+            { path: "/first.txt", kind: { type: "invalid" }, diff: "rejected" },
+            { path: "/second.txt", kind: { type: "update" }, diff: updateDiff },
+          ],
+        },
+        onViewFile,
+      }),
+      root,
+    );
+    expect(
+      root.querySelector(".filechange-meta .tool-subtitle-path")?.textContent,
+    ).toBe("/second.txt");
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(".tool-view-file")!.click();
+    });
+    expect(onViewFile).toHaveBeenCalledExactlyOnceWith("/second.txt");
+  });
+
+  it("ignores inherited AskUserQuestion answers and renders own answers", () => {
+    const root = roots.create();
+    const fixture = toolInputFixtures["claude/AskUserQuestion"]!;
+    const option = {
+      label: "Sample option",
+      description: "Sample description",
+    };
+    const questions = ["toString", "__proto__"].map((question) => ({
+      header: "Sample question",
+      question,
+      options: [option],
+      multiSelect: true,
+    }));
+    renderInput(
+      root,
+      {
+        ...fixture,
+        ctx: {
+          result: {
+            toolUseId: "sample-ask",
+            content: "",
+            toolResult: { answers: { ["__proto__"]: option.label } },
+          },
+        },
+      },
+      { questions },
+    );
+    const rendered = root.querySelectorAll(".ask-question");
+    expect(rendered).toHaveLength(2);
+    expect(rendered[0]!.querySelector(".ask-answer")).toBeNull();
+    expect(
+      rendered[1]!.querySelector(".ask-option-selected")?.textContent,
+    ).toContain(option.label);
+  });
+
+  it.each(["claude/TaskGet", "claude/TaskUpdate"])(
+    "keeps a numeric taskId in the remainder for %s",
+    (key) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures[key]!, { taskId: 73 });
+      expect(fieldRows(root, "taskId").map((row) => row.textContent)).toEqual([
+        "taskId: 73",
+      ]);
+    },
+  );
+
+  it("shows a pending draft badge with only a CreateTask prompt", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["cydo:CreateTask"]!, {
+      prompt: "Sample task prompt",
+    });
+    expect(root.querySelector(".tool-subtitle-tag")?.textContent).toBe("draft");
+  });
+
+  it("shows a CyDo task type as text", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["cydo:Task"]!);
+    expect(root.querySelector(".tool-subtitle-tag")?.textContent).toBe(
+      "research",
+    );
+  });
 });
 
 describe("claude/Bash subtitle badges", () => {
@@ -500,7 +1381,7 @@ describe("claude/Bash subtitle badges", () => {
 describe("codex/fileChange path copy buttons", () => {
   it("renders one copy button for single-file path subtitle", () => {
     const html = renderCodexFileChangeInput([
-      { op: "add", path: "src/main.ts", content: "" },
+      { path: "src/main.ts", kind: { type: "add" }, diff: "" },
     ]);
 
     const copyButtonCount = (html.match(/class="btn-copy"/g) ?? []).length;
@@ -510,14 +1391,14 @@ describe("codex/fileChange path copy buttons", () => {
 
   it("renders one copy button per known path in multi-file rows", () => {
     const html = renderCodexFileChangeInput([
-      { op: "add", path: "src/a.ts" },
-      { op: "add", path: "src/b.ts" },
-      { op: "delete" },
+      { path: "src/a.ts", kind: { type: "add" }, diff: "first" },
+      { path: "src/b.ts", kind: { type: "add" }, diff: "second" },
+      { kind: { type: "delete" }, diff: "unattributed deletion" },
     ]);
 
     const copyButtonCount = (html.match(/class="btn-copy"/g) ?? []).length;
     expect(copyButtonCount).toBe(2);
-    expect(html).toContain("(unknown file)");
+    expect(html).toContain("unattributed deletion");
   });
 });
 
@@ -1833,7 +2714,12 @@ describe("CreateTask", () => {
         name: "CreateTask",
         toolServer: "cydo",
         toolUseId: "create",
-        input: { title: "Fix the widget", prompt: "Inspect the widget" },
+        input: {
+          title: "Fix the widget",
+          prompt: "Inspect the widget",
+          entry_point: "requested entry point",
+          start: true,
+        },
         result,
       }),
       { tasks },
@@ -1871,7 +2757,24 @@ describe("CreateTask", () => {
     expect(
       container.querySelector(".tool-header .tool-subtitle")?.textContent,
     ).not.toContain("Fix the widget");
+    expect(
+      Array.from(
+        container.querySelectorAll(".tool-header .tool-subtitle-tag"),
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["agentic", "draft"]);
     expect(link?.getAttribute("href")).toBe("/task/7");
+  });
+
+  it("shows the requested title in the expanded inputs of a completed call", async () => {
+    const root = roots.create();
+    roots.render(createTask(createdTask), root);
+    await act(() => {
+      root.querySelector<HTMLElement>(".tool-header")!.click();
+    });
+    expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
+      "Fix the widget",
+    );
   });
 
   it("lets the header chip click bubble without opening tool input", async () => {

@@ -1611,6 +1611,34 @@ button.task-bar-title {
   flex-shrink: 0;
 }
 
+/* Header details wrap in the expanded call and in the permission prompt. */
+:is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
+  :is(
+    .tool-subtitle,
+    .tool-subtitle-pattern,
+    .tool-subtitle-path,
+    .tool-subtitle-tag,
+    .tool-path-prefix,
+    .tool-path-leaf,
+    .tool-path-wrap
+  ) {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
+  .tool-subtitle-path {
+  display: block;
+}
+
+:is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
+  .tool-subtitle-tag {
+  max-inline-size: 40%;
+  border-radius: 0;
+}
+
 .tool-input,
 .tool-result-container {
   background: var(--overlay-dark);
@@ -5355,10 +5383,7 @@ a.task-link:hover .task-link-title {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-}
-.permission-prompt-tool-details .tool-subtitle {
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .permission-prompt-reason {
   margin-top: 4px;

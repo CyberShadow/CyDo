@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import viewFileIcon from "../icons/view-file.svg?raw";
 import {
   langFromPath,
@@ -5,7 +6,7 @@ import {
   useHighlight,
 } from "../highlight";
 import {
-  getApplyPatchFileChanges,
+  applyPatchChanges,
   type NormalizedFileChange,
 } from "../lib/fileChanges";
 import {
@@ -19,7 +20,7 @@ import { CodePre } from "./CopyButton";
 import { DiffView, HunkDiffView } from "./diff/DiffView";
 import { FileContentPreview } from "./file-preview/FileContentPreview";
 import { MarkdownDiffPreview } from "./file-preview/MarkdownDiffPreview";
-import { SourceRenderedToggle } from "./file-preview/SourceRenderedToggle";
+import { DiffWithToggle } from "./diff/DiffWithToggle";
 import { SvgDiffPreview } from "./file-preview/SvgDiffPreview";
 import { PathDisplay } from "./PathDisplay";
 
@@ -117,12 +118,16 @@ export function FileChangeRow({
   change,
   showMeta,
   preservePatchSource = false,
+  source,
   onViewFile,
+  children,
 }: {
   change: NormalizedFileChange;
   showMeta: boolean;
   preservePatchSource?: boolean;
+  source?: string;
   onViewFile?: (filePath: string) => void;
+  children?: ComponentChildren;
 }) {
   const path = change.path ?? undefined;
   const renderableContentFormat = detectRenderableFormat(path, change.content);
@@ -174,21 +179,7 @@ export function FileChangeRow({
           )}
         </div>
       )}
-      {canRenderAddedContent &&
-      preservePatchSource &&
-      typeof change.patchText === "string" ? (
-        <SourceRenderedToggle
-          defaultSource={false}
-          sourceView={<ChangePatchFallback change={change} />}
-          renderedView={
-            <FileContentPreview
-              filePath={path}
-              content={change.content ?? ""}
-              defaultSource={false}
-            />
-          }
-        />
-      ) : canRenderAddedContent ? (
+      {canRenderAddedContent ? (
         <FileContentPreview
           filePath={path}
           content={change.content ?? ""}
@@ -200,6 +191,7 @@ export function FileChangeRow({
           oldText={change.oldText ?? ""}
           newText={change.newText ?? ""}
           filePath={path}
+          sourceText={source}
           defaultSource={true}
         />
       )}
@@ -208,6 +200,7 @@ export function FileChangeRow({
           oldText={change.oldText ?? ""}
           newText={change.newText ?? ""}
           filePath={path}
+          sourceText={source}
           defaultSource={true}
         />
       )}
@@ -215,19 +208,31 @@ export function FileChangeRow({
         !canRenderDiffMarkdown &&
         !canRenderDiffSvg &&
         typeof change.oldText === "string" &&
-        typeof change.newText === "string" && (
+        typeof change.newText === "string" &&
+        (source === undefined ? (
           <DiffView
             oldStr={change.oldText}
             newStr={change.newText}
             filePath={path}
           />
-        )}
+        ) : (
+          <DiffWithToggle
+            rawText={source}
+            rawLanguage={path ? langFromPath(path) : null}
+          >
+            <DiffView
+              oldStr={change.oldText}
+              newStr={change.newText}
+              filePath={path}
+            />
+          </DiffWithToggle>
+        ))}
       {!canRenderAddedContent && canRenderPatchMarkdown && (
         <MarkdownDiffPreview
           oldText={patchTextPair.oldText}
           newText={patchTextPair.newText}
           filePath={path}
-          sourceText={preservePatchSource ? change.patchText : undefined}
+          sourceText={change.patchText}
           defaultSource={true}
         />
       )}
@@ -236,7 +241,7 @@ export function FileChangeRow({
           oldText={patchTextPair.oldText}
           newText={patchTextPair.newText}
           filePath={path}
-          sourceText={preservePatchSource ? change.patchText : undefined}
+          sourceText={change.patchText}
           defaultSource={true}
         />
       )}
@@ -245,9 +250,14 @@ export function FileChangeRow({
         !canRenderPatchSvg &&
         !preservePatchSource &&
         change.patchHunks &&
-        change.patchHunks.length > 0 && (
+        change.patchHunks.length > 0 &&
+        (source === undefined ? (
           <HunkDiffView hunks={change.patchHunks} filePath={path} />
-        )}
+        ) : (
+          <DiffWithToggle rawText={source}>
+            <HunkDiffView hunks={change.patchHunks} filePath={path} />
+          </DiffWithToggle>
+        ))}
       {!canRenderAddedContent &&
         !canRenderPatchMarkdown &&
         !canRenderPatchSvg &&
@@ -285,6 +295,7 @@ export function FileChangeRow({
             {renderHighlightedSource(change.content, contentTokens)}
           </CodePre>
         )}
+      {children}
     </div>
   );
 }
@@ -301,23 +312,26 @@ export function FileChangePathDisplay({
 export function ApplyPatchChanges({
   patchText,
   alwaysShowMeta,
+  changes = applyPatchChanges(patchText),
 }: {
   patchText: string;
   alwaysShowMeta: boolean;
+  changes?: NormalizedFileChange[];
 }) {
-  const changes = getApplyPatchFileChanges({ input: patchText });
   if (changes.length === 0) return <ApplyPatchFallback patchText={patchText} />;
   const showMeta = alwaysShowMeta || changes.length > 1;
   return (
-    <div class="filechange-list">
-      {changes.map((change, i) => (
-        <FileChangeRow
-          key={i}
-          change={change}
-          showMeta={showMeta}
-          preservePatchSource={true}
-        />
-      ))}
-    </div>
+    <DiffWithToggle rawText={patchText}>
+      <div class="filechange-list">
+        {changes.map((change, i) => (
+          <FileChangeRow
+            key={i}
+            change={change}
+            showMeta={showMeta}
+            preservePatchSource={true}
+          />
+        ))}
+      </div>
+    </DiffWithToggle>
   );
 }

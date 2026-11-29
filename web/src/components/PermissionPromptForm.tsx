@@ -1,7 +1,7 @@
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
-import { formatInput, getHeaderSubtitle, ToolCallLabel } from "./ToolCall";
+import { toolInputView, ToolCallLabel } from "./ToolCall";
 
 interface Props {
   toolName: string;
@@ -57,6 +57,7 @@ export function PermissionPromptForm({
   onAllow,
   onDeny,
 }: Props) {
+  const view = toolInputView(toolName, tool_server, driver, input, {});
   const [showDenyReason, setShowDenyReason] = useState(false);
   const [denyReason, setDenyReason] = useState("");
 
@@ -108,13 +109,9 @@ export function PermissionPromptForm({
       <div class="permission-prompt-tool">
         <ToolCallLabel name={toolName} toolServer={tool_server} />
       </div>
-      <div class="permission-prompt-tool-details">
-        {getHeaderSubtitle(toolName, tool_server, driver, input)}
-      </div>
+      <div class="permission-prompt-tool-details">{view.subtitle}</div>
       {reason && <div class="permission-prompt-reason">{reason}</div>}
-      <div class="permission-prompt-input">
-        {formatInput(toolName, tool_server, driver, input)}
-      </div>
+      <div class="permission-prompt-input">{view.body}</div>
       <div class="permission-prompt-actions">
         {showDenyReason ? (
           <>

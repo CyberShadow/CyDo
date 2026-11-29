@@ -93,18 +93,6 @@ function isLikelyUnifiedHeaderPair(lines: string[], index: number): boolean {
   return isLikelyPathToken(oldToken) && isLikelyPathToken(newToken);
 }
 
-export function parsePatchTextFromInput(
-  input: Record<string, unknown>,
-): string | null {
-  const direct = [input.input, input.patchText, input.patch, input.diff];
-  for (const candidate of direct) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
 export function looksLikePatchText(text: string): boolean {
   const trimmed = text.trimStart();
   return (

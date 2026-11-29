@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  decodeApplyPatchInput,
   fileEditPayloadFromNormalizedChange,
   getApplyPatchFileChanges,
   parseCodexFileChanges,
 } from "./fileChanges";
+import { InputFields } from "./inputFields";
 
 describe("fileChanges", () => {
-  it("parses codex fileChange rows with path and file_path aliases", () => {
+  it("keeps non-protocol codex fileChange rows unparsed", () => {
     const input = {
       changes: [
         { path: "docs/one.md", kind: { type: "add" }, diff: "# One" },
@@ -18,13 +20,9 @@ describe("fileChanges", () => {
       ],
     };
     const parsed = parseCodexFileChanges(input);
-    expect(parsed.unparsed).toHaveLength(0);
-    expect(parsed.changes).toHaveLength(2);
+    expect(parsed.unparsed).toEqual([input.changes[1]]);
+    expect(parsed.changes).toHaveLength(1);
     expect(parsed.changes[0]).toMatchObject({ path: "docs/one.md", op: "add" });
-    expect(parsed.changes[1]).toMatchObject({
-      path: "docs/two.md",
-      op: "update",
-    });
   });
 
   it("maps add/update/delete kind.type values", () => {
@@ -78,6 +76,27 @@ describe("fileChanges", () => {
       }),
     ).toEqual({ mode: "patch_text", patchText: "@@ -1 +1 @@\n-old\n+new" });
   });
+
+  it.each([
+    {
+      input: { input: "a", patchText: "b", patch: "c", diff: "d" },
+      selected: "a",
+    },
+    {
+      input: { input: "  ", patchText: "b", patch: "c", diff: "d" },
+      selected: "b",
+    },
+    { input: { patch: "c", diff: "d" }, selected: "c" },
+    { input: { diff: "d" }, selected: "d" },
+    { input: {}, selected: undefined },
+  ])(
+    "selects the first nonblank patch alias ($selected)",
+    ({ input, selected }) => {
+      expect(decodeApplyPatchInput(new InputFields(input))?.patchText).toBe(
+        selected,
+      );
+    },
+  );
 
   it("normalizes apply_patch sections into per-file file changes", () => {
     const input = {
