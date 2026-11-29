@@ -1,5 +1,7 @@
 module cydo.foundation.platform.path;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import std.exception : enforce;
 import std.file : exists, isDir;
 import std.path : absolutePath, buildNormalizedPath, expandTilde;
@@ -66,12 +68,8 @@ version (unittest)
 
 	unittest
 	{
-		auto root = buildPath(realPath("/tmp"), "cydo-test-project-path");
-		if (exists(root))
-			rmdirRecurse(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
+		auto scratch = TestDir("pa");
+		auto root = realPath(scratch.path);
 
 		auto project = buildPath(root, "project");
 		auto projectLink = buildPath(root, "project-link");

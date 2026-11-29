@@ -1,5 +1,7 @@
 module cydo.auth.sessions;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import cydo.auth : randomToken, tokenHash;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import std.datetime : SysTime;
@@ -151,13 +153,13 @@ unittest // The persisted session uses the SHA-256 digest and survives reopening
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-auth-" ~ randomUUID().toString() ~ ".sqlite");
+	auto scratch = TestDir("auth");
+	auto path = buildPath(scratch.path, "sessions.sqlite");
 	auto now = SysTime.fromUnixTime(1_700_000_000);
 	string token;
 	string hash;
 	{
 		auto persistence = Persistence(path, Durability.fast);
-		scope (failure) remove(path);
 		auto store = SessionStore(&persistence, () => now);
 		token = store.create(AuthMethod.password, "a");
 		assert(token.length == 43);
@@ -170,7 +172,6 @@ unittest // The persisted session uses the SHA-256 digest and survives reopening
 		assert(storedHashes == [hash]);
 	}
 
-	scope (exit) remove(path);
 	auto reopened = Persistence(path, Durability.fast);
 	auto store = SessionStore(&reopened, () => now);
 	assert(store.validate(token, "a").get.hash == hash);

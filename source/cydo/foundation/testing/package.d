@@ -217,9 +217,8 @@ unittest
 	import std.uuid : randomUUID;
 
 	auto name = "cydo-decoy-" ~ randomUUID().toString();
-	auto root = buildPath(tempDir(), name);
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("f");
+	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "defs"));
 	auto decoy = buildPath("defs", name);
 	write(buildPath(root, decoy), "");

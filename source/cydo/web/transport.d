@@ -1,6 +1,8 @@
 module cydo.web.transport;
 
 import core.time : MonoTime;
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 import cydo.runtime.launch.types : RuntimeDirBase;
 import std.conv : ConvException, to;
@@ -893,12 +895,6 @@ class TransportAdapter
 	}
 }
 
-version (unittest) private string mcpTransportTestSocketPath(string scenario)
-{
-	return buildPath(tempDir(), format!"cydo-transport-%s-%s.sock"(
-		thisProcessID, scenario));
-}
-
 version (unittest) private HttpRequest mcpTransportTestRequest()
 {
 	auto request = new HttpRequest();
@@ -932,7 +928,8 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 	import std.exception : collectException;
 
 	auto scenario = throwInFulfillment ? "callback" : "rejection";
-	auto socketPath = mcpTransportTestSocketPath(scenario);
+	auto scratch = TestDir("w");
+	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
 		remove(socketPath);
 	scope (exit)
@@ -985,8 +982,8 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 
 version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool settleBeforeDisconnect)
 {
-	auto socketPath = mcpTransportTestSocketPath(
-		settleBeforeDisconnect ? "settled-disconnect" : "pending-disconnect");
+	auto scratch = TestDir("w");
+	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
 		remove(socketPath);
 	scope (exit)
@@ -1079,7 +1076,8 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 
 version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool withholdResponse)
 {
-	auto socketPath = mcpTransportTestSocketPath(withholdResponse ? "continuation" : "delivered");
+	auto scratch = TestDir("w");
+	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
 		remove(socketPath);
 	scope (exit)
@@ -1159,7 +1157,8 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 	auto scenario = format!"cleanup-%s-%s"(
 		delivered ? "delivered" : "failed",
 		assertionFailure ? "assert" : "exception");
-	auto socketPath = mcpTransportTestSocketPath(scenario);
+	auto scratch = TestDir("w");
+	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
 		remove(socketPath);
 	scope (exit)
@@ -1286,7 +1285,8 @@ version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 	import std.string : indexOf, splitLines;
 	import std.uni : toLower;
 
-	auto socketPath = mcpTransportTestSocketPath("raw-source");
+	auto scratch = TestDir("w");
+	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
 		remove(socketPath);
 	scope (exit)
@@ -1368,13 +1368,20 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
 	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
-	string contentType = "application/x-www-form-urlencoded")
+	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null)
 {
-	import std.file : mkdir, write;
+	import std.file : mkdir, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
 
-	auto fixture = TestDir("http");
-	auto webDistDir = fixture.path;
+	TestDir fixture;
+	if (fixtureParent is null)
+	{
+		fixture = TestDir("http");
+		fixtureParent = fixture.path;
+	}
+	auto webDistDir = buildPath(fixtureParent, "dist");
+	mkdir(webDistDir);
+	scope (exit) rmdirRecurse(webDistDir);
 	write(buildPath(webDistDir, "index.html"), "<html>CyDo</html>");
 	mkdir(buildPath(webDistDir, "assets"));
 	write(buildPath(webDistDir, "assets", "app.js"), "export {};");
@@ -1590,7 +1597,8 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	import std.string : indexOf;
 	import std.uni : toLower;
 
-	auto socketPath = mcpTransportTestSocketPath("live-file");
+	auto scratch = TestDir("w");
+	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
 		remove(socketPath);
 
@@ -1905,15 +1913,16 @@ version (unittest) private string sessionCookie(HttpResponse response, bool secu
 unittest // Traversal returns the same response regardless of files outside dist.
 {
 	import std.file : write;
-	import std.uuid : randomUUID;
 
-	auto basename = "cydo-http-outside-" ~ randomUUID().toString();
-	auto outside = buildPath(tempDir(), basename);
+	enum basename = "outside";
+	auto scratch = TestDir("w");
+	auto outside = buildPath(scratch.path, basename);
 	write(outside, "outside dist");
-	scope (exit) remove(outside);
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
-	auto present = auth.get("/../" ~ basename);
-	auto missing = auth.get("/../" ~ basename ~ "-missing");
+	auto present = requestOverUnixSocket(true, "/../" ~ basename, auth.host,
+		gate: auth.gate, fixtureParent: scratch.path);
+	auto missing = requestOverUnixSocket(true, "/../missing", auth.host,
+		gate: auth.gate, fixtureParent: scratch.path);
 	assert(present.status == HttpStatusCode.Forbidden);
 	assert(present.status == missing.status);
 	assert(present.headers.get("Location", "") == missing.headers.get("Location", ""));
@@ -2374,9 +2383,8 @@ unittest // The content host routes only scoped files and never enters the app r
 		~ "font-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors ";
 	enum marker = "<p>file bytes</p>";
 	enum frameStart = "src=\"//" ~ contentHost ~ "/";
-	auto socketPath = mcpTransportTestSocketPath("content");
-	if (exists(socketPath))
-		remove(socketPath);
+	auto scratch = TestDir("http");
+	auto socketPath = buildPath(scratch.path, "s");
 
 	foreach (authEnabled; [false, true])
 	{

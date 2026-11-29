@@ -1,6 +1,6 @@
 module cydo.cli.tasktype_config;
 
-version (unittest) import cydo.foundation.testing : initTestRepo, testGitEnvironment;
+version (unittest) import cydo.foundation.testing : initTestRepo, testGitEnvironment, TestDir;
 
 import std.stdio : stderr;
 
@@ -29,9 +29,8 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath(realPath(tempDir()), "cydo-task-type-project-" ~ randomUUID().toString());
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("tt");
+	auto root = realPath(scratch.path);
 
 	auto repo = buildPath(root, "repo");
 	auto nested = buildPath(repo, "src", "nested");

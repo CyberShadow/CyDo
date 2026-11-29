@@ -1,5 +1,7 @@
 module cydo.auth.credential;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import ae.utils.json : JSONName;
 import std.typecons : Nullable;
 
@@ -155,9 +157,8 @@ unittest // A saved credential is private and round-trips unchanged.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto directory = buildPath(tempDir(), "cydo-credential-" ~ randomUUID().toString());
-	mkdir(directory);
-	scope (exit) rmdirRecurse(directory);
+	auto scratch = TestDir("auth");
+	auto directory = scratch.path;
 	auto path = buildPath(directory, "password.json");
 
 	auto credential = hashPassword("test password");
@@ -174,9 +175,8 @@ unittest // Loading distinguishes a missing credential from an invalid file.
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto directory = buildPath(tempDir(), "cydo-credential-" ~ randomUUID().toString());
-	mkdir(directory);
-	scope (exit) rmdirRecurse(directory);
+	auto scratch = TestDir("auth");
+	auto directory = scratch.path;
 	auto path = buildPath(directory, "password.json");
 
 	assert(loadCredential(path).isNull);

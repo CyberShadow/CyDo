@@ -1,6 +1,6 @@
 module cydo.server.app;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit;
+version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
@@ -3415,7 +3415,8 @@ class App
 
 	unittest // Saving the unchanged title leaves an in-flight generation alone.
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto td = fixture.tid in fixture.app.tasks;
 		td.title = "Provisional title";
@@ -6152,9 +6153,9 @@ version (unittest) private void withShutdownTestApp(void delegate(App) test)
 	import cydo.web.auth_http : AuthGate;
 	import cydo.web.transport : McpCallbacks, WebSocketCallbacks;
 
-	auto root = buildPath(tempDir(), "cydo-shutdown-" ~ randomUUID().toString()[0 .. 8]);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	makePrivateDirectory(root);
-	scope (exit) rmdirRecurse(root);
 
 	withAgentProcessRegistryForTest({
 		auto app = new App;
@@ -6209,7 +6210,8 @@ unittest
 	foreach (scenario; ["send", "send behind Dead", "atomic create"])
 	{
 		withAgentProcessRegistryForTest({
-			auto fixture = new GatedSubmissionFixture(":memory:");
+			auto projectScratch = TestDir("a");
+			auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 			auto app = fixture.app;
 			auto task = fixture.tid in app.tasks;
 			app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
@@ -6283,9 +6285,8 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.agent.sdk : SdkProcess;
 
-	auto root = buildPath(tempDir(), "cydo-shutdown-sdk-" ~ randomUUID().toString());
-	mkdir(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto disconnect = buildPath(root, "disconnect");
 	auto release = buildPath(root, "release");
 	withShutdownTestApp((App app) {
@@ -6769,7 +6770,8 @@ unittest
 {
 	@JSONPartial static struct FrameHeader { string type; }
 
-	auto defs = buildPath(tempDir(), "cydo-app-websocket-snapshot");
+	auto defsScratch = TestDir("a");
+	auto defs = buildPath(defsScratch.path, "cydo-app-websocket-snapshot");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	scope (exit) rmdirRecurse(defs);
 	auto definitions = buildPath(defs, "task-types.yaml");
@@ -6877,14 +6879,15 @@ version (unittest) private final class GatedSubmissionFixture
 	Exception submissionPublicationFailure;
 	int tid;
 
-	void attachClaudeMirror(int tid, string path = null, bool resuming = false)
+	TestDir attachClaudeMirror(int tid, string path = null, bool resuming = false)
 	{
 		import cydo.runtime.launch.types : NativeHistoryProfile;
 		import cydo.workflow.history.native_history : LiveHistoryContext;
 
 		auto agent = app.agentsByName["claude"];
+		auto scratch = TestDir("a");
 		auto context = LiveHistoryContext(agent,
-			NativeHistoryProfile(agent.driver, "/tmp/cydo-app-attachment-profile"),
+			NativeHistoryProfile(agent.driver, scratch.path),
 			"attachment-session", resuming);
 		auto target = LiveHistoryWatchTarget(context, path is null
 			? buildPath(context.profile.root, "attachment-session.jsonl") : path);
@@ -6895,6 +6898,7 @@ version (unittest) private final class GatedSubmissionFixture
 			return LiveHistoryWatchResolution.target(target);
 		};
 		app.jsonlTracker.startJsonlWatch(tid);
+		return scratch;
 	}
 
 	/// Resolves history for both the tracker and the history pipeline.
@@ -6905,7 +6909,7 @@ version (unittest) private final class GatedSubmissionFixture
 		runner.resolveTaskHistoryOverride = resolve;
 	}
 
-	this(string dbPath)
+	this(string dbPath, string root)
 	{
 		app = new App();
 		converter = new GatedFakeConverter;
@@ -6913,7 +6917,7 @@ version (unittest) private final class GatedSubmissionFixture
 		app.submissionIntake = new SubmissionIntake(converter);
 		app.persistence = Persistence(dbPath, Durability.fast);
 		tid = app.persistence.createTask();
-		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
+		app.tasks[tid] = TaskData(tid, "local", buildPath(root, "project"));
 		app.tasks[tid].taskType = "test";
 		app.tasks[tid].description = "existing description";
 		app.tasks[tid].firstSubmissionAccepted = true;
@@ -6928,7 +6932,8 @@ version (unittest) private final class GatedSubmissionFixture
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
 		app.config.agents["claude"] = claudeConfig;
 		app.agentsByName["claude"] = new TestClaudePromptAgent;
-		auto defs = buildPath(tempDir(), "cydo-app-submission-task-types");
+		auto defsScratch = TestDir("a");
+		auto defs = buildPath(defsScratch.path, "cydo-app-submission-task-types");
 		mkdirRecurse(defs);
 		scope (exit) rmdirRecurse(defs);
 		auto definitions = buildPath(defs, "task-types.yaml");
@@ -7073,7 +7078,8 @@ unittest
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
@@ -7110,7 +7116,8 @@ unittest
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -7140,7 +7147,8 @@ unittest
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
@@ -7163,7 +7171,8 @@ unittest
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto source = fixture.session;
 	auto replacement = new GatedSubmissionSession;
@@ -7227,10 +7236,12 @@ JSONL";
 		import std.uuid : randomUUID;
 		import cydo.runtime.launch.types : NativeHistoryProfile;
 
-		auto path = buildPath(tempDir(), "cydo-browser-submission-" ~ randomUUID().toString() ~ ".jsonl");
+		auto historyScratch = TestDir("a");
+		auto path = buildPath(historyScratch.path, "history.jsonl");
 		write(path, transcript);
 		scope(exit) remove(path);
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = agentName;
@@ -7429,13 +7440,13 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto dir = buildPath(tempDir(), "cydo-browser-transcript-race-" ~ randomUUID().toString());
-	mkdirRecurse(dir);
-	scope(exit) rmdirRecurse(dir);
+	auto scratch = TestDir("a");
+	auto dir = scratch.path;
 	auto path = buildPath(dir, "session.jsonl");
 	write(path, canonicalBrowserTranscript);
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
@@ -7475,7 +7486,8 @@ version (unittest) private WsMessage testBrowserHeicSubmission(int tid, string t
 @("History reset cancels a browser UUID even if pending HEIC normalization fails")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	enum nonce = "00000000-0000-4000-8000-000000000098";
@@ -7524,7 +7536,8 @@ version (unittest) private ContentBlock testNormalizedJpeg()
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	task.agentName = "test";
@@ -7547,7 +7560,8 @@ unittest
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.session.acceptsImages = true;
@@ -7569,7 +7583,8 @@ unittest
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.handleUserMessage(fixture.socket,
@@ -7588,7 +7603,8 @@ unittest
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	task.agentName = "test";
@@ -7630,7 +7646,8 @@ unittest
 {
 	foreach (undo; [true, false])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto task = &fixture.app.tasks[fixture.tid];
 		task.agentName = "test";
@@ -7650,7 +7667,8 @@ unittest
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.heicConverter = new UnavailableHeicConverter("no bwrap");
@@ -7668,7 +7686,8 @@ version (linux) unittest
 {
 	import cydo.runtime.image.converter : makeGatedStartupConverter;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	auto gate = new Promise!(immutable(ubyte)[]);
@@ -7955,11 +7974,13 @@ unittest // A privileged refusal during restart settles the restored batch.
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-claude-alias-native-uuid.sqlite");
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-claude-alias-native-uuid.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	AgentConfig config;
 	config.driver = typeof(config.driver)(AgentDriver.claude, true);
@@ -7986,15 +8007,14 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-submission-transaction.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-submission-transaction.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	auto app = new App();
 	app.persistence = Persistence(dbPath, Durability.fast);
 	auto tid = app.persistence.createTask();
-	app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
+	app.tasks[tid] = TaskData(tid, "local", buildPath(dbPathScratch.path, "project"));
 	app.tasks[tid].agentName = "test";
 	app.tasks[tid].taskType = "test";
 	app.tasks[tid].status = TaskStatus.active;
@@ -8099,12 +8119,13 @@ unittest
 
 	foreach (tailFirst; [false, true])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		app.tasks[tid].agentName = "claude";
-		fixture.attachClaudeMirror(tid);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
 		enum nonce = "00000000-0000-4000-8000-000000000088";
@@ -8173,7 +8194,8 @@ unittest
 
 version (unittest) private GatedSubmissionFixture deferredClaudeHistoryFixture()
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	td.history.reset(Watermark.unreadable());
@@ -8255,7 +8277,8 @@ unittest
 {
 	import cydo.protocol : UnconfirmedUserEventEnvelope;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -8287,12 +8310,12 @@ unittest
 	import cydo.protocol : UnconfirmedUserEventEnvelope;
 	import std.uuid : UUID;
 
-	auto dbPath = buildPath(tempDir(), "cydo-app-harness-native-uuid.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-harness-native-uuid.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
@@ -8316,12 +8339,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-invalid-browser-nonce.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-invalid-browser-nonce.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
@@ -8345,12 +8368,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-submission-browser-nonce.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-submission-browser-nonce.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	auto message = testBrowserSubmission(fixture.tid, "browser submission",
@@ -8418,7 +8441,8 @@ unittest
 	import std.algorithm : any;
 	import std.conv : to;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
@@ -8448,7 +8472,8 @@ unittest
 {
 	import std.conv : to;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -8576,12 +8601,12 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-acceptance.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-acceptance.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "test";
@@ -8771,13 +8796,12 @@ unittest
 	// single-threaded backend (a bare ws.send would assert on a disconnected
 	// socket) and must not be delivered, since there is no longer a browser
 	// to receive it.
-	auto dbPath = buildPath(tempDir(),
-		"cydo-app-browser-submission-disconnect.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-submission-disconnect.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.status = TaskStatus.waiting;
 	td.description = "";
@@ -8839,12 +8863,12 @@ version (unittest) private size_t submissionRejectionCount(string[] frames)
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-history-cancelled.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-history-cancelled.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto message = testBrowserSubmission(fixture.tid, "cancelled browser submission",
 		"00000000-0000-4000-8000-000000000006");
@@ -8866,7 +8890,8 @@ unittest
 
 	foreach (echoed; [false, true])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
@@ -8922,12 +8947,12 @@ unittest
 {
 	import cydo.agent.drivers.copilot : CopilotSession;
 
-	auto dbPath = buildPath(tempDir(), "cydo-app-driver-history-cancellation.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-driver-history-cancellation.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	AgentSession[] sessions = [
 		cast(AgentSession) new CodexSession(null, fixture.tid, SessionConfig.init, "SYSTEM"),
@@ -8958,12 +8983,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-queued-native-undo.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-queued-native-undo.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	enum nonce = "00000000-0000-4000-8000-000000000008";
 	fixture.app.handleUserMessage(fixture.socket,
@@ -9001,12 +9026,12 @@ unittest
 	// A tid supplied for a task that no longer exists — as opposed to the
 	// create-path's omitted tid, covered by the create-validation-nonce
 	// assertion — must still carry that tid back on the receipt.
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-task-unavailable.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-task-unavailable.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto missingTid = fixture.tid + 1;
 	assert(missingTid !in fixture.app.tasks);
@@ -9025,12 +9050,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-task-archiving.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-task-archiving.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].archiving = true;
 	auto message = testBrowserSubmission(fixture.tid, "message during archiving",
@@ -9048,12 +9073,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-browser-receipt-routing.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-browser-receipt-routing.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto bystander = new SubmissionCaptureWebSocket();
 	scope(exit) bystander.disconnect("test complete", DisconnectType.requested);
@@ -9080,9 +9105,8 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 
-	auto root = buildPath(tempDir(), "cydo-app-create-submission-acceptance");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-create-submission-acceptance");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 
@@ -9129,11 +9153,11 @@ unittest
 		~ "    description: Internal\n"
 		~ "    prompt_template: prompts/start.md\n");
 
-	auto dbPath = buildPath(tempDir(), "cydo-app-create-submission-acceptance.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-create-submission-acceptance.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "create", root: root)];
@@ -11151,9 +11175,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		|| crashAfterPresentation || copilotAsk;
 
 	auto gitEnv = testGitEnvironment();
-	auto root = buildPath(tempDir(), "cydo-app-codex-initial-submission-exit");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-initial-submission-exit");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 
@@ -11189,12 +11212,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		~ "      task_type: direct_test\n"
 		~ "      prompt_template: prompts/blank.md\n");
 
-	auto dbPath = buildPath(tempDir(),
-		"cydo-app-codex-initial-submission-exit.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-codex-initial-submission-exit.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	bool fixtureSocketClosed;
 	scope(exit) if (!fixtureSocketClosed)
 		fixture.socket.disconnect("test complete", DisconnectType.requested);
@@ -12882,12 +12904,12 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-rejected-newer.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-rejected-newer.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
@@ -12952,12 +12974,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-local-receipt-echoes.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-local-receipt-echoes.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
@@ -12999,12 +13021,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-server-receipt-echoes.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-server-receipt-echoes.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
@@ -13041,12 +13063,12 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-replay-app-server-receipt.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-replay-app-server-receipt.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
@@ -13074,14 +13096,16 @@ unittest
 
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-app-attachment-absorption.sqlite");
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-attachment-absorption.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
-	fixture.attachClaudeMirror(fixture.tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(fixture.tid);
 	enum localOne = "20000000-0000-4000-8000-000000000001";
 	enum localTwo = "20000000-0000-4000-8000-000000000002";
 	enum unknown = "20000000-0000-4000-8000-000000000003";
@@ -13139,13 +13163,14 @@ unittest
 {
 	import cydo.domain.tasks.model : parseTaskEnvelope;
 	import std.algorithm : startsWith;
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
-	fixture.attachClaudeMirror(tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 	enum canonical = "00000000-0000-4000-8000-000000000001";
 	td.reserveNativeSubmission(canonical, true, td.history.generation);
@@ -13205,11 +13230,13 @@ version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 		rows ~= format(`{"type":"attachment","uuid":"bad-%s","timestamp":"2026-11-25T15:44:37.685Z","attachment":%s}`,
 			i, payload);
 	auto content = rows.join("\n") ~ "\n";
-	auto path = buildPath(tempDir(), "cydo-app-context-attachment-diagnostics.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	write(path, content);
 	scope(exit) remove(path);
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
@@ -13219,7 +13246,7 @@ version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 	assert(td.history.isLoaded);
 	auto firstBroadcast = fixture.socket.sent.length;
 	write(path, mirror ? "" : content);
-	fixture.attachClaudeMirror(tid, path);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	if (mirror)
 	{
@@ -13244,12 +13271,14 @@ unittest
 {
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
-	auto path = buildPath(tempDir(), "cydo-app-context-baseline.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"Run the hook"}}`;
 	enum mirrored = `{"type":"attachment","uuid":"hook","parentUuid":"prompt","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_additional_context","content":"hook output"}}`;
 	enum unmirrored = `{"type":"attachment","uuid":"exit-hook","parentUuid":"hook","timestamp":"2026-11-25T15:44:37.686Z","attachment":{"type":"hook_success","stdout":"exit output"}}`;
@@ -13265,7 +13294,7 @@ unittest
 		scope(exit) remove(path);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 		td.history.reset(Watermark.none());
-		fixture.attachClaudeMirror(tid, path, resuming);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid, path, resuming);
 		write(path, prompt ~ "\n" ~ mirrored ~ "\n");
 		fixture.app.jsonlTracker.ingestMirrorRows(tid, [mirrored]);
 		assert(td.history.length == 1);
@@ -13295,12 +13324,14 @@ unittest
 	import cydo.foundation.text.jsonl : jsonlRows;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
-	auto path = buildPath(tempDir(), "cydo-app-context-native-rewind.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	auto agent = fixture.app.agentsByName["claude"];
@@ -13319,7 +13350,7 @@ unittest
 		td.history.reset(watermarkFromPath(path));
 		auto catchUpEnd = split + (rows.length - split) / 2;
 		write(path, rows[0 .. catchUpEnd].join("\n") ~ "\n");
-		fixture.attachClaudeMirror(tid, path);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 		write(path, nativeRewind);
 		fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[catchUpEnd .. $]);
 
@@ -13368,11 +13399,13 @@ version (unittest) private void verifyClaudeRewindCatchUp(bool withPrefix)
 	auto content = prefix ~ (rows[marker .. marker + 1] ~ hook(surviving, abandoned)
 		~ rows[marker + 1 .. $]).join("\n") ~ "\n";
 	auto nextPrompt = parseJSON(rows[30])["uuid"].str;
-	auto path = buildPath(tempDir(), "cydo-app-context-rewind-attach.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	write(path, content);
 	scope(exit) remove(path);
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
@@ -13386,7 +13419,7 @@ version (unittest) private void verifyClaudeRewindCatchUp(bool withPrefix)
 		td.history.reset(watermarkFromPath(path));
 	}
 	write(path, withPrefix ? content : "");
-	fixture.attachClaudeMirror(tid, path);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	if (!withPrefix)
 	{
@@ -13412,12 +13445,14 @@ unittest
 {
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
-	auto path = buildPath(tempDir(), "cydo-app-context-partial-mirror.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum unread = `{"type":"attachment","uuid":"deferred","parentUuid":null,"timestamp":"2026-11-25T15:44:37.684Z","attachment":{"type":"hook_success"}}`;
 	enum prior = `{"type":"user","uuid":"prior","message":{"content":"prior"}}`;
 	enum child = `{"type":"attachment","uuid":"child","parentUuid":"prior","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -13427,7 +13462,7 @@ unittest
 	auto agent = fixture.app.agentsByName["claude"];
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
-	fixture.attachClaudeMirror(tid, path);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	write(path, unread ~ "\n");
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [unread]);
 	fixture.app.emitTaskReload(tid, "continuation");
@@ -13450,18 +13485,20 @@ unittest
 @("Claude file catch-up diagnoses an invalid attachment identity and keeps a following prompt")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
-	auto path = buildPath(tempDir(), "cydo-app-invalid-attachment-identity.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum malformed = `{"type":"attachment","uuid":{},"timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"prompt"}}`;
 	write(path, malformed ~ "\n" ~ prompt ~ "\n");
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
-	fixture.attachClaudeMirror(tid, path);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
 	assert(td.history.length == 1);
 	auto envelope = cast(string) td.history[0].toGC();
@@ -13482,12 +13519,13 @@ unittest
 	enum sourceUuid = "f96f6388-129f-4963-baed-e7e948ad324e";
 	foreach (timestamp; ["", `"timestamp":"now",`])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto tid = fixture.tid;
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
-		fixture.attachClaudeMirror(tid);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 
 		td.reserveNativeSubmission(sourceUuid, true, td.history.generation);
@@ -13508,14 +13546,16 @@ unittest
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
 	auto tracker = &fixture.app.jsonlTracker;
 	auto agent = fixture.app.agentsByName["claude"];
-	auto path = buildPath(tempDir(), "cydo-app-claude-single-classification.jsonl");
+	auto historyScratch = TestDir("a");
+	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"baseline"}}`;
 	enum canonical = "00000000-0000-0000-0000-000000000001";
 	enum mirrored = `{"type":"user","uuid":"` ~ canonical ~ `","message":{"content":"mirrored"}}`;
@@ -13533,7 +13573,7 @@ unittest
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path));
 
 	auto before = ClaudeCodeAgent.historyRowClassifications;
-	fixture.attachClaudeMirror(tid, path);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	assert(ClaudeCodeAgent.historyRowClassifications - before == 1, "fresh attach");
 
 	td.reserveNativeSubmission(canonical, true, td.history.generation);
@@ -13568,12 +13608,13 @@ unittest
 @("Claude 2.1.330 queued_command mirror row absorbs the registered native submission")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
-	fixture.attachClaudeMirror(tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 
 	enum nativeUuid = "f96f6388-129f-4963-baed-e7e948ad324e";
@@ -13598,13 +13639,15 @@ unittest
 	import std.array : join;
 	import std.file : write;
 
-	auto dbPath = buildPath(tempDir(), "cydo-app-attachment-frame-equivalence.sqlite");
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-attachment-frame-equivalence.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto splitTid = fixture.app.persistence.createTask();
-	fixture.app.tasks[splitTid] = TaskData(splitTid, "local", "/tmp/cydo-app-submission");
+	fixture.app.tasks[splitTid] = TaskData(splitTid, "local", fixture.app.tasks[fixture.tid].projectPath);
 	fixture.app.tasks[splitTid].taskType = "test";
 	fixture.app.tasks[splitTid].status = TaskStatus.active;
 	fixture.app.tasks[splitTid].history.reset(Watermark.none());
@@ -13617,11 +13660,12 @@ unittest
 		enum nativeTwo = "20000000-0000-4000-8000-000000000005";
 		td.reserveNativeSubmission(nativeOne, true, td.history.generation);
 		td.reserveNativeSubmission(nativeTwo, true, td.history.generation);
-		auto path = buildPath(tempDir(), "cydo-app-attachment-frame-equivalence.jsonl");
+		auto pathScratch = TestDir("a");
+		auto path = buildPath(pathScratch.path, "cydo-app-attachment-frame-equivalence.jsonl");
 		if (split)
 			write(path, "");
 		scope(exit) if (split) remove(path);
-		fixture.attachClaudeMirror(tid, split ? path : null);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid, split ? path : null);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 		td.reserveNativeSubmission("native-user", true, td.history.generation);
 		td.publishNativeSubmissionReceipt("native-user", td.history.generation);
@@ -13714,12 +13758,12 @@ unittest
 {
 	enum browserNonce = "00000000-0000-4000-8000-000000000013";
 	enum freshNonce = "00000000-0000-4000-8000-000000000014";
-	auto dbPath = buildPath(tempDir(), "cydo-app-submission-lineage.sqlite");
-	if (exists(dbPath))
-		remove(dbPath);
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-submission-lineage.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
@@ -13823,7 +13867,8 @@ unittest
 		}
 	}
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto session = new WithdrawalSession;
 	scope(exit) session.beginEnding(EndingCause.requested, null);
@@ -13896,7 +13941,8 @@ version (unittest) private void writePromptParityFixture(string root)
 
 unittest
 {
-	auto tmp = buildPath("/tmp", "cydo-app-empty-prompt");
+	auto tmpScratch = TestDir("a");
+	auto tmp = buildPath(tmpScratch.path, "cydo-app-empty-prompt");
 	scope (exit)
 	{
 		if (exists(tmp))
@@ -13916,9 +13962,8 @@ unittest
 {
 	import std.path : dirName;
 
-	auto root = buildPath(tempDir(), "cydo-app-missing-output-template");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-missing-output-template");
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 
 	auto home = buildPath(root, "home");
@@ -13977,7 +14022,8 @@ unittest
 	import cydo.runtime.storage.nix_roots : NixClosureEntry, nixClosureLabel;
 	import std.array : replace;
 
-	auto root = buildPath(tempDir(), "cydo-app-disk-cleanup-template");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-disk-cleanup-template");
 	if (exists(root)) rmdirRecurse(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto home = buildPath(root, "home");
@@ -14124,7 +14170,8 @@ unittest // Config reload publishes agent changes only after validation.
 		~ "    model_aliases:\n      large: before-reload\n"
 		~ "  other:\n    driver: claude\n";
 
-	auto root = buildPath(tempDir(), "cydo-app-rejected-config-reload");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-rejected-config-reload");
 	bool hadHome = "HOME" in environment;
 	scope (exit)
 	{
@@ -14326,7 +14373,8 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 
 unittest // A cold project publishes its load error and clears it after repair.
 {
-	auto root = buildPath(tempDir(), "cydo-app-task-type-cold");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-task-type-cold");
 	scope (exit) rmdirRecurse(root);
 	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
@@ -14349,7 +14397,8 @@ unittest // A cold project publishes its load error and clears it after repair.
 
 unittest // A failed warm reload reports that the previous project snapshot is kept.
 {
-	auto root = buildPath(tempDir(), "cydo-app-task-type-warm");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-task-type-warm");
 	scope (exit) rmdirRecurse(root);
 	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
@@ -14370,7 +14419,8 @@ unittest // A rejected global edit raises a notice until the next accepted edit.
 {
 	import cydo.runtime.config.paths : userTaskTypesPath;
 
-	auto root = buildPath(tempDir(), "cydo-app-task-type-global");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-task-type-global");
 	scope (exit) rmdirRecurse(root);
 	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
@@ -14389,7 +14439,8 @@ unittest // A rejected global edit raises a notice until the next accepted edit.
 
 unittest // A create-first load rejects until the watcher observes a repair.
 {
-	auto root = buildPath(tempDir(), "cydo-app-task-type-create-refusal");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-task-type-create-refusal");
 	scope (exit) rmdirRecurse(root);
 	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
@@ -14436,7 +14487,8 @@ unittest // A create-first load rejects until the watcher observes a repair.
 
 unittest // Sending the first message to a pending task requires a project snapshot.
 {
-	auto root = buildPath(tempDir(), "cydo-app-task-type-pending-refusal");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-task-type-pending-refusal");
 	scope (exit) rmdirRecurse(root);
 	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
@@ -14508,7 +14560,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 
 	enum tid = 41;
 	auto gitEnv = testGitEnvironment();
-	auto tmp = buildPath(tempDir(), "cydo-failed-launch-" ~ randomUUID().toString());
+	auto tmpScratch = TestDir("a");
+	auto tmp = buildPath(tmpScratch.path, "cydo-failed-launch");
 	mkdirRecurse(tmp);
 	scope (exit) rmdirRecurse(tmp);
 	writePromptParityFixture(tmp);
@@ -14602,7 +14655,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 unittest
 {
 	auto gitEnv = testGitEnvironment();
-	auto tmp = buildPath("/tmp", "cydo-app-task-prompt-parity");
+	auto tmpScratch = TestDir("a");
+	auto tmp = buildPath(tmpScratch.path, "cydo-app-task-prompt-parity");
 	scope (exit)
 	{
 		if (exists(tmp))
@@ -14928,7 +14982,8 @@ unittest
 	}
 
 	auto gitEnv = testGitEnvironment();
-	auto tmp = buildPath("/tmp", "cydo-app-mcp-tool-description-limit");
+	auto tmpScratch = TestDir("a");
+	auto tmp = buildPath(tmpScratch.path, "cydo-app-mcp-tool-description-limit");
 	scope (exit)
 	{
 		if (exists(tmp))
@@ -15149,7 +15204,8 @@ unittest
 	// resolution itself and must not report it.
 	void checkNeverLoaded(bool delegate(App, int) reset, string dbSuffix)
 	{
-		auto dbPath = buildPath(tempDir(), "cydo-app-exit-unavailable-" ~ dbSuffix ~ "-never-loaded.sqlite");
+		auto dbPathScratch = TestDir("a");
+		auto dbPath = buildPath(dbPathScratch.path, "cydo-app-exit-unavailable");
 		scope(exit) if (exists(dbPath)) remove(dbPath);
 		int tid;
 		int* reloadCount;
@@ -15177,7 +15233,8 @@ unittest
 	// finalReconcileJsonlIfPresent must self-resolve without reporting.
 	void checkAlreadyLoaded(bool delegate(App, int) reset, string dbSuffix)
 	{
-		auto dbPath = buildPath(tempDir(), "cydo-app-exit-unavailable-" ~ dbSuffix ~ "-already-loaded.sqlite");
+		auto dbPathScratch = TestDir("a");
+		auto dbPath = buildPath(dbPathScratch.path, "cydo-app-exit-unavailable");
 		scope(exit) if (exists(dbPath)) remove(dbPath);
 		int tid;
 		int* reloadCount;
@@ -15250,11 +15307,12 @@ unittest
 unittest
 {
 	enum uuid = "00000000-0000-4000-8000-000000000001";
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	fixture.attachClaudeMirror(tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	auto td = &app.tasks[tid];
 	td.reserveNativeSubmission(uuid, true, td.history.generation, "nonce");
 
@@ -15276,11 +15334,12 @@ unittest
 {
 	import cydo.domain.tasks.model : parseTaskEnvelope;
 	enum uuid = "00000000-0000-4000-8000-000000000001";
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	fixture.attachClaudeMirror(tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	auto td = &app.tasks[tid];
 	td.reserveNativeSubmission(uuid, true, td.history.generation, "nonce");
 
@@ -15300,7 +15359,7 @@ unittest
 	app.jsonlTracker.invalidateLineage(tid);
 	td.history.reset(Watermark.none());
 	td.clearSubmissionCorrelationState();
-	fixture.attachClaudeMirror(tid);
+	auto reopenedMirror = fixture.attachClaudeMirror(tid);
 	td.reserveNativeSubmission(uuid, true, td.history.generation, "new-nonce");
 	assert(!app.admitClaudeQueueRow(tid,
 		`{"type":"user","uuid":"\u0030` ~ uuid[1 .. $] ~ `"} []`, 2, false, null));
@@ -15313,14 +15372,16 @@ unittest
 @("Claude mirror recognizes the canonical echo after nested user-shaped tool input")
 unittest
 {
-	auto dbPath = buildPath(tempDir(), "cydo-verify-42206-tail.sqlite");
+	auto dbPathScratch = TestDir("a");
+	auto dbPath = buildPath(dbPathScratch.path, "cydo-verify-42206-tail.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
-	fixture.attachClaudeMirror(fixture.tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(fixture.tid);
 	td.reserveNativeSubmission("local-echo", true, td.history.generation);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
 		`{"type":"assistant","uuid":"assistant-row","apiBlockIndex":0,"message":{"id":"msg_api","content":[{"type":"tool_use","id":"tool-id","name":"mcp__test__save","input":{"type":"user","nested":{"type":"assistant","isMeta":true,"isSidechain":true,"subtype":"compact_boundary","operation":"queue-operation"}}}]}}`]);
@@ -15332,7 +15393,8 @@ unittest
 @("Post-compaction reminder echo arms the in-flight guard")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	auto td = &fixture.app.tasks[fixture.tid];
@@ -15359,11 +15421,13 @@ version (unittest) private void withLegacyLastActiveTask(
 	import std.file : mkdir, rmdirRecurse;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-legacy-last-active-" ~ randomUUID().toString());
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-legacy-last-active");
 	mkdir(root);
 	scope (exit) rmdirRecurse(root);
 	auto dbPath = buildPath(root, "tasks.sqlite");
-	auto fixture = new GatedSubmissionFixture(dbPath);
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto db = Database(dbPath);
 	auto tid = fixture.tid;
@@ -15479,7 +15543,8 @@ unittest
 	import cydo.protocol : SessionCompactedEvent;
 
 	auto gitEnv = testGitEnvironment();
-	auto root = buildPath(tempDir(), "cydo-app-compaction-reminder");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-compaction-reminder");
 	if (exists(root)) rmdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
 	mkdirRecurse(buildPath(root, "system_prompts"));
@@ -15495,7 +15560,8 @@ unittest
 		~ "    model_class: large\n"
 		~ "    system_prompt_template: system_prompts/test.md\n");
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto td = &app.tasks[fixture.tid];
@@ -15543,11 +15609,11 @@ version (unittest) private final class DriverHistoryTurnFixture
 	Promise!DriverHistory[] reads;
 	TaskData* td;
 
-	this()
+	this(string root)
 	{
 		import cydo.workflow.history.native_history : DriverHistoryTestAgent;
 
-		base = new GatedSubmissionFixture(":memory:");
+		base = new GatedSubmissionFixture(":memory:", root);
 		auto app = base.app;
 		app.config.suggestions = false;
 		auto agent = new DriverHistoryTestAgent;
@@ -15581,7 +15647,8 @@ version (unittest) private final class DriverHistoryTurnFixture
 // notification text waits for the history read.
 unittest
 {
-	auto fixture = new DriverHistoryTurnFixture;
+	auto projectScratch = TestDir("a");
+	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = fixture.td;
 	fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
@@ -15599,7 +15666,8 @@ unittest
 @("Notification text skips an unconfirmed user envelope")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	auto task = &fixture.app.tasks[fixture.tid];
@@ -15616,7 +15684,8 @@ unittest
 @("Notification text rejects an envelope without either event key")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	fixture.app.tasks[fixture.tid].history.appendLive(Data(`{"tid":7,"ts":0}`), null);
@@ -15627,9 +15696,8 @@ unittest
 // A configured singleton finishes its turn without raising a notification.
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-singleton-turn");
-	if (exists(root))
-		rmdirRecurse(root);
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-singleton-turn");
 	scope(exit) rmdirRecurse(root);
 	mkdirRecurse(buildPath(root, "prompts"));
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
@@ -15646,7 +15714,8 @@ unittest
 		~ "    description: Turn test singleton\n"
 		~ "    prompt_template: prompts/start.md\n");
 
-	auto fixture = new DriverHistoryTurnFixture;
+	auto projectScratch = TestDir("a");
+	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.base.app;
 	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions, (string name) => true);
@@ -15672,7 +15741,8 @@ unittest
 // replacement settle without touching the failed task.
 unittest
 {
-	auto fixture = new DriverHistoryTurnFixture;
+	auto projectScratch = TestDir("a");
+	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = fixture.td;
 	fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
@@ -15745,7 +15815,8 @@ unittest
 	import cydo.workflow.history.native_history : DriverHistoryTestAgent;
 	import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto agent = new DriverHistoryTestAgent;
@@ -15780,12 +15851,14 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import std.file : readText;
 
-	auto path = buildPath(tempDir(), "cydo-app-copilot-edit-message.jsonl");
+	auto pathScratch = TestDir("a");
+	auto path = buildPath(pathScratch.path, "cydo-app-copilot-edit-message.jsonl");
 	enum original = `{"type": "user.message", "id": "user-id", "data": {"content": "original"}}` ~ "\n";
 	write(path, original);
 	scope(exit) remove(path);
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto agent = new CopilotAgent;
@@ -15829,7 +15902,7 @@ version (unittest) private final class CodexOfferFixture
 		import cydo.agent.contract : DiscoveredSession;
 		import cydo.workflow.discovery.service : NativeSessionKey;
 
-		base = new GatedSubmissionFixture(restart ? ":memory:" : dbPath);
+		base = new GatedSubmissionFixture(restart ? ":memory:" : dbPath, root);
 		app = base.app;
 		app.runtimeBase = RuntimeDirBase(root, "cydo");
 		profileRoot = buildPath(root, "codex-profile");
@@ -15963,8 +16036,8 @@ version (unittest) private final class CodexOfferFixture
 @("An unchanged importable rescan preserves the task and history silently")
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-offer-unchanged");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -15991,8 +16064,8 @@ unittest
 	import std.algorithm : find;
 	alias TaskFrame = CodexOfferFixture.TaskFrame;
 
-	auto root = buildPath(tempDir(), "cydo-app-offer-metadata");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16020,8 +16093,8 @@ unittest
 @("Changed importable locator resets deferred history silently")
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-offer-deferred-history");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16043,8 +16116,8 @@ unittest
 {
 	alias TaskFrame = CodexOfferFixture.TaskFrame;
 
-	auto root = buildPath(tempDir(), "cydo-app-offer-loaded-history");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
@@ -16067,8 +16140,8 @@ unittest
 @("In-flight import preview retries validate the current workspace")
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-offer-in-flight-history");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16110,8 +16183,8 @@ unittest
 	import std.algorithm : find;
 	alias TaskFrame = CodexOfferFixture.TaskFrame;
 
-	auto root = buildPath(tempDir(), "cydo-app-offer-mixed");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16141,9 +16214,8 @@ unittest
 {
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-app-offer-restart-" ~ randomUUID().toString());
-	scope(exit) if (exists(root)) rmdirRecurse(root);
-	mkdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto path = buildPath(root, "tasks.sqlite");
 	int tid;
 	ImportableTaskSpec spec;
@@ -16177,8 +16249,8 @@ unittest
 {
 	alias TaskFrame = CodexOfferFixture.TaskFrame;
 
-	auto root = buildPath(tempDir(), "cydo-app-offer-profile-change");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16211,8 +16283,8 @@ unittest
 {
 	import std.algorithm : find;
 
-	auto root = buildPath(tempDir(), "cydo-app-offer-promoted-rescan");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16233,8 +16305,8 @@ unittest
 @("Stale importable scans leave committed offers untouched")
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-offer-stale");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16268,8 +16340,8 @@ unittest
 		this() { super("Abort reconciliation"); }
 	}
 
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-rollback");
-	scope (exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16315,8 +16387,8 @@ unittest
 	auto logger = new DraftTestLogger;
 	stdThreadLocalLog = logger;
 
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-draft-logs");
-	scope (exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
 	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -16343,7 +16415,8 @@ unittest
 	import std.json : parseJSON;
 
 	auto gitEnv = testGitEnvironment();
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-commands");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-commands");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
@@ -16429,7 +16502,8 @@ unittest
 
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-history");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-history");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
@@ -16447,7 +16521,8 @@ unittest
 	import std.exception : assertThrown;
 
 	auto gitEnv = testGitEnvironment();
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-selected-workspace");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-selected-workspace");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
@@ -16468,7 +16543,8 @@ unittest
 
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-raw-source");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-raw-source");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
@@ -16483,7 +16559,8 @@ unittest
 unittest
 {
 	auto gitEnv = testGitEnvironment();
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-promotion");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-promotion");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
@@ -16508,7 +16585,8 @@ unittest
 {
 	import std.file : readText;
 
-	auto root = buildPath(tempDir(), "cydo-app-codex-offer-edits");
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-edits");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
@@ -16548,7 +16626,8 @@ unittest // Live-file lookup reads through the task's existing launch.
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 
-	auto tmp = buildPath(tempDir(), "cydo-live-file-" ~ randomUUID().toString());
+	auto tmpScratch = TestDir("a");
+	auto tmp = buildPath(tmpScratch.path, "cydo-live-file");
 	mkdirRecurse(tmp);
 	scope (exit) rmdirRecurse(tmp);
 	auto missing = buildPath(tmp, "missing.md");
@@ -16786,7 +16865,8 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 
 unittest // A draft title cleared during submission falls back to automatic generation.
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto task = fixture.tid in app.tasks;
@@ -16814,7 +16894,8 @@ unittest // A draft title cleared during submission falls back to automatic gene
 
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	auto socket = fixture.socket;
 	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.dev_mode = false;
@@ -16833,14 +16914,15 @@ unittest
 @("Claude merged mirror retires both sends and publishes their canonical link")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
 
-	fixture.attachClaudeMirror(tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
 	// Stdout and the persisted user row from 330-interrupt-2-False-human.
@@ -16894,14 +16976,15 @@ unittest
 unittest
 {
 	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
 
-	fixture.attachClaudeMirror(tid);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
 	enum member = "00000000-0000-4000-8000-000000000001";
@@ -16984,24 +17067,26 @@ unittest
 		Scenario("absorbed remove after merge", absorbed, "commandUuid", true, false, canonical),
 	])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto td = &app.tasks[tid];
 		td.agentName = "claude";
 
+		auto historyScratch = TestDir("a");
 		string path;
 		if (scenario.baseline)
 		{
 			auto baseline = scenario.row ~ "\n";
-			path = buildPath(tempDir(), "cydo-claude-identity-" ~ randomUUID().toString() ~ ".jsonl");
+			path = buildPath(historyScratch.path, "identity.jsonl");
 			write(path, baseline);
 			td.history.reset(Watermark.atBytes(baseline.length));
 			td.history.load(maxBytes => loadTaskHistory(tid, path, translateTestHistoryRow, maxBytes));
 		}
 		scope(exit) if (path !is null) remove(path);
-		fixture.attachClaudeMirror(tid, path);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
 		assert(!td.nativeSubmission(member).found, scenario.name);
@@ -17121,14 +17206,15 @@ unittest
 			`[{"type":"image","source":{"data":"AA==","media_type":88}}]`, "message.content[0].source.media_type"),
 	])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto td = &app.tasks[tid];
 		td.agentName = "claude";
 
-		fixture.attachClaudeMirror(tid);
+		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
 		if (scenario.priorTail != SubmissionTailState.pending)
@@ -17199,7 +17285,8 @@ unittest
 	import std.file : mkdir;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-claude-mirror-diagnostics-" ~ randomUUID().toString());
+	auto rootScratch = TestDir("a");
+	auto root = buildPath(rootScratch.path, "cydo-claude-mirror-diagnostics");
 	mkdir(root);
 	scope(exit) rmdirRecurse(root);
 	auto path = buildPath(root, "transcript.jsonl");
@@ -17212,7 +17299,8 @@ unittest
 	enum invalidUuidAttachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"invalid"}}`;
 	write(path, "\n" ~ merge ~ "\n\n" ~ attachment ~ "\n" ~ invalidUuidAttachment ~ "\n");
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -17222,7 +17310,7 @@ unittest
 	td.reserveNativeSubmission(canonical, true, td.history.generation);
 	auto firstBroadcast = fixture.socket.sent.length;
 
-	fixture.attachClaudeMirror(tid, path);
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
 	@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
@@ -17239,13 +17327,13 @@ unittest
 {
 	import std.exception : collectException;
 
-	auto root = buildPath(tempDir(), "cydo-app-broken-singleton-start-prompt");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto defs = buildPath(root, "defs");
 	auto project = buildPath(root, "project");
 	auto overrideDefs = buildPath(project, ".cydo", "defs");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	mkdirRecurse(buildPath(overrideDefs, "prompts"));
-	scope (exit) rmdirRecurse(root);
 	auto startupPrompt = "prompts/singleton_started_by_request.md";
 	write(buildPath(defs, startupPrompt), "Start singleton");
 	write(buildPath(overrideDefs, startupPrompt), `{{ read_file("relative.md") }}`);
@@ -17266,7 +17354,8 @@ unittest
 		~ "    prompt_template: prompts/blank.md\n"
 		~ "    offered_to: all\n");
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
@@ -17346,7 +17435,8 @@ unittest
 {
 	foreach (accepted; [false, true])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = "claude";
@@ -17378,7 +17468,8 @@ unittest
 {
 	import std.exception : collectException;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto error = new Exception("could not publish accepted browser submission");
 	fixture.submissionPublicationFailure = error;
@@ -17397,10 +17488,10 @@ unittest
 {
 	import std.exception : collectException;
 
-	auto root = buildPath(tempDir(), "cydo-app-submission-error-boundaries");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "gates"));
 	mkdirRecurse(buildPath(root, "prompts"));
-	scope(exit) rmdirRecurse(root);
 	write(buildPath(root, "gates", "missing_outputs.md"), "{{missing_outputs}}");
 	write(buildPath(root, "prompts", "start.md"), "{{task_description}}");
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
@@ -17417,7 +17508,8 @@ unittest
 	foreach (initial; [false, true])
 		foreach (accepted; [false, true])
 		{
-			auto fixture = new GatedSubmissionFixture(":memory:");
+			auto projectScratch = TestDir("a");
+			auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 			fixture.configureInitialSubmission(root);
 			auto app = fixture.app;
@@ -17514,10 +17606,10 @@ unittest
 		}
 	}
 
-	auto root = buildPath(tempDir(), "cydo-app-system-submission-boundaries");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "prompts"));
 	mkdirRecurse(buildPath(root, "system_prompts"));
-	scope(exit) rmdirRecurse(root);
 	write(buildPath(root, "prompts", "approve_and_retry.md"), "Retry {{tool_name}}");
 	write(buildPath(root, "prompts", "background_work_reminder.md"), "{{background_work}}");
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
@@ -17537,7 +17629,8 @@ unittest
 		{
 			if (result == Result.cancelled && sender != Sender.approveRetry)
 				continue;
-			auto fixture = new GatedSubmissionFixture(":memory:");
+			auto projectScratch = TestDir("a");
+			auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 			fixture.configureInitialSubmission(root);
 			auto app = fixture.app;
@@ -17617,9 +17710,9 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		configureControllableSessionHost;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
 
-	auto root = buildPath(tempDir(), "cydo-app-missing-yield-template");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "prompts"));
-	scope (exit) rmdirRecurse(root);
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
 	bool holdDuringLaunch = retry == RejectedYieldRetry.holdDuringLaunch;
 	if (holdDuringLaunch)
@@ -17629,7 +17722,8 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	}
 	auto configPath = buildPath(root, "task-types.yaml");
 	write(configPath, "task_types:\n  test:\n    model_class: large\n");
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
@@ -17866,7 +17960,8 @@ version (unittest) private void assertLateBrowserReceiptRejected(bool exits, Age
 {
 	import std.algorithm : find;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -17918,7 +18013,8 @@ unittest { assertLateBrowserReceiptRejected(true, AgentSubmissionReceipt.appServ
 @("a browser replay deduplicated at wake grant releases its pending turn")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -17939,7 +18035,8 @@ unittest
 @("a refused browser message pumps idle work without reporting a completed turn")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	fixture.configureInitialSubmission("/tmp");
@@ -17968,10 +18065,10 @@ unittest
 	import std.exception : collectException;
 	import std.file : remove;
 
-	auto root = buildPath(tempDir(), "cydo-app-missing-undo-transcript");
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
@@ -18045,11 +18142,11 @@ unittest
 {
 	import std.exception : collectException;
 
-	auto root = buildPath(tempDir(), "cydo-message-system-prompt-validation");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto prompts = buildPath(root, "system_prompts");
 	mkdirRecurse(prompts);
 	mkdirRecurse(buildPath(root, "prompts"));
-	scope (exit) rmdirRecurse(root);
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
 	auto rolePath = buildPath(prompts, "role.md");
 	write(rolePath, "Role marker");
@@ -18071,7 +18168,8 @@ unittest
 		~ "    description: Singleton guidance marker\n"
 		~ "    offered_to: all\n");
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
@@ -18109,10 +18207,10 @@ unittest
 	import std.exception : collectException;
 	import std.process : execute;
 
-	auto root = buildPath(tempDir(), "cydo-app-broken-submission-system-prompt");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	mkdirRecurse(buildPath(root, "prompts"));
 	mkdirRecurse(buildPath(root, "system_prompts"));
-	scope (exit) rmdirRecurse(root);
 	write(buildPath(root, "prompts", "start.md"), "{{ task_description }}");
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
 	auto roleFile = buildPath(root, "system_prompts", "role.md");
@@ -18141,7 +18239,8 @@ unittest
 	enum Sender { create, message, compaction }
 	void checkSender(string agentName, Sender sender, string role, string reason)
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(root);
 		auto app = fixture.app;
@@ -18240,7 +18339,8 @@ unittest
 version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
 	WsMessage request, string expectedEntryPoint)
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
@@ -18304,7 +18404,8 @@ unittest // The entry point command carries compatible overrides on a stopped ta
 
 unittest // A deferred first submission uses the override after its type and entry point are removed.
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	task.agentName = "test";
@@ -18360,9 +18461,8 @@ unittest // A read-only task can yield after its workspace is removed.
 {
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-yield-removed-workspace-" ~ randomUUID().toString());
-	mkdirRecurse(root);
-	scope (exit) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types: {reader: {read_only: true}}");
 	mkdirRecurse(buildPath(root, "prompts"));
@@ -18710,7 +18810,8 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
@@ -18739,7 +18840,8 @@ unittest
 {
 	foreach (manualRecovery; [false, true])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto task = &fixture.app.tasks[fixture.tid];
 		task.agentSessionId = "resume";
@@ -18772,7 +18874,8 @@ unittest
 
 	foreach (replace; [false, true])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto tid = fixture.tid;
 		auto app = fixture.app;
@@ -18881,7 +18984,8 @@ unittest
 	{
 		auto supported = outcome != "unsupported";
 		auto success = outcome == "fulfilled";
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(tempDir());
 		auto app = fixture.app;
@@ -18970,11 +19074,11 @@ unittest
 @("An effort-only live write after a keep-context mode switch keeps the running model")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	auto root = buildPath(tempDir(), "cydo-live-override-mode-switch");
-	mkdirRecurse(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -19013,11 +19117,11 @@ unittest
 @("Live model writes reach the driver even when the new override matches a reloaded default")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	auto root = buildPath(tempDir(), "cydo-live-override-reloaded-default");
-	mkdirRecurse(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -19071,11 +19175,11 @@ unittest
 {
 	import cydo.runtime.config : ModelSpecFields;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	auto root = buildPath(tempDir(), "cydo-live-override-effort-reset");
-	mkdirRecurse(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -19127,11 +19231,11 @@ unittest
 {
 	import cydo.runtime.config : ModelSpecFields;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	auto root = buildPath(tempDir(), "cydo-live-override-codex-fallback");
-	mkdirRecurse(root);
-	scope(exit) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -19187,7 +19291,8 @@ unittest
 
 	foreach (alive; [true, false])
 	{
-		auto fixture = new GatedSubmissionFixture(":memory:");
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(tempDir());
 		auto app = fixture.app;
@@ -19229,7 +19334,8 @@ unittest
 {
 	import cydo.runtime.config : ModelSpecFields;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(tempDir());
 	auto app = fixture.app;
@@ -19267,7 +19373,8 @@ unittest
 @("Codex override validation accepts model-defined effort")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(tempDir());
 	auto app = fixture.app;
@@ -19291,7 +19398,8 @@ unittest
 @("An earlier browser prompt rejects a model write before it reaches the driver")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(tempDir());
 	auto app = fixture.app;
@@ -19329,7 +19437,8 @@ unittest
 @("An unchanged override write cannot bypass a pending switch")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(tempDir());
 	auto app = fixture.app;
@@ -19368,7 +19477,8 @@ unittest
 @("A dead session releases its rejected model write before the next edit")
 unittest
 {
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(tempDir());
 	auto app = fixture.app;
@@ -19414,7 +19524,7 @@ version (unittest) private final class AgentChangeFixture
 
 	this(string root)
 	{
-		base = new GatedSubmissionFixture(":memory:");
+		base = new GatedSubmissionFixture(":memory:", root);
 		app = base.app;
 		base.socket.handleDisconnect = (string reason, DisconnectType type) {
 			app.onWebSocketDisconnected(base.socket, reason, type);
@@ -19478,8 +19588,8 @@ version (unittest) private final class AgentChangeFixture
 @("Changing Claude agents keeps history reachable after a stale target scan")
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-agent-change-registration");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new AgentChangeFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto profile = NativeHistoryProfile(AgentDriver.claude, fixture.profileRoot);
@@ -19505,8 +19615,8 @@ unittest
 {
 	foreach (reason; ["profile", "driver", "orphan", "missing", "alive"])
 	{
-		auto root = buildPath(tempDir(), "cydo-app-agent-change-" ~ reason);
-		scope(exit) if (exists(root)) rmdirRecurse(root);
+		auto scratch = TestDir("a");
+		auto root = scratch.path;
 		auto fixture = new AgentChangeFixture(root);
 		scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 		if (reason != "missing")
@@ -19550,7 +19660,8 @@ unittest
 @("A never-launched draft can change to an agent with a different driver")
 unittest
 {
-	auto fixture = new AgentChangeFixture(tempDir());
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.task.status = TaskStatus.pending;
 	fixture.task.agentSessionId = null;
@@ -19566,8 +19677,8 @@ unittest
 @("A stopped task refuses an isolation override that moves its native history")
 unittest
 {
-	auto root = buildPath(tempDir(), "cydo-app-agent-change-isolation");
-	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
 	auto fixture = new AgentChangeFixture(root);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": fixture.profileRoot]);
@@ -19605,9 +19716,8 @@ unittest
 	import std.file : exists, mkdir, readText;
 	import std.uuid : randomUUID;
 
-	auto dir = buildPath(tempDir(), "cydo-fork-torn-tail-" ~ randomUUID().toString());
-	mkdir(dir);
-	scope(exit) rmdirRecurse(dir);
+	auto scratch = TestDir("a");
+	auto dir = scratch.path;
 	auto path = buildPath(dir, "source.jsonl");
 	auto destination = HistoryForkDestination("child", buildPath(dir, "child.jsonl"));
 	enum complete =
@@ -19615,7 +19725,8 @@ unittest
 		~ `{"type":"assistant","uuid":"a","sessionId":"source","message":{"id":"M","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
 	enum torn = `{"type":"user","uuid":"00000000-0000-4000-8000-000000000003","mergedSendUuids":["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"],"message":{"content":"merge"}}`;
 	write(path, complete ~ torn);
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -19658,7 +19769,8 @@ unittest
 {
 	import std.algorithm : any;
 
-	auto fixture = new GatedSubmissionFixture(":memory:");
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission("/tmp");
 	auto app = fixture.app;

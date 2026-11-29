@@ -1,5 +1,7 @@
 module cydo.cli.open_matching;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import std.algorithm : startsWith;
 
 import cydo.foundation.platform.path : canonicalProjectPath;
@@ -35,12 +37,8 @@ version (unittest)
 
 	unittest
 	{
-		auto root = buildPath(realPath("/tmp"), "cydo-test-open-path");
-		if (exists(root))
-			rmdirRecurse(root);
-		scope (exit)
-			if (exists(root))
-				rmdirRecurse(root);
+		auto scratch = TestDir("om");
+		auto root = realPath(scratch.path);
 
 		auto workspace = buildPath(root, "workspace");
 		auto workspaceLink = buildPath(root, "workspace-link");

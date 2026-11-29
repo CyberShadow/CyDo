@@ -244,8 +244,8 @@ version (unittest)
 
 	unittest
 	{
-		auto loop = buildPath(tempDir(), "cydo-init-detection-loop");
-		try remove(loop); catch (Exception) {}
+		auto loopScratch = TestDir("id");
+		auto loop = buildPath(loopScratch.path, "cydo-init-detection-loop");
 		symlink(loop, loop);
 		scope (exit) remove(loop);
 		assertThrown!FileException(canonicalExistingDirectory(loop));
@@ -254,7 +254,8 @@ version (unittest)
 	unittest
 	{
 		auto gitEnv = testGitEnvironment();
-		auto root = buildPath(tempDir(), "cydo-init-detection-native-history");
+		auto rootScratch = TestDir("id");
+		auto root = buildPath(rootScratch.path, "cydo-init-detection-native-history");
 		resetInitDetectionTestDir(root);
 		scope (exit)
 			if (exists(root))
@@ -311,7 +312,8 @@ version (unittest)
 	unittest
 	{
 		auto gitEnv = testGitEnvironment();
-		auto root = buildPath(tempDir(), "cydo-init-detection-selection");
+		auto rootScratch = TestDir("id");
+		auto root = buildPath(rootScratch.path, "cydo-init-detection-selection");
 		resetInitDetectionTestDir(root);
 		scope (exit)
 			if (exists(root))
@@ -325,7 +327,7 @@ version (unittest)
 		auto tasksOld = buildPath(root, ".cydo", "tasks-old");
 		auto nonGit = buildPath(root, "not-a-repo");
 		auto regularFile = buildPath(root, "file");
-		auto excludedTempRoot = buildPath(tempDir(), "cydo-init-detection-excluded-temp");
+		auto excludedTempRoot = buildPath(rootScratch.path, "cydo-init-detection-excluded-temp");
 		auto tempWorktree = buildPath(excludedTempRoot, "repo");
 		auto tempSibling = excludedTempRoot ~ "-sibling";
 		initInitDetectionTestRepo(gitEnv, parent);
@@ -395,7 +397,8 @@ version (unittest)
 
 	unittest
 	{
-		auto root = buildPath(tempDir(), "cydo-init-detection-probe-results");
+		auto rootScratch = TestDir("id");
+		auto root = buildPath(rootScratch.path, "cydo-init-detection-probe-results");
 		resetInitDetectionTestDir(root);
 		scope (exit) if (exists(root)) rmdirRecurse(root);
 		auto candidate = buildPath(root, "candidate");

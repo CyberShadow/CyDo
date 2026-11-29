@@ -10,6 +10,8 @@
 /// created on first add and removed when the last consumer unregisters.
 module cydo.foundation.platform.inotify;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 import ae.sys.inotify : INotify, iNotify;
 
 struct RefCountedINotify
@@ -199,7 +201,8 @@ unittest
 	import std.file : mkdir, mkdirRecurse, rmdir, rmdirRecurse, symlink, tempDir;
 	import std.path : buildPath;
 
-	auto root = buildPath(tempDir, "cydo-test-kernel-inotify");
+	auto rootScratch = TestDir("io");
+	auto root = buildPath(rootScratch.path, "cydo-test-kernel-inotify");
 	auto dir = buildPath(root, "dir");
 	auto link = buildPath(root, "link");
 	mkdirRecurse(dir);

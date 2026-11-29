@@ -236,21 +236,28 @@ unittest
 
 	@JSONPartial static struct StatusFingerprint { string protocol_fingerprint; }
 
-	auto status = buildServerStatus(false, false, "/nonexistent", UiConfig.init,
+	import std.file : write;
+	import cydo.foundation.testing : TestDir;
+
+	auto scratch = TestDir("ws");
+	auto dist = scratch.path ~ "/";
+	auto status = buildServerStatus(false, false, dist, UiConfig.init,
 		HeicConversionStatus(false, "not configured"));
 	assert(status.jsonParse!StatusFingerprint.protocol_fingerprint == protocolFingerprint);
 	assert(status.canFind(`"ui":{"usage":{"coloring":"pace","remaining":false},"sidebar":{"order":"oldest_first","sort":"creation"}}`), status);
 	assert(status.canFind(`"heic_conversion":{"available":false,"reason":"not configured"}`), status);
 	assert(!status.canFind(`"custom_css"`), status);
 
+	write(dist ~ "index.html", `<script src="/assets/index-fixture.js"></script>`);
 	UiConfig ui;
 	ui.custom_css.path = "/private/custom.css";
 	ui.custom_css.contents = "body { color: red; }";
-	status = buildServerStatus(false, false, "/nonexistent", ui,
+	status = buildServerStatus(false, false, dist, ui,
 		HeicConversionStatus(true));
 	assert(status.canFind(`"heic_conversion":{"available":true}`), status);
 	assert(status.canFind(`"custom_css":"body { color: red; }"`), status);
 	assert(!status.canFind(ui.custom_css.path), status);
+	assert(readBuildId(dist) == "fixture");
 }
 
 string buildNoticesList(Notice[string] activeNotices)

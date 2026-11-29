@@ -4,6 +4,8 @@
 /// over stdio and proxies tool calls to the CyDo backend via a UNIX socket.
 module cydo.mcp.server;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 version (Posix):
 
 import std.conv : to;
@@ -569,7 +571,8 @@ unittest
 	import ae.net.http.server : HttpServer, HttpServerConnection;
 	import ae.sys.timing : setTimeout;
 
-	auto socketPath = buildPath(tempDir(), "cydo-mcp-proxy-" ~ thisProcessID.to!string ~ ".sock");
+	auto scratch = TestDir("m");
+	auto socketPath = buildPath(scratch.path, "s");
 	scope (exit)
 		if (exists(socketPath))
 			remove(socketPath);

@@ -1,6 +1,6 @@
 module cydo.cli.initialize;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import ae.sys.file : openFile;
 import cydo.cli.init_detection : DetectedWorkspace, detectInitWorkspaces;
@@ -483,7 +483,8 @@ unittest
 
 unittest
 {
-	auto dir = buildPath("/tmp", "cydo-init-template-overlay");
+	auto dirScratch = TestDir("in");
+	auto dir = buildPath(dirScratch.path, "cydo-init-template-overlay");
 	if (exists(dir))
 		rmdirRecurse(dir);
 	mkdirRecurse(dir);
@@ -651,7 +652,8 @@ unittest // The complete examples and documented edits load through the runtime.
 	import std.path : dirName;
 	import std.uuid : randomUUID;
 
-	auto home = buildPath(tempDir(), "cydo-init-template-home-" ~ randomUUID().toString());
+	auto homeScratch = TestDir("in");
+	auto home = buildPath(homeScratch.path, "cydo-init-template-home");
 	mkdir(home);
 	scope (exit) rmdirRecurse(home);
 	auto homeEnv = ScopedEnv(["HOME": home]);
@@ -678,7 +680,8 @@ unittest // The complete examples and documented edits load through the runtime.
 	assert(resolveTaskDir(7, workspaceName, "/workspace", "/workspace", "/workspace",
 		config.task_dir) == "/workspace/.cydo/tasks/7");
 
-	auto root = buildPath("/tmp", "cydo-init-template-examples");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-template-examples");
 	resetInitializeTestDir(root);
 	scope (exit) rmdirRecurse(root);
 	auto scanRoot = buildPath(root, "discovery");
@@ -823,7 +826,8 @@ unittest
 
 unittest
 {
-	auto root = buildPath("/tmp", "cydo-init-install");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-install");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -871,7 +875,8 @@ unittest
 
 unittest
 {
-	auto root = buildPath("/tmp", "cydo-init-install-rollback");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-install-rollback");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -890,7 +895,8 @@ unittest
 
 unittest // A first partial write is tracked at exclusive open and rolled back.
 {
-	auto root = buildPath("/tmp", "cydo-init-first-write-failure");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-first-write-failure");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -903,7 +909,8 @@ unittest // A first partial write is tracked at exclusive open and rolled back.
 
 unittest // A foreign second target created after preflight survives exclusive-open failure.
 {
-	auto root = buildPath("/tmp", "cydo-init-exclusive-race");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-exclusive-race");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -919,7 +926,8 @@ unittest // A foreign second target created after preflight survives exclusive-o
 
 unittest // Cleanup failures remain secondary and do not stop later cleanup attempts.
 {
-	auto root = buildPath("/tmp", "cydo-init-cleanup-failure");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-cleanup-failure");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -939,7 +947,8 @@ unittest // Cleanup failures remain secondary and do not stop later cleanup atte
 
 unittest // An absent pair is vacant; a dangling symlink is still occupied.
 {
-	auto root = buildPath("/tmp", "cydo-init-install-occupancy");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-install-occupancy");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -956,7 +965,8 @@ unittest // An absent pair is vacant; a dangling symlink is still occupied.
 
 unittest // Generated documents use only detected workspaces and real loader fixups.
 {
-	auto root = buildPath("/tmp", "cydo-init-loader-fixups");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-loader-fixups");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -980,7 +990,8 @@ unittest // Generated documents use only detected workspaces and real loader fix
 
 unittest // Target collisions are preflighted without changing either entry.
 {
-	auto root = buildPath("/tmp", "cydo-init-all-collisions");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-all-collisions");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -1008,7 +1019,8 @@ unittest // Target collisions are preflighted without changing either entry.
 
 unittest // Existing config directories may be real or symlinked directories only.
 {
-	auto root = buildPath("/tmp", "cydo-init-config-dir");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-config-dir");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);
@@ -1023,7 +1035,8 @@ unittest // Existing config directories may be real or symlinked directories onl
 
 unittest // Validation happens before creating the parent, and output is complete and ordered.
 {
-	auto root = buildPath("/tmp", "cydo-init-validation-output");
+	auto rootScratch = TestDir("in");
+	auto root = buildPath(rootScratch.path, "cydo-init-validation-output");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 	auto env = ScopedEnv(["HOME": root]);

@@ -1,5 +1,7 @@
 module cydo.foundation.platform.reverse_lines;
 
+version (unittest) import cydo.foundation.testing : TestDir;
+
 /// Visit the newline-terminated lines of `path` from last to first, reading
 /// backwards in `chunkSize` pieces. A trailing segment without its newline (a
 /// record still being written, or cut off by a crash) is not a line and is
@@ -74,7 +76,8 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	auto path = buildPath(tempDir(), "cydo-reverse-lines-" ~ randomUUID().toString());
+	auto pathScratch = TestDir("rl");
+	auto path = buildPath(pathScratch.path, "cydo-reverse-lines");
 	assertThrown(foreachLineReverse(path, line => true));
 
 	scope (exit) remove(path);

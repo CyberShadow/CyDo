@@ -1,6 +1,6 @@
 module cydo.server.config_resolution;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import configy.attributes : SetInfo;
 
@@ -172,7 +172,8 @@ unittest // Unknown global and workspace default agents are invalid runtime conf
 	import std.process : environment;
 	import std.uuid : randomUUID;
 
-	auto root = buildPath(tempDir(), "cydo-config-resolution-" ~ randomUUID().toString());
+	auto rootScratch = TestDir("cr");
+	auto root = buildPath(rootScratch.path, "cydo-config-resolution");
 	auto env = ScopedEnv(["HOME": root]);
 	auto path = configPath();
 	mkdirRecurse(dirName(path));
