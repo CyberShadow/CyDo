@@ -1,11 +1,20 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
+import { mockMultiRangeSelection } from "../test-support/multiRangeSelection";
 import { ownedRoots } from "../test-support/preactAct";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { withTaskLinks } from "../test-support/taskLinks";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
 import { resetTaskForHistoryReplay } from "../historyReplayReset";
@@ -581,3 +590,288 @@ it.each([
     }
   },
 );
+
+describe("SessionView Markdown copy shortcut", () => {
+  const selection = window.getSelection()!;
+  const markdown = "**Selected text**";
+  const clipboard = { setData: vi.fn() };
+  function dispatchCopy() {
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: clipboard });
+    return document.dispatchEvent(event);
+  }
+
+  const execCommand = vi.fn((command: string) => {
+    expect(command).toBe("copy");
+    expect(dispatchCopy()).toBe(false);
+    return true;
+  });
+
+  beforeEach(() => {
+    clipboard.setData.mockClear();
+    execCommand.mockClear();
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommand,
+    });
+  });
+
+  afterEach(() => {
+    selection.removeAllRanges();
+    Reflect.deleteProperty(document, "execCommand");
+  });
+
+  function renderMessage(messageMarkdown = markdown) {
+    const root = roots.create();
+    const addToast = vi.fn();
+    roots.render(
+      session(
+        {
+          historyLoaded: true,
+          messages: [
+            { id: "reply", type: "assistant", content: [], blockIds: ["text"] },
+          ],
+          blocks: new Map([
+            [
+              "text",
+              {
+                itemId: "text",
+                type: "text",
+                text: messageMarkdown,
+                completed: true,
+                creationOrder: 0,
+              },
+            ],
+          ]),
+        },
+        false,
+        addToast,
+      ),
+      root,
+    );
+
+    const text = root.querySelector(".message-list strong")!.firstChild as Text;
+    selection.setBaseAndExtent(text, 0, text, text.length);
+    return { root, text, addToast };
+  }
+
+  function press(target: EventTarget, options: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent("keydown", {
+      key: "c",
+      bubbles: true,
+      cancelable: true,
+      ...options,
+    });
+    target.dispatchEvent(event);
+    return event;
+  }
+
+  function selectCollapsedRanges(text: Text) {
+    const multi = mockMultiRangeSelection();
+    multi.selection.removeAllRanges();
+    for (const offset of [0, text.length]) {
+      const range = document.createRange();
+      range.setStart(text, offset);
+      range.collapse(true);
+      multi.selection.addRange(range);
+    }
+    expect(multi.selection.isCollapsed).toBe(false);
+    return multi;
+  }
+
+  it("copies the Markdown as plain text and leaves the message selected", () => {
+    const { text, addToast } = renderMessage();
+
+    expect(press(document).defaultPrevented).toBe(true);
+    expect(clipboard.setData).toHaveBeenCalledExactlyOnceWith(
+      "text/plain",
+      markdown,
+    );
+    expect(addToast).toHaveBeenCalledExactlyOnceWith(
+      "info",
+      "Copied as Markdown",
+    );
+    expect(selection.anchorNode).toBe(text);
+    expect(selection.anchorOffset).toBe(0);
+    expect(selection.focusNode).toBe(text);
+    expect(selection.focusOffset).toBe(text.length);
+  });
+
+  it.each([
+    ["Control", { ctrlKey: true }],
+    ["Meta", { metaKey: true }],
+    ["Alt", { altKey: true }],
+    ["Shift", { shiftKey: true }],
+  ] as const)("leaves %s-modified copy alone", (_modifier, options) => {
+    const { addToast } = renderMessage();
+
+    expect(press(document, options).defaultPrevented).toBe(false);
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(addToast).not.toHaveBeenCalled();
+  });
+
+  it("leaves typing in the composer alone while a message is selected", () => {
+    const { root, addToast } = renderMessage();
+
+    expect(press(root.querySelector("textarea")!).defaultPrevented).toBe(false);
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(addToast).not.toHaveBeenCalled();
+  });
+
+  it.each(["collapsed", "outside"] as const)(
+    "focuses the composer for c with a selection that is %s",
+    (kind) => {
+      const { root, text, addToast } = renderMessage();
+      if (kind === "collapsed") {
+        selection.collapse(text, 0);
+      } else {
+        const outside = roots.create();
+        outside.textContent = "Outside the session";
+        selection.selectAllChildren(outside);
+      }
+
+      expect(press(document).defaultPrevented).toBe(false);
+      expect(execCommand).not.toHaveBeenCalled();
+      expect(addToast).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(root.querySelector("textarea"));
+    },
+  );
+
+  it.each([false, true])(
+    "focuses the composer when execCommand returns %s without a copy event",
+    (commandResult) => {
+      const { root, addToast } = renderMessage();
+      execCommand.mockReturnValueOnce(commandResult);
+
+      expect(press(document).defaultPrevented).toBe(false);
+      expect(execCommand).toHaveBeenCalledExactlyOnceWith("copy");
+      expect(addToast).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(root.querySelector("textarea"));
+
+      expect(dispatchCopy()).toBe(true);
+      expect(clipboard.setData).not.toHaveBeenCalled();
+    },
+  );
+
+  it("focuses the composer for c when every message range is collapsed", () => {
+    const { root, text, addToast } = renderMessage();
+    const multi = selectCollapsedRanges(text);
+    try {
+      expect(press(document).defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(root.querySelector("textarea"));
+      expect(execCommand).not.toHaveBeenCalled();
+      expect(addToast).not.toHaveBeenCalled();
+    } finally {
+      multi.restore();
+    }
+  });
+
+  it("does not quote or clear collapsed message ranges on r", () => {
+    const { root, text } = renderMessage();
+    const multi = selectCollapsedRanges(text);
+    try {
+      expect(press(document, { key: "r" }).defaultPrevented).toBe(false);
+      expect(root.querySelector("textarea")!.value).toBe("");
+      expect(multi.selection.rangeCount).toBe(2);
+    } finally {
+      multi.restore();
+    }
+  });
+
+  it("focuses the composer when the copy listener writes but execCommand returns false", () => {
+    const { root, addToast } = renderMessage();
+    execCommand.mockImplementationOnce(() => {
+      expect(dispatchCopy()).toBe(false);
+      return false;
+    });
+
+    expect(press(document).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(root.querySelector("textarea"));
+    expect(clipboard.setData).toHaveBeenCalledExactlyOnceWith(
+      "text/plain",
+      markdown,
+    );
+    expect(addToast).not.toHaveBeenCalled();
+  });
+
+  it("copies all selected ranges as Markdown in document order", () => {
+    const laterMarkdown = "*Later text*";
+    const { root } = renderMessage(
+      `${markdown}\n\nUnselected\n\n${laterMarkdown}`,
+    );
+    const [first, , last] = root.querySelectorAll(".message-list p");
+    const earlier = document.createRange();
+    earlier.selectNodeContents(first!);
+    const later = document.createRange();
+    later.selectNodeContents(last!);
+
+    const multi = mockMultiRangeSelection();
+    try {
+      multi.selection.removeAllRanges();
+      multi.selection.addRange(later);
+      multi.selection.addRange(earlier);
+
+      expect(press(document).defaultPrevented).toBe(true);
+      expect(clipboard.setData).toHaveBeenCalledExactlyOnceWith(
+        "text/plain",
+        `${markdown}\n\n${laterMarkdown}`,
+      );
+    } finally {
+      multi.restore();
+    }
+  });
+
+  it("keeps the mobile Quote button after copying and hides it after quoting", async () => {
+    const previousMatchMedia = window.matchMedia;
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      addEventListener() {},
+      removeEventListener() {},
+      matches: query === "(pointer: coarse)",
+    }));
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(10, 20, 30, 40),
+    });
+    const selectionChanged = () => {
+      document.dispatchEvent(new Event("selectionchange"));
+    };
+
+    try {
+      const { root, text } = renderMessage();
+      const quoteButton = () =>
+        root.querySelector<HTMLButtonElement>(".quote-selection-btn");
+
+      await act(selectionChanged);
+      expect(quoteButton()?.textContent).toBe("Quote");
+
+      await act(() => {
+        press(document);
+        selectionChanged();
+      });
+      expect(clipboard.setData).toHaveBeenCalledExactlyOnceWith(
+        "text/plain",
+        markdown,
+      );
+      expect(quoteButton()?.textContent).toBe("Quote");
+
+      await act(() => {
+        quoteButton()!.click();
+        selectionChanged();
+      });
+      expect(quoteButton()).toBeNull();
+      expect(selection.rangeCount).toBe(0);
+      expect(root.querySelector("textarea")!.value).toBe(`> ${markdown}\n\n`);
+
+      const multi = selectCollapsedRanges(text);
+      try {
+        await act(selectionChanged);
+        expect(quoteButton()).toBeNull();
+      } finally {
+        multi.restore();
+      }
+    } finally {
+      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+      vi.stubGlobal("matchMedia", previousMatchMedia);
+    }
+  });
+});

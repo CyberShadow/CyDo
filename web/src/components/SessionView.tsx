@@ -11,7 +11,7 @@ import {
   useState,
   useCallback,
 } from "preact/hooks";
-import { MarkdownQuote } from "../vendor/quote-selection";
+import { MarkdownQuote, selectionToMarkdown } from "../vendor/quote-selection";
 import type { TaskState } from "../types";
 import { permissionAwaitingAgent } from "../permissionHandoff";
 import type { SubtaskEnd } from "../subtaskResultParent";
@@ -321,13 +321,8 @@ function SessionViewInner({
 
   const quoteSelection = useCallback(
     (event?: KeyboardEvent) => {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed) return false;
-      const anchor =
-        sel.anchorNode instanceof Element
-          ? sel.anchorNode
-          : sel.anchorNode?.parentElement;
-      if (!anchor?.closest(".message-list, .file-viewer")) return false;
+      const sel = getMessageSelection();
+      if (!sel) return false;
       const insertText = insertTextRef.current;
       if (!insertText) {
         if (permission) {
@@ -360,6 +355,30 @@ function SessionViewInner({
         if (e.defaultPrevented) return;
       }
 
+      if (e.key === "c" && !e.shiftKey) {
+        const selection = getMessageSelection();
+        if (selection) {
+          const markdown = selectionToMarkdown(selection);
+          const copy = { written: false };
+          const onCopy = (event: ClipboardEvent) => {
+            event.clipboardData!.setData("text/plain", markdown);
+            copy.written = true;
+            event.preventDefault();
+          };
+          document.addEventListener("copy", onCopy, { once: true });
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-deprecated -- navigator.clipboard is unavailable on plain HTTP.
+            if (document.execCommand("copy") && copy.written) {
+              e.preventDefault();
+              addToast?.("info", "Copied as Markdown");
+              return;
+            }
+          } finally {
+            document.removeEventListener("copy", onCopy);
+          }
+        }
+      }
+
       if (e.key.length !== 1) return;
       inputRef.current?.focus();
     };
@@ -367,7 +386,7 @@ function SessionViewInner({
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [isActive, quoteSelection]);
+  }, [addToast, isActive, quoteSelection]);
 
   useLayoutEffect(() => {
     if (!isActive) return;
@@ -829,6 +848,19 @@ export function DraftSessionView({
   );
 }
 
+function getMessageSelection(): Selection | undefined {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const anchor =
+    selection.anchorNode instanceof Element
+      ? selection.anchorNode
+      : selection.anchorNode?.parentElement;
+  if (!anchor?.closest(".message-list, .file-viewer")) return;
+  for (let i = 0; i < selection.rangeCount; i++) {
+    if (!selection.getRangeAt(i).collapsed) return selection;
+  }
+}
+
 function QuoteSelectionButton({
   isActive,
   onQuote,
@@ -857,16 +889,8 @@ function QuoteSelectionButton({
       return;
     }
     const update = () => {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-        setPos(null);
-        return;
-      }
-      const anchor =
-        sel.anchorNode instanceof Element
-          ? sel.anchorNode
-          : sel.anchorNode?.parentElement;
-      if (!anchor?.closest(".message-list, .file-viewer")) {
+      const sel = getMessageSelection();
+      if (!sel) {
         setPos(null);
         return;
       }
