@@ -11,6 +11,7 @@ import {
 import { h } from "preact";
 import { toolInputFields } from "../test-support/toolInputFields";
 import { mcpInputCollisions } from "../test-support/mcpInputCollisions";
+import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
@@ -1018,14 +1019,51 @@ describe("ToolCall semantic shell output", () => {
     expect(root.textContent).toContain("Command moved to the background");
   });
 
-  it("renders a Git object in the shell read view", async () => {
-    const root = await mountResult(
-      "git show HEAD:a.md",
-      makeResult({ toolResult: { stdout: "# Title\n" } }),
+  it("renders historical Git object Markdown with inert local references", async () => {
+    const command = "git show HEAD:docs/example.md";
+    const result = makeResult({
+      toolResult: {
+        stdout: "# Title\n\n[Notes](./notes.txt) ![Diagram](./diagram.png)",
+      },
+    });
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        h(
+          LocalFileContext.Provider,
+          {
+            value: {
+              tid: 7,
+              baseDir: "/repo/web",
+              ancestorPaths: [],
+              openInFileViewer() {},
+            },
+          },
+          h(ToolCall, {
+            name: "Bash",
+            driver: "claude",
+            toolUseId: result.toolUseId,
+            input: { command },
+            result,
+          }),
+        ),
+        root,
+      );
+    });
+    await act(async () => {
+      await parseShellSemantic(command);
+    });
+    if (!root.querySelector(".tool-result-container")) {
+      await act(() => {
+        root.querySelector<HTMLElement>(".tool-result-header")!.click();
+      });
+    }
+    const markdown = root.querySelector(
+      '[data-testid="semantic-shell-read"] .markdown',
     );
-    expect(
-      root.querySelector('[data-testid="semantic-shell-read"]')?.textContent,
-    ).toContain("Title");
+    expect(markdown?.textContent).toContain("Title");
+    expect(markdown?.textContent).toContain("Notes Diagram");
+    expect(markdown?.querySelector("a, img, .local-file-expansion")).toBeNull();
   });
 
   it("keeps a Git diff collapsed until the result is opened", async () => {

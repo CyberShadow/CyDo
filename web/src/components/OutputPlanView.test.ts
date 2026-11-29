@@ -25,17 +25,17 @@ describe("OutputPlanView", () => {
     expect(html).toBe("");
   });
 
-  it.each([true, false])(
-    "renders Markdown controls when a document is present: %s",
-    (hasDocument) => {
-      const stdout = "# Header\n\nBody\n";
+  it.each([true, false, undefined])(
+    "renders Markdown controls for a document preview setting of %s",
+    (preview) => {
+      const stdout = "# Header\n\nWrapped prose\ncontinues here.\n";
       const outputPlan: OutputPlan = {
         version: 1,
         blocks: [
           {
             id: "0",
-            ...(hasDocument
-              ? { document: { filePath: "a.md", preview: false } }
+            ...(preview !== undefined
+              ? { document: { filePath: "a.md", preview } }
               : {}),
             format: { kind: "content", language: "markdown" },
             location: {
@@ -51,9 +51,13 @@ describe("OutputPlanView", () => {
       expect(html).toContain('data-testid="test-output-plan"');
       expect(html).toContain('data-testid="test-block-0"');
       expect(html).toContain("Header");
-      if (hasDocument) {
+      if (preview !== undefined) {
         expect(html).toContain("<h1");
-        expect(html).toContain("text-content");
+        expect(html).toContain("Wrapped prose\ncontinues here.");
+        expect(html).not.toContain("<br");
+        expect(html).toContain(
+          preview ? "write-content-markdown" : "text-content",
+        );
         expect(html).toContain('title="Show source"');
       } else {
         expect(html).not.toContain("text-content");

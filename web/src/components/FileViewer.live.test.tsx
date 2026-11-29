@@ -197,6 +197,34 @@ describe("FileViewer Live view", () => {
     },
   );
 
+  it.each(["rendered", "live"] as const)(
+    "renders file soft wraps without a line break in %s",
+    async (initialMode) => {
+      const content = "Wrapped prose\ncontinues here.";
+      fetchPreview.mockResolvedValue(new Response(content));
+      const file = {
+        ...edited,
+        edits: edited.edits.map((edit) => ({
+          ...edit,
+          payload: { mode: "full_content" as const, content },
+        })),
+      };
+      await act(() => {
+        render(
+          <Viewer file={file} linkedFiles={[]} initialMode={initialMode} />,
+          root,
+        );
+      });
+      const selector = ".content-viewer-body .markdown p";
+      await actPoll({
+        description: "rendered Markdown file paragraph",
+        ready: () => root.querySelector(selector) !== null,
+      });
+      expect(root.querySelector(selector)?.textContent).toBe(content);
+      expect(root.querySelector(`${selector} br`)).toBeNull();
+    },
+  );
+
   it("resets Markdown expansion overrides when the selected document changes", async () => {
     async function show(path: string, content: string) {
       const file: TrackedFile = {

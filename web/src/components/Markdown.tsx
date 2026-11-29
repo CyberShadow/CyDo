@@ -3,7 +3,6 @@ import type { FunctionComponent } from "preact";
 import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { createIncremarkParser } from "@incremark/core";
-import type { IncremarkParser } from "@incremark/core";
 import { useHighlight, renderHighlightedSource } from "../highlight";
 import { MdastRenderer } from "./MdastRenderer";
 import { CodePre } from "./CopyButton";
@@ -15,6 +14,7 @@ interface Props {
   text: string;
   class?: string;
   enableSourceToggle?: boolean;
+  documentMode?: boolean;
   "data-testid"?: string;
   "data-block-type"?: string;
 }
@@ -25,25 +25,30 @@ function blockMarkdown(source: string): string {
 }
 
 export const Markdown: FunctionComponent<Props> = memo(
-  ({ text, class: className, enableSourceToggle = true, ...rest }: Props) => {
+  ({
+    text,
+    class: className,
+    enableSourceToggle = true,
+    documentMode = false,
+    ...rest
+  }: Props) => {
     const [showRaw, setShowRaw] = useState(false);
-
-    const parserRef = useRef<IncremarkParser | null>(null);
-    if (!parserRef.current) {
-      parserRef.current = createIncremarkParser({
-        gfm: true,
-        breaks: true,
-      } as Parameters<typeof createIncremarkParser>[0]);
-    }
 
     const prevTextRef = useRef("");
     const revision = useRef(0);
+    const parser = useMemo(() => {
+      prevTextRef.current = "";
+      revision.current++;
+      return createIncremarkParser({
+        gfm: true,
+        breaks: !documentMode,
+      } as Parameters<typeof createIncremarkParser>[0]);
+    }, [documentMode]);
 
     // Incremark slices its input using offsets that Marked computes after
     // normalizing carriage returns.
     const source = text.replace(/\r\n?/g, "\n");
     const { ast, blockSource } = useMemo(() => {
-      const parser = parserRef.current!;
       if (!source.startsWith(prevTextRef.current)) {
         parser.reset();
         prevTextRef.current = "";
@@ -58,13 +63,15 @@ export const Markdown: FunctionComponent<Props> = memo(
         ]),
       );
       return { ast: update.ast, blockSource };
-    }, [source]);
+    }, [parser, source]);
     const tokens = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
 
+    const containerClass = `markdown${documentMode ? " markdown-document" : ""}${className ? ` ${className}` : ""}`;
+
     if (!enableSourceToggle) {
       return (
-        <div class={`markdown ${className ?? ""}`} {...rest}>
+        <div class={containerClass} {...rest}>
           <MdastRenderer
             key={revision.current}
             ast={ast}
@@ -95,7 +102,7 @@ export const Markdown: FunctionComponent<Props> = memo(
             <code>{renderHighlightedSource(text, tokens)}</code>
           </CodePre>
         ) : (
-          <div class={`markdown ${className ?? ""}`} {...rest}>
+          <div class={containerClass} {...rest}>
             <MdastRenderer
               key={revision.current}
               ast={ast}

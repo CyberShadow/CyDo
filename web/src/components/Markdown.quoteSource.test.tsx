@@ -247,3 +247,9 @@ it("keeps an unchecked marker when only the second task item is selected", async
   insertMarkdownSyntax(fragment);
   expect(fragment.textContent).toBe("* [ ] Pending");
 });
+
+it("continues rendering chat soft wraps as line breaks", async () => {
+  const root = roots.create();
+  await show(root, "Wrapped prose\ncontinues here.");
+  expect(root.querySelectorAll(".markdown p br")).toHaveLength(1);
+});

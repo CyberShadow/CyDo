@@ -233,6 +233,7 @@ function StructuredContent({
             <LocalFileDocument filePath={document.filePath}>
               <Markdown
                 text={text}
+                documentMode
                 class="text-content"
                 enableSourceToggle={false}
               />

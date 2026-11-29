@@ -1,10 +1,17 @@
 // @vitest-environment jsdom
 import { act } from "preact/test-utils";
+import {
+  extractFragment,
+  insertMarkdownSyntax,
+} from "../vendor/quote-selection/markdown";
+import { Markdown } from "./Markdown";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ownedRoots } from "../test-support/preactAct";
+import "../test-support/shikiFullTokenization";
+import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { ThemeContext } from "../useTheme";
 import { LocalFileContext } from "./LocalFileContext";
+import { ApplyPatchChanges } from "./FileChangeRow";
 import { ToolCall } from "./ToolCall";
 
 const roots = ownedRoots();
@@ -71,6 +78,11 @@ async function mountResult(
       root,
     );
   });
+  if (name === "Read") {
+    await act(() => {
+      root.querySelector<HTMLElement>(".tool-result-header")!.click();
+    });
+  }
   return root.querySelector(".tool-result-container")!;
 }
 
@@ -185,4 +197,177 @@ it("renders Agent result file references as inert text despite the task cwd", as
     ),
   ).toBeNull();
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it.each(["", "\n"])(
+  "highlights and copies exact Read fence text with trailing blank %j",
+  async (blank) => {
+    const source = [
+      "```js",
+      "  const value = 42;",
+      ...(blank ? [""] : []),
+      "```",
+    ]
+      .map((line, index) => `${index + 1}→${line}`)
+      .join("\n");
+    const result = await mountResult(
+      "Read",
+      { file_path: "/workspace/docs/example.md" },
+      source,
+    );
+
+    const code = result.querySelector(".markdown pre code");
+    await actPoll({
+      description: "Read Markdown fence syntax highlighting",
+      ready: () => code?.querySelector("span[style*='color']") != null,
+    });
+    const coloredTokens = [...code!.querySelectorAll("span[style*='color']")];
+    expect(coloredTokens.map((token) => token.textContent)).toContain("const");
+    expect(code?.textContent).toBe("  const value = 42;\n");
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const copy = result.querySelector<HTMLButtonElement>(
+      '.markdown button[title="Copy to clipboard"]',
+    )!;
+    await act(() => {
+      copy.click();
+    });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(code?.textContent);
+  },
+);
+
+it("resolves a Markdown Read link against the read file's directory", async () => {
+  const result = await mountResult(
+    "Read",
+    { file_path: "/workspace/docs/example.md" },
+    "     1→[Notes](./notes.txt)",
+  );
+
+  const link = result.querySelector(".markdown a");
+  expect(link?.textContent).toBe("Notes");
+  expect(link?.getAttribute("href")).toBe(
+    "/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2Fnotes.txt",
+  );
+});
+
+it("preserves hard breaks but not soft wraps in Markdown Read results", async () => {
+  const result = await mountResult(
+    "Read",
+    { file_path: "/workspace/docs/example.md" },
+    "1→Wrapped prose\n2→continues here.\n3→\n4→Hard break  \n5→continues here.",
+  );
+  const [soft, hard] = [...result.querySelectorAll(".markdown p")];
+  expect(soft?.textContent).toBe("Wrapped prose\ncontinues here.");
+  expect(soft?.querySelector("br")).toBeNull();
+  expect(hard?.querySelectorAll("br")).toHaveLength(1);
+});
+
+it("renders Write preview soft wraps without a line break", async () => {
+  const root = roots.create();
+  const content = "Wrapped prose\ncontinues here.";
+  await act(() => {
+    roots.render(
+      <ToolCall
+        name="Write"
+        driver="claude"
+        toolUseId="write-note"
+        input={{ file_path: "/workspace/notes.md", content }}
+      />,
+      root,
+    );
+  });
+  const paragraph = root.querySelector(".write-content-markdown p");
+  expect(paragraph?.textContent).toBe(content);
+  expect(paragraph?.querySelector("br")).toBeNull();
+});
+
+it("renders an added Markdown patch's soft wrap without a line break", async () => {
+  const root = roots.create();
+  const patchText =
+    "*** Begin Patch\n*** Add File: /workspace/notes.md\n+Wrapped prose\n+continues here.\n*** End Patch";
+  await act(() => {
+    roots.render(
+      <ApplyPatchChanges patchText={patchText} alwaysShowMeta={false} />,
+      root,
+    );
+  });
+  const paragraph = root.querySelector(".write-content-markdown p");
+  expect(paragraph?.textContent.trimEnd()).toBe(
+    "Wrapped prose\ncontinues here.",
+  );
+  expect(paragraph?.querySelector("br")).toBeNull();
+});
+
+it("preserves table, hard break and loose list source in a full Markdown Read quote", async () => {
+  const blocks = [
+    "| File |\n| --- |\n| [Setup](./setup.md) |",
+    "First line.  \nSecond line.",
+    "- First paragraph.\n\n  Second paragraph.\n\n- Next item.",
+  ];
+  const input = blocks.join("\n\n");
+  const read = await mountResult(
+    "Read",
+    { file_path: "/workspace/docs/README.md" },
+    input
+      .split("\n")
+      .map((line, i) => `${i + 1}→${line}`)
+      .join("\n"),
+  );
+  const range = document.createRange();
+  range.selectNodeContents(read.querySelector(".markdown")!);
+  const fragment = extractFragment(range, "");
+  insertMarkdownSyntax(fragment);
+
+  // jsdom Selection omits the block spacing Chromium inserts between paragraphs.
+  const quotedBlocks = Array.from(
+    fragment.children,
+    (node) => node.textContent,
+  );
+  expect(quotedBlocks).toEqual(blocks);
+  const quote = quotedBlocks
+    .join("\n\n")
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+
+  const replay = roots.create();
+  await act(() => {
+    roots.render(
+      <LocalFileContext.Provider
+        value={{
+          tid: 7,
+          baseDir: "/workspace",
+          ancestorPaths: [],
+          openInFileViewer() {},
+        }}
+      >
+        <Markdown text={quote} />
+      </LocalFileContext.Provider>,
+      replay,
+    );
+  });
+  expect(replay.querySelector("blockquote table a")?.getAttribute("href")).toBe(
+    "/api/live-file?tid=7&path=%2Fworkspace%2Fsetup.md",
+  );
+  expect(replay.querySelectorAll("blockquote > p > br")).toHaveLength(1);
+  expect(
+    Array.from(
+      replay.querySelectorAll("blockquote > ul > li:first-child > p"),
+      (p) => p.textContent,
+    ),
+  ).toEqual(["First paragraph.", "Second paragraph."]);
+});
+
+it("renders a literal footnote reference and labeled definition in Read", async () => {
+  const result = await mountResult(
+    "Read",
+    { file_path: "/workspace/docs/example.md" },
+    "1→See [^note].\n2→\n3→[^note]: Footnote text",
+  );
+  const rendered = result.querySelector(".markdown")!;
+  expect([...rendered.querySelectorAll("p")].map((p) => p.textContent)).toEqual(
+    ["See [^note].", "[^note]: Footnote text"],
+  );
+  expect(rendered.querySelector("a")).toBeNull();
 });

@@ -147,6 +147,7 @@ function SourceRichEmbedView({
     const markdown = (
       <Markdown
         text={piece.text}
+        documentMode={piece.document !== undefined}
         class="text-content"
         enableSourceToggle={false}
       />

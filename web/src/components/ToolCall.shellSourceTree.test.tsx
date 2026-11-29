@@ -16,8 +16,10 @@ import type { SourceNode } from "../lib/sourceTree";
 import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
 import { actStep, joinedRows } from "../test-support/preactAct";
 import { useSourceTree } from "../useSourceTree";
+import styles from "../styles.css?raw";
 import { ThemeContext } from "../useTheme";
 import { SourceNodeView } from "./SourceNodeView";
+import { Markdown } from "./Markdown";
 import { ToolCall } from "./ToolCall";
 import {
   changedColors,
@@ -1091,7 +1093,16 @@ it.for(orphanedRows)(
     }),
 );
 
-const markdownBody = "# Title\n\nSome *markdown* with a list:\n- a\n- b";
+const markdownBody = "# Title\n\nSome *markdown*\nwith a list:\n- a\n- b";
+beforeAll(() => {
+  const stylesheet = document.createElement("style");
+  stylesheet.textContent = styles.replace(/^@import .*;$/gm, "");
+  document.head.appendChild(stylesheet);
+  return () => {
+    stylesheet.remove();
+  };
+});
+
 it("shows the exact source of both rich heredocs inside the semantic write", (context) =>
   run(context, async ({ root, poll }) => {
     const secondBody = "## Second\n\n  Exact *spacing*";
@@ -1125,6 +1136,25 @@ it("shows the exact source of both rich heredocs inside the semantic write", (co
     ).toEqual([markdownBody, secondBody]);
   }));
 
+it("preserves authored spaces in a prose Markdown source tree", (context) =>
+  run(context, async ({ root }) => {
+    await actStep(() => {
+      render(
+        <div class="source-tree-blocks">
+          <Markdown text="left    right" />
+        </div>,
+        root,
+      );
+    });
+    const markdown = root.querySelector(".markdown")!;
+    expect(markdown.textContent).toBe("left    right");
+    expect(markdown.classList.contains("markdown-document")).toBe(false);
+    expect(getComputedStyle(markdown).whiteSpace).toBe("");
+    expect(
+      getComputedStyle(markdown.closest(".source-tree-blocks")!).whiteSpace,
+    ).toBe("pre-wrap");
+  }));
+
 const markdownTee = "tee 21420/doc.md >/dev/null";
 const markdownCat = "cat >21420/doc.md";
 
@@ -1155,6 +1185,12 @@ it.for([
       expect(root.querySelector(`${preview} h1`)?.textContent).toBe("Title");
       expect(root.querySelector(`${preview} em`)?.textContent).toBe("markdown");
       expect(root.querySelectorAll(`${preview} li`)).toHaveLength(2);
+      expect(root.querySelector(`${preview} p`)?.textContent).toBe(
+        "Some markdown\nwith a list:",
+      );
+      expect(getComputedStyle(root.querySelector(preview)!).whiteSpace).toBe(
+        "normal",
+      );
 
       const toggle = root.querySelector<HTMLButtonElement>(
         '.source-tree-rich-block button[title="Show source"]',

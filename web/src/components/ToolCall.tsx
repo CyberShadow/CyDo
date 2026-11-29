@@ -7,8 +7,7 @@ import {
 import { parseCreatedTaskResult } from "../cydoToolResults";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
-import { useState, useMemo, useEffect, useRef } from "preact/hooks";
-import { marked } from "marked";
+import { useState, useEffect, useRef } from "preact/hooks";
 import type { ItemPermissionStage } from "../protocol";
 import type {
   ItemEnrichment,
@@ -17,7 +16,6 @@ import type {
   ToolResultContent,
 } from "../types";
 import { qualifiedToolKey, toolIs } from "../toolIdentity";
-import { sanitizeHtml } from "../sanitize";
 import {
   useHighlight,
   useHighlightRows,
@@ -27,7 +25,11 @@ import {
 } from "../highlight";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { Markdown } from "./Markdown";
-import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
+import {
+  LocalFileContext,
+  LocalFileDocument,
+  useLocalFileAccess,
+} from "./LocalFileContext";
 import { CodePre } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
@@ -620,24 +622,15 @@ function ReadResult({
     </CodePre>
   );
 
-  const renderedMdHtml = useMemo(
-    () =>
-      format === "markdown"
-        ? sanitizeHtml(marked.parse(codeOnly, { async: false }))
-        : null,
-    [codeOnly, format],
-  );
-
   if (format === "markdown") {
     return (
       <SourceRenderedToggle
         defaultSource={false}
         sourceView={sourceView}
         renderedView={
-          <div
-            class="markdown"
-            dangerouslySetInnerHTML={{ __html: renderedMdHtml! }}
-          />
+          <LocalFileDocument filePath={filePath}>
+            <Markdown text={codeOnly} enableSourceToggle={false} documentMode />
+          </LocalFileDocument>
         }
       />
     );
@@ -3411,7 +3404,9 @@ export const ToolCall = memo(
                   ) : useExecCommandResult ? (
                     <ExecCommandResult content={resultText} />
                   ) : useReadHighlight ? (
-                    <ReadResult content={resultText} filePath={filePath} />
+                    <LocalFileContext.Provider value={localFileAccess}>
+                      <ReadResult content={resultText} filePath={filePath} />
+                    </LocalFileContext.Provider>
                   ) : useWebSearchResult ? (
                     <WebSearchResult
                       content={resultText}

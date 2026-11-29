@@ -123,7 +123,7 @@ function decodeCharacterReferences(value: string): string {
 // A9: Raw inline tags that Incremark emits as text show decoded character references.
 // A10: Inline Markdown in image alt remains literal without re-parsing.
 // A11: Web URLs use browser serialization, which can differ from marked's encodeURI.
-// A12: A definition's escaped entity remains literal where marked would decode it.
+// A12: Escaped entities in definitions and image alt remain literal where marked decodes them.
 // A13: When quoted documents conflict on a reference label, the first definition wins.
 // A14: Incremark's definition regex truncates some titles with parentheses or nested quotes.
 // A15: The legacy numeric reference &#128; decodes to U+FFFD instead of the browser's euro sign.

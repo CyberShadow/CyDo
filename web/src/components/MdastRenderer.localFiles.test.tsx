@@ -554,6 +554,19 @@ describe("Markdown local file layout", () => {
 });
 
 describe("Markdown file previews", () => {
+  it("renders a file expando's soft wrap without a line break", async () => {
+    const text = "Wrapped prose\ncontinues here.";
+    fetchMock.mockResolvedValue(new Response(text));
+    const root = await mount("![notes](./notes.md)");
+    const selector = ".local-file-expansion .markdown p";
+    await actPoll({
+      description: "Markdown file expando paragraph",
+      ready: () => root.querySelector(selector) !== null,
+    });
+    expect(root.querySelector(selector)?.textContent).toBe(text);
+    expect(root.querySelector(`${selector} br`)).toBeNull();
+  });
+
   it("leaves relative embeds inert in a relative document with no base", async () => {
     const root = roots.create();
     await act(() => {

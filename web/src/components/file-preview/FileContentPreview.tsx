@@ -82,6 +82,7 @@ export function FileContentPreview({
       <Markdown
         text={content}
         class="write-content-markdown"
+        documentMode
         enableSourceToggle={false}
       />
     );

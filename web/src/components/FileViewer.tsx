@@ -725,6 +725,7 @@ function FragmentMarkdownView({
       <Markdown
         key={`md-${fi}`}
         text={frag.lines.join("\n")}
+        documentMode
         class="text-content"
       />,
     );

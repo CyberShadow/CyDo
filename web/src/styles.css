@@ -1786,6 +1786,14 @@ button.task-bar-title {
   word-break: break-word;
 }
 
+.markdown-document {
+  white-space: normal;
+}
+
+.markdown-document :not(pre) > code {
+  white-space: pre-wrap;
+}
+
 .markdown p {
   margin: 0.5em 0;
 }
