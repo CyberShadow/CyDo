@@ -334,6 +334,7 @@ private Notice buildMcpToolDescriptionLimitNotice(
 
 class App
 {
+	private string configDir;
 	private LiveToolCalls liveToolCalls;
 
 	private void abandonToolCalls(int tid)
@@ -406,8 +407,9 @@ class App
 	// stay "alive" in the DB and can be resumed after restart.
 	private bool shuttingDown;
 	private TimerTask shutdownLogTimer;
-	this()
+	this(string configDir)
 	{
+		this.configDir = configDir;
 		clientHub = new ClientHub();
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent ev) {
@@ -481,7 +483,7 @@ class App
 					NoticePart(NoticePartKind.text, " to enable authentication."),
 				])));
 
-		config = loadRuntimeConfig();
+		config = loadRuntimeConfig(configDir);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		sharedTmpBase = tempDir();
 		configureHeicConverter();
@@ -489,7 +491,7 @@ class App
 			if (memoryLimitingInUse(config))
 			{
 				import cydo.runtime.launch.memory_scope : establishAgentScopeHost;
-				agentScopeHost_ = establishAgentScopeHost(config);
+				agentScopeHost_ = establishAgentScopeHost(configDir, config);
 			}
 		claudeUsageService.configChanged(config);
 		{
@@ -504,7 +506,7 @@ class App
 			auto taskTypesDir = buildPath(baseDir, "defs");
 			auto taskTypesPath = buildPath(baseDir, "defs/task-types.yaml");
 			webDistDir = buildPath(baseDir, "web/dist/");
-			taskTypeCatalog = new TaskTypeCatalog(taskTypesDir, taskTypesPath,
+			taskTypeCatalog = new TaskTypeCatalog(configDir, taskTypesDir, taskTypesPath,
 				(string name) => isConfiguredAgentName(config, name), &reportProjectTaskTypeLoad,
 				projectPath => configWatcher.ensureProjectWatch(projectPath));
 		}
@@ -619,7 +621,7 @@ class App
 			},
 			reportDiscoveryFailures: &reportDiscoveryFailures,
 		));
-		configWatcher = new ConfigWatcher(ConfigWatcherHost(
+		configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(
 			onConfigChanged: &onConfigChanged,
 			onProjectConfigChanged: &onProjectConfigChanged,
 			onUserTaskTypesChanged: &onUserTaskTypesChanged,
@@ -5352,7 +5354,7 @@ class App
 		string newDefault;
 		try
 		{
-			candidate = loadRuntimeConfig(&configWatcher.watchCustomCss);
+			candidate = loadRuntimeConfig(configDir, &configWatcher.watchCustomCss);
 			taskTypeCatalog.checkAgents(name => isConfiguredAgentName(candidate, name));
 			foreach (name, ref ac; candidate.agents)
 			{
@@ -5374,12 +5376,12 @@ class App
 				try
 				{
 					if (memoryLimitingInUse(candidate))
-						candidateHost = establishAgentScopeHost(candidate);
+						candidateHost = establishAgentScopeHost(configDir, candidate);
 					else if (!agentScopeHost_.isNull)
 						resetAgentSlice(agentScopeHost_.get.slice);
 				}
 				catch (Exception e)
-					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(), e.msg);
+					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 			}
 		}
 		catch (ConfigFileException e)
@@ -5909,7 +5911,8 @@ unittest
 unittest
 {
 	enum tid = 1;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 
 	assert(!app.planHistoryBroadcast(tid, TranslatedEvent(
@@ -5922,7 +5925,8 @@ unittest
 unittest
 {
 	enum tid = 1;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.config.system_keyword = "SYSTEM";
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	auto td = &app.tasks[tid];
@@ -5961,7 +5965,8 @@ unittest
 	import cydo.protocol : translatedEventParses;
 	import std.algorithm : canFind;
 
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	enum tool = `{"item_type":"tool_use","input":{"type":"session/init"},"type":"item/started"}`;
 	auto before = translatedEventParses;
 	assert(app.injectAgentNameIntoSessionInit(tool, "configured-agent") is tool);
@@ -5989,7 +5994,8 @@ unittest
 	import std.exception : assertThrown;
 
 	enum tid = 1;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	app.tasks[tid].history.reset(Watermark.none());
 
@@ -6058,7 +6064,8 @@ unittest
 	}
 
 	enum tid = 91;
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	app.tasks[tid].taskType = "implement";
 	app.tasks[tid].processQueue = new TaskProcessQueue(
@@ -6158,7 +6165,8 @@ version (unittest) private void withShutdownTestApp(void delegate(App) test)
 	makePrivateDirectory(root);
 
 	withAgentProcessRegistryForTest({
-		auto app = new App;
+		auto configScratch = TestDir("a");
+		auto app = new App(configScratch.path);
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 		app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 			snapshotTaskIds: () => app.tasks.keys,
@@ -6778,13 +6786,13 @@ unittest
 	write(definitions, "task_types: {}\n");
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
 
-	auto app = new App;
+	auto app = new App(buildPath(defsScratch.path, "config"));
 	AgentConfig agentConfig;
 	agentConfig.driver = typeof(agentConfig.driver)(AgentDriver.claude, true);
 	app.config.agents["claude"] = agentConfig;
 	app.config.default_agent = "claude";
 	app.agentsByName["claude"] = new TestClaudePromptAgent;
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
@@ -6911,7 +6919,7 @@ version (unittest) private final class GatedSubmissionFixture
 
 	this(string dbPath, string root)
 	{
-		app = new App();
+		app = new App(buildPath(root, "config"));
 		converter = new GatedFakeConverter;
 		app.heicConverter = converter;
 		app.submissionIntake = new SubmissionIntake(converter);
@@ -6939,7 +6947,7 @@ version (unittest) private final class GatedSubmissionFixture
 		auto definitions = buildPath(defs, "task-types.yaml");
 		write(definitions, "task_types: {}\n");
 		auto bundled = repositoryTestPath("defs");
-		app.taskTypeCatalog = new TaskTypeCatalog(bundled, definitions, (string name) => true);
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled, definitions, (string name) => true);
 		app.taskTypeCatalog.reloadGlobal();
 		socket = new SubmissionCaptureWebSocket((string payload) {
 			auto publication = jsonParse!TestPublicationProbe(payload);
@@ -7711,7 +7719,8 @@ version (linux) unittest
 {
 	import cydo.runtime.image.converter : makeGatedStartupConverter;
 
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	auto first = new SubmissionCaptureWebSocket;
 	scope (exit) first.disconnect("test complete", DisconnectType.requested);
 	auto second = new SubmissionCaptureWebSocket;
@@ -7737,7 +7746,8 @@ unittest
 {
 	import std.conv : to;
 
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.persistence = Persistence(":memory:", Durability.fast);
 	auto asker = app.persistence.createTask();
 	auto target = app.persistence.createTask();
@@ -7791,7 +7801,8 @@ version (unittest) private final class PendingBatchDeletionFixture
 
 	this(bool hasSibling)
 	{
-		app = new App;
+		auto configScratch = TestDir("a");
+		app = new App(configScratch.path);
 		app.persistence = Persistence(":memory:", Durability.fast);
 		parent = app.persistence.createTask();
 		deleted = app.persistence.createTask();
@@ -7926,7 +7937,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 		app.config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
 		app.config.workspaces = [WorkspaceConfig(name: "local")];
 		auto defs = repositoryTestPath("defs");
-		app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 			(string name) => true);
 		app.taskTypeCatalog.reloadGlobal();
 
@@ -8011,7 +8022,7 @@ unittest
 	auto dbPath = buildPath(dbPathScratch.path, "cydo-app-submission-transaction.sqlite");
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto app = new App();
+	auto app = new App(buildPath(dbPathScratch.path, "config"));
 	app.persistence = Persistence(dbPath, Durability.fast);
 	auto tid = app.persistence.createTask();
 	app.tasks[tid] = TaskData(tid, "local", buildPath(dbPathScratch.path, "project"));
@@ -8540,7 +8551,8 @@ unittest // Reject malformed answer drafts before passing them to the workflow.
 {
 	import std.exception : assertThrown;
 
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
 	foreach (draft; [
 		`null`,
@@ -8576,7 +8588,8 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 {
 	import std.exception : assertThrown;
 
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
 	foreach (draft; [
 		`null`,
@@ -9162,7 +9175,7 @@ unittest
 	fixture.app.config.system_keyword = "SYSTEM";
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "create", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
-	fixture.app.taskTypeCatalog = new TaskTypeCatalog(defs,
+	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => name == "claude");
 	fixture.app.agentsByName["claude"] = new TestClaudePromptAgent;
 	size_t taskDirReads;
@@ -11223,7 +11236,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	fixture.app.config.system_keyword = "SYSTEM";
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
-	fixture.app.taskTypeCatalog = new TaskTypeCatalog(defs,
+	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => name == "codex" || name == "copilot");
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) {
@@ -13952,8 +13965,9 @@ unittest
 	write(buildPath(tmp, "prompts", "blank.md"), "Blank prompt\n");
 	write(buildPath(tmp, "prompts", "empty.md"), " \n\t");
 
-	auto app = new App();
-	app.taskTypeCatalog = new TaskTypeCatalog(tmp,
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, tmp,
 		buildPath(tmp, "task-types.yaml"), &isKnownPromptParityAgent);
 	assert(app.readPromptFile("prompts/empty.md", "", null) == "");
 }
@@ -13966,16 +13980,13 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-missing-output-template");
 	scope (exit) if (exists(root)) rmdirRecurse(root);
 
-	auto home = buildPath(root, "home");
-	if (!exists(home))
-		mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(root, "config");
 
 	auto bundled = repositoryTestPath("defs");
 	assert(exists(buildPath(bundled, "gates", "missing_outputs.md")),
 		"bundled missing-output template is required");
-	auto app = new App();
-	app.taskTypeCatalog = new TaskTypeCatalog(bundled,
+	auto app = new App(configDir);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled,
 		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
 	auto project = buildPath(root, "project");
 	mkdirRecurse(project);
@@ -13995,7 +14006,7 @@ unittest
 	assert(tryKnownSystemMessageMatch("Missing required outputs", match));
 	assert(match.kind == KnownSystemMessageKind.missingRequiredOutputs);
 
-	auto userTemplate = buildPath(home, ".config", "cydo", "defs", "gates", "missing_outputs.md");
+	auto userTemplate = buildPath(configDir, "defs", "gates", "missing_outputs.md");
 	mkdirRecurse(dirName(userTemplate));
 	write(userTemplate, "user {{missing_outputs}}");
 	assert(app.readPromptFile("gates/missing_outputs.md", project,
@@ -14026,13 +14037,11 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-disk-cleanup-template");
 	if (exists(root)) rmdirRecurse(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto home = buildPath(root, "home");
-	mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(root, "config");
 	auto bundled = repositoryTestPath("defs");
 	assert(exists(buildPath(bundled, "gates", "disk_cleanup.md")));
-	auto app = new App();
-	app.taskTypeCatalog = new TaskTypeCatalog(bundled,
+	auto app = new App(configDir);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled,
 		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
 	auto project = buildPath(root, "project");
 	mkdirRecurse(project);
@@ -14142,7 +14151,7 @@ unittest
 	assert(bundledBody.canFind("sent once per task and will not be repeated"));
 	assert(bundledBody.canFind("Other independent requirements"));
 	assert(bundledBody.canFind("does not guarantee reclamation"));
-	auto userTemplate = buildPath(home, ".config", "cydo", "defs", "gates", "disk_cleanup.md");
+	auto userTemplate = buildPath(configDir, "defs", "gates", "disk_cleanup.md");
 	mkdirRecurse(dirName(userTemplate));
 	write(userTemplate, "user {{total_bytes}}");
 	assert(app.readPromptFile("gates/disk_cleanup.md", project, vars) == "user 12");
@@ -14172,28 +14181,26 @@ unittest // Config reload publishes agent changes only after validation.
 
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-rejected-config-reload");
-	bool hadHome = "HOME" in environment;
 	scope (exit)
 	{
 		rmdirRecurse(root);
 	}
 
-	auto home = buildPath(root, "home");
-	mkdirRecurse(buildPath(home, ".config", "cydo"));
-	auto env = ScopedEnv(["HOME": home]);
-	auto configFile = configPath();
+	auto configDir = buildPath(root, "config");
+	mkdirRecurse(configDir);
+	auto configFile = configPath(configDir);
 	write(configFile, original);
 
 	mkdirRecurse(buildPath(root, "prompts"));
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  worker:\n    agent: work-claude\n");
-	auto app = new App;
-	app.config = loadRuntimeConfig();
-	app.configWatcher = new ConfigWatcher(ConfigWatcherHost.init);
+	auto app = new App(configDir);
+	app.config = loadRuntimeConfig(configDir);
+	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	scope (exit) app.configWatcher.stop();
-	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions,
+	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
 		name => isConfiguredAgentName(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	foreach (agentName; app.config.agents.keys)
@@ -14309,8 +14316,8 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 		project = canonicalProjectPath(project);
 		overridePath = buildPath(project, ".cydo", "task-types.yaml");
 		projectNoticeId = "task-types:" ~ (cast(const(ubyte)[]) project).map!(b => format!"%02x"(b)).join;
-		auto home = buildPath(root, "home");
-		mkdirRecurse(buildPath(home, ".config", "cydo"));
+		auto configDir = buildPath(root, "config");
+		mkdirRecurse(configDir);
 
 		auto defs = buildPath(root, "defs");
 		mkdirRecurse(buildPath(defs, "prompts"));
@@ -14319,16 +14326,16 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 		write(definitions, "task_types:\n  worker: {}\n"
 			~ "user_entry_points:\n  start:\n    task_type: worker\n    description: Start work\n"
 			~ "    prompt_template: prompts/blank.md\n");
-		app = new App;
+		app = new App(configDir);
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.config.default_agent = "claude";
 		AgentConfig claudeConfig;
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
 		app.config.agents["claude"] = claudeConfig;
-		app.configWatcher = new ConfigWatcher(ConfigWatcherHost(
+		app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost(
 			onProjectConfigChanged: &app.onProjectConfigChanged,
 		));
-		app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string name) => name == "claude",
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => name == "claude",
 			&app.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
 		app.taskTypeCatalog.reloadGlobal();
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
@@ -14376,7 +14383,6 @@ unittest // A cold project publishes its load error and clears it after repair.
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-task-type-cold");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
 	fixture.setup(root);
 	write(fixture.overridePath, fixture.invalidYaml);
@@ -14400,7 +14406,6 @@ unittest // A failed warm reload reports that the previous project snapshot is k
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-task-type-warm");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
 	fixture.setup(root);
 	fixture.app.configWatcher.start();
@@ -14422,10 +14427,9 @@ unittest // A rejected global edit raises a notice until the next accepted edit.
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-task-type-global");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
 	fixture.setup(root);
-	auto path = userTaskTypesPath();
+	auto path = userTaskTypesPath(fixture.app.configDir);
 	write(path, fixture.invalidYaml);
 	fixture.app.onUserTaskTypesChanged();
 	fixture.assertLoadNotice("task-types", "Global task types were not reloaded",
@@ -14442,7 +14446,6 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-task-type-create-refusal");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
 	fixture.setup(root);
 	write(fixture.overridePath, fixture.invalidYaml);
@@ -14490,7 +14493,6 @@ unittest // Sending the first message to a pending task requires a project snaps
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-task-type-pending-refusal");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	TaskTypeLoadNoticeFixture fixture;
 	fixture.setup(root);
 	write(fixture.overridePath, fixture.invalidYaml);
@@ -14570,7 +14572,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 
 	auto env = ScopedEnv(["SHELL": "/bin/sh"]);
 
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	auto sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
@@ -14584,7 +14587,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	codexConfig.sandbox.env["CYDO_CODEX_BIN"] = buildPath(tmp, "codex");
 	codexConfig.sandbox.env["CODEX_HOME"] = buildPath(tmp, "codex-profile");
 	app.config.agents["codex"] = codexConfig;
-	app.taskTypeCatalog = new TaskTypeCatalog(buildPath(tmp, "defs"),
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"), &isKnownPromptParityAgent);
 
 	app.tasks[tid] = TaskData(tid, "local", projectPath);
@@ -14676,7 +14679,8 @@ unittest
 	auto projectPath = buildPath(workspaceRoot, "project");
 	mkdirRecurse(projectPath);
 
-	App app = new App();
+	auto configScratch = TestDir("a");
+	App app = new App(configScratch.path);
 	app.config.sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
 		isolate_processes: SetInfo!bool(false),
@@ -14706,7 +14710,7 @@ unittest
 	copilotConfig.sandbox.env["COPILOT_HOME"] = buildPath(tmp, "copilot-profile");
 	app.config.agents["copilot"] = copilotConfig;
 	app.taskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
-	app.taskTypeCatalog = new TaskTypeCatalog(buildPath(tmp, "defs"),
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"),
 		&isKnownPromptParityAgent);
 	app.tasks[41] = TaskData(41, "local", projectPath);
@@ -15016,7 +15020,7 @@ unittest
 		"claude-profile");
 	config.agents["claude"] = configuredClaude;
 
-	TaskTypeCatalog catalog = new TaskTypeCatalog(buildPath(tmp, "defs"),
+	TaskTypeCatalog catalog = new TaskTypeCatalog(buildPath(tmp, "config"), buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"),
 		&isKnownPromptParityAgent);
 
@@ -15094,7 +15098,8 @@ unittest
 
 unittest
 {
-	App app = new App();
+	auto configScratch = TestDir("a");
+	App app = new App(configScratch.path);
 
 	auto projectPath = "/tmp/project";
 	auto taskType = "review";
@@ -15145,7 +15150,8 @@ unittest
 	{
 		if (exists(dbPath))
 			remove(dbPath);
-		auto app = new App();
+		auto configScratch = TestDir("a");
+		auto app = new App(configScratch.path);
 		app.persistence = Persistence(dbPath, Durability.fast);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-exit-unavailable");
@@ -15290,7 +15296,8 @@ version (unittest) private final class ArchivePendingExitProbeRunner : TaskSessi
 
 unittest
 {
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[1] = TaskData(1, "local", "/tmp/cydo-archive-pending-exit");
 	auto runner = new ArchivePendingExitProbeRunner;
 	app.taskSessionRunner = runner;
@@ -15571,7 +15578,7 @@ unittest
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 	app.config.system_keyword = "SYSTEM";
-	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => true);
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		workspaces: () => [WorkspaceConfig(name: "local", root: root)],
 		taskDirTemplate: () => "{{ workspace_root }}/tasks/{{ tid }}",
@@ -15718,7 +15725,7 @@ unittest
 	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.base.app;
-	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => true);
 	auto td = fixture.td;
 	td.projectPath = root;
 	td.entryPoint = "turn_test_singleton";
@@ -15768,7 +15775,8 @@ unittest
 	import cydo.domain.tasks.model : HistoryOperationsMessage;
 	import cydo.workflow.history.operations : HistoryOperationMechanism;
 
-	auto app = new App;
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	auto runner = new GatedSubmissionRunner(null, app);
 	auto agent = new TestCodexPromptAgent;
 	auto access = HistoryAccess.driverServed(agent,
@@ -16644,7 +16652,8 @@ unittest // Live-file lookup reads through the task's existing launch.
 	write(png, pngBytes);
 
 	enum tid = 41;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", tmp);
 	auto task = &app.tasks[tid];
 	task.launch.nativeHistoryProfile.root = buildPath(tmp, "live-profile");
@@ -16724,7 +16733,8 @@ unittest // Live-file lookup reads through the task's existing launch.
 unittest // An archived task refuses live-file reads before building a launch or loading history.
 {
 	enum tid = 42;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-archived-live-file");
 	auto task = &app.tasks[tid];
 	task.archived = true;
@@ -16776,7 +16786,8 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	write(buildPath(fixture.root, ".gitconfig"), "[core]\n\tfsmonitor = " ~ helper ~ "\n");
 
 	enum tid = 43;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
 	auto task = &app.tasks[tid];
 	task.launch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
@@ -17360,7 +17371,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	app.config.default_agent = "claude";
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, configPath, &isKnownPromptParityAgent);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, configPath, &isKnownPromptParityAgent);
 	auto caller = fixture.tid;
 	app.tasks[caller] = TaskData(caller, "local", project);
 	app.tasks[caller].agentName = "claude";
@@ -17514,7 +17525,7 @@ unittest
 			fixture.configureInitialSubmission(root);
 			auto app = fixture.app;
 			auto td = &app.tasks[fixture.tid];
-			app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
 			td.entryPoint = "direct";
 			td.projectPath = root;
 			SubmissionOutcome[] outcomes;
@@ -17634,7 +17645,7 @@ unittest
 			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 			fixture.configureInitialSubmission(root);
 			auto app = fixture.app;
-			app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
 			auto td = &app.tasks[fixture.tid];
 			td.projectPath = root;
 			td.agentName = "test";
@@ -17727,7 +17738,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
-	app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
 	auto child = fixture.tid;
 	auto parent = app.persistence.createTask();
 	app.tasks[parent] = TaskData(parent, "local", root);
@@ -18176,7 +18187,7 @@ unittest
 	auto tid = fixture.tid;
 	app.tasks[tid].projectPath = root;
 	app.tasks[tid].taskType = "caller";
-	app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, &isKnownPromptParityAgent);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, &isKnownPromptParityAgent);
 	auto types = app.taskTypeCatalog.getTaskTypesForProject(root);
 	auto caller = types.byName("caller");
 	auto worker = types.byName("worker");
@@ -18244,7 +18255,7 @@ unittest
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(root);
 		auto app = fixture.app;
-		app.taskTypeCatalog = new TaskTypeCatalog(root, configPath, (string name) => true);
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
 		write(roleFile, "Valid role");
 		assert(app.taskTypeCatalog.getTaskTypesForProject(project).byName("test") !is null);
 		write(roleFile, role);
@@ -18347,7 +18358,7 @@ version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	app.taskSessionRunner = new GatedSubmissionRunner(null, app);
 	auto defs = repositoryTestPath("defs");
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, buildPath(defs, "task-types.yaml"),
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 		(string name) => true);
 	app.taskTypeCatalog.reloadGlobal();
 	auto tid = fixture.tid;
@@ -18468,8 +18479,9 @@ unittest // A read-only task can yield after its workspace is removed.
 	mkdirRecurse(buildPath(root, "prompts"));
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt");
 
-	auto app = new App();
-	app.taskTypeCatalog = new TaskTypeCatalog(root, definitions, (string name) => name == "claude");
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => name == "claude");
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		taskTypeCatalog: app.taskTypeCatalog,
 		currentConfig: () => &app.config,
@@ -18736,7 +18748,8 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	auto empty = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "", "");
 
 	enum tid = 44;
-	auto app = new App();
+	auto configScratch = TestDir("a");
+	auto app = new App(configScratch.path);
 	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
 	auto task = &app.tasks[tid];
 	task.launch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
@@ -19086,7 +19099,7 @@ unittest
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
 		~ "  destination-mode:\n    model_class: model-b\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
 	app.taskTypeCatalog.reloadGlobal();
 	auto session = new GatedModelChangeSession;
 	auto runner = new GatedSubmissionRunner(session, app, false,
@@ -19129,7 +19142,7 @@ unittest
 	auto definitions = buildPath(root, "task-types.yaml");
 	enum prefix = "task_types:\n  current-mode:\n    model_class: ";
 	write(definitions, prefix ~ "model-a\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
 	app.taskTypeCatalog.reloadGlobal();
 	auto session = new GatedModelChangeSession;
 	auto runner = new GatedSubmissionRunner(session, app, false,
@@ -19187,7 +19200,7 @@ unittest
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
 		~ "  destination-mode:\n    model_class: alias-high\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
 	app.taskTypeCatalog.reloadGlobal();
 	app.agentsByName["claude"].setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
 	auto session = new GatedModelChangeSession;
@@ -19242,7 +19255,7 @@ unittest
 	auto defs = repositoryTestPath("defs");
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  fallback-mode:\n    model_class: \"\"\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
 	app.taskTypeCatalog.reloadGlobal();
 	auto task = &app.tasks[tid];
 	auto session = new GatedModelChangeSession;

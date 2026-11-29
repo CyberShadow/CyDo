@@ -1,6 +1,6 @@
 module cydo.server.config_resolution;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
+version (unittest) import cydo.foundation.testing : TestDir;
 
 import configy.attributes : SetInfo;
 
@@ -59,13 +59,13 @@ void resolveConfig(ref CydoConfig config)
 				~ "' default_agent references unknown configured agent: " ~ ws.default_agent);
 }
 
-CydoConfig loadRuntimeConfig(scope void delegate(string) onCustomCssPath = null)
+CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCustomCssPath = null)
 {
-	auto config = loadConfig(onCustomCssPath);
+	auto config = loadConfig(configDir, onCustomCssPath);
 	try
 		resolveConfig(config);
 	catch (Exception e)
-		throw new ConfigFileException(ConfigErrorKind.invalid, configPath(), e.msg);
+		throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 	return config;
 }
 
@@ -174,8 +174,7 @@ unittest // Unknown global and workspace default agents are invalid runtime conf
 
 	auto rootScratch = TestDir("cr");
 	auto root = buildPath(rootScratch.path, "cydo-config-resolution");
-	auto env = ScopedEnv(["HOME": root]);
-	auto path = configPath();
+	auto path = configPath(root);
 	mkdirRecurse(dirName(path));
 	scope (exit)
 	{
@@ -186,7 +185,7 @@ unittest // Unknown global and workspace default agents are invalid runtime conf
 		"workspaces: {local: {root: /tmp, default_agent: nope}}\n"])
 	{
 		write(path, yaml);
-		auto error = collectException!ConfigFileException(loadRuntimeConfig());
+		auto error = collectException!ConfigFileException(loadRuntimeConfig(root));
 		assert(error !is null, "expected an invalid default agent for " ~ yaml);
 		assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 		assert(error.msg.canFind("default_agent") && error.msg.canFind("nope"), error.msg);

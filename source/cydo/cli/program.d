@@ -37,6 +37,7 @@ import cydo.cli.open_matching : findOpenProjectName, pathIsUnderRoot;
 import cydo.cli.initialize : initializeUserConfiguration;
 import cydo.cli.tasktype_config : loadCliTaskTypes;
 import cydo.foundation.platform.signals : initializeProcessSignals;
+import cydo.runtime.config.paths : resolveConfigDir;
 import cydo.runtime.config.yaml : yamlConfigDiagnostic;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 	buildTaskEntry, buildTasksList, buildTaskTypesList,
@@ -366,7 +367,7 @@ static:
 	{
 		import std.stdio : writeln;
 
-		initializeUserConfiguration();
+		initializeUserConfiguration(resolveConfigDir());
 		writeln("Run cydo passwd to set a password for signing in.");
 	}
 
@@ -413,7 +414,7 @@ static:
 		// Avoid frequent full collections from Data allocations during broadcasts.
 		setGCThreshold(256 * 1024 * 1024);
 		initializeProcessSignals();
-		auto app = new App();
+		auto app = new App(resolveConfigDir());
 		app.start(databaseDurability());
 
 		// Install signal-safe SIGTERM/SIGINT handlers using a self-pipe.
@@ -482,7 +483,7 @@ static:
 			HeicConverter converter;
 			bool failed;
 			auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
-			converter = createHeicConverter(globalUsesBwrap(loadRuntimeConfig().sandbox), runtimeBase, {
+			converter = createHeicConverter(globalUsesBwrap(loadRuntimeConfig(resolveConfigDir()).sandbox), runtimeBase, {
 				if (!converter.status.available)
 					return;
 				converter.toJpeg(input.data).then((immutable(ubyte)[] jpeg) {
@@ -510,8 +511,9 @@ static:
 	{
 		import cydo.cli.tasktype_tooling : runSimulator;
 		string[] promptDirs;
-		auto taskTypes = loadCliTaskTypes(resolveTaskTypesPath(), project, promptDirs);
-		auto config = loadRuntimeConfig();
+		auto configDir = resolveConfigDir();
+		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
+		auto config = loadRuntimeConfig(configDir);
 		runSimulator(taskTypes, promptDirs,
 			(string name) => isConfiguredAgentName(config, name));
 	}
@@ -523,8 +525,9 @@ static:
 	{
 		import cydo.cli.tasktype_tooling : runDot;
 		string[] promptDirs;
-		auto taskTypes = loadCliTaskTypes(resolveTaskTypesPath(), project, promptDirs);
-		auto config = loadRuntimeConfig();
+		auto configDir = resolveConfigDir();
+		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
+		auto config = loadRuntimeConfig(configDir);
 		runDot(taskTypes, promptDirs,
 			(string name) => isConfiguredAgentName(config, name));
 	}
@@ -537,8 +540,9 @@ static:
 	{
 		import cydo.cli.tasktype_context : runDumpContext;
 		string[] promptDirs;
-		auto taskTypes = loadCliTaskTypes(resolveTaskTypesPath(), project, promptDirs);
-		auto config = loadRuntimeConfig();
+		auto configDir = resolveConfigDir();
+		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
+		auto config = loadRuntimeConfig(configDir);
 		runDumpContext(taskTypes, promptDirs, typeName,
 			(string name) => isConfiguredAgentName(config, name));
 	}
@@ -606,7 +610,7 @@ static:
 		import std.string : replace, strip;
 		import cydo.web.control : requestLoginLink;
 
-		auto config = loadConfig();
+		auto config = loadConfig(resolveConfigDir());
 
 		// Determine target directory
 		string targetDir = canonicalProjectPath(path.length > 0 ? path : getcwd());
@@ -685,7 +689,7 @@ static:
 			resolveNativeHistoryContext;
 
 		initLogger();
-		auto config = loadRuntimeConfig();
+		auto config = loadRuntimeConfig(resolveConfigDir());
 		applyConfiguredLogLevel(config.log_level);
 
 		if (memoryLimitingInUse(config))
@@ -815,7 +819,8 @@ static:
 		auto templatePath = buildPath(baseDir, "web/dist-export/export.html");
 
 		string[] promptDirs;
-		auto taskTypeConfig = loadCliTaskTypes(buildPath(baseDir, "defs/task-types.yaml"), project, promptDirs);
+		auto configDir = resolveConfigDir();
+		auto taskTypeConfig = loadCliTaskTypes(configDir, buildPath(baseDir, "defs/task-types.yaml"), project, promptDirs);
 
 		// Open database
 		Persistence persistence;
@@ -850,7 +855,7 @@ static:
 			typeInfo ~= TypeInfoEntry(def.name, def.icon);
 
 		// Export task data as JSON
-		auto config = loadRuntimeConfig();
+		auto config = loadRuntimeConfig(configDir);
 		auto allRows = persistence.loadTasks();
 		TaskData[int] allTasks;
 		foreach (ref row; allRows)

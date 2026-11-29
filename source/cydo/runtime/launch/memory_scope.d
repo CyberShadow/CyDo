@@ -6,7 +6,6 @@ version (linux):
 
 import core.sys.posix.unistd : getuid;
 import cydo.runtime.config : CydoConfig, MemoryLimitsConfig, SandboxConfig;
-import cydo.runtime.config.paths : configDir;
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
 import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost, MemoryLimits, ResolvedSandbox;
 import std.algorithm : canFind, endsWith, startsWith;
@@ -21,9 +20,9 @@ import std.process : execute, thisProcessID;
 import std.string : replace, split, strip, toLower;
 import std.typecons : Nullable;
 
-string agentSliceName()
+string agentSliceName(string configDir)
 {
-	return "cydo-" ~ sha256Of(configDir()).toHexString[0 .. 12].toLower ~ ".slice";
+	return "cydo-" ~ sha256Of(configDir).toHexString[0 .. 12].toLower ~ ".slice";
 }
 
 Nullable!AgentMemoryScope resolveAgentMemoryScope(const ref CydoConfig config,
@@ -136,7 +135,7 @@ private string[] sliceSetPropertyArgs(string slice, const ref MemoryLimitsConfig
 		"MemorySwapMax=" ~ (limits.swap_max.set ? limits.swap_max.value.toSystemd() : "infinity")];
 }
 
-string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string slice = agentSliceName())
+string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string slice)
 {
 	return sliceSetPropertyArgs(slice, config.total_agent_memory);
 }
@@ -147,12 +146,12 @@ void resetAgentSlice(string slice)
 	runSystemctl(sliceSetPropertyArgs(slice, limits));
 }
 
-AgentScopeHost establishAgentScopeHost(const ref CydoConfig config)
+AgentScopeHost establishAgentScopeHost(string configDir, const ref CydoConfig config)
 {
 	auto unit = serviceUnitFromCgroup(readText("/proc/self/cgroup"), getuid());
 	requireMainProcess(unit);
 	requireMemoryControllerDelegated();
-	auto slice = agentSliceName();
+	auto slice = agentSliceName(configDir);
 	runSystemctl(agentSliceSetPropertyArgs(config, slice));
 	infof("Agent memory limits use %s (bound to %s)", slice, unit);
 	return AgentScopeHost(slice, unit);
@@ -256,8 +255,9 @@ unittest // Setting only the aggregate maximum clears the other slice limits.
 
 	CydoConfig config;
 	config.total_agent_memory.max = SetInfo!MemorySize(MemorySize.fromString("24G"), true);
-	assert(agentSliceSetPropertyArgs(config) == [
-		"systemctl", "--user", "set-property", "--runtime", "--", agentSliceName(),
+	auto slice = agentSliceName("/config");
+	assert(agentSliceSetPropertyArgs(config, slice) == [
+		"systemctl", "--user", "set-property", "--runtime", "--", slice,
 		"MemoryMax=25769803776", "MemoryHigh=infinity", "MemorySwapMax=infinity",
 	]);
 }

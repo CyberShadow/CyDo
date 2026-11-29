@@ -28,7 +28,7 @@ struct DetectedWorkspace
 }
 
 /// Detect Git workspaces from the invocation directory and native histories.
-DetectedWorkspace[] detectInitWorkspaces(string systemTempDir)
+DetectedWorkspace[] detectInitWorkspaces(string configDir, string systemTempDir)
 {
 	auto sandbox = ResolvedSandbox.init;
 	auto homeValue = effectiveChildEnvValue(sandbox, "HOME");
@@ -38,7 +38,7 @@ DetectedWorkspace[] detectInitWorkspaces(string systemTempDir)
 		"Native history configuration requires an absolute effective HOME: "
 		~ homeValue.value);
 
-	auto mainConfigPath = configPath();
+	auto mainConfigPath = configPath(configDir);
 	enforce(mainConfigPath.length > 0 && isAbsolute(mainConfigPath),
 		"CyDo configuration path must be nonempty and absolute: " ~ mainConfigPath);
 	auto home = canonicalProjectPath(homeValue.value);
@@ -535,7 +535,7 @@ version (unittest)
 		environment.remove("CODEX_HOME");
 		environment.remove("COPILOT_HOME");
 		chdir(invocationRepo);
-		assert(detectInitWorkspaces(systemTemp) == [
+		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp) == [
 			DetectedWorkspace("claude-default", claudeRepo),
 			DetectedWorkspace("codex-default", codexRepo),
 			DetectedWorkspace("copilot-default", copilotRepo),
@@ -549,7 +549,7 @@ version (unittest)
 		environment["CLAUDE_CONFIG_DIR"] = claudeHome;
 		environment["CODEX_HOME"] = codexHome;
 		environment["COPILOT_HOME"] = copilotHome;
-		assert(detectInitWorkspaces(systemTemp) == [
+		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp) == [
 			DetectedWorkspace("claude-override", claudeOverrideRepo),
 			DetectedWorkspace("codex-override", codexOverrideRepo),
 			DetectedWorkspace("copilot-override", copilotOverrideRepo),

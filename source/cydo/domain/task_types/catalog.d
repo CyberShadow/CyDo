@@ -1,6 +1,6 @@
 module cydo.domain.task_types.catalog;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, requireUnprivilegedTestRunner, TestDir;
+version (unittest) import cydo.foundation.testing : requireUnprivilegedTestRunner, TestDir;
 
 import core.sys.posix.sys.stat : S_ISDIR;
 import std.algorithm : map, reverse, sort;
@@ -11,7 +11,7 @@ import std.path : buildPath;
 
 import cydo.foundation.platform.path : directoryEntryPaths, existingPathAttributes;
 
-import cydo.runtime.config.paths : configDir, configPath, userDefsDir, userTaskTypesPath;
+import cydo.runtime.config.paths : configPath, userDefsDir, userTaskTypesPath;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName, computeReachesWorktree,
 	computeTreeReadOnly, mergeTaskTypeLayers, parseTaskTypeRoot, readTaskTypeLayers, validateTaskTypes;
@@ -61,9 +61,9 @@ private TaskTypeLayers discoverConfigLayers(string dir)
 	return layers;
 }
 
-TaskTypeLayers discoverTaskTypeLayers(string taskTypesDir, string taskTypesPath, string projectPath)
+TaskTypeLayers discoverTaskTypeLayers(string configDir, string taskTypesDir, string taskTypesPath, string projectPath)
 {
-	auto layers = discoverConfigLayers(configDir());
+	auto layers = discoverConfigLayers(configDir);
 	layers.yamlPaths = taskTypesPath ~ layers.yamlPaths;
 	layers.promptDirs ~= taskTypesDir;
 	if (projectPath.length > 0)
@@ -102,16 +102,18 @@ class TaskTypeCatalog
 {
 	private GlobalState global;
 	private ProjectState[string] projects;
+	private string configDir;
 	private string taskTypesDir;
 	private string taskTypesPath;
 	private bool delegate(string) isConfiguredAgentName;
 	private void delegate(string, string, bool) onProjectLoad;
 	private void delegate(string) beforeProjectLoad;
 
-	this(string taskTypesDir, string taskTypesPath, bool delegate(string) isConfiguredAgentName,
+	this(string configDir, string taskTypesDir, string taskTypesPath, bool delegate(string) isConfiguredAgentName,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
 		void delegate(string projectPath) beforeProjectLoad = null)
 	{
+		this.configDir = configDir;
 		this.taskTypesDir = taskTypesDir;
 		this.taskTypesPath = taskTypesPath;
 		this.isConfiguredAgentName = isConfiguredAgentName;
@@ -123,11 +125,11 @@ class TaskTypeCatalog
 			: beforeProjectLoad;
 	}
 
-	this(string taskTypesDir, string taskTypesPath, bool function(string) isConfiguredAgentName,
+	this(string configDir, string taskTypesDir, string taskTypesPath, bool function(string) isConfiguredAgentName,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
 		void delegate(string projectPath) beforeProjectLoad = null)
 	{
-		this(taskTypesDir, taskTypesPath, (string name) => isConfiguredAgentName(name),
+		this(configDir, taskTypesDir, taskTypesPath, (string name) => isConfiguredAgentName(name),
 			onProjectLoad, beforeProjectLoad);
 	}
 
@@ -155,7 +157,7 @@ class TaskTypeCatalog
 
 	void reloadGlobal()
 	{
-		auto layers = discoverTaskTypeLayers(taskTypesDir, taskTypesPath, "");
+		auto layers = discoverTaskTypeLayers(configDir, taskTypesDir, taskTypesPath, "");
 		auto sources = readTaskTypeLayers(layers.yamlPaths);
 		if (sources.length == 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, layers.yamlPaths.join(", "),
@@ -223,7 +225,7 @@ class TaskTypeCatalog
 		auto errors = validateTaskTypes(snapshot.types, snapshot.entryPoints, snapshot.singletons,
 			candidate, snapshot.promptDirs);
 		if (errors.length > 0)
-			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(), errors.join("; "));
+			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), errors.join("; "));
 	}
 
 	private TaskTypeSnapshot* ensureProject(string projectPath)
@@ -256,7 +258,7 @@ class TaskTypeCatalog
 		if (auto project = projectPath in projects)
 			if (project.snapshot !is null)
 				return project.snapshot.promptDirs;
-		return discoverTaskTypeLayers(taskTypesDir, taskTypesPath, projectPath).promptDirs;
+		return discoverTaskTypeLayers(configDir, taskTypesDir, taskTypesPath, projectPath).promptDirs;
 	}
 
 	TaskTypeDef[] getTaskTypesForProject(string projectPath)
@@ -304,7 +306,6 @@ version (unittest)
 {
 	import std.algorithm : canFind;
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
-	import std.process : environment;
 }
 
 version (unittest) private void writePromptFixture(string defsDir)
@@ -343,9 +344,7 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto home = buildPath(tmp, "home");
-	mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(tmp, "config");
 
 	auto defsDir = buildPath(tmp, "built-in-defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -359,9 +358,9 @@ unittest
 		~ "    description: Start\n"
 		~ "    prompt_template: prompts/start.md\n");
 
-	mkdirRecurse(userDefsDir());
-	writePromptFixture(userDefsDir());
-	write(userTaskTypesPath(),
+	mkdirRecurse(userDefsDir(configDir));
+	writePromptFixture(userDefsDir(configDir));
+	write(userTaskTypesPath(configDir),
 		"task_types:\n"
 		~ "  alpha:\n"
 		~ "    model_class: user\n");
@@ -372,13 +371,13 @@ unittest
 		~ "  alpha:\n"
 		~ "    model_class: project\n");
 
-	auto catalog = new TaskTypeCatalog(defsDir, globalPath, &isKnownTestAgent);
+	auto catalog = new TaskTypeCatalog(configDir, defsDir, globalPath, &isKnownTestAgent);
 	auto alpha = catalog.getTaskTypesForProject(projectPath).byName("alpha");
 	assert(alpha !is null);
 	assert(alpha.model_class.source == "project");
 	assert(catalog.promptSearchPath(projectPath) == [
 		buildPath(projectPath, ".cydo/defs"),
-		userDefsDir(),
+		userDefsDir(configDir),
 		defsDir,
 	]);
 
@@ -386,7 +385,7 @@ unittest
 	alpha = catalog.getTaskTypesForProject("").byName("alpha");
 	assert(alpha !is null);
 	assert(alpha.model_class.source == "user");
-	assert(catalog.promptSearchPath("") == [userDefsDir(), defsDir]);
+	assert(catalog.promptSearchPath("") == [userDefsDir(configDir), defsDir]);
 }
 
 unittest
@@ -400,9 +399,7 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto home = buildPath(tmp, "home");
-	mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(tmp, "config");
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -416,7 +413,7 @@ unittest
 		~ "    description: Start\n"
 		~ "    prompt_template: prompts/start.md\n");
 
-	auto catalog = new TaskTypeCatalog(defsDir, globalPath, &isKnownTestAgent);
+	auto catalog = new TaskTypeCatalog(configDir, defsDir, globalPath, &isKnownTestAgent);
 	auto loaded = catalog.getTaskTypesForProject("");
 	assert(loaded.byName("alpha") !is null);
 
@@ -437,9 +434,7 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto home = buildPath(tmp, "home");
-	mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(tmp, "config");
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -453,7 +448,7 @@ unittest
 		~ "    description: Start\n"
 		~ "    prompt_template: prompts/start.md\n");
 
-	auto catalog = new TaskTypeCatalog(defsDir, globalPath, &isKnownTestAgent);
+	auto catalog = new TaskTypeCatalog(configDir, defsDir, globalPath, &isKnownTestAgent);
 	auto loaded = catalog.getTaskTypesForProject("");
 	assert(loaded.byName("alpha") !is null);
 	assert(loaded.byName("beta") is null);
@@ -489,9 +484,7 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto home = buildPath(tmp, "home");
-	mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(tmp, "config");
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -513,7 +506,7 @@ unittest
 		~ "    description: Start\n"
 		~ "    prompt_template: prompts/start.md\n");
 
-	auto catalog = new TaskTypeCatalog(defsDir, globalPath, &isKnownTestAgent);
+	auto catalog = new TaskTypeCatalog(configDir, defsDir, globalPath, &isKnownTestAgent);
 	catalog.getTaskTypes();
 
 	auto projectPath = buildPath(tmp, "project");
@@ -535,9 +528,7 @@ unittest
 	}
 	mkdirRecurse(tmp);
 
-	auto home = buildPath(tmp, "home");
-	mkdirRecurse(home);
-	auto env = ScopedEnv(["HOME": home]);
+	auto configDir = buildPath(tmp, "config");
 
 	auto defsDir = buildPath(tmp, "defs");
 	auto globalPath = buildPath(defsDir, "task-types.yaml");
@@ -565,7 +556,7 @@ unittest
 		~ "  child:\n"
 		~ "    model_class: large\n");
 
-	auto catalog = new TaskTypeCatalog(defsDir, globalPath, &isKnownTestAgent);
+	auto catalog = new TaskTypeCatalog(configDir, defsDir, globalPath, &isKnownTestAgent);
 	catalog.getTaskTypes();
 	catalog.getTaskTypesForProject(projectPath);
 
@@ -583,7 +574,7 @@ unittest
 	assert(catalog.reachesWorktreeFor(projectPath) is projectReachesWorktree);
 	assert(catalog.treeReadOnlyFor(projectPath) is projectTreeReadOnly);
 
-	auto cold = new TaskTypeCatalog(defsDir, globalPath, &isKnownTestAgent);
+	auto cold = new TaskTypeCatalog(configDir, defsDir, globalPath, &isKnownTestAgent);
 	assert(cold.reachesWorktreeFor(projectPath) is null);
 	assert(cold.treeReadOnlyFor(projectPath) is null);
 }
@@ -600,14 +591,13 @@ version (unittest) private struct PackCatalogFixture
 	void setup(string fixtureRoot)
 	{
 		root = fixtureRoot;
-		auto home = buildPath(root, "home");
-		userConfig = buildPath(home, ".config", "cydo");
+		userConfig = buildPath(root, "config");
 		project = buildPath(root, "project");
 		projectConfig = buildPath(project, ".cydo");
 		shipped = buildPath(root, "shipped");
 		mkdirRecurse(userConfig);
 		writeGlobalTaskTypes(shipped, yaml("shipped"));
-		catalog = new TaskTypeCatalog(shipped, buildPath(shipped, "task-types.yaml"), &isKnownTestAgent);
+		catalog = new TaskTypeCatalog(userConfig, shipped, buildPath(shipped, "task-types.yaml"), &isKnownTestAgent);
 	}
 
 
@@ -639,7 +629,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -686,7 +675,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -712,7 +700,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -747,7 +734,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -756,7 +742,7 @@ unittest
 	setAttributes(packs, octal!300);
 	scope (exit) setAttributes(packs, octal!700);
 	auto error = collectException!ConfigFileException(
-		discoverTaskTypeLayers(fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"), fixture.project));
+		discoverTaskTypeLayers(fixture.userConfig, fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"), fixture.project));
 	assert(error !is null && error.kind == ConfigErrorKind.unreadable && error.path == packs);
 }
 
@@ -773,7 +759,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -805,7 +790,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -823,7 +807,7 @@ unittest
 	remove(pack);
 	symlink(pack, pack);
 	auto error = collectException!ConfigFileException(
-		discoverTaskTypeLayers(fixture.shipped, shippedYaml, fixture.project));
+		discoverTaskTypeLayers(fixture.userConfig, fixture.shipped, shippedYaml, fixture.project));
 	assert(error !is null && error.kind == ConfigErrorKind.unreadable && error.path == packs);
 	fixture.catalog.reloadProject(fixture.project);
 	assert(fixture.description() == "pack", "A looping pack entry must reject the reload");
@@ -834,7 +818,7 @@ unittest
 	rename(packs, movedPacks);
 	symlink(packs, packs);
 	error = collectException!ConfigFileException(
-		discoverTaskTypeLayers(fixture.shipped, shippedYaml, fixture.project));
+		discoverTaskTypeLayers(fixture.userConfig, fixture.shipped, shippedYaml, fixture.project));
 	assert(error !is null && error.kind == ConfigErrorKind.unreadable && error.path == packs);
 	fixture.catalog.reloadProject(fixture.project);
 	assert(fixture.description() == "pack", "A looping packs container must reject the reload");
@@ -870,7 +854,6 @@ unittest
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -902,7 +885,6 @@ unittest // An invalid project override preserves only a previously accepted sna
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 	auto overridePath = buildPath(fixture.projectConfig, "task-types.yaml");
@@ -919,14 +901,14 @@ unittest // An invalid project override preserves only a previously accepted sna
 		alias Observation = Tuple!(string, string, bool);
 		Observation[] warmLoads, coldLoads;
 		fixture.writeLayer(fixture.projectConfig, "last good");
-		auto warm = new TaskTypeCatalog(fixture.shipped, shippedPath, &isKnownTestAgent,
+		auto warm = new TaskTypeCatalog(fixture.userConfig, fixture.shipped, shippedPath, &isKnownTestAgent,
 			(path, error, kept) { warmLoads ~= tuple(path, error, kept); });
 		auto lastGood = warm.getTaskTypesForProject(fixture.project);
 		assert(lastGood.byName("sample").agent_description == "last good");
 		assert(warmLoads == [tuple(fixture.project, cast(string) null, false)]);
 
 		write(overridePath, testCase[2]);
-		auto cold = new TaskTypeCatalog(fixture.shipped, shippedPath, &isKnownTestAgent,
+		auto cold = new TaskTypeCatalog(fixture.userConfig, fixture.shipped, shippedPath, &isKnownTestAgent,
 			(path, error, kept) { coldLoads ~= tuple(path, error, kept); });
 		assert(cold.getTaskTypesForProject(fixture.project) is null, testCase[2]);
 		assert(!cold.hasTaskTypes(fixture.project), testCase[2]);
@@ -957,7 +939,6 @@ unittest // Rejected global edits leave the accepted layers available even to co
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 	fixture.writeLayer(fixture.userConfig, "accepted user");
@@ -967,7 +948,7 @@ unittest // Rejected global edits leave the accepted layers available even to co
 
 	auto userYaml = buildPath(fixture.userConfig, "task-types.yaml");
 	write(userYaml, "task_types: [\n");
-	auto cold = new TaskTypeCatalog(fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
+	auto cold = new TaskTypeCatalog(fixture.userConfig, fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
 		&isKnownTestAgent);
 	foreach (catalog; [cold, fixture.catalog])
 	{
@@ -991,7 +972,6 @@ unittest // Global snapshots reject unknown task type references.
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 	auto userYaml = buildPath(fixture.userConfig, "task-types.yaml");
@@ -1010,20 +990,19 @@ unittest // A candidate agent set must satisfy pins in the accepted global catal
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
-	write(userTaskTypesPath(), PackCatalogFixture.yaml("pinned") ~ "    agent: work-claude\n");
+	write(userTaskTypesPath(fixture.userConfig), PackCatalogFixture.yaml("pinned") ~ "    agent: work-claude\n");
 	bool acceptsPinnedAgent(string name)
 	{
 		return name == "work-claude" || isKnownTestAgent(name);
 	}
-	auto catalog = new TaskTypeCatalog(fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
+	auto catalog = new TaskTypeCatalog(fixture.userConfig, fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
 		&acceptsPinnedAgent);
 	catalog.reloadGlobal();
 
 	auto error = collectException!ConfigFileException(catalog.checkAgents(name => isKnownTestAgent(name)));
-	assert(error !is null && error.kind == ConfigErrorKind.invalid && error.path == configPath());
+	assert(error !is null && error.kind == ConfigErrorKind.invalid && error.path == configPath(fixture.userConfig));
 	assert(error.msg.canFind("agent 'work-claude' is not a configured agent"), error.msg);
 	catalog.checkAgents(&acceptsPinnedAgent);
 }
@@ -1036,27 +1015,26 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 	auto scratch = TestDir("tc");
 	auto root = buildPath(scratch.path, "root");
 	scope (exit) rmdirRecurse(root);
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
 	enum promptName = "prompts/verifier.md";
 	enum entryPoint = "user_entry_points:\n  blank:\n    description: Verifier\n"
 		~ "    task_type: blank\n    prompt_template: " ~ promptName ~ "\n";
-	auto prompt = buildPath(userDefsDir(), promptName);
-	mkdirRecurse(buildPath(userDefsDir(), "prompts"));
-	auto invalidUtf = buildPath(userDefsDir(), "prompts", "invalid-utf.md");
+	auto prompt = buildPath(userDefsDir(fixture.userConfig), promptName);
+	mkdirRecurse(buildPath(userDefsDir(fixture.userConfig), "prompts"));
+	auto invalidUtf = buildPath(userDefsDir(fixture.userConfig), "prompts", "invalid-utf.md");
 	write(invalidUtf, "\xff");
-	auto directoryPrompt = buildPath(userDefsDir(), "prompts", "directory.md");
+	auto directoryPrompt = buildPath(userDefsDir(fixture.userConfig), "prompts", "directory.md");
 	mkdirRecurse(directoryPrompt);
 
 	alias Observation = Tuple!(string, string, bool);
 	Observation[] loads;
-	auto catalog = new TaskTypeCatalog(fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
+	auto catalog = new TaskTypeCatalog(fixture.userConfig, fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
 		&isKnownTestAgent, (path, error, kept) { loads ~= tuple(path, error, kept); });
 
 	write(prompt, "Valid prompt\n");
-	write(userTaskTypesPath(), entryPoint);
+	write(userTaskTypesPath(fixture.userConfig), entryPoint);
 	auto acceptedGlobal = catalog.getTaskTypes();
 	auto acceptedProject = catalog.getTaskTypesForProject(fixture.project);
 	assert(acceptedProject !is null);
@@ -1064,7 +1042,7 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 
 	write(prompt, "{{ default }}\n");
 	auto agentCheck = collectException!ConfigFileException(catalog.checkAgents(_ => true));
-	assert(agentCheck !is null && agentCheck.kind == ConfigErrorKind.invalid && agentCheck.path == configPath());
+	assert(agentCheck !is null && agentCheck.kind == ConfigErrorKind.invalid && agentCheck.path == configPath(fixture.userConfig));
 	assert(agentCheck.msg.canFind(prompt) && agentCheck.msg.canFind("extends {{ default }}"));
 
 	auto coldProject = buildPath(fixture.root, "cold-project");
@@ -1077,10 +1055,10 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 		import std.array : replace;
 
 		auto overlay = entryPoint.replace(promptName, candidate[0]);
-		write(userTaskTypesPath(), overlay);
+		write(userTaskTypesPath(fixture.userConfig), overlay);
 		auto error = collectException!ConfigFileException(catalog.reloadGlobal());
 		assert(error !is null && error.kind == ConfigErrorKind.invalid);
-		assert(error.msg.canFind(userTaskTypesPath()) && error.msg.canFind(candidate[1]), error.msg);
+		assert(error.msg.canFind(userTaskTypesPath(fixture.userConfig)) && error.msg.canFind(candidate[1]), error.msg);
 		assert(catalog.getTaskTypes() is acceptedGlobal);
 		assert(catalog.getTaskTypesForProject(fixture.project) is acceptedProject);
 
@@ -1110,7 +1088,6 @@ unittest // Sequential project overlays preserve an independent global base.
 {
 	auto scratch = TestDir("tt");
 	auto root = scratch.path;
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -1138,7 +1115,6 @@ unittest // Disabling a global type only removes it from the project that disabl
 {
 	auto scratch = TestDir("tt");
 	auto root = scratch.path;
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -1163,7 +1139,6 @@ unittest // A project without overlays sees the current global catalog.
 {
 	auto scratch = TestDir("tt");
 	auto root = scratch.path;
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
@@ -1190,17 +1165,16 @@ unittest // Projects without overlays revalidate inherited prompts on load.
 {
 	auto scratch = TestDir("tt");
 	auto root = scratch.path;
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
 	enum promptName = "prompts/start.md";
 	enum validPrompt = "User start\n";
-	write(userTaskTypesPath(), PackCatalogFixture.yaml("global")
+	write(userTaskTypesPath(fixture.userConfig), PackCatalogFixture.yaml("global")
 		~ "user_entry_points:\n  start:\n    description: Start\n"
 		~ "    task_type: sample\n    prompt_template: " ~ promptName ~ "\n");
-	auto prompt = buildPath(userDefsDir(), promptName);
-	mkdirRecurse(buildPath(userDefsDir(), "prompts"));
+	auto prompt = buildPath(userDefsDir(fixture.userConfig), promptName);
+	mkdirRecurse(buildPath(userDefsDir(fixture.userConfig), "prompts"));
 	write(prompt, validPrompt);
 
 	auto catalog = fixture.catalog;
@@ -1235,12 +1209,11 @@ unittest // A project prompt without YAML takes precedence and is validated on r
 
 	auto scratch = TestDir("tt");
 	auto root = scratch.path;
-	auto homeEnv = ScopedEnv(["HOME": buildPath(root, "home")]);
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 
 	enum promptName = "prompts/start.md";
-	write(userTaskTypesPath(), PackCatalogFixture.yaml("global")
+	write(userTaskTypesPath(fixture.userConfig), PackCatalogFixture.yaml("global")
 		~ "user_entry_points:\n  start:\n    description: Start\n"
 		~ "    task_type: sample\n    prompt_template: " ~ promptName ~ "\n");
 	auto projectDefs = buildPath(fixture.projectConfig, "defs");

@@ -2571,7 +2571,7 @@ unittest
 		getTask: host.getTask,
 		agentForTask: (int) => revertAgent,
 		tryAgentForTask: (int) => revertAgent,
-		taskTypeCatalog: new TaskTypeCatalog(root, yaml, (string name) => name == "codex"),
+		taskTypeCatalog: new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => name == "codex"),
 		shuttingDown: () => shuttingDown,
 		publishTaskSnapshot: (int) {},
 		touchAndPersistLastActive: (int) {},
@@ -2898,7 +2898,7 @@ unittest
 		auto agent = new TestAgent;
 		auto yaml = buildPath(root, "task-types.yaml");
 		write(yaml, "task_types:\n  runner:\n    model_class: large\n");
-		auto catalog = new TaskTypeCatalog(root, yaml, (string name) => name == "claude");
+		auto catalog = new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => name == "claude");
 		auto path = buildPath(root, "history.jsonl");
 		enum retained = `{"type":"user","uuid":"first","message":{"content":"first prompt"}}` ~ "\n";
 		enum removed = `{"type":"user","uuid":"second","message":{"content":"second prompt"}}` ~ "\n";

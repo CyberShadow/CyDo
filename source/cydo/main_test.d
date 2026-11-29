@@ -181,11 +181,11 @@ unittest // Startup rejects an invalid or unauthenticated content host.
 	});
 }
 
-private void assertServerRejectsConfig(string cli, string diagnostic)
+private void assertServerRejectsConfig(string cli, string path, string diagnostic)
 {
 	auto result = runCydoServer(cli, startupEnvironment());
 	assert(result.status != 0 && result.status != 124 && result.status != 137, result.output);
-	assert(result.output.canFind(configPath() ~ ": " ~ diagnostic ~ ":"), result.output);
+	assert(result.output.canFind(path ~ ": " ~ diagnostic ~ ":"), result.output);
 	assert(!exists(buildPath(environment["XDG_DATA_HOME"], "cydo", "cydo.db")));
 	// The runtime directory would remain even if shutdown removed the PID file.
 	assert(!exists(buildPath(environment["XDG_RUNTIME_DIR"], "cydo")));
@@ -202,10 +202,10 @@ unittest // Malformed YAML aborts startup before creating server state.
 
 	withInitCliFixture((string root)
 	{
-		auto path = configPath();
+		auto path = configPath(buildPath(root, ".config", "cydo"));
 		mkdirRecurse(dirName(path));
 		write(path, "x: ]\n");
-		assertServerRejectsConfig(cli, "syntax error");
+		assertServerRejectsConfig(cli, path, "syntax error");
 	});
 }
 
@@ -225,11 +225,11 @@ unittest // A config that exists without read permission also aborts startup.
 
 	withInitCliFixture((string root)
 	{
-		auto path = configPath();
+		auto path = configPath(buildPath(root, ".config", "cydo"));
 		mkdirRecurse(dirName(path));
 		write(path, "workspaces: {}\n");
 		assert(chmod(path.toStringz(), 0) == 0);
-		assertServerRejectsConfig(cli, "cannot be read");
+		assertServerRejectsConfig(cli, path, "cannot be read");
 	});
 }
 
@@ -280,11 +280,10 @@ unittest // A Unix listener starts without any extra authentication settings.
 	foreach (disabled; [false, true])
 		withInitCliFixture((string root) {
 			import std.file : write;
-			import cydo.runtime.config.paths : configDir;
 
 			symlink(defs, "defs");
-			mkdirRecurse(configDir());
-			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
+			mkdirRecurse(buildPath(root, ".config", "cydo"));
+			write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
 			auto socketPath = makeStaleControlSocket(root);
 			auto env = startupEnvironment();
 			env["CYDO_LISTEN_SOCKET"] = "http.sock";
@@ -345,8 +344,8 @@ unittest // Actual init dispatch writes its canonical pair.
 		assert(result.status == 0, result.output);
 		assertFixtureContents(root, [".config", ".config/cydo", ".config/cydo/config.yaml",
 			".config/cydo/task-types.yaml", "cwd"]);
-		assert(cast(string) read(configPath()) == configTemplate);
-		assert(cast(string) read(userTaskTypesPath()) == taskTypesTemplate);
+		assert(cast(string) read(configPath(buildPath(root, ".config", "cydo"))) == configTemplate);
+		assert(cast(string) read(userTaskTypesPath(buildPath(root, ".config", "cydo"))) == taskTypesTemplate);
 	});
 }
 
@@ -409,13 +408,13 @@ unittest // Init requires an existing absolute HOME before writing.
 	{
 		environment.remove("HOME");
 		auto missing = runCydo(cli, ["init"]);
-		assert(missing.status != 0 && missing.output.canFind("requires a nonempty effective HOME"),
+		assert(missing.status != 0 && missing.output.canFind("requires a nonempty HOME"),
 			missing.output);
 		assertFixtureContents(root, ["cwd"]);
 
 		environment["HOME"] = "relative";
 		auto relative = runCydo(cli, ["init"]);
-		assert(relative.status != 0 && relative.output.canFind("requires an absolute effective HOME"),
+		assert(relative.status != 0 && relative.output.canFind("requires an absolute HOME"),
 			relative.output);
 		assertFixtureContents(root, ["cwd"]);
 
@@ -450,14 +449,13 @@ unittest // Open reports a stopped server for both missing and stale control soc
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
-	import cydo.runtime.config.paths : configDir;
 	import std.file : write;
 	import std.string : strip;
 
 	foreach (stale; [false, true])
 		withInitCliFixture((string root) {
-			mkdirRecurse(configDir());
-			write(configPath(), "workspaces: {}\n");
+			mkdirRecurse(buildPath(root, ".config", "cydo"));
+			write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\n");
 			auto path = stale ? makeStaleControlSocket(root)
 				: buildPath(root, "cydo", "control", "control.sock");
 			auto result = runCydo(cli, ["open"]);
@@ -472,15 +470,14 @@ unittest // Open creates a missing XDG runtime directory and its CyDo child with
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
-	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, write;
 	import std.string : strip;
 
 	foreach (mask; ["0002", "0777"])
 		withInitCliFixture((string root) {
-			mkdirRecurse(configDir());
-			write(configPath(), "workspaces: {}\n");
+			mkdirRecurse(buildPath(root, ".config", "cydo"));
+			write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\n");
 			auto xdg = buildPath(root, "r");
 			environment["XDG_RUNTIME_DIR"] = xdg;
 			auto runtime = buildPath(xdg, "cydo");
@@ -501,13 +498,12 @@ unittest // A missing XDG runtime parent is a CLI error and no ancestors are cre
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
-	import cydo.runtime.config.paths : configDir;
 	import std.file : write;
 	import std.string : strip;
 
 	withInitCliFixture((string root) {
-		mkdirRecurse(configDir());
-		write(configPath(), "workspaces: {}\n");
+		mkdirRecurse(buildPath(root, ".config", "cydo"));
+		write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\n");
 		auto parent = buildPath(root, "missing");
 		auto xdg = buildPath(parent, "runtime");
 		environment["XDG_RUNTIME_DIR"] = xdg;
@@ -553,7 +549,6 @@ unittest // First startup uses private directories under a user-private-group um
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
-	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, symlink, write;
 	import std.path : absolutePath;
@@ -563,8 +558,8 @@ unittest // First startup uses private directories under a user-private-group um
 	foreach (disabled; [false, true])
 		withInitCliFixture((string root) {
 			symlink(defs, "defs");
-			mkdirRecurse(configDir());
-			write(configPath(), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
+			mkdirRecurse(buildPath(root, ".config", "cydo"));
+			write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\nsandbox: {isolate_filesystem: false, isolate_processes: false}\n");
 			auto env = startupEnvironment();
 			env["CYDO_LISTEN_SOCKET"] = "http.sock";
 			env["TMPDIR"] = root;
@@ -614,15 +609,14 @@ unittest // Open and passwd report unsafe pre-existing directories without a sta
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
 	import core.sys.posix.sys.stat : chmod;
-	import cydo.runtime.config.paths : configDir;
 	import std.conv : octal;
 	import std.file : getAttributes, write;
 	import std.string : strip, toStringz;
 
 	foreach (unsafeRuntime; [true, false])
 		withInitCliFixture((string root) {
-			mkdirRecurse(configDir());
-			write(configPath(), "workspaces: {}\n");
+			mkdirRecurse(buildPath(root, ".config", "cydo"));
+			write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\n");
 			auto runtime = buildPath(root, "cydo");
 			auto control = buildPath(runtime, "control");
 			mkdirRecurse(control);

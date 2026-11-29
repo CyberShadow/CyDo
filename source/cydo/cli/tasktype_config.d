@@ -45,7 +45,7 @@ unittest
 	assertThrown!Exception(selectTaskTypeProject(nested, buildPath(root, "missing")));
 }
 
-TaskTypeConfig loadCliTaskTypes(string taskTypesPath, string project, out string[] promptDirs)
+TaskTypeConfig loadCliTaskTypes(string configDir, string taskTypesPath, string project, out string[] promptDirs)
 {
 	import std.array : join;
 	import std.file : getcwd;
@@ -54,7 +54,7 @@ TaskTypeConfig loadCliTaskTypes(string taskTypesPath, string project, out string
 	import cydo.domain.task_types.catalog : discoverTaskTypeLayers;
 	import cydo.domain.task_types.definition : loadTaskTypeLayers;
 
-	auto layers = discoverTaskTypeLayers(dirName(taskTypesPath), taskTypesPath,
+	auto layers = discoverTaskTypeLayers(configDir, dirName(taskTypesPath), taskTypesPath,
 		selectTaskTypeProject(getcwd(), project));
 	promptDirs = layers.promptDirs;
 	string[] loadedPaths;

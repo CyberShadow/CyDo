@@ -2830,7 +2830,7 @@ version (unittest) package(cydo) TaskTypeCatalog gitMetadataTaskCatalog(
 	mkdirRecurse(buildPath(defsDir, "prompts"));
 	write(buildPath(defsDir, "prompts", "blank.md"), "Blank prompt\n");
 	write(buildPath(defsDir, "task-types.yaml"), yaml);
-	return new TaskTypeCatalog(defsDir, buildPath(defsDir, "task-types.yaml"),
+	return new TaskTypeCatalog(buildPath(fixture.root, "config"), defsDir, buildPath(defsDir, "task-types.yaml"),
 		(string name) => name == "claude");
 }
 
@@ -3243,7 +3243,7 @@ unittest
 	write(buildPath(defsDir, "prompts", "blank.md"), "Blank prompt\n");
 	write(buildPath(defsDir, "task-types.yaml"),
 		"task_types:\n  conversation:\n    model_class: large\n");
-	auto catalog = new TaskTypeCatalog(defsDir, buildPath(defsDir, "task-types.yaml"),
+	auto catalog = new TaskTypeCatalog(buildPath(root, "config"), defsDir, buildPath(defsDir, "task-types.yaml"),
 		(string name) => name == "claude");
 
 	auto config = new CydoConfig;

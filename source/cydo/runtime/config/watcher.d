@@ -62,6 +62,7 @@ class ConfigWatcher
 		INotify.Mask mask;
 	}
 
+	private string configDir;
 	private ConfigWatcherHost host_;
 	private string customCssPath_;
 	private KernelINotify kernel_;
@@ -76,8 +77,9 @@ class ConfigWatcher
 	private TimerTask flush_;
 	private Duration graceDelay_;
 
-	this(ConfigWatcherHost host, Duration graceDelay = 100.msecs)
+	this(string configDir, ConfigWatcherHost host, Duration graceDelay = 100.msecs)
 	{
+		this.configDir = configDir;
 		host_ = host;
 		graceDelay_ = graceDelay;
 	}
@@ -86,9 +88,8 @@ class ConfigWatcher
 	{
 		customCssPath_ = customCssPath;
 		kernel_ = new KernelINotify(&onEvent, &onBatch);
-		auto cfgDir = dirName(configPath());
-		if (!exists(cfgDir))
-			warningf("Config directory %s does not exist, skipping config watch", cfgDir);
+		if (!exists(configDir))
+			warningf("Config directory %s does not exist, skipping config watch", configDir);
 		reconcile();
 		resetWindow();
 	}
@@ -225,7 +226,7 @@ private:
 			follow(buildPath(dir, "packs"), target, &packsDir);
 		}
 
-		auto cfgPath = configPath();
+		auto cfgPath = configPath(configDir);
 		auto cfgDir = dirName(cfgPath);
 		auto config = Scope(Kind.config);
 		auto user = Scope(Kind.userTaskTypes);
@@ -237,7 +238,7 @@ private:
 			watchDir(dirName(customCssPath_), config, baseName(customCssPath_));
 			follow(customCssPath_, config);
 		}
-		follow(userTaskTypesPath(), user);
+		follow(userTaskTypesPath(configDir), user);
 		follow(buildPath(cfgDir, "packs"), user, &packsDir);
 		foreach (project; projects_.keys)
 		{
@@ -388,7 +389,6 @@ unittest
 	import std.file : mkdir, mkdirRecurse, remove, rename, rmdir, rmdirRecurse,
 		setAttributes, symlink, tempDir, write;
 	import std.format : format;
-	import std.process : environment;
 
 	import ae.net.asockets : socketManager;
 
@@ -397,10 +397,7 @@ unittest
 
 	auto scratch = TestDir("cw");
 	auto root = scratch.path;
-	auto home = buildPath(root, "home");
-	auto env = ScopedEnv(["HOME": home]);
-
-	auto userConfig = dirName(configPath());
+	auto userConfig = buildPath(root, "config");
 	auto userPacks = buildPath(userConfig, "packs");
 	auto userPack = buildPath(userPacks, "user-pack");
 	auto project = buildPath(root, "project");
@@ -432,13 +429,13 @@ unittest
 	write(buildPath(stagedPack, yamlName), base ~ "original\n");
 	write(buildPath(replacementPack, yamlName), base ~ "replacement\n");
 	write(replacement, base ~ "user pack\n");
-	auto catalog = new TaskTypeCatalog(shipped, buildPath(shipped, yamlName),
+	auto catalog = new TaskTypeCatalog(userConfig, shipped, buildPath(shipped, yamlName),
 		(string name) => true);
 	assert(catalog.getTaskTypesForProject(project).byName("sample").agent_description == "shipped");
 	auto otherSnapshot = catalog.getTaskTypesForProject(otherProject);
 	assert(otherSnapshot.byName("sample").agent_description == "shipped");
 
-	auto cfg = configPath();
+	auto cfg = configPath(userConfig);
 	auto late = buildPath(root, "late-project");
 	auto latePack = buildPath(late, ".cydo", "packs", "pack");
 	auto sharedDir = buildPath(root, "shared");
@@ -674,7 +671,7 @@ unittest
 		setTimeout(&settle, 0.msecs);
 	}
 
-	watcher = new ConfigWatcher(ConfigWatcherHost(
+	watcher = new ConfigWatcher(userConfig, ConfigWatcherHost(
 		{ notified("config"); },
 		&notified,
 		{ notified("user"); },
@@ -705,7 +702,8 @@ unittest // Creating a rejected stylesheet reloads the candidate without another
 	auto scratch = TestDir("sw");
 	auto root = scratch.path;
 	auto homeEnv = ScopedEnv(["HOME": root]);
-	auto path = configPath();
+	auto configDir = scratch.sub("config");
+	auto path = configPath(configDir);
 	auto cssDir = buildPath(root, "styles");
 	mkdirRecurse(dirName(path));
 	mkdirRecurse(cssDir);
@@ -716,13 +714,13 @@ unittest // Creating a rejected stylesheet reloads the candidate without another
 	enum css = "body { color: rebeccapurple; }";
 	write(initialCssPath, initialCss);
 	write(path, "workspaces: {}\nui: {custom_css: '~/original.css'}\n");
-	auto active = loadRuntimeConfig();
+	auto active = loadRuntimeConfig(configDir);
 	ConfigWatcher watcher;
 	TimerTask watchdog;
 	bool rejected, applied;
-	watcher = new ConfigWatcher(ConfigWatcherHost({
+	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
 		try
-			active = loadRuntimeConfig(&watcher.watchCustomCss);
+			active = loadRuntimeConfig(configDir, &watcher.watchCustomCss);
 		catch (ConfigFileException e)
 		{
 			assert(!rejected, e.msg);
@@ -754,7 +752,6 @@ unittest // Config reloads observe completed saves and settled removals.
 	import std.conv : octal;
 	import core.time : MonoTime;
 	import std.file : mkdirRecurse, remove, rename, rmdirRecurse, symlink, tempDir, write;
-	import std.process : environment;
 	import std.string : toStringz;
 	import std.uuid : randomUUID;
 
@@ -764,15 +761,15 @@ unittest // Config reloads observe completed saves and settled removals.
 
 	auto scratch = TestDir("cw");
 	auto root = scratch.path;
-	auto env = ScopedEnv(["HOME": root]);
-	auto path = configPath();
+	auto configDir = root;
+	auto path = configPath(configDir);
 	mkdirRecurse(dirName(path));
 
 	enum initial = "workspaces: {}\ndefault_agent: codex\n";
 	enum replacement = "workspaces: {}\ndefault_agent: copilot\n";
 	enum grace = 60.msecs;
 	enum prompt = 40.msecs;
-	auto defaults = loadRuntimeConfig();
+	auto defaults = loadRuntimeConfig(configDir);
 	auto moved = buildPath(root, "moved.yaml");
 	auto staged = buildPath(dirName(path), "replacement.yaml");
 	auto target = buildPath(root, "target.yaml");
@@ -806,13 +803,13 @@ unittest // Config reloads observe completed saves and settled removals.
 
 		bool[] present;
 		MonoTime started, completed;
-		watcher = new ConfigWatcher(ConfigWatcherHost({
+		watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
 			auto notified = MonoTime.currTime();
 			auto found = exists(path);
 			assert(present.length < expected.length, operation ~ ": extra callback");
 			assert(found == expected[present.length], operation ~ ": unexpected file state");
 			present ~= found;
-			auto config = loadRuntimeConfig();
+			auto config = loadRuntimeConfig(configDir);
 			if (found)
 			{
 				assert(completed >= started, operation ~ ": callback before the save completed");
@@ -919,11 +916,11 @@ unittest // Config reloads observe completed saves and settled removals.
 		finishReplacement(fd, markComplete);
 	});
 
-	auto userYaml = userTaskTypesPath();
+	auto userYaml = userTaskTypesPath(configDir);
 	write(userYaml, "old");
 	MonoTime saved, userDeadline;
 	string[] notifications;
-	watcher = new ConfigWatcher(ConfigWatcherHost({
+	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
 		assert(MonoTime.currTime() - saved < prompt, "config save was deferred");
 		notifications ~= "config";
 	}, null, {
@@ -947,7 +944,7 @@ unittest // Config reloads observe completed saves and settled removals.
 	assert(delivery is null);
 	assert(notifications == ["config", "user"]);
 
-	watcher = new ConfigWatcher(ConfigWatcherHost({
+	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
 		assert(false, "stopped watcher delivered a pending removal");
 	}, null, null), grace);
 	watcher.start();
@@ -974,7 +971,6 @@ version (unittest) private void testWatchAttribution(bool structural)
 	import std.file : mkdir, mkdirRecurse, FileException, readText, remove, rename, rmdir, setAttributes,
 		rmdirRecurse, symlink, tempDir, write;
 	import std.format : format;
-	import std.process : environment;
 	import std.string : toStringz;
 	import std.uuid : randomUUID;
 
@@ -990,8 +986,6 @@ version (unittest) private void testWatchAttribution(bool structural)
 	enum absent = "<absent>";
 	enum { untouched = -1, complete, incomplete, pending }
 	enum { C, U, P, P2 }
-
-	auto env = ScopedEnv(["HOME": environment.get("HOME")]);
 
 	string row, root, dir, cfg, user, project, other, projectDir, projectYaml,
 		userPacks, projectPacks, target, staged, away;
@@ -1062,10 +1056,9 @@ version (unittest) private void testWatchAttribution(bool structural)
 		row = name;
 		auto scratch = TestDir("cw");
 		root = scratch.path;
-		environment["HOME"] = root;
-		cfg = configPath();
-		dir = dirName(cfg);
-		user = userTaskTypesPath();
+		dir = buildPath(root, "config");
+		cfg = configPath(dir);
+		user = userTaskTypesPath(dir);
 		project = buildPath(root, "project");
 		other = buildPath(root, "other");
 		projectDir = buildPath(project, ".cydo");
@@ -1093,7 +1086,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
 			auto yaml = buildPath(defs, "task-types.yaml");
 			write(yaml, "task_types:\n  sample:\n    model_class: large\n");
-			catalog = new TaskTypeCatalog(defs, yaml, (string) => true);
+			catalog = new TaskTypeCatalog(dir, defs, yaml, (string) => true);
 		}
 		auto snapshot = catalog is null ? null : catalog.getTaskTypesForProject(other);
 
@@ -1118,7 +1111,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			reads[i] ~= value;
 		}
 
-		watcher = new ConfigWatcher(ConfigWatcherHost(
+		watcher = new ConfigWatcher(dir, ConfigWatcherHost(
 			{ record(C); },
 			(path) {
 				assert(path == project || path == other);

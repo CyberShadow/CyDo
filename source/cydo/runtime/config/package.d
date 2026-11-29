@@ -338,13 +338,13 @@ private void validateSandbox(const ref SandboxConfig sandbox, string source)
 		throw new Exception(source ~ ": unsandboxed commands: " ~ e.msg, e);
 }
 
-CydoConfig loadConfig(scope void delegate(string) onCustomCssPath = null)
+CydoConfig loadConfig(string configDir, scope void delegate(string) onCustomCssPath = null)
 {
 	import cydo.foundation.platform.path : absoluteExpandedPath;
 	import std.logger : infof;
 	import std.utf : UTFException, validate;
 
-	auto path = configPath();
+	auto path = configPath(configDir);
 	CydoConfig config;
 	string text;
 	if (readConfigText(path, text))
@@ -414,26 +414,19 @@ version (unittest)
 	import std.path : buildPath, buildNormalizedPath;
 	import std.process : environment;
 
-	private void withConfigFileFixture(void delegate(string path) body)
+	private void withConfigFileFixture(void delegate(string configDir, string path) body)
 	{
-		import std.file : tempDir;
-		import std.path : dirName;
-		import std.uuid : randomUUID;
-
 		auto scratch = TestDir("cfg");
-		auto root = scratch.path;
-		auto env = ScopedEnv(["HOME": root]);
-		auto path = configPath();
-		mkdirRecurse(dirName(path));
-		body(path);
+		body(scratch.path, configPath(scratch.path));
 	}
 
 	unittest // An absent config file yields the local workspace rooted at HOME.
 	{
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
+			auto env = ScopedEnv(["HOME": configDir]);
 			assert(!exists(path));
-			auto config = loadConfig();
+			auto config = loadConfig(configDir);
 			assert(config.workspaces.length == 1);
 			assert(config.workspaces[0].name == "local");
 			assert(config.workspaces[0].root == realPath(environment["HOME"]));
@@ -442,10 +435,10 @@ version (unittest)
 
 	unittest // Omitting the stylesheet leaves both its path and contents unset.
 	{
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			write(path, "workspaces: {}\n");
-			auto css = loadConfig().ui.custom_css;
+			auto css = loadConfig(configDir).ui.custom_css;
 			assert(css.path is null);
 			assert(css.contents is null);
 		});
@@ -453,13 +446,14 @@ version (unittest)
 
 	unittest // A stylesheet path expands HOME and loads the file verbatim.
 	{
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
-			auto cssPath = buildPath(environment["HOME"], "custom.css");
+			auto env = ScopedEnv(["HOME": configDir]);
+			auto cssPath = buildPath(configDir, "custom.css");
 			enum contents = "body { color: rebeccapurple; }\n";
 			write(cssPath, contents);
 			write(path, "workspaces: {}\nui: {custom_css: '~/custom.css'}\n");
-			auto css = loadConfig().ui.custom_css;
+			auto css = loadConfig(configDir).ui.custom_css;
 			assert(css.path == cssPath);
 			assert(css.contents == contents);
 		});
@@ -470,13 +464,14 @@ version (unittest)
 		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
-			mkdirRecurse(buildPath(environment["HOME"], "directory.css"));
+			auto env = ScopedEnv(["HOME": configDir]);
+			mkdirRecurse(buildPath(configDir, "directory.css"));
 			foreach (name; ["missing.css", "directory.css"])
 			{
 				write(path, "workspaces: {}\nui: {custom_css: '~/" ~ name ~ "'}\n");
-				auto error = collectException!ConfigFileException(loadConfig());
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
 				assert(error !is null, "expected an unreadable stylesheet: " ~ name);
 				assert(error.kind == ConfigErrorKind.unreadable, error.msg);
 				assert(error.path == buildPath(environment["HOME"], name), error.msg);
@@ -488,10 +483,10 @@ version (unittest)
 	{
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			write(path, "workspaces: {}\n" ~ `ui: {custom_css: "custom.css\0ignored"}` ~ "\n");
-			auto error = collectException!ConfigFileException(loadConfig((string _) {
+			auto error = collectException!ConfigFileException(loadConfig(configDir, (string _) {
 				assert(false, "a stylesheet path containing NUL must never be watched");
 			}));
 			assert(error !is null);
@@ -505,12 +500,13 @@ version (unittest)
 	{
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
-			auto cssPath = buildPath(environment["HOME"], "custom.css");
+			auto env = ScopedEnv(["HOME": configDir]);
+			auto cssPath = buildPath(configDir, "custom.css");
 			write(cssPath, "\xff");
 			write(path, "workspaces: {}\nui: {custom_css: '~/custom.css'}\n");
-			auto error = collectException!ConfigFileException(loadConfig());
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
 			assert(error !is null);
 			assert(error.kind == ConfigErrorKind.invalid, error.msg);
 			assert(error.path == cssPath, error.msg);
@@ -523,19 +519,19 @@ version (unittest)
 		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			mkdirRecurse(path);
-			auto error = collectException!ConfigFileException(loadConfig());
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
 			assert(error !is null, "expected an unreadable config directory");
 			assert(error.kind == ConfigErrorKind.unreadable, error.msg);
 			assert(error.path == path && error.msg.canFind(path ~ ": cannot be read: ")
 				&& error.msg.canFind("expected a regular file"), error.msg);
 		});
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			symlink(path ~ ".missing", path);
-			auto error = collectException!ConfigFileException(loadConfig());
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
 			assert(error !is null, "expected an unreadable dangling config symlink");
 			assert(error.kind == ConfigErrorKind.unreadable, error.msg);
 			assert(error.path == path && error.msg.canFind(path ~ ": cannot be read: ")
@@ -549,10 +545,10 @@ version (unittest)
 		import std.exception : collectException;
 		import std.string : toStringz;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			assert(mkfifo(path.toStringz, S_IRUSR | S_IWUSR) == 0);
-			auto error = collectException!ConfigFileException(loadConfig());
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
 			assert(error !is null && error.kind == ConfigErrorKind.unreadable);
 			assert(error.path == path && error.msg.canFind("expected a regular file"), error.msg);
 		});
@@ -563,10 +559,10 @@ version (unittest)
 		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			write(path, "x: ]\n");
-			auto error = collectException!ConfigFileException(loadConfig());
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
 			assert(error !is null, "expected a config syntax error");
 			assert(error.kind == ConfigErrorKind.syntax, error.msg);
 			assert(error.path == path && error.msg.canFind(path ~ ":1"), error.msg);
@@ -577,10 +573,10 @@ version (unittest)
 	{
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			write(path, "dev_mode: !!timestamp garbage\n");
-			auto error = collectException!ConfigFileException(loadConfig());
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
 			assert(error !is null && error.kind == ConfigErrorKind.syntax);
 			assert(error.path == path && error.msg.canFind(path
 				~ ": syntax error: Unable to parse timestamp value: garbage"), error.msg);
@@ -592,19 +588,19 @@ version (unittest)
 		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			auto invalidConfigs = [
 				"workspaces: {}\nunknown_key: true\n": "unknown_key",
 				"workspaces: {}\nsystem_keyword: ''\n": "system_keyword",
 				"workspaces: {}\nlog_level: verbose\n": "log_level",
-				"workspaces: {local: {root: '~/.config/cydo/config.yaml'}}\n":
+				("workspaces: {local: {root: '" ~ path ~ "'}}\n"):
 					"workspace root must be a directory",
 			];
 			foreach (yaml, diagnostic; invalidConfigs)
 			{
 				write(path, yaml);
-				auto error = collectException!ConfigFileException(loadConfig());
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
 				assert(error !is null, "expected invalid config for " ~ yaml);
 				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 				assert(error.msg.canFind(diagnostic), error.msg);
@@ -614,18 +610,18 @@ version (unittest)
 
 	version (linux) unittest // YAML integers use the core schema before size parsing.
 	{
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			foreach (scalar, expected; ["1024": "1024", "8G": "8589934592", "50%": "50%",
 				"+1": "1", "0x10": "16"])
 			{
 				write(path, "workspaces: {}\nsandbox: {memory: {max: " ~ scalar ~ "}}\n");
-				assert(loadConfig().sandbox.memory.max.value.toSystemd() == expected, scalar);
+				assert(loadConfig(configDir).sandbox.memory.max.value.toSystemd() == expected, scalar);
 			}
 			foreach (zero; ["0", "0%"])
 			{
 				write(path, "workspaces: {}\nsandbox: {memory: {swap_max: " ~ zero ~ "}}\n");
-				assert(loadConfig().sandbox.memory.swap_max.value.toSystemd() == zero);
+				assert(loadConfig(configDir).sandbox.memory.swap_max.value.toSystemd() == zero);
 			}
 		});
 	}
@@ -634,7 +630,7 @@ version (unittest)
 	{
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			foreach (field; ["max", "high", "swap_max"])
 				foreach (scalar; ["8GB", "'+1'", "'0x10'", "'1e3'", "-1",
@@ -642,14 +638,14 @@ version (unittest)
 					"[1G]", "null", "true", "'18446744073709551615'", "16777216T"])
 				{
 					write(path, "workspaces: {}\nsandbox: {memory: {" ~ field ~ ": " ~ scalar ~ "}}\n");
-					auto error = collectException!ConfigFileException(loadConfig());
+					auto error = collectException!ConfigFileException(loadConfig(configDir));
 					assert(error !is null, scalar);
 					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 					assert(error.msg.canFind(field), error.msg);
 				}
 
 			write(path, "workspaces: {}\nsandbox: {memory: {max: 18446744073709551615}}\n");
-			auto oversized = collectException!ConfigFileException(loadConfig());
+			auto oversized = collectException!ConfigFileException(loadConfig(configDir));
 			assert(oversized !is null && oversized.kind == ConfigErrorKind.syntax);
 			assert(oversized.path == path, oversized.msg);
 		});
@@ -660,7 +656,7 @@ version (unittest)
 		import std.exception : collectException;
 		import std.format : format;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			foreach (layout, location; [
 				"workspaces: {}\nsandbox: {memory: {%s: %s}}":
@@ -674,7 +670,7 @@ version (unittest)
 					foreach (zero; ["0", "0%"])
 					{
 						write(path, format(layout, field, zero) ~ "\n");
-						auto error = collectException!ConfigFileException(loadConfig());
+						auto error = collectException!ConfigFileException(loadConfig(configDir));
 						assert(error !is null);
 						assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 						assert(error.msg.canFind(location ~ field), error.msg);
@@ -686,7 +682,7 @@ version (unittest)
 	{
 		import std.exception : collectException;
 
-		withConfigFileFixture((string path)
+		withConfigFileFixture((string configDir, string path)
 		{
 			foreach (field, values; ["max": ["0", "0%", "8388608T"],
 				"high": ["0", "0%", "'18446744073709551615'"],
@@ -694,7 +690,7 @@ version (unittest)
 				foreach (scalar; values)
 				{
 					write(path, "workspaces: {}\ntotal_agent_memory: {" ~ field ~ ": " ~ scalar ~ "}\n");
-					auto error = collectException!ConfigFileException(loadConfig());
+					auto error = collectException!ConfigFileException(loadConfig(configDir));
 					assert(error !is null, scalar);
 					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 					assert(error.msg.canFind(field), error.msg);
@@ -703,24 +699,22 @@ version (unittest)
 			foreach (zero; ["0", "0%"])
 			{
 				write(path, "workspaces: {}\ntotal_agent_memory: {swap_max: " ~ zero ~ "}\n");
-				assert(loadConfig().total_agent_memory.swap_max.value.toSystemd() == zero);
+				assert(loadConfig(configDir).total_agent_memory.swap_max.value.toSystemd() == zero);
 			}
 		});
 	}
 
-	unittest // Runtime config paths expand HOME and the package re-exports configPath.
+	unittest // The runtime config package re-exports configPath.
 	{
-		import cydo.runtime.config.paths : configDir, pathsConfigPath = configPath,
+		import cydo.runtime.config.paths : pathsConfigPath = configPath,
 			userTaskTypesPath, userDefsDir;
 
-
-		auto env = ScopedEnv(["HOME": "/tmp/cydo-test-runtime-config-paths-home"]);
-		auto expectedDir = buildPath(environment["HOME"], ".config", "cydo");
-		assert(configDir() == expectedDir);
-		assert(configPath() == buildPath(expectedDir, "config.yaml"));
-		assert(pathsConfigPath() == configPath());
-		assert(userTaskTypesPath() == buildPath(expectedDir, "task-types.yaml"));
-		assert(userDefsDir() == buildPath(expectedDir, "defs"));
+		auto scratch = TestDir("cfg");
+		auto configDir = scratch.path;
+		assert(configPath(configDir) == buildPath(configDir, "config.yaml"));
+		assert(pathsConfigPath(configDir) == configPath(configDir));
+		assert(userTaskTypesPath(configDir) == buildPath(configDir, "task-types.yaml"));
+		assert(userDefsDir(configDir) == buildPath(configDir, "defs"));
 	}
 
 	unittest

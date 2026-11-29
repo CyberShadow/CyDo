@@ -11,7 +11,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointD
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, loadConfig,
 	GitIdentityConfig, MemoryLimitsConfig, ModelSpecFields, PathMode, PermissionsConfig,
 	ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, UiConfig, UsageUiConfig, WorkspaceConfig;
-import cydo.runtime.config.paths : configDir, configPath, userTaskTypesPath;
+import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 import cydo.runtime.config.yaml : loadYamlString, parseYamlConfigString;
 import dyaml.node : Node;
 
@@ -149,14 +149,14 @@ private void removeCreatedFiles(string[] created, Exception original)
 }
 
 /// Validate and install the canonical user configuration file pair.
-void installInitConfiguration(DetectedWorkspace[] workspaces)
+void installInitConfiguration(string configDir, DetectedWorkspace[] workspaces)
 {
-	installInitConfiguration(workspaces,
+	installInitConfiguration(configDir, workspaces,
 		null, null);
 }
 
 /// Test seams for an induced exclusive-write or rendering failure.
-void installInitConfiguration(DetectedWorkspace[] workspaces,
+void installInitConfiguration(string configDir, DetectedWorkspace[] workspaces,
 	InitContentWriter contentWriter = null, InitRenderer renderer = null)
 {
 	if (renderer is null)
@@ -164,14 +164,14 @@ void installInitConfiguration(DetectedWorkspace[] workspaces,
 	auto renderedConfig = renderer(workspaces);
 	validateInitDocuments(renderedConfig);
 
-	auto mainPath = configPath();
-	auto taskTypesPath = userTaskTypesPath();
+	auto mainPath = configPath(configDir);
+	auto taskTypesPath = userTaskTypesPath(configDir);
 	ensureUnoccupied(mainPath);
 	ensureUnoccupied(taskTypesPath);
-	if (exists(configDir()))
-		enforce(isDir(configDir()), "configuration directory is not a directory: " ~ configDir());
+	if (exists(configDir))
+		enforce(isDir(configDir), "configuration directory is not a directory: " ~ configDir);
 	else
-		mkdirRecurse(configDir());
+		mkdirRecurse(configDir);
 
 	string[] created;
 	try
@@ -186,11 +186,11 @@ void installInitConfiguration(DetectedWorkspace[] workspaces,
 	}
 }
 
-private void reportInitConfiguration(DetectedWorkspace[] workspaces,
+private void reportInitConfiguration(string configDir, DetectedWorkspace[] workspaces,
 	void delegate(string) output)
 {
-	output("Installed " ~ quoteYamlScalar(configPath()));
-	output("Installed " ~ quoteYamlScalar(userTaskTypesPath()));
+	output("Installed " ~ quoteYamlScalar(configPath(configDir)));
+	output("Installed " ~ quoteYamlScalar(userTaskTypesPath(configDir)));
 	output("Restart CyDo if init created its config directory while CyDo was running.");
 	if (workspaces.length == 0)
 		output("No workspaces were detected; the HOME local fallback applies.");
@@ -201,20 +201,20 @@ private void reportInitConfiguration(DetectedWorkspace[] workspaces,
 }
 
 /// Detect and install the initial user configuration without starting the app.
-void initializeUserConfiguration()
+void initializeUserConfiguration(string configDir)
 {
 	import std.file : tempDir;
 
-	auto workspaces = detectInitWorkspaces(tempDir());
-	initializeUserConfiguration(workspaces, (string line) { writeln(line); });
+	auto workspaces = detectInitWorkspaces(configDir, tempDir());
+	initializeUserConfiguration(configDir, workspaces, (string line) { writeln(line); });
 }
 
 /// Test seam that keeps initialization independent of history and server startup.
-void initializeUserConfiguration(DetectedWorkspace[] workspaces,
+void initializeUserConfiguration(string configDir, DetectedWorkspace[] workspaces,
 	void delegate(string) output)
 {
-	installInitConfiguration(workspaces);
-	reportInitConfiguration(workspaces, output);
+	installInitConfiguration(configDir, workspaces);
+	reportInitConfiguration(configDir, workspaces, output);
 }
 
 private struct TemplateExamples
@@ -830,16 +830,16 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-init-install");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
+	auto configDir = buildPath(root, "config");
 	auto workspaceRoot = buildPath(root, "workspace");
 	mkdirRecurse(workspaceRoot);
 	auto workspaces = [DetectedWorkspace("workspace", workspaceRoot)];
-	installInitConfiguration(workspaces);
-	auto mainPath = configPath();
-	auto taskPath = userTaskTypesPath();
+	installInitConfiguration(configDir, workspaces);
+	auto mainPath = configPath(configDir);
+	auto taskPath = userTaskTypesPath(configDir);
 	assert(exists(mainPath) && exists(taskPath));
 	string[] entries;
-	foreach (entry; dirEntries(configDir(), SpanMode.shallow))
+	foreach (entry; dirEntries(configDir, SpanMode.shallow))
 		entries ~= baseName(entry.name);
 	entries.sort;
 	assert(entries == ["config.yaml", "task-types.yaml"]);
@@ -857,13 +857,13 @@ unittest
 		== configTemplate[0 .. templateBegin + beginMarker.length]);
 	assert(installedMain[installedEnd .. $] == configTemplate[templateEnd .. $]);
 	assert(installedTask == taskTypesTemplate);
-	auto loaded = loadConfig();
+	auto loaded = loadConfig(configDir);
 	assert(loaded.workspaces.length == 1 && loaded.workspaces[0].name == "workspace");
 	assert(loaded.workspaces[0].root == workspaceRoot);
 	auto originalMain = read(mainPath).idup;
 	auto originalTask = read(taskPath).idup;
 	bool caught;
-	try installInitConfiguration(workspaces);
+	try installInitConfiguration(configDir, workspaces);
 	catch (Exception e)
 	{
 		caught = true;
@@ -879,17 +879,17 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-init-install-rollback");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
-	mkdirRecurse(configDir());
-	auto sibling = buildPath(configDir(), "existing");
+	auto configDir = buildPath(root, "config");
+	mkdirRecurse(configDir);
+	auto sibling = buildPath(configDir, "existing");
 	write(sibling, "preserve");
 	int writes;
-	assertThrown!Exception(installInitConfiguration([], (ref File file, string contents) {
+	assertThrown!Exception(installInitConfiguration(configDir, [], (ref File file, string contents) {
 		++writes;
 		if (writes == 2) throw new Exception("induced second write failure");
 		file.write(contents);
 	}));
-	assert(!exists(configPath()) && !exists(userTaskTypesPath()));
+	assert(!exists(configPath(configDir)) && !exists(userTaskTypesPath(configDir)));
 	assert(read(sibling).idup == "preserve");
 }
 
@@ -899,12 +899,12 @@ unittest // A first partial write is tracked at exclusive open and rolled back.
 	auto root = buildPath(rootScratch.path, "cydo-init-first-write-failure");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
+	auto configDir = buildPath(root, "config");
 	auto original = new Exception("first write failure");
 	Exception caught;
-	try installInitConfiguration([], (ref File file, string contents) { file.write("partial"); throw original; });
+	try installInitConfiguration(configDir, [], (ref File file, string contents) { file.write("partial"); throw original; });
 	catch (Exception e) caught = e;
-	assert(caught is original && !exists(configPath()) && !exists(userTaskTypesPath()));
+	assert(caught is original && !exists(configPath(configDir)) && !exists(userTaskTypesPath(configDir)));
 }
 
 unittest // A foreign second target created after preflight survives exclusive-open failure.
@@ -913,15 +913,15 @@ unittest // A foreign second target created after preflight survives exclusive-o
 	auto root = buildPath(rootScratch.path, "cydo-init-exclusive-race");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
-	mkdirRecurse(configDir());
-	auto sibling = buildPath(configDir(), "sibling"); write(sibling, "keep");
+	auto configDir = buildPath(root, "config");
+	mkdirRecurse(configDir);
+	auto sibling = buildPath(configDir, "sibling"); write(sibling, "keep");
 	int writes; Exception caught;
-	try installInitConfiguration([], (ref File file, string contents) {
-		++writes; file.write(contents); if (writes == 1) write(userTaskTypesPath(), "foreign");
+	try installInitConfiguration(configDir, [], (ref File file, string contents) {
+		++writes; file.write(contents); if (writes == 1) write(userTaskTypesPath(configDir), "foreign");
 	}); catch (Exception e) caught = e;
-	assert(writes == 1 && caught !is null && caught.msg.canFind(userTaskTypesPath()));
-	assert(!exists(configPath()) && read(userTaskTypesPath).idup == "foreign" && read(sibling).idup == "keep");
+	assert(writes == 1 && caught !is null && caught.msg.canFind(userTaskTypesPath(configDir)));
+	assert(!exists(configPath(configDir)) && read(userTaskTypesPath(configDir)).idup == "foreign" && read(sibling).idup == "keep");
 }
 
 unittest // Cleanup failures remain secondary and do not stop later cleanup attempts.
@@ -930,19 +930,19 @@ unittest // Cleanup failures remain secondary and do not stop later cleanup atte
 	auto root = buildPath(rootScratch.path, "cydo-init-cleanup-failure");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
-	mkdirRecurse(configDir());
-	auto sibling = buildPath(configDir(), "sibling"); write(sibling, "keep");
+	auto configDir = buildPath(root, "config");
+	mkdirRecurse(configDir);
+	auto sibling = buildPath(configDir, "sibling"); write(sibling, "keep");
 	auto original = new Exception("original failure"); auto prior = new Exception("prior failure"); original.next = prior;
 	int writes; Exception caught;
-	try installInitConfiguration([], (ref File file, string contents) {
+	try installInitConfiguration(configDir, [], (ref File file, string contents) {
 		++writes; file.write(contents);
-		if (writes == 2) { remove(configPath()); mkdirRecurse(configPath()); write(buildPath(configPath(), "child"), "x"); throw original; }
+		if (writes == 2) { remove(configPath(configDir)); mkdirRecurse(configPath(configDir)); write(buildPath(configPath(configDir), "child"), "x"); throw original; }
 	}); catch (Exception e) caught = e;
 	assert(caught is original && caught.next is prior && caught.next.next !is null
-		&& caught.next.next.msg.canFind(configPath()));
-	assert(isDir(configPath()) && exists(buildPath(configPath(), "child"))
-		&& !exists(userTaskTypesPath()) && read(sibling).idup == "keep");
+		&& caught.next.next.msg.canFind(configPath(configDir)));
+	assert(isDir(configPath(configDir)) && exists(buildPath(configPath(configDir), "child"))
+		&& !exists(userTaskTypesPath(configDir)) && read(sibling).idup == "keep");
 }
 
 unittest // An absent pair is vacant; a dangling symlink is still occupied.
@@ -951,16 +951,16 @@ unittest // An absent pair is vacant; a dangling symlink is still occupied.
 	auto root = buildPath(rootScratch.path, "cydo-init-install-occupancy");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
-	installInitConfiguration([]);
-	assert(exists(configPath()) && exists(userTaskTypesPath()));
-	remove(configPath()); remove(userTaskTypesPath());
-	symlink(buildPath(root, "missing"), configPath());
+	auto configDir = buildPath(root, "config");
+	installInitConfiguration(configDir, []);
+	assert(exists(configPath(configDir)) && exists(userTaskTypesPath(configDir)));
+	remove(configPath(configDir)); remove(userTaskTypesPath(configDir));
+	symlink(buildPath(root, "missing"), configPath(configDir));
 	Exception failure;
-	try installInitConfiguration([]);
+	try installInitConfiguration(configDir, []);
 	catch (Exception e) failure = e;
-	assert(failure !is null && failure.msg.canFind(configPath()));
-	assert(isSymlink(configPath()) && !exists(userTaskTypesPath()));
+	assert(failure !is null && failure.msg.canFind(configPath(configDir)));
+	assert(isSymlink(configPath(configDir)) && !exists(userTaskTypesPath(configDir)));
 }
 
 unittest // Generated documents use only detected workspaces and real loader fixups.
@@ -969,21 +969,22 @@ unittest // Generated documents use only detected workspaces and real loader fix
 	auto root = buildPath(rootScratch.path, "cydo-init-loader-fixups");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
+	auto configDir = buildPath(root, "config");
+	installInitConfiguration(configDir, []);
 	auto env = ScopedEnv(["HOME": root]);
-	installInitConfiguration([]);
-	auto empty = loadConfig();
+	auto empty = loadConfig(configDir);
 	assert(empty.workspaces == [WorkspaceConfig("local", root)]);
-	remove(configPath()); remove(userTaskTypesPath());
+	remove(configPath(configDir)); remove(userTaskTypesPath(configDir));
 	auto specialCharacters = " # : \" \\ \n\u2603";
 	assert(specialCharacters.canFind("\n") && specialCharacters.canFind("☃"));
 	auto specialRoot = buildPath(root, "root" ~ specialCharacters);
 	mkdirRecurse(specialRoot);
 	auto special = DetectedWorkspace("name" ~ specialCharacters, specialRoot);
-	installInitConfiguration([special]);
-	auto loaded = loadConfig();
+	installInitConfiguration(configDir, [special]);
+	auto loaded = loadConfig(configDir);
 	assert(loaded.workspaces.length == 1 && loaded.workspaces[0].name == special.name
 		&& loaded.workspaces[0].root == special.root);
-	auto generated = parseYamlConfigString!CydoConfig(cast(string) read(configPath), "generated.yaml");
+	auto generated = parseYamlConfigString!CydoConfig(cast(string) read(configPath(configDir)), "generated.yaml");
 	assert(!generated.sandbox.isolate_filesystem.set && generated.default_agent == ""
 		&& generated.task_dir == "" && generated.agents.length == 0);
 }
@@ -994,19 +995,19 @@ unittest // Target collisions are preflighted without changing either entry.
 	auto root = buildPath(rootScratch.path, "cydo-init-all-collisions");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
-	mkdirRecurse(configDir());
-	foreach (target; [configPath(), userTaskTypesPath()]) foreach (kind; 0 .. 4)
+	auto configDir = buildPath(root, "config");
+	mkdirRecurse(configDir);
+	foreach (target; [configPath(configDir), userTaskTypesPath(configDir)]) foreach (kind; 0 .. 4)
 	{
 		if (kind == 0) write(target, "file");
 		else if (kind == 1) mkdirRecurse(target);
 		else if (kind == 2) { auto linked = buildPath(root, "linked" ~ target.baseName); write(linked, "x"); symlink(linked, target); }
 		else symlink(buildPath(root, "missing" ~ target.baseName), target);
 		bool caught;
-		try installInitConfiguration([]);
+		try installInitConfiguration(configDir, []);
 		catch (Exception e) { caught = true; assert(e.msg.canFind(target)); }
 		assert(caught);
-		assert(!exists(target == configPath() ? userTaskTypesPath() : configPath()));
+		assert(!exists(target == configPath(configDir) ? userTaskTypesPath(configDir) : configPath(configDir)));
 		if (kind == 0) assert(read(target).idup == "file");
 		else if (kind == 1) assert(isDir(target) && !isSymlink(target));
 		else if (kind == 2) assert(isSymlink(target)
@@ -1023,14 +1024,14 @@ unittest // Existing config directories may be real or symlinked directories onl
 	auto root = buildPath(rootScratch.path, "cydo-init-config-dir");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
-	mkdirRecurse(configDir());
-	installInitConfiguration([]);
-	remove(configPath()); remove(userTaskTypesPath()); rmdirRecurse(configDir());
-	auto actual = buildPath(root, "actual"); mkdirRecurse(actual); symlink(actual, configDir()); installInitConfiguration([]);
-	remove(configPath()); remove(userTaskTypesPath()); remove(configDir());
-	write(configDir(), "not a directory"); assertThrown!Exception(installInitConfiguration([])); remove(configDir());
-	symlink(buildPath(root, "missing"), configDir()); assertThrown!Exception(installInitConfiguration([]));
+	auto configDir = buildPath(root, "config");
+	mkdirRecurse(configDir);
+	installInitConfiguration(configDir, []);
+	remove(configPath(configDir)); remove(userTaskTypesPath(configDir)); rmdirRecurse(configDir);
+	auto actual = buildPath(root, "actual"); mkdirRecurse(actual); symlink(actual, configDir); installInitConfiguration(configDir, []);
+	remove(configPath(configDir)); remove(userTaskTypesPath(configDir)); remove(configDir);
+	write(configDir, "not a directory"); assertThrown!Exception(installInitConfiguration(configDir, [])); remove(configDir);
+	symlink(buildPath(root, "missing"), configDir); assertThrown!Exception(installInitConfiguration(configDir, []));
 }
 
 unittest // Validation happens before creating the parent, and output is complete and ordered.
@@ -1039,27 +1040,27 @@ unittest // Validation happens before creating the parent, and output is complet
 	auto root = buildPath(rootScratch.path, "cydo-init-validation-output");
 	resetInitializeTestDir(root);
 	scope (exit) if (exists(root)) rmdirRecurse(root);
-	auto env = ScopedEnv(["HOME": root]);
+	auto configDir = buildPath(root, "config");
 	bool caught;
-	try installInitConfiguration([], null,
+	try installInitConfiguration(configDir, [], null,
 		(DetectedWorkspace[] selected) { return "workspaces: [malformed\n"; });
 	catch (Exception) caught = true;
 	assert(caught);
-	assert(!exists(configDir()));
+	assert(!exists(configDir));
 	string output;
-	initializeUserConfiguration([], (string line) { output ~= line ~ "\n"; });
-	assert(output == "Installed " ~ quoteYamlScalar(configPath()) ~ "\nInstalled "
-		~ quoteYamlScalar(userTaskTypesPath())
+	initializeUserConfiguration(configDir, [], (string line) { output ~= line ~ "\n"; });
+	assert(output == "Installed " ~ quoteYamlScalar(configPath(configDir)) ~ "\nInstalled "
+		~ quoteYamlScalar(userTaskTypesPath(configDir))
 		~ "\nRestart CyDo if init created its config directory while CyDo was running."
 		~ "\nNo workspaces were detected; the HOME local fallback applies.\n");
 	assert(output[$ - 1] == '\n');
-	remove(configPath()); remove(userTaskTypesPath());
+	remove(configPath(configDir)); remove(userTaskTypesPath(configDir));
 	output = "";
 	auto workspaces = [DetectedWorkspace("first\u0085\u2028\u2029", "/one\u0085\u2028\u2029"),
 		DetectedWorkspace("second", "/two")];
-	initializeUserConfiguration(workspaces, (string line) { output ~= line ~ "\n"; });
-	assert(output == "Installed " ~ quoteYamlScalar(configPath()) ~ "\nInstalled "
-		~ quoteYamlScalar(userTaskTypesPath())
+	initializeUserConfiguration(configDir, workspaces, (string line) { output ~= line ~ "\n"; });
+	assert(output == "Installed " ~ quoteYamlScalar(configPath(configDir)) ~ "\nInstalled "
+		~ quoteYamlScalar(userTaskTypesPath(configDir))
 		~ "\nRestart CyDo if init created its config directory while CyDo was running."
 		~ "\nDetected \"first\\x85\\u2028\\u2029\" \"/one\\x85\\u2028\\u2029\""
 		~ "\nDetected \"second\" \"/two\"\n");
