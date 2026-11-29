@@ -22,7 +22,7 @@ struct SessionConfig
 	string appendSystemPrompt; /// Appended to the default system prompt; null = none
 	string[string] toolPlaceholders; /// Pre-formatted text for MCP tool descriptions
 	string[] includeTools;     /// MCP tool names visible to this session (only these appear in tools/list)
-	bool allowNativeSubagents; /// When true, don't disable Claude's built-in Task tool
+	bool allowNativeSubagents; /// Enable the harness's native subagent tools
 	bool allowScheduledWakeups; /// When true, the agent may schedule prompts that start a later turn
 	string workspace;          /// Workspace name (Codex also uses the task identity to select its owner)
 	string workDir;            /// Working directory for the session

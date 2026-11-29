@@ -240,10 +240,11 @@ class CodexAgent : DriverServedHistoryAgent
 		return serverPoolKey(workspace, launch);
 	}
 
-	private static string buildDeveloperInstructions()
+	private static string buildDeveloperInstructions(bool allowNativeSubagents)
 	{
 		string devInstructions = "IMPORTANT: Do NOT use the following tools: "
-			~ "spawn_agent,update_plan,request_user_input"
+			~ (allowNativeSubagents ? "" : "spawn_agent,")
+			~ "update_plan,request_user_input"
 			~ ". If you attempt to use them, they will fail.";
 		return devInstructions;
 	}
@@ -323,7 +324,7 @@ class CodexAgent : DriverServedHistoryAgent
 		auto workDir = launch.workDir.length > 0
 			? launch.workDir
 			: (config.workDir.length > 0 ? config.workDir : ".");
-		auto devInstructions = buildDeveloperInstructions();
+		auto devInstructions = buildDeveloperInstructions(config.allowNativeSubagents);
 
 		// Build config override (reasoning summary + MCP tools).
 		auto configOverride = buildConfigOverride(mcpTid, config);
@@ -471,7 +472,7 @@ class CodexAgent : DriverServedHistoryAgent
 				: (childConfig.workDir.length > 0 ? childConfig.workDir : ".");
 			tfp.approvalPolicy = "never";
 			tfp.sandbox = "danger-full-access";
-			tfp.developerInstructions = buildDeveloperInstructions();
+			tfp.developerInstructions = buildDeveloperInstructions(childConfig.allowNativeSubagents);
 		}
 
 		server.onReady(() {
@@ -3371,11 +3372,8 @@ string buildConfigOverride(int tid, SessionConfig config)
 	if (config.effort.length > 0)
 		overrides["model_reasoning_effort"] = JSONFragment(toJson(config.effort));
 
-	// Disable Codex's built-in multi-agent collaboration feature. CyDo agents must
-	// delegate only via mcp__cydo__Task, never Codex's own spawn_agent/team tools.
-	// Turning the feature off removes both the collaboration tools and the injected
-	// "team of agents" framing in one shot.
-	overrides["features.multi_agent"] = JSONFragment("false");
+	// Task types opt in to Codex's native collaboration tools and instructions.
+	overrides["features.multi_agent"] = JSONFragment(toJson(config.allowNativeSubagents));
 
 	// A loaded thread holds its writer lock, across processes, until Codex
 	// unloads it: by default a minute after its last subscriber left. CyDo
@@ -3553,11 +3551,6 @@ unittest
 
 	SessionConfig noEffort;
 	auto overrides = buildConfigOverride(1, noEffort);
-	assert(overrides.indexOf(`"features.multi_agent":false`) >= 0,
-		"Codex config must disable the built-in multi-agent feature; actual=" ~ overrides
-		~ " (this knob does NOT determine turn_context.multi_agent_version: for a"
-		~ " catalogued model Codex 0.144.1 reports the catalog's own value, which"
-		~ " rollout.d's capturedModelShapes table carries per slug)");
 	assert(overrides.indexOf(`"model_reasoning_summary":"auto"`) >= 0,
 		"Codex config must request reasoning summaries; actual=" ~ overrides
 		~ " (rollout.d isExactCapturedThreadSettings expects a \"reasoning_summary\":\"auto\" key "
@@ -3573,6 +3566,24 @@ unittest
 	auto overridesWithEffort = buildConfigOverride(1, withEffort);
 	assert(overridesWithEffort.indexOf(`"model_reasoning_effort":"high"`) >= 0,
 		"Codex config must carry model_reasoning_effort; actual=" ~ overridesWithEffort);
+}
+
+unittest
+{
+	import std.json : parseJSON;
+	import std.string : indexOf;
+
+	// The feature switch controls tool availability. Catalogued models still
+	// report their own multi_agent_version in turn_context.
+	foreach (allowNativeSubagents; [false, true])
+	{
+		SessionConfig config;
+		config.allowNativeSubagents = allowNativeSubagents;
+		auto overrides = parseJSON(buildConfigOverride(1, config));
+		assert(overrides["features.multi_agent"].boolean == allowNativeSubagents);
+		auto instructions = CodexAgent.buildDeveloperInstructions(allowNativeSubagents);
+		assert((instructions.indexOf("spawn_agent") < 0) == allowNativeSubagents);
+	}
 }
 
 unittest
