@@ -1,0 +1,77 @@
+[
+  {
+    "site": "ask-answer.spec.ts:789",
+    "registration": "Ask/Answer: completed task result exposes success status and preserved fields",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:832",
+    "registration": "Ask/Answer: task validation errors expose error status and error field",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:858",
+    "registration": "Ask/Answer: task summaries preserve literal JSON-looking child final text",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:710",
+    "registration": "Ask/Answer: parent can answer child question after another Task call",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:738",
+    "registration": "Ask/Answer: parent can answer child question after another Task call",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1214",
+    "registration": "Ask/Answer: tid field present in Task results",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1223",
+    "registration": "Ask/Answer: tid field present in Task results",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1407",
+    "registration": "Ask/Answer: parent returns to waiting after answering mid-batch",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1908",
+    "registration": "Ask/Answer: SwitchMode preserves unanswered child question",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1106",
+    "registration": "Ask/Answer: wrong answerer gets Unknown question ID",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1143",
+    "registration": "Ask/Answer: wrong answerer gets Unknown question ID",
+    "ruling": "S1"
+  },
+  {
+    "site": "ask-answer.spec.ts:1351",
+    "registration": "Ask/Answer: Ask to active sub-task delivers follow-up message",
+    "ruling": "S1"
+  },
+  {
+    "site": "resume.spec.ts:1005",
+    "registration": "resumed waiting parent can create a sub-task after batch delivery",
+    "ruling": "S1"
+  },
+  {
+    "site": "resume.spec.ts:494",
+    "registration": "Answer a restored child question before asking the child a follow-up",
+    "ruling": "S1"
+  },
+  {
+    "site": "subtask-result.spec.ts:15",
+    "registration": "sub-task result text delivered to parent",
+    "ruling": "S1"
+  }
+]
