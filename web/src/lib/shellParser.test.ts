@@ -491,6 +491,26 @@ async function freshRealByteService(): Promise<ShellParserModule> {
   return service;
 }
 
+it.each([
+  ["cat -3<&0", 4, 6],
+  ["cat -1>out", 4, 6],
+  ["cat -1<<EOF\nx\nEOF", 4, 6],
+  ["cat <<EOF | cat -3<&0\npass\nEOF", 16, 18],
+  ["cat <<EOF | cat -3>f\npass\nEOF", 16, 18],
+  ["cat <<EOF | cat -3<&0 </dev/null <&3 | python3\npass\nEOF", 16, 18],
+] as const)(
+  "rejects a signed word labeled as an fd in %j",
+  async (source, start, end) => {
+    const service = await freshRealByteService();
+    await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+      ok: false,
+      reason: "unsafe_shell_syntax",
+      issue: "signed_descriptor",
+      span: { start, end },
+    });
+  },
+);
+
 const parsedShellDocumentInvariant = "parsed shell document invariant:";
 
 async function loadRealDocument(

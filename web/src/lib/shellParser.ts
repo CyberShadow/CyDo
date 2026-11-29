@@ -240,7 +240,12 @@ export type ParseResult =
   | Readonly<{
       ok: false;
       reason: "unsafe_shell_syntax";
-      issue: "error_node" | "missing_node" | "no_tree" | "word_boundary";
+      issue:
+        | "error_node"
+        | "missing_node"
+        | "no_tree"
+        | "word_boundary"
+        | "signed_descriptor";
       span: ParsedShellSpan;
     }>
   | Readonly<{
@@ -1196,6 +1201,20 @@ function unsupportedRedirectFailure(
     { name: Node; lastArgument: Node | undefined }
   >();
   for (const { node: redirect, owner } of redirects) {
+    const descriptor = nativeRedirectDescriptor(redirect);
+    // Bash only recognizes unsigned decimal fd prefixes. The CST can
+    // assign a signed argv word to this field instead.
+    if (
+      descriptor?.type === "file_descriptor" &&
+      descriptor.startIndex < descriptor.endIndex &&
+      !/^\d+$/.test(descriptor.text)
+    )
+      return {
+        ok: false,
+        reason: "unsafe_shell_syntax",
+        issue: "signed_descriptor",
+        span: nodeSpan(descriptor),
+      };
     const operatorNode = redirectOperator(redirect);
     const operator = operatorNode.type;
     if (operator === ">&-" || operator === "<&-")
@@ -1217,7 +1236,7 @@ function unsupportedRedirectFailure(
       };
     if (operator !== "&>" && operator !== "&>>")
       variableDescriptorStarts.add(redirect.startIndex);
-    if (nativeRedirectDescriptor(redirect) !== null) continue;
+    if (descriptor !== null) continue;
     unnumberedStarts.add(redirect.startIndex);
     if (owner === null) continue;
     let words = ownerWords.get(owner.id);

@@ -4853,6 +4853,14 @@ it("rejects a Bash wrapper with an overflowing descriptor operand", async () => 
   });
 });
 
+it("rejects a signed descriptor-like operand inside a Bash wrapper", async () => {
+  await expect(parseShellSemantic("bash -c 'cat -3<&0'")).resolves.toEqual({
+    ok: false,
+    code: "unsupported_command",
+    reason: "shell wrapper payload failed to parse",
+  });
+});
+
 describe("heredoc writer output context", () => {
   it.each([
     "cat >a.md >b.py <<'EOF'\nx\nEOF",
