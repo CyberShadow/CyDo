@@ -14,6 +14,7 @@ import {
   loadParsedShellDocument,
   type ParsedShellCommand,
   type ParsedShellDocument,
+  type ParsedShellHeredocRedirect,
   type ParsedShellRedirect,
   type ParsedShellUnit,
 } from "./shellParser";
@@ -185,6 +186,7 @@ export type ShellSemanticResult =
 // ---------------------------------------------------------------------------
 type SimpleCommand = {
   name: string | null;
+  literalName: string;
   args: CommandArg[];
   redirects: ParsedShellRedirect[];
 };
@@ -1389,6 +1391,7 @@ function adaptCommand(
   }
   return {
     name: basename(command.name.value),
+    literalName: command.name.value,
     args,
     redirects,
   };
@@ -1558,31 +1561,9 @@ function oneEligibleInvocation(
 }
 
 type HeredocWriteContext = {
-  leading: readonly ParsedShellUnit[];
+  stepsByUnit: readonly (readonly ParsedShellUnit[] | null)[];
   trailing: readonly ParsedShellUnit[];
 };
-
-function unitContainsCommand(
-  unit: ParsedShellUnit,
-  commandId: number,
-): boolean {
-  const pending = [unit];
-  while (pending.length > 0) {
-    const current = pending.pop()!;
-    if (current.kind === "command" && current.commandId === commandId)
-      return true;
-    if (current.kind === "redirected_statement") {
-      pending.push(current.body);
-    } else if (
-      current.kind === "program" ||
-      current.kind === "list" ||
-      current.kind === "pipeline"
-    ) {
-      for (const child of current.children) pending.push(child);
-    }
-  }
-  return false;
-}
 
 function withoutBareTerminalColonNoop(
   document: ParsedShellDocument,
@@ -1624,7 +1605,7 @@ function withoutBareTerminalColonNoop(
 
 function heredocWriteContext(
   document: ParsedShellDocument,
-  ownerId: number,
+  heredocs: readonly ParsedShellHeredocRedirect[],
 ): HeredocWriteContext | null {
   const suffixless = withoutBareTerminalColonNoop(document);
   const { children, boundaries } = suffixless ?? document.program;
@@ -1636,26 +1617,29 @@ function heredocWriteContext(
     )
   )
     return null;
-  const ownerIndices = children
-    .map((child, index) => (unitContainsCommand(child, ownerId) ? index : -1))
-    .filter((index) => index >= 0);
-  if (ownerIndices.length !== 1) return null;
-  const ownerIndex = ownerIndices[0]!;
-  const ownerUnit = children[ownerIndex]!;
-  const ownerBody =
-    ownerUnit.kind === "redirected_statement" ? ownerUnit.body : ownerUnit;
-  const steps = flattenAndUnits(ownerBody);
-  const owner = steps?.at(-1);
-  if (
-    steps === null ||
-    owner === undefined ||
-    directCommandId(owner) !== ownerId
-  )
-    return null;
-  return {
-    leading: [...children.slice(0, ownerIndex), ...steps.slice(0, -1)],
-    trailing: children.slice(ownerIndex + 1),
-  };
+  const stepsByUnit: (ParsedShellUnit[] | null)[] = [];
+  let nextWriter = 0;
+  for (const [index, unit] of children.entries()) {
+    const { ownerId } = heredocs[nextWriter]!;
+    if (commandForId(document, ownerId).span.start >= unit.span.end) {
+      stepsByUnit.push(flattenAndUnits(unit));
+      continue;
+    }
+    const body = unit.kind === "redirected_statement" ? unit.body : unit;
+    const steps = flattenAndUnits(body);
+    const owner = steps?.at(-1);
+    if (
+      steps === null ||
+      owner === undefined ||
+      directCommandId(owner) !== ownerId
+    )
+      return null;
+    stepsByUnit.push(steps);
+    nextWriter++;
+    if (nextWriter === heredocs.length)
+      return { stepsByUnit, trailing: children.slice(index + 1) };
+  }
+  return null;
 }
 
 function trailingHeredocWriteOutput(
@@ -1779,19 +1763,19 @@ function classifyLsReadbackAST(
 
 function classifyHeredocWrite(
   document: ParsedShellDocument,
-  redirect: Extract<ParsedShellRedirect, { kind: "heredoc" }>,
+  heredocs: readonly ParsedShellHeredocRedirect[],
   originalCommand: string,
 ): ShellSemanticResult {
-  const source = analyzeShellDocument(document).sources.find(
-    ({ span, origin }) =>
-      origin.construct === "heredoc-body" &&
-      span.start === redirect.contentSpan.start &&
-      span.end === redirect.contentSpan.end,
-  )!;
-  if (!isFileWriteFlow(source.sinks))
+  const sources = analyzeShellDocument(document).sources.filter(
+    ({ origin }) => origin.construct === "heredoc-body",
+  );
+  if (sources.some(({ sinks }) => !isFileWriteFlow(sinks)))
     return reject("unsupported_command", "unsupported heredoc command");
 
-  const context = heredocWriteContext(document, redirect.ownerId);
+  const writers = new Map(
+    heredocs.map(({ ownerId }, index) => [ownerId, sources[index]!.sinks]),
+  );
+  const context = heredocWriteContext(document, heredocs);
   if (context === null)
     return reject("unsafe_shell_syntax", "unsupported heredoc structure");
   const rejectSetup = () =>
@@ -1800,8 +1784,9 @@ function classifyHeredocWrite(
       "only leading setup commands are supported before a heredoc write",
     );
   let cdPath = "";
-  for (const unit of context.leading) {
-    const steps = flattenAndUnits(unit);
+  let echoes = false;
+  const filePaths = new Set<string>();
+  for (const steps of context.stepsByUnit) {
     if (steps === null) return rejectSetup();
     for (const step of steps) {
       if (step.kind === "assignments") {
@@ -1818,8 +1803,18 @@ function classifyHeredocWrite(
           return rejectSetup();
         continue;
       }
+      const commandId = directCommandId(step);
+      const sinks = commandId === null ? undefined : writers.get(commandId);
+      if (sinks !== undefined) {
+        for (const sink of sinks) {
+          if (sink.kind === "tool-output") echoes = true;
+          if (sink.kind === "file")
+            filePaths.add(resolveAgainstCd(cdPath, sink.path));
+        }
+        continue;
+      }
       const command = directCommand(document, step);
-      if (command?.name === "cd") {
+      if (command?.literalName === "cd") {
         const parsed = parseCdArgs(command);
         if (!parsed.ok) return parsed;
         cdPath = resolveAgainstCd(cdPath, parsed.value);
@@ -1829,18 +1824,9 @@ function classifyHeredocWrite(
     }
   }
 
-  const output = source.sinks.some((sink) => sink.kind === "tool-output")
+  const output = echoes
     ? []
-    : trailingHeredocWriteOutput(
-        document,
-        context.trailing,
-        new Set(
-          source.sinks.flatMap((sink) =>
-            sink.kind === "file" ? [resolveAgainstCd(cdPath, sink.path)] : [],
-          ),
-        ),
-        cdPath,
-      );
+    : trailingHeredocWriteOutput(document, context.trailing, filePaths, cdPath);
   return {
     ok: true,
     value: {
@@ -1925,11 +1911,11 @@ async function classifyNormalizedDocument(
       );
     return classifyInlineInvocation(document, invocation, originalCommand);
   }
-  const heredoc = document.redirects.find(
+  const heredocs = document.redirects.filter(
     (redirect) => redirect.kind === "heredoc",
   );
-  if (heredoc !== undefined)
-    return classifyHeredocWrite(document, heredoc, originalCommand);
+  if (heredocs.length > 0)
+    return classifyHeredocWrite(document, heredocs, originalCommand);
   return classifyNormalizedAST(
     adaptUnit(document, document.program),
     originalCommand,

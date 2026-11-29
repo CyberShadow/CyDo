@@ -1087,6 +1087,39 @@ it.for(orphanedRows)(
 );
 
 const markdownBody = "# Title\n\nSome *markdown* with a list:\n- a\n- b";
+it("shows the exact source of both rich heredocs inside the semantic write", (context) =>
+  run(context, async ({ root, poll }) => {
+    const secondBody = "## Second\n\n  Exact *spacing*";
+    const command = `cat > a.md <<'A'\n${markdownBody}\nA\ncat > b.md <<'B'\n${secondBody}\nB`;
+    await actStep(() => {
+      render(toolInput(command, "dark"), root);
+    });
+    const selector =
+      '[data-testid="semantic-shell-write"] .source-tree-rich-block';
+    const blocks = () => Array.from(root.querySelectorAll(selector));
+    await poll({
+      description: "both rendered heredoc headings inside the semantic write",
+      ready: () =>
+        blocks()
+          .map((block) => block.querySelector("h1, h2")?.textContent)
+          .join(",") === "Title,Second",
+    });
+
+    const richBlocks = blocks();
+    await actStep(() => {
+      for (const block of richBlocks) {
+        const toggle = block.querySelector<HTMLButtonElement>(
+          'button[title="Show source"]',
+        );
+        expect(toggle).not.toBeNull();
+        toggle!.click();
+      }
+    });
+    expect(
+      blocks().map((block) => block.querySelector("pre")?.textContent),
+    ).toEqual([markdownBody, secondBody]);
+  }));
+
 const markdownTee = "tee 21420/doc.md >/dev/null";
 const markdownCat = "cat >21420/doc.md";
 

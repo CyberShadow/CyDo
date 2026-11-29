@@ -1798,6 +1798,43 @@ describe("heredoc writes", () => {
     });
   });
 
+  it.each([
+    "/bin/cd d\ncat >a <<A\nx\nA",
+    "cat >a <<A\nx\nA\n/bin/cd d\ncat >b <<B\ny\nB\nls -l b && sed -n '1,2p' b",
+  ])(
+    "rejects an explicit cd pathname as writer setup in %j",
+    async (source) => {
+      await expect(parseShellSemantic(source)).resolves.toEqual({
+        ok: false,
+        code: "invalid_heredoc",
+        reason:
+          "only leading setup commands are supported before a heredoc write",
+      });
+    },
+  );
+
+  it("rejects a phantom writer exposed by a joined heredoc body line", async () => {
+    const source =
+      "cat >a <<A\nx\\\nA\ncat >b <<A\ny\nA\nls -l b && sed -n '1,2p' b";
+    await expect(parseShellSemantic(source)).resolves.toEqual({
+      ok: false,
+      code: "invalid_heredoc",
+      reason: "shell parser rejected heredoc: terminator_mismatch",
+    });
+    const quoted = source.replace("<<A", "<<'A'");
+    await expect(parseShellSemantic(quoted)).resolves.toEqual({
+      ok: true,
+      value: {
+        kind: "write",
+        command: quoted,
+        output: [
+          summaryLine(),
+          fileRows("b", { type: "lines", start: 1, end: 2 }),
+        ],
+      },
+    });
+  });
+
   it("rejects a native assignment fold before a later writer", async () => {
     const command =
       "cat > a.md <<A\nx\nA\nX=1 Y=$(printf x)\ncat > b.py <<B\nprint(1)\nB";
@@ -2758,15 +2795,16 @@ describe("source tree parsing and invariants", () => {
     expect(tree.text).toBe(parsed.document.source);
   });
 
-  it("multiple heredocs and <<- remain rejected safely", async () => {
-    const multiple = await loadParsedShellDocument(
-      "cat <<'A'\na\nA\ncat <<'B'\nb\nB",
-    );
-    expect(multiple.ok).toBe(false);
-    const tabs = await loadParsedShellDocument("cat <<-EOF\nx\nEOF");
-    expect(tabs.ok).toBe(false);
-    const missing = await loadParsedShellDocument("cat <<'EOF'\nhello");
-    expect(missing.ok).toBe(false);
+  it.each([
+    ["indented", "cat <<-EOF\n\tx\n\tEOF", { start: 4, end: 7 }],
+    ["incomplete", "cat <<'EOF'\nhello", { start: 4, end: 17 }],
+  ])("rejects a standalone %s heredoc", async (issue, source, span) => {
+    await expect(loadParsedShellDocument(source)).resolves.toEqual({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue,
+      span,
+    });
   });
 
   it("quoted << literal remains parseable and keeps search semantic behavior", async () => {
@@ -2779,6 +2817,123 @@ describe("source tree parsing and invariants", () => {
     expect(segmentsOf(semantic.value)).toEqual([
       fileRows("web/src/lib/sourceTree.ts", all, grep),
     ]);
+  });
+});
+
+describe("sequential heredoc writes", () => {
+  const first = "cat > a.md <<'A'\n# a\nA";
+  const second = "cat > b.py <<'B'\nprint(1)\nB";
+  const writes = `${first}\n${second}`;
+  const script = "python3 - <<'PY'\nprint(1)\nPY";
+  const echoingWriter = "tee a.md <<'A'\n# a\nA";
+  const readback = (path: string) => `ls -l ${path} && sed -n '1,2p' ${path}`;
+
+  it.each([
+    ["two writes", writes],
+    ["leading cd in an && list", `cd d && ${writes}`],
+    ["setup between writers", `${first}\nX=1; mkdir -p d && ${second}`],
+    ["a terminal colon", `${writes}\n:;`],
+    ["an unrelated trailing command", `${writes}\nls -1 src`],
+    [
+      "exact readback with an echoing tee",
+      `${echoingWriter}\n${second}\n${readback("b.py")}`,
+    ],
+    [
+      "exact readback with an echoing final tee",
+      `${second}\n${echoingWriter}\n${readback("b.py")}`,
+    ],
+    ["readback of a different file", `${writes}\n${readback("other.md")}`],
+  ])(
+    "classifies %s as a write without an output plan",
+    async (_label, command) => {
+      await expect(parseShellSemantic(command)).resolves.toEqual({
+        ok: true,
+        value: { kind: "write", command, output: undefined },
+      });
+    },
+  );
+
+  it.each([
+    [writes, "a.md", "a.md"],
+    [writes, "b.py", "b.py"],
+    [`cd d && ${first}\ncd sub && ${second}`, "b.py", "d/sub/b.py"],
+  ])("plans trailing readback of %s at %s", async (writes, operand, path) => {
+    const command = `${writes}\n${readback(operand)}`;
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: {
+        kind: "write",
+        command,
+        output: [
+          summaryLine(),
+          fileRows(path, { type: "lines", start: 1, end: 2 }),
+        ],
+      },
+    });
+  });
+
+  it.each([
+    ["a script before a write", `${script}\n${first}`, unsupportedHeredoc],
+    ["a script after a write", `${first}\n${script}`, unsupportedHeredoc],
+    [
+      "a Bash special variable between writers",
+      `${first}\nCDPATH=/\ncd tmp\n${second}\nls -l b && sed -n '1,2p' b`,
+      {
+        ok: false,
+        code: "invalid_heredoc",
+        reason:
+          "only leading setup commands are supported before a heredoc write",
+      },
+    ],
+    [
+      "a dynamic assignment between writers",
+      `${first}\nX=$(pwd)\n${second}`,
+      {
+        ok: false,
+        code: "invalid_heredoc",
+        reason:
+          "only leading setup commands are supported before a heredoc write",
+      },
+    ],
+    [
+      "a non-setup command between writers",
+      `${first}\necho extra\n${second}`,
+      {
+        ok: false,
+        code: "invalid_heredoc",
+        reason:
+          "only leading setup commands are supported before a heredoc write",
+      },
+    ],
+    [
+      "split second same-line opener",
+      "python3 - <<A <<B\nfirst\nA\nsecond\nB\n",
+      {
+        ok: false,
+        code: "invalid_heredoc",
+        reason: "shell parser rejected heredoc: same_line",
+      },
+    ],
+    [
+      "stranded first same-line opener",
+      "cat <<A > f1; cat <<B > f2\nfirst\nA\nsecond\nB\n",
+      {
+        ok: false,
+        code: "invalid_heredoc",
+        reason: "shell parser rejected heredoc: same_line",
+      },
+    ],
+    [
+      "stranded opener across an escaped LF",
+      "cat <<A > f1; \\\ncat <<B > f2\nx\nA\ny\nB",
+      {
+        ok: false,
+        code: "invalid_heredoc",
+        reason: "shell parser rejected heredoc: same_line",
+      },
+    ],
+  ])("rejects %s", async (_label, command, expected) => {
+    await expect(parseShellSemantic(command)).resolves.toEqual(expected);
   });
 });
 

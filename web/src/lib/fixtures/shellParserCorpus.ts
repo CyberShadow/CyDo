@@ -1556,16 +1556,6 @@ export const shellParserCorpus: readonly ShellParserCorpusCase[] = [
     },
   },
   {
-    name: "multiple-heredocs-rejected",
-    source: "cat <<A\na\nA\ncat <<B\nb\nB",
-    expected: {
-      ok: false,
-      reason: "invalid_heredoc",
-      issue: "multiple",
-      span: span(16, 23, "<<B\nb\nB"),
-    },
-  },
-  {
     name: "incomplete-heredoc",
     source: "cat <<EOF\nbody",
     expected: {

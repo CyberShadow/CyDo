@@ -248,7 +248,7 @@ export type ParseResult =
       reason: "invalid_heredoc";
       issue:
         | "incomplete"
-        | "multiple"
+        | "same_line"
         | "indented"
         | "unsupported_delimiter"
         | "missing_owner"
@@ -2623,7 +2623,6 @@ function assertParsedCommands(document: ParsedShellDocument): void {
 function assertParsedRedirects(document: ParsedShellDocument): void {
   if (!isParsedArray(document.redirects))
     parsedShellDocumentInvariant("redirects");
-  let heredocCount = 0;
   let previousStart = -1;
   let previousEnd = -1;
   for (let index = 0; index < document.redirects.length; index++) {
@@ -2726,10 +2725,8 @@ function assertParsedRedirects(document: ParsedShellDocument): void {
 
     if ((redirect.kind as unknown) !== "heredoc")
       parsedShellDocumentInvariant("redirect kind");
-    heredocCount++;
     assertParsedHeredocRedirect(document, redirect);
   }
-  if (heredocCount > 1) parsedShellDocumentInvariant("heredoc count");
   assertParsedRedirectExclusivity(document);
 }
 
@@ -2738,13 +2735,20 @@ function spansOverlap(left: ParsedShellSpan, right: ParsedShellSpan): boolean {
 }
 
 function assertParsedRedirectExclusivity(document: ParsedShellDocument): void {
-  const heredoc = document.redirects.find(
-    (redirect) => redirect.kind === "heredoc",
-  );
-  const nested = new Set(heredoc?.nestedRedirectIds);
+  let heredoc: ParsedShellHeredocRedirect | undefined;
+  let nested = new Set<number>();
   let previous: ParsedShellRedirect | undefined;
   for (const redirect of document.redirects) {
-    if (redirect === heredoc) continue;
+    if (redirect.kind === "heredoc") {
+      if (
+        (heredoc !== undefined && spansOverlap(heredoc.span, redirect.span)) ||
+        (previous !== undefined && spansOverlap(previous.span, redirect.span))
+      )
+        parsedShellDocumentInvariant("redirect overlap");
+      heredoc = redirect;
+      nested = new Set(redirect.nestedRedirectIds);
+      continue;
+    }
     if (
       heredoc !== undefined &&
       spansOverlap(heredoc.span, redirect.span) &&
@@ -3451,8 +3455,6 @@ function finalizeDocument(
       const bSpan = nodeSpan(b);
       return aSpan.start - bSpan.start || aSpan.end - bSpan.end;
     });
-    if (heredocNodes.length > 1)
-      throwInvalid("multiple", nodeSpan(heredocNodes[1]!));
     for (const heredocNode of heredocNodes) {
       const ownerNode = heredocOwnerNode(heredocNode);
       const ownerNativeId = ownerNode?.id ?? null;
@@ -3477,10 +3479,6 @@ function finalizeDocument(
     program = normalizeUnit(root, state);
     if (program.kind !== "program")
       throw new Error("program normalization invariant");
-    const heredocs = state.redirects
-      .filter((redirect) => redirect.kind === "heredoc")
-      .sort((a, b) => a.span.start - b.span.start || a.span.end - b.span.end);
-    if (heredocs.length > 1) throwInvalid("multiple", heredocs[1]!.span);
     const redirectResult = redirectRecords(state);
     const redirectIdByNativeId = redirectResult.idByNativeId;
     const redirectsByOwner = new Map<number, ParsedShellRedirect[]>();
@@ -3562,7 +3560,7 @@ function precedingHeredocOwner(
 
 function incompleteNativeHeredoc(
   node: Node,
-  errorsWithPrecedingOwner: ReadonlySet<number>,
+  errorsWithPrecedingOwner: ReadonlyMap<number, Node>,
 ): Node | null {
   if (node.type === "heredoc_body") return null;
   if (
@@ -3781,6 +3779,31 @@ function findWordBoundaryDisagreement(
   return disagreement;
 }
 
+function firstNativeLineFold(
+  roots: readonly (Node | null)[],
+  source: string,
+): ParsedShellSpan | null {
+  let first: ParsedShellSpan | null = null;
+  for (const root of roots) {
+    if (root === null) continue;
+    for (const node of walkNodes(root, shellSyntaxChildren)) {
+      const fold = findStatementLineBreak(node, source);
+      if (fold !== null && (first === null || fold.start < first.start))
+        first = fold;
+    }
+  }
+  return first;
+}
+
+function wordBoundaryRejection(span: ParsedShellSpan): ParseResult {
+  return {
+    ok: false,
+    reason: "unsafe_shell_syntax",
+    issue: "word_boundary",
+    span,
+  };
+}
+
 function scanSyntax(
   root: Node,
   source: string,
@@ -3789,29 +3812,118 @@ function scanSyntax(
   const unsupported = unsupportedRedirectFailure(source, root, redirects);
   if (unsupported !== null) return unsupported;
   const errors: Node[] = [];
-  const errorsWithPrecedingOwner = new Set<number>();
+  const errorsWithPrecedingOwner = new Map<number, Node>();
   for (const node of walkNodes(root, (parent) => {
     const children = shellSyntaxChildren(parent);
     if (!parent.hasError) return children;
 
-    let hasPrecedingOwner = false;
+    let precedingOwner: Node | null = null;
     for (const child of children) {
-      if (hasPrecedingOwner && child.isError)
-        errorsWithPrecedingOwner.add(child.id);
+      if (precedingOwner !== null && child.isError)
+        errorsWithPrecedingOwner.set(child.id, precedingOwner);
       if (child.type === "command" || child.type === "redirected_statement")
-        hasPrecedingOwner = true;
+        precedingOwner = child;
     }
     return children;
   })) {
     if (node.isError || node.isMissing) errors.push(node);
   }
   if (errors.length > 0) {
+    for (const error of errors) {
+      const next = error.nextSibling;
+      const header = error.parent;
+      if (
+        header?.type === "heredoc_redirect" &&
+        error.children.length === 1 &&
+        error.firstChild?.type === "<" &&
+        next?.type === "file_redirect" &&
+        next.firstChild?.type === "<" &&
+        next.startIndex === error.endIndex
+      ) {
+        const fold =
+          firstNativeLineFold(
+            [
+              redirectedStatementAncestor(header) ??
+                heredocOwnerNode(header) ??
+                header,
+            ],
+            source,
+          ) ??
+          firstShellLineBreak(
+            shellLineTokens(header),
+            source,
+            header.startIndex,
+            next.endIndex,
+          );
+        if (fold !== null) return wordBoundaryRejection(fold);
+        return {
+          ok: false,
+          reason: "invalid_heredoc",
+          issue: "same_line",
+          span: sourceSpan(source, error.startIndex, next.endIndex),
+        };
+      }
+    }
     let heredoc: Node | null = null;
     for (const error of errors) {
       heredoc = incompleteNativeHeredoc(error, errorsWithPrecedingOwner);
       if (heredoc !== null) break;
     }
-    if (heredoc !== null)
+    if (heredoc !== null) {
+      const following = heredoc.nextNamedSibling;
+      const second =
+        heredoc.isError && following?.type === "redirected_statement"
+          ? following
+              .childrenForFieldName("redirect")
+              .find((redirect) => redirect.type === "heredoc_redirect")
+          : undefined;
+      if (second !== undefined) {
+        const nativeFold = firstNativeLineFold(
+          [
+            errorsWithPrecedingOwner.get(heredoc.id) ?? null,
+            heredoc,
+            following,
+          ],
+          source,
+        );
+        const firstHeaderFold = firstShellLineBreak(
+          shellLineTokens(heredoc),
+          source,
+          heredoc.startIndex,
+          heredoc.endIndex,
+        );
+        const fold =
+          firstHeaderFold !== null &&
+          (nativeFold === null || firstHeaderFold.start < nativeFold.start)
+            ? firstHeaderFold
+            : nativeFold;
+        if (fold !== null) return wordBoundaryRejection(fold);
+
+        const parent = heredoc.parent!;
+        const between = firstShellLineBreak(
+          shellLineTokens(parent),
+          source,
+          heredoc.endIndex,
+          second.startIndex,
+        );
+        const betweenStatements = firstShellLineBreak(
+          parent.children,
+          source,
+          heredoc.endIndex,
+          second.startIndex,
+        );
+        if (between !== null && between.start !== betweenStatements?.start)
+          return wordBoundaryRejection(between);
+
+        if (between === null) {
+          return {
+            ok: false,
+            reason: "invalid_heredoc",
+            issue: "same_line",
+            span: nodeSpan(heredoc),
+          };
+        }
+      }
       return {
         ok: false,
         reason: "invalid_heredoc",
@@ -3827,6 +3939,7 @@ function scanSyntax(
               )
             : nodeSpan(heredoc),
       };
+    }
   }
   if (errors.length > 0) {
     errors.sort(
@@ -3841,14 +3954,7 @@ function scanSyntax(
     };
   }
   const boundary = findWordBoundaryDisagreement(root, source);
-  return boundary === null
-    ? null
-    : {
-        ok: false,
-        reason: "unsafe_shell_syntax",
-        issue: "word_boundary",
-        span: boundary,
-      };
+  return boundary === null ? null : wordBoundaryRejection(boundary);
 }
 
 async function parseSource(source: string): Promise<ParseResult> {

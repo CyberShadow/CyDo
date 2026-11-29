@@ -2365,20 +2365,172 @@ describe.sequential("shell parser service", () => {
     });
   });
 
-  it("inventories multiple and invalid heredocs inside opaque controls", async () => {
+  it.each([
+    [
+      "two writes",
+      "cat > a.md <<'A'\n# a\nA\ncat > b.py <<'B'\nprint(1)\nB",
+      [0, 1],
+      [17, 40],
+    ],
+    [
+      "a list then a script",
+      "cd d && cat > a.md <<'A'\n# a\nA\npython3 - <<'B'\nprint(1)\nB",
+      [1, 2],
+      [25, 47],
+    ],
+  ] as const)(
+    "keeps heredoc ownership and exact raw spans for %s",
+    async (_label, source, owners, starts) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      const heredocs = document.redirects.filter(
+        (redirect) => redirect.kind === "heredoc",
+      );
+      expect(heredocs.map(({ ownerId }) => ownerId)).toEqual(owners);
+      expect(heredocs.map(({ rawBodySpan }) => rawBodySpan)).toEqual([
+        { start: starts[0], end: starts[0] + "# a\n".length },
+        { start: starts[1], end: starts[1] + "print(1)\n".length },
+      ]);
+      expect(
+        heredocs.map(({ rawBodySpan: { start, end } }) =>
+          source.slice(start, end),
+        ),
+      ).toEqual(["# a\n", "print(1)\n"]);
+    },
+  );
+
+  it.each([
+    ["an earlier body", "  first\n", "second\n"],
+    ["the last body", "first\n", "\tsecond\n"],
+  ])(
+    "preserves indentation in %s of sequential heredocs",
+    async (_label, first, second) => {
+      const source = "cat <<A\n" + first + "A\ncat <<B\n" + second + "B";
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      const heredocs = document.redirects.filter(
+        (redirect) => redirect.kind === "heredoc",
+      );
+      expect(heredocs).toHaveLength(2);
+      for (const [index, body] of [first, second].entries()) {
+        const { rawBodySpan, contentSpan } = heredocs[index]!;
+        const start = source.indexOf(body);
+        expectSpan(source, rawBodySpan, {
+          start,
+          end: start + body.length,
+          text: body,
+        });
+        expectSpan(source, contentSpan, {
+          start,
+          end: start + body.length - 1,
+          text: body.slice(0, -1),
+        });
+      }
+    },
+  );
+
+  it.each([
+    ["python3 - <<A <<B\nfirst\nA\nsecond\nB\n", { start: 14, end: 17 }],
+    [
+      "cat <<A > f1; cat <<B > f2\nfirst\nA\nsecond\nB\n",
+      { start: 4, end: 12 },
+    ],
+    ["cat <<A > f1; \\\ncat <<B > f2\nx\nA\ny\nB", { start: 4, end: 12 }],
+    [
+      "cat <<A > f1; \\\r\ncat <<B > f2\r\nx\r\nA\r\ny\r\nB",
+      { start: 4, end: 12 },
+    ],
+    ["cat <<A > 'f\n1'; cat <<B > f2\nx\nA\ny\nB", { start: 4, end: 15 }],
+    ["cat <<A <<B && ((1\n+ 2))\nx\nA\ny\nB", { start: 8, end: 11 }],
+    [
+      "cat <<A > f1; ((1\n+2)) && cat <<B > f2\nx\nA\ny\nB",
+      { start: 4, end: 12 },
+    ],
+  ])("rejects a proven same-line heredoc shape %j", async (source, span) => {
     const service = await freshRealByteService();
-    const multipleSource = "if true; then cat <<A\na\nA\ncat <<B\nb\nB\nfi";
-    const multiple = await service.loadParsedShellDocument(multipleSource);
-    expect(multiple).toEqual({
+    await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
       ok: false,
       reason: "invalid_heredoc",
-      issue: "multiple",
-      span: {
-        start: multipleSource.indexOf("<<B"),
-        end: multipleSource.indexOf("\nfi"),
-      },
+      issue: "same_line",
+      span,
     });
+  });
 
+  it.each([
+    [
+      "cat <<A > f1; # c \\\ncat <<B > f2\nx\nA\ny\nB",
+      "invalid_heredoc",
+      "incomplete",
+      4,
+      12,
+    ],
+    [
+      "cat <<A > f1;\ncat <<B > f2\nx\nA\ny\nB",
+      "unsafe_shell_syntax",
+      "error_node",
+      12,
+      13,
+    ],
+  ])(
+    "retains the rejection across a real line break in %j",
+    async (source, reason, issue, start, end) => {
+      const service = await freshRealByteService();
+      await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+        ok: false,
+        reason,
+        issue,
+        span: { start, end },
+      });
+    },
+  );
+
+  it.each([
+    ["cat <<\nA <<B\nx\nA\ny\nB", { start: 6, end: 7 }],
+    ["cat <<A > f1; cat <<\nB > f2\nx\nA\ny\nB", { start: 20, end: 21 }],
+    ["cat <<A > f1; cat <<B >\nf2\nx\nA\ny\nB", { start: 23, end: 24 }],
+    [">\nf cat <<A <<B\nx\nA\ny\nB", { start: 1, end: 2 }],
+    ["2>out \\\n\nX=1 Y=2 cat <<A <<B\nx\nA\ny\nB", { start: 8, end: 9 }],
+    [
+      "2>out \\\n\nX=1 Y=2 cat <<A > f1; cat <<B > f2\nx\nA\ny\nB",
+      { start: 8, end: 9 },
+    ],
+    ["cat <<A > f1; >\nx cat <<B > f2\nx\nA\ny\nB", { start: 15, end: 16 }],
+    [
+      "cat <<A > f1; X=(a\nb) && cat <<B > f2\nx\nA\ny\nB",
+      { start: 18, end: 19 },
+    ],
+    ["cat <<A <<B && X=(a\nb)\nx\nA\ny\nB", { start: 19, end: 20 }],
+    ["cat <<A | x=(a\nb)\nx\nA\ncat <<B\ny\nB", { start: 14, end: 15 }],
+  ])(
+    "reports a folded header before choosing same_line in %j",
+    async (source, span) => {
+      const service = await freshRealByteService();
+      await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+        ok: false,
+        reason: "unsafe_shell_syntax",
+        issue: "word_boundary",
+        span,
+      });
+    },
+  );
+
+  it("keeps sequential heredocs inside opaque controls unpublished", async () => {
+    const service = await freshRealByteService();
+    const source = "if true; then cat <<A\na\nA\ncat <<B\nb\nB\nfi";
+    const document = await loadRealDocument(service, source);
+    expect(document.redirects).toEqual([]);
+    expect(document.program.children).toEqual([
+      {
+        kind: "opaque",
+        nodeType: "if_statement",
+        reason: "control_body",
+        span: { start: 0, end: source.length },
+      },
+    ]);
+  });
+
+  it("inventories invalid heredocs inside opaque controls", async () => {
+    const service = await freshRealByteService();
     const invalidSource = "if true; then cat <<-A\na\nA\nfi";
     const invalid = await service.loadParsedShellDocument(invalidSource);
     expect(invalid).toEqual({
@@ -4786,7 +4938,7 @@ describe.sequential("shell parser service", () => {
   });
 
   it("matches every independently authored corpus row and its exact-source cache result", async () => {
-    expect(shellParserCorpus).toHaveLength(25);
+    expect(shellParserCorpus).toHaveLength(24);
     const { service, treeSitter, assetRuntime } = await freshShellParser();
     const loadRuntime = vi.fn(installedTreeSitterBytes.loadRuntime);
     const loadLanguage = vi.fn(installedTreeSitterBytes.loadLanguage);

@@ -117,10 +117,7 @@ describe("local shell source failures", () => {
   ] as const)(
     "isolates %s and keeps the Markdown sibling",
     async (_label, affected, language) => {
-      // Sequential-heredoc support will allow a same-document sibling.
-      const nestedSibling = affected.includes("<<");
-      const source =
-        affected + (nestedSibling ? `bash -c "${sibling}"` : sibling);
+      const source = affected + sibling;
       const flow = await analyzeEmbedded("bash", source);
       expect(flow, source).not.toBeNull();
       if (!flow) throw new Error("expected a Bash flow");
@@ -129,29 +126,39 @@ describe("local shell source failures", () => {
       const embeds = tree.segments.filter(
         (segment) => segment.kind === "embed",
       );
+      const siblingStart = source.indexOf("# Sibling");
+      const affectedText =
+        language === "bash" ? 'echo "unterminated' : "print(1)";
+      const affectedStart = source.indexOf(affectedText);
       expect(
-        embeds.map(({ content, presentation }) => [
-          content.language,
+        embeds.map(({ content, presentation, span }) => ({
+          language: content.language,
+          text: content.text,
           presentation,
-        ]),
+          span,
+        })),
       ).toEqual([
-        ...(language === null ? [] : [[language, undefined]]),
-        nestedSibling ? ["bash", undefined] : ["markdown", { kind: "rich" }],
+        ...(language === null
+          ? []
+          : [
+              {
+                language,
+                text: affectedText,
+                presentation: undefined,
+                span: {
+                  start: affectedStart,
+                  end: affectedStart + affectedText.length,
+                },
+              },
+            ]),
+        {
+          language: "markdown",
+          text: "# Sibling",
+          presentation: { kind: "rich" },
+          span: { start: siblingStart, end: siblingStart + "# Sibling".length },
+        },
       ]);
-      const siblingEmbed = embeds.at(-1);
-      assert(siblingEmbed);
-      if (nestedSibling) {
-        expect(
-          siblingEmbed.content.segments.filter(
-            (segment) => segment.kind === "embed",
-          ),
-        ).toMatchObject([
-          {
-            content: { language: "markdown", text: "# Sibling" },
-            presentation: { kind: "rich" },
-          },
-        ]);
-      }
+      expect(reconstructSource(tree)).toBe(source);
       if (language === "bash") expectBashLeaf(tree, 'echo "unterminated');
 
       const pieces = buildSourceRenderPieces(tree);
@@ -322,12 +329,70 @@ describe("sourceTree projection parser", () => {
     expect(reconstructSource(tree)).toBe(source);
   });
 
-  it("rejects multiple heredocs on the same command line", async () => {
+  it.each([
+    [
+      "two writes",
+      "cat > a.md <<'A'\n# a\nA\ncat > b.py <<'B'\nprint(1)\nB",
+      [
+        ["markdown", "# a"],
+        ["python", "print(1)"],
+      ],
+    ],
+    [
+      "an interpreter then a write",
+      "python3 - <<'B'\nprint(1)\nB\ncat > a.md <<'A'\n# a\nA",
+      [
+        ["python", "print(1)"],
+        ["markdown", "# a"],
+      ],
+    ],
+    [
+      "a write then an interpreter",
+      "cat > a.md <<'A'\n# a\nA\npython3 - <<'PY'\nprint(1)\nPY",
+      [
+        ["markdown", "# a"],
+        ["python", "print(1)"],
+      ],
+    ],
+  ] as const)(
+    "renders both heredocs for %s and reconstructs the source",
+    async (_label, source, bodies) => {
+      const tree = await buildLoadedShellSourceTree(source);
+      expect(
+        tree.segments.flatMap((segment) =>
+          segment.kind === "embed"
+            ? [
+                {
+                  presentation: segment.presentation,
+                  language: segment.content.language,
+                  text: segment.content.text,
+                  span: segment.span,
+                },
+              ]
+            : [],
+        ),
+      ).toEqual(
+        bodies.map(([language, text]) => {
+          const start = source.indexOf(text);
+          return {
+            presentation: { kind: "rich" },
+            language,
+            text,
+            span: { start, end: start + text.length },
+          };
+        }),
+      );
+      expect(reconstructSource(tree)).toBe(source);
+    },
+  );
+
+  it("rejects two heredocs on the same command line", async () => {
     const parsed = await loadParsedShellDocument(":<<A <<B\na\nA\nb\nB\n");
-    expect(parsed).toMatchObject({
+    expect(parsed).toEqual({
       ok: false,
-      reason: "unsafe_shell_syntax",
-      issue: "error_node",
+      reason: "invalid_heredoc",
+      issue: "same_line",
+      span: { start: 5, end: 8 },
     });
   });
 
