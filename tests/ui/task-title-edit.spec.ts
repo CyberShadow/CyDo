@@ -127,7 +127,8 @@ test(
     await expect(input).toHaveValue(edited);
 
     await input.fill("Second save while the first receipt is held");
-    const save = page.getByRole("button", { name: "Save", exact: true });
+    const save = page.getByRole("button", { name: /^(Save|Saving…)$/ });
+    await expect(save).toHaveText("Saving…");
     await expect(save).toBeDisabled();
     await input.press("Enter");
     // A later broadcast on the same socket proves the old receipt was delivered.

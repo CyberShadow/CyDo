@@ -1,3 +1,4 @@
+import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
 import { useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
@@ -12,9 +13,10 @@ interface TaskSettingsFormProps {
   overrides: TaskOverrides;
   agent: AgentInfo;
   title: string;
+  createdByTid?: number;
   mode: "draft" | "existing";
   alive: boolean;
-  disabled?: boolean;
+  disabledReason?: string;
   awaitingDraft?: boolean;
   prompts?: TaskPromptsMessage;
   errors: readonly TaskSettingsError[];
@@ -49,14 +51,21 @@ function gateOn(defaults: TaskSettingsDefaults): boolean {
   return defaults.allow_privileged_overrides;
 }
 
+const titlePlaceholder = "Auto-generate";
+
+function fieldTitle(value: string, reason?: string) {
+  return value && reason ? `${value}\n${reason}` : value || reason;
+}
+
 export function TaskSettingsForm({
   defaults,
   overrides,
   agent,
   title,
+  createdByTid,
   mode,
   alive,
-  disabled,
+  disabledReason,
   awaitingDraft,
   prompts,
   errors,
@@ -90,27 +99,40 @@ export function TaskSettingsForm({
       setEditingTemplate(true);
     }
     const frame = requestAnimationFrame(() => {
-      const form = formRef.current!;
-      const alert = form.querySelector('[role="alert"]');
-      const panel = form.closest<HTMLElement>(".task-panel");
-      if (panel && alert) {
-        const bounds = panel.getBoundingClientRect();
-        const error = alert.getBoundingClientRect();
-        if (error.top < bounds.top)
-          panel.scrollTop += error.top - bounds.top - 16;
-        else if (error.bottom > bounds.bottom)
-          panel.scrollTop += error.bottom - bounds.bottom + 16;
-      }
+      formRef
+        .current!.querySelector('[role="alert"]')
+        ?.scrollIntoView({ block: "nearest" });
     });
     return () => {
       cancelAnimationFrame(frame);
     };
   }, [firstError, rejectedPrompt, blockedSendAttempt]);
   const gate = gateOn(defaults);
-  const editingTemplate = gate && templateEditSelected;
   const [choosingCustomModel, setChoosingCustomModel] = useState(false);
-  const effortList = useId();
+  const id = useId();
+  const effortList = `${id}-efforts`;
   const locked = (mode === "existing" && alive) || overridesLocked;
+  const canEditTemplate = gate && !locked && !disabledReason;
+  const editingTemplate = canEditTemplate && templateEditSelected;
+  const lockedReason = locked
+    ? mode === "existing" && alive
+      ? "End the task to change settings"
+      : "Overrides are locked while the draft change is pending"
+    : undefined;
+  const lockReasonId =
+    lockedReason && !disabledReason ? `${id}-settings-lock` : undefined;
+  const fieldsetReasonId = disabledReason ? `${id}-disabled-reason` : undefined;
+  const describedBy = (...ids: (string | undefined)[]) =>
+    [lockReasonId ?? fieldsetReasonId, ...ids].filter(Boolean).join(" ") ||
+    undefined;
+  const blockedReadOnly =
+    !gate && defaults.read_only && overrides.read_only === false;
+  const blockedNativeSubagents =
+    !defaults.native_subagents_permitted &&
+    overrides.allow_native_subagents === true;
+  const storedIsolation = isolationFields.some((key) => overrides[key] != null);
+  const blockedIsolation = !gate && storedIsolation;
+  const defaultModelText = `Default (${defaults.model_class} → ${defaults.model})`;
   const baselineVerdictRank = verdicts.indexOf(
     defaults.unsandboxed_command_execution,
   );
@@ -118,8 +140,23 @@ export function TaskSettingsForm({
     ? verdicts
     : verdicts.slice(0, baselineVerdictRank + 1);
   const savedVerdict = overrides.unsandboxed_command_execution;
+  const defaultVerdictText = `Default (${defaults.unsandboxed_command_execution})`;
+  const effortPlaceholder = defaults.effort
+    ? `Default: ${defaults.effort}`
+    : "Agent default";
   const blockedVerdict =
     savedVerdict != null && !allowedVerdicts.includes(savedVerdict);
+  const blockedFirstTemplate = !gate && overrides.prompt_template != null;
+  const blockedSystemTemplate =
+    !gate && overrides.system_prompt_template != null;
+  const gateReasonId =
+    blockedReadOnly ||
+    blockedVerdict ||
+    blockedIsolation ||
+    blockedFirstTemplate ||
+    blockedSystemTemplate
+      ? `${id}-privileged-refusals`
+      : undefined;
   const models = agent.models ?? [];
   const modelClass = overrides.model_class;
   const isCustom =
@@ -133,26 +170,43 @@ export function TaskSettingsForm({
       : (prompts?.system_prompt_template ?? defaults.system_prompt_template);
   const preview =
     prompt === "first" ? prompts?.first_message : prompts?.system_prompt;
-  const renderPreview = () => {
-    if (awaitingDraft) return null;
-    if (preview === undefined) return <p>Waiting for prompt preview</p>;
+  const promptPreview = () => {
+    if (awaitingDraft || preview === undefined)
+      return (
+        <p class="task-settings-prompt-body">
+          {awaitingDraft
+            ? "Type a task description to preview the prompt"
+            : "Waiting for prompt preview"}
+        </p>
+      );
 
     switch (preview.outcome) {
       case "rendered":
-        return <pre>{preview.text}</pre>;
+        return <pre class="task-settings-prompt-body">{preview.text}</pre>;
       case "none":
-        return <p>This task type has no system prompt.</p>;
+        return (
+          <p class="task-settings-prompt-body">
+            This task type has no system prompt.
+          </p>
+        );
       case "refused":
-        return <p>This template cannot be previewed.</p>;
+        return (
+          <p class="task-settings-prompt-body">
+            This template cannot be previewed.
+          </p>
+        );
       case "diagnostic":
-        return <p role="alert">{preview.message}</p>;
+        return (
+          <p class="task-settings-prompt-body" role="alert">
+            {preview.message}
+          </p>
+        );
       default: {
         const unhandled: never = preview;
         return unhandled;
       }
     }
   };
-
   const reset = (key: keyof TaskOverrides) => {
     if (key === "model_class") setChoosingCustomModel(false);
     onOverridesChange(
@@ -168,29 +222,46 @@ export function TaskSettingsForm({
     onOverridesChange({ ...overrides, [key]: value });
   };
   const marker = (
-    key: keyof TaskOverrides,
     label: string,
-    fallback: string,
-    unavailable = false,
+    onReset: () => void,
+    reason?: string,
+    refused = false,
+  ) => (
+    <span class="task-settings-modified">
+      {refused ? "Refused" : "Modified"}
+      <button
+        type="button"
+        class="msg-action-btn"
+        aria-label={`Reset ${label}`}
+        title={reason ?? disabledReason ?? `Reset ${label}`}
+        aria-describedby={reason || disabledReason ? describedBy() : undefined}
+        disabled={reason !== undefined}
+        onClick={onReset}
+      >
+        ↺
+      </button>
+    </span>
+  );
+  const overrideMarker = (
+    key: keyof TaskOverrides,
+    refused = false,
+    label = fieldLabels[key],
   ) =>
-    overrides[key] == null ? (
-      <small>Default ({fallback})</small>
-    ) : (
-      <span>
-        <small>modified</small>{" "}
-        <button
-          type="button"
-          class="btn"
-          aria-label={`Reset ${label}`}
-          disabled={unavailable}
-          onClick={() => {
-            reset(key);
-          }}
-        >
-          ↺
-        </button>
-      </span>
+    overrides[key] != null &&
+    marker(
+      label,
+      () => {
+        reset(key);
+      },
+      lockedReason,
+      refused,
     );
+  const fieldLabel = (key: keyof TaskOverrides, refused = false) => (
+    <div class="task-settings-label">
+      <label for={`${id}-${key}`}>{fieldLabels[key]}</label>
+      {overrideMarker(key, refused)}
+    </div>
+  );
   const showErrors = (field?: keyof TaskOverrides | "title") =>
     errors
       .filter((item) => item.field === field)
@@ -200,27 +271,50 @@ export function TaskSettingsForm({
         </p>
       ));
   const checkbox = (
-    key:
-      | "read_only"
-      | "allow_native_subagents"
-      | (typeof isolationFields)[number],
-    unavailable: boolean,
-    resetLocked = locked,
+    key: "read_only" | "allow_native_subagents",
+    reason?: string,
+    refused: boolean = false,
   ) => (
-    <div class="task-settings-field" key={key}>
-      <label class="search-option">
-        <input
-          class="checkbox"
-          type="checkbox"
-          checked={overrides[key] ?? defaults[key]}
-          disabled={unavailable}
-          onChange={(event) => {
-            change(key, event.currentTarget.checked);
-          }}
-        />
-        {fieldLabels[key]}
-      </label>
-      {marker(key, fieldLabels[key], defaults[key] ? "on" : "off", resetLocked)}
+    <div
+      class={`task-panel-row task-settings-field${refused ? "" : " task-settings-check"}`}
+      key={key}
+    >
+      {fieldLabel(key, refused)}
+      {refused ? (
+        <>
+          <output
+            id={`${id}-${key}`}
+            aria-describedby={key === "read_only" ? gateReasonId : undefined}
+          >
+            Stored value “{String(overrides[key])}”
+          </output>
+          {key === "allow_native_subagents" && (
+            <p class="task-settings-note">
+              This task type can create tasks.
+              {!gateReasonId && " Reset it to launch."}
+            </p>
+          )}
+        </>
+      ) : (
+        <>
+          <input
+            id={`${id}-${key}`}
+            aria-describedby={reason ? `${id}-${key}-reason` : describedBy()}
+            class="checkbox"
+            type="checkbox"
+            checked={overrides[key] ?? defaults[key]}
+            disabled={locked || reason !== undefined}
+            onChange={(event) => {
+              change(key, event.currentTarget.checked);
+            }}
+          />
+          {reason && (
+            <span id={`${id}-${key}-reason`} class="task-settings-note">
+              {reason}
+            </span>
+          )}
+        </>
+      )}
       {showErrors(key)}
     </div>
   );
@@ -229,79 +323,104 @@ export function TaskSettingsForm({
     <fieldset
       ref={formRef}
       class="task-settings-form"
-      disabled={disabled}
+      disabled={disabledReason !== undefined}
+      aria-describedby={fieldsetReasonId}
       aria-label="Task settings"
     >
+      {disabledReason && (
+        <p
+          id={`${id}-disabled-reason`}
+          class="task-settings-note task-settings-form-reason"
+        >
+          {disabledReason}
+        </p>
+      )}
+      {gateReasonId && (
+        <p
+          id={gateReasonId}
+          class="task-settings-note task-settings-form-reason"
+        >
+          Privileged overrides are disabled. Reset the settings marked Refused
+          to launch.
+        </p>
+      )}
+      {lockReasonId && (
+        <p
+          id={lockReasonId}
+          class="task-settings-note task-settings-form-reason"
+        >
+          {lockedReason}
+        </p>
+      )}
       {defaults.error && <p role="alert">{defaults.error}</p>}
       {showErrors()}
-      <div class="task-settings-fields">
-        <div class="task-settings-field">
-          <label>
-            Title{" "}
-            <input
-              class="text-input"
-              value={title}
-              placeholder="Auto-generate"
-              onInput={(event) => {
-                onTitleChange(event.currentTarget.value);
-              }}
-            />
-          </label>
-          {hasDraftTitle(title) ? (
-            <span>
-              <small>modified</small>{" "}
-              <button
-                type="button"
-                class="btn"
-                aria-label="Reset Title"
-                onClick={() => {
-                  onTitleChange("");
-                }}
-              >
-                ↺
-              </button>
-            </span>
-          ) : (
-            <small>Default (auto-generate)</small>
-          )}
+      <section class="task-panel-section">
+        <h3>General</h3>
+        <div class="task-panel-row task-settings-field">
+          <div class="task-settings-label">
+            <label for={`${id}-title`}>Title</label>
+            {hasDraftTitle(title) &&
+              marker("Title", () => {
+                onTitleChange("");
+              })}
+          </div>
+          <input
+            id={`${id}-title`}
+            aria-describedby={fieldsetReasonId}
+            class="text-input"
+            value={title}
+            placeholder={titlePlaceholder}
+            title={title || titlePlaceholder}
+            onInput={(event) => {
+              onTitleChange(event.currentTarget.value);
+            }}
+          />
           {showErrors("title")}
         </div>
-        <div class="task-settings-field">
-          <label>
-            Model{" "}
-            <select
-              class="text-input"
-              disabled={locked}
-              value={
-                customModel
-                  ? "custom"
-                  : modelClass == null
-                    ? "default"
-                    : `model:${modelClass}`
-              }
-              onChange={(event) => {
-                const value = event.currentTarget.value;
-                setChoosingCustomModel(value === "custom");
-                if (value === "default") reset("model_class");
-                else if (value !== "custom")
-                  change("model_class", value.slice(6));
-              }}
-            >
-              <option value="default">
-                Default ({defaults.model_class} → {defaults.model})
+        {createdByTid !== undefined && <TaskOrigin creatorTid={createdByTid} />}
+      </section>
+      <section class="task-panel-section">
+        <h3>Model &amp; effort</h3>
+        <div class="task-panel-row task-settings-field">
+          {fieldLabel("model_class")}
+          <select
+            id={`${id}-model_class`}
+            title={fieldTitle(
+              modelClass ?? (customModel ? "Custom" : defaultModelText),
+              lockedReason,
+            )}
+            class="text-input"
+            aria-describedby={describedBy()}
+            disabled={locked}
+            value={
+              customModel
+                ? "custom"
+                : modelClass == null
+                  ? "default"
+                  : `model:${modelClass}`
+            }
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              setChoosingCustomModel(value === "custom");
+              if (value === "default") reset("model_class");
+              else if (value !== "custom")
+                change("model_class", value.slice(6));
+            }}
+          >
+            <option value="default">{defaultModelText}</option>
+            {models.map(({ name }) => (
+              <option key={name} value={`model:${name}`}>
+                {name}
               </option>
-              {models.map(({ name }) => (
-                <option key={name} value={`model:${name}`}>
-                  {name}
-                </option>
-              ))}
-              <option value="custom">Custom</option>
-            </select>
-          </label>
+            ))}
+            <option value="custom">Custom</option>
+          </select>
           {customModel && (
             <input
               aria-label="Custom model"
+              title={fieldTitle(modelClass ?? "", lockedReason)}
               class="text-input"
+              aria-describedby={describedBy()}
               disabled={locked}
               value={modelClass ?? ""}
               onInput={(event) => {
@@ -309,48 +428,78 @@ export function TaskSettingsForm({
               }}
             />
           )}
-          {marker("model_class", "Model", defaults.model_class, locked)}
           {showErrors("model_class")}
         </div>
         {(agent.supports_effort || overrides.effort !== undefined) && (
-          <div class="task-settings-field">
-            <label>
-              Effort{" "}
-              <input
-                class="text-input"
-                list={effortList}
-                disabled={locked || !agent.supports_effort}
-                value={overrides.effort ?? defaults.effort}
-                onInput={(event) => {
-                  change("effort", event.currentTarget.value);
-                }}
-              />
-            </label>
+          <div class="task-panel-row task-settings-field">
+            {fieldLabel("effort")}
+            <input
+              id={`${id}-effort`}
+              title={fieldTitle(
+                overrides.effort || effortPlaceholder,
+                agent.supports_effort
+                  ? lockedReason
+                  : "This agent does not support effort",
+              )}
+              placeholder={effortPlaceholder}
+              class="text-input"
+              list={effortList}
+              aria-describedby={
+                agent.supports_effort ? describedBy() : undefined
+              }
+              disabled={locked || !agent.supports_effort}
+              value={overrides.effort ?? ""}
+              onInput={(event) => {
+                change("effort", event.currentTarget.value);
+              }}
+            />
             <datalist id={effortList}>
               {efforts.map((effort) => (
                 <option key={effort} value={effort} />
               ))}
             </datalist>
-            {marker(
-              "effort",
-              "Effort",
-              defaults.effort || "agent default",
-              locked,
-            )}
             {showErrors("effort")}
           </div>
         )}
-        {checkbox("read_only", locked || (!gate && defaults.read_only))}
+      </section>
+      <section class="task-panel-section">
+        <h3>Permissions</h3>
+        {checkbox(
+          "read_only",
+          !gate && defaults.read_only
+            ? "Required by this task type"
+            : undefined,
+          blockedReadOnly,
+        )}
         {checkbox(
           "allow_native_subagents",
-          locked || !defaults.native_subagents_permitted,
+          !defaults.native_subagents_permitted
+            ? "Disabled by the current configuration"
+            : undefined,
+          blockedNativeSubagents,
         )}
-        <div class="task-settings-field">
-          <label>
-            Unsandboxed commands{" "}
+        <div class="task-panel-row task-settings-field">
+          {fieldLabel("unsandboxed_command_execution", blockedVerdict)}
+          {blockedVerdict ? (
+            <>
+              <output
+                id={`${id}-unsandboxed_command_execution`}
+                aria-describedby={gateReasonId}
+              >
+                {defaultVerdictText}
+              </output>
+              <p class="task-settings-note">Stored value “{savedVerdict}”</p>
+            </>
+          ) : (
             <select
+              id={`${id}-unsandboxed_command_execution`}
+              title={fieldTitle(
+                savedVerdict ?? defaultVerdictText,
+                lockedReason,
+              )}
               class="text-input"
-              disabled={locked || blockedVerdict}
+              aria-describedby={describedBy()}
+              disabled={locked}
               value={savedVerdict ?? "default"}
               onChange={(event) => {
                 const value = event.currentTarget.value;
@@ -358,109 +507,170 @@ export function TaskSettingsForm({
                 else change("unsandboxed_command_execution", value);
               }}
             >
-              <option value="default">
-                Default ({defaults.unsandboxed_command_execution})
-              </option>
+              <option value="default">{defaultVerdictText}</option>
               {allowedVerdicts.map((verdict) => (
                 <option key={verdict} value={verdict}>
                   {verdict}
                 </option>
               ))}
-              {blockedVerdict && (
-                <option value={savedVerdict} disabled>
-                  {savedVerdict}
-                </option>
-              )}
             </select>
-          </label>
-          {marker(
-            "unsandboxed_command_execution",
-            "Unsandboxed commands",
-            defaults.unsandboxed_command_execution,
-            locked,
           )}
           {showErrors("unsandboxed_command_execution")}
         </div>
-      </div>
-      {mode === "existing" && alive && (
-        <small>End the task to change settings</small>
-      )}
-      {(gate || isolationFields.some((key) => overrides[key] != null)) && (
-        <div class="task-settings-isolation">
-          {isolationFields
-            .filter((key) => gate || overrides[key] != null)
-            .map((key) => checkbox(key, !gate || locked, locked))}
-          {gate &&
-            isolationFields.every(
-              (key) => !(overrides[key] ?? defaults[key]),
-            ) && <p>Sandbox disabled</p>}
-        </div>
-      )}
-      <div class="task-settings-prompt">
-        <div class="task-settings-actions">
-          {mode === "draft" && (
-            <button
-              type="button"
-              class="btn"
-              aria-pressed={prompt === "first"}
-              onClick={() => {
-                setPrompt("first");
-              }}
-            >
-              First message
-            </button>
-          )}
-          <button
-            type="button"
-            class="btn"
-            aria-pressed={prompt === "system"}
-            onClick={() => {
-              setPrompt("system");
-            }}
+      </section>
+      {(gate || storedIsolation) && (
+        <section class="task-panel-section">
+          <h3>Sandbox isolation</h3>
+          <div
+            class="task-panel-row task-settings-field task-settings-isolation-row"
+            role="group"
+            aria-labelledby={`${id}-isolation-label`}
+            aria-describedby={
+              blockedIsolation
+                ? `${gateReasonId} ${id}-isolation-status`
+                : `${id}-isolation-status`
+            }
           >
-            System prompt
-          </button>
-          <button
-            type="button"
-            class="btn"
-            aria-pressed={!editingTemplate}
-            onClick={() => {
-              setEditingTemplate(false);
-            }}
-          >
-            Preview
-          </button>
-          {gate && (
-            <button
-              type="button"
-              class="btn"
-              aria-pressed={editingTemplate}
-              disabled={locked}
-              onClick={() => {
-                setEditingTemplate(true);
-              }}
+            <span id={`${id}-isolation-label`}>Isolate</span>
+            <div class="task-settings-isolation-controls">
+              <div class="task-settings-choices">
+                {isolationFields
+                  .filter((key) => gate || overrides[key] != null)
+                  .map((key) => (
+                    <span class="task-settings-choice" key={key}>
+                      <label>
+                        <input
+                          id={`${id}-${key}`}
+                          class="checkbox"
+                          type="checkbox"
+                          checked={overrides[key] ?? defaults[key]}
+                          aria-describedby={
+                            blockedIsolation ? gateReasonId : describedBy()
+                          }
+                          disabled={locked || !gate}
+                          onChange={(event) => {
+                            change(key, event.currentTarget.checked);
+                          }}
+                        />
+                        <span>{fieldLabels[key]}</span>
+                      </label>
+                      {overrideMarker(key, blockedIsolation)}
+                    </span>
+                  ))}
+              </div>
+              <p id={`${id}-isolation-status`} class="task-settings-note">
+                {blockedIsolation
+                  ? "Stored choices inactive."
+                  : (overrides.isolate_filesystem ??
+                        defaults.isolate_filesystem) ||
+                      (overrides.isolate_processes ??
+                        defaults.isolate_processes)
+                    ? "Filesystem and/or process isolation uses Bubblewrap."
+                    : (overrides.isolate_environment ??
+                        defaults.isolate_environment)
+                      ? "Environment only (no sandbox)."
+                      : "No sandbox."}
+              </p>
+              {isolationFields.flatMap(showErrors)}
+            </div>
+          </div>
+        </section>
+      )}
+      <section class="task-panel-section task-settings-prompt">
+        <h3>Prompt</h3>
+        <div class="task-panel-row">
+          <div class="task-settings-label">
+            <span>Template</span>
+            {overrides[template] == null ? (
+              <span class="task-settings-note">Default</span>
+            ) : (
+              overrideMarker(
+                template,
+                prompt === "first"
+                  ? blockedFirstTemplate
+                  : blockedSystemTemplate,
+                "template",
+              )
+            )}
+          </div>
+          {mode === "draft" ? (
+            <div
+              class="task-settings-actions"
+              role="group"
+              aria-label="Prompt kind"
             >
-              Edit template
-            </button>
+              <button
+                type="button"
+                class="btn"
+                aria-describedby={fieldsetReasonId}
+                aria-pressed={prompt === "first"}
+                onClick={() => {
+                  setPrompt("first");
+                }}
+              >
+                First message
+              </button>
+              <button
+                type="button"
+                class="btn"
+                aria-describedby={fieldsetReasonId}
+                aria-pressed={prompt === "system"}
+                onClick={() => {
+                  setPrompt("system");
+                }}
+              >
+                System prompt
+              </button>
+            </div>
+          ) : (
+            <span>System prompt</span>
           )}
-          {marker(template, "template", "inherited template", locked)}
         </div>
-        {awaitingDraft && <p>Type a task description to preview the prompt</p>}
+        {canEditTemplate && (
+          <div class="task-panel-row">
+            <span>View</span>
+            <div
+              class="task-settings-actions"
+              role="group"
+              aria-label="Prompt view"
+            >
+              <button
+                type="button"
+                class="btn"
+                aria-pressed={!editingTemplate}
+                onClick={() => {
+                  setEditingTemplate(false);
+                }}
+              >
+                Preview
+              </button>
+              <button
+                type="button"
+                class="btn"
+                aria-pressed={editingTemplate}
+                onClick={() => {
+                  setEditingTemplate(true);
+                }}
+              >
+                Edit template
+              </button>
+            </div>
+          </div>
+        )}
         {editingTemplate ? (
           <textarea
-            class="text-input"
+            class="text-input task-settings-prompt-body"
             aria-label="Prompt template"
             value={overrides[template] ?? templateSource ?? ""}
-            disabled={locked}
             onInput={(event) => {
               change(template, event.currentTarget.value);
             }}
           />
         ) : (
-          renderPreview()
+          promptPreview()
         )}
         {showErrors(template)}
-      </div>
+      </section>
     </fieldset>
   );
 }

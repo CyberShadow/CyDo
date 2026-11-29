@@ -18,14 +18,14 @@ function renderOrigin(tasks: Map<string, TaskState> = new Map()) {
   return root;
 }
 
-it("renders an inline Created by label followed by the creator row", () => {
+it("renders an inline Created by label followed by the creator chip", () => {
   const creator = {
     ...makeTaskState(7, true, false, "Parent task"),
     isProcessing: true,
   };
   const root = renderOrigin(new Map([["7", creator]]));
   const chip = root.querySelector<HTMLAnchorElement>(
-    'a.task-link-row[data-testid="banner-created-by"]',
+    'a.task-link-chip[data-testid="banner-created-by"]',
   );
 
   expect(chip?.previousElementSibling?.textContent).toBe("Created by");

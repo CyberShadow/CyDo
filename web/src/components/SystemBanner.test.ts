@@ -98,6 +98,25 @@ describe("task bar", () => {
     },
   );
 
+  it.each([
+    ["codex", "Codex", "codex"],
+    ["claude", "Claude Code", "claude (Claude Code)"],
+  ])(
+    "shows the Agent row for %s",
+    async (agentName, agentDisplayName, expected) => {
+      const root = roots.create();
+      roots.render(bar({ tid: 42, agentName, agentDisplayName }), root);
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!
+          .click();
+      });
+      expect(root.querySelector(".task-panel-info dd")?.textContent).toBe(
+        expected,
+      );
+    },
+  );
+
   it.each(["claude", "codex", "copilot"] as const)(
     "marks the agent chip with the %s driver",
     (agentDriver) => {
@@ -317,6 +336,20 @@ describe("task bar", () => {
     expect(root.querySelector(".task-panel-title")?.textContent).toContain(
       "Revised title",
     );
+  });
+
+  it("labels the disabled title submit button while a save is pending", async () => {
+    const root = roots.create();
+    const props = { tid: 42, title: "Review task", onSetTitle: vi.fn() };
+    roots.render(bar(props), root);
+    await openTitleEditor(root);
+    roots.render(bar({ ...props, titleSavePending: true }), root);
+
+    const submit = root.querySelector<HTMLButtonElement>(
+      '.task-panel-title button[type="submit"]',
+    )!;
+    expect(submit.textContent).toBe("Saving…");
+    expect(submit.disabled).toBe(true);
   });
 
   it("guards duplicate title submissions until the receipt settles", async () => {

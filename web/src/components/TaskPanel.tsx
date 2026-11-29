@@ -1,6 +1,7 @@
 import { useOverlay } from "../overlay";
 import { TaskOrigin } from "./TaskOrigin";
 import type { ComponentChildren, Ref } from "preact";
+import { useId } from "preact/hooks";
 import editIcon from "../icons/edit.svg?raw";
 import type { SessionInfo } from "../types";
 import { useCopyFeedback } from "./CopyButton";
@@ -67,6 +68,7 @@ export function TaskPanel({
   onClose,
 }: Props) {
   const overlayRef = useOverlay();
+  const titleInputId = useId();
   return (
     <section ref={panelRef} class="task-panel" aria-label="Task details">
       <header ref={overlayRef}>
@@ -81,191 +83,210 @@ export function TaskPanel({
           ×
         </button>
       </header>
-      {onSetTitle &&
-        (titleDraft === null ? (
-          <div class="task-panel-title">
-            <span class="detail-label">Title</span>
-            <span>{title}</span>
-            <button
-              type="button"
-              class="msg-action-btn"
-              onClick={() => {
-                onTitleDraftChange(title);
-              }}
-              aria-label="Edit title"
-              title="Edit title"
-            >
-              <span
-                class="action-icon"
-                dangerouslySetInnerHTML={{ __html: editIcon }}
-              />
-            </button>
-          </div>
-        ) : (
-          <form
-            class="task-panel-title"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!titleSavePending) onSetTitle(titleDraft);
-            }}
-          >
-            <label>
-              <span class="detail-label">Title</span>
-              <input
-                ref={titleInputRef}
-                class="text-input"
-                type="text"
-                value={titleDraft}
-                onInput={(event) => {
-                  onTitleDraftChange(event.currentTarget.value);
+      {(onSetTitle || createdByTid !== undefined) && (
+        <section class="task-panel-section">
+          <h3>General</h3>
+          {onSetTitle &&
+            (titleDraft === null ? (
+              <div class="task-panel-row task-panel-title">
+                <span>Title</span>
+                <div class="task-panel-title-control">
+                  <span>{title}</span>
+                  <button
+                    type="button"
+                    class="msg-action-btn"
+                    onClick={() => {
+                      onTitleDraftChange(title);
+                    }}
+                    aria-label="Edit title"
+                    title="Edit title"
+                  >
+                    <span
+                      class="action-icon"
+                      dangerouslySetInnerHTML={{ __html: editIcon }}
+                    />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                class="task-panel-row task-panel-title"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!titleSavePending) onSetTitle(titleDraft);
                 }}
-              />
-            </label>
-            <button type="submit" class="btn" disabled={titleSavePending}>
-              Save
-            </button>
-            <button
-              type="button"
-              class="btn"
-              onClick={() => {
-                onTitleDraftChange(null);
-              }}
-            >
-              Cancel
-            </button>
-          </form>
-        ))}
+              >
+                <label for={titleInputId}>Title</label>
+                <div class="task-panel-title-control">
+                  <input
+                    id={titleInputId}
+                    ref={titleInputRef}
+                    class="text-input"
+                    type="text"
+                    value={titleDraft}
+                    title={titleDraft || undefined}
+                    onInput={(event) => {
+                      onTitleDraftChange(event.currentTarget.value);
+                    }}
+                  />
+                  <button type="submit" class="btn" disabled={titleSavePending}>
+                    {titleSavePending ? "Saving…" : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={() => {
+                      onTitleDraftChange(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ))}
+          {createdByTid !== undefined && (
+            <TaskOrigin creatorTid={createdByTid} />
+          )}
+        </section>
+      )}
       {settings}
-      <dl class="task-panel-info">
-        {agentName && (
-          <div>
-            <dt>Agent</dt>
-            <dd>
-              {agentName}
-              {agentDisplayName && ` (${agentDisplayName})`}
-            </dd>
-          </div>
-        )}
-        {taskType && (
-          <div>
-            <dt>Type</dt>
-            <dd>{taskType}</dd>
-          </div>
-        )}
-        {entryPoint && (
-          <div>
-            <dt>Entry point</dt>
-            <dd>{entryPoint}</dd>
-          </div>
-        )}
-        {sessionInfo?.model && (
-          <div>
-            <dt>Model</dt>
-            <dd>{sessionInfo.model}</dd>
-          </div>
-        )}
-        {sessionInfo?.permission_mode && (
-          <div>
-            <dt>Permissions</dt>
-            <dd>{sessionInfo.permission_mode}</dd>
-          </div>
-        )}
-        {cost !== undefined && (
-          <div>
-            <dt>Cost</dt>
-            <dd>${cost.toFixed(4)}</dd>
-          </div>
-        )}
-        {createdAt !== undefined && (
-          <div>
-            <dt>Created</dt>
-            <dd>{new Date(createdAt).toLocaleString()}</dd>
-          </div>
-        )}
-        {lastActive !== undefined && (
-          <div>
-            <dt>Last active</dt>
-            <dd>{new Date(lastActive).toLocaleString()}</dd>
-          </div>
-        )}
-      </dl>
-      {createdByTid !== undefined && <TaskOrigin creatorTid={createdByTid} />}
-      <div class="task-panel-mobile-action">{mobileAction}</div>
-      {sessionInfo && (
-        <details>
-          <summary>Session</summary>
-          <div class="task-panel-details">
-            {sessionInfo.agent && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">Agent:</span> {sessionInfo.agent}
+      <section class="task-panel-section">
+        <h3>Info</h3>
+        <dl class="task-panel-info">
+          {agentName && (
+            <div class="task-panel-row">
+              <dt>Agent</dt>
+              <dd>
+                {agentName}
+                {agentDisplayName &&
+                  agentDisplayName.toLowerCase() !== agentName.toLowerCase() &&
+                  ` (${agentDisplayName})`}
+              </dd>
+            </div>
+          )}
+          {taskType && (
+            <div class="task-panel-row">
+              <dt>Type</dt>
+              <dd>{taskType}</dd>
+            </div>
+          )}
+          {entryPoint && (
+            <div class="task-panel-row">
+              <dt>Entry point</dt>
+              <dd>{entryPoint}</dd>
+            </div>
+          )}
+          {cost !== undefined && (
+            <div class="task-panel-row">
+              <dt>Cost</dt>
+              <dd>${cost.toFixed(4)}</dd>
+            </div>
+          )}
+          {createdAt !== undefined && (
+            <div class="task-panel-row">
+              <dt>Created</dt>
+              <dd>{new Date(createdAt).toLocaleString()}</dd>
+            </div>
+          )}
+          {lastActive !== undefined && (
+            <div class="task-panel-row">
+              <dt>Last active</dt>
+              <dd>{new Date(lastActive).toLocaleString()}</dd>
+            </div>
+          )}
+        </dl>
+        {sessionInfo && (
+          <details>
+            <summary>Session</summary>
+            <dl class="task-panel-info task-panel-details">
+              <div class="task-panel-row">
+                <dt>Session ID</dt>
+                <dd>{sessionInfo.sessionId}</dd>
               </div>
-            )}
-            <div class="task-panel-detail-row">
-              <span class="detail-label">Session:</span> {sessionInfo.sessionId}
-            </div>
-            <div class="task-panel-detail-row">
-              <span class="detail-label">Version:</span> {sessionInfo.version}
-            </div>
-            <div class="task-panel-detail-row">
-              <span class="detail-label">Directory:</span> {sessionInfo.cwd}
-            </div>
-            <div class="task-panel-detail-row">
-              <span class="detail-label">Permissions:</span>{" "}
-              {sessionInfo.permission_mode}
-            </div>
-            {sessionInfo.api_key_source && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">API Key:</span>{" "}
-                {sessionInfo.api_key_source}
-              </div>
-            )}
-            {sessionInfo.fast_mode_state &&
-              sessionInfo.fast_mode_state !== "off" && (
-                <div class="task-panel-detail-row">
-                  <span class="detail-label">Fast mode:</span>{" "}
-                  {sessionInfo.fast_mode_state}
+              {sessionInfo.version && (
+                <div class="task-panel-row">
+                  <dt>Version</dt>
+                  <dd>{sessionInfo.version}</dd>
                 </div>
               )}
-            {sessionInfo.tools.length > 0 && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">
-                  Tools ({sessionInfo.tools.length}):
-                </span>
-                <span class="detail-tools">{sessionInfo.tools.join(", ")}</span>
+              <div class="task-panel-row">
+                <dt>Directory</dt>
+                <dd>{sessionInfo.cwd}</dd>
               </div>
-            )}
-            {sessionInfo.skills && sessionInfo.skills.length > 0 && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">Skills:</span>{" "}
-                {sessionInfo.skills.join(", ")}
+              {sessionInfo.model && (
+                <div class="task-panel-row">
+                  <dt>Model</dt>
+                  <dd>{sessionInfo.model}</dd>
+                </div>
+              )}
+              <div class="task-panel-row">
+                <dt>Permissions</dt>
+                <dd>{sessionInfo.permission_mode}</dd>
               </div>
-            )}
-            {sessionInfo.mcp_servers && sessionInfo.mcp_servers.length > 0 && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">MCP:</span>{" "}
-                <pre class="detail-json">
-                  {JSON.stringify(sessionInfo.mcp_servers, null, 2)}
-                </pre>
-              </div>
-            )}
-            {sessionInfo.agents && sessionInfo.agents.length > 0 && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">Agents:</span>{" "}
-                <pre class="detail-json">
-                  {JSON.stringify(sessionInfo.agents, null, 2)}
-                </pre>
-              </div>
-            )}
-            {sessionInfo.plugins && sessionInfo.plugins.length > 0 && (
-              <div class="task-panel-detail-row">
-                <span class="detail-label">Plugins:</span>{" "}
-                <pre class="detail-json">
-                  {JSON.stringify(sessionInfo.plugins, null, 2)}
-                </pre>
-              </div>
-            )}
-          </div>
-        </details>
+              {sessionInfo.api_key_source && (
+                <div class="task-panel-row">
+                  <dt>API Key</dt>
+                  <dd>{sessionInfo.api_key_source}</dd>
+                </div>
+              )}
+              {sessionInfo.fast_mode_state &&
+                sessionInfo.fast_mode_state !== "off" && (
+                  <div class="task-panel-row">
+                    <dt>Fast mode</dt>
+                    <dd>{sessionInfo.fast_mode_state}</dd>
+                  </div>
+                )}
+              {sessionInfo.tools.length > 0 && (
+                <div class="task-panel-row">
+                  <dt>Tools ({sessionInfo.tools.length})</dt>
+                  <dd>{sessionInfo.tools.join(", ")}</dd>
+                </div>
+              )}
+              {sessionInfo.skills && sessionInfo.skills.length > 0 && (
+                <div class="task-panel-row">
+                  <dt>Skills</dt>
+                  <dd>{sessionInfo.skills.join(", ")}</dd>
+                </div>
+              )}
+              {sessionInfo.mcp_servers &&
+                sessionInfo.mcp_servers.length > 0 && (
+                  <div class="task-panel-row">
+                    <dt>MCP</dt>
+                    <dd>
+                      <pre class="detail-json">
+                        {JSON.stringify(sessionInfo.mcp_servers, null, 2)}
+                      </pre>
+                    </dd>
+                  </div>
+                )}
+              {sessionInfo.agents && sessionInfo.agents.length > 0 && (
+                <div class="task-panel-row">
+                  <dt>Agents</dt>
+                  <dd>
+                    <pre class="detail-json">
+                      {JSON.stringify(sessionInfo.agents, null, 2)}
+                    </pre>
+                  </dd>
+                </div>
+              )}
+              {sessionInfo.plugins && sessionInfo.plugins.length > 0 && (
+                <div class="task-panel-row">
+                  <dt>Plugins</dt>
+                  <dd>
+                    <pre class="detail-json">
+                      {JSON.stringify(sessionInfo.plugins, null, 2)}
+                    </pre>
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </details>
+        )}
+      </section>
+      {mobileAction && (
+        <div class="task-panel-section task-panel-mobile-action">
+          {mobileAction}
+        </div>
       )}
     </section>
   );

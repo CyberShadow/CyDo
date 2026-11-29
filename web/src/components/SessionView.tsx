@@ -867,7 +867,9 @@ export function DraftSessionView({
       <SystemBanner
         tid={draftView.remoteTid ?? undefined}
         title={hasDraftTitle(title) ? title : "New task"}
-        createdByTid={createdByTid}
+        createdByTid={
+          settings && settingsDefaults && agent ? undefined : createdByTid
+        }
         modified={
           hasDraftTitle(title) ||
           Object.keys(settings?.serverSettings.overrides ?? {}).length > 0
@@ -883,12 +885,19 @@ export function DraftSessionView({
                 defaults={settingsDefaults}
                 agent={agent}
                 title={settings.title}
+                createdByTid={createdByTid}
                 overrides={settings.overrides}
                 awaitingDraft={settings.remoteTid === null}
                 prompts={settings.prompts}
                 errors={settings.errors}
                 blockedSendAttempt={blockedSendAttempt}
-                disabled={configurationDisabled}
+                disabledReason={
+                  disabled
+                    ? "Task settings are unavailable while the draft is locked"
+                    : !draftView.metadataReady
+                      ? "Waiting for task settings to load"
+                      : undefined
+                }
                 overridesLocked={settings.settingsLocked}
                 onTitleChange={settings.onTitleChange}
                 onOverridesChange={settings.onOverridesChange}

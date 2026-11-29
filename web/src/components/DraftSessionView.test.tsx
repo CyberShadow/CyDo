@@ -542,9 +542,9 @@ describe("DraftSessionView draft availability", () => {
         (button) => button.textContent === "First message",
       ),
     ).toBe(true);
-    const title = [...panel()!.querySelectorAll("label")]
-      .find((label) => label.textContent.trim() === "Title")!
-      .querySelector("input")!;
+    const title = [...panel()!.querySelectorAll("label")].find(
+      (label) => label.textContent.trim() === "Title",
+    )!.control as HTMLInputElement;
     expect(title.disabled).toBe(false);
     await act(() => {
       title.value = "Preset title";

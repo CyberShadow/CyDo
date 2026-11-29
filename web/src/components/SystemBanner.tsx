@@ -365,7 +365,23 @@ export function SystemBanner({
           cost={cost}
           createdAt={createdAt}
           lastActive={lastActive}
-          mobileAction={secondaryAction}
+          mobileAction={
+            secondaryAction && (
+              <div class="task-panel-row">
+                <span>{alive ? "Force stop" : "Task list"}</span>
+                <div class="task-panel-title-control">
+                  {secondaryAction}
+                  <span class="task-settings-note">
+                    {alive
+                      ? "Kills the agent process (End finishes gracefully)"
+                      : archived
+                        ? "Show in the sidebar"
+                        : "Hide from the sidebar"}
+                  </span>
+                </div>
+              </div>
+            )
+          }
           onClose={closePanel}
         />
       )}

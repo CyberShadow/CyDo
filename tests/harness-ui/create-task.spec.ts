@@ -49,6 +49,39 @@ test("CreateTask leaves a draft linked to its creator", async ({
     .getByRole("region", { name: "Task details", exact: true })
     .getByTestId("banner-created-by");
   await expect(provenance).toHaveAttribute("href", creatorHref);
+  await expect
+    .poll(() =>
+      provenance.evaluate((link) => {
+        const row = link.closest(".task-panel-row")!;
+        const panel = row.closest(".task-panel")!;
+        const info = panel.querySelector(".task-panel-info .task-panel-row")!;
+        const x = (element: Element) => element.getBoundingClientRect().left;
+        return [
+          x(row.firstElementChild!) - x(info.firstElementChild!),
+          x(link) - x(info.lastElementChild!),
+        ];
+      }),
+    )
+    .toEqual([0, 0]);
+  if (agentType === "claude") {
+    const desktop = page.viewportSize()!;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const reasons = page.locator(
+      ".task-panel .task-settings-check .task-settings-note",
+    );
+    await expect(reasons).toHaveCount(2);
+    const gaps = await reasons.evaluateAll((notes) =>
+      notes.map((note) => {
+        const row = note.closest(".task-settings-check")!;
+        const control = row.querySelector("input")!.getBoundingClientRect();
+        const reason = note.getBoundingClientRect();
+        const next = row.nextElementSibling!.getBoundingClientRect();
+        return { own: reason.top - control.bottom, next: next.top - reason.bottom };
+      }),
+    );
+    for (const gap of gaps) expect(gap.own).toBeLessThan(gap.next);
+    await page.setViewportSize(desktop);
+  }
   await provenance.click();
   await expect(creator).toHaveClass(/\bactive\b/);
 });

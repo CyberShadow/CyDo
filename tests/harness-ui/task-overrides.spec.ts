@@ -136,6 +136,75 @@ workspaces:
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(
+  "previews an open template when the entry-point keyboard picker locks overrides",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    let release: (() => void) | undefined;
+    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((frame) => {
+        if (JSON.parse(frame.toString()).type === "set_entry_point") {
+          release = () => server.send(frame);
+          return;
+        }
+        server.send(frame);
+      });
+    });
+    await enterSession(page);
+    await page
+      .locator(".input-textarea:visible")
+      .fill("Keep a persisted draft during a settings transition");
+    await expect(page).toHaveURL(/\/task\/\d+/);
+    await detailsToggle(page).click();
+    const form = detailsPanel(page).getByRole("group", {
+      name: "Task settings",
+      exact: true,
+    });
+    await form
+      .getByRole("button", { name: "Edit template", exact: true })
+      .click();
+    const editor = form.getByRole("textbox", { name: "Prompt template" });
+    await editor.fill("Custom template");
+    const preview = form.locator("pre.task-settings-prompt-body");
+    await form.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(preview).toContainText("Custom template");
+    await form
+      .getByRole("button", { name: "Edit template", exact: true })
+      .click();
+    const picker = page.locator(".task-type-picker");
+    for (
+      let i = 0;
+      i < 30 && !(await picker.evaluate((el) => document.activeElement === el));
+      i++
+    ) {
+      await page.keyboard.press("Tab");
+    }
+    await expect(picker).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect.poll(() => release !== undefined).toBe(true);
+    try {
+      await expect(
+        form.getByText(
+          "Overrides are locked while the draft change is pending",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(
+        form.getByRole("group", { name: "Prompt view" }),
+      ).toHaveCount(0);
+      await expect(editor).toHaveCount(0, { timeout: 5_000 });
+      await expect(preview).toContainText("Custom template");
+    } finally {
+      release!();
+    }
+    await expect(
+      form.getByRole("button", { name: "Edit template", exact: true }),
+    ).toBeEnabled();
+  },
+);
+
+// The fixture configures both Claude agents and their privileged override policies.
+restrictedTest(
   "a refused picker must preserve a peer model edit",
   { tag: "@claude-only" },
   async ({ page, context }) => {
@@ -242,6 +311,20 @@ test("blocked Send reopens settings and reveals the rejected title", async ({
     .getByRole("alert")
     .filter({ hasText: "Title must be under 200 characters" });
   await expect(error).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect
+    .poll(() =>
+      error.evaluate((alert) => {
+        const control = alert
+          .closest(".task-settings-field")!
+          .querySelector("input")!;
+        return (
+          alert.getBoundingClientRect().left -
+          control.getBoundingClientRect().left
+        );
+      }),
+    )
+    .toBe(0);
   await settings.click();
   await expect(detailsPanel(page)).toBeHidden();
   await page
@@ -291,6 +374,23 @@ async function expectRejectedTemplateInView(
   await expect(editor).toHaveAttribute("aria-pressed", "true");
   await expect(template).toHaveValue(rejected);
   await expect(error).toBeInViewport({ ratio: 1 });
+  await expect
+    .poll(() =>
+      error.evaluate((alert) => {
+        const scrollport = alert.closest<HTMLElement>(".task-panel")!;
+        const innerBottom =
+          scrollport.getBoundingClientRect().top +
+          scrollport.clientTop +
+          scrollport.clientHeight;
+        const inset = parseFloat(
+          getComputedStyle(scrollport).getPropertyValue(
+            "--task-panel-section-inset",
+          ),
+        );
+        return innerBottom - alert.getBoundingClientRect().bottom - inset;
+      }),
+    )
+    .toBeGreaterThanOrEqual(0);
 
   const other = kind === "First message" ? "System prompt" : "First message";
   await panel.getByRole("button", { name: other, exact: true }).click();
