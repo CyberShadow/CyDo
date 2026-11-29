@@ -190,6 +190,25 @@ struct ModelChange
 	Nullable!string effort;
 }
 
+import cydo.domain.tasks.model : ResourceDiscovery, TaskResource;
+
+mixin template ResourceSessionCallbacks()
+{
+	import cydo.domain.tasks.model : ResourceDiscovery, TaskResource;
+	private void delegate(ResourceDiscovery[]) resourceDiscovered;
+	private void delegate(TaskResource, string[]) resourceRows;
+
+	@property void onResourceDiscovered(void delegate(ResourceDiscovery[]) callback)
+	{
+		resourceDiscovered = callback;
+	}
+
+	@property void onResourceRows(void delegate(TaskResource, string[]) callback)
+	{
+		resourceRows = callback;
+	}
+}
+
 interface AgentSession
 {
 	/// Called only when the agent's supportsLiveModelChange is true.
@@ -257,6 +276,9 @@ interface AgentSession
 
 	/// Callback: called for each translated event from the agent.
 	@property void onOutput(void delegate(TranslatedEvent) dg);
+
+	@property void onResourceDiscovered(void delegate(ResourceDiscovery[]) callback);
+	@property void onResourceRows(void delegate(TaskResource, string[]) callback);
 
 	/// Callback: called for each line of stderr from the agent.
 	@property void onStderr(void delegate(string line) dg);

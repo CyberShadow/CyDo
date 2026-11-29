@@ -4,7 +4,8 @@ version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import std.algorithm : canFind, startsWith;
+import std.algorithm : any, canFind, startsWith;
+import std.algorithm.mutation : move;
 import std.file : append, exists, getSize, mkdirRecurse, read;
 import std.format : format;
 import std.logger : infof, tracef, warningf;
@@ -33,12 +34,12 @@ import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceDiscovery, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
 	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
-	UnavailableHistoryKind;
+	UnavailableHistoryKind, unavailableHistoryBody;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
 import cydo.domain.tasks.history_operations : HistoryOperations;
@@ -80,6 +81,7 @@ struct HistoryEventPipelineHost
 	void delegate(int tid, Data data) sendToSubscribed;
 	void delegate(WebSocketAdapter origin, int tid, Data data, bool publishLive) sendBrowserSubmissionReceipt;
 	bool delegate(WebSocketAdapter ws, int tid) isSubscribed;
+	WebSocketAdapter[] delegate(int tid) subscribers;
 	void delegate(int tid, Data data, scope WebSocketAdapter[] excluded) sendBufferedHistory;
 	void delegate(WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations) subscribe;
 	Nullable!HistoryReplayDelivery delegate(WebSocketAdapter ws, int tid) lastHistoryDelivery;
@@ -97,6 +99,9 @@ struct HistoryEventPipelineHost
 	void delegate(int tid) liveTurnEnded;
 	void delegate(int tid, string path, ulong lineage, size_t completeBytes, size_t observedBytes,
 		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) seedClaudePromptVerdict;
+	void delegate(int tid, ResourceDiscovery[] discoveries) discoverResources;
+	bool delegate(int tid) resourceOwnerAlive;
+	void delegate(int tid) resourceFeedActivity;
 }
 
 /// The user_message/consumed confirmations recorded at `lineNum`.
@@ -182,7 +187,19 @@ class HistoryEventPipeline
 
 	/// Continuations belong to the task, independently of any read generation.
 	private HistoryQueue[int] historyQueues_;
-	private ulong[int] resourceLoads_;
+	private static final class ResourceLoad
+	{
+		ulong generation;
+		string[][] bufferedFeeds;
+		ResourceHistoryReplay replay;
+
+		this(ulong generation)
+		{
+			this.generation = generation;
+		}
+	}
+
+	private ResourceLoad[int] resourceLoads_;
 
 	this(HistoryEventPipelineHost host)
 	{
@@ -214,7 +231,13 @@ class HistoryEventPipeline
 			auto resolution = resolveResource(tid);
 			assert(!td.history.isDriverServed, "Synchronous load requires file-backed history");
 			if (!td.history.isLoaded)
-				loadFileHistory(tid, td, resolution, reportUnavailable);
+			{
+				auto load = new ResourceLoad(td.history.generation);
+				resourceLoads_[tid] = load;
+				loadFileHistory(tid, td, resolution, reportUnavailable, load);
+				if (auto queue = tid in historyQueues_)
+					drainHistoryQueue(tid, *queue);
+			}
 			return Nullable!TaskHistoryResolution(resolution);
 		}
 		assert(td is null || !td.history.isDriverServed,
@@ -374,7 +397,9 @@ class HistoryEventPipeline
 								startDriverLoad(tid, td, queue, resolution.requireAccess());
 								break;
 							}
-							loadFileHistory(tid, td, resolution, true);
+							auto load = new ResourceLoad(td.history.generation);
+							resourceLoads_[tid] = load;
+							loadFileHistory(tid, td, resolution, true, load);
 							continue;
 						}
 					}
@@ -418,9 +443,12 @@ class HistoryEventPipeline
 	private void startDriverLoad(int tid, TaskData* td, HistoryQueue queue, HistoryAccess access)
 	{
 		bool resource = td.resource.isVirtual;
-		auto load = DriverLoad(resource ? td.history.generation : td.history.beginDriverLoad(), access);
 		if (resource)
-			resourceLoads_[tid] = load.generation;
+		{
+			startResourceDriverLoad(tid, td, queue, access);
+			return;
+		}
+		auto load = DriverLoad(td.history.beginDriverLoad(), access);
 
 		// Settle on a tick of its own: the promise would turn an exception
 		// escaping a continuation into a rejection nobody observes.
@@ -478,27 +506,6 @@ class HistoryEventPipeline
 				value = DriverHistory.init;
 				failure = error;
 			}
-			if (td.resource.isVirtual)
-			{
-				resourceLoads_.remove(tid);
-				if (failure !is null)
-					addUnavailableDiagnostic(tid, loaded, UnavailableHistory(
-						UnavailableHistoryKind.driverRead, td.agentName, load.access.sessionId,
-						failure.msg, load.access.agent.nativeHistoryRule, load.access.profile));
-				const bufferedStart = loaded.history.length;
-				td.history.installResource(load.generation, loaded, value.mode);
-				try
-				{
-					import std.range : iota;
-					queue.completingDriverLoad = true;
-					scope(exit) queue.completingDriverLoad = false;
-					publishBufferedHistory(tid, td, queue, iota(bufferedStart, td.history.length));
-				}
-				catch (Exception error)
-					publicationFailure = error;
-				drainHistoryQueue(tid, queue, publicationFailure);
-				return;
-			}
 			const bufferedStart = loaded.history.length;
 			import std.algorithm.mutation : move;
 			td.history.completeDriverLoad(load.generation, move(loaded), value.mode,
@@ -517,6 +524,8 @@ class HistoryEventPipeline
 						load.access.profile));
 					host_.reportUnavailableHistory(tid, unavailable);
 				}
+				if (load.access.target.isSession && td.status != TaskStatus.importable && value.resources.length)
+					host_.discoverResources(tid, value.resources);
 				rebuildVisibleTurnAnchors(tid);
 				host_.broadcastHistoryOperations(tid);
 			}
@@ -541,8 +550,195 @@ class HistoryEventPipeline
 		drainHistoryQueue(tid, queue, publicationFailure);
 	}
 
+	private struct ResourceOutcome
+	{
+		LoadedHistory history;
+		TranslatedEvent[] feeds;
+		LoadedHistory feedHistory;
+		bool diagnostic;
+		bool missing;
+		import cydo.domain.tasks.model : VisibleTurnAnchor;
+		VisibleTurnAnchor[] anchors;
+	}
+
+	private ResourceOutcome buildResourceOutcome(int tid, ResourceLoad load,
+		scope void delegate(ref ResourceOutcome) build, UnavailableHistory* failureContext)
+	{
+		import std.algorithm.mutation : move;
+		import cydo.domain.storage.persistence : noSourceLine;
+
+		ResourceOutcome outcome;
+		try
+		{
+			build(outcome);
+			if (load.replay !is null)
+			{
+				for (size_t i; i < load.bufferedFeeds.length; i++)
+				{
+					auto rows = load.bufferedFeeds[i];
+					if (rows is null)
+						outcome.feeds ~= load.replay.replay.flushHistoryReplay();
+					else
+						translateResourceRows(load.replay, rows, (TranslatedEvent event) {
+							outcome.feeds ~= event;
+							return true;
+						});
+				}
+				if (!host_.resourceOwnerAlive(tid))
+					outcome.feeds ~= load.replay.replay.flushHistoryReplay();
+			}
+			foreach (event; outcome.feeds)
+			{
+				outcome.feedHistory.history ~= Data(toJson(TaskEventEnvelope(tid, event.ts.stdTime,
+					JSONFragment(event.translated))).representation);
+				outcome.feedHistory.rawSource ~= event.raw;
+				outcome.feedHistory.sourceLine ~= noSourceLine;
+			}
+		}
+		catch (Exception error)
+		{
+			outcome = ResourceOutcome.init;
+			load.replay = null;
+			auto unavailable = failureContext is null
+				? UnavailableHistory(UnavailableHistoryKind.context, null, null, error.msg)
+				: *failureContext;
+			unavailable.detail = error.msg;
+			addUnavailableDiagnostic(tid, outcome.history, unavailable);
+			outcome.diagnostic = true;
+		}
+		return move(outcome);
+	}
+
+	private void startResourceDriverLoad(int tid, TaskData* task, HistoryQueue queue, HistoryAccess access)
+	{
+		auto load = new ResourceLoad(task.history.generation);
+		resourceLoads_[tid] = load;
+		Promise!DriverHistory read;
+		try
+			read = host_.loadDriverHistory(tid, access);
+		catch (Exception failure)
+		{
+			onNextTick(socketManager, () {
+				finishResourceDriverLoad(tid, queue, load, access, DriverHistory.init, failure);
+			});
+			return;
+		}
+		read.then(
+			(DriverHistory value) {
+				onNextTick(socketManager, () {
+					finishResourceDriverLoad(tid, queue, load, access, value, null);
+				});
+			},
+			(Exception failure) {
+				onNextTick(socketManager, () {
+					finishResourceDriverLoad(tid, queue, load, access, DriverHistory.init, failure);
+				});
+			}).ignoreResult();
+	}
+
+	private void finishResourceDriverLoad(int tid, HistoryQueue queue, ResourceLoad load,
+		HistoryAccess access, DriverHistory value, Exception failure)
+	{
+		auto task = host_.getTask(tid);
+		if (task is null || task.history.generation != load.generation)
+			return;
+
+		auto unavailable = UnavailableHistory(UnavailableHistoryKind.driverRead, task.agentName,
+			access.sessionId, null, access.agent.nativeHistoryRule, access.profile);
+		Exception publicationFailure;
+		try
+			settleResourceLoad(tid, load, (ref ResourceOutcome outcome) {
+				if (failure !is null)
+					throw failure;
+				outcome.history = translatedDriverHistory(tid, task.agentName, value);
+			}, value.mode, &unavailable);
+		catch (Exception error)
+			publicationFailure = error;
+		drainHistoryQueue(tid, queue, publicationFailure);
+	}
+
+	private bool settleResourceLoad(int tid, ResourceLoad load,
+		scope void delegate(ref ResourceOutcome) build, ubyte mode = 0,
+		UnavailableHistory* failureContext = null)
+	{
+		auto task = host_.getTask(tid);
+		if (task is null || task.history.generation != load.generation)
+			return false;
+		scope (exit)
+			if (resourceLoads_.get(tid, null) is load)
+				resourceLoads_.remove(tid);
+		auto outcome = buildResourceOutcome(tid, load, build, failureContext);
+		if (!task.history.installResource(load.generation, outcome.history, load.replay, mode,
+			outcome.diagnostic, outcome.feedHistory, outcome.missing))
+			return false;
+		task.visibleTurnAnchors = outcome.anchors;
+		if (outcome.missing)
+		{
+			task.resourceMissing = true;
+			host_.publishTaskSnapshot(tid);
+		}
+		publishInstalledGeneration(tid, task);
+		foreach (_; outcome.feeds)
+			host_.resourceFeedActivity(tid);
+		return true;
+	}
+
+	private void publishInstalledGeneration(int tid, TaskData* task)
+	{
+		auto queue = historyQueues_.get(tid, null);
+		bool[WebSocketAdapter] requesters;
+		if (queue !is null)
+			foreach (ref pending; queue.pending)
+				if (pending.reply !is null)
+					requesters[pending.reply.requester] = true;
+
+		const length = task.history.length;
+		const generation = task.history.generation;
+		Data[] frames;
+		foreach (ws; host_.subscribers(tid))
+		{
+			if (ws in requesters)
+				continue;
+			if (frames.length == 0)
+				foreach (seq; 0 .. length)
+					frames ~= indexedHistoryFrame(tid, seq, task.history.replayFrameAt(seq), false, task.history.baseAt(seq));
+			foreach (frame; frames)
+				ws.send(frame);
+			host_.recordHistoryDelivery(ws, tid, generation, length);
+		}
+	}
+
+	private void addUnavailableDiagnostic(int tid, ref LoadedHistory loaded,
+		const UnavailableHistory unavailable)
+	{
+		import std.datetime : Clock;
+		auto translated = host_.makeTaskDiagnosticEventJson("Failed to load session history",
+			unavailableHistoryBody(unavailable));
+		loaded.history ~= Data(toJson(TaskEventEnvelope(tid, Clock.currStdTime,
+			JSONFragment(translated))).representation);
+	}
+
+	private LoadedHistory translatedDriverHistory(int tid, string agentName, DriverHistory value)
+	{
+		LoadedHistory loaded;
+		foreach (event; filterTransientStatusEvents(value.events))
+		{
+			auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
+				agentName);
+			loaded.history ~= Data(toJson(TaskEventEnvelope(tid,
+				event.ts.stdTime, JSONFragment(translated))).representation);
+			loaded.rawSource ~= event.raw;
+			loaded.sourceLine ~= event.sourceLine;
+		}
+		return loaded;
+	}
+
+	/// Each continuation asks again, so one that follows a reset waits for
+	/// the next load instead of running against an unloaded store. An
+	/// exception leaves through the event loop once the rest have been served.
 	private void publishBufferedHistory(Sequences)(int tid, TaskData* task, HistoryQueue queue, Sequences sequences)
 	{
+		assert(!task.resource.isVirtual);
 		HistoryReply[WebSocketAdapter] replies;
 		foreach (ref pending; queue.pending)
 			if (pending.reply !is null && pending.reply.requester !in replies)
@@ -579,34 +775,17 @@ class HistoryEventPipeline
 		queue.bufferedOrigins = null;
 	}
 
-	private void addUnavailableDiagnostic(int tid, ref LoadedHistory loaded,
-		const UnavailableHistory unavailable)
-	{
-		import std.datetime : Clock;
-		auto translated = host_.makeTaskDiagnosticEventJson("Failed to load session history",
-			unavailable.detail);
-		loaded.history ~= Data(toJson(TaskEventEnvelope(tid, Clock.currStdTime,
-			JSONFragment(translated))).representation);
-	}
-
-	private void loadFileHistory(int tid, TaskData* td,
-		TaskHistoryResolution resolution, bool reportUnavailable,
+	private bool loadFileHistory(int tid, TaskData* td,
+		TaskHistoryResolution resolution, bool reportUnavailable, ResourceLoad resourceLoad = null,
 		HistorySnapshot* scratch = null, HistoryAccess scratchAccess = HistoryAccess.init)
 	{
-		if (td.resource.isVirtual && resolution.kind != TaskHistoryResolutionKind.access)
-		{
-			auto generation = td.history.generation;
-			LoadedHistory loaded;
-			if (resolution.kind == TaskHistoryResolutionKind.unavailable)
-				addUnavailableDiagnostic(tid, loaded, resolution.requireUnavailable());
-			td.history.installResource(generation, loaded, 0);
-			return;
-		}
 		bool orphan = resolution.kind == TaskHistoryResolutionKind.orphanAgent;
 		string jsonlPath;
 		Agent ta;
+		HistoryAccess access;
 		HistoryTarget target;
 		Nullable!ulong byteLimit;
+		ResourceDiscovery[] discoveries;
 		if (scratch !is null)
 		{
 			ta = scratchAccess.agent;
@@ -615,13 +794,13 @@ class HistoryEventPipeline
 		}
 		else if (resolution.kind == TaskHistoryResolutionKind.access)
 		{
-			auto access = resolution.requireAccess();
+			access = resolution.requireAccess();
 			ta = access.agent;
 			jsonlPath = access.path;
 			target = access.target;
 			byteLimit = access.byteLimit;
 		}
-		else if (resolution.kind == TaskHistoryResolutionKind.unavailable)
+		else if (resourceLoad is null && resolution.kind == TaskHistoryResolutionKind.unavailable)
 		{
 			// Complete the local load without changing lineage. The reporter
 			// owns the public reset, or the exit path will resolve it again.
@@ -629,7 +808,7 @@ class HistoryEventPipeline
 			td.history.load((ulong) => LoadedHistory.init);
 			if (reportUnavailable)
 				host_.reportUnavailableHistory(tid, resolution);
-			return;
+			return true;
 		}
 
 		const recoverHistoryRows = ta !is null
@@ -664,34 +843,26 @@ class HistoryEventPipeline
 		ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
 		string[] ambiguousClaudePrompts;
 		bool readClaudeFile;
-		auto loadContent = (ulong maxBytes) {
-			import std.algorithm.mutation : move;
-
-			if (orphan || ta is null)
-				return LoadedHistory.init;
-
-			if (!byteLimit.isNull)
+		auto translate = (string content, string claudeVerdictContent) {
+			auto claude = cast(ClaudeCodeAgent) ta;
+			auto replay = scratch !is null && claude !is null
+				? claude.createHistoryReplay((int first, int last) {
+					firstByLastLine[last] = first;
+				})
+				: ta.createHistoryReplay(target);
+			if (replay.flushHistoryReplay !is null)
 			{
-				import std.algorithm : min;
-				maxBytes = min(maxBytes, byteLimit.get);
+				assert(!target.isSession, "Continuing replay requires a resource target");
+				auto feed = new ResourceHistoryReplay(replay);
+				resourceLoad.replay = feed;
+				return loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string row, int lineNum) {
+					feed.lineNum = lineNum;
+					feed.recordRow(row);
+					return stripTransientStatus(feed.replay.translateHistoryLine(row, lineNum));
+				});
 			}
-			string content, claudeVerdictContent;
-			if (scratch !is null)
-				content = scratch.content;
-			else if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
-			{
-				if (ta.driver == AgentDriver.claude && byteLimit.isNull)
-				{
-					auto physicalContent = cast(string) read(jsonlPath);
-					claudeObservedBytes = physicalContent.length;
-					claudeVerdictContent = completeJsonlPrefix(physicalContent);
-					readClaudeFile = true;
-					import std.algorithm : min;
-					content = completeJsonlPrefix(claudeVerdictContent[0 .. min(maxBytes, claudeVerdictContent.length)]);
-				}
-				else
-					content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
-			}
+			if (scratch is null && target.isSession && td.status != TaskStatus.importable)
+				discoveries = ta.discoverResources(access, content);
 			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath, target);
 			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
@@ -725,12 +896,6 @@ class HistoryEventPipeline
 				foreach (line, _; queueClassification.duplicateRows)
 					scratch.ineligible[line] = true;
 			}
-			auto claude = cast(ClaudeCodeAgent) ta;
-			auto replay = scratch !is null && claude !is null
-				? claude.createHistoryReplay((int first, int last) {
-					firstByLastLine[last] = first;
-				})
-				: ta.createHistoryReplay(target);
 			auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
 				if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
 					(lineNum in queueClassification.duplicateRows) !is null))
@@ -887,22 +1052,34 @@ class HistoryEventPipeline
 			}
 			return move(loaded);
 		};
-		if (td.resource.isVirtual)
-		{
-			auto generation = td.history.generation;
-			LoadedHistory loaded;
-			try
-				loaded = loadContent(getSize(jsonlPath));
-			catch (Exception error)
-				addUnavailableDiagnostic(tid, loaded, UnavailableHistory(
-					UnavailableHistoryKind.context, null, null, error.msg));
-			td.history.installResource(generation, loaded, 0);
-			return;
-		}
 		string historyLoadError;
-		td.history.load((ulong maxBytes) {
+		auto readPrefix = (ulong maxBytes) {
+			if (orphan || ta is null)
+				return LoadedHistory.init;
+			if (!byteLimit.isNull)
+			{
+				import std.algorithm : min;
+				maxBytes = min(maxBytes, byteLimit.get);
+			}
+			string content, claudeVerdictContent;
+			if (scratch !is null)
+				content = scratch.content;
+			else if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
+			{
+				if (ta.driver == AgentDriver.claude && byteLimit.isNull)
+				{
+					auto physicalContent = cast(string) read(jsonlPath);
+					claudeObservedBytes = physicalContent.length;
+					claudeVerdictContent = completeJsonlPrefix(physicalContent);
+					readClaudeFile = true;
+					import std.algorithm : min;
+					content = completeJsonlPrefix(claudeVerdictContent[0 .. min(maxBytes, claudeVerdictContent.length)]);
+				}
+				else
+					content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
+			}
 			try
-				return loadContent(maxBytes);
+				return translate(content, claudeVerdictContent);
 			catch (ClaudeHistoryError error)
 			{
 				if (scratch !is null)
@@ -910,85 +1087,170 @@ class HistoryEventPipeline
 				historyLoadError = error.msg;
 				return LoadedHistory.init;
 			}
-		});
-		sw.stop();
-		if (td.history.isLoaded)
-			infof("Loaded history for task %d (%d events, %d ms)",
-				tid, td.history.length, sw.peek.total!"msecs");
-
-		if (historyLoadError.length > 0)
+		};
+		void finishBoundaries(TaskData* anchorSource,
+			scope const(Data)* delegate(size_t) entryAt,
+			scope void delegate(size_t, long, JSONFragment) replace)
 		{
-			if (host_.latchClaudeHistoryRejection is null || host_.latchClaudeHistoryRejection(tid))
-				appendTaskDiagnostic(tid, "Failed to load session history", historyLoadError);
+			foreach (i, candidate; persistedBoundaries)
+				if (!candidate.isNull)
+					replayHistoryBoundary(*entryAt(i), anchorSource, candidate.get, ta.driver,
+						(long ts, JSONFragment event) { replace(i, ts, event); });
+		}
+		void finishReplay()
+		{
+			sw.stop();
+			if (td.history.isLoaded)
+				infof("Loaded history for task %d (%d events, %d ms)",
+					tid, td.history.length, sw.peek.total!"msecs");
+
+			if (historyLoadError.length > 0)
+			{
+				if (host_.latchClaudeHistoryRejection is null || host_.latchClaudeHistoryRejection(tid))
+					appendTaskDiagnostic(tid, "Failed to load session history", historyLoadError);
+				rebuildVisibleTurnAnchors(tid);
+				return;
+			}
+
+			// Replay already withheld boundaries for ambiguous rows in this verdict.
+			if (readClaudeFile && host_.seedClaudePromptVerdict !is null)
+				host_.seedClaudePromptVerdict(tid, jsonlPath, td.history.lineage,
+					claudeVerdictBytes, claudeObservedBytes, claudePromptUuids, ambiguousClaudePrompts);
+
+			if (orphan)
+				appendTaskDiagnostic(tid, "Failed to load session history",
+					buildOrphanAgentBody(td.agentName,
+						host_.configuredAgentNames is null ? null : host_.configuredAgentNames()));
+
+			if (scratch is null && recoverHistoryRows && !hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
+			{
+				import std.datetime : Clock;
+				foreach (submission; td.pendingSubmissions[cast(size_t) userMsgFromJsonl .. $])
+				{
+					// Claude already assigned an identity before delivery.
+					auto uuid = submission.nativeUuid.length > 0
+						? submission.nativeUuid : randomUUID().toString();
+					auto text = submission.text;
+					// The row is Copilot's events.jsonl format, so undo can cut a
+					// Copilot history at it. Other agents' files neither use this
+					// format nor are CyDo's to append to.
+					const copilot = jsonlPath.length > 0 && ta.driver == AgentDriver.copilot;
+					if (copilot)
+					{
+						mkdirRecurse(dirName(jsonlPath));
+						append(jsonlPath,
+							`{"type":"user.message","id":"` ~ uuid
+							~ `","data":{"content":` ~ toJson(text) ~ `}}` ~ "\n");
+					}
+					auto synEv = buildSyntheticUserEvent(text);
+					synEv.uuid = uuid;
+					auto translated = toJsonWithSyntheticUserMeta(text, synEv, tid);
+					auto now = Clock.currStdTime;
+					if (copilot)
+						appendAndBroadcastTaskEvent(tid, TranslatedEvent(translated, null, AbsTime(now)));
+					else
+						td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
+							JSONFragment(translated))).representation), null);
+				}
+			}
 			rebuildVisibleTurnAnchors(tid);
+			finishBoundaries(td, i => &td.history[i],
+				(size_t i, long ts, JSONFragment event) {
+					replaceHistoryBoundary(td, i, ts, event, false);
+				});
+			if (scratch !is null)
+				collectSnapshotBoundaries(*scratch, td.history, firstByLastLine);
+			else if (ta !is null)
+				host_.broadcastHistoryOperations(tid);
 			return;
 		}
-
-		// Replay already withheld boundaries for ambiguous rows in this verdict.
-		if (readClaudeFile && host_.seedClaudePromptVerdict !is null)
-			host_.seedClaudePromptVerdict(tid, jsonlPath, td.history.lineage,
-				claudeVerdictBytes, claudeObservedBytes, claudePromptUuids, ambiguousClaudePrompts);
-
-		if (orphan)
-			appendTaskDiagnostic(tid, "Failed to load session history",
-				buildOrphanAgentBody(td.agentName,
-					host_.configuredAgentNames is null ? null : host_.configuredAgentNames()));
-
-		if (recoverHistoryRows && !hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
-		{
-			import std.datetime : Clock;
-			foreach (submission; td.pendingSubmissions[cast(size_t) userMsgFromJsonl .. $])
-			{
-				// Claude already assigned an identity before delivery.
-				auto uuid = submission.nativeUuid.length > 0
-					? submission.nativeUuid : randomUUID().toString();
-				auto text = submission.text;
-				// The row is Copilot's events.jsonl format, so undo can cut a
-				// Copilot history at it. Other agents' files neither use this
-				// format nor are CyDo's to append to.
-				const copilot = jsonlPath.length > 0 && ta.driver == AgentDriver.copilot;
-				if (copilot)
+		if (resourceLoad !is null)
+			return settleResourceLoad(tid, resourceLoad, (ref ResourceOutcome outcome) {
+				final switch (resolution.kind)
 				{
-					mkdirRecurse(dirName(jsonlPath));
-					append(jsonlPath,
-						`{"type":"user.message","id":"` ~ uuid
-						~ `","data":{"content":` ~ toJson(text) ~ `}}` ~ "\n");
+				case TaskHistoryResolutionKind.access:
+					import core.stdc.errno : ENOENT, ENOTDIR;
+					import std.algorithm : min;
+					import std.file : FileException;
+					string content;
+					try
+					{
+						auto bytes = getSize(access.path);
+						if (!access.byteLimit.isNull)
+							bytes = min(bytes, access.byteLimit.get);
+						content = completeJsonlPrefix(cast(string) read(access.path, cast(size_t) bytes));
+					}
+					catch (FileException error)
+					{
+						if (error.errno != ENOENT && error.errno != ENOTDIR)
+							throw error;
+						outcome.missing = true;
+						break;
+					}
+					outcome.history = translate(content, null);
+					if (resourceLoad.replay is null)
+					{
+						auto staged = &outcome.history;
+						TaskData anchors;
+						foreach (i, ref entry; staged.history)
+							entry.enter((scope const(ubyte)[] bytes) {
+								auto view = parseTaskEnvelope!AnchorProbe(bytes.as!(const(char)[]));
+								if (view.isUnconfirmed)
+									return;
+								auto probe = view.event;
+								registerVisibleTurnAnchor(&anchors, i, probe, staged.rawSource[i]);
+							});
+						outcome.anchors = anchors.visibleTurnAnchors;
+						finishBoundaries(&anchors, i => &staged.history[i],
+							(size_t i, long ts, JSONFragment event) {
+								staged.history[i] = Data(toJson(TaskEventEnvelope(tid, ts, event)).representation);
+							});
+					}
+					break;
+				case TaskHistoryResolutionKind.unavailable:
+					addUnavailableDiagnostic(tid, outcome.history, resolution.requireUnavailable());
+					outcome.diagnostic = true;
+					break;
+				case TaskHistoryResolutionKind.missingResource:
+					break;
+				case TaskHistoryResolutionKind.noSession, TaskHistoryResolutionKind.orphanAgent:
+					assert(0, "Expected a virtual history resolution");
 				}
-				auto synEv = buildSyntheticUserEvent(text);
-				synEv.uuid = uuid;
-				auto translated = toJsonWithSyntheticUserMeta(text, synEv, tid);
-				auto now = Clock.currStdTime;
-				if (copilot)
-					appendAndBroadcastTaskEvent(tid, TranslatedEvent(translated, null, AbsTime(now)));
-				else
-					td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
-						JSONFragment(translated))).representation), null);
-			}
-		}
-		rebuildVisibleTurnAnchors(tid);
-		foreach (i, persisted; persistedBoundaries)
-			if (!persisted.isNull)
-				replayHistoryBoundary(td, i, persisted.get, ta.driver);
-		if (scratch !is null)
-			collectSnapshotBoundaries(*scratch, td.history, firstByLastLine);
-		if (ta !is null)
-			host_.broadcastHistoryOperations(tid);
+			});
+
+		if (!td.history.load(readPrefix))
+			return false;
+		if (discoveries.length)
+			host_.discoverResources(tid, discoveries);
+		finishReplay();
+		return true;
 	}
 
 	private void replayHistoryBoundary(TaskData* td, size_t seq,
 		const ref PersistedHistoryBoundary candidate, AgentDriver driver)
 	{
+		replayHistoryBoundary(td.history[seq], td, candidate, driver,
+			(long ts, JSONFragment event) {
+				replaceHistoryBoundary(td, seq, ts, event, false);
+			});
+	}
+
+	private static void replayHistoryBoundary(ref const(Data) entry, TaskData* anchorSource,
+		const ref PersistedHistoryBoundary candidate, AgentDriver driver,
+		scope void delegate(long ts, JSONFragment event) replace)
+	{
 		JSONFragment event;
 		long ts;
-		td.history[seq].enter((scope const(ubyte)[] bytes) {
-			auto view = parseRawTaskEnvelope(bytes.as!(const(char)[]));
+		entry.enter((scope const(ubyte)[] bytes) {
+			auto envelope = bytes.as!(const(char)[]);
+			auto view = parseRawTaskEnvelope(envelope);
 			if (view.isUnconfirmed)
 				return;
 			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
 			string checkpointUuid = candidate.checkpointUuid;
 			if (driver == AgentDriver.claude
 				&& candidate.kind == PersistedHistoryBoundaryKind.user)
-				checkpointUuid = td.checkpointUuidForAnchor(candidate.anchor);
+				checkpointUuid = anchorSource.checkpointUuidForAnchor(candidate.anchor);
 			event = validatedHistoryBoundary(view.event, probe, HistoryBoundary(candidate.anchor,
 				candidate.kind == PersistedHistoryBoundaryKind.user
 					? HistoryBoundaryKind.user
@@ -998,7 +1260,7 @@ class HistoryEventPipeline
 			ts = view.ts;
 		});
 		if (event.json !is null)
-			replaceHistoryBoundary(td, seq, ts, event, false);
+			replace(ts, event);
 	}
 
 	HistorySnapshot readHistorySnapshot(int tid, HistoryAccess access)
@@ -1029,7 +1291,7 @@ class HistoryEventPipeline
 		snapshotHost.broadcastHistoryOperations = (int) {};
 		snapshotHost.seedClaudePromptVerdict = null;
 		auto pipeline = new HistoryEventPipeline(snapshotHost);
-		pipeline.loadFileHistory(tid, &scratch, TaskHistoryResolution.noSession(), false, &result, access);
+		pipeline.loadFileHistory(tid, &scratch, TaskHistoryResolution.noSession(), false, null, &result, access);
 		return result;
 	}
 
@@ -1311,6 +1573,80 @@ class HistoryEventPipeline
 		auto td = host_.getTask(tid);
 		if (td.history.contextOrder.acceptClaudeMerge(canonical, event, td.history.isLoaded))
 			appendAndBroadcastTaskEvent(tid, event);
+	}
+
+	void appendResourceRows(int tid, string[] rows)
+	{
+		auto task = host_.getTask(tid);
+		assert(task.resource.isVirtual);
+		if (!rows.length)
+			return;
+		if (auto load = tid in resourceLoads_)
+		{
+			(*load).bufferedFeeds ~= rows;
+			return;
+		}
+		auto feed = task.history.resourceReplay;
+		if (feed is null)
+			return;
+		auto generation = task.history.generation;
+		translateResourceRows(feed, rows, (TranslatedEvent event) {
+			if (task.history.generation != generation)
+				return false;
+			appendLive(tid, event);
+			return task.history.generation == generation;
+		});
+	}
+
+	private static void translateResourceRows(ResourceHistoryReplay feed, string[] rows,
+		scope bool delegate(TranslatedEvent) appendEvent)
+	{
+		foreach (row; rows)
+			if (feed.recordRow(row))
+				foreach (event; feed.replay.translateHistoryLine(row, ++feed.lineNum))
+					if (!appendEvent(event))
+						return;
+	}
+
+	void flushResourceRows(int tid)
+	{
+		auto task = host_.getTask(tid);
+		if (auto load = tid in resourceLoads_)
+		{
+			(*load).bufferedFeeds ~= cast(string[]) null;
+			return;
+		}
+		auto feed = task.history.resourceReplay;
+		if (feed is null)
+			return;
+		auto generation = task.history.generation;
+		foreach (event; feed.replay.flushHistoryReplay())
+		{
+			if (task.history.generation != generation)
+				return;
+			appendLive(tid, event);
+		}
+	}
+
+	void appendLive(int tid, TranslatedEvent event)
+	{
+		auto task = host_.getTask(tid);
+		assert(task.resource.isVirtual);
+		if (task.history.resourceResolution.kind != TaskHistoryResolutionKind.access)
+			return;
+		auto payload = JSONFragment(event.translated);
+		auto ts = event.ts.stdTime;
+		auto envelope = Data(toJson(TaskEventEnvelope(tid, ts, payload)).representation);
+		auto seq = task.history.appendLive(envelope, event.raw);
+		publishResourceEvent(task, seq, event);
+	}
+
+	private void publishResourceEvent(const TaskData* task, size_t seq, TranslatedEvent event)
+	{
+		if (seq != cast(size_t) -1)
+			host_.sendToSubscribed(task.tid, Data(toJson(historyFrame(task.tid, seq,
+				event.ts.stdTime, JSONFragment(event.translated), task.history.baseAt(seq))).representation));
+		host_.resourceFeedActivity(task.tid);
 	}
 
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
@@ -2941,7 +3277,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 	UnavailableHistory[] reports;
 	string[] sent;
 
-	this()
+	this(bool resource = false)
 	{
 		import cydo.runtime.launch.types : NativeHistoryProfile;
 		import cydo.workflow.history.native_history : DriverHistoryTestAgent;
@@ -2952,7 +3288,16 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 		task = TaskData(tid, "local", "/tmp");
 		task.agentName = "driver";
 		task.agentSessionId = sessionId;
-		task.history.reset(Watermark.driverServed());
+		if (resource)
+		{
+			import cydo.domain.tasks.model : TaskResource;
+			import cydo.protocol : TaskResourceKind;
+			task.agentSessionId = null;
+			task.resource = TaskResource(TaskResourceKind.codex_thread, "child");
+			access.target = HistoryTarget(task.resource.kind, task.resource.id);
+		}
+		else
+			task.history.reset(Watermark.driverServed());
 
 		HistoryEventPipelineHost host;
 		host.getTask = (int t) => t == tid ? &task : null;
@@ -2971,6 +3316,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 			assert(t == tid);
 			reports ~= resolution.requireUnavailable();
 		};
+		host.subscribers = (int) => cast(WebSocketAdapter[]) null;
 		pipeline = new HistoryEventPipeline(host);
 	}
 }
@@ -3188,6 +3534,120 @@ unittest
 		}
 		assert(receipts == (invalidBound && !subscribed ? 0 : 1));
 	}
+}
+
+@("A resolver failure on a resource waiter reprobe closes every reply")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import std.algorithm : canFind;
+	import cydo.protocol : TaskDiagnosticEvent;
+
+	@JSONPartial static struct Frame { @JSONOptional string type; @JSONOptional JSONFragment event; }
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	bool failResolution;
+	bool failDelivery = true;
+	pipeline.host_.resolveTaskHistory = (int) {
+		if (failResolution)
+			throw new Exception("Target adapter failed");
+		return f.resolution;
+	};
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) {
+		if (failDelivery)
+		{
+			failDelivery = false;
+			throw new Exception("Reply normalization failed");
+		}
+		return event;
+	};
+	pipeline.host_.resourceHistoryInvalidated = (int) {};
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int) {};
+	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) {
+		TaskDiagnosticEvent diagnostic;
+		diagnostic.subject = subject;
+		diagnostic.body = body;
+		return toJson(diagnostic);
+	};
+
+	auto first = new StubWebSocketAdapter;
+	auto second = new StubWebSocketAdapter;
+	scope (exit) first.disconnect("test complete", DisconnectType.requested);
+	scope (exit) second.disconnect("test complete", DisconnectType.requested);
+	pipeline.handleRequestHistory(first, f.tid);
+	pipeline.handleRequestHistory(second, f.tid);
+	assert(f.reads.length == 1);
+	failResolution = true;
+	f.reads[0].fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop","uuid":"obsolete"}`, "obsolete")], 0));
+	drainNextTicks();
+	assert(first.sent.length == 1);
+	auto error = jsonParse!ErrorMessage(first.sent[0]);
+	assert(error.type == "error" && error.tid == f.tid && error.operation == "request_history");
+	assert(second.sent.length == 3);
+	assert(jsonParse!Frame(second.sent[0]).type == "task_history_start");
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!Frame(second.sent[1]).event.json);
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body.canFind("Target adapter failed"));
+	assert(jsonParse!Frame(second.sent[2]).type == "task_history_end");
+	assert(f.task.history.length == 1 && f.task.history.rawAt(0) is null);
+	assert(f.task.history.resourceResolution.kind == TaskHistoryResolutionKind.unavailable);
+}
+
+@("Resource reset restarts a queued driver reply without another request")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import std.algorithm : count;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	@JSONPartial static struct Frame { @JSONOptional string type; @JSONOptional JSONFragment event; }
+	@JSONPartial static struct Row { string uuid; }
+
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	pipeline.host_.resourceHistoryInvalidated = (int) {};
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int) {};
+
+	auto initial = new StubWebSocketAdapter;
+	auto waiting = new StubWebSocketAdapter;
+	scope (exit) initial.disconnect("test complete", DisconnectType.requested);
+	scope (exit) waiting.disconnect("test complete", DisconnectType.requested);
+	pipeline.handleRequestHistory(initial, f.tid);
+	f.reads[0].fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop","uuid":"initial"}`, "initial")], 0));
+	drainNextTicks();
+	assert(f.task.history.isLoaded);
+
+	auto access = f.resolution.requireAccess();
+	access.profile = NativeHistoryProfile(access.agent.driver, "/intermediate-profile");
+	f.resolution = TaskHistoryResolution.access(access);
+	pipeline.handleRequestHistory(waiting, f.tid);
+	assert(f.reads.length == 2 && waiting.sent.length == 0);
+
+	access.profile = NativeHistoryProfile(access.agent.driver, "/replacement-profile");
+	f.resolution = TaskHistoryResolution.access(access);
+	pipeline.resolveResource(f.tid);
+	drainNextTicks();
+	assert(f.reads.length == 3 && waiting.sent.length == 0);
+
+	f.reads[2].fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop","uuid":"new"}`, "new")], 0));
+	drainNextTicks();
+	assert(waiting.sent.count!(frame => jsonParse!Frame(frame).type == "task_history_end") == 1);
+	string[] uuids;
+	foreach (frame; waiting.sent)
+	{
+		auto event = jsonParse!Frame(frame).event;
+		if (event.json.length)
+			uuids ~= jsonParse!Row(event.json).uuid;
+	}
+	assert(uuids == ["new"]);
+	f.reads[1].fulfill(DriverHistory.init);
+	drainNextTicks();
 }
 
 @("codex-queued-resume-keeps-live-turns")
@@ -4751,7 +5211,7 @@ version (unittest)
 {
 	import cydo.agent.contract : HistoryReplay;
 
-	private class SyntheticResourceReplayAgent : ClaudeCodeAgent
+	package(cydo) class SyntheticResourceReplayAgent : ClaudeCodeAgent
 	{
 		override HistoryReplay createHistoryReplay(HistoryTarget target)
 		{
@@ -4788,6 +5248,7 @@ unittest
 		HistoryTarget(task.resource.kind, task.resource.id));
 	access.byteLimit = cast(ulong) (prefix.length + 2);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		injectAgentNameIntoSessionInit: (string event, string) => event,
@@ -4796,89 +5257,6 @@ unittest
 	pipeline.ensureHistoryLoaded(1);
 	assert(task.history.length == 1);
 	assert(task.history.rawAt(0) == prefix);
-}
-
-@("Virtual history expands within a resource generation and drops a stale expansion on reset")
-unittest
-{
-	import ae.net.asockets : DisconnectType;
-	import cydo.domain.tasks.model : TaskResource;
-	import cydo.protocol : TaskResourceKind;
-	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.web.client_hub : ClientHub;
-	import std.array : join;
-	import std.file : write;
-
-	enum tid = 1;
-	enum init = `{"type":"session/init"}`;
-	enum earlier = `{"type":"item/started","item_type":"user_message","uuid":"earlier"}`;
-	enum latest = `{"type":"item/started","item_type":"user_message","uuid":"latest"}`;
-	enum replacement = `{"type":"item/started","item_type":"user_message","uuid":"replacement"}`;
-	enum assistant = `{"type":"item/started","item_type":"text"}`;
-	enum stop = `{"type":"turn/stop"}`;
-	auto events = [init, earlier, assistant, stop, latest, assistant, stop];
-
-	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	auto path = buildPath(root, "first.jsonl");
-	auto replacementPath = buildPath(root, "replacement.jsonl");
-	write(path, events.join("\n") ~ "\n");
-	write(replacementPath, (events[0 .. 4] ~ [replacement, assistant, stop]).join("\n") ~ "\n");
-
-	auto task = TaskData(tid, "local", root);
-	task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
-	auto agent = new SyntheticResourceReplayAgent;
-	auto profile = NativeHistoryProfile(agent.driver, root);
-	auto target = HistoryTarget(task.resource.kind, task.resource.id);
-	auto hub = new ClientHub;
-	auto ws = new StubWebSocketAdapter;
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
-	hub.add(ws);
-
-	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task,
-		resolveTaskHistory: (int) => TaskHistoryResolution.access(
-			HistoryAccess(agent, profile, "session", path, target)),
-		resourceHistoryInvalidated: &hub.unsubscribeAll,
-		injectAgentNameIntoSessionInit: (string event, string) => event,
-		broadcastHistoryOperations: (int) {},
-		normalizeKnownSystemMessageMeta: (string event, int) => event,
-		historyOperations: (int, Agent) => HistoryOperations.init,
-		sendReplaySupplementalState: (WebSocketAdapter, int) {},
-		lastHistoryDelivery: &hub.lastHistoryDelivery,
-		recordHistoryDelivery: &hub.recordHistoryDelivery,
-		subscribe: &hub.subscribe,
-		onHistorySubscribed: (int) {},
-	));
-
-	void assertReplay(int start, bool earlierUser, string[] expected)
-	{
-		assert(ws.sent.length == expected.length + 3);
-		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
-		assert(header.type == "task_history_start" && header.tid == tid);
-		assert(header.window_start == start && header.history_length == events.length);
-		assert(header.user_before_window == earlierUser && header.total == expected.length);
-		foreach (i, event; expected)
-		{
-			auto frame = jsonParse!TaskEventSeqEnvelope(ws.sent[i + 1]);
-			assert(frame.seq == (i == 0 ? 0 : start + i - 1));
-			assert(frame.event.json == event);
-		}
-		assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
-		ws.sent = null;
-	}
-
-	pipeline.handleRequestHistory(ws, tid, 3);
-	assertReplay(4, true, [init, latest, assistant, stop]);
-
-	pipeline.handleRequestHistory(ws, tid, 6, 4);
-	assertReplay(1, false, events);
-
-	// The expansion reaches the queue with a valid cut. Resolving the resource
-	// while processing it discovers a replacement with the same length.
-	path = replacementPath;
-	pipeline.handleRequestHistory(ws, tid, 3, 4);
-	assertReplay(4, true, [init, replacement, assistant, stop]);
 }
 
 // Phase 2.3: the byte limit leaves an incomplete final row out of replay.
@@ -4923,6 +5301,154 @@ unittest
 		sawPrefix = true;
 	}
 	assert(sawPrefix);
+}
+
+// Phase 2.4: synthetic translation exercises the resource history store and
+// pipeline independently of native row formats.
+version (unittest) private import cydo.agent.drivers.claude : ClaudeCodeAgent;
+version (unittest) private import cydo.protocol : TaskResourceKind;
+
+version (unittest) private final class ResourceFeedReplayTestAgent : ClaudeCodeAgent
+{
+	import cydo.agent.contract : HistoryReplay;
+
+	void delegate(string row, int line) onTranslate;
+	int replayCount;
+
+	override HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target == HistoryTarget(TaskResourceKind.claude_subagent, "child"));
+		replayCount++;
+		TranslatedEvent[] pending;
+		return HistoryReplay(
+			(string row, int line) {
+				pending ~= TranslatedEvent(row, row, AbsTime.init, line);
+				if (onTranslate !is null)
+					onTranslate(row, line);
+				return cast(TranslatedEvent[]) null;
+			},
+			delegate TranslatedEvent[]() {
+				assert(0, "Resource prefix must leave the replay open");
+			},
+			() {
+				auto events = pending;
+				pending = null;
+				return events;
+			},
+		);
+	}
+}
+
+version (unittest) package(cydo) final class ResourceFeedPipelineFixture
+{
+	enum tid = 2;
+	enum prefix = `{"type":"item/started","item_type":"tool_use","item_id":"x","uuid":"prefix"}`;
+	enum live = `{"type":"turn/result","uuid":"live"}`;
+	enum tail = `{"type":"turn/stop","uuid":"tail"}`;
+	enum dropped = `{"type":"turn/stop","uuid":"unloaded"}`;
+
+	ResourceFeedReplayTestAgent agent;
+	HistoryEventPipeline pipeline;
+	TaskData task;
+	HistoryAccess access;
+	bool ownerAlive;
+	int activity;
+
+	this(string path)
+	{
+		import std.path : dirName;
+		import cydo.domain.tasks.model : TaskResource;
+		import cydo.runtime.launch.types : NativeHistoryProfile;
+
+		task = TaskData(tid, "local", dirName(path));
+		task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
+		agent = new ResourceFeedReplayTestAgent;
+		access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dirName(path)),
+			"owner", path, HistoryTarget(task.resource.kind, task.resource.id));
+		auto host = HistoryEventPipelineHost(
+			subscribers: (int) => cast(WebSocketAdapter[]) null,
+			getTask: (int id) => id == tid ? &task : null,
+			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+			injectAgentNameIntoSessionInit: (string event, string) => event,
+			resourceOwnerAlive: (int) => ownerAlive,
+			resourceFeedActivity: (int id) {
+				assert(id == tid);
+				activity++;
+			},
+			sendToSubscribed: (int, Data) {},
+			planBroadcast: delegate HistoryBroadcastPlan(int, TranslatedEvent) {
+				assert(0, "Resource events must skip the owner attention and suggestion path");
+			},
+			liveToolStarted: (int, string, ulong) {
+				assert(0, "Resource tool events must skip live tool handling");
+			},
+			liveTurnEnded: (int) {
+				assert(0, "Resource turn events must skip live turn handling");
+			},
+		);
+		pipeline = new HistoryEventPipeline(host);
+		pipeline.resolveResource(tid);
+	}
+
+	void assertEvents(string[] expected)
+	{
+		assert(task.history.isLoaded && task.history.length == expected.length);
+		foreach (i, row; expected)
+		{
+			auto entry = task.history[i];
+			assert(historyEvent(entry) == row);
+		}
+	}
+}
+
+// Phase 2.4: live feeds continue the same replay that loaded the file prefix.
+@("Resource feed discards unloaded rows and replays buffered rows once in order")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto path = buildPath(root, "child.jsonl");
+	write(path, ResourceFeedPipelineFixture.prefix ~ "\n");
+
+	foreach (mode; ["dead", "live", "exit-during-prefix"])
+	{
+		auto f = new ResourceFeedPipelineFixture(path);
+		f.ownerAlive = mode != "dead";
+		f.pipeline.appendResourceRows(f.tid, [f.dropped]);
+		f.agent.onTranslate = (string row, int line) {
+			if (row == f.tail && mode == "exit-during-prefix")
+				assert(f.activity == 0 && !f.task.history.isLoaded,
+					"Buffered contributions must stay private until the outcome is complete");
+			if (line != 1)
+				return;
+			f.pipeline.appendResourceRows(f.tid, [f.prefix, f.live, f.live]);
+			if (mode == "exit-during-prefix")
+			{
+				f.ownerAlive = false;
+				f.pipeline.flushResourceRows(f.tid);
+				f.pipeline.appendResourceRows(f.tid, [f.tail]);
+			}
+		};
+		f.pipeline.ensureHistoryLoaded(f.tid);
+		if (mode == "live")
+		{
+			f.assertEvents([]);
+			assert(f.activity == 0);
+			f.pipeline.flushResourceRows(f.tid);
+		}
+		f.assertEvents(mode == "exit-during-prefix"
+			? [f.prefix, f.live, f.tail] : [f.prefix, f.live]);
+		assert(f.agent.replayCount == 1);
+		assert(f.activity == f.task.history.length);
+
+		f.pipeline.appendResourceRows(f.tid, [f.prefix, f.live, f.tail]);
+		f.pipeline.flushResourceRows(f.tid);
+		f.assertEvents([f.prefix, f.live, f.tail]);
+		assert(f.activity == 3);
+	}
 }
 
 @("Claude pipeline replay preserves the master timeline and C3 context records")

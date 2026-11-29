@@ -10,6 +10,8 @@ import tree = cydo.agent.drivers.pi.tree;
 import translate = cydo.agent.drivers.pi.translate;
 import cydo.agent.process : AgentProcess, FramingMode, SandboxInitLaunch;
 import cydo.agent.session : AgentSession;
+import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
@@ -323,6 +325,11 @@ final class PiAgent : Agent
 	void registerHistoryPath(string id, string path, const ref NativeHistoryProfile profile)
 	{
 		historyPaths[profile.root][id] = path;
+	}
+
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+	{
+		return null;
 	}
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)

@@ -78,6 +78,15 @@ class ClientHub
 		return false;
 	}
 
+	WebSocketAdapter[] subscribers(int tid)
+	{
+		WebSocketAdapter[] result;
+		foreach (ws; clients)
+			if (isSubscribed(ws, tid))
+				result ~= ws;
+		return result;
+	}
+
 	void sendHistoryOperations(int tid, HistoryOperations operations, bool undoHistoryAppended = false)
 	{
 		Data payload;

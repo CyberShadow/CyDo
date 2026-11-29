@@ -20,7 +20,7 @@ import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonPa
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
-import cydo.agent.contract : FileRevertPreview;
+import cydo.agent.contract : FileRevertPreview, HistoryReplay;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName;
@@ -267,10 +267,35 @@ struct HistoryReplayDelivery
 
 version (unittest) package(cydo) size_t historyStoreFullTraversals;
 
+class ResourceHistoryReplay
+{
+	HistoryReplay replay;
+	int lineNum;
+	bool[string] seenUuids;
+
+	this(HistoryReplay replay)
+	{
+		assert(replay.flushHistoryReplay !is null, "Resource history requires a continuing flush");
+		this.replay = replay;
+	}
+
+	bool recordRow(string row)
+	{
+		import ae.utils.json : jsonParse;
+		@JSONPartial static struct RowIdentity { @JSONOptional string uuid; }
+		auto uuid = jsonParse!RowIdentity(row).uuid;
+		if (uuid.length == 0)
+			return true;
+		if (uuid in seenUuids)
+			return false;
+		seenUuids[uuid] = true;
+		return true;
+	}
+}
+
 struct HistoryStore
 {
-    import cydo.workflow.history.native_history : TaskHistoryResolution, TaskHistoryResolutionKind;
-
+	import cydo.workflow.history.native_history : TaskHistoryResolution, TaskHistoryResolutionKind;
 	private ulong generation_;
 	package(cydo) ContextOrder contextOrder;
 	@property ulong generation() const { return generation_; }
@@ -294,11 +319,12 @@ private:
     string[] pendingRaw_;
     bool[string] liveNativeTurnIds_;
     string[] nativeTurnIds_;
-    enum State : ubyte { uninitialized, loaded, deferred, loading, resourceDeferred, resourceLoaded }
+    enum State : ubyte { uninitialized, loaded, resourceLoaded, deferred, resourceDeferred, loading }
     State     state_ = State.uninitialized;
     Watermark watermark_;
     ubyte historyMode_;
     TaskHistoryResolution resourceResolution_;
+    ResourceHistoryReplay resourceReplay_;
 
     void assertInitialized() const
     {
@@ -346,9 +372,6 @@ public:
         return (uuid in persistedUserIdentities_) !is null;
     }
 
-    // -------- queries (any initialized state) --------
-
-    @property bool isLoaded() const { return state_ == State.loaded || state_ == State.resourceLoaded; }
     @property bool hasResourceResolution() const
     {
         return state_ == State.resourceDeferred || state_ == State.resourceLoaded;
@@ -360,6 +383,11 @@ public:
         return resourceResolution_;
     }
 
+    @property ResourceHistoryReplay resourceReplay() { return resourceReplay_; }
+
+    // -------- queries (any initialized state) --------
+
+    @property bool isLoaded() const { return state_ == State.loaded || state_ == State.resourceLoaded; }
     @property bool isLoading() const { return state_ == State.loading; }
     @property bool isDriverServed() const { return watermark_.isDriverServed; }
 
@@ -640,6 +668,7 @@ public:
         liveNativeTurnIds_ = null;
         nativeTurnIds_ = null;
         historyMode_ = 0;
+        resourceReplay_ = null;
         watermark_ = wm;
         state_ = state;
         foreach (ref event; retained)
@@ -656,22 +685,32 @@ public:
     /// snapshotted at reset() time and returns the parsed loaded portion.
     /// HistoryStore splices the loaded portion with the pending buffer atomically
     /// and flips to loaded state. Asserts state == deferred on entry.
-    void load(scope LoadedHistory delegate(ulong maxBytes) loader)
+    bool load(scope LoadedHistory delegate(ulong maxBytes) loader)
     {
         assert(state_ == State.deferred, "HistoryStore.load requires deferred state");
         assert(!isDriverServed);
+        auto generation = generation_;
         auto loaded = loader(watermark_.maxBytes);
-        install(loaded, 0);
-        state_ = State.loaded;
+        return installCurrent(generation, loaded);
     }
 
     package(cydo) bool installResource(ulong generation, ref LoadedHistory loaded,
-        ubyte mode)
+        ResourceHistoryReplay replay, ubyte mode, bool diagnostic,
+        ref LoadedHistory feeds, bool missing = false)
     {
         if (generation != generation_)
             return false;
         assert(state_ == State.resourceDeferred);
+        if (diagnostic || missing)
+        {
+            pendingEvents_ = DataVec();
+            pendingRaw_ = null;
+        }
         install(loaded, mode);
+        appendLoaded(feeds);
+        resourceReplay_ = replay;
+        if (missing)
+            resourceResolution_.markResourceMissing();
         state_ = State.resourceLoaded;
         return true;
     }
@@ -680,7 +719,7 @@ public:
     /// `visit` returns true. It may replace the event it is given.
     void amendPending(scope bool delegate(ref Data event) visit)
     {
-        assert(state_ == State.deferred || state_ == State.loading,
+        assert(state_ == State.deferred || state_ == State.loading || state_ == State.resourceDeferred,
             "amendPending requires an unloaded store");
         foreach_reverse (i; 0 .. pendingEvents_.length)
         {
@@ -705,22 +744,25 @@ public:
         assert(generation == generation_, "Driver load completed for a reset store");
         assert(state_ == State.loading && isDriverServed);
         nativeTurnIds_ = replayNativeTurns ~ nativeTurnIds_;
-        install(loaded, mode, skipPending);
-        state_ = State.loaded;
+        installCurrent(generation, loaded, mode, skipPending);
     }
 
 private:
+    bool installCurrent(ulong generation, ref LoadedHistory loaded, ubyte mode = 0,
+        scope bool delegate(const(char)[] envelope) skipPending = null)
+    {
+        if (generation != generation_)
+            return false;
+        assert(state_ == State.deferred || state_ == State.loading);
+        install(loaded, mode, skipPending);
+        state_ = State.loaded;
+        return true;
+    }
+
     void install(ref LoadedHistory loaded, ubyte mode,
         scope bool delegate(const(char)[] envelope) skipPending = null)
     {
-        foreach (i, ref ev; loaded.history)
-        {
-            auto raw = (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
-            indexReference(ev, raw);
-            history_ ~= ev;
-            rawSource_ ~= raw;
-            sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
-        }
+        appendLoaded(loaded);
         size_t nextReceipt, nextDiagnostic;
         foreach (i, ref ev; pendingEvents_)
         {
@@ -741,6 +783,18 @@ private:
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         historyMode_ = mode;
+    }
+
+    void appendLoaded(ref LoadedHistory loaded)
+    {
+        foreach (i, ref ev; loaded.history)
+        {
+            auto raw = (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
+            indexReference(ev, raw);
+            history_ ~= ev;
+            rawSource_ ~= raw;
+            sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
+        }
     }
 
     // -------- invariants --------
@@ -3310,8 +3364,8 @@ unittest
     HistoryStore store;
     auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
     store.resetResource(resolution);
-    LoadedHistory loaded;
-    auto installed = store.installResource(store.generation, loaded, 0);
+    LoadedHistory loaded, feeds;
+    auto installed = store.installResource(store.generation, loaded, null, 0, false, feeds);
     assert(installed);
 
     auto generation = store.generation;
@@ -3339,9 +3393,9 @@ unittest
 
     HistoryStore store;
     store.resetResource(TaskHistoryResolution.unavailableResourceLookup("test resource"));
-    LoadedHistory loaded;
+    LoadedHistory loaded, feeds;
     loaded.history ~= Data("resource prefix");
-    auto installed = store.installResource(store.generation, loaded, 0);
+    auto installed = store.installResource(store.generation, loaded, null, 0, false, feeds);
     assert(installed);
     assert(store.length == 1);
     assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");

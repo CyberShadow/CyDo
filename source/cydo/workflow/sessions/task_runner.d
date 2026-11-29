@@ -26,7 +26,7 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : AbortedToolCallCorrection, AgentSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -51,9 +51,9 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, Pr
 	UnavailableHistoryKind, resolveNativeHistoryContext;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState,
+import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, ResourceDiscovery,
 	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
-	TaskData, TaskStatus, ownerTid;
+	TaskData, TaskResource, TaskStatus, ownerTid;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -508,6 +508,11 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(string sessionId) nativeSessionOwnershipChanged;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
+	void delegate(int owner, ResourceDiscovery[] discoveries) discoverResources;
+	void delegate(int owner, TaskResource resource, string[] rows) appendResourceRows;
+	void delegate(int owner) flushResourceRows;
+	void delegate(int tid, TranslatedEvent event) appendResourceEvent;
+	void delegate(int owner) resourceOwnerBindingChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) publishTaskSnapshot;
 	void delegate(int tid) onTaskTurnCompletedAlive;
@@ -709,6 +714,7 @@ class TaskSessionRunner
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
 	package(cydo) SharedTmpRuns sharedTmpRuns_;
+	private AgentSession[int][int] resourceSessions_;
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
 	private string[ConfiguredNativeHistoryContext] usageProfiles_;
 	private ulong nextIncarnation_;
@@ -1142,9 +1148,11 @@ class TaskSessionRunner
 		auto agent = binding is null ? selected.agent : cast(Agent) binding.agent;
 		if (task.resource.isVirtual && agent !is null && agent.driver != resourceDriver(task.resource.kind))
 			agent = null;
+		auto routes = launchTask.tid in resourceSessions_;
 		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
 		const alive = mappedSession !is null && mappedSession.alive;
-		auto base = taskCapabilities(task, agent, alive);
+		auto base = taskCapabilities(task, agent, alive,
+			task.resource.isVirtual && routes !is null && task.tid in *routes);
 		if (selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);
@@ -1350,12 +1358,49 @@ class TaskSessionRunner
 			host_.usageSessionEnded(tid);
 		if (!publish)
 			return;
+		if (host_.resourceOwnerBindingChanged !is null)
+			host_.resourceOwnerBindingChanged(tid);
 		bool changed = previous != admitTask(*task).capabilities;
 		if (changed)
 			host_.publishTaskSnapshot(tid);
 		if (changed || cast(CodexSession) binding.session !is null
 			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
+	}
+
+	version (unittest)
+	void bindResourceTestOwner(int tid, AgentSession session, Agent agent, NativeHistoryProfile profile)
+	{
+		withTestProcessQueue(host_.getTask(tid));
+		sessions_[tid] = SessionBinding(session, agent, profile);
+		session.onExit = (int) => removeSession(tid);
+	}
+
+	version (unittest)
+	void installResourceTestOwner(int tid, AgentSession session, Agent agent, NativeHistoryProfile profile)
+	{
+		TaskSessionLaunch launch;
+		launch.processLaunch.nativeHistoryProfile = profile;
+		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
+		installTaskSession(tid, StartedTaskSession(session, agent, launch, sharedTmpRun: sharedTmpRun));
+	}
+
+	void registerResourceSession(int owner, int tid, AgentSession route)
+	{
+		auto owningSession = sessionForTask(owner);
+		assert(owningSession !is null && route !is null);
+		auto task = requireTask(tid, "Resource route requires an existing task");
+		assert(task.resource.isVirtual && ownerTid(*task, host_.getTask) == owner);
+		auto routes = &resourceSessions_.require(owner);
+		assert(tid !in *routes);
+		(*routes)[tid] = route;
+		route.onOutput = (TranslatedEvent event) {
+			auto currentRoutes = owner in resourceSessions_;
+			if (sessionForTask(owner) is owningSession && currentRoutes !is null
+				&& (*currentRoutes).get(tid, null) is route && !host_.shuttingDown())
+				host_.appendResourceEvent(tid, event);
+		};
+		host_.publishTaskSnapshot(tid);
 	}
 
 	bool forkSourceOperationInProgress(int tid)
@@ -1472,7 +1517,7 @@ class TaskSessionRunner
 		try
 			resolution = td.resourceRunState == ResourceRunState.missing
 			|| ownerAgent is null || ownerAgent.driver != resourceDriver(target.kind)
-			? TaskHistoryResolution.missingResource()
+			? TaskHistoryResolution.missingResource(sessionId: nativeSessionIdForOwnership(*host_.getTask(owner)))
 			: resolveHistoryTarget(owner, target);
 		catch (Exception error)
 			resolution = TaskHistoryResolution.unavailableResourceLookup(error.msg);
@@ -1641,14 +1686,6 @@ private:
 		import std.file : FileException, attrIsFile, getAttributes;
 		import std.stdio : StdioException;
 
-		TaskHistoryResolution missingTarget()
-		{
-			auto resolution = TaskHistoryResolution.missingResource();
-			resolution.missingResourceProfile = profile;
-			resolution.missingResourceSessionId = sessionId;
-			return resolution;
-		}
-
 		TaskHistoryResolution unavailablePath(string detail)
 		{
 			return TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -1659,13 +1696,13 @@ private:
 		{
 			if (error == ENOENT || error == ENOTDIR)
 				return target.isSession ? unavailablePath("The derived history file does not exist")
-					: missingTarget();
+					: TaskHistoryResolution.missingResource(profile, sessionId);
 			return unavailablePath(detail);
 		}
 
 		auto path = agent.historyPath(sessionId, profile, target);
 		if (!target.isSession && path.length == 0)
-			return missingTarget();
+			return TaskHistoryResolution.missingResource(profile, sessionId);
 		if (!isAbsolute(path))
 			return unavailablePath("The derived history path is unavailable");
 		try
@@ -1689,13 +1726,19 @@ public:
 	{
 		// The launch a read without a live session starts its process from
 		// is the read's own, as a fork's is; it is given up when the read settles.
+		auto resourceTid = tid;
 		if (!access.target.isSession)
 			tid = ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
 		ProcessLaunch readLaunch;
 		bool launched;
 		auto history = access.historyDriver.loadHistory(access.sessionId, access.profile,
-			() => sessionForTask(tid), () {
-				auto td = host_.getTask(tid);
+			() {
+				if (auto routes = tid in resourceSessions_)
+					if (auto route = resourceTid in *routes)
+						return *route;
+				return sessionForTask(tid);
+			}, () {
+				auto td = host_.getTask(resourceTid);
 				return td is null ? null : td.history.liveNativeTurnIds;
 			}, () {
 				assert(!launched, "A history read obtains one launch");
@@ -2309,6 +2352,8 @@ public:
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
+		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
+			host_.resourceOwnerBindingChanged(tid);
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
 		host_.openToolCalls(tid);
@@ -2344,7 +2389,17 @@ public:
 				if (!wasBound)
 					host_.publishTaskSnapshot(tid);
 				host_.startJsonlWatch(tid);
+				if (host_.resourceOwnerBindingChanged !is null)
+					host_.resourceOwnerBindingChanged(tid);
 			}
+		};
+		session.onResourceDiscovered = (ResourceDiscovery[] discoveries) {
+			if (sessionForTask(tid) is session && !host_.shuttingDown())
+				host_.discoverResources(tid, discoveries);
+		};
+		session.onResourceRows = (TaskResource resource, string[] rows) {
+			if (sessionForTask(tid) is session && !host_.shuttingDown())
+				host_.appendResourceRows(tid, resource, rows);
 		};
 
 		session.onNativeSessionPersisted = (string sessionId) {
@@ -2412,6 +2467,8 @@ public:
 				return;
 			if (auto binding = liveHistoryBinding(tid, session))
 				binding.manualClaudeCompaction = false;
+			if (host_.flushResourceRows !is null)
+				host_.flushResourceRows(tid);
 
 			current = host_.getTask(tid);
 			if (current is null)
@@ -2672,7 +2729,10 @@ public:
 				host_.finalReconcileJsonlIfPresent(tid, historyResolution);
 			}
 
+			resourceSessions_.remove(tid);
 			bool shuttingDown = host_.shuttingDown();
+			if (!shuttingDown && host_.flushResourceRows !is null)
+				host_.flushResourceRows(tid);
 			if (shuttingDown || current is null)
 			{
 				if (current !is null)
@@ -6097,6 +6157,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool canKill() const { return true; }
 	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
+	mixin ResourceSessionCallbacks;
+
 	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
@@ -6542,6 +6604,7 @@ version (unittest) package(cydo) final class DeferredExitTestSession : AgentSess
 	@property bool canKill() const { return killable; }
 	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) { nativeSessionStarted = callback; }
+	mixin ResourceSessionCallbacks;
 	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
 	Nullable!ExecFailure execFailureAtExit;
 	@property string startupFailure() { return failureAtExit; }

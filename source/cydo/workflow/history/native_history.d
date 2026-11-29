@@ -121,6 +121,23 @@ struct UnavailableHistory
 	NativeHistoryProfile profile;
 }
 
+string unavailableHistoryBody(const ref UnavailableHistory unavailable)
+{
+	auto location = "session " ~ unavailable.sessionId ~ " under "
+		~ unavailable.profile.root ~ " (agent '" ~ unavailable.agentName ~ "').\n\nCheck "
+		~ unavailable.rule.profileEnvName
+		~ " and the configured profile location, then reload the task.";
+	final switch (unavailable.kind)
+	{
+	case UnavailableHistoryKind.context:
+		return unavailable.detail;
+	case UnavailableHistoryKind.profilePath:
+		return "No history for " ~ location;
+	case UnavailableHistoryKind.driverRead:
+		return unavailable.detail ~ "\n\nThe agent was asked for " ~ location;
+	}
+}
+
 struct TaskHistoryResolution
 {
 	// The mapped owner distinguishes live access from the same configured path.
@@ -172,11 +189,23 @@ public:
 		return result;
 	}
 
-	static TaskHistoryResolution missingResource()
+	static TaskHistoryResolution missingResource(
+		NativeHistoryProfile profile = NativeHistoryProfile.init, string sessionId = null)
 	{
 		TaskHistoryResolution result;
 		result.kind_ = TaskHistoryResolutionKind.missingResource;
+		result.missingResourceProfile = profile;
+		result.missingResourceSessionId = sessionId;
 		return result;
+	}
+
+	void markResourceMissing()
+	{
+		assert(kind_ == TaskHistoryResolutionKind.access && !access_.target.isSession);
+		missingResourceProfile = access_.profile;
+		missingResourceSessionId = access_.sessionId;
+		access_ = HistoryAccess.init;
+		kind_ = TaskHistoryResolutionKind.missingResource;
 	}
 
 	static TaskHistoryResolution access(HistoryAccess value)

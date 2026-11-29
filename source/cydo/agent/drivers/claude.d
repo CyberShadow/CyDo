@@ -22,6 +22,8 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
+import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
@@ -31,7 +33,7 @@ import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsag
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
-import cydo.agent.session : AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
+import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -1023,6 +1025,11 @@ class ClaudeCodeAgent : Agent
 		catch (Exception e)
 			row.classificationError = e.msg;
 		return row;
+	}
+
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+	{
+		return null;
 	}
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
@@ -2579,6 +2586,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		if (nativeSessionStartedHandler_)
 			nativeSessionStartedHandler_(sessionId);
 	}
+
+	mixin ResourceSessionCallbacks;
 
 	@property void onOutput(void delegate(TranslatedEvent) dg)
 	{

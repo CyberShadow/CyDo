@@ -17,7 +17,7 @@ import cydo.agent.contract : SessionConfig;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision;
 import cydo.workflow.sessions.task_runner : HistoryOperationLaunchContext;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
-import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
+import cydo.agent.session : AgentSession, ResourceSessionCallbacks, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : TaskCreatedMessage, TaskData, TaskProcessQueue, TaskStatus, TaskWakeWrite, UndoPreviewMessage, UndoResultMessage, WsMessage, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -54,6 +54,8 @@ unittest
 
 	static class DeferredSession : AgentSession
 	{
+		mixin ResourceSessionCallbacks;
+
 		import cydo.agent.session : ModelChange;
 
 		Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }

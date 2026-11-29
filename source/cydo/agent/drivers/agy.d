@@ -28,8 +28,10 @@ import cydo.agent.drivers.agy_lifecycle;
 import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
+import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
-import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
@@ -622,6 +624,7 @@ unittest
 
 final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession
 {
+	mixin ResourceSessionCallbacks;
 	private struct QueuedPrompt
 	{
 		const(ContentBlock)[] content;
@@ -1759,6 +1762,12 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	}
 	void registerHistoryPath(string, string, const ref NativeHistoryProfile) {}
 	string createHistoryForkDestination(string, string, const ref NativeHistoryProfile) { return null; }
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+	{
+		assert(owner.target.isSession, "Driver supports only whole-session history");
+		return null;
+	}
+
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession, "Driver supports only whole-session history");

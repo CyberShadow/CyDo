@@ -34,6 +34,8 @@ version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 
 import cydo.foundation.system.framing : isSystemFramed;
+import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
@@ -48,7 +50,7 @@ public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent;
-import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -171,6 +173,11 @@ class CodexAgent : DriverServedHistoryAgent
 	private ModelSpec[string] modelAliasOverrides;
 	private string systemKeyword_;
 	private string lastMcpConfigPath_;
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+	{
+		return null;
+	}
+
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession, "Driver supports only whole-session history");
@@ -2930,6 +2937,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		return threadStartError_ is null ? null : threadStartError_.msg;
 	}
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
+
+	mixin ResourceSessionCallbacks;
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	package(cydo) void delegate() onSharedKill;

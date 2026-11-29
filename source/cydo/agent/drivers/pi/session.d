@@ -1154,6 +1154,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		return false;
 	}
 	@property bool canKill() const { return connection.canKill() || (defaultsProbe !is null && defaultsProbe.process.canKill); }
+	mixin ResourceSessionCallbacks;
+
 	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
 	@property string killScope() const { return "SIGKILL the Pi session processes"; }
 	@property bool alive() { return !connection.exited() || defaultsProbe !is null; }

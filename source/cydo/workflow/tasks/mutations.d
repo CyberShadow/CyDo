@@ -2645,7 +2645,7 @@ unittest
 	import cydo.agent.drivers.codex : AppServerProcess, CodexForkSourceOwner,
 		ThreadForkOutcome, makeUnattachedCodexSessionForTest;
 	import cydo.agent.drivers.codex.history : CodexHistoryMode;
-	import cydo.agent.session : TaskWakeFailed;
+	import cydo.agent.session : ResourceSessionCallbacks, TaskWakeFailed;
 	import cydo.domain.storage.persistence : LoadedHistory;
 	import cydo.domain.task_types.catalog : TaskTypeCatalog;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;

@@ -3,6 +3,7 @@ module cydo.web.history_delivery_test;
 version (unittest):
 
 import std.format : format;
+import std.path : buildPath;
 import std.string : representation;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
@@ -12,16 +13,17 @@ import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
-import cydo.agent.contract : Agent, DriverHistory;
+import cydo.agent.contract : Agent, DriverHistory, HistoryTarget;
 import cydo.domain.tasks.history_operations : HistoryOperations;
 import cydo.domain.tasks.model : HistoryOperationsMessage, TaskData, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
-import cydo.foundation.testing : drainNextTicks;
+import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame;
 import cydo.workflow.history.native_history : HistoryAccess, TaskHistoryResolution;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, HistoryBroadcastPlan,
-	HistoryEventPipeline, HistoryEventPipelineHost, StubWebSocketAdapter, finishEnrichmentHistoryRead;
+	HistoryEventPipeline, HistoryEventPipelineHost, ResourceFeedPipelineFixture, StubWebSocketAdapter,
+	SyntheticResourceReplayAgent, finishEnrichmentHistoryRead;
 
 unittest
 {
@@ -484,4 +486,354 @@ unittest
 	assertDelta(ws.sent[1], 0, "text_delta", "first second");
 	assertDelta(ws.sent[2], 1, "output_delta", "tool output");
 	assertDelta(mixedTypeLiveFrame, 1, "output_delta", "tool output");
+}
+
+version (unittest) private final class ResourceHistoryTabs
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.web.client_hub : ClientHub;
+
+	ClientHub hub;
+	StubWebSocketAdapter requester;
+	StubWebSocketAdapter survivor;
+
+	this(HistoryEventPipeline pipeline)
+	{
+		hub = new ClientHub;
+		requester = new StubWebSocketAdapter;
+		survivor = new StubWebSocketAdapter;
+		hub.add(requester);
+		hub.add(survivor);
+		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.subscribe = &hub.subscribe;
+		pipeline.host_.onHistorySubscribed = (int) {};
+		pipeline.host_.isSubscribed = &hub.isSubscribed;
+		pipeline.host_.subscribers = &hub.subscribers;
+		pipeline.host_.lastHistoryDelivery = &hub.lastHistoryDelivery;
+		pipeline.host_.recordHistoryDelivery = &hub.recordHistoryDelivery;
+		pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
+		pipeline.host_.sendBufferedHistory = &hub.sendToSubscribedExcept;
+	}
+
+	void close()
+	{
+		requester.disconnect("test complete", DisconnectType.requested);
+		survivor.disconnect("test complete", DisconnectType.requested);
+	}
+
+	static void assertRows(int tid, string[] frames, string[] expected)
+	{
+		assert(frames.length == expected.length);
+		foreach (seq, event; expected)
+		{
+			auto frame = jsonParse!TaskEventSeqEnvelope(frames[seq]);
+			assert(frame.tid == tid && frame.seq == seq && frame.event.json == event);
+		}
+	}
+
+	static void assertReply(int tid, string[] frames, string[] expected, bool hasOperations = true)
+	{
+		assert(frames.length == expected.length + (hasOperations ? 3 : 2));
+		auto start = jsonParse!TaskHistoryStartMessage(frames[0]);
+		assert(start.type == "task_history_start" && start.tid == tid && start.total == expected.length);
+		assertRows(tid, frames[1 .. 1 + expected.length], expected);
+		if (hasOperations)
+			assert(jsonParse!HistoryOperationsMessage(frames[$ - 2]).type == "history_operations");
+		assert(frames[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
+	}
+}
+
+@("Superseded resource driver reads each settle against the current lineage")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	foreach (rejectOld; [false, true])
+	foreach (settleStaleFirst; [false, true])
+	{
+		auto f = new DriverHistoryPipelineFixture(true);
+		auto pipeline = f.pipeline;
+		auto tabs = new ResourceHistoryTabs(pipeline);
+		scope (exit) tabs.close();
+		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		f.reads[0].fulfill(DriverHistory.init);
+		drainNextTicks();
+		tabs.assertReply(f.tid, tabs.survivor.sent, []);
+		tabs.survivor.sent = null;
+		f.task.history.resetResource(f.resolution);
+		pipeline.host_.makeTaskDiagnosticEventJson = delegate string(string subject, string body) {
+			assert(0, "The superseded read cannot publish its error");
+		};
+		auto first = tabs.requester;
+		auto second = new StubWebSocketAdapter;
+		scope (exit) second.disconnect("test complete", DisconnectType.requested);
+		pipeline.handleRequestHistory(first, f.tid);
+		auto access = f.resolution.requireAccess();
+		access.profile = NativeHistoryProfile(access.agent.driver, "/new-profile");
+		f.resolution = TaskHistoryResolution.access(access);
+		pipeline.resolveResource(f.tid);
+		pipeline.handleRequestHistory(second, f.tid);
+		assert(f.reads.length == 3);
+		void settleStale()
+		{
+			if (rejectOld)
+				f.reads[1].reject(new Exception("stale read failed"));
+			else
+				f.reads[1].fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop","uuid":"stale"}`, "stale")], 1));
+			drainNextTicks();
+		}
+		if (settleStaleFirst)
+		{
+			settleStale();
+			assert(first.sent.length == 0 && second.sent.length == 0 && tabs.survivor.sent.length == 0);
+		}
+
+		enum current = `{"type":"turn/stop","uuid":"current"}`;
+		f.reads[2].fulfill(DriverHistory([TranslatedEvent(current, "current")], 2));
+		drainNextTicks();
+		if (!settleStaleFirst)
+			settleStale();
+		foreach (ws; [first, second])
+			tabs.assertReply(f.tid, ws.sent, [current]);
+		tabs.assertRows(f.tid, tabs.survivor.sent, [current]);
+		assert(f.task.history.length == 1 && f.task.history.rawAt(0) == "current");
+	}
+}
+
+
+@("Virtual history expands within a resource generation and drops a stale expansion on reset")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.domain.tasks.model : TaskResource;
+	import cydo.protocol : TaskResourceKind;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.web.client_hub : ClientHub;
+	import std.array : join;
+	import std.file : write;
+
+	enum tid = 1;
+	enum init = `{"type":"session/init"}`;
+	enum earlier = `{"type":"item/started","item_type":"user_message","uuid":"earlier"}`;
+	enum latest = `{"type":"item/started","item_type":"user_message","uuid":"latest"}`;
+	enum replacement = `{"type":"item/started","item_type":"user_message","uuid":"replacement"}`;
+	enum assistant = `{"type":"item/started","item_type":"text"}`;
+	enum stop = `{"type":"turn/stop"}`;
+	auto events = [init, earlier, assistant, stop, latest, assistant, stop];
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto path = buildPath(root, "first.jsonl");
+	auto replacementPath = buildPath(root, "replacement.jsonl");
+	write(path, events.join("\n") ~ "\n");
+	write(replacementPath, (events[0 .. 4] ~ [replacement, assistant, stop]).join("\n") ~ "\n");
+
+	auto task = TaskData(tid, "local", root);
+	task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
+	auto agent = new SyntheticResourceReplayAgent;
+	auto profile = NativeHistoryProfile(agent.driver, root);
+	auto target = HistoryTarget(task.resource.kind, task.resource.id);
+	auto hub = new ClientHub;
+	auto ws = new StubWebSocketAdapter;
+	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	hub.add(ws);
+
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: &hub.subscribers,
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, profile, "session", path, target)),
+		resourceHistoryInvalidated: &hub.unsubscribeAll,
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		broadcastHistoryOperations: (int) {},
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		historyOperations: (int, Agent) => HistoryOperations.init,
+		sendReplaySupplementalState: (WebSocketAdapter, int) {},
+		lastHistoryDelivery: &hub.lastHistoryDelivery,
+		recordHistoryDelivery: &hub.recordHistoryDelivery,
+		subscribe: &hub.subscribe,
+		onHistorySubscribed: (int) {},
+	));
+
+	void assertReplay(int start, bool earlierUser, string[] expected)
+	{
+		assert(ws.sent.length == expected.length + 3);
+		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+		assert(header.type == "task_history_start" && header.tid == tid);
+		assert(header.window_start == start && header.history_length == events.length);
+		assert(header.user_before_window == earlierUser && header.total == expected.length);
+		foreach (i, event; expected)
+		{
+			auto frame = jsonParse!TaskEventSeqEnvelope(ws.sent[i + 1]);
+			assert(frame.seq == (i == 0 ? 0 : start + i - 1));
+			assert(frame.event.json == event);
+		}
+		assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
+		ws.sent = null;
+	}
+
+	pipeline.handleRequestHistory(ws, tid, 3);
+	assertReplay(4, true, [init, latest, assistant, stop]);
+
+	pipeline.handleRequestHistory(ws, tid, 6, 4);
+	assertReplay(1, false, events);
+
+	// The expansion reaches the queue with a valid cut. Resolving the resource
+	// while processing it discovers a replacement with the same length.
+	path = replacementPath;
+	pipeline.handleRequestHistory(ws, tid, 3, 4);
+	assertReplay(4, true, [init, replacement, assistant, stop]);
+}
+
+
+@("Resource installation replays buffered events to the requester and publishes them to other tabs")
+unittest
+{
+	import std.file : write;
+
+	auto scratch = TestDir("a");
+	auto path = buildPath(scratch.path, "child.jsonl");
+	write(path, "");
+	auto f = new ResourceFeedPipelineFixture(path);
+	auto pipeline = f.pipeline;
+	auto tabs = new ResourceHistoryTabs(pipeline);
+	scope (exit) tabs.close();
+	auto requester = tabs.requester;
+	auto other = tabs.survivor;
+
+	foreach (ws; [requester, other])
+	{
+		pipeline.handleRequestHistory(ws, f.tid);
+		assert(tabs.hub.isSubscribed(ws, f.tid));
+		ws.sent = null;
+	}
+	assert(f.activity == 0);
+	// Model a store recheck while both tabs remain subscribed.
+	f.task.history.resetResource(TaskHistoryResolution.access(f.access));
+	write(path, f.prefix ~ "\n");
+	f.ownerAlive = true;
+	enum pending = `{"type":"turn/stop","uuid":"pending"}`;
+	f.agent.onTranslate = (string row, int line) {
+		if (line != 1)
+			return;
+		pipeline.appendLive(f.tid, TranslatedEvent(pending, pending));
+		pipeline.appendResourceRows(f.tid, [f.live]);
+		pipeline.flushResourceRows(f.tid);
+		assert(requester.sent.length == 0 && other.sent.length == 0);
+		assert(f.activity == 1); // appendLive accounts for the pending event immediately.
+	};
+	pipeline.handleRequestHistory(requester, f.tid);
+
+	auto expected = [pending, f.prefix, f.live];
+	f.assertEvents(expected);
+	assert(f.activity == expected.length);
+	@JSONPartial static struct Frame { @JSONOptional string type; @JSONOptional JSONFragment event; }
+	assert(jsonParse!Frame(requester.sent[0]).type == "task_history_start");
+	assert(jsonParse!Frame(requester.sent[$ - 1]).type == "task_history_end");
+	assert(other.sent.length == expected.length);
+	string[] replayRows;
+	foreach (payload; requester.sent)
+		if (jsonParse!Frame(payload).event.json.length)
+		{
+			auto frame = jsonParse!TaskEventSeqEnvelope(payload);
+			assert(frame.tid == f.tid && frame.seq == replayRows.length);
+			replayRows ~= frame.event.json;
+		}
+	assert(replayRows == expected);
+	foreach (i, payload; other.sent)
+	{
+		auto frame = jsonParse!TaskEventSeqEnvelope(payload);
+		assert(frame.tid == f.tid && frame.seq == i && frame.event.json == expected[i]);
+	}
+}
+
+@("File resource installs publish every outcome to surviving subscribers")
+unittest
+{
+	import std.file : mkdir, remove, write;
+
+	enum diagnostic = `{"type":"turn/stop","uuid":"diagnostic"}`;
+	enum Outcome { success, missing, readError, unavailable }
+	foreach (outcome; [Outcome.success, Outcome.missing, Outcome.readError, Outcome.unavailable])
+	{
+		auto scratch = TestDir("a");
+		auto path = buildPath(scratch.path, "child.jsonl");
+		write(path, "");
+		auto f = new ResourceFeedPipelineFixture(path);
+		auto pipeline = f.pipeline;
+		auto tabs = new ResourceHistoryTabs(pipeline);
+		scope (exit) tabs.close();
+		pipeline.host_.publishTaskSnapshot = (int) {};
+		pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) => diagnostic;
+		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		tabs.assertReply(f.tid, tabs.survivor.sent, []);
+		tabs.survivor.sent = null;
+
+		auto resolution = TaskHistoryResolution.access(f.access);
+		string[] expected;
+		final switch (outcome)
+		{
+		case Outcome.success:
+			write(path, f.prefix ~ "\n");
+			expected = [f.prefix];
+			break;
+		case Outcome.missing:
+			remove(path);
+			break;
+		case Outcome.readError:
+			// A directory at the file path raises EISDIR even when run as root.
+			remove(path);
+			mkdir(path);
+			expected = [diagnostic];
+			break;
+		case Outcome.unavailable:
+			resolution = TaskHistoryResolution.unavailableResourceLookup("resource unavailable");
+			expected = [diagnostic];
+			break;
+		}
+		pipeline.host_.resolveTaskHistory = (int) => resolution;
+		// File-backed resources do not recheck provisionally. Model the reset
+		// with a subscriber still present to exercise the install outcomes.
+		f.task.history.resetResource(resolution);
+		pipeline.handleRequestHistory(tabs.requester, f.tid);
+
+		assert(f.task.resourceMissing == (outcome == Outcome.missing));
+		f.assertEvents(expected);
+		tabs.assertRows(f.tid, tabs.survivor.sent, expected);
+		tabs.assertReply(f.tid, tabs.requester.sent, expected,
+			outcome == Outcome.success || outcome == Outcome.readError);
+	}
+}
+
+@("Driver resource completion replays a pending live event and publishes it to other tabs")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	auto tabs = new ResourceHistoryTabs(pipeline);
+	scope (exit) tabs.close();
+	pipeline.host_.resourceFeedActivity = (int) {};
+
+	pipeline.handleRequestHistory(tabs.survivor, f.tid);
+	f.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+	tabs.assertReply(f.tid, tabs.survivor.sent, []);
+	tabs.survivor.sent = null;
+	f.task.history.resetResource(f.resolution);
+
+	enum prefix = `{"type":"turn/stop","uuid":"driver-prefix"}`;
+	enum live = `{"type":"turn/stop","uuid":"pending-live"}`;
+	pipeline.handleRequestHistory(tabs.requester, f.tid);
+	assert(f.reads.length == 2);
+	pipeline.appendLive(f.tid, TranslatedEvent(live, live));
+	assert(tabs.requester.sent.length == 0 && tabs.survivor.sent.length == 0);
+
+	f.reads[1].fulfill(DriverHistory([TranslatedEvent(prefix, prefix)], 2));
+	drainNextTicks();
+
+	tabs.assertRows(f.tid, tabs.survivor.sent, [prefix, live]);
+	tabs.assertReply(f.tid, tabs.requester.sent, [prefix, live]);
 }

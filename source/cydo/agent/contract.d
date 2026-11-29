@@ -9,6 +9,8 @@ import ae.utils.promise : Promise;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.agent.session : AgentSession;
+import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.runtime.config : AgentDriver, ModelSpec;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
@@ -124,6 +126,7 @@ struct HistoryReplay
 {
 	TranslatedEvent[] delegate(string line, int lineNum) translateHistoryLine;
 	TranslatedEvent[] delegate() finishHistoryReplay;
+	TranslatedEvent[] delegate() flushHistoryReplay;
 }
 
 struct ResourceLiveState
@@ -214,6 +217,7 @@ interface Agent
 
 	/// Create fresh translation state owned by one history loader.
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init);
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content);
 
 	/// Path to the last-created MCP config temp file, or null if none.
 	/// Used for cleanup tracking (the file should be deleted when the
@@ -422,6 +426,7 @@ struct DriverHistory
 	/// Boundaries are embedded in the translated event JSON.
 	TranslatedEvent[] events;
 	ubyte mode;
+	ResourceDiscovery[] resources;
 	/// Native replay turns, including those without a visible history boundary.
 	string[] nativeTurnIds;
 }

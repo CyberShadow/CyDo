@@ -31,6 +31,8 @@ import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.framing : isSystemFramed;
+import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
@@ -38,7 +40,7 @@ import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, Ite
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
 	TurnEndReason, TurnStopEvent, UsageInfo;
-import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -666,6 +668,11 @@ class CopilotAgent : Agent
 		const ref NativeHistoryProfile profile)
 	{
 		return historyPath(sessionId, profile);
+	}
+
+	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+	{
+		return null;
 	}
 
 	private struct HistoryToolScope
@@ -1710,6 +1717,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		if (nativeSessionStartedHandler_)
 			nativeSessionStartedHandler_(sessionId);
 	}
+
+	mixin ResourceSessionCallbacks;
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property string startupFailure() { return startupFailure_; }
