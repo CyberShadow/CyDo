@@ -26,6 +26,122 @@ import { redirectEffect, shellArgumentWords } from "./shellFdTable";
 import { isFileWriteFlow } from "./contentFlow";
 import { analyzeShellDocument } from "./shellSourceTree";
 
+// GNU Bash 5.3 Reference Manual, §§5.1–5.2 (Bourne Shell Variables and
+// Bash Variables). The setup check also excludes the whole LC_* family.
+const bashSpecialVariables = new Set([
+  "BASH",
+  "BASHOPTS",
+  "BASHPID",
+  "BASH_ALIASES",
+  "BASH_ARGC",
+  "BASH_ARGV",
+  "BASH_ARGV0",
+  "BASH_CMDS",
+  "BASH_COMMAND",
+  "BASH_COMPAT",
+  "BASH_ENV",
+  "BASH_EXECUTION_STRING",
+  "BASH_LINENO",
+  "BASH_LOADABLES_PATH",
+  "BASH_MONOSECONDS",
+  "BASH_REMATCH",
+  "BASH_SOURCE",
+  "BASH_SUBSHELL",
+  "BASH_TRAPSIG",
+  "BASH_VERSINFO",
+  "BASH_VERSION",
+  "BASH_XTRACEFD",
+  "CDPATH",
+  "CHILD_MAX",
+  "COLUMNS",
+  "COMPREPLY",
+  "COMP_CWORD",
+  "COMP_KEY",
+  "COMP_LINE",
+  "COMP_POINT",
+  "COMP_TYPE",
+  "COMP_WORDBREAKS",
+  "COMP_WORDS",
+  "COPROC",
+  "DIRSTACK",
+  "EMACS",
+  "ENV",
+  "EPOCHREALTIME",
+  "EPOCHSECONDS",
+  "EUID",
+  "EXECIGNORE",
+  "FCEDIT",
+  "FIGNORE",
+  "FUNCNAME",
+  "FUNCNEST",
+  "GLOBIGNORE",
+  "GLOBSORT",
+  "GROUPS",
+  "HISTCMD",
+  "HISTCONTROL",
+  "HISTFILE",
+  "HISTFILESIZE",
+  "HISTIGNORE",
+  "HISTSIZE",
+  "HISTTIMEFORMAT",
+  "HOME",
+  "HOSTFILE",
+  "HOSTNAME",
+  "HOSTTYPE",
+  "IFS",
+  "IGNOREEOF",
+  "INPUTRC",
+  "INSIDE_EMACS",
+  "LANG",
+  "LC_ALL",
+  "LC_COLLATE",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "LC_NUMERIC",
+  "LC_TIME",
+  "LINENO",
+  "LINES",
+  "MACHTYPE",
+  "MAIL",
+  "MAILCHECK",
+  "MAILPATH",
+  "MAPFILE",
+  "OLDPWD",
+  "OPTARG",
+  "OPTERR",
+  "OPTIND",
+  "OSTYPE",
+  "PATH",
+  "PIPESTATUS",
+  "POSIXLY_CORRECT",
+  "PPID",
+  "PROMPT_COMMAND",
+  "PROMPT_DIRTRIM",
+  "PS0",
+  "PS1",
+  "PS2",
+  "PS3",
+  "PS4",
+  "PWD",
+  "RANDOM",
+  "READLINE_ARGUMENT",
+  "READLINE_LINE",
+  "READLINE_MARK",
+  "READLINE_POINT",
+  "REPLY",
+  "SECONDS",
+  "SHELL",
+  "SHELLOPTS",
+  "SHLVL",
+  "SRANDOM",
+  "TIMEFORMAT",
+  "TMOUT",
+  "TMPDIR",
+  "UID",
+  "_",
+  "histchars",
+]);
+
 // Public types
 // ---------------------------------------------------------------------------
 
@@ -1312,7 +1428,7 @@ function flattenAndUnits(unit: ParsedShellUnit): ParsedShellUnit[] | null {
   const flattened: ParsedShellUnit[] = [];
   while (pending.length > 0) {
     const current = pending.pop()!;
-    if (directCommandId(current) !== null) {
+    if (current.kind === "assignments" || directCommandId(current) !== null) {
       flattened.push(current);
       continue;
     }
@@ -1395,6 +1511,8 @@ function adaptUnitFromChildren(
     return unit.children.length === 1 ? children[0]! : listAST(children, ";");
   }
 
+  if (unit.kind === "assignments")
+    return { type: "unsupported", reason: "assignment" };
   return { type: "unsupported", reason: "opaque shell unit" };
 }
 
@@ -1686,6 +1804,20 @@ function classifyHeredocWrite(
     const steps = flattenAndUnits(unit);
     if (steps === null) return rejectSetup();
     for (const step of steps) {
+      if (step.kind === "assignments") {
+        if (
+          step.assignments.some(
+            ({ name, nameKind, operator, value }) =>
+              operator !== "=" ||
+              nameKind !== "identifier" ||
+              bashSpecialVariables.has(name) ||
+              name.startsWith("LC_") ||
+              (value !== null && value.kind !== "literal"),
+          )
+        )
+          return rejectSetup();
+        continue;
+      }
       const command = directCommand(document, step);
       if (command?.name === "cd") {
         const parsed = parseCdArgs(command);

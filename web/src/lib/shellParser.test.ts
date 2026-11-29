@@ -521,8 +521,13 @@ function opaqueUnits(
 ): Extract<ParsedShellUnit, { kind: "opaque" }>[] {
   if (unit.kind === "opaque") return [unit];
   if (unit.kind === "redirected_statement") return opaqueUnits(unit.body);
-  if (unit.kind === "command") return [];
-  return unit.children.flatMap(opaqueUnits);
+  if (
+    unit.kind === "program" ||
+    unit.kind === "list" ||
+    unit.kind === "pipeline"
+  )
+    return unit.children.flatMap(opaqueUnits);
+  return [];
 }
 
 describe.sequential("shell parser service", () => {
@@ -2822,23 +2827,135 @@ describe.sequential("shell parser service", () => {
     expect(heredoc.headerLineBreakSpan).toEqual({ start: 22, end: 23 });
   });
 
-  it("represents a standalone variable assignment as an opaque unit", async () => {
-    const service = await freshRealByteService();
-    const source = "FOO=bar";
-    const result = await service.loadParsedShellDocument(source);
+  it.each([
+    [
+      "X=1",
+      [
+        {
+          span: { start: 0, end: 3 },
+          name: "X",
+          nameSpan: { start: 0, end: 1 },
+          value: { kind: "literal", value: "1", rawSpan: { start: 2, end: 3 } },
+        },
+      ],
+    ],
+    [
+      "X=1 Y=2",
+      [
+        {
+          span: { start: 0, end: 3 },
+          name: "X",
+          nameSpan: { start: 0, end: 1 },
+          value: { kind: "literal", value: "1", rawSpan: { start: 2, end: 3 } },
+        },
+        {
+          span: { start: 4, end: 7 },
+          name: "Y",
+          nameSpan: { start: 4, end: 5 },
+          value: { kind: "literal", value: "2", rawSpan: { start: 6, end: 7 } },
+        },
+      ],
+    ],
+    [
+      "X=$(pwd)",
+      [
+        {
+          span: { start: 0, end: 8 },
+          name: "X",
+          nameSpan: { start: 0, end: 1 },
+          value: { kind: "nonliteral", rawSpan: { start: 2, end: 8 } },
+        },
+      ],
+    ],
+  ] as const)(
+    "normalizes standalone assignments in %s",
+    async (source, assignments) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
 
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.document.program.children).toEqual([
+      expect(document.program.children).toMatchObject([
+        {
+          kind: "assignments",
+          span: { start: 0, end: source.length },
+          assignments,
+        },
+      ]);
+      expect(document.commands).toEqual([]);
+      expect(document.redirects).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["X+=x", "+="],
+    ["X+=", "+="],
+    ["X=x", "="],
+  ] as const)(
+    "publishes the same operator for standalone and prefix %s",
+    async (source, operator) => {
+      const service = await freshRealByteService();
+      const standalone = await loadRealDocument(service, source);
+      const [unit] = standalone.program.children;
+      if (unit?.kind !== "assignments")
+        throw new Error("expected an assignment unit");
+      expect(unit.assignments.map((assignment) => assignment.operator)).toEqual(
+        [operator],
+      );
+      const prefix = await loadRealDocument(service, source + " cat f");
+      expect(
+        prefix.commands[0]?.assignments.map(
+          (assignment) => assignment.operator,
+        ),
+      ).toEqual([operator]);
+    },
+  );
+
+  it.each([
+    ["X[$(pwd)]=1", "X[$(pwd)]", "nonliteral", "literal"],
+    ["X[0]=1", "X[0]", "nonliteral", "literal"],
+    ["X=a:~", "X", "identifier", "nonliteral"],
+    ["X='a':~", "X", "identifier", "nonliteral"],
+    ["X=a:'~'", "X", "identifier", "literal"],
+  ] as const)(
+    "normalizes assignment expansion in %s",
+    async (source, name, nameKind, valueKind) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      const [unit] = document.program.children;
+      if (unit?.kind !== "assignments")
+        throw new Error("expected an assignment unit");
+      expect(unit.assignments).toHaveLength(1);
+      const [assignment] = unit.assignments;
+      expect(assignment?.name).toBe(name);
+      expect(assignment?.nameKind).toBe(nameKind);
+      expect(assignment?.value?.kind).toBe(valueKind);
+    },
+  );
+
+  it("keeps export declarations opaque", async () => {
+    const service = await freshRealByteService();
+    const source = "export X=1";
+    const document = await loadRealDocument(service, source);
+
+    expect(document.program.children).toEqual([
       {
         kind: "opaque",
         span: { start: 0, end: source.length },
-        nodeType: "variable_assignment",
+        nodeType: "declaration_command",
         reason: "unsupported_construct",
       },
     ]);
-    expect(result.document.commands).toEqual([]);
-    expect(result.document.redirects).toEqual([]);
+  });
+
+  it("reports a native missing node for a redirected standalone assignment", async () => {
+    const service = await freshRealByteService();
+
+    await expect(
+      service.loadParsedShellDocument("X=1 >f"),
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "unsafe_shell_syntax",
+      issue: "missing_node",
+    });
   });
 
   it("preserves the canonical list node span separately from its heredoc header", async () => {
@@ -3122,6 +3239,36 @@ describe.sequential("shell parser service", () => {
         }, source).not.toThrow();
       },
     );
+
+    it("rejects malformed standalone assignment units", async () => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, "X=1 Y=2");
+      const unit = document.program.children[0];
+      if (unit?.kind !== "assignments")
+        throw new Error("expected an assignments unit");
+
+      const corruptions = [
+        ["empty assignment list", { ...unit, assignments: [] }],
+        [
+          "assignments out of source order",
+          { ...unit, assignments: [...unit.assignments].reverse() },
+        ],
+        [
+          "assignment outside the unit span",
+          { ...unit, span: { ...unit.span, end: 3 } },
+        ],
+      ] as const;
+
+      for (const [label, corrupted] of corruptions)
+        expectParsedShellDocumentInvariant(
+          service,
+          {
+            ...document,
+            program: { ...document.program, children: [corrupted] },
+          },
+          label,
+        );
+    });
 
     it("rejects malformed opaque units", async () => {
       const service = await freshRealByteService();

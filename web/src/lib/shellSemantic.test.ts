@@ -1668,12 +1668,11 @@ describe("echo in lists (R6: unified classifier)", () => {
 // ---------------------------------------------------------------------------
 
 describe("heredoc writes", () => {
-  // Standalone assignments are opaque until P2 normalizes them as setup.
-  it("keeps standalone assignment setup on the unsupported path", async () => {
-    const command = "X=1\ncat >f.md <<'EOF'\nbody\nEOF";
-    await expect(parseShellSemantic(command)).resolves.toMatchObject({
-      ok: false,
-      code: "invalid_heredoc",
+  it("accepts standalone literal assignment setup before a Markdown heredoc write", async () => {
+    const command = "X=1\ncat >f.md <<'EOF'\n# Title\nEOF";
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: { kind: "write", command, output: undefined },
     });
     const parsed = await loadParsedShellDocument(command);
     assert(parsed.ok);
@@ -1685,13 +1684,72 @@ describe("heredoc writes", () => {
         { kind: "text" },
         {
           kind: "embed",
-          content: { language: "markdown", text: "body" },
+          content: { language: "markdown", text: "# Title" },
           presentation: { kind: "rich" },
         },
         { kind: "text" },
       ],
     });
   });
+
+  it.each([
+    "CDPATH=/\ncd tmp\ncat >b <<B\ny\nB\nls -l b && sed -n '1,2p' b",
+    "PATH=/x\ncat >b <<B\ny\nB",
+    "LC_MEASUREMENT=C\ncat >b <<B\ny\nB",
+  ])(
+    "rejects Bash special variables in leading writer setup in %j",
+    async (source) => {
+      await expect(parseShellSemantic(source)).resolves.toEqual({
+        ok: false,
+        code: "invalid_heredoc",
+        reason:
+          "only leading setup commands are supported before a heredoc write",
+      });
+    },
+  );
+
+  it.each([
+    "X=$(pwd)",
+    "X+=x",
+    "X+=",
+    "X[$(pwd)]=1",
+    "X[0]=1",
+    "X=~",
+    "X=a:~",
+    "X=a:~+/dir",
+    "X='a':~",
+    "X=(one two)",
+    "X=$HOME",
+    "X=$((1+2))",
+  ])("rejects %s as standalone heredoc write setup", async (assignment) => {
+    const command = assignment + "\ncat >f.md <<'EOF'\n# Title\nEOF";
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: false,
+      code: "invalid_heredoc",
+      reason:
+        "only leading setup commands are supported before a heredoc write",
+    });
+  });
+
+  it.each([
+    "X='~'",
+    "X=a:'~'",
+    'X="a:~"',
+    "X=a:\\~",
+    "X=a\\:~",
+    'X=a:~""',
+    "X=x~",
+    "X=",
+  ])(
+    "accepts %s as literal standalone heredoc write setup",
+    async (assignment) => {
+      const command = assignment + "\ncat >f.md <<'EOF'\n# Title\nEOF";
+      await expect(parseShellSemantic(command)).resolves.toEqual({
+        ok: true,
+        value: { kind: "write", command, output: undefined },
+      });
+    },
+  );
 
   it.each([
     "cat >café.md <<EOF",

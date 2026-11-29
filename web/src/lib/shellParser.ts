@@ -59,10 +59,14 @@ type ParsedShellArgument = Readonly<{
   synthetic: boolean;
 }>;
 
+const assignmentIdentifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 type ParsedShellAssignment = Readonly<{
   span: ParsedShellSpan;
   name: string;
   nameSpan: ParsedShellSpan;
+  nameKind: "identifier" | "nonliteral";
+  operator: "=" | "+=";
   value: ParsedShellWord | null;
 }>;
 
@@ -188,6 +192,11 @@ export type ParsedShellCommand = Readonly<{
 }>;
 
 export type ParsedShellUnit =
+  | Readonly<{
+      kind: "assignments";
+      span: ParsedShellSpan;
+      assignments: readonly ParsedShellAssignment[];
+    }>
   | Readonly<{
       kind: "program";
       span: ParsedShellSpan;
@@ -1635,6 +1644,35 @@ function ensureRedirect(
   return node.id;
 }
 
+function decodeAssignmentValue(node: Node, source: string): WordDecode {
+  const value = decodeWordNode(node, source, false, null, true);
+  if (value.kind !== "literal") return value;
+
+  // A tilde prefix can start after an unquoted colon in an assignment.
+  const raw = source.slice(value.rawSpan.start, value.rawSpan.end);
+  const tokens = raw.matchAll(
+    /\\(?:\r?\n|[\s\S])|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[\s\S]/g,
+  );
+  let prefixStart = true;
+  let tildePrefix = false;
+  for (const [token] of tokens) {
+    if (token === "\\\n" || token === "\\\r\n") continue;
+    if (tildePrefix && (token === ":" || token === "/"))
+      return nonliteralWord(node.type, value.rawSpan, "unsafe_unquoted", []);
+    if (
+      token.startsWith("\\") ||
+      token.startsWith("'") ||
+      token.startsWith('"')
+    )
+      tildePrefix = false;
+    if (prefixStart && token === "~") tildePrefix = true;
+    prefixStart = token === ":";
+  }
+  return tildePrefix
+    ? nonliteralWord(node.type, value.rawSpan, "unsafe_unquoted", [])
+    : value;
+}
+
 function normalizeAssignment(
   node: Node,
   state: NormalizationState,
@@ -1642,12 +1680,23 @@ function normalizeAssignment(
   const nameNode = node.childForFieldName("name");
   if (nameNode === null) throw new Error("assignment has no name");
   const nameSpan = nodeSpan(nameNode);
+  const name = state.source.slice(nameSpan.start, nameSpan.end);
+  const operator = node.children.find(
+    ({ type }) => type === "=" || type === "+=",
+  )?.type;
+  if (operator !== "=" && operator !== "+=")
+    throw new Error("assignment has no operator");
   const valueNode = node.childForFieldName("value");
   return {
     span: nodeSpan(node),
-    name: state.source.slice(nameSpan.start, nameSpan.end),
+    operator,
+    name,
+    nameKind: assignmentIdentifier.test(name) ? "identifier" : "nonliteral",
     nameSpan,
-    value: valueNode === null ? null : decodeWordNode(valueNode, state.source),
+    value:
+      valueNode === null
+        ? null
+        : decodeAssignmentValue(valueNode, state.source),
   };
 }
 
@@ -1760,6 +1809,22 @@ function normalizeUnitFromChildren(
     };
   }
   if (node.type === "command") return normalizeCommand(node, state);
+  if (
+    node.type === "variable_assignment" ||
+    node.type === "variable_assignments"
+  ) {
+    const assignments =
+      node.type === "variable_assignment"
+        ? [node]
+        : node.namedChildren.filter((child) => !child.isExtra);
+    return {
+      kind: "assignments",
+      span: nodeSpan(node),
+      assignments: assignments.map((child) =>
+        normalizeAssignment(child, state),
+      ),
+    };
+  }
   const reason = isControlNode(node.type)
     ? "control_body"
     : "unsupported_construct";
@@ -2289,6 +2354,40 @@ function parsedRedirectForId(
   return redirect;
 }
 
+function assertParsedAssignment(
+  source: string,
+  outerSpan: ParsedShellSpan,
+  assignment: ParsedShellAssignment,
+): void {
+  assertParsedSpan(source, assignment.span, "assignment span");
+  assertParsedContains(outerSpan, assignment.span, "assignment containment");
+  assertParsedSpan(source, assignment.nameSpan, "assignment name span");
+  assertParsedContains(
+    assignment.span,
+    assignment.nameSpan,
+    "assignment name span",
+  );
+  if (
+    typeof assignment.name !== "string" ||
+    assignment.name.length === 0 ||
+    source.slice(assignment.nameSpan.start, assignment.nameSpan.end) !==
+      assignment.name ||
+    assignment.nameKind !==
+      (assignmentIdentifier.test(assignment.name) ? "identifier" : "nonliteral")
+  )
+    parsedShellDocumentInvariant("assignment name");
+  if (!["=", "+="].includes(assignment.operator))
+    parsedShellDocumentInvariant("assignment operator");
+  if (assignment.value !== null) {
+    assertParsedWord(source, assignment.value, "assignment value");
+    assertParsedContains(
+      assignment.span,
+      assignment.value.rawSpan,
+      "assignment value span",
+    );
+  }
+}
+
 function assertParsedCommands(document: ParsedShellDocument): void {
   if (!isParsedArray(document.commands))
     parsedShellDocumentInvariant("commands");
@@ -2315,39 +2414,7 @@ function assertParsedCommands(document: ParsedShellDocument): void {
     );
     const memberSpans: ParsedShellSpan[] = [];
     for (const assignment of command.assignments) {
-      assertParsedSpan(document.source, assignment.span, "assignment span");
-      assertParsedContains(
-        command.span,
-        assignment.span,
-        "command assignment span",
-      );
-      assertParsedSpan(
-        document.source,
-        assignment.nameSpan,
-        "assignment name span",
-      );
-      assertParsedContains(
-        assignment.span,
-        assignment.nameSpan,
-        "assignment name span",
-      );
-      if (
-        typeof assignment.name !== "string" ||
-        assignment.name.length === 0 ||
-        document.source.slice(
-          assignment.nameSpan.start,
-          assignment.nameSpan.end,
-        ) !== assignment.name
-      )
-        parsedShellDocumentInvariant("assignment name");
-      if (assignment.value !== null) {
-        assertParsedWord(document.source, assignment.value, "assignment value");
-        assertParsedContains(
-          assignment.span,
-          assignment.value.rawSpan,
-          "assignment value span",
-        );
-      }
+      assertParsedAssignment(document.source, command.span, assignment);
       memberSpans.push(assignment.span);
     }
     memberSpans.push(command.name.rawSpan);
@@ -2758,6 +2825,23 @@ function assertParsedUnitNode(
     provenance.commandUnits.set(command.id, unit);
     return;
   }
+  if (unit.kind === "assignments") {
+    if (!isParsedArray(unit.assignments) || unit.assignments.length === 0)
+      parsedShellDocumentInvariant("assignment unit records");
+    let end = unit.span.start;
+    for (const assignment of unit.assignments) {
+      assertParsedAssignment(source, unit.span, assignment);
+      if (assignment.span.start < end)
+        parsedShellDocumentInvariant("assignment unit order");
+      end = assignment.span.end;
+    }
+    if (
+      unit.assignments[0]!.span.start !== unit.span.start ||
+      end !== unit.span.end
+    )
+      parsedShellDocumentInvariant("assignment unit envelope");
+    return;
+  }
   if (unit.kind === "opaque") {
     const reason: unknown = unit.reason;
     if (
@@ -2940,7 +3024,8 @@ function assertParsedUnitStart(
     return start;
   }
 
-  if (unit.kind === "opaque") return unit.span.start;
+  if (unit.kind === "opaque" || unit.kind === "assignments")
+    return unit.span.start;
 
   if (unit.kind === "redirected_statement") {
     const bodyStart = childStarts[0] as number | null;
