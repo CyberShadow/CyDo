@@ -6,12 +6,9 @@ import {
   test,
 } from "./fixtures";
 
-// Default-agent coverage in the legacy master matrix.
 test(
   "quote-reply preserves the assistant's original Markdown",
-  { tag: "@claude-only" },
   async ({ page, agentType }) => {
-    test.skip(agentType !== "claude", "Exercises quote-reply with Claude");
     const markdown = [
       "Deployment Notes\n================",
       "Use __strong__ wording and *emphasis*.",

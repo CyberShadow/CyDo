@@ -9,10 +9,8 @@ import {
   test,
 } from "./fixtures";
 
-// Default-agent coverage in the legacy master matrix.
 test(
   "editing and removing a configured stylesheet updates the open page",
-  { tag: "@claude-only" },
   async ({ page, backend, agentType }) => {
     const configPath = "/tmp/playwright-home/.config/cydo/config.yaml";
     const originalConfig = readFileSync(configPath, "utf8");
