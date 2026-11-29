@@ -657,7 +657,7 @@ describe("history replay reset", () => {
     ]);
     expect(reset.replacementEvents.size).toBe(0);
     expect(reset.sessionInfo).toBeNull();
-    expect(reset.totalCost).toBe(0);
+    expect(reset.totalCost).toBeUndefined();
     expect(reset.msgIdCounter).toBe(before.msgIdCounter);
     expect(reset.historyOperations).toBeNull();
     expect(reset.trackedFiles.size).toBe(0);
@@ -725,7 +725,7 @@ describe("history replay reset", () => {
       historyLoaded: false,
       sessionInfo: null,
       sessionStatus: null,
-      totalCost: 0,
+      totalCost: undefined,
     });
     expect(reset.messages).toEqual([]);
     expect(reset.replacementEvents.size).toBe(0);

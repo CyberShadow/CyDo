@@ -169,7 +169,9 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
             Duration: {durationSec}s{apiSec > 0 && ` (${apiSec}s API)`}
           </span>
         )}
-        {d.totalCostUsd > 0 && <span>Cost: ${d.totalCostUsd.toFixed(4)}</span>}
+        {d.totalCostUsd !== undefined && d.totalCostUsd > 0 && (
+          <span>Cost: ${d.totalCostUsd.toFixed(4)}</span>
+        )}
 
         {d.stopReason && <span>Stop: {d.stopReason}</span>}
       </div>

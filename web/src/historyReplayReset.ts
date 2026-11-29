@@ -121,7 +121,7 @@ function resetTaskTimeline(
     replacementEvents: new Map(),
     sessionInfo: null,
     sessionStatus: null,
-    totalCost: 0,
+    totalCost: undefined,
     msgIdCounter: 0,
     historyLoaded: false,
     historyTotal: undefined,

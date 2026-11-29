@@ -381,7 +381,8 @@ struct TurnResultEvent
 	int num_turns;
 	int duration_ms;
 	@JSONOptional int duration_api_ms;
-	double total_cost_usd;
+	/// Omitted when the agent does not report a turn cost.
+	@JSONOptional double total_cost_usd;
 	UsageInfo usage;
 	@JSONOptional ModelUsageInfo[string] model_usage;
 	@JSONOptional JSONFragment[] permission_denials;
@@ -406,7 +407,7 @@ struct SessionSummaryEvent
 struct SessionCostEvent
 {
 	string type = "session/cost";
-	double total_cost_usd;
+	@JSONOptional double total_cost_usd;
 }
 
 /// Rate limit information.

@@ -113,6 +113,76 @@ describe("session/status reducer", () => {
   });
 });
 
+describe("Codex turn result cost", () => {
+  const resultWithoutCost = {
+    type: "turn/result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    duration_ms: 1,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  } as const;
+
+  it("leaves session cost unknown when the first result omits cost", () => {
+    const state = { ...makeTaskState(1), driver: "codex" } as const;
+
+    const next = reduceMessage(state, resultWithoutCost);
+
+    expect(next.totalCost).toBeUndefined();
+  });
+
+  it("preserves a known session cost when a later result omits cost", () => {
+    const state = { ...makeTaskState(1), driver: "codex" } as const;
+    const withCost = reduceMessage(state, {
+      ...resultWithoutCost,
+      total_cost_usd: 0.03,
+    });
+
+    const next = reduceMessage(withCost, resultWithoutCost);
+
+    expect(next.totalCost).toBe(0.03);
+  });
+
+  it("replaces a known session cost with an explicitly reported zero", () => {
+    const state = {
+      ...makeTaskState(1),
+      driver: "codex",
+      totalCost: 0.03,
+    } as const;
+
+    const next = reduceMessage(state, {
+      ...resultWithoutCost,
+      total_cost_usd: 0,
+    });
+
+    expect(next.totalCost).toBe(0);
+  });
+});
+
+describe("Claude session cost", () => {
+  it("preserves a reported total through cost events that omit it", () => {
+    const state = { ...makeTaskState(1), driver: "claude" } as const;
+    const withCost = reduceMessage(state, {
+      type: "session/cost",
+      total_cost_usd: 0.03,
+    });
+    expect(withCost.totalCost).toBe(0.03);
+
+    const afterCostState = reduceMessage(withCost, { type: "session/cost" });
+    expect(afterCostState.totalCost).toBe(0.03);
+
+    const afterError = reduceMessage(afterCostState, {
+      type: "turn/result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 1,
+      duration_ms: 1,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    });
+    expect(afterError.totalCost).toBe(0.03);
+  });
+});
+
 describe("task diagnostic reducer", () => {
   it("keeps an out-of-turn terminal diagnostic as a top-level message", () => {
     const state = {

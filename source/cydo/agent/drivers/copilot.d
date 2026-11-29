@@ -489,6 +489,18 @@ class CopilotAgent : Agent
 		assert(events[0].ts.stdTime == SysTime.fromISOExtString("2026-03-30T14:29:14.993Z").stdTime);
 	}
 
+	unittest
+	{
+		import std.algorithm.searching : canFind;
+
+		auto events = translateHistoryLine(
+			`{"type":"assistant.turn_end","id":"turn-end","data":{}}`, 1);
+		assert(events.length == 1);
+		auto translated = events[0].translated;
+		assert(translated.canFind(`"type":"turn/result"`), translated);
+		assert(!translated.canFind(`"total_cost_usd"`), translated);
+	}
+
 	// ---- History / fork ----
 
 	string historyPath(string sessionId, const ref NativeHistoryProfile profile)
@@ -664,7 +676,6 @@ class CopilotAgent : Agent
 				histTrEv.is_error       = false;
 				histTrEv.num_turns      = 1;
 				histTrEv.duration_ms    = 0;
-				histTrEv.total_cost_usd = 0.0;
 				histTrEv.usage          = UsageInfo(0, 0);
 				evStrings = [toJson(histTrEv)];
 				break;
@@ -2147,7 +2158,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		trEv.is_error       = false;
 		trEv.num_turns      = 1;
 		trEv.duration_ms    = 0;
-		trEv.total_cost_usd = 0.0;
 		trEv.result         = lastResultText;
 		trEv.usage          = UsageInfo(0, 0);
 		emitEvent(toJson(trEv), currentRawJson_);
@@ -3901,9 +3911,17 @@ unittest
 
 unittest
 {
+	import std.algorithm.searching : canFind;
+
 	auto session = new CopilotSession(null, 1, "session-idle", "", ".");
 	int abandonments;
 	session.onToolCallsAbandoned = () { abandonments++; };
+
+	string[] results;
+	session.onOutput = (TranslatedEvent event) {
+		if (event.translated.canFind(`"type":"turn/result"`))
+			results ~= event.translated;
+	};
 
 	SdkEvent idle;
 	idle.timestamp = "2026-03-30T14:29:14.993Z";
@@ -3911,6 +3929,8 @@ unittest
 	idle.data = jsonParse!(typeof(idle.data))(`{}`);
 	session.handleEvent(idle);
 	assert(abandonments == 1);
+	assert(results.length == 1);
+	assert(!results[0].canFind(`"total_cost_usd"`), results[0]);
 }
 
 unittest

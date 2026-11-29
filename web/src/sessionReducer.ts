@@ -890,7 +890,7 @@ function reduceResultMessage(
   const id = `result-${++t.msgIdCounter}`;
   const resultExtraFields = getExtras(msg);
   t.sessionStatus = null;
-  t.totalCost = msg.total_cost_usd || t.totalCost;
+  t.totalCost = msg.total_cost_usd ?? t.totalCost;
   messages.push(
     b.adopt<DisplayMessage>({
       id,
@@ -2299,7 +2299,11 @@ function reduceEvent(
       return reduceSummary(b, s, msg, seq);
 
     case "session/cost": {
-      if (s.totalCost === msg.total_cost_usd) return s;
+      if (
+        msg.total_cost_usd === undefined ||
+        s.totalCost === msg.total_cost_usd
+      )
+        return s;
       const t = b.object(s);
       t.totalCost = msg.total_cost_usd;
       return t;

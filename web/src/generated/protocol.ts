@@ -246,7 +246,7 @@ export interface TurnResultEvent {
   num_turns: number;
   duration_ms: number;
   duration_api_ms?: number;
-  total_cost_usd: number;
+  total_cost_usd?: number;
   usage: UsageInfo;
   model_usage?: Record<string, ModelUsageInfo>;
   permission_denials?: unknown[];
@@ -264,7 +264,7 @@ export interface SessionSummaryEvent {
 
 export interface SessionCostEvent {
   type: "session/cost";
-  total_cost_usd: number;
+  total_cost_usd?: number;
 }
 
 export interface SessionRateLimitEvent {

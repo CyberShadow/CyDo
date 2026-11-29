@@ -3375,6 +3375,7 @@ unittest
 	session.handleTurnCompleted(failed.params, "raw-failed");
 	auto ev = jsonParse!EmittedTurnResult(emitted[$ - 1]);
 	assert(ev.type == "turn/result");
+	assert(emitted[$ - 1].indexOf(`"total_cost_usd"`) == -1);
 	assert(ev.subtype == "error");
 	assert(ev.is_error);
 	assert(ev.result == "You've hit your usage limit.");

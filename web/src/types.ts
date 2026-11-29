@@ -96,7 +96,7 @@ export interface DisplayMessage {
     numTurns: number;
     durationMs: number;
     durationApiMs?: number;
-    totalCostUsd: number;
+    totalCostUsd?: number;
     usage: { input_tokens: number; output_tokens: number };
     modelUsage?: Record<string, ModelUsageInfo>;
     permissionDenials?: unknown[];
@@ -360,7 +360,7 @@ export interface TaskState {
   canStop: boolean;
   needsAttention: boolean;
   hasPendingQuestion: boolean;
-  totalCost: number;
+  totalCost?: number;
   alive: boolean;
   resumable: boolean;
   msgIdCounter: number;
@@ -484,7 +484,6 @@ export function makeTaskState(
     canStop,
     needsAttention,
     hasPendingQuestion,
-    totalCost: 0,
     alive,
     resumable,
     msgIdCounter: 0,

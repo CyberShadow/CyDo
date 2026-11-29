@@ -6247,6 +6247,8 @@ unittest
 /// drops uuid and session_id.
 private string normalizeTurnResult(string rawLine)
 {
+	import std.math.traits : isFinite;
+
 	static struct ClaudeUsage
 	{
 		@JSONOptional int input_tokens;
@@ -6270,10 +6272,10 @@ private string normalizeTurnResult(string rawLine)
 		string subtype;
 		bool is_error;
 		@JSONOptional string result;
-		int num_turns;
-		int duration_ms;
-		@JSONOptional int duration_api_ms;
-		double total_cost_usd;
+		@JSONOptional Nullable!int num_turns;
+		@JSONOptional Nullable!int duration_ms;
+		@JSONOptional Nullable!int duration_api_ms;
+		@JSONOptional double total_cost_usd;
 		@JSONOptional ClaudeUsage usage;
 		@JSONOptional ModelUsageInfo[string] modelUsage;
 		@JSONOptional ModelUsageInfo[string] model_usage;
@@ -6334,10 +6336,19 @@ private string normalizeTurnResult(string rawLine)
 	ev.subtype            = raw.subtype;
 	ev.is_error           = raw.is_error;
 	ev.result             = raw.result;
-	ev.num_turns          = raw.num_turns;
-	ev.duration_ms        = raw.duration_ms;
-	ev.duration_api_ms    = raw.duration_api_ms;
-	ev.total_cost_usd     = raw.total_cost_usd;
+	if (!raw.num_turns.isNull)
+		ev.num_turns = raw.num_turns.get;
+	if (!raw.duration_ms.isNull)
+		ev.duration_ms = raw.duration_ms.get;
+	if (!raw.duration_api_ms.isNull)
+		ev.duration_api_ms = raw.duration_api_ms.get;
+	// Claude's execution-failure builders use zeroes when no turn ran.
+	const placeholderCost = raw.total_cost_usd == 0 && raw.is_error
+		&& raw.subtype == "error_during_execution"
+		&& raw.num_turns == Nullable!int(0) && raw.duration_ms == Nullable!int(0)
+		&& raw.duration_api_ms == Nullable!int(0);
+	if (raw.total_cost_usd.isFinite && !placeholderCost)
+		ev.total_cost_usd = raw.total_cost_usd;
 	ev.usage              = UsageInfo(raw.usage.input_tokens, raw.usage.output_tokens);
 	if (raw.modelUsage.length > 0)
 		ev.model_usage = raw.modelUsage;
@@ -6431,6 +6442,53 @@ unittest
 	assert(translated.canFind(`"end_reason":"auto_mode_stopped"`), translated);
 }
 
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	@JSONPartial static struct CostProbe { string type; double total_cost_usd; }
+
+	enum success = `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"duration_ms":5`;
+	foreach (suffix; ["}", `,"total_cost_usd":"inf"}`, `,"total_cost_usd":"nan"}`])
+	{
+		auto translated = normalizeTurnResult(success ~ suffix);
+		assert(translated.canFind(`"type":"turn/result"`), translated);
+		assert(!translated.canFind(`"total_cost_usd"`), translated);
+	}
+
+	auto translated = normalizeTurnResult(success ~ `,"total_cost_usd":0}`);
+	auto result = jsonParse!CostProbe(translated);
+	assert(result.type == "turn/result" && result.total_cost_usd == 0, translated);
+
+	enum errorType = `{"type":"result","subtype":"error_during_execution","is_error":true`;
+	foreach (timing; [`,"num_turns":0`, `,"duration_ms":0`])
+	{
+		translated = normalizeTurnResult(errorType ~ timing ~ `,"duration_api_ms":0,"total_cost_usd":0}`);
+		result = jsonParse!CostProbe(translated);
+		assert(result.type == "turn/result" && result.total_cost_usd == 0, translated);
+	}
+
+	enum error = errorType ~ `,"num_turns":0,"duration_ms":0`;
+	translated = normalizeTurnResult(error ~ `,"total_cost_usd":0}`);
+	result = jsonParse!CostProbe(translated);
+	assert(result.type == "turn/result" && result.total_cost_usd == 0, translated);
+	assert(!translated.canFind(`"duration_api_ms"`), translated);
+
+	translated = normalizeTurnResult(error ~ `,"duration_api_ms":0,"total_cost_usd":0}`);
+	assert(translated.canFind(`"type":"turn/result"`), translated);
+	assert(!translated.canFind(`"total_cost_usd"`), translated);
+
+	translated = normalizeTurnResult(error ~ `,"duration_api_ms":0,"total_cost_usd":1.5}`);
+	result = jsonParse!CostProbe(translated);
+	assert(result.type == "turn/result" && result.total_cost_usd == 1.5, translated);
+
+	enum retries = `{"type":"result","subtype":"error_max_structured_output_retries",`
+		~ `"is_error":true,"num_turns":1,"duration_ms":5,"total_cost_usd":0}`;
+	translated = normalizeTurnResult(retries);
+	result = jsonParse!CostProbe(translated);
+	assert(result.type == "turn/result" && result.total_cost_usd == 0, translated);
+}
+
 /// Translate "summary" event to session/summary.
 private string translateSummary(string rawLine)
 {
@@ -6449,11 +6507,15 @@ private string translateSummary(string rawLine)
 /// Translate a session file's "cost-state" row to session/cost.
 private string translateCostState(string rawLine)
 {
+	import std.math.traits : isFinite;
+
 	@JSONPartial static struct RawCostState { double totalCostUSD; }
 	try
 	{
 		SessionCostEvent ev;
-		ev.total_cost_usd = jsonParse!RawCostState(rawLine).totalCostUSD;
+		auto cost = jsonParse!RawCostState(rawLine).totalCostUSD;
+		if (cost.isFinite)
+			ev.total_cost_usd = cost;
 		return toJson(ev);
 	}
 	catch (Exception e)
@@ -6464,6 +6526,16 @@ unittest
 {
 	assert(translateCostState(`{"type":"cost-state","sessionId":"s","totalCostUSD":1.5,"modelUsage":{}}`)
 		== `{"type":"session/cost","total_cost_usd":1.5}`);
+}
+
+unittest
+{
+	enum row = `{"type":"cost-state","sessionId":"s"`;
+	foreach (suffix; ["}", `,"totalCostUSD":"inf"}`, `,"totalCostUSD":"nan"}`])
+	{
+		auto translated = translateCostState(row ~ suffix);
+		assert(translated == `{"type":"session/cost"}`, translated);
+	}
 }
 
 /// Translate "rate_limit_event" event to session/rate_limit.
