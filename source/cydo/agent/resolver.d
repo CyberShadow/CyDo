@@ -585,30 +585,6 @@ YAML", path), path);
 	assert(!resolveAllowPrivilegedTaskOverrides(defaults, "local", ""));
 }
 
-@("Translated assistant text comes from the top-level text item")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-	import cydo.runtime.config : AgentDriver;
-
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
-	{
-		auto agent = createAgentByDriver(driver);
-		assertThrown!AssertError(agent.extractAssistantText(
-			`{"type":"item/started","item_type":"text","text":"assistant reply"`));
-		assert(agent.extractAssistantText(
-			`{"item_id":"text-1","item_type":"text","text":"assistant reply","type":"item\/started"}`)
-			== "assistant reply");
-		assert(agent.extractAssistantText(
-			`{"item_id":"tool-1","item_type":"tool_use","text":"observable if misclassified","input":{"type":"item/started","item_type":"text","text":"decoy"},"type":"item/started"}`)
-			== "");
-		assert(agent.extractAssistantText(
-			`{"item_type":"text","text":"observable if misclassified","input":{"type":"item/started"},"type":"item/completed"}`)
-			== "");
-	}
-}
-
 @("Translated result text comes from the top-level turn result")
 unittest
 {

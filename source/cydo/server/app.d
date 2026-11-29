@@ -72,6 +72,7 @@ import cydo.workflow.history.operations : compactionMechanism, selectHistoryOper
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
+import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 version (unittest) import cydo.workflow.tasks.derived_text : makeTestDerivedTextJobs;
 import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
@@ -101,7 +102,7 @@ import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, G
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText, translatedEventAs;
@@ -388,6 +389,7 @@ class App
 	private DiscoveryService discoveryService;
 	private ImportableScanRecord[int] importableScanRecords_;
 	private TaskLaunchAvailability[int] publishedImportAvailability_;
+	private bool[int]* configReloadSnapshots_;
 	private ulong importableScanGeneration_;
 	private ConfigWatcher configWatcher;
 	private Agent[string] agentsByName;
@@ -730,6 +732,7 @@ class App
 			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
 				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 			},
+			taskAgent: (int tid) => taskSessionRunner.taskAgent(tid),
 			taskSystemPromptForMessage: &taskSystemPromptForMessage,
 			readPromptFile: &readPromptFile,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
@@ -879,7 +882,7 @@ class App
 				LocalUserProvenance localUserProvenance) {
 				// Boundaries of a driver-served history arrive with its events.
 				if (!tasks[tid].history.isDriverServed
-					&& HistoryAccess.driverServingHistory(taskAgent(tid).agent) is null)
+					&& HistoryAccess.driverServingHistory(taskSessionRunner.taskAgent(tid)) is null)
 					jsonlTracker.noteLiveBoundaryCandidate(tid, seq, event, raw, sourceLine,
 						localUserProvenance == LocalUserProvenance.registeredLocal);
 			},
@@ -893,7 +896,7 @@ class App
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			suggestionsEnabled: () => config.suggestions,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
-			agentForTask: &agentForTask,
+			taskAgent: &agentForTask,
 			hasSubscribers: (int tid) => clientHub.hasSubscribers(tid),
 			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
 			loadPromptTemplate: (int tid, string relativePath) {
@@ -3510,7 +3513,7 @@ class App
 			return;
 		const submissionLineage = td.history.lineage;
 		auto workspaceRefusal = browserLaunchRefusal(*td);
-		auto agent = taskAgent(td).agent;
+		auto agent = taskAgent(td).agent is null ? null : taskSessionRunner.taskAgent(tid);
 		if (agent !is null && agent.driver == AgentDriver.claude)
 		{
 			bool delivered;
@@ -4389,6 +4392,9 @@ class App
 			return resolve(SubmissionOutcome(e));
 		}
 
+		auto binding = taskSessionRunner.sessionBinding(tid);
+		assert(binding !is null && binding.session is target,
+			"Message target must be the task's mapped session");
 		const claude = agent.driver == AgentDriver.claude;
 		if (claude)
 		{
@@ -4523,7 +4529,10 @@ class App
 	{
 		if (typeDef is null && sourceOverride.isNull)
 			return null;
-		auto agent = taskAgent(td).require();
+		auto selected = taskAgent(td);
+		auto configured = selected.require();
+		auto binding = taskSessionRunner.sessionBinding(td.tid);
+		auto agent = binding is null ? configured : cast(Agent) binding.agent;
 		auto embedsRole = !agent.supportsDeveloperPrompt;
 		auto role = renderTaskRolePrompt(td, typeDef, sourceOverride);
 		return embedsRole ? role : null;
@@ -5368,7 +5377,9 @@ class App
 	{
 		auto selected = taskAgent(tid);
 		assert(selected.name.state != TaskAgentState.unallocatedPool);
-		return selected.require();
+		auto configured = selected.require();
+		auto binding = taskSessionRunner.sessionBinding(tid);
+		return binding is null ? configured : cast(Agent) binding.agent;
 	}
 
 	private Agent decorateConfiguredAgent(Agent a, ref AgentConfig ac)
@@ -5949,7 +5960,10 @@ class App
 
 	private PermissionSettings permissionSettings(const TaskData* task)
 	{
-		return resolvePermissionSettings(config, taskAgent(task).name.require(), task.workspace);
+		auto name = taskAgent(task).name.require();
+		if (auto binding = taskSessionRunner.sessionBinding(task.tid))
+			return binding.permissions;
+		return resolvePermissionSettings(config, name, task.workspace);
 	}
 
 	/// Returns the HEAD SHA of the worktree (or main checkout) that the
@@ -6438,6 +6452,8 @@ class App
 		TaskLaunchAvailability availability;
 		string usageModel;
 		string cwd;
+		TaskCapabilities capabilities;
+		Agent displayAgent;
 	}
 
 	private PublishedTaskConfig[int] capturePublishedTaskConfig()
@@ -6446,31 +6462,35 @@ class App
 		auto owners = snapshotImportOfferOwners();
 		foreach (tid, ref task; tasks)
 			if (task.status != TaskStatus.importable || tid in publishedImportAvailability_)
+			{
+				Agent displayAgent;
+				auto capabilities = currentTaskCapabilities(task, &displayAgent);
 				snapshot[tid] = PublishedTaskConfig(taskLaunchAvailability(task, false, &owners),
 					taskSessionRunner.usageModelForTask(tid),
-					task.hasWorktree ? taskPathResolver.tryEffectiveCwd(&task) : null);
+					task.hasWorktree ? taskPathResolver.tryEffectiveCwd(&task) : null,
+					capabilities, displayAgent);
+			}
 		return snapshot;
 	}
 
-	private void publishTaskConfigChanges(PublishedTaskConfig[int] before)
+	private void publishTaskConfigChanges(PublishedTaskConfig[int] before, bool[int] snapshots = null)
 	{
-		auto owners = snapshotImportOfferOwners();
+		auto after = capturePublishedTaskConfig();
+		TaskLaunchAvailability[int] updates;
 		foreach (tid, ref task; tasks)
 		{
-			auto previous = tid in before;
-			if (previous is null)
+			auto current = tid in after;
+			if (current is null)
 				continue;
-			auto availability = taskLaunchAvailability(task, false, &owners);
-			auto cwd = task.hasWorktree ? taskPathResolver.tryEffectiveCwd(&task) : null;
-			bool usageModelChanged = previous.usageModel != taskSessionRunner.usageModelForTask(tid);
-			if (usageModelChanged || cwd != previous.cwd)
-			{
-				if (!task.hasWorktree)
-					cwd = taskPathResolver.tryEffectiveCwd(&task);
-				sendTaskUpdate(task, availability, cwd, null);
-			}
-			else
-				publishAvailabilityChange(task, availability, previous.availability);
+			auto previous = tid in before;
+			if (tid in snapshots || (previous !is null && *current != *previous))
+				updates[tid] = current.availability;
+		}
+		if (updates.length)
+		{
+			auto childCounts = countTaskListChildren(captureTaskListScopes());
+			foreach (tid, availability; updates)
+				sendTaskUpdate(tasks[tid], availability, taskPathResolver.tryEffectiveCwd(&tasks[tid]), null, childCounts);
 		}
 	}
 
@@ -6481,15 +6501,20 @@ class App
 		if (!tryApplyRuntimeConfig())
 			return;
 
-		foreach (tid, ref task; tasks)
-			scheduleHistoryOperations(tid);
-
 		taskTypeCatalog.reloadProjects();
 		taskSessionRunner.invalidateUsageProfiles();
+		bool[int] snapshots;
+		{
+			assert(configReloadSnapshots_ is null);
+			configReloadSnapshots_ = &snapshots;
+			scope(exit) configReloadSnapshots_ = null;
+			foreach (tid, ref task; tasks)
+				scheduleHistoryOperations(tid);
+		}
 		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
 		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
-		publishTaskConfigChanges(before);
+		publishTaskConfigChanges(before, snapshots);
 		broadcastTaskTypeLists();
 		broadcastServerStatus();
 		infof("Config reloaded successfully");
@@ -6619,14 +6644,6 @@ class App
 		tasks[tid].lastActive = Clock.currStdTime;
 	}
 
-	private Agent capabilityAgentForTask(int tid)
-	{
-		if (taskSessionRunner !is null)
-			if (auto live = taskSessionRunner.liveAgentForTask(tid))
-				return live;
-		return taskAgent(tid).agent;
-	}
-
 	private AgentSession sessionForTask(int tid)
 	{
 		return taskSessionRunner.sessionForTask(tid);
@@ -6663,10 +6680,42 @@ class App
 		return CompactOperation.init;
 	}
 
+	private TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null)
+	{
+		auto selection = taskAgent(&task);
+		auto configured = selection.agent;
+		auto binding = taskSessionRunner.sessionBinding(task.tid);
+		auto agent = binding is null ? configured : cast(Agent) binding.agent;
+		if (resolved !is null)
+			*resolved = configured;
+		if (runtime !is null)
+			*runtime = agent;
+		auto caps = taskCapabilities(task, agent);
+		if (task.status == TaskStatus.importable)
+			return caps;
+		if (selection.name.state == TaskAgentState.unallocatedPool)
+			return TaskCapabilities(send: true, draft: true, configure: true, manage: true,
+				ask_target: caps.ask_target);
+		if (configured is null)
+		{
+			caps.send = false;
+			caps.respond = false;
+			caps.ask_target = false;
+			caps.resume = false;
+			caps.unsend = false;
+			caps.background_tool_call = false;
+			caps.undo = false;
+		}
+		caps.fork = caps.fork && configured !is null && agent.driver == configured.driver;
+		return caps;
+	}
+
 	private HistoryOperations historyOperationsForTask(int tid, Agent agent)
 	{
 		auto operations = selectHistoryOperations(agent.driver,
 			nativeSessionState(tid), servedHistoryMode(tid));
+		if (!currentTaskCapabilities(tasks[tid]).fork)
+			operations.fork = operations.fork.init;
 		operations.edit_message = supportsMessageEditing(agent);
 		operations.edit_raw_event = supportsRawEventEditing(agent);
 		auto session = sessionForTask(tid);
@@ -6803,8 +6852,9 @@ class App
 			auto alive = taskAlive(taskScope.tid);
 			string killScope;
 			auto canKill = taskSessionRunner.taskCanKill(taskScope.tid, killScope);
-			auto runtimeAgent = capabilityAgentForTask(taskScope.tid);
-			auto agent = taskAgent(taskScope.tid).agent;
+			Agent agent;
+			Agent runtimeAgent;
+			auto caps = currentTaskCapabilities(*td, &agent, &runtimeAgent);
 			auto availability = taskLaunchAvailability(*td, false, &owners);
 			if (td.status == TaskStatus.importable)
 			{
@@ -6818,16 +6868,14 @@ class App
 			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
 				taskPathResolver.tryEffectiveCwd(td), agent,
 				taskSessionRunner.usageProfileForTask(taskScope.tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(taskScope.tid));
+				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(taskScope.tid));
 		}
 		return buildTasksListPackets(entries);
 	}
 
 	private string encodeTaskCreated(TaskCreatedMessage message)
 	{
-		import cydo.workflow.tasks.capabilities : taskCapabilities;
-
-		message.capabilities = taskCapabilities(tasks[message.tid], capabilityAgentForTask(message.tid));
+		message.capabilities = currentTaskCapabilities(tasks[message.tid]);
 		return toJson(message);
 	}
 
@@ -6838,6 +6886,11 @@ class App
 
 	private void broadcastTaskUpdate(int tid)
 	{
+		if (configReloadSnapshots_ !is null)
+		{
+			(*configReloadSnapshots_)[tid] = true;
+			return;
+		}
 		auto td = tid in tasks;
 		assert(td !is null, "Task update requested for missing task");
 		sendTaskUpdate(*td, taskLaunchAvailability(*td));
@@ -6877,25 +6930,28 @@ class App
 			sendTaskUpdate(task, availability, excluded);
 	}
 
-	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null)
+	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null, size_t[int] childCounts = null)
 	{
-		sendTaskUpdate(td, availability, taskPathResolver.tryEffectiveCwd(&td), excluded);
+		sendTaskUpdate(td, availability, taskPathResolver.tryEffectiveCwd(&td), excluded, childCounts);
 	}
 
 	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability,
-		string effectiveCwd, WebSocketAdapter excluded)
+		string effectiveCwd, WebSocketAdapter excluded, size_t[int] childCounts = null)
 	{
 		auto tid = td.tid;
 		if (td.status == TaskStatus.importable)
 			publishedImportAvailability_[tid] = availability;
 		else
 			publishedImportAvailability_.remove(tid);
+		Agent agent;
+		Agent runtimeAgent;
+		auto caps = currentTaskCapabilities(td, &agent, &runtimeAgent);
 		string killScope;
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(td, countTaskListChildrenOf(tid), taskAlive(tid), canKill,
-				effectiveCwd, taskAgent(tid).agent, taskSessionRunner.usageProfileForTask(tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason, capabilityAgentForTask(tid), taskSessionRunner.usageModelForTask(tid)))).representation));
+			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), taskAlive(tid), canKill,
+				effectiveCwd, agent, taskSessionRunner.usageProfileForTask(tid), availability.nonOfferBrowseOnly,
+				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(tid)))).representation));
 	}
 
 	private void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -7151,7 +7207,8 @@ class App
 			auto view = parseRawTaskEnvelope(cast(string) d.toGC());
 			if (view.isUnconfirmed)
 				continue;
-			auto text = selected.agent.extractAssistantText(view.event);
+			import cydo.workflow.history.abbrev : extractTranslatedAssistantText;
+			auto text = extractTranslatedAssistantText(view.event);
 			if (text.length > 0)
 				return truncateTitle(text, 200);
 		}
@@ -7353,6 +7410,8 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int id) => id in app.tasks,
 	));
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		taskAgent: &app.taskAgent));
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	app.tasks[tid].taskType = "implement";
 	app.tasks[tid].processQueue = new TaskProcessQueue(
@@ -7363,7 +7422,7 @@ unittest
 	app.clientHub.subscribe(ws, tid);
 
 	auto target = new GatedSubmissionSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(target, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, target);
 	app.tasks[tid].beginConfirmedNativeUndo();
 
 	// The entry guard precedes idle-start/active-steer work. It rejects both
@@ -7457,7 +7516,8 @@ version (unittest) private void withShutdownTestApp(void delegate(App) test)
 	withAgentProcessRegistryForTest({
 		auto configScratch = TestDir("a");
 		auto app = new App(configScratch.path);
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			taskAgent: &app.taskAgent));
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			snapshotTaskIds: () => app.tasks.keys,
@@ -8055,7 +8115,7 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 
 version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 {
-	private AgentSession session_;
+	SessionBinding binding;
 	private bool deferSessionUntilAlive_;
 	private bool[int] launched_;
 	size_t[int] sessionForTaskLookups;
@@ -8064,7 +8124,7 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 	/// tests that need `resolveTaskHistory` to resolve some other kind.
 	TaskHistoryResolution delegate(int tid) resolveTaskHistoryOverride;
 
-	this(AgentSession session, App app, bool deferSessionUntilAlive = false,
+	this(App app, AgentSession session, bool deferSessionUntilAlive = false,
 		TaskSessionRunnerHost host = TaskSessionRunnerHost.init)
 	{
 		if (host.getTask is null)
@@ -8086,16 +8146,16 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 		if (host.currentAgentScopeHost is null)
 			host.currentAgentScopeHost = () => app.agentScopeHost_;
 		super(host);
-		session_ = session;
+		binding = SessionBinding(session, new TestCodexPromptAgent);
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
 	}
 
-	override AgentSession sessionForTask(int tid)
+	override const(SessionBinding)* sessionBinding(int tid)
 	{
 		sessionForTaskLookups[tid]++;
-		if (deferSessionUntilAlive_ && tid !in launched_)
+		if (binding.session is null || (deferSessionUntilAlive_ && tid !in launched_))
 			return null;
-		return session_;
+		return &binding;
 	}
 
 	override TaskHistoryResolution resolveTaskHistory(int tid)
@@ -8115,6 +8175,9 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 				launched_.remove(tid);
 				return resolve(state);
 			}
+			assert(state == ProcessState.Alive);
+			if (deferSessionUntilAlive_ && tid !in launched_)
+				binding.agent = launchAgent(tid);
 			if (onLaunch !is null)
 				onLaunch(tid);
 			launched_[tid] = true;
@@ -8439,7 +8502,7 @@ unittest
 		return resolve(outcomes);
 	});
 	app.heicConverter = new UnavailableHeicConverter("not configured");
-	auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
+	auto runner = new GatedSubmissionRunner(app, new GatedSubmissionSession);
 	app.taskSessionRunner = runner;
 
 	void addTask(int tid, int parentTid, string workspace, string projectPath,
@@ -8477,8 +8540,8 @@ unittest
 	}
 	app.onWebSocketAccepted(ws);
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
-		assert(runner.sessionForTaskLookups[tid] == 2,
-			"Each snapshot task samples taskAlive and taskCanKill once");
+		assert(runner.sessionForTaskLookups[tid] == 3,
+			"Each snapshot task samples the binding for capabilities, taskAlive and taskCanKill");
 	app.broadcastTaskUpdate(1);
 	app.broadcastTaskUpdate(4);
 	app.broadcastTaskUpdate(3);
@@ -8540,8 +8603,12 @@ unittest
 		TaskListEntry[] updates;
 		foreach (frame; ws.sent[start .. $])
 			if (jsonParse!FrameHeader(frame).type == "task_updated")
-				updates ~= jsonParse!TaskUpdatedMessage(frame).task;
-		assert(updates.length == 1 && updates[0].tid == 3);
+			{
+				auto updated = jsonParse!TaskUpdatedMessage(frame).task;
+				if (updated.tid == 3)
+					updates ~= updated;
+			}
+		assert(updates.length == 1);
 		assert(updates[0].effective_cwd == cwd);
 		assert(updates[0].browse_only == browseOnly);
 	}
@@ -8825,7 +8892,7 @@ version (unittest) private final class GatedSubmissionFixture
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		));
 		session = new GatedSubmissionSession;
-		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	}
 	void configureInitialSubmission(string workspaceRoot)
 	{
@@ -8882,7 +8949,7 @@ unittest
 	void delegate(int) confirmedExit;
 	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
 	readyCodexSessionForTest(session);
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	auto text = wrapKnownSystemMessage(app.config.system_keyword, KnownSystemMessageKind.subTaskResults, "A child has finished");
 	size_t echoes;
 	session.onOutput = (TranslatedEvent event) {
@@ -8942,7 +9009,7 @@ unittest
 		started.thread.id = task.agentSessionId;
 		started.model = "model";
 		session.onThreadStarted(started, null, scratch.path, "");
-		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		auto access = HistoryAccess.driverServed(agent,
 			NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
 		fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
@@ -9270,7 +9337,7 @@ unittest
 
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	app.tasks[tid].status = TaskStatus.alive;
 	assert(session.idle && app.taskSessionRunner.canWrite(tid, session));
 	assert(app.taskSessionRunner.historyOwner(tid) == HistoryOwner.unbound);
@@ -9371,11 +9438,11 @@ unittest
 		void delegate(string[], bool) receive;
 		void delegate() eof;
 		auto session = makeCodexCompactSessionForTest(tid, receive, eof);
-		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		int[] exits;
 		session.onExit = (int status) {
 			exits ~= status;
-			app.taskSessionRunner = new GatedSubmissionRunner(null, app);
+			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 		};
 		TurnResultEvent[] results;
 		session.onOutput = (TranslatedEvent event) {
@@ -9432,6 +9499,86 @@ unittest
 	}
 }
 
+unittest
+{
+	foreach (mode; 0 .. 3)
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto td = &app.tasks[tid];
+		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
+		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+		bool boundClaude = mode != 2;
+		runner.binding.agent = boundClaude ? app.agentsByName["claude"] : app.agentsByName["test"];
+		if (mode == 0)
+		{
+			app.agentsByName.remove("claude");
+			app.config.agents.remove("claude");
+		}
+		else if (mode == 1)
+			app.agentsByName["claude"] = app.agentsByName["test"];
+
+		auto caps = app.currentTaskCapabilities(*td);
+		assert(caps.send == (mode != 0) && !caps.fork);
+		enum nonce = "00000000-0000-4000-8000-000000000077";
+		app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "bound agent send", nonce));
+		drainNextTicks();
+		if (mode == 0)
+			assert(fixture.session.sendCalls == 0);
+		else
+		{
+			assert(fixture.session.sendCalls == 1);
+			assert(fixture.session.nativeSubmissionUuids == [boundClaude ? nonce : null]);
+			assert(td.nativeSubmissionCount == (boundClaude ? 1 : 0));
+			fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+			drainNextTicks();
+		}
+
+		if (mode == 0)
+		{
+			fixture.configureInitialSubmission(projectScratch.path);
+			app.config.suggestions = false;
+			app.appendClaudeMirrorEvent(tid,
+				`{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`);
+			app.onTaskTurnCompletedAlive(tid);
+			drainNextTicks();
+			assert(td.needsAttention && td.notificationBody.length == 0);
+
+			runner.binding = typeof(runner.binding).init;
+			assert(runner.taskAgent(tid) is null);
+			assert(app.currentTaskCapabilities(*td) == TaskCapabilities(manage: true, configure: true));
+		}
+		else if (mode == 1)
+		{
+			auto promptScratch = TestDir("a");
+			auto root = promptScratch.path;
+			mkdirRecurse(buildPath(root, "system_prompts"));
+			mkdirRecurse(buildPath(root, "prompts"));
+			write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+			write(buildPath(root, "system_prompts", "master.md"), "{{role_prompt}}");
+			write(buildPath(root, "system_prompts", "role.md"), "Role marker");
+			auto definitions = buildPath(root, "task-types.yaml");
+			write(definitions, "task_types:\n  test:\n    model_class: large\n"
+				~ "    system_prompt_template: system_prompts/role.md\n");
+			fixture.configureInitialSubmission(root);
+			td.projectPath = root;
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
+			auto typeDef = app.taskTypeCatalog.getTaskTypesForProject(root).byName("test");
+			assert(typeDef !is null);
+			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template) is null,
+				"The live Claude session supplies the developer prompt after the driver swap");
+			runner.binding.agent = app.agentsByName["claude"];
+			assert(app.taskSystemPromptForMessage(&app.tasks[tid], typeDef, app.tasks[tid].overrides.system_prompt_template).canFind("Role marker"),
+				"A live Codex session needs the same prompt in the message");
+		}
+	}
+}
+
 // A turn/start reply received just before EOF must commit and ACK while
 // the application can still use the session and its history generation.
 unittest
@@ -9444,7 +9591,7 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
-	fixture.app.taskSessionRunner = new GatedSubmissionRunner(session, fixture.app);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, session);
 	auto task = &fixture.app.tasks[fixture.tid];
 	auto generation = task.history.generation;
 	enum nonce = "last-turn-nonce";
@@ -9454,7 +9601,7 @@ unittest
 		assert(task.history.generation == generation);
 		assert(fixture.publicationOrder == ["unconfirmed", "task_update"]);
 		exits ~= status;
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
 		task.history.reset(Watermark.none());
 	};
 
@@ -9513,11 +9660,11 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(fixture.tid, replyThenExit);
-	fixture.app.taskSessionRunner = new GatedSubmissionRunner(session, fixture.app);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, session);
 	auto task = &fixture.app.tasks[fixture.tid];
 	bool cancelled;
 	session.onExit = (int status) {
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
 	};
 	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "pending")]).then((SubmissionOutcome outcome) {
 		assert(fixture.app.sessionForTask(fixture.tid) is null);
@@ -9537,7 +9684,9 @@ unittest
 	auto source = fixture.session;
 	auto replacement = new GatedSubmissionSession;
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.taskSessionRunner = new GatedSubmissionRunner(replacement, fixture.app);
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, replacement);
 	Exception failure;
 	void send(AgentSession target)
 	{
@@ -9606,9 +9755,10 @@ JSONL";
 		td.agentName = agentName;
 		td.agentSessionId = "browser-session";
 		auto agent = fixture.app.agentsByName[agentName];
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent = agent;
 		fixture.resolveHistoryWith((int tid) {
 			assert(tid == fixture.tid);
-			auto profile = NativeHistoryProfile(agent.driver, tempDir());
+			auto profile = NativeHistoryProfile(agent.driver, projectScratch.path);
 			if (auto driver = HistoryAccess.driverServingHistory(agent))
 				return TaskHistoryResolution.access(
 					HistoryAccess.driverServed(driver, profile, td.agentSessionId));
@@ -9924,6 +10074,8 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	td.history.reset(watermarkFromPath(path));
 	assert(!td.history.isLoaded);
 	auto agent = fixture.app.agentsByName["claude"];
@@ -10384,7 +10536,7 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int tid) => tid in app.tasks,
 	));
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
@@ -10449,7 +10601,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: (int tid) => tid in app.tasks,
 		));
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: &app.validateContinuationLaunch,
 			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
@@ -10640,6 +10792,8 @@ unittest
 	auto task = &fixture.app.tasks[aliasTid];
 	task.taskType = "test";
 	task.agentName = "work-claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName[task.agentName];
 	task.status = TaskStatus.active;
 	task.history.reset(Watermark.none());
 	task.processQueue = new TaskProcessQueue(
@@ -10652,6 +10806,52 @@ unittest
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
 	assert(task.nativeSubmissionCount == 1);
+}
+
+unittest
+{
+	import cydo.domain.policy.permissions : ToolCallDecision;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	enum agentName = "work-claude";
+	auto agent = new TestClaudePromptAgent;
+	AgentConfig agentConfig;
+	agentConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
+	agentConfig.permissions.policy = SetInfo!string("ask");
+	app.config.agents[agentName] = agentConfig;
+	app.config.workspaces = [WorkspaceConfig(task.workspace, task.projectPath)];
+	app.agentsByName[agentName] = agent;
+	task.agentName = agentName;
+
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = agent;
+	runner.binding.permissions = resolvePermissionSettings(app.config, task.agentName, task.workspace);
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
+		appendTaskDiagnostic: (int id, string subject, string reason) {},
+		getTask: (int id) => id in app.tasks,
+		taskTypesForProject: (string path) => TaskTypeDef[].init,
+		entryPointsForProject: (string path) => UserEntryPointDef[].init,
+		permissionSettings: &app.permissionSettings,
+	));
+
+	app.config.agents[agentName].permissions.policy = SetInfo!string("allow");
+	auto ruling = app.workflowTools.decidePreToolUse(tid, "Bash",
+		JSONFragment(`{"command":"echo hello"}`));
+	assert(ruling.decision == ToolCallDecision.ask);
+
+	app.config.agents.remove(agentName);
+	app.agentsByName.remove(agentName);
+	ruling = app.workflowTools.decidePreToolUse(tid, "Bash",
+		JSONFragment(`{"command":"echo hello"}`));
+	assert(ruling.decision == ToolCallDecision.deny);
+	auto caps = app.currentTaskCapabilities(*task);
+	assert(caps.stop && !caps.send && !caps.respond);
 }
 
 unittest
@@ -10702,7 +10902,7 @@ unittest
 		suggestionsEnabled: () => app.config.suggestions,
 	));
 	auto session = new GatedSubmissionSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	TranslatedEvent[] userEchoes;
 	session.onOutput = (TranslatedEvent event) {
 		auto plan = app.planHistoryBroadcast(tid, event);
@@ -10776,6 +10976,8 @@ unittest
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		app.tasks[tid].agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
 
@@ -10866,6 +11068,8 @@ version (unittest) private GatedSubmissionFixture deferredClaudeHistoryFixture()
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	td.history.reset(Watermark.unreadable());
 	fixture.resolveHistoryWith((int) =>
 		TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -10951,6 +11155,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 
 	bool accepted;
 	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")]).then((SubmissionOutcome outcome) {
@@ -10984,6 +11190,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
 	assert(fixture.session.sendCalls == 1);
@@ -11014,6 +11222,8 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	foreach (nonce; ["not-a-uuid", "", "A32A27AF-7CC1-429D-888D-637C6CFCF9DD",
 		"00000000-0000-0000-0000-000000000000"])
 	{
@@ -11042,6 +11252,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto message = testBrowserSubmission(fixture.tid, "browser submission",
 		"00000000-0000-4000-8000-000000000002");
 	fixture.app.handleUserMessage(fixture.socket, message);
@@ -11567,7 +11779,7 @@ unittest
 		void delegate() echo, reply;
 		auto session = makeCopilotSubmissionSessionForTest(tid, echo, reply);
 		app.agentsByName["test"] = new CopilotAgent;
-		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 		app.jsonlTracker.onLineageInvalidated = &app.handleHistoryLineageInvalidated;
 		app.jsonlTracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.noLiveBinding();
 		size_t userEchoes;
@@ -11639,7 +11851,7 @@ unittest
 	{
 		// Both drivers buffer messages before app-server readiness. Undo
 		// invalidates those messages before stopping the session.
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(session, fixture.app);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, session);
 		fixture.socket.sent = null;
 		auto nonce = ["00000000-0000-4000-8000-000000000007",
 			"00000000-0000-4000-8000-000000000008"][i];
@@ -11928,7 +12140,7 @@ unittest
 		},
 	), new TreeTurns);
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
-	auto runner = new GatedSubmissionRunner(fixture.session, fixture.app, true);
+	auto runner = new GatedSubmissionRunner(fixture.app, fixture.session, true);
 	size_t launchCount;
 	bool launchSawAssignedWorktree;
 	runner.onLaunch = (int launchTid) {
@@ -12866,6 +13078,8 @@ unittest
 		assert(failed.first_message.message.canFind("See the System prompt tab"));
 	}
 	fixture.app.tasks[draftTid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 
 	fixture.app.clientHub.subscribe(fixture.socket, draftTid);
 	auto previewSendIndex = fixture.session.sendCalls;
@@ -13323,7 +13537,7 @@ unittest
 
 	{
 		auto app = fixture.app;
-		app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, true);
+		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true);
 		scope (exit) app.taskSessionRunner = runner;
 		auto previousWorkflow = app.workflowTools;
 		scope (exit) app.workflowTools = previousWorkflow;
@@ -13348,6 +13562,7 @@ unittest
 		assert(app.taskAlive(tid) && task.status == TaskStatus.alive && rowFor(tid).status == TaskStatus.alive);
 
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			taskAgent: &fixture.app.taskAgent,
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => true,
 		));
@@ -16303,6 +16518,8 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 
 	foreach (index, nonce; ["queue-one-nonce", "queue-two-nonce",
 		"queue-three-nonce"])
@@ -16372,6 +16589,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "first local prompt")], null, null,
 		"first-local-nonce").ignoreResult();
@@ -16519,6 +16738,8 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto mirrorScratch = fixture.attachClaudeMirror(fixture.tid);
 	enum localOne = "20000000-0000-4000-8000-000000000001";
 	enum localTwo = "20000000-0000-4000-8000-000000000002";
@@ -16636,6 +16857,8 @@ unittest
 
 version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 {
+	import cydo.agent.drivers.claude_context : ClaudeContextChains, contextDiagnosticPrefix;
+	import std.algorithm : startsWith;
 	import std.array : join;
 	enum fields = ["attachment", "attachment.type", "attachment.source_uuid"];
 	enum payloads = ["[]", `{"type":{}}`, `{"type":"queued_command","source_uuid":88}`];
@@ -16655,6 +16878,34 @@ version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
+	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+	ClaudeContextChains chains;
+	string[] replayReasons;
+	foreach (i, row; rows)
+	{
+		// Replay rejects the two malformed attachment shapes before it reaches
+		// the context classifier. Use that classifier directly for those rows.
+		auto line = cast(int) i + 1;
+		string translated;
+		if (fields[i] == "attachment.source_uuid")
+		{
+			auto events = replay.translateHistoryLine(row, line);
+			assert(events.length == 1);
+			translated = events[0].translated;
+		}
+		else
+		{
+			auto probe = ClaudeCodeAgent.parseHistoryRow(row);
+			auto result = chains.translate(row, probe, line);
+			assert(result.length == 1);
+			translated = result[0].translated;
+		}
+		auto event = parseJSON(translated);
+		assert(event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix));
+		replayReasons ~= event["reason"].str;
+	}
 
 	fixture.app.historyPipeline.ensureHistoryLoaded(tid);
 	assert(td.history.isLoaded);
@@ -16777,6 +17028,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"Run the hook"}}`;
@@ -16786,7 +17039,7 @@ unittest
 	fixture.resolveHistoryWith((int lookupTid) {
 		assert(lookupTid == tid);
 		return TaskHistoryResolution.access(HistoryAccess(agent,
-			NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path));
+			NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path));
 	});
 	foreach (resuming; [false, true])
 	{
@@ -16881,7 +17134,7 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 	write(path, before);
 	scope(exit) remove(path);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-	app.taskSessionRunner = new GatedSubmissionRunner(driver.session, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, driver.session);
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
 	td.agentSessionId = sessionId;
@@ -17109,13 +17362,15 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	auto agent = fixture.app.agentsByName["claude"];
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
-		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
 
 	auto rows = nativeRewind.jsonlRows.array;
 	enum marker = 28;
@@ -17190,9 +17445,11 @@ version (unittest) private void verifyClaudeRewindCatchUp(bool withPrefix)
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto agent = fixture.app.agentsByName["claude"];
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
-		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
 	if (withPrefix)
 	{
 		write(path, prefix);
@@ -17232,6 +17489,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum unread = `{"type":"attachment","uuid":"deferred","parentUuid":null,"timestamp":"2026-11-25T15:44:37.684Z","attachment":{"type":"hook_success"}}`;
@@ -17242,7 +17501,7 @@ unittest
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	auto agent = fixture.app.agentsByName["claude"];
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
-		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path)));
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	write(path, unread ~ "\n");
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [unread]);
@@ -17273,6 +17532,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	enum malformed = `{"type":"attachment","uuid":{},"timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -17308,6 +17569,8 @@ unittest
 		auto tid = fixture.tid;
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 
@@ -17335,6 +17598,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto tracker = &fixture.app.jsonlTracker;
 	auto agent = fixture.app.agentsByName["claude"];
 	auto historyScratch = TestDir("a");
@@ -17353,7 +17618,7 @@ unittest
 	td.history.reset(watermarkFromPath(path));
 	td.history.load(maxBytes => loadTaskHistory(tid, path, translateTestHistoryRow, maxBytes));
 	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
-		HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "attachment-session", path));
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path));
 
 	auto before = ClaudeCodeAgent.historyRowClassifications;
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
@@ -17397,6 +17662,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 
@@ -17439,6 +17706,8 @@ unittest
 	{
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 		enum nativeOne = "20000000-0000-4000-8000-000000000004";
 		enum nativeTwo = "20000000-0000-4000-8000-000000000005";
 		td.reserveNativeSubmission(nativeOne, true, td.history.generation);
@@ -17549,6 +17818,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "old echoed prompt")], null, null,
 		"old-echo-nonce").ignoreResult();
@@ -17658,7 +17929,7 @@ unittest
 	auto session = new WithdrawalSession;
 	scope(exit) session.beginEnding(EndingCause.requested, null);
 	auto app = fixture.app;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	auto td = &app.tasks[fixture.tid];
 	enum uuid = "00000000-0000-4000-8000-000000000099";
 	enum nonce = "00000000-0000-4000-8000-000000000098";
@@ -18065,7 +18336,7 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 		assert(browseOnly == entry[3]);
 		auto availability = app.taskLaunchAvailability(task);
 		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
-			availability.nonOfferBrowseOnly, 0, null, availability.importDestinations, availability.importUnavailableReason);
+			availability.nonOfferBrowseOnly, 0, TaskCapabilities.init, null, availability.importDestinations, availability.importUnavailableReason);
 		assert(snapshot.browse_only == entry[3]);
 		if (task.status == TaskStatus.importable)
 		{
@@ -18088,6 +18359,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	auto root = TestDir("browse-only-reload");
 	auto fixture = new GatedSubmissionFixture(":memory:", root.path);
 	auto app = fixture.app;
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	auto configFile = configPath(app.configDir);
 	mkdirRecurse(app.configDir);
@@ -18141,6 +18413,14 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	assertReload(configHeader ~ workspaceB, [true]);
 	assertReload(fullConfig, [false]);
 	assertReload(configHeader ~ "  a: {root: ~}\n", []);
+
+	auto runner = new GatedSubmissionRunner(app, fixture.session);
+	runner.binding.agent = app.tryAgentByName("claude");
+	app.taskSessionRunner = runner;
+	foreach (ref task; app.tasks)
+		task.agentName = "claude";
+	assert(app.currentTaskCapabilities(app.tasks[1]).fork);
+	assertReload(fullConfig ~ "ui: { sidebar: { sort: activity } }\n", []);
 }
 
 unittest // Config reload publishes agent changes only after validation.
@@ -18683,7 +18963,7 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 			&app.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
 		app.taskTypeCatalog.reloadGlobal();
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	}
 
 	void repairThroughWatcher()
@@ -19070,7 +19350,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		getTask: &getTask,
-		permissionSettings: &permissionSettings,
+		permissionSettings: &app.permissionSettings,
 		sendPermissionPrompt: (int id, const PendingPermission pending) {
 			assert(0, "A failed launch must not send a permission prompt");
 		},
@@ -19173,6 +19453,9 @@ unittest
 		taskDirTemplate: () => app.taskDirTemplate,
 	));
 	app.agentsByName["codex"] = new TestCodexPromptAgent();
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		taskAgent: &app.taskAgent,
+	));
 
 	TaskTypeDef* currentTypeDef()
 	{
@@ -19238,7 +19521,7 @@ unittest
 		store.setTaskType(tid, task.taskType);
 		store.setOverrides(tid, toJson(original));
 		app.agentsByName["claude"] = new TestClaudePromptAgent;
-		assert(app.agentForTask(tid).supportsDeveloperPrompt);
+		assert(app.taskAgent(tid).agent.supportsDeveloperPrompt);
 		assert(app.renderTaskRolePrompt(task, parent, original.system_prompt_template).canFind("source knowledge"));
 
 		string diagnostic;
@@ -19290,6 +19573,7 @@ unittest
 
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(tmp, "cydo"),
+		taskAgent: &app.taskAgent,
 		getTask: (int tid) {
 			auto td = tid in app.tasks;
 			return td is null ? null : &app.tasks[tid];
@@ -19613,7 +19897,7 @@ unittest
 		auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
 			UnavailableHistoryKind.context, "claude", "session-1",
 			"The derived history file does not exist"));
-		auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
+		auto runner = new GatedSubmissionRunner(app, new GatedSubmissionSession);
 		runner.resolveTaskHistoryOverride = (int) => unavailable;
 		app.taskSessionRunner = runner;
 
@@ -19737,9 +20021,9 @@ version (unittest) private final class ArchivePendingExitProbeRunner : TaskSessi
 	bool pending = true;
 	int deliveries;
 
-	this()
+	this(App app)
 	{
-		super(TaskSessionRunnerHost.init);
+		super(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	}
 
 	override void settlePendingExit(int tid)
@@ -19758,7 +20042,7 @@ unittest
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
 	app.tasks[1] = TaskData(1, "local", "/tmp/cydo-archive-pending-exit");
-	auto runner = new ArchivePendingExitProbeRunner;
+	auto runner = new ArchivePendingExitProbeRunner(app);
 	app.taskSessionRunner = runner;
 	assert(app.updateArchiveTaskState(1, true, true));
 	assert(runner.deliveries == 1 && !runner.pending);
@@ -19847,6 +20131,8 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto mirrorScratch = fixture.attachClaudeMirror(fixture.tid);
 	td.reserveNativeSubmission("local-echo", true, td.history.generation);
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
@@ -19865,6 +20151,8 @@ unittest
 	fixture.app.config.system_keyword = "SYSTEM";
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto reminder = systemMessagePrefix(fixture.app.config.system_keyword,
 		KnownSystemMessageKind.postCompactionTaskModeReminder) ~ "\n\nTask mode reminder";
 	foreach (parentToolUseId; [null, "parent-tool"])
@@ -20136,6 +20424,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	auto task = &fixture.app.tasks[fixture.tid];
 	enum assistant = `{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`;
 	task.history.appendLive(Data(toJson(TaskEventEnvelope(fixture.tid, 0,
@@ -20154,6 +20444,8 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	fixture.app.tasks[fixture.tid].history.appendLive(Data(`{"tid":7,"ts":0}`), null);
 
 	assertThrown!AssertError(fixture.app.extractLastAssistantText(fixture.tid));
@@ -20236,7 +20528,7 @@ unittest
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
-	auto runner = new GatedSubmissionRunner(null, app);
+	auto runner = new GatedSubmissionRunner(app, null);
 	auto agent = new TestCodexPromptAgent;
 	auto access = HistoryAccess.driverServed(agent,
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
@@ -20246,6 +20538,8 @@ unittest
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	auto task = &app.tasks[tid];
 	task.agentName = "codex";
+	app.config.agents[task.agentName] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex, true));
+	app.agentsByName[task.agentName] = agent;
 	auto ws = new SubmissionCaptureWebSocket;
 	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
 	app.clientHub.add(ws);
@@ -21665,7 +21959,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 			assert(id == tid);
 			return task;
 		},
-		agentForTask: delegate Agent(int id) {
+		taskAgent: delegate TaskAgent(const TaskData*) {
 			assert(0, "A live-file read must reuse the existing launch");
 		},
 	));
@@ -21740,7 +22034,7 @@ unittest // An archived task refuses live-file reads before building a launch or
 	));
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) => id in app.tasks,
-		agentForTask: delegate Agent(int id) {
+		taskAgent: delegate TaskAgent(const TaskData*) {
 			assert(0, "An archived live-file read must not build a launch");
 		},
 	));
@@ -21797,7 +22091,7 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 			assert(id == tid && allowLaunch, "Archived Git reads must be refused before launch");
 			return task;
 		},
-		agentForTask: delegate Agent(int id) {
+		taskAgent: delegate TaskAgent(const TaskData*) {
 			assert(0, "Git reads must reuse the existing launch");
 		},
 	));
@@ -22017,6 +22311,8 @@ version (unittest) private void verifyClaudeMergePublication(bool stdoutFirst, b
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 
 	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
@@ -22172,6 +22468,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 
 	auto mirrorScratch = fixture.attachClaudeMirror(tid);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
@@ -22263,6 +22561,8 @@ unittest
 		auto tid = fixture.tid;
 		auto td = &app.tasks[tid];
 		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 
 		auto historyScratch = TestDir("a");
 		string path;
@@ -22402,6 +22702,8 @@ unittest
 		auto tid = fixture.tid;
 		auto td = &app.tasks[tid];
 		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 
 		auto mirrorScratch = fixture.attachClaudeMirror(tid);
 		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
@@ -22495,6 +22797,8 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	td.reserveNativeSubmission(member, true, td.history.generation);
 	td.reserveNativeSubmission(canonical, true, td.history.generation);
 	auto firstBroadcast = fixture.socket.sent.length;
@@ -22553,6 +22857,8 @@ unittest
 	auto caller = fixture.tid;
 	app.tasks[caller] = TaskData(caller, "local", project);
 	app.tasks[caller].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	app.tasks[caller].status = TaskStatus.active;
 	(cast(GatedSubmissionRunner) app.taskSessionRunner).onLaunch = (int tid) {
 		app.tasks[tid].status = TaskStatus.active;
@@ -22644,6 +22950,8 @@ unittest
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 		auto error = new Exception("injected submission failure");
 		SubmissionOutcome[] outcomes;
 		Exception[] failures;
@@ -22748,7 +23056,8 @@ unittest
 				));
 				app.workflowTools.rebuildWaits();
 				app.taskLifecycle.onTaskTerminal = (int tid) => app.workflowTools.onTaskTerminal(tid);
-				app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, false, TaskSessionRunnerHost(
+				app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false, TaskSessionRunnerHost(
+					taskAgent: &fixture.app.taskAgent,
 					getTask: (int tid) => tid in app.tasks,
 					hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
 					persistResultText: &app.persistence.setResultText,
@@ -22986,6 +23295,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	enum launchError = "simulated gate reminder launch failure";
 	auto launchReason = retry == RejectedYieldRetry.blankLaunchFailure ? "" : launchError;
 	auto host = TaskSessionRunnerHost(
+		taskAgent: &fixture.app.taskAgent,
 		getTask: (int tid) => tid in app.tasks,
 		currentConfig: () => &app.config,
 		taskTypeCatalog: app.taskTypeCatalog,
@@ -23222,11 +23532,13 @@ version (unittest) private void assertLateBrowserReceiptRejected(bool exits, Age
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.agent = app.agentsByName["claude"];
 	auto lastActive = task.lastActive;
 	enum nonce = "00000000-0000-4000-8000-000000000057";
 	if (exits)
 		fixture.session.onExit = (int status) {
-			app.taskSessionRunner = new GatedSubmissionRunner(null, app);
+			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 		};
 	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "late receipt", nonce));
 	drainNextTicks();
@@ -23295,9 +23607,9 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	fixture.configureInitialSubmission("/tmp");
+	fixture.configureInitialSubmission(projectScratch.path);
 	int pumps, completions;
-	app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, false,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false,
 		TaskSessionRunnerHost(
 			pump: (int tid) { assert(tid == fixture.tid); ++pumps; return false; },
 			onTaskTurnCompletedAlive: (int tid) { ++completions; },
@@ -23361,6 +23673,8 @@ unittest
 	assert(caller !is null && worker !is null);
 
 	app.tasks[tid].agentName = "claude";
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = app.agentsByName["claude"];
 	assert(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template) is null);
 	write(rolePath, `{{ read_file("relative.md") }}`);
 	auto error = collectException(app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template));
@@ -23368,6 +23682,7 @@ unittest
 
 	write(rolePath, "Role marker");
 	app.tasks[tid].agentName = "test";
+	runner.binding.agent = app.agentsByName["test"];
 	auto callerPrompt = app.taskSystemPromptForMessage(&app.tasks[tid], caller, app.tasks[tid].overrides.system_prompt_template);
 	assert(callerPrompt.canFind("Role marker"));
 	assert(callerPrompt.canFind("Singleton guidance marker"));
@@ -23442,7 +23757,7 @@ unittest
 		auto tid = fixture.tid;
 		int launches;
 		// An already-running task can reach prompt preparation after its workspace is removed.
-		auto runner = new GatedSubmissionRunner(fixture.session, fixture.app,
+		auto runner = new GatedSubmissionRunner(fixture.app, fixture.session,
 			sender != Sender.compaction && !renameWorkspace);
 		runner.onLaunch = (int launchedTid) { launches++; };
 		app.taskSessionRunner = runner;
@@ -23673,7 +23988,7 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: projectScratch.path)];
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 		(string name) => [name]);
@@ -23684,7 +23999,7 @@ unittest
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 	));
-	auto runner = new GatedSubmissionRunner(fixture.session, app, true);
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true);
 	app.taskSessionRunner = runner;
 	size_t launches;
 	runner.onLaunch = (int) { launches++; };
@@ -23747,7 +24062,7 @@ unittest
 	assert(jsonParse!ErrorMessage(fixture.socket.sent[0]).message == "set_task_type requires correlation_id");
 	assert(observer.sent.length == 0);
 
-	app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session);
 	unchanged(request, "End the task to change type");
 	app.taskSessionRunner = runner;
 	task.firstSubmissionAccepted = false;
@@ -23878,7 +24193,7 @@ unittest
 	app.persistence.setTaskType(tid, parent.taskType);
 	app.persistence.setEntryPoint(tid, parent.entryPoint);
 	app.persistence.setStatus(tid, cast(string) parent.status);
-	auto runner = new GatedSubmissionRunner(fixture.session, app, true);
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true);
 	app.taskSessionRunner = runner;
 	parent.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
 	size_t launches;
@@ -24010,6 +24325,7 @@ unittest // A read-only task can yield after its workspace is removed.
 	auto app = new App(configScratch.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => (name == "claude") ? [name] : null);
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		taskAgent: &app.taskAgent,
 		taskTypeCatalog: app.taskTypeCatalog,
 		currentConfig: () => &app.config,
 	));
@@ -24292,7 +24608,7 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 			assert(id == tid && !task.archived, "Archived Git reads must be refused before launch");
 			return task;
 		},
-		agentForTask: delegate Agent(int id) {
+		taskAgent: delegate TaskAgent(const TaskData*) {
 			assert(0, "Git reads must reuse the existing launch");
 		},
 	));
@@ -24385,7 +24701,7 @@ unittest
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto task = &fixture.app.tasks[fixture.tid];
 		task.agentSessionId = "resume";
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
 		fixture.app.taskLifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in fixture.app.tasks,
 			persistStatus: &fixture.app.persistence.setLifecycleStatus,
@@ -24754,7 +25070,7 @@ unittest
 				if (replace)
 				{
 					source.end(EndMode.finishTurn);
-					app.taskSessionRunner = new GatedSubmissionRunner(replacement, app);
+					app.taskSessionRunner = new GatedSubmissionRunner(app, replacement);
 				}
 				return app.correctAbortedToolCall(lookupTid, target, correction);
 			},
@@ -24888,7 +25204,7 @@ unittest
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-		fixture.configureInitialSubmission(tempDir());
+		fixture.configureInitialSubmission(projectScratch.path);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto task = &app.tasks[tid];
@@ -24898,9 +25214,11 @@ unittest
 				driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
 
 		auto session = new GatedModelChangeSession;
-		app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-			TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+		auto runner = new GatedSubmissionRunner(app, session, false,
+			TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 				taskTypeCatalog: app.taskTypeCatalog));
+		runner.binding.agent = app.taskAgent(tid).agent;
+		app.taskSessionRunner = runner;
 		auto request = WsMessage(type: "set_task_overrides", tid: tid,
 			correlation_id: "live-model", overrides: TaskOverrides(
 				model_class: Nullable!string("claude-opus-4-8")));
@@ -24990,12 +25308,14 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	auto session = new GatedModelChangeSession;
-	auto runner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	auto runner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	app.taskSessionRunner = runner;
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	task.taskType = "source-mode";
 	assert(runner.resolveTaskModel(task).model == "model-a");
 
@@ -25033,12 +25353,14 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	auto session = new GatedModelChangeSession;
-	auto runner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	auto runner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	app.taskSessionRunner = runner;
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	task.taskType = "current-mode";
 	assert(runner.resolveTaskModel(task).model == "model-a");
 
@@ -25092,12 +25414,14 @@ unittest
 	app.taskTypeCatalog.reloadGlobal();
 	app.agentsByName["claude"].setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
 	auto session = new GatedModelChangeSession;
-	auto runner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	auto runner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	app.taskSessionRunner = runner;
 	auto task = &app.tasks[tid];
 	task.agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	task.taskType = "destination-mode";
 	assert(runner.resolveTaskModel(task).effort == "high");
 
@@ -25147,8 +25471,8 @@ unittest
 	app.taskTypeCatalog.reloadGlobal();
 	auto task = &app.tasks[tid];
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	task.agentName = "test";
 	task.taskType = "fallback-mode";
@@ -25197,17 +25521,19 @@ unittest
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-		fixture.configureInitialSubmission(tempDir());
+		fixture.configureInitialSubmission(projectScratch.path);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto task = &app.tasks[tid];
 		task.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.agentsByName["claude"];
 		app.agentsByName["claude"].setModelAliases([
 			"bad-alias": ModelSpec(ModelSpecFields("some-model", "invalid-effort-probe")),
 		]);
 		auto session = new GatedModelChangeSession;
-		app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-			TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+			TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 				taskTypeCatalog: app.taskTypeCatalog));
 		if (!alive)
 			session.deliverServerExit(0);
@@ -25240,16 +25566,18 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(tempDir());
+	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "claude";
+	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+		fixture.app.agentsByName["claude"];
 	app.agentsByName["claude"].setModelAliases([
 		"padded-effort": ModelSpec(ModelSpecFields("some-model", " low ")),
 	]);
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "effort-spelling");
 	foreach (raw; ["LOW", " low ", "\ufeffMED\u2028", " UltraCode "])
@@ -25279,13 +25607,13 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(tempDir());
+	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "test";
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "custom-effort",
 		overrides: TaskOverrides(effort: Nullable!string("model-defined-effort")));
@@ -25304,12 +25632,12 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(tempDir());
+	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	auto request = WsMessage(type: "set_task_overrides", tid: tid,
 		correlation_id: "live-model", overrides: TaskOverrides(
@@ -25343,12 +25671,12 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(tempDir());
+	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	auto request = WsMessage(type: "set_task_overrides", tid: tid,
 		correlation_id: "live-model", overrides: TaskOverrides(
@@ -25383,12 +25711,12 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(tempDir());
+	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
-		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
 	auto request = WsMessage(type: "set_task_overrides", tid: tid,
 		correlation_id: "live-model", overrides: TaskOverrides(
@@ -25555,7 +25883,7 @@ unittest
 			details = [fixture.app.resolveTaskHistory(fixture.tid).requireUnavailable().detail];
 			break;
 		case "alive":
-			fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.base.session, fixture.app);
+			fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, fixture.base.session);
 			details = ["End the task to change agent"];
 			field = null;
 			break;
@@ -25713,7 +26041,7 @@ unittest
 	app.persistence.setStatus(tid, "completed");
 	app.persistence.setNeedsAttention(tid, true);
 	app.config.workspaces = [];
-	app.taskSessionRunner = new GatedSubmissionRunner(null, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 	size_t launches;
 	task.processQueue = new TaskProcessQueue((ProcessState state) {
 		launches++;
@@ -25739,10 +26067,10 @@ unittest
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission("/tmp");
+	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, false,
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false,
 		TaskSessionRunnerHost(publishTaskSnapshot: &app.broadcastTaskUpdate));
 	app.broadcastTaskUpdate(tid);
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
@@ -26073,7 +26401,7 @@ YAML");
 	task.status = TaskStatus.pending;
 	task.firstSubmissionAccepted = false;
 	task.agentName = "claude";
-	app.taskSessionRunner = new GatedSubmissionRunner(null, app);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 	auto blank = app.taskTypeCatalog.getTaskTypesForProject(project).byName("blank");
 	blank.agent = "{{ missing_agent_variable }}";
 
@@ -26870,7 +27198,7 @@ version (unittest) private void testRemovedAgentFirstMessage(bool browser)
 		task.description = null;
 		task.firstSubmissionAccepted = false;
 		task.overrides = overrides;
-		app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, true,
+		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true,
 			TaskSessionRunnerHost(
 				transitionTaskFrom: &app.transitionTask,
 				recordChildTerminal: &app.workflowTools.recordChildTerminal,
@@ -26931,7 +27259,7 @@ unittest
 	auto fixture = new AgentChangeFixture(scratch.path);
 	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	configureUnavailableAgentTaskType(fixture.base, scratch.path);
-	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.base.session, fixture.app);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, fixture.base.session);
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	fixture.task.agentName = "pool";
 	assertUnavailableAgentReminder(fixture.base, boundTestPoolReason);
@@ -26992,7 +27320,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto fixture = new AgentChangeFixture(scratch.path);
 	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.base.session, fixture.app);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, fixture.base.session);
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	fixture.task.agentName = "pool";
 	fixture.task.agentSessionId = null;
@@ -27106,7 +27434,7 @@ version (unittest) private void testPoolTypeChange(bool allocated)
 		getTask: (int id) => id in app.tasks,
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 	));
-	app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, true);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true);
 
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];

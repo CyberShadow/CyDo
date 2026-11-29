@@ -1,5 +1,6 @@
 module cydo.workflow.tools.backend;
 
+import cydo.agent.contract : Agent;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentUnavailable, resolveTaskAgentName;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
@@ -113,6 +114,7 @@ struct WorkflowToolsHost
 	bool[string] delegate(string projectPath) treeReadOnlyForProject;
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
 	string delegate(const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) resolveTaskAgentChoice;
+	Agent delegate(int tid) taskAgent;
 	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
@@ -262,6 +264,7 @@ unittest
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
+		taskAgent: (int tid) { assert(0); return cast(Agent) null; },
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
@@ -3258,6 +3261,10 @@ import std.typecons : Nullable;
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
+		taskAgent: (int tid) {
+			assert(0, "taskAgent should not be needed for this test");
+			return cast(Agent) null;
+		},
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
@@ -4395,17 +4402,18 @@ version (unittest) import cydo.workflow.sessions.task_runner : TaskSessionRunner
 
 version (unittest) package(cydo) final class RestartRoutingTestRunner : TaskSessionRunner
 {
-	private AgentSession route;
+	private SessionBinding route;
 
 	this(TaskSessionRunnerHost host)
 	{
-		import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+		import cydo.agent.drivers.codex : CodexAgent, makeCodexSubmissionSessionForTest;
 		super(host);
 		void delegate(int) replyThenExit;
-		route = makeCodexSubmissionSessionForTest(1, replyThenExit);
+		route = SessionBinding(makeCodexSubmissionSessionForTest(1, replyThenExit),
+			new CodexAgent);
 	}
 
-	override AgentSession sessionForTask(int tid) { return route; }
+	override const(SessionBinding)* sessionBinding(int tid) { return &route; }
 }
 
 @("refusing a first child prompt closes the idle failed session")
@@ -9932,7 +9940,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 				f.tasks[tid].projectPath = fixture.linkedCheckout;
 				auto runner = gitMetadataTestRunner(&f.tasks, catalog, fixture, SandboxConfig(
 					allow_privileged_task_overrides: SetInfo!bool(true)),
-					"", fixture.linkedCheckout, agentForTask: (int) => agent);
+					"", fixture.linkedCheckout, lookupAgent: (int) => agent);
 				auto carried = runner.prepareTaskSessionLaunch(tid, agent, child);
 				scope (exit) cleanup(carried.processLaunch.sandbox);
 				assert(carried.sessionConfig.model == agent.resolveModelSpec("small").model);

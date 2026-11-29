@@ -18,7 +18,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.protocol : TaskReloadReason;
+import cydo.protocol : TaskCapabilities, TaskReloadReason;
 import cydo.protocol : ContentBlock, ProcessExitEvent, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.runtime.config : AgentDriver, CydoConfig;
 import cydo.workflow.history.native_history : TaskHistoryResolution;
@@ -1261,7 +1261,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			publications ~= status == "failed" ? "status:failed:" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
-			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0);
+			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 			publications ~= "snapshot:" ~ cast(string) task.status
 				~ ":" ~ task.error ~ ":" ~ task.resultText
 				~ (entry.agent_bound ? ":bound" : ":unbound");
@@ -1293,7 +1293,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	with (runner.host_)
 	{
 		agentForTask = (int tid) => agent;
-		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
+		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
 		publishTaskSnapshot = lifecycle.publishSnapshot;
 		broadcastTask = (int tid, TranslatedEvent event) {
@@ -1684,10 +1684,10 @@ unittest
 		hub.subscribe(ws, 1);
 		with (runner.host_)
 		{
-			agentForTask = (int tid) => agent;
+
 			applyTaskTransition = &lifecycle.applyTransition;
 			persistResultText = (int tid, string result) { persistedResult = result; };
-			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
+			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			shuttingDown = () => false;
 			publishTaskSnapshot = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {

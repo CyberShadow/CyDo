@@ -560,6 +560,8 @@ class TaskSessionRunner
 	{
 		AgentSession session;
 		Agent agent;
+		NativeHistoryProfile profile;
+		PermissionSettings permissions;
 	}
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -905,17 +907,39 @@ class TaskSessionRunner
 		return pending;
 	}
 
-	AgentSession sessionForTask(int tid)
+	const(SessionBinding)* sessionBinding(int tid)
 	{
-		if (auto session = tid in sessions_)
-			return session.session;
-		return null;
+		return tid in sessions_;
 	}
 
-	Agent liveAgentForTask(int tid)
+	final AgentSession sessionForTask(int tid)
 	{
-		auto binding = tid in sessions_;
-		return binding !is null && binding.session.alive ? binding.agent : null;
+		auto binding = sessionBinding(tid);
+		return binding is null ? null : cast(AgentSession) binding.session;
+	}
+
+	final Agent taskAgent(int tid, Agent* configured = null)
+	{
+		auto binding = sessionBinding(tid);
+		if (binding !is null && configured is null)
+			return cast(Agent) binding.agent;
+		auto agent = host_.taskAgent(host_.getTask(tid)).agent;
+		if (configured !is null)
+			*configured = agent;
+		return binding is null ? agent : cast(Agent) binding.agent;
+	}
+
+	final Agent launchAgent(int tid)
+	{
+		enforce(sessionBinding(tid) is null, "Cannot launch while a task session is mapped");
+		return host_.taskAgent(requireTask(tid, "Task does not exist")).require();
+	}
+
+	final PermissionSettings taskPermissionSettings(int tid)
+	{
+		auto binding = sessionBinding(tid);
+		assert(binding !is null, "Tool permission requires a mapped task session");
+		return binding.permissions;
 	}
 
 	bool taskAlive(int tid)
@@ -1014,8 +1038,10 @@ class TaskSessionRunner
 		auto task = host_.getTask(tid);
 		if (host_.shuttingDown() || task is null)
 			return;
-		auto configured = host_.taskAgent(task).agent;
-		bool changed = taskCapabilities(*task, binding.agent) != taskCapabilities(*task, configured);
+		auto configured = taskAgent(tid);
+		auto previous = taskCapabilities(*task, binding.agent);
+		previous.fork = previous.fork && configured !is null && configured.driver == binding.agent.driver;
+		bool changed = previous != taskCapabilities(*task, configured);
 		if (changed)
 			host_.publishTaskSnapshot(tid);
 		if (changed || cast(CodexSession) binding.session !is null
@@ -1043,8 +1069,6 @@ class TaskSessionRunner
 		auto configuredAgent = selected.require();
 		enforce(configuredAgent !is null && configuredAgent is sourceAgent,
 			"Codex fork source operation must use the task's configured Agent");
-		enforce(sessionForTask(tid) is null,
-			"Codex fork source operation cannot retain a task session");
 		enforce(tid !in forkSourceOperations_,
 			"Codex fork source operation is already active for this task");
 
@@ -1128,6 +1152,17 @@ class TaskSessionRunner
 
 		if (td.agentSessionId.length == 0)
 			return Nullable!NativeSessionLocation.init;
+
+		if (auto binding = sessionBinding(tid))
+		{
+			auto agent = cast(Agent) binding.agent;
+			if (matchesDriver !is null && !matchesDriver(agent.driver))
+				return Nullable!NativeSessionLocation.init;
+			return Nullable!NativeSessionLocation(NativeSessionLocation(agent,
+				OwnedNativeSession(binding.profile, td.agentSessionId),
+				agent.nativeHistoryRule, td.agentName));
+		}
+
 		auto agent = host_.taskAgent(td).agent;
 		if (agent is null)
 		{
@@ -1809,7 +1844,8 @@ public:
 			if (previous is null || (*binding).owner is previous.session)
 				removeLiveHistoryBinding(tid);
 		}
-		sessions_[tid] = SessionBinding(session, taskAgent);
+		sessions_[tid] = SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
+			launch.sessionConfig.permissions);
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
@@ -2289,7 +2325,7 @@ public:
 			{
 				if (!execFailure.isNull)
 					finalizeLaunchFailure(tid, execFailureMessage(execFailure.get),
-						"Failed to resume session", buildExecFailureBody(tid, execFailure.get));
+						"Failed to resume session", buildExecFailureBody(tid, execFailure.get, taskAgent));
 				else
 					finalizeLaunchFailure(tid, startupFailure,
 						"Agent startup failed", markdownLiteral(startupFailure), session.startupFailureReport);
@@ -2861,7 +2897,7 @@ public:
 	ModelSpec resolveTaskModel(const TaskData* td, const TaskOverrides overrides)
 	{
 		auto inherited = inheritedTaskTypeDef(td);
-		return resolveTaskModel(td.workspace, td.agentName, host_.agentForTask(td.tid),
+		return resolveTaskModel(td.workspace, td.agentName, taskAgent(td.tid),
 			inherited is null ? TaskTypeDef.init : *inherited, overrides);
 	}
 
@@ -3039,15 +3075,14 @@ private:
 		return strerror(errorNumber).fromStringz.idup;
 	}
 
-	private string buildExecFailureBody(int tid, ExecFailure failure)
+	private string buildExecFailureBody(int tid, ExecFailure failure, Agent ta)
 	{
 		import core.stdc.errno : ENOENT;
 		import std.algorithm : canFind;
 		import std.string : toUpper;
 
 		auto td = requireTask(tid, "Task must exist while rendering launch failure");
-		auto ta = host_.taskAgent(td).agent;
-		auto driverName = ta is null ? td.agentName : to!string(ta.driver);
+		auto driverName = to!string(ta.driver);
 		auto binEnvVar = "CYDO_" ~ driverName.toUpper ~ "_BIN";
 		auto pathAdvice = " the `" ~ binEnvVar
 			~ "` environment variable to its absolute path, then click **Resume** again.";
@@ -3059,25 +3094,24 @@ private:
 				~ "Set" ~ pathAdvice;
 
 		string installHint = "the appropriate package for your agent";
-		if (ta !is null)
-			final switch (ta.driver)
-			{
-			case AgentDriver.claude:
-				installHint = "`npm install -g @anthropic-ai/claude-code`";
-				break;
-			case AgentDriver.codex:
-				installHint = "`npm install -g @openai/codex`";
-				break;
-			case AgentDriver.copilot:
-				break;
-			case AgentDriver.pi:
-				import cydo.agent.drivers.pi.rpc : piTestedVersion;
-				installHint = "`npm install -g @earendil-works/pi-coding-agent@" ~ piTestedVersion ~ "`";
-				break;
-			case AgentDriver.agy:
-				installHint = "https://antigravity.google";
-				break;
-			}
+		final switch (ta.driver)
+		{
+		case AgentDriver.claude:
+			installHint = "`npm install -g @anthropic-ai/claude-code`";
+			break;
+		case AgentDriver.codex:
+			installHint = "`npm install -g @openai/codex`";
+			break;
+		case AgentDriver.copilot:
+			break;
+		case AgentDriver.pi:
+			import cydo.agent.drivers.pi.rpc : piTestedVersion;
+			installHint = "`npm install -g @earendil-works/pi-coding-agent@" ~ piTestedVersion ~ "`";
+			break;
+		case AgentDriver.agy:
+			installHint = "https://antigravity.google";
+			break;
+		}
 		auto location = failure.executable.canFind('/') ? "" : " on `PATH`";
 		return "The **`" ~ failure.executable ~ "`** CLI was not found" ~ location ~ ".\n\n"
 			~ "Install it (e.g. via " ~ installHint ~ ") or set" ~ pathAdvice;
@@ -3290,7 +3324,7 @@ unittest
 			auto sandbox = unrestrictedLaunchTestSandbox();
 			sandbox.env["CYDO_TEST_AGENT_UNAVAILABLE_REASON"] = reason;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				sandbox, "", fixture.linkedCheckout, agentForTask: (int) => agent);
+				sandbox, "", fixture.linkedCheckout, lookupAgent: (int) => agent);
 
 			auto failure = collectException!TaskAgentUnavailable(
 				runner.prepareTaskSessionLaunch(1, agent, type));
@@ -3476,7 +3510,7 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 	SandboxConfig workspaceSandbox, string worktreePath, string taskCwd,
 	string mcpSocketPath = "", string taskDirPath = "",
 	bool isolateFilesystem = false, string configuredTmpDir = "",
-	AgentDriver driver = AgentDriver.claude, Agent delegate(int) agentForTask = null,
+	AgentDriver driver = AgentDriver.claude, Agent delegate(int) lookupAgent = null,
 	Nullable!(string[]) bwrapCandidates = Nullable!(string[]).init)
 {
 	import std.conv : to;
@@ -3521,9 +3555,9 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 			ToolDescriptionViolation[] violations) {},
 		resolveSharedTmpPath: (int tid) => buildPath(fixture.root, "shared-tmp"),
 		mcpSocketPath: () => mcpSocketPath,
-		agentForTask: agentForTask,
+		agentForTask: lookupAgent,
 		taskAgent: (const TaskData* task) => TaskAgent(
-			resolveTaskAgentName(*config, task.tid, task.agentName, task.agentBound), agentForTask(task.tid)),
+			resolveTaskAgentName(*config, task.tid, task.agentName, task.agentBound), lookupAgent(task.tid)),
 		abandonToolCalls: (int tid) {},
 		closeToolCalls: (int tid) {},
 		openToolCalls: (int tid) {},
@@ -3679,7 +3713,7 @@ EOS");
 			agent.setModelAliases(["small": ModelSpec(ModelSpecFields("haiku"))]);
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
-				agentForTask: (int) => agent);
+				lookupAgent: (int) => agent);
 			auto config = runner.host_.currentConfig();
 			config.agents["target"] = config.agents["claude"];
 			config.agents.pools["pool"] = AgentPoolConfig(null,
@@ -3704,7 +3738,7 @@ version (unittest) private final class SandboxedCommandTestAgent : ClaudeCodeAge
 
 version (unittest) private void withSandboxedCommandTestRunner(scope ref const(ScopedEnv) gitEnv, string name,
 	void delegate(TaskSessionRunner, TaskData*, GitMetadataLaunchFixture) test,
-	Agent delegate(int) agentForTask = null, bool isolateFilesystem = false)
+	Agent delegate(int) configuredAgent = null, bool isolateFilesystem = false)
 {
 	import configy.attributes : SetInfo;
 
@@ -3720,7 +3754,7 @@ version (unittest) private void withSandboxedCommandTestRunner(scope ref const(S
 			sandbox.isolate_filesystem = SetInfo!bool(isolateFilesystem);
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				sandbox, "", fixture.linkedCheckout, "", "", isolateFilesystem,
-				"", AgentDriver.claude, agentForTask);
+				"", AgentDriver.claude, configuredAgent);
 			test(runner, &tasks[1], fixture);
 		});
 }
@@ -3869,7 +3903,7 @@ unittest
 			task.agentSessionId = "imported-thread";
 			auto agent = new ColdImportPreviewTestAgent;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				workspaceSandbox, "", fixture.linkedCheckout, driver: AgentDriver.codex, agentForTask: (int) => agent);
+				workspaceSandbox, "", fixture.linkedCheckout, driver: AgentDriver.codex, lookupAgent: (int) => agent);
 			auto config = runner.host_.currentConfig();
 			auto otherWorkspace = config.workspaces[0];
 			otherWorkspace.name = "other";
@@ -5519,11 +5553,12 @@ unittest
 		broadcastHistoryOperations: (int) { historyUpdates++; },
 	));
 	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, claude);
-	assert(runner.liveAgentForTask(task.tid) is claude);
-	assert(taskCapabilities(task, runner.liveAgentForTask(task.tid)).background_tool_call);
+	assert(runner.taskAgent(task.tid) is claude);
+	assertThrown!Exception(runner.launchAgent(task.tid));
+	assert(taskCapabilities(task, runner.taskAgent(task.tid)).background_tool_call);
 
 	runner.removeSession(task.tid);
-	assert(runner.liveAgentForTask(task.tid) is null);
+	assert(runner.taskAgent(task.tid) is codex);
 	assert(!taskCapabilities(task, codex).background_tool_call);
 	assert(snapshots == 1 && historyUpdates == 1);
 }
@@ -6095,7 +6130,7 @@ unittest
 	with (runner.host_)
 	{
 		agentForTask = (int tid) => agent;
-		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
+		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
 		publishTaskSnapshot = (int tid) {};
 		broadcastTask = (int tid, TranslatedEvent event) {};
@@ -6289,7 +6324,7 @@ unittest
 				with (runner.host_)
 				{
 					agentForTask = (int tid) => agent;
-					taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
+					taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 					shuttingDown = () => false;
 					publishTaskSnapshot = (int tid) {};
 					broadcastTask = (int tid, TranslatedEvent event) {};
@@ -6458,7 +6493,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			applyTaskTransition = &lifecycle.applyTransition;
 			persistResultText = (int tid, string result) {};
-			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
+			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			shuttingDown = () => false;
 			publishTaskSnapshot = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {
@@ -6849,10 +6884,11 @@ unittest // Only launches that render developer prompts check the stored role te
 		td.taskType = "worker";
 		auto agent = new LinkedWorktreeSandboxTestAgent();
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
-			"", fixture.linkedCheckout, agentForTask: (int) => agent);
+			"", fixture.linkedCheckout, lookupAgent: (int) => agent);
 		auto config = runner.host_.currentConfig();
 
 		td.overrides.system_prompt_template = "Role override";
+		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		runner.host_.shuttingDown = () => false;
 		import std.exception : collectException;
 		auto refusal = collectException!PrivilegedTaskOverrideRefusal(runner.preflightRetryableTaskLaunch(1));
@@ -6998,7 +7034,7 @@ unittest
 		]);
 		auto sandbox = unrestrictedLaunchTestSandbox();
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "",
-			fixture.linkedCheckout, agentForTask: (int) => agent);
+			fixture.linkedCheckout, lookupAgent: (int) => agent);
 		assert(runner.resolveTaskModel(td).model == "inherited-model");
 
 		td.overrides.model_class = "custom";
@@ -7025,7 +7061,7 @@ unittest
 		auto copilot = new CopilotAgent;
 		td.agentName = "copilot";
 		auto copilotRunner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "",
-			fixture.linkedCheckout, driver: AgentDriver.copilot, agentForTask: (int) => copilot);
+			fixture.linkedCheckout, driver: AgentDriver.copilot, lookupAgent: (int) => copilot);
 		auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
 		auto failure = collectException(copilotRunner.prepareTaskSessionLaunch(1, copilot, type));
 		assert(failure && failure.msg.canFind("copilot") && failure.msg.canFind("does not support model effort"));
@@ -7043,7 +7079,7 @@ unittest // Before the driver reports a model, usage follows the resolved model 
 		tasks[1].taskType = "worker";
 		auto agent = new LinkedWorktreeSandboxTestAgent;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, agentForTask: (int) => agent);
+			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, lookupAgent: (int) => agent);
 		runner.host_.usageProfileForSession = (int) => string.init;
 		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 
@@ -7064,7 +7100,7 @@ unittest // Launch and draft usage agree when no model is passed.
 		td.agentName = "claude";
 		auto agent = new LinkedWorktreeSandboxTestAgent;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, agentForTask: (int) => agent);
+			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, lookupAgent: (int) => agent);
 		runner.host_.usageProfileForSession = (int) => string.init;
 
 		auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
@@ -7298,6 +7334,9 @@ unittest
 	string[] persisted;
 	fixture.runner.host_.startJsonlWatch = (int tid) {};
 	fixture.runner.host_.setAgentSessionId = (int tid, string id) { persisted ~= id; };
+
+	assert(fixture.runner.historyOwner(1) == HistoryOwner.unbound);
+	assert(fixture.runner.resolveTaskHistory(1).kind == TaskHistoryResolutionKind.noSession);
 
 	session.nativeSessionStarted(nativeId);
 	assert(fixture.task.agentSessionId.length == 0 && persisted.length == 0);
@@ -7791,7 +7830,7 @@ unittest
 			agent.createFailure = "MCP config write failed";
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
-				agentForTask: (int) => agent);
+				lookupAgent: (int) => agent);
 			auto config = runner.host_.currentConfig();
 			config.agents[task.agentName] = config.agents["claude"];
 

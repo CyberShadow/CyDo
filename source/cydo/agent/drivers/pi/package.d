@@ -369,12 +369,6 @@ final class PiAgent : Agent
 		auto event = translatedEventAs!Result(line);
 		return event.type == "turn/result" ? event.result : null;
 	}
-	string extractAssistantText(string line)
-	{
-		@JSONPartial static struct Item { string type; string item_type; string text; }
-		auto event = translatedEventAs!Item(line);
-		return event.type == "item/started" && event.item_type == "text" ? event.text : null;
-	}
 }
 
 @JSONPartial private struct EventType { string type; }

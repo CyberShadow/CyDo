@@ -172,10 +172,6 @@ interface Agent
 	/// Returns empty string if the line is not a result event.
 	string extractResultText(string line);
 
-	/// Extract assistant message text from an agent output line.
-	/// Returns empty string if the line is not an assistant message.
-	string extractAssistantText(string line);
-
 	/// Set config-driven model alias overrides.
 	/// These take precedence over the hardcoded defaults in resolveModelSpec.
 	void setModelAliases(ModelSpec[string] aliases);

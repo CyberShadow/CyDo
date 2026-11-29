@@ -1071,6 +1071,32 @@ unittest
 	assert(!abbreviated.canFind("\n"));
 }
 
+string extractTranslatedAssistantText(string event)
+{
+	@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
+	auto probe = translatedEventAs!ItemStartedProbe(event);
+	return probe.type == "item/started" && probe.item_type == "text" ? probe.text : "";
+}
+
+@("Translated assistant text comes from the top-level text item")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	assertThrown!AssertError(extractTranslatedAssistantText(
+		`{"type":"item/started","item_type":"text","text":"assistant reply"`));
+	assert(extractTranslatedAssistantText(
+		`{"item_id":"text-1","item_type":"text","text":"assistant reply","type":"item\/started"}`)
+		== "assistant reply");
+	assert(extractTranslatedAssistantText(
+		`{"item_id":"tool-1","item_type":"tool_use","text":"observable if misclassified","input":{"type":"item/started","item_type":"text","text":"decoy"},"type":"item/started"}`)
+		== "");
+	assert(extractTranslatedAssistantText(
+		`{"item_type":"text","text":"observable if misclassified","input":{"type":"item/started"},"type":"item/completed"}`)
+		== "");
+}
+
 @("Message text decodes fields in priority order and preserves legacy fallbacks")
 unittest
 {

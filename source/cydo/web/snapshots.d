@@ -23,11 +23,10 @@ import cydo.protocol : DraftImageList, EntryPointEntry, TaskSettingsDefaults, Ty
 import cydo.runtime.config : CydoConfig, UiConfig;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.typescript : protocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, serverPathPrefix;
-import cydo.workflow.tasks.capabilities : taskCapabilities;
+import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
-	bool canKill, string effectiveCwd, Agent agent, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq,
+	bool canKill, string effectiveCwd, Agent agent, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq, TaskCapabilities capabilities,
 	string killScope = null, Nullable!(string[]) importWorkspaces = Nullable!(string[]).init,
 	string importUnavailableReason = null, Agent runtimeAgent = null, string usageModel = null)
 {
@@ -42,27 +41,27 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.creatorTid, cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, runtimeAgent is null ? null : to!string(runtimeAgent.driver), usageProfile, usageModel,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, DraftImageList(td.draftImages, draftImagesSeq), td.error,
-		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides, importWorkspaces, importUnavailableReason, taskCapabilities(td, runtimeAgent));
+		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides, importWorkspaces, importUnavailableReason, capabilities);
 }
 
 unittest
 {
 	auto task = TaskData(1, "local", "/workspace/project");
-	auto draft = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0);
+	auto draft = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(!draft.agent_bound && !draft.first_submission_accepted);
 
 	task.launch.nativeHistoryProfile.root = "/task-profile";
-	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0);
+	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(launching.agent_bound && !launching.resumable);
-	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0);
+	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
 
 	task.launch.nativeHistoryProfile.root = null;
 	task.agentSessionId = "native-session";
 	task.firstSubmissionAccepted = true;
-	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0);
+	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(running.agent_bound && !running.resumable && running.first_submission_accepted);
-	auto stopped = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0);
+	auto stopped = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(stopped.agent_bound && stopped.resumable);
 }
 
@@ -71,7 +70,7 @@ unittest
 	import std.json : parseJSON;
 
 	auto task = TaskData(1, "local", "/workspace/project");
-	auto entry = buildTaskEntry(task, 0, true, false, task.projectPath, null, "/work", false, 0, usageModel: "opus");
+	auto entry = buildTaskEntry(task, 0, true, false, task.projectPath, null, "/work", false, 0, TaskCapabilities.init, usageModel: "opus");
 	assert(parseJSON(toJson(entry))["usage_model"].str == "opus");
 }
 
@@ -494,7 +493,7 @@ unittest // A queued archive exposes its requested state in the task list.
 	task.archiving = true;
 	task.archivingTo = true;
 
-	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0);
+	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(entry.archived && entry.archiving);
 }
 

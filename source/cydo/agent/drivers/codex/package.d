@@ -681,14 +681,6 @@ class CodexAgent : DriverServedHistoryAgent
 		return probe.type == "turn/result" ? probe.result : "";
 	}
 
-	string extractAssistantText(string line)
-	{
-		@JSONPartial static struct ItemStartedProbe { string type; string item_type; string text; }
-		auto probe = translatedEventAs!ItemStartedProbe(line);
-		return probe.type == "item/started" && probe.item_type == "text" && probe.text.length > 0
-			? probe.text : "";
-	}
-
 	void setSystemKeyword(string keyword)
 	{
 		systemKeyword_ = keyword;

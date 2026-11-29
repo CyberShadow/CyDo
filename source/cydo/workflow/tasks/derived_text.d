@@ -32,7 +32,7 @@ struct DerivedTextJobsHost
 	/// Gating here stops the backend one-shots themselves, not just the display.
 	bool delegate() suggestionsEnabled;
 	int[] delegate() snapshotTaskIds;
-	Agent delegate(int tid) agentForTask;
+	Agent delegate(int tid) taskAgent;
 	bool delegate(int tid) hasSubscribers;
 	void delegate(int tid, void delegate() ready) whenHistoryLoaded;
 	string delegate(int tid, string relativePath) loadPromptTemplate;
@@ -133,7 +133,7 @@ public:
 
 		Agent agent;
 		try
-			agent = host_.agentForTask(tid);
+			agent = host_.taskAgent(tid);
 		catch (TaskAgentUnavailable e)
 		{
 			host_.reportUnavailableAgent(tid, "Title generation skipped", e.msg);
@@ -361,7 +361,7 @@ public:
 
 		Agent agent;
 		try
-			agent = host_.agentForTask(tid);
+			agent = host_.taskAgent(tid);
 		catch (TaskAgentUnavailable e)
 		{
 			host_.reportUnavailableAgent(tid, "Suggestion generation skipped", e.msg);
@@ -525,7 +525,7 @@ unittest
 	string[] broadcast;
 	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
-		agentForTask: (int tid) => agent,
+		taskAgent: (int tid) => agent,
 		loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
 		persistTitle: (int tid, string title) { persisted ~= title; },
 		broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
@@ -606,7 +606,7 @@ unittest
 			hasSubscribers: (int id) => true,
 			whenHistoryLoaded: (int id, void delegate() ready) { ready(); },
 			loadPromptTemplate: (int id, string path) => path,
-			agentForTask: (int id) => agent,
+			taskAgent: (int id) => agent,
 			broadcastSuggestionsUpdate: (int id, GeneratedSuggestions suggestions) {
 				assert(id == tid);
 				broadcasts ~= suggestions;
@@ -897,7 +897,7 @@ unittest
 	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
 		suggestionsEnabled: () => true,
-		agentForTask: (int tid) => agent,
+		taskAgent: (int tid) => agent,
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() ready) { ready(); },
 		loadPromptTemplate: (int tid, string relativePath) => relativePath,
@@ -944,7 +944,7 @@ unittest
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() ready) { historyReady = ready; },
 		loadPromptTemplate: delegate string(int, string) { assert(false, "suggestion prompt read"); },
-		agentForTask: delegate Agent(int) { assert(false, "suggestion agent requested"); },
+		taskAgent: delegate Agent(int) { assert(false, "suggestion agent requested"); },
 		broadcastSuggestionsUpdate: (int, GeneratedSuggestions) { assert(false, "suggestions broadcast"); },
 	));
 
@@ -990,7 +990,7 @@ unittest
 	void delegate()[] historyReady;
 	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => tid in tasks,
-		agentForTask: (int tid) => agent,
+		taskAgent: (int tid) => agent,
 		suggestionsEnabled: () => true,
 		snapshotTaskIds: () => tasks.keys,
 		hasSubscribers: (int tid) => true,
@@ -1041,7 +1041,7 @@ version (unittest) private void testUnavailableDerivedText(bool title)
 		whenHistoryLoaded: (int tid, void delegate() ready) { ready(); },
 		loadPromptTemplate: (int tid, string path) => "Generate text",
 		devMode: () => false,
-		agentForTask: delegate Agent(int tid) {
+		taskAgent: delegate Agent(int tid) {
 			throw new TaskAgentUnavailable(TaskAgentState.unconfigured, reason);
 		},
 		reportUnavailableAgent: (int tid, string subject, string message) {
