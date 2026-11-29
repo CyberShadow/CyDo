@@ -864,6 +864,7 @@ export function matchPattern(userText) {
       name: "mcp__cydo__UnsandboxedCommand",
       input: {
         command: match[1].trim(),
+        description: "Check the host execution context outside the task sandbox",
         cwd: "/tmp/cydo-test-workspace",
         timeout: 60,
       },

@@ -3141,10 +3141,10 @@ version (unittest) private void assertPermissionPromptTeardown(PermissionTeardow
 			}
 
 			McpResult[] visibleResults, queuedResults;
-			backend.handleUnsandboxedCommand("1", "printf ran > visible-marker", cwd,
-				5, new ToolCallCancellation).then((McpResult result) { visibleResults ~= result; });
-			backend.handleUnsandboxedCommand("1", "printf ran > queued-marker", cwd,
-				5, new ToolCallCancellation).then((McpResult result) { queuedResults ~= result; });
+			backend.handleUnsandboxedCommand("1", "printf ran > visible-marker",
+				"Write the visible marker", cwd, 5, new ToolCallCancellation).then((McpResult result) { visibleResults ~= result; });
+			backend.handleUnsandboxedCommand("1", "printf ran > queued-marker",
+				"Write the queued marker", cwd, 5, new ToolCallCancellation).then((McpResult result) { queuedResults ~= result; });
 			assert(shown.length == 1 && replay() == shown);
 			assert(task.needsAttention && task.hasPendingQuestion);
 			assert(attentionWrites == [true]);

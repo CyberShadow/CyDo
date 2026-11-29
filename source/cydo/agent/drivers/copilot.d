@@ -4067,7 +4067,7 @@ string buildToolDefinitions(SessionConfig config)
 	if (config.includeTools.canFind("UnsandboxedCommand"))
 		tools ~= ToolDefinition("cydo-UnsandboxedCommand",
 			unsandboxedCommandToolDescription,
-			JSONFragment(`{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command","cwd","timeout"]}`),
+			JSONFragment(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command","description","cwd","timeout"]}`),
 			true);
 	if (config.includeTools.canFind("CreateWorktree"))
 		tools ~= ToolDefinition("cydo-CreateWorktree", createWorktreeToolDescription,
@@ -4116,7 +4116,7 @@ unittest
 		`{"type":"object","properties":{"message":{"type":"string"},"tid":{"type":"integer"}},"required":["message"]}`,
 		`{"type":"object","properties":{"qid":{"type":"integer"},"message":{"type":"string"}},"required":["qid","message"]}`,
 		`{"type":"object","properties":{"to":{"type":"string"},"message":{"type":"string"}},"required":["to","message"]}`,
-		`{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command","cwd","timeout"]}`,
+		`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command","description","cwd","timeout"]}`,
 	];
 
 	assert(tools.length == expectedNames.length);

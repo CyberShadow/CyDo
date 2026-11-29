@@ -809,14 +809,14 @@ public:
 	}
 
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
-		string cwd, int timeout, ToolCallCancellation cancellation)
+		string description, string cwd, int timeout, ToolCallCancellation cancellation)
 	{
-		return handleUnsandboxedCommand(callerTid, command, cwd, timeout, cancellation,
+		return handleUnsandboxedCommand(callerTid, command, description, cwd, timeout, cancellation,
 			() => passwdLoginShell());
 	}
 
 	private Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
-		string cwd, int timeout, ToolCallCancellation cancellation,
+		string description, string cwd, int timeout, ToolCallCancellation cancellation,
 		scope string delegate() passwdShell)
 	{
 		import core.time : seconds;
@@ -839,6 +839,7 @@ public:
 				"UnsandboxedCommand is not available to this task");
 			enforce(command.strip.length > 0 && !command.canFind('\0'),
 				"command must be non-empty and contain no NUL bytes");
+			enforce(description.strip.length > 0, "description must be non-empty");
 			enforce(!cwd.canFind('\0') && isAbsolute(cwd) && exists(cwd) && isDir(cwd),
 				"cwd must be an absolute path to an existing directory");
 			enforce(timeout >= 1, "timeout must be at least one second");
@@ -855,11 +856,12 @@ public:
 		static struct Input
 		{
 			string command;
+			string description;
 			string cwd;
 			int timeout;
 		}
 		auto prompt = PermissionPrompt(id, "UnsandboxedCommand",
-			JSONFragment(toJson(Input(command, cwd, timeout))),
+			JSONFragment(toJson(Input(command, description, cwd, timeout))),
 			format("Runs on the host with %s, outside the task's sandbox, with CyDo's environment", shell));
 
 		auto result = new Promise!McpResult;
@@ -6262,6 +6264,7 @@ private final class UnsandboxedCommandTest
 	string cwd;
 	string previousShell;
 	McpResult[string] results;
+	enum description = "Check the host execution context outside the task sandbox";
 
 	this(Duration promptTimeout = Duration.zero)
 	{
@@ -6285,7 +6288,7 @@ private final class UnsandboxedCommandTest
 	void call(string id, string command = "printf ran > marker", int timeout = 5,
 		ToolCallCancellation cancellation = null)
 	{
-		queue.backend.handleUnsandboxedCommand("1", command, cwd, timeout,
+		queue.backend.handleUnsandboxedCommand("1", command, description, cwd, timeout,
 			cancellation is null ? new ToolCallCancellation : cancellation)
 			.then((McpResult result) { results[id] = result; });
 	}
@@ -6364,7 +6367,8 @@ unittest // Approval runs the exact command with the host environment, cwd and s
 	assert(prompt.toolName == "UnsandboxedCommand");
 	assert(prompt.reason.length > 0);
 	assert(parseJSON(prompt.input.json) == parseJSON(format(
-		`{"command":%s,"cwd":%s,"timeout":10}`, toJson(command), toJson(t.cwd))));
+		`{"command":%s,"description":%s,"cwd":%s,"timeout":10}`,
+		toJson(command), toJson(t.description), toJson(t.cwd))));
 
 	t.queue.respond(prompt.toolUseId);
 	socketManager.loop();
@@ -6449,10 +6453,10 @@ unittest // Invalid arguments and an invalid configured shell fail before prompt
 	scope (exit) t.cleanup();
 	auto file = buildPath(t.cwd, "file");
 	write(file, "");
-	void check(string command, string cwd, int timeout, string error)
+	void check(string command, string description, string cwd, int timeout, string error)
 	{
 		McpResult[] results;
-		t.queue.backend.handleUnsandboxedCommand("1", command, cwd, timeout,
+		t.queue.backend.handleUnsandboxedCommand("1", command, description, cwd, timeout,
 			new ToolCallCancellation).then((McpResult result) { results ~= result; });
 		socketManager.loop();
 		assert(results.length == 1);
@@ -6461,12 +6465,14 @@ unittest // Invalid arguments and an invalid configured shell fail before prompt
 		t.assertDidNotRun();
 	}
 	foreach (cwd; ["relative", buildPath(t.cwd, "missing"), file, t.cwd ~ "\0ignored"])
-		check("printf ran > marker", cwd, 5, "cwd");
-	foreach (command; ["  ", "printf ran > marker\0ignored"])
-		check(command, t.cwd, 5, "command");
-	check("printf ran > marker", t.cwd, 0, "timeout");
+		check("printf ran > marker", t.description, cwd, 5, "cwd");
+	foreach (command; ["", " \t\n", "printf ran > marker\0ignored"])
+		check(command, t.description, t.cwd, 5, "command");
+	foreach (description; ["", " \t\n"])
+		check("printf ran > marker", description, t.cwd, 5, "description");
+	check("printf ran > marker", t.description, t.cwd, 0, "timeout");
 	environment["SHELL"] = file;
-	check("printf ran > marker", t.cwd, 5, "SHELL");
+	check("printf ran > marker", t.description, t.cwd, 5, "SHELL");
 }
 
 unittest // Shell resolution precedes prompting, and the approved call uses that shell.
@@ -6484,7 +6490,7 @@ unittest // Shell resolution precedes prompting, and the approved call uses that
 		bool lookedUpPasswd;
 		McpResult[] results;
 		enum command = `printf '%s' "$0"; printf ran > marker`;
-		t.queue.backend.handleUnsandboxedCommand("1", command, t.cwd, 5,
+		t.queue.backend.handleUnsandboxedCommand("1", command, t.description, t.cwd, 5,
 			new ToolCallCancellation, () {
 				lookedUpPasswd = true;
 				return configured ? null : "/bin/sh";
@@ -6516,7 +6522,7 @@ unittest // An absent SHELL and passwd login shell fail before prompting.
 
 	bool lookedUpPasswd;
 	McpResult[] results;
-	t.queue.backend.handleUnsandboxedCommand("1", "printf ran > marker", t.cwd, 5,
+	t.queue.backend.handleUnsandboxedCommand("1", "printf ran > marker", t.description, t.cwd, 5,
 		new ToolCallCancellation, () {
 			lookedUpPasswd = true;
 			return "";

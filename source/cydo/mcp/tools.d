@@ -135,6 +135,8 @@ interface CydoTools
 	McpResult unsandboxedCommand(
 		@Description("The command to run with the user's shell")
 		string command,
+		@Description("Briefly, what the command does and why it needs to run outside the sandbox; shown to the user")
+		string description,
 		@Description("Absolute host directory to run in")
 		string cwd,
 		@Description("Seconds before the command's process group is killed")
@@ -280,7 +282,7 @@ interface ToolsBackend
 	Promise!McpResult handleAskUserQuestion(string callerTid, AskQuestion[] questions);
 	Promise!McpResult handleBash(string callerTid, string command);
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
-		string cwd, int timeout, ToolCallCancellation cancellation);
+		string description, string cwd, int timeout, ToolCallCancellation cancellation);
 	Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks);
 	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid);
 	Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message);
@@ -313,10 +315,10 @@ class CydoToolsImpl : CydoTools
 		return app.handleBash(callerTid, command).await();
 	}
 
-	McpResult unsandboxedCommand(string command, string cwd, int timeout)
+	McpResult unsandboxedCommand(string command, string description, string cwd, int timeout)
 	{
 		import ae.utils.promise.await : await;
-		return app.handleUnsandboxedCommand(callerTid, command, cwd, timeout, cancellation).await();
+		return app.handleUnsandboxedCommand(callerTid, command, description, cwd, timeout, cancellation).await();
 	}
 
 	/+
@@ -498,7 +500,7 @@ unittest
 		}
 
 		Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
-			string cwd, int timeout, ToolCallCancellation cancellation)
+			string description, string cwd, int timeout, ToolCallCancellation cancellation)
 		{
 			assert(0, "unexpected call");
 		}

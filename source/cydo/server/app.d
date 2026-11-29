@@ -8908,10 +8908,12 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	static struct CommandArgs
 	{
 		string command;
+		string description;
 		string cwd;
 		int timeout;
 	}
-	auto args = JSONFragment(toJson(CommandArgs("printf ran > marker", projectPath, 5)));
+	auto args = JSONFragment(toJson(CommandArgs("printf ran > marker",
+		"Write a marker on the host", projectPath, 5)));
 	bool completed;
 	app.dispatchTool("UnsandboxedCommand", "41", "host-command-call", args, new ToolCallCancellation)
 		.then((McpResult result) {
