@@ -25,7 +25,7 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.acp;
 import cydo.agent.drivers.agy_lifecycle;
-import cydo.agent.contract : Agent, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
+import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
@@ -1752,14 +1752,26 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	}
 
 	// History is driver-served via `session/load` (`DriverServedHistoryAgent`).
-	string historyPath(string, const ref NativeHistoryProfile) { return null; }
+	string historyPath(string, const ref NativeHistoryProfile, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession, "Driver supports only whole-session history");
+		return null;
+	}
 	void registerHistoryPath(string, string, const ref NativeHistoryProfile) {}
 	string createHistoryForkDestination(string, string, const ref NativeHistoryProfile) { return null; }
-	HistoryReplay createHistoryReplay() { return HistoryReplay.init; }
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession, "Driver supports only whole-session history");
+		return HistoryReplay.init;
+	}
 	@property string lastMcpConfigPath() { return null; }
 
 	string rewriteSessionId(string line, string, string) { return line; }
-	bool[int] inactiveHistoryLines(string, string = null) { return null; }
+	bool[int] inactiveHistoryLines(string, string = null, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession, "Driver supports only whole-session history");
+		return null;
+	}
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string, int = 0) { return null; }
 	InterruptedToolCallRepair repairInterruptedToolCall(string[], string, string) { return null; }
 	bool forkIdMatchesLine(string, int, string) { return false; }
@@ -1919,8 +1931,9 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch)
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		return async({
 			AgySession liveOwner()
 			{

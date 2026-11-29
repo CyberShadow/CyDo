@@ -34,7 +34,7 @@ version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 
 import cydo.foundation.system.framing : isSystemFramed;
-import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
+import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
 	SessionMeta, oneShotFailure, ResourceLiveState, wholeSessionCapabilities;
@@ -171,8 +171,9 @@ class CodexAgent : DriverServedHistoryAgent
 	private ModelSpec[string] modelAliasOverrides;
 	private string systemKeyword_;
 	private string lastMcpConfigPath_;
-	HistoryReplay createHistoryReplay()
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		bool seenTaskStarted;
 		return HistoryReplay((line, lineNum) {
 			auto evidence = parseRolloutLineEvidence(line, lineNum);
@@ -381,8 +382,9 @@ class CodexAgent : DriverServedHistoryAgent
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch)
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		CodexSession liveOwner()
 		{
 			auto owner = currentOwner();
@@ -748,7 +750,7 @@ class CodexAgent : DriverServedHistoryAgent
 		assert(agent.resolveModelSpec("").model is null);
 	}
 
-	string historyPath(string sessionId, const ref NativeHistoryProfile profile) { assert(false); }
+	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init) { assert(false); }
 	void registerHistoryPath(string sessionId, string path,
 		const ref NativeHistoryProfile profile) { assert(false); }
 	string createHistoryForkDestination(string sessionId, string sourceHistoryPath,
@@ -982,7 +984,7 @@ class CodexAgent : DriverServedHistoryAgent
 	Nullable!AbsTime workRecordTime(string rawLine) { assert(false); }
 
 	string rewriteSessionId(string line, string oldId, string newId) { assert(false); }
-	bool[int] inactiveHistoryLines(string content, string path = null) { assert(false); }
+	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init) { assert(false); }
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string content,
 		int lineOffset = 0) { assert(false); }
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,

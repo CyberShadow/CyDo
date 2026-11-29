@@ -112,6 +112,14 @@ class InterruptedToolCallRepair
 }
 
 /// Translation delegates owned by one load of a native transcript.
+struct HistoryTarget
+{
+	TaskResourceKind kind;
+	string id;
+
+	@property bool isSession() const { return kind == TaskResourceKind.whole_session; }
+}
+
 struct HistoryReplay
 {
 	TranslatedEvent[] delegate(string line, int lineNum) translateHistoryLine;
@@ -189,7 +197,7 @@ interface Agent
 	/// Locate the agent's history file for a session in an exact configured
 	/// profile. Returns null when the session cannot be found there; callers
 	/// own the existence check on the returned path.
-	string historyPath(string sessionId, const ref NativeHistoryProfile profile);
+	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init);
 
 	/// Record a session's exact history locator that CyDo learned outside the
 	/// driver's own lookup (live session start, fork creation, discovery
@@ -205,7 +213,7 @@ interface Agent
 		const ref NativeHistoryProfile profile);
 
 	/// Create fresh translation state owned by one history loader.
-	HistoryReplay createHistoryReplay();
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init);
 
 	/// Path to the last-created MCP config temp file, or null if none.
 	/// Used for cleanup tracking (the file should be deleted when the
@@ -221,7 +229,7 @@ interface Agent
 	/// in place and the bookkeeping of messages consumed on those turns.
 	/// Readers interpreting the file as a conversation skip these lines;
 	/// line numbers stay stable.
-	bool[int] inactiveHistoryLines(string content, string path = null);
+	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init);
 
 	/// Extract persisted history boundaries with explicit kinds.
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string content, int lineOffset = 0);
@@ -435,5 +443,5 @@ interface DriverServedHistoryAgent : Agent
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch);
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init);
 }

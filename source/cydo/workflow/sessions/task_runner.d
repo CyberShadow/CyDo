@@ -20,7 +20,7 @@ import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
+import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
 import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.protocol : TaskCapabilities, TaskResourceKind;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
@@ -1456,6 +1456,32 @@ class TaskSessionRunner
 		return (tid in pendingDiskExits_) !is null;
 	}
 
+	TaskHistoryResolution resolveTaskHistory(int tid)
+	{
+		auto td = requireTask(tid,
+			"Task history resolution requires an existing task");
+		auto target = HistoryTarget(td.resource.kind, td.resource.id);
+		if (target.isSession)
+			return resolveHistoryTarget(tid, target);
+
+		auto owner = ownerTid(*td, host_.getTask);
+		auto ownerAgent = taskAgent(owner);
+		import cydo.domain.tasks.model : ResourceRunState;
+
+		TaskHistoryResolution resolution;
+		try
+			resolution = td.resourceRunState == ResourceRunState.missing
+			|| ownerAgent is null || ownerAgent.driver != resourceDriver(target.kind)
+			? TaskHistoryResolution.missingResource()
+			: resolveHistoryTarget(owner, target);
+		catch (Exception error)
+			resolution = TaskHistoryResolution.unavailableResourceLookup(error.msg);
+		resolution.resourceRunState = td.resourceRunState;
+		resolution.resourceOwnerAgent = ownerAgent;
+		resolution.resourceOwnerSession = sessionForTask(owner);
+		return resolution;
+	}
+
 	private NativeHistoryProfile historySourceProfile(int tid, const TaskData* task, Agent agent,
 		const(SessionBinding)* binding = null)
 	{
@@ -1483,8 +1509,7 @@ class TaskSessionRunner
 	private Nullable!NativeSessionLocation locateNativeSession(int tid, out TaskHistoryResolution unresolved,
 		scope bool delegate(AgentDriver) matchesDriver = null)
 	{
-		auto td = requireTask(tid,
-			"Task history resolution requires an existing task");
+		auto td = requireTask(tid, "Native session location requires an existing task");
 		if (auto binding = tid in liveHistoryBindings_)
 		{
 			auto owner = tid in sessions_;
@@ -1554,15 +1579,17 @@ class TaskSessionRunner
 			: Nullable!OwnedNativeSession(location.get.ownership);
 	}
 
-	TaskHistoryResolution resolveTaskHistory(int tid)
+	private TaskHistoryResolution resolveHistoryTarget(int tid, HistoryTarget target)
 	{
 		TaskHistoryResolution unresolved;
-		auto location = locateNativeSession(tid, unresolved);
+		auto location = locateNativeSession(tid, unresolved, target.isSession ? null
+			: (AgentDriver driver) => driver == resourceDriver(target.kind));
 		if (location.isNull)
-			return unresolved;
+			return !target.isSession && unresolved.kind == TaskHistoryResolutionKind.noSession
+				? TaskHistoryResolution.missingResource() : unresolved;
 		auto found = location.get;
 		return resolveHistoryAccess(found.agent, found.ownership.profile,
-			found.ownership.sessionId, found.agentName, found.rule);
+			found.ownership.sessionId, found.agentName, found.rule, target);
 	}
 
 	LiveHistoryWatchResolution resolveLiveHistoryWatch(int tid)
@@ -1605,36 +1632,55 @@ class TaskSessionRunner
 private:
 	TaskHistoryResolution resolveHistoryAccess(Agent agent,
 		const ref NativeHistoryProfile profile, string sessionId,
-		string agentName, NativeHistoryRule rule)
+		string agentName, NativeHistoryRule rule, HistoryTarget target = HistoryTarget.init)
 	{
 		if (auto driver = HistoryAccess.driverServingHistory(agent))
 			return TaskHistoryResolution.access(HistoryAccess.driverServed(driver,
-				profile, sessionId));
-		auto path = agent.historyPath(sessionId, profile);
-		if (path.length == 0 || !isAbsolute(path))
+				profile, sessionId, target));
+		import core.stdc.errno : ENOENT, ENOTDIR;
+		import std.file : FileException, attrIsFile, getAttributes;
+		import std.stdio : StdioException;
+
+		TaskHistoryResolution missingTarget()
+		{
+			auto resolution = TaskHistoryResolution.missingResource();
+			resolution.missingResourceProfile = profile;
+			resolution.missingResourceSessionId = sessionId;
+			return resolution;
+		}
+
+		TaskHistoryResolution unavailablePath(string detail)
+		{
 			return TaskHistoryResolution.unavailable(UnavailableHistory(
-				UnavailableHistoryKind.profilePath, agentName, sessionId,
-				"The derived history path is unavailable", rule, profile));
-		if (!exists(path))
-			return TaskHistoryResolution.unavailable(UnavailableHistory(
-				UnavailableHistoryKind.profilePath, agentName, sessionId,
-				"The derived history file does not exist", rule, profile));
-		if (!isFile(path))
-			return TaskHistoryResolution.unavailable(UnavailableHistory(
-				UnavailableHistoryKind.profilePath, agentName, sessionId,
-				"The derived history path is not a regular file", rule, profile));
+				UnavailableHistoryKind.profilePath, agentName, sessionId, detail, rule, profile));
+		}
+
+		TaskHistoryResolution probeFailure(uint error, string detail)
+		{
+			if (error == ENOENT || error == ENOTDIR)
+				return target.isSession ? unavailablePath("The derived history file does not exist")
+					: missingTarget();
+			return unavailablePath(detail);
+		}
+
+		auto path = agent.historyPath(sessionId, profile, target);
+		if (!target.isSession && path.length == 0)
+			return missingTarget();
+		if (!isAbsolute(path))
+			return unavailablePath("The derived history path is unavailable");
 		try
 		{
-			auto file = File(path, "r");
+			if (!attrIsFile(getAttributes(path)))
+				return unavailablePath("The derived history path is not a regular file");
+			if (target.isSession)
+				auto file = File(path, "r");
 		}
-		catch (Exception e)
-		{
-			return TaskHistoryResolution.unavailable(UnavailableHistory(
-				UnavailableHistoryKind.profilePath, agentName, sessionId, e.msg,
-				rule, profile));
-		}
+		catch (FileException error)
+			return probeFailure(error.errno, error.msg);
+		catch (StdioException error)
+			return probeFailure(error.errno, error.msg);
 		return TaskHistoryResolution.access(HistoryAccess(agent, profile, sessionId,
-			path));
+			path, target));
 	}
 
 public:
@@ -1643,6 +1689,8 @@ public:
 	{
 		// The launch a read without a live session starts its process from
 		// is the read's own, as a fork's is; it is given up when the read settles.
+		if (!access.target.isSession)
+			tid = ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
 		ProcessLaunch readLaunch;
 		bool launched;
 		auto history = access.historyDriver.loadHistory(access.sessionId, access.profile,
@@ -1657,7 +1705,7 @@ public:
 				readLaunch = launch.processLaunch;
 				launched = true;
 				return DriverHistoryLaunch(tid, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig);
-			});
+			}, access.target);
 		void release()
 		{
 			if (launched)
@@ -4317,7 +4365,7 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 	override Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch)
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(currentOwner() is null);
 		launch = obtainLaunch();
@@ -7258,6 +7306,69 @@ unittest
 				else
 					assert(agent.sessions.length == 1 && runner.sessionForTask(1) is agent.sessions[0]);
 			});
+}
+
+// Phase 2.3: resource access uses its owner's live native history binding.
+version (unittest) private final class BoundResourcePathTestAgent : ClaudeCodeAgent
+{
+	override string historyPath(string sessionId, const ref NativeHistoryProfile profile,
+		HistoryTarget target = HistoryTarget.init)
+	{
+		import std.path : buildPath;
+
+		return buildPath(profile.root, sessionId, target.id ~ ".jsonl");
+	}
+}
+
+@("Nested resource history uses the live owner's driver, profile and session")
+unittest
+{
+	import std.file : mkdirRecurse, remove, rmdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.domain.tasks.model : TaskResource;
+	import cydo.protocol : TaskResourceKind;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto sessionPath = buildPath(root, "live-session");
+	auto path = buildPath(sessionPath, "child.jsonl");
+
+	TaskData[int] tasks;
+	tasks[1] = TaskData(1, "local", root);
+	tasks[1].agentSessionId = "persisted-session";
+	tasks[2] = TaskData(2, "local", root);
+	tasks[2].parentTid = 1;
+	tasks[2].resource = TaskResource(TaskResourceKind.claude_subagent, "parent");
+	tasks[3] = TaskData(3, "local", root);
+	tasks[3].parentTid = 2;
+	tasks[3].resource = TaskResource(TaskResourceKind.claude_subagent, "child");
+
+	auto configured = new CodexAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in tasks,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, configured),
+	));
+	auto agent = new BoundResourcePathTestAgent;
+	auto session = new YieldGateTestSession;
+	auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, agent,
+		NativeHistoryProfile(AgentDriver.claude, buildPath(root, "other-profile")));
+	runner.liveHistoryBindings_[1] = LiveHistoryBinding(session, agent, profile,
+		"live-session", true);
+
+	assert(runner.resolveTaskHistory(3).kind == TaskHistoryResolutionKind.missingResource);
+	write(sessionPath, "");
+	assert(runner.resolveTaskHistory(3).kind == TaskHistoryResolutionKind.missingResource);
+	remove(sessionPath);
+	mkdirRecurse(path);
+	assert(runner.resolveTaskHistory(3).kind == TaskHistoryResolutionKind.unavailable);
+	rmdir(path);
+	write(path, "");
+
+	auto access = runner.resolveTaskHistory(3).requireAccess();
+	assert(access.agent is agent && access.profile == profile);
+	assert(access.sessionId == "live-session" && access.path == path);
+	assert(access.target == HistoryTarget(TaskResourceKind.claude_subagent, "child"));
 }
 
 unittest

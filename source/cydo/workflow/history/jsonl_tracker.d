@@ -609,6 +609,7 @@ struct JsonlTracker
 			{
 			case TaskHistoryResolutionKind.noSession:
 			case TaskHistoryResolutionKind.orphanAgent:
+			case TaskHistoryResolutionKind.missingResource:
 			case TaskHistoryResolutionKind.unavailable:
 				return;
 			case TaskHistoryResolutionKind.access:
@@ -645,7 +646,7 @@ struct JsonlTracker
 		auto content = readCompleteJsonl(access.path, tail);
 		auto rows = classifyClaudeFileRows(content, access.path);
 		bool[int] inactive;
-		try inactive = access.agent.inactiveHistoryLines(content, access.path);
+		try inactive = access.agent.inactiveHistoryLines(content, access.path, access.target);
 		catch (ClaudeHistoryError error)
 		{
 			rejectClaudeHistory(tid, error.msg);

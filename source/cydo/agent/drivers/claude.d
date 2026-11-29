@@ -22,7 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
-import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
+import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
@@ -388,8 +388,9 @@ class ClaudeCodeAgent : Agent
 		assert(agent.resolveModelSpec("").model == "");
 	}
 
-	string historyPath(string sessionId, const ref NativeHistoryProfile profile)
+	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		enforce(profile.driver == driver,
 			"Claude history profile driver does not match Claude");
 		enforce(sessionId.length > 0,
@@ -1024,8 +1025,9 @@ class ClaudeCodeAgent : Agent
 		return row;
 	}
 
-	HistoryReplay createHistoryReplay()
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		return createHistoryReplay(null);
 	}
 
@@ -1203,8 +1205,9 @@ class ClaudeCodeAgent : Agent
 			.replace(`"session_id":"` ~ oldId ~ `"`, `"session_id":"` ~ newId ~ `"`);
 	}
 
-	bool[int] inactiveHistoryLines(string content, string path = null)
+	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		import cydo.foundation.text.jsonl : jsonlRows;
 		import cydo.agent.drivers.claude_branches : claudeRewoundLines;
 		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;

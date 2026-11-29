@@ -100,7 +100,7 @@ version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
-import cydo.agent.contract : Agent;
+import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -858,6 +858,8 @@ class App
 			liveTurnEnded: &liveToolCalls.turnEnded,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			resolveTaskHistory: &resolveTaskHistory,
+			resourceHistoryInvalidated: &publishResourceHistoryReset,
+			publishTaskSnapshot: &broadcastTaskUpdate,
 			reportUnavailableHistory: &reportUnavailableHistory,
 			injectAgentNameIntoSessionInit: &injectAgentNameIntoSessionInit,
 			normalizeKnownSystemMessageMeta: (string translated, int tid) {
@@ -1410,8 +1412,8 @@ class App
 				auto td2 = &tasks[rowTid];
 				Watermark wm;
 				if (td2.resource.isVirtual)
-					wm = Watermark.unreadable();
-				else if (td2.agentSessionId.length > 0)
+					continue;
+				if (td2.agentSessionId.length > 0)
 				{
 					auto resolution = resolveTaskHistory(rowTid);
 					if (resolution.kind == TaskHistoryResolutionKind.access)
@@ -1422,7 +1424,7 @@ class App
 				td2.history.reset(wm);
 			}
 		}
-		indexLoadedResources();
+		initializeLoadedResources();
 	}
 
 	private void recoverLastActive()
@@ -1467,6 +1469,7 @@ class App
 				case TaskHistoryResolutionKind.noSession:
 					break;
 				case TaskHistoryResolutionKind.orphanAgent:
+				case TaskHistoryResolutionKind.missingResource:
 				case TaskHistoryResolutionKind.unavailable:
 					td.lastActive = td.createdAt;
 					continue;
@@ -2158,6 +2161,7 @@ class App
 				foreach (resourceTid; *resources)
 				{
 					tasks[resourceTid].agentName = agentName;
+					historyPipeline.resolveResource(resourceTid);
 					updates ~= resourceTid;
 				}
 			foreach (tid; updates)
@@ -5281,6 +5285,14 @@ class App
 		return tid in tasks;
 	}
 
+	private void initializeLoadedResources()
+	{
+		indexLoadedResources();
+		foreach (resources; resourceTasks)
+			foreach (tid; resources)
+				historyPipeline.resolveResource(tid);
+	}
+
 	private void indexLoadedResources()
 	{
 		foreach (tid, ref task; tasks)
@@ -5425,7 +5437,6 @@ class App
 				task.title = discovery.title;
 				task.titleGenDone = true;
 				task.createdAt = task.lastActive = Clock.currStdTime;
-				task.history.reset(Watermark.unreadable());
 				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid), ProcessState.Dead);
 				tasks[tid] = move(task);
 				(*resources)[resource] = tid;
@@ -5435,7 +5446,6 @@ class App
 			task.status = row.status;
 			task.resourceRunState = discovery.runState;
 			task.resourceDirectInput = discovery.directInput;
-			task.resourceMissing = discovery.runState == ResourceRunState.missing;
 
 			updates ~= tid;
 		}
@@ -5443,6 +5453,8 @@ class App
 		int[] tids;
 		foreach (ref discovery; batch)
 			tids ~= (*resources)[discovery.resource];
+		foreach (tid; updates)
+			historyPipeline.resolveResource(tid);
 		broadcastTaskUpdates(updates);
 		return tids;
 	}
@@ -5479,6 +5491,12 @@ class App
 			publishAvailabilityChange(task, TaskLaunchAvailability(false, Nullable!(string[])(null), "owned"));
 			throw new Exception(format!"This conversation is already open in task %d"(owner));
 		}
+	}
+
+	private void publishResourceHistoryReset(int tid)
+	{
+		emitTaskReload(tid, TaskReloadReason.history_lineage);
+		broadcastTaskUpdate(tid);
 	}
 
 	private HistoryAccess resolveImportPreview(ref TaskData task, string workspace)
@@ -7110,7 +7128,10 @@ class App
 	{
 		if (shuttingDown || tid !in tasks || !clientHub.hasSubscribers(tid))
 			return;
-		auto resolution = resolveTaskHistory(tid);
+		auto resolution = tasks[tid].resource.isVirtual
+			? historyPipeline.resolveResource(tid) : resolveTaskHistory(tid);
+		if (!clientHub.hasSubscribers(tid))
+			return;
 		auto operations = resolvedHistoryOperationsForTask(tid, resolution);
 		clientHub.sendHistoryOperations(tid, operations, undoHistoryAppended);
 	}
@@ -8571,7 +8592,7 @@ version (unittest) private final class GatedSubmissionCodexAgent : CodexAgent
 	override Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch)
+		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(0, "Exit fixture does not request driver history");
 	}
@@ -24696,6 +24717,11 @@ version (unittest) private App makeResourceTestApp(string configDir)
 		snapshotTaskIds: () => app.tasks.keys,
 		taskAgent: &app.taskAgent,
 	));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
+	));
 	return app;
 }
 
@@ -25161,6 +25187,113 @@ unittest
 		assert(plan.transitionTid == tid && plan.rootTid == owner);
 		assert(plan.ops.length == 0 && plan.cleanupTmpPath.length == 0);
 	}
+}
+
+// Phase 2.3: missing resource resolution is published in task snapshots.
+version (unittest) private class ResourceSnapshotPathTestAgent : ClaudeCodeAgent
+{
+	bool omitResourceHistory;
+
+	override string historyPath(string sessionId, const ref NativeHistoryProfile profile,
+		HistoryTarget target = HistoryTarget.init)
+	{
+		if (omitResourceHistory && !target.isSession)
+			return null;
+		return buildPath(profile.root, sessionId ~ "-" ~ target.id ~ ".jsonl");
+	}
+}
+
+version (unittest) private class ResourceSnapshotAgentChangeTestAgent : ResourceSnapshotPathTestAgent
+{
+	override string historyPath(string sessionId, const ref NativeHistoryProfile profile,
+		HistoryTarget target = HistoryTarget.init)
+	{
+		if (target.isSession)
+			return buildPath(profile.root, "projects", sessionId ~ ".jsonl");
+		return super.historyPath(sessionId, profile, target);
+	}
+}
+
+@("Resource snapshots publish missing history across owner agent changes")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	app.clientHub.unsubscribeAll(owner);
+	fixture.configureInitialSubmission(root);
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].taskType = "blank";
+	app.tasks[owner].agentSessionId = "owner-session";
+	app.agentsByName["claude"] = new ResourceSnapshotAgentChangeTestAgent;
+	app.config.sandbox = SandboxConfig(
+		isolate_filesystem: SetInfo!bool(false),
+		isolate_processes: SetInfo!bool(false),
+		isolate_environment: SetInfo!bool(false),
+	);
+	app.config.sandbox.env["HOME"] = root;
+	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
+	app.config.agents["alternate"] = app.config.agents["claude"];
+	auto alternate = new ResourceSnapshotAgentChangeTestAgent;
+	alternate.omitResourceHistory = true;
+	app.agentsByName["alternate"] = alternate;
+	mkdirRecurse(buildPath(root, "projects"));
+	write(buildPath(root, "projects", "owner-session.jsonl"), "");
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.config,
+		currentAgentScopeHost: () => app.agentScopeHost_,
+		taskTypeCatalog: app.taskTypeCatalog,
+	));
+	auto tid = app.persistence.createTask();
+	auto task = loadedResource(tid, owner, "before-undo");
+	task.resource.kind = TaskResourceKind.claude_subagent;
+	task.agentName = "claude";
+	app.resourceTasks[owner] = [task.resource: tid];
+	app.tasks[tid] = move(task);
+
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
+	));
+
+	auto writer = new SubmissionCaptureWebSocket;
+	app.clientHub.add(writer);
+	scope (exit) writer.disconnect("test complete", DisconnectType.requested);
+
+	// A missing Claude resource publishes the typed flag even before a switch.
+	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
+	auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	assert(update.task.tid == tid && update.task.resource_missing);
+
+	auto path = buildPath(root, "owner-session-before-undo.jsonl");
+	write(path, "");
+	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
+	update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	assert(update.task.tid == tid && !update.task.resource_missing);
+	assert(update.task.capabilities == TaskCapabilities(manage: true));
+
+	app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "alternate",
+		correlation_id: "agent-change"));
+	assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
+	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
+	update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	assert(update.task.tid == tid && update.task.resource_missing);
+	assert(update.task.capabilities == TaskCapabilities(manage: true));
+
+	app.handleSetAgentNameMsg(writer, WsMessage(tid: owner, agent_name: "claude",
+		correlation_id: "agent-change"));
+	assert(app.tasks[owner].agentName == "claude", toJson(writer.sent));
+	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
+	update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	assert(update.task.tid == tid && !update.task.resource_missing);
+	assert(update.task.capabilities == TaskCapabilities(manage: true));
 }
 
 @("Stopped task type writes preserve the entry point and carry compatible overrides")

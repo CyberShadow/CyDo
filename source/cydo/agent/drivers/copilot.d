@@ -31,7 +31,7 @@ import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.framing : isSystemFramed;
-import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
+import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
@@ -643,8 +643,9 @@ class CopilotAgent : Agent
 
 	// ---- History / fork ----
 
-	string historyPath(string sessionId, const ref NativeHistoryProfile profile)
+	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		enforce(profile.driver == driver,
 			"Copilot history profile driver does not match Copilot");
 		enforce(sessionId.length > 0,
@@ -673,8 +674,9 @@ class CopilotAgent : Agent
 		bool swept;
 	}
 
-	HistoryReplay createHistoryReplay()
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		HistoryToolScope[string] toolScopes;
 		return HistoryReplay((line, lineNum) => translateHistoryLine(line, lineNum, toolScopes));
 	}
@@ -907,8 +909,9 @@ class CopilotAgent : Agent
 		return line;
 	}
 
-	bool[int] inactiveHistoryLines(string content, string path = null)
+	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		return null; // Copilot histories are linear
 	}
 

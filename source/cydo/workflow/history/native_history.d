@@ -13,7 +13,7 @@ import std.file : exists, isFile;
 import std.path : isAbsolute;
 import std.stdio : File;
 
-import cydo.agent.contract : Agent, DriverServedHistoryAgent;
+import cydo.agent.contract : HistoryTarget, Agent, DriverServedHistoryAgent;
 import cydo.agent.resolver : resolveConfiguredAgent;
 import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
@@ -45,6 +45,7 @@ enum TaskHistoryResolutionKind
 	access,
 	orphanAgent,
 	unavailable,
+	missingResource,
 }
 
 struct HistoryAccess
@@ -52,15 +53,19 @@ struct HistoryAccess
 	Agent agent;
 	NativeHistoryProfile profile;
 	string sessionId;
+	HistoryTarget target;
+	Nullable!ulong byteLimit;
 	private string path_;
 	private DriverServedHistoryAgent historyDriver_;
 	Nullable!string previewWorkspace;
 
-	this(Agent agent, NativeHistoryProfile profile, string sessionId, string path)
+	this(Agent agent, NativeHistoryProfile profile, string sessionId, string path,
+		HistoryTarget target = HistoryTarget.init)
 	{
 		this.agent = agent;
 		this.profile = profile;
 		this.sessionId = sessionId;
+		this.target = target;
 		assert(driverServingHistory(agent) is null,
 			"A driver-served transcript cannot use file history access");
 		path_ = path;
@@ -72,13 +77,14 @@ struct HistoryAccess
 	}
 
 	static HistoryAccess driverServed(DriverServedHistoryAgent driver,
-		NativeHistoryProfile profile, string sessionId)
+		NativeHistoryProfile profile, string sessionId, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(driver !is null);
 		HistoryAccess access;
 		access.agent = driver;
 		access.profile = profile;
 		access.sessionId = sessionId;
+		access.target = target;
 		access.historyDriver_ = driver;
 		return access;
 	}
@@ -117,6 +123,38 @@ struct UnavailableHistory
 
 struct TaskHistoryResolution
 {
+	// The mapped owner distinguishes live access from the same configured path.
+	import cydo.agent.session : AgentSession;
+	import cydo.domain.tasks.model : ResourceRunState;
+	ResourceRunState resourceRunState;
+	AgentSession resourceOwnerSession;
+	Agent resourceOwnerAgent;
+	NativeHistoryProfile missingResourceProfile;
+	string missingResourceSessionId;
+
+	bool matchesResourceHistory(const ref TaskHistoryResolution other) const
+	{
+		if (kind_ != other.kind_ || resourceOwnerSession !is other.resourceOwnerSession
+			|| resourceOwnerAgent !is other.resourceOwnerAgent || resourceRunState != other.resourceRunState)
+			return false;
+		final switch (kind_)
+		{
+		case TaskHistoryResolutionKind.access:
+			return access_.agent is other.access_.agent && access_.profile.sameHistory(other.access_.profile)
+				&& access_.sessionId == other.access_.sessionId && access_.target == other.access_.target
+				&& access_.path_ == other.access_.path_ && access_.byteLimit == other.access_.byteLimit;
+		case TaskHistoryResolutionKind.unavailable:
+			return unavailable_ == other.unavailable_;
+		case TaskHistoryResolutionKind.noSession:
+			return true;
+		case TaskHistoryResolutionKind.missingResource:
+			return missingResourceProfile.sameHistory(other.missingResourceProfile)
+				&& missingResourceSessionId == other.missingResourceSessionId;
+		case TaskHistoryResolutionKind.orphanAgent:
+			assert(0, "A resource with an orphaned owner resolves as missing");
+		}
+	}
+
 private:
 	TaskHistoryResolutionKind kind_;
 	HistoryAccess access_;
@@ -131,6 +169,13 @@ public:
 	{
 		TaskHistoryResolution result;
 		result.kind_ = TaskHistoryResolutionKind.noSession;
+		return result;
+	}
+
+	static TaskHistoryResolution missingResource()
+	{
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.missingResource;
 		return result;
 	}
 
@@ -153,6 +198,15 @@ public:
 		result.kind_ = TaskHistoryResolutionKind.orphanAgent;
 		result.orphanAgentName_ = agentName;
 		result.orphanSessionId_ = sessionId;
+		return result;
+	}
+
+	static TaskHistoryResolution unavailableResourceLookup(string detail)
+	{
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.unavailable;
+		result.unavailable_ = UnavailableHistory(UnavailableHistoryKind.context, null, null,
+			"Resource history lookup failed: " ~ detail);
 		return result;
 	}
 
@@ -363,8 +417,9 @@ private void validateHistoryAccess(ref HistoryAccess value)
 		return;
 	enforce(value.path.length > 0 && isAbsolute(value.path),
 		"History access requires an absolute path");
-	enforce(isReadableRegularFile(value.path),
-		"History access requires an existing readable regular file");
+	if (value.target.isSession)
+		enforce(isReadableRegularFile(value.path),
+			"History access requires an existing readable regular file");
 }
 
 private struct NativeHistoryConfigLayers
@@ -1043,7 +1098,7 @@ version (unittest)
 
 	package(cydo) final class DriverHistoryTestAgent : ClaudeCodeAgent, DriverServedHistoryAgent
 	{
-		override string historyPath(string sessionId, const ref NativeHistoryProfile profile)
+		override string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 		{
 			assert(0, "Driver-served history must not look up a path");
 		}
@@ -1051,7 +1106,7 @@ version (unittest)
 		override Promise!DriverHistory loadHistory(string sessionId,
 			const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 			const(bool[string]) delegate() liveTurnIds,
-			DriverHistoryLaunch delegate() obtainLaunch)
+			DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 		{
 			assert(0, "Unexpected driver history read");
 		}

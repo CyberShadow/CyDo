@@ -297,8 +297,9 @@ final class PiAgent : Agent
 		return result;
 	}
 
-	string historyPath(string id, const ref NativeHistoryProfile profile)
+	string historyPath(string id, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		if (auto paths = profile.root in historyPaths)
 			if (auto path = id in *paths)
 				return *path;
@@ -324,9 +325,14 @@ final class PiAgent : Agent
 		historyPaths[profile.root][id] = path;
 	}
 
-	HistoryReplay createHistoryReplay() { return translate.createHistoryReplay(); }
-	bool[int] inactiveHistoryLines(string content, string path = null)
+	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
+		assert(target.isSession, "Driver supports only whole-session history");
+		return translate.createHistoryReplay();
+	}
+	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(target.isSession, "Driver supports only whole-session history");
 		bool[int] result;
 		foreach (line; tree.inactiveLines(content))
 			result[line] = true;

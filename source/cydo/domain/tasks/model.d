@@ -269,6 +269,8 @@ version (unittest) package(cydo) size_t historyStoreFullTraversals;
 
 struct HistoryStore
 {
+    import cydo.workflow.history.native_history : TaskHistoryResolution, TaskHistoryResolutionKind;
+
 	private ulong generation_;
 	package(cydo) ContextOrder contextOrder;
 	@property ulong generation() const { return generation_; }
@@ -292,10 +294,11 @@ private:
     string[] pendingRaw_;
     bool[string] liveNativeTurnIds_;
     string[] nativeTurnIds_;
-    enum State : ubyte { uninitialized, loaded, deferred, loading }
+    enum State : ubyte { uninitialized, loaded, deferred, loading, resourceDeferred, resourceLoaded }
     State     state_ = State.uninitialized;
     Watermark watermark_;
     ubyte historyMode_;
+    TaskHistoryResolution resourceResolution_;
 
     void assertInitialized() const
     {
@@ -345,7 +348,18 @@ public:
 
     // -------- queries (any initialized state) --------
 
-    @property bool isLoaded() const { return state_ == State.loaded; }
+    @property bool isLoaded() const { return state_ == State.loaded || state_ == State.resourceLoaded; }
+    @property bool hasResourceResolution() const
+    {
+        return state_ == State.resourceDeferred || state_ == State.resourceLoaded;
+    }
+
+    @property ref const(TaskHistoryResolution) resourceResolution() const
+    {
+        assert(hasResourceResolution);
+        return resourceResolution_;
+    }
+
     @property bool isLoading() const { return state_ == State.loading; }
     @property bool isDriverServed() const { return watermark_.isDriverServed; }
 
@@ -361,7 +375,7 @@ public:
     const(char)[] lastEventContents() const
     {
         assertInitialized();
-        if (state_ != State.loaded)
+        if (!isLoaded)
             return pendingEvents_.length > 0
                 ? cast(const(char)[]) pendingEvents_[$ - 1].unsafeContents
                 : null;
@@ -397,7 +411,7 @@ public:
     bool anyEvent(scope bool delegate(const(char)[] envelope) predicate) const
     {
         assertInitialized();
-        foreach (ref event; state_ == State.loaded ? history_ : pendingEvents_)
+        foreach (ref event; isLoaded ? history_ : pendingEvents_)
             if (predicate(cast(const(char)[]) event.unsafeContents))
                 return true;
         return false;
@@ -418,19 +432,19 @@ public:
 
     @property size_t length() const
     {
-        assert(state_ == State.loaded, "HistoryStore.length requires loaded state");
+        assert(isLoaded, "HistoryStore.length requires loaded state");
         return history_.length;
     }
 
     Data replayFrameAt(size_t i)
     {
-        assert(state_ == State.loaded, "HistoryStore.replayFrameAt requires loaded state");
+        assert(isLoaded, "HistoryStore.replayFrameAt requires loaded state");
         return history_[i];
     }
 
     ref const(Data) opIndex(size_t i) const
     {
-        assert(state_ == State.loaded, "HistoryStore.opIndex requires loaded state");
+        assert(isLoaded, "HistoryStore.opIndex requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
         return history_[i];
     }
@@ -438,7 +452,7 @@ public:
     /// Returns the raw JSONL source line at index i, or null for synthetic events.
     string rawAt(size_t i) const
     {
-        assert(state_ == State.loaded, "HistoryStore.rawAt requires loaded state");
+        assert(isLoaded, "HistoryStore.rawAt requires loaded state");
         if (i >= rawSource_.length)
             return null;
         return rawSource_[i];
@@ -447,7 +461,7 @@ public:
     /// Returns the 1-based physical JSONL source line at index i, or 0 for synthetic events.
     int sourceLineAt(size_t i) const
     {
-        assert(state_ == State.loaded, "HistoryStore.sourceLineAt requires loaded state");
+        assert(isLoaded, "HistoryStore.sourceLineAt requires loaded state");
         if (i >= sourceLine_.length)
             return noSourceLine;
         return sourceLine_[i];
@@ -455,7 +469,7 @@ public:
 
     int opApply(scope int delegate(size_t, ref Data) dg)
     {
-        assert(state_ == State.loaded, "HistoryStore.opApply requires loaded state");
+        assert(isLoaded, "HistoryStore.opApply requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
         foreach (i, ref d; history_)
             if (auto r = dg(i, d)) return r;
@@ -464,7 +478,7 @@ public:
 
     int opApply(scope int delegate(ref Data) dg)
     {
-        assert(state_ == State.loaded, "HistoryStore.opApply requires loaded state");
+        assert(isLoaded, "HistoryStore.opApply requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
         foreach (ref d; history_)
             if (auto r = dg(d)) return r;
@@ -473,7 +487,7 @@ public:
 
     int opApplyReverse(scope int delegate(ref Data) dg)
     {
-        assert(state_ == State.loaded, "HistoryStore.opApplyReverse requires loaded state");
+        assert(isLoaded, "HistoryStore.opApplyReverse requires loaded state");
         version (unittest) ++historyStoreFullTraversals;
         foreach_reverse (ref d; history_)
             if (auto r = dg(d)) return r;
@@ -502,7 +516,7 @@ public:
         assertInitialized();
         if (taskDiagnostic)
             diagnosticIndices_ ~= isLoaded ? history_.length : pendingEvents_.length;
-        if (state_ != State.loaded)
+        if (!isLoaded)
         {
             if (acceptedReceipt)
                 bufferedReceiptIndices_ ~= pendingEvents_.length;
@@ -532,7 +546,7 @@ public:
     void replaceLastEvent(Data event)
     {
         assertInitialized();
-        if (state_ != State.loaded)
+        if (!isLoaded)
         {
             assert(pendingEvents_.length > 0, "replaceLastEvent: no pending events");
             pendingEvents_[$ - 1] = event;
@@ -546,7 +560,7 @@ public:
     /// The replacement must preserve indexed user identity fields.
     void replaceAt(size_t i, Data event)
     {
-        assert(state_ == State.loaded, "HistoryStore.replaceAt requires loaded state");
+        assert(isLoaded, "HistoryStore.replaceAt requires loaded state");
         history_[i] = event;
     }
 
@@ -577,7 +591,6 @@ public:
 
 	void reload(Watermark wm)
 	{
-		struct RetainedEvent { size_t index; bool receipt; Data data; string raw; }
 		RetainedEvent[] retained;
 		foreach (index; bufferedReceiptIndices_)
 			retained ~= RetainedEvent(index, true,
@@ -589,6 +602,27 @@ public:
 		import std.algorithm : sort;
 		retained.sort!((a, b) => a.index < b.index);
 		bufferedReceiptIndices_ = null;
+		assert(state_ != State.resourceDeferred && state_ != State.resourceLoaded);
+		resetState(wm, wm.isDeferred ? State.deferred : State.loaded, retained);
+	}
+
+	package(cydo) void resetResource(TaskHistoryResolution resolution)
+	{
+		assert(state_ == State.uninitialized || hasResourceResolution);
+		assert(resolution.kind == TaskHistoryResolutionKind.access ||
+			resolution.kind == TaskHistoryResolutionKind.missingResource ||
+			resolution.kind == TaskHistoryResolutionKind.unavailable);
+		assert(bufferedReceiptIndices_.length == 0);
+		resourceResolution_ = resolution;
+		lineage_++;
+		resetState(resolution.kind == TaskHistoryResolutionKind.access && resolution.requireAccess().isDriverServed
+			? Watermark.driverServed() : Watermark.unreadable(), State.resourceDeferred);
+	}
+
+	private struct RetainedEvent { size_t index; bool receipt; Data data; string raw; }
+
+	private void resetState(Watermark wm, State state, RetainedEvent[] retained = null)
+	{
 		diagnosticIndices_ = null;
 		generation_++;
 		contextOrder = ContextOrder.init;
@@ -607,7 +641,7 @@ public:
         nativeTurnIds_ = null;
         historyMode_ = 0;
         watermark_ = wm;
-        state_ = wm.isDeferred ? State.deferred : State.loaded;
+        state_ = state;
         foreach (ref event; retained)
         {
             if (event.receipt && isLoaded)
@@ -627,7 +661,19 @@ public:
         assert(state_ == State.deferred, "HistoryStore.load requires deferred state");
         assert(!isDriverServed);
         auto loaded = loader(watermark_.maxBytes);
-        install(loaded);
+        install(loaded, 0);
+        state_ = State.loaded;
+    }
+
+    package(cydo) bool installResource(ulong generation, ref LoadedHistory loaded,
+        ubyte mode)
+    {
+        if (generation != generation_)
+            return false;
+        assert(state_ == State.resourceDeferred);
+        install(loaded, mode);
+        state_ = State.resourceLoaded;
+        return true;
     }
 
     /// Before a load: visit the buffered live events, newest first, until
@@ -658,13 +704,13 @@ public:
     {
         assert(generation == generation_, "Driver load completed for a reset store");
         assert(state_ == State.loading && isDriverServed);
-        historyMode_ = mode;
         nativeTurnIds_ = replayNativeTurns ~ nativeTurnIds_;
-        install(loaded, skipPending);
+        install(loaded, mode, skipPending);
+        state_ = State.loaded;
     }
 
 private:
-    void install(ref LoadedHistory loaded,
+    void install(ref LoadedHistory loaded, ubyte mode,
         scope bool delegate(const(char)[] envelope) skipPending = null)
     {
         foreach (i, ref ev; loaded.history)
@@ -694,7 +740,7 @@ private:
         assert(nextDiagnostic == diagnosticIndices_.length);
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
-        state_ = State.loaded;
+        historyMode_ = mode;
     }
 
     // -------- invariants --------
@@ -708,6 +754,10 @@ private:
         assert(base_.length == history_.length, "history/base length mismatch");
         assert(pendingEvents_.length == pendingRaw_.length,
                "pending events/raw length mismatch");
+        if (state_ == State.resourceDeferred || state_ == State.resourceLoaded)
+            assert(resourceResolution_.kind == TaskHistoryResolutionKind.access ||
+                resourceResolution_.kind == TaskHistoryResolutionKind.missingResource ||
+                resourceResolution_.kind == TaskHistoryResolutionKind.unavailable);
         final switch (state_)
         {
             case State.uninitialized:
@@ -716,6 +766,7 @@ private:
                        "uninitialized state must be fully empty");
                 break;
             case State.loaded:
+            case State.resourceLoaded:
                 assert(pendingEvents_.length == 0,
                        "loaded state must have empty pending buffer");
                 break;
@@ -723,6 +774,7 @@ private:
                 assert(watermark_.isDriverServed);
                 break;
             case State.deferred:
+            case State.resourceDeferred:
                 break;
         }
     }
@@ -3247,6 +3299,58 @@ unittest
     assert(cast(string) store[2].unsafeContents == "second live");
     assert(store.rawAt(0) == "persisted raw" && store.sourceLineAt(0) == 7);
     assert(store.rawAt(1) == "first raw" && store.rawAt(2) == "second raw");
+}
+
+@("Resetting resource history clears context before notifying listeners")
+unittest
+{
+    import cydo.protocol : TranslatedEvent;
+    import cydo.workflow.history.native_history : TaskHistoryResolution;
+
+    HistoryStore store;
+    auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
+    store.resetResource(resolution);
+    LoadedHistory loaded;
+    auto installed = store.installResource(store.generation, loaded, 0);
+    assert(installed);
+
+    auto generation = store.generation;
+    auto merge = TranslatedEvent("merge", null);
+    store.contextOrder.establishClaudeUserEcho("old-echo");
+    auto acceptedBeforeReset = store.contextOrder.acceptClaudeMerge("old-echo", merge, true);
+    assert(acceptedBeforeReset);
+    size_t resets;
+    store.onReset = () {
+        ++resets;
+        assert(store.generation == generation + 1);
+        assert(!store.isLoaded);
+        auto acceptedAfterReset = store.contextOrder.acceptClaudeMerge("old-echo", merge, true);
+        assert(!acceptedAfterReset);
+    };
+
+    store.resetResource(resolution);
+    assert(resets == 1);
+}
+
+@("Loaded resource history replays the installed prefix and appended live frames")
+unittest
+{
+    import cydo.workflow.history.native_history : TaskHistoryResolution;
+
+    HistoryStore store;
+    store.resetResource(TaskHistoryResolution.unavailableResourceLookup("test resource"));
+    LoadedHistory loaded;
+    loaded.history ~= Data("resource prefix");
+    auto installed = store.installResource(store.generation, loaded, 0);
+    assert(installed);
+    assert(store.length == 1);
+    assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
+
+    auto seq = store.appendLive(Data("resource live"), null);
+    assert(seq == 1);
+    assert(store.length == 2);
+    assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
+    assert(cast(string) store.replayFrameAt(1).unsafeContents == "resource live");
 }
 
 @("Native submission records receipt before echo and mirror tail")
