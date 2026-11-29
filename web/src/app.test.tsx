@@ -1,3 +1,4 @@
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
 
 import { useContext } from "preact/hooks";
@@ -836,6 +837,7 @@ describe("server command errors", () => {
         complete: true,
         tasks: [
           {
+            capabilities: testTaskCapabilities,
             tid,
             alive: false,
             resumable: false,
@@ -2305,6 +2307,7 @@ describe("project routes", () => {
   }
 
   const stoppedTask: TaskListEntry = {
+    capabilities: testTaskCapabilities,
     tid: 7,
     alive: false,
     resumable: true,

@@ -10,7 +10,7 @@ import tree = cydo.agent.drivers.pi.tree;
 import translate = cydo.agent.drivers.pi.translate;
 import cydo.agent.process : AgentProcess, FramingMode, SandboxInitLaunch;
 import cydo.agent.session : AgentSession;
-import cydo.protocol : translatedEventAs;
+import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
@@ -86,6 +86,14 @@ final class PiAgent : Agent
 	}
 	@property string lastMcpConfigPath() { return extensionPath; }
 	@property bool needsBash() { return false; }
+	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		assert(kind == TaskResourceKind.whole_session);
+		return TaskCapabilities(
+			send: true, interrupt: true, stop: true, resume: true, draft: true,
+			configure: true, respond: true, manage: true, ask_target: true,
+		);
+	}
 	@property bool supportsFileRevert() { return false; }
 	@property bool supportsLiveModelChange() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }

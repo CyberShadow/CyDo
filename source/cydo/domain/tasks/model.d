@@ -23,7 +23,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : PersistedUserIdentities, ReferenceIndex;
@@ -2471,6 +2471,7 @@ struct TaskCreatedMessage
 	string relation_type;
 	string correlation_id;
 	@JSONOptional string agent_name;
+	TaskCapabilities capabilities;
 }
 
 struct TasksListMessage
@@ -2521,7 +2522,8 @@ struct TaskListEntry
 	string task_type;
 	string entry_point;
 	string agent_name;
-	string driver;  // resolved runtime driver ("claude"/"codex"/"copilot"); empty for orphaned agents
+	string driver;
+	string runtime_driver;
 	string usage_profile;
 	@JSONOptional string usage_model;
 	bool archived;
@@ -2534,6 +2536,25 @@ struct TaskListEntry
 	TaskOverrides overrides;
 	@JSONOptional Nullable!(string[]) import_workspaces;
 	@JSONOptional string import_unavailable_reason;
+	TaskCapabilities capabilities;
+}
+
+struct EntryPointEntry
+{
+	string name;         // entry point name (used as display name in UI)
+	string task_type;    // resolved type name
+	string description;  // from entry point
+	string model_class;  // rendered for the effective default agent
+	string[string] model_classes; // rendered per configured agent
+	bool read_only;      // from task type
+	string icon;         // from task type
+	TaskSettingsDefaults[string] settings_defaults;
+}
+
+struct TypeInfoEntry
+{
+	string name;
+	string icon;
 }
 
 struct TaskTypesListMessage

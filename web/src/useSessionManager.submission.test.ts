@@ -4,6 +4,7 @@ import {
   deliverFixtureEvent,
   reduceFixtureTaskEvent as reduceTaskEvent,
 } from "./testing/isolatedEventFixtures";
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
 
 import { draftBannerMetadata, sidebarRow } from "./taskProjections";
@@ -737,6 +738,7 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
     testState.connection!.onControlMessage?.({
       type: "task_created",
       agent_name: "agent",
+      capabilities: testTaskCapabilities,
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
@@ -788,6 +790,7 @@ async function prepareCreatingDraft(): Promise<string> {
 
 function activeSnapshot(tid: number): TaskSnapshotEntry {
   return {
+    capabilities: testTaskCapabilities,
     tid,
     child_count: 0,
     browse_only: false,
@@ -806,6 +809,7 @@ function persistedSnapshot(
   draft = "persisted draft B",
 ): TaskSnapshotEntry {
   return {
+    capabilities: testTaskCapabilities,
     tid,
     child_count: 0,
     browse_only: false,
@@ -883,6 +887,7 @@ function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
   testState.connection!.onControlMessage?.({
     type: "task_created",
     agent_name: "agent",
+    capabilities: testTaskCapabilities,
     tid,
     workspace: "source",
     project_path: "/source-project",
@@ -1240,6 +1245,7 @@ describe("submission acknowledgement routing", () => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: 10000,
         workspace: "source",
         project_path: "/source-project",
@@ -2485,6 +2491,7 @@ describe("submission acknowledgement routing", () => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: 64,
         workspace: "source",
         project_path: "/source-project",
@@ -2508,6 +2515,7 @@ describe("submission acknowledgement routing", () => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: 65,
         workspace: "source",
         project_path: "/source-project",
@@ -2743,6 +2751,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
+        capabilities: testTaskCapabilities,
         tid: 73,
         workspace: "source",
         project_path: "/source-project",
@@ -2810,6 +2819,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: tidA,
         workspace: "source",
         project_path: "/source-project",
@@ -3559,6 +3569,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: 95,
         workspace: "source",
         project_path: "/source-project",
@@ -6536,6 +6547,7 @@ describe("submission acknowledgement routing", () => {
       testState.uuid = "persisted-b-uuid";
       testState.connection!.onControlMessage?.({
         type: "task_created",
+        capabilities: testTaskCapabilities,
         tid: 82,
         workspace: "source",
         project_path: "/source-project",
@@ -8000,7 +8012,11 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_updated",
-        task: { ...activeSnapshot(tid), driver: "claude" },
+        task: {
+          ...activeSnapshot(tid),
+          driver: "claude",
+          runtime_driver: "claude",
+        },
       });
     });
     await subscribeToOrdinaryHistory(connection, tid);
@@ -9248,6 +9264,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
+        capabilities: testTaskCapabilities,
         tid: 901,
         workspace: "source",
         project_path: "/source-project",
@@ -9306,6 +9323,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "task_created",
+        capabilities: testTaskCapabilities,
         tid: 903,
         workspace: "source",
         project_path: "/source-project",
@@ -9363,6 +9381,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.({
         type: "task_created",
+        capabilities: testTaskCapabilities,
         tid: 904,
         workspace: "source",
         project_path: "/source-project",
@@ -10082,6 +10101,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid,
         workspace: "source",
         project_path: "/source-project",
@@ -10156,6 +10176,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid,
         workspace: "source",
         project_path: "/source-project",
@@ -10205,6 +10226,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid,
         workspace: "source",
         project_path: "/source-project",
@@ -10330,6 +10352,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: 42,
         workspace: "source",
         project_path: "/source-project",
@@ -10589,6 +10612,7 @@ describe("submission acknowledgement routing", () => {
     connection.onControlMessage?.({
       type: "task_created",
       agent_name: "agent",
+      capabilities: testTaskCapabilities,
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
@@ -11380,6 +11404,7 @@ describe("submission acknowledgement routing", () => {
     const ack = {
       type: "task_created",
       agent_name: "agent",
+      capabilities: testTaskCapabilities,
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
@@ -11541,6 +11566,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "task_created",
         agent_name: "agent",
+        capabilities: testTaskCapabilities,
         tid: 93,
         workspace: "source",
         project_path: "/source-project",

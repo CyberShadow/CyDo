@@ -37,7 +37,7 @@ import cydo.foundation.system.framing : isSystemFramed;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
-	SessionMeta, oneShotFailure;
+	SessionMeta, oneShotFailure, ResourceLiveState, wholeSessionCapabilities;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 import cydo.agent.drivers.codex.history : readThreadHistory;
@@ -47,7 +47,7 @@ public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
-	ProcessStderrEvent, TranslatedEvent;
+	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -214,6 +214,11 @@ class CodexAgent : DriverServedHistoryAgent
 	@property string gitName() { return "Codex CLI"; }
 	@property string gitEmail() { return "noreply@openai.com"; }
 	override @property AgentDriver driver() { return AgentDriver.codex; }
+	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		assert(kind == TaskResourceKind.whole_session);
+		return wholeSessionCapabilities;
+	}
 	override @property NativeHistoryRule nativeHistoryRule()
 	{
 		return NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);

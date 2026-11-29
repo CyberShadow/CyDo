@@ -18,7 +18,9 @@ import {
   insertOptimisticUserInput,
 } from "./taskFrames";
 import { replaceHistoryBoundary } from "./sessionReducer";
+import { draftBannerMetadata, sessionChrome } from "./taskProjections";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 
 it("acknowledges recoveries through a sequence without reusing it", () => {
   const first = appendRecoveredDraft(makeTaskState(), "First");
@@ -53,6 +55,7 @@ const entry: TaskListEntry = {
   child_count: 2,
   browse_only: false,
   title: "Investigate replay",
+  capabilities: testTaskCapabilities,
   workspace: "/workspace",
   project_path: "/workspace/project",
   task_type: "review",
@@ -91,6 +94,107 @@ it("initializes task state from a snapshot entry", () => {
     canKill: false,
     serverDraft: entry.draft,
   });
+});
+
+const codexInit = {
+  type: "session/init",
+  agent: "codex",
+  agent_name: "reviewer",
+  model: "codex-mini-latest",
+  agent_version: "1.0.0",
+  session_id: "sid-1",
+  cwd: "/workspace/project",
+  tools: [],
+  permission_mode: "default",
+  supports_file_revert: false,
+} satisfies Parameters<typeof reduceTaskEvent>[1];
+
+it("seeds configured identity from the first snapshot before the runtime is known", () => {
+  const task = taskStateFromEntry(
+    { ...entry, driver: "claude" },
+    undefined,
+    undefined,
+  );
+
+  expect(task.configuredDriver).toBe("claude");
+  expect(task.driver).toBeUndefined();
+});
+
+it("displays the configured driver after replaying init from the previous runtime", () => {
+  const task = taskStateFromEntry(
+    { ...entry, driver: "claude" },
+    undefined,
+    undefined,
+  );
+  const replay = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
+    type: "task_history_start",
+    tid,
+    total: 1,
+    window_start: 0,
+    history_length: 1,
+    user_before_window: false,
+  });
+  const replayed = reduceTaskEvent(replay, codexInit);
+
+  expect(replayed.driver).toBe("codex");
+  expect(sessionChrome(replayed).driver).toBe("claude");
+  expect(draftBannerMetadata(replayed).driver).toBe("claude");
+});
+
+it("clears the configured driver when a later snapshot publishes null", () => {
+  const task = reduceTaskEvent(
+    taskStateFromEntry({ ...entry, driver: "codex" }, undefined, undefined),
+    codexInit,
+  );
+  const snapshot = { ...entry, driver: null, runtime_driver: "codex" };
+  const cleared = taskStateFromEntry(snapshot, task, task.uuid);
+
+  expect(cleared.configuredDriver).toBeUndefined();
+  expect(cleared.driver).toBe("codex");
+  expect(sessionChrome(cleared).driver).toBeUndefined();
+  expect(draftBannerMetadata(cleared).driver).toBeUndefined();
+});
+
+it("reconciles a Codex native user echo by correlation ID after reclassification to Claude", () => {
+  const task = reduceTaskEvent(
+    taskStateFromEntry({ ...entry, driver: "codex" }, undefined, undefined),
+    codexInit,
+  );
+  const correlationId = "codex-correlation";
+  const pending = reduceUnconfirmedUserMessage(
+    task,
+    userEvent,
+    "browser-nonce",
+    undefined,
+    true,
+    0,
+    correlationId,
+    null,
+  );
+  const reclassified = taskStateFromEntry(
+    { ...entry, driver: "claude", runtime_driver: "codex" },
+    pending,
+    pending.uuid,
+  );
+  const nativeEcho = {
+    ...userEvent,
+    uuid: "native-codex-uuid",
+    correlation_id: correlationId,
+  };
+  const echoed = reduceTaskEvent(reclassified, nativeEcho, 1, undefined, {
+    base: 0,
+  });
+  const userRows = echoed.messages.filter((row) => row.type === "user");
+
+  expect(userRows).toMatchObject([
+    {
+      id: pending.messages.find((row) => row.type === "user")!.id,
+      uuid: nativeEcho.uuid,
+      correlationId,
+    },
+  ]);
+  expect(userRows[0]?.pending).toBeFalsy();
+  expect(sessionChrome(echoed).driver).toBe("claude");
 });
 
 it("maps browse-only status on the first snapshot and on later updates", () => {
@@ -159,6 +263,7 @@ it("initializes a created task with its workspace and parent relation", () => {
       project_path: "/workspace/project",
       parent_tid: 2,
       relation_type: "subtask",
+      capabilities: testTaskCapabilities,
     }),
   ).toMatchObject({
     tid,

@@ -539,14 +539,11 @@ harnessTest(
     const livePicker = taskView(client, liveTid, {
       openSettings: true,
     }).locator('select[id$="-agent"]');
-    await expect(livePicker.locator('option[value="codex"]')).toHaveCount(1);
-    const savedPoolOption = livePicker.locator('option[value="replaced"]');
-    await expect(savedPoolOption).toHaveCount(1);
-    await expect(savedPoolOption).toBeDisabled();
-    for (const pool of ["rr", "lru"])
-      await expect(livePicker.locator(`option[value="${pool}"]`)).toHaveCount(
-        0,
-      );
+    // The configured alias owns display and selection. The mapped Codex
+    // driver remains available to event handling after the alias becomes a pool.
+    await expect(livePicker).toHaveCount(0);
+    assert.equal(client.tasks.get(liveTid)?.configuredDriver, undefined);
+    assert.equal(client.tasks.get(liveTid)?.driver, "codex");
 
     const fresh = new HarnessClient();
     try {
@@ -556,13 +553,14 @@ harnessTest(
       assert.equal(running?.resumable, false);
       assert.equal(running?.sessionInfo, null);
       assert.equal(running?.agentBound, true);
+      assert.equal(running?.configuredDriver, undefined);
+      assert.equal(running?.driver, "codex");
 
       assert(running?.workspace && running.projectPath);
       await fresh.requestTaskTypes(running.workspace, running.projectPath);
       const view = taskView(fresh, liveTid, { openSettings: true });
       await expect(view.locator(".task-bar-agent")).toHaveText("replaced");
       await expect(view.locator(".task-bar-pool-marker")).toHaveCount(0);
-      // The catalog no longer supplies the original driver to a fresh client.
       await expect(view.locator('select[id$="-agent"]')).toHaveCount(0);
     } finally {
       fresh.close();

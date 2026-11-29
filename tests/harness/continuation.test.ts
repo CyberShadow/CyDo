@@ -959,7 +959,10 @@ async function expectNativeSubagentRequest(
     ),
   );
   const parentThreadId = parent?.threadId;
-  assert.ok(parentThreadId && /\S/.test(parentThreadId), "parent request thread ID");
+  assert.ok(
+    parentThreadId && /\S/.test(parentThreadId),
+    "parent request thread ID",
+  );
   const child = await client.waitFor(
     "SPIKE_CHILD as input on a separate thread",
     () =>

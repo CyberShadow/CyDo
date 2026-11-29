@@ -460,8 +460,10 @@ export interface TaskState {
   entryPoint?: string;
   /** Configured agent key (e.g. "work-claude", "codex"). */
   agentName?: string;
-  /** Runtime driver identity, from session/init or the task listing snapshot (e.g. "claude", "codex"). */
+  /** Runtime driver identity from task snapshots and session/init. */
   driver?: string;
+  /** Configured driver identity from task snapshots, for display and agent selection. */
+  configuredDriver?: string;
   archived?: boolean;
   archiving?: boolean;
   /** Last stderr text from non-zero exit; cleared on restart. */
@@ -578,6 +580,7 @@ export function makeTaskState(
     entryPoint,
     agentName,
     driver,
+    configuredDriver: driver,
     archived,
     archiving: archiving || false,
     createdAt: createdAt || undefined,

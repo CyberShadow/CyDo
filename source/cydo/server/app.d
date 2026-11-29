@@ -839,9 +839,7 @@ class App
 					PermissionPromptMessage("permission_prompt", tid,
 						"", "", "", null, null, JSONFragment("{}"), draft: PermissionPromptDraft.init)).representation));
 			},
-			broadcastTaskCreated: (TaskCreatedMessage message) {
-				clientHub.broadcast(toJson(message));
-			},
+			broadcastTaskCreated: &broadcastTaskCreated,
 			permissionSettings: &permissionSettings,
 			onNextTick: (void delegate() cb) {
 				onNextTick(socketManager, cb);
@@ -1105,10 +1103,7 @@ class App
 				clientHub.unsubscribeAll(tid);
 			},
 			emitTaskReload: &emitTaskReload,
-			broadcastTaskCreated: (TaskCreatedMessage message) {
-				import ae.utils.json : toJson;
-				clientHub.broadcast(toJson(message));
-			},
+			broadcastTaskCreated: &broadcastTaskCreated,
 			broadcastTaskUpdate: &broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
 		));
@@ -2862,7 +2857,8 @@ class App
 			td.inFlightUiNonceLineage[nonce] = lineage;
 		// Send task_created only to the requesting client (unicast) so that
 		// parallel test workers don't steal each other's task IDs.
-		clientHub.sendTo(ws, Data(toJson(TaskCreatedMessage("task_created", tid, json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
+		clientHub.sendTo(ws, Data(encodeTaskCreated(TaskCreatedMessage("task_created", tid,
+			json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
 		unicastFocusHint(ws, 0, tid);
 		// Broadcast updated task state so all other clients see the new task.
 		broadcastTaskUpdate(tid);
@@ -2921,8 +2917,8 @@ class App
 		persistence.setCreatorTid(tid, spec.creatorTid);
 		persistence.setDraft(tid, spec.draft);
 		logDraftWrite(tid, task.status, "create-task-seed", "", spec.draft);
-		clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, spec.workspace,
-			spec.projectPath, 0, "")));
+		broadcastTaskCreated(TaskCreatedMessage("task_created", tid, spec.workspace,
+			spec.projectPath, 0, ""));
 		broadcastTaskUpdate(tid);
 		return tid;
 	}
@@ -2979,8 +2975,8 @@ class App
 		auto tid = createEntryPointTask(workspace, projectPath, agentName, ep);
 		tasks[tid].title = singleton.title;
 		persistence.setTitle(tid, tasks[tid].title);
-		clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, workspace,
-			projectPath, 0, "")));
+		broadcastTaskCreated(TaskCreatedMessage("task_created", tid, workspace,
+			projectPath, 0, ""));
 		broadcastTaskUpdate(tid);
 		return submitInitialMessage(tid, [ContentBlock("text", prompt)],
 			MessageSource.harness).then((SubmissionOutcome outcome) {
@@ -5034,8 +5030,8 @@ class App
 				assert(td !is null,
 					"Committed importable task is missing before its broadcast");
 				logDraftWrite(tid, TaskStatus.importable, "importable-create", "", "");
-				clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, "",
-					(*td).projectPath, 0, "")));
+				broadcastTaskCreated(TaskCreatedMessage("task_created", tid, "",
+					(*td).projectPath, 0, ""));
 				sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
 			}
 			foreach (ref entry; kept)
@@ -6623,6 +6619,14 @@ class App
 		tasks[tid].lastActive = Clock.currStdTime;
 	}
 
+	private Agent capabilityAgentForTask(int tid)
+	{
+		if (taskSessionRunner !is null)
+			if (auto live = taskSessionRunner.liveAgentForTask(tid))
+				return live;
+		return taskAgent(tid).agent;
+	}
+
 	private AgentSession sessionForTask(int tid)
 	{
 		return taskSessionRunner.sessionForTask(tid);
@@ -6799,7 +6803,8 @@ class App
 			auto alive = taskAlive(taskScope.tid);
 			string killScope;
 			auto canKill = taskSessionRunner.taskCanKill(taskScope.tid, killScope);
-			auto driver = driverForTask(taskScope.tid);
+			auto runtimeAgent = capabilityAgentForTask(taskScope.tid);
+			auto agent = taskAgent(taskScope.tid).agent;
 			auto availability = taskLaunchAvailability(*td, false, &owners);
 			if (td.status == TaskStatus.importable)
 			{
@@ -6811,12 +6816,24 @@ class App
 					publishedImportAvailability_[td.tid] = availability;
 			}
 			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
-				taskPathResolver.tryEffectiveCwd(td), driver,
-				taskSessionRunner.usageProfileForTask(taskScope.tid),
-				taskSessionRunner.usageModelForTask(taskScope.tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason);
+				taskPathResolver.tryEffectiveCwd(td), agent,
+				taskSessionRunner.usageProfileForTask(taskScope.tid), availability.nonOfferBrowseOnly,
+				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(taskScope.tid));
 		}
 		return buildTasksListPackets(entries);
+	}
+
+	private string encodeTaskCreated(TaskCreatedMessage message)
+	{
+		import cydo.workflow.tasks.capabilities : taskCapabilities;
+
+		message.capabilities = taskCapabilities(tasks[message.tid], capabilityAgentForTask(message.tid));
+		return toJson(message);
+	}
+
+	private void broadcastTaskCreated(TaskCreatedMessage message)
+	{
+		clientHub.broadcast(encodeTaskCreated(message));
 	}
 
 	private void broadcastTaskUpdate(int tid)
@@ -6877,9 +6894,8 @@ class App
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
 			buildTaskEntry(td, countTaskListChildrenOf(tid), taskAlive(tid), canKill,
-				effectiveCwd, driverForTask(tid), taskSessionRunner.usageProfileForTask(tid),
-				taskSessionRunner.usageModelForTask(tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason))).representation));
+				effectiveCwd, taskAgent(tid).agent, taskSessionRunner.usageProfileForTask(tid), availability.nonOfferBrowseOnly,
+				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason, capabilityAgentForTask(tid), taskSessionRunner.usageModelForTask(tid)))).representation));
 	}
 
 	private void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -12152,12 +12168,16 @@ unittest
 	assert(fixture.app.clientHub.isSubscribed(fixture.socket, acceptedTid));
 	auto accepted = &fixture.app.tasks[acceptedTid];
 	auto acceptedCreationPublications = fixture.socket.sent.dup;
+	auto created = jsonParse!TaskCreatedMessage(acceptedCreationPublications[0]);
+	auto updated = jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]);
 	assert(acceptedCreationPublications.length == 5
-		&& jsonParse!TaskCreatedMessage(acceptedCreationPublications[0]).type == "task_created"
+		&& created.type == "task_created"
 		&& jsonParse!FocusHintMessage(acceptedCreationPublications[1]).type == "focus_hint"
-		&& jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]).type == "task_updated"
+		&& updated.type == "task_updated"
 		&& jsonParse!TaskHistoryStartMessage(acceptedCreationPublications[3]).tid == acceptedTid
 		&& jsonParse!TaskHistoryEndMessage(acceptedCreationPublications[4]).tid == acceptedTid);
+	assert(created.capabilities.draft && created.capabilities.send
+		&& created.capabilities == updated.task.capabilities);
 	assert(accepted.worktreeTid == acceptedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(accepted)));
 	auto beforeAcceptedReceipt = rowFor(acceptedTid);
@@ -18044,7 +18064,7 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 		auto browseOnly = app.taskLaunchRefusal(task) !is null;
 		assert(browseOnly == entry[3]);
 		auto availability = app.taskLaunchAvailability(task);
-		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, null,
+		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
 			availability.nonOfferBrowseOnly, 0, null, availability.importDestinations, availability.importUnavailableReason);
 		assert(snapshot.browse_only == entry[3]);
 		if (task.status == TaskStatus.importable)

@@ -1,4 +1,5 @@
 import { taskStateFromEntry } from "./taskFrames";
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 // Driver identity for tasks whose transcript comes from a history replay.
 //
 // On a page reload the frontend learns about a task from `tasks_list` /
@@ -27,6 +28,7 @@ function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
 }
 
 const BASE_ENTRY: TaskSnapshotEntry = {
+  capabilities: testTaskCapabilities,
   tid: 42,
   child_count: 0,
   browse_only: false,
@@ -45,6 +47,7 @@ const BASE_ENTRY: TaskSnapshotEntry = {
   entry_point: "agentic",
   agent_name: "claude",
   driver: "claude",
+  runtime_driver: "claude",
   archived: false,
   archiving: false,
   created_at: 1000,
@@ -217,14 +220,14 @@ describe("task_updated merge path", () => {
   it("adopts the driver from a later snapshot entry (task_created, then task_updated)", () => {
     // task_created never sets a driver; it only arrives on a later task_updated.
     const created = taskStateFromEntry(
-      { ...BASE_ENTRY, driver: undefined },
+      { ...BASE_ENTRY, driver: undefined, runtime_driver: undefined },
       undefined,
       undefined,
     );
     expect(created.driver).toBeUndefined();
 
     const merged = taskStateFromEntry(
-      { ...BASE_ENTRY, driver: "claude" },
+      { ...BASE_ENTRY, driver: "claude", runtime_driver: "claude" },
       created,
       created.uuid,
     );

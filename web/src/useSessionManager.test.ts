@@ -1,4 +1,5 @@
 import { taskStateFromEntry } from "./taskFrames";
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it, vi } from "vitest";
 import { makeTaskState } from "./types";
 
@@ -14,6 +15,7 @@ import {
 
 describe("taskStateFromEntry draft merge", () => {
   const entry = (draft?: string) => ({
+    capabilities: testTaskCapabilities,
     tid: 11,
     child_count: 0,
     browse_only: false,
@@ -47,6 +49,7 @@ describe("taskStateFromEntry draft merge", () => {
 
 describe("taskStateFromEntry usage profile", () => {
   const entry = {
+    capabilities: testTaskCapabilities,
     tid: 11,
     child_count: 0,
     browse_only: false,
@@ -98,6 +101,7 @@ describe("taskStateFromEntry usage profile", () => {
 describe("task observation adapter", () => {
   const entry = (fields: Record<string, unknown> = {}) =>
     ({
+      capabilities: testTaskCapabilities,
       tid: 11,
       child_count: 0,
       browse_only: false,
@@ -160,6 +164,7 @@ describe("task observation activity facts", () => {
     expect(
       taskObservationFromEntry(
         {
+          capabilities: testTaskCapabilities,
           tid: 11,
           child_count: 0,
           browse_only: false,
@@ -248,6 +253,7 @@ describe("draft projection validation", () => {
 
 describe("taskStateFromEntry creator", () => {
   const entry: TaskSnapshotEntry = {
+    capabilities: testTaskCapabilities,
     tid: 11,
     alive: false,
     resumable: false,

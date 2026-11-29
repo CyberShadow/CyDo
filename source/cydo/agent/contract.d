@@ -6,7 +6,7 @@ import ae.utils.json : JSONOptional;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
-import cydo.protocol : TranslatedEvent;
+import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.agent.session : AgentSession;
 import cydo.runtime.config : AgentDriver, ModelSpec;
@@ -118,6 +118,17 @@ struct HistoryReplay
 	TranslatedEvent[] delegate() finishHistoryReplay;
 }
 
+struct ResourceLiveState
+{
+	bool ownerAlive;
+	Nullable!bool canAcceptDirectInput;
+}
+
+enum wholeSessionCapabilities = TaskCapabilities(
+	send: true, interrupt: true, stop: true, resume: true, fork: true,
+	undo: true, draft: true, configure: true, respond: true, manage: true,
+	ask_target: true);
+
 /// Describes an agent type: its sandbox requirements, git identity,
 /// and how to create sessions. Separates agent metadata from
 /// the runtime AgentSession interface.
@@ -137,6 +148,8 @@ interface Agent
 	/// Used for code paths that switch on driver-specific behavior
 	/// (history rollback, Codex app-server teardown, Claude anchors).
 	@property AgentDriver driver();
+
+	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure;
 
 	/// Native-history profile selection declared by this concrete driver.
 	@property NativeHistoryRule nativeHistoryRule();

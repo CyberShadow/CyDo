@@ -33,10 +33,10 @@ version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
-	RewindResult, SessionConfig, SessionMeta;
+	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
+	ProcessStderrEvent, SessionInitEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
 	TurnEndReason, TurnStopEvent, UsageInfo;
 import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled;
@@ -176,6 +176,13 @@ class CopilotAgent : Agent
 	@property string gitName() { return "GitHub Copilot"; }
 	@property string gitEmail() { return "noreply@github.com"; }
 	override @property AgentDriver driver() { return AgentDriver.copilot; }
+	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		assert(kind == TaskResourceKind.whole_session);
+		auto caps = wholeSessionCapabilities;
+		caps.edit_raw_event = true; // Raw event editing is available for file-backed history.
+		return caps;
+	}
 	override @property NativeHistoryRule nativeHistoryRule()
 	{
 		return NativeHistoryRule(AgentDriver.copilot, "COPILOT_HOME", ".copilot", null);

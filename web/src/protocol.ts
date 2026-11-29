@@ -23,6 +23,8 @@ export type {
   PermissionDraftUpdatedMessage,
   PermissionPromptDraft,
   PermissionPromptTimeoutCancelledMessage,
+  TaskCapabilities,
+  TaskResourceKind,
   HeicConversionStatus,
   ServerStatusMessage,
   WorkspacesListMessage,
@@ -81,6 +83,7 @@ export type {
   TaskSettingsMessage,
   TaskTypeChangeChoice,
 } from "./generated/protocol";
+import type { TaskCapabilities } from "./generated/protocol";
 
 import type {
   AgentUsageMessage,
@@ -277,6 +280,7 @@ export type TaskMessage = { tid: number; event: AgnosticEvent };
 export interface TaskCreatedMessage {
   type: "task_created";
   tid: number;
+  capabilities: TaskCapabilities;
   workspace?: string;
   project_path?: string;
   parent_tid?: number;
@@ -319,7 +323,8 @@ export interface TaskListEntry {
   task_type?: string;
   entry_point?: string;
   agent_name?: string;
-  driver?: string;
+  driver?: string | null;
+  runtime_driver?: string | null;
   usage_profile?: string | null;
   usage_model?: string;
   archived?: boolean;
@@ -330,6 +335,7 @@ export interface TaskListEntry {
   created_at?: number;
   last_active?: number;
   overrides?: TaskOverrides;
+  capabilities: TaskCapabilities;
 }
 export interface TasksListMessage {
   type: "tasks_list";

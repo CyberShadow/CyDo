@@ -1,3 +1,4 @@
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import type { Connection } from "./connection";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
@@ -163,6 +164,7 @@ describe("agent usage", () => {
 
 describe("task promotion", () => {
   const offer = {
+    capabilities: testTaskCapabilities,
     tid: 42,
     child_count: 0,
     browse_only: false,

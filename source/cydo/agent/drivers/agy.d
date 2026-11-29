@@ -25,7 +25,7 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.acp;
 import cydo.agent.drivers.agy_lifecycle;
-import cydo.agent.contract : Agent, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
+import cydo.agent.contract : Agent, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
@@ -1660,6 +1660,15 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property string gitName() { return "Antigravity"; }
 	@property string gitEmail() { return "antigravity@google.com"; }
 	@property AgentDriver driver() { return AgentDriver.agy; }
+
+	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		assert(kind == TaskResourceKind.whole_session);
+		return TaskCapabilities(
+			send: true, interrupt: true, stop: true, resume: true, draft: true,
+			configure: true, respond: true, manage: true, ask_target: true,
+		);
+	}
 
 	@property NativeHistoryRule nativeHistoryRule()
 	{

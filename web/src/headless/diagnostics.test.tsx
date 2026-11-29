@@ -14,6 +14,7 @@ import type { AgnosticEvent } from "../protocol";
 import type { TaskState } from "../types";
 import { agentMessageHandlingFailedSubject } from "./diagnostics";
 import { TaskModel } from "./taskModel";
+import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 
 function renderAssistant(task: TaskState): HTMLElement {
   const message = task.messages.find((entry) => entry.type === "assistant")!;
@@ -136,8 +137,17 @@ describe("unknownAgentData", () => {
 
   it("reports an unrecognized event outside a turn", () => {
     const model = new TaskModel();
-    model.applyControl({ type: "task_created", tid: 1 });
-    model.applyControl({ type: "task_created", tid: 2, parent_tid: 1 });
+    model.applyControl({
+      type: "task_created",
+      tid: 1,
+      capabilities: testTaskCapabilities,
+    });
+    model.applyControl({
+      type: "task_created",
+      tid: 2,
+      parent_tid: 1,
+      capabilities: testTaskCapabilities,
+    });
     applyFixtureEvent(model, 2, unrecognized);
 
     expect(model.unknownAgentData()).toEqual([
@@ -283,7 +293,9 @@ describe("unknownAgentData", () => {
         resumable: true,
         agent_bound: true,
         isProcessing: true,
+        capabilities: testTaskCapabilities,
         driver: "claude",
+        runtime_driver: "claude",
       },
     });
     applyFixtureEvent(model, 2, toolStart, 0);

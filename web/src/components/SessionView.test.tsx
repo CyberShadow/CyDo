@@ -377,7 +377,7 @@ it("shows the pool assignment label until the task has a concrete agent", () => 
   const display = (agent: AgentInfo, task: Partial<TaskState> = {}) => {
     roots.render(
       session(
-        { agentName: agent.name, driver: agent.driver, ...task },
+        { agentName: agent.name, configuredDriver: agent.driver, ...task },
         false,
         undefined,
         undefined,
@@ -412,7 +412,7 @@ it("shows the pool assignment label until the task has a concrete agent", () => 
   expect(chip()?.getAttribute("data-driver")).toBe("claude");
   expect(infoAgent()).toBe(label);
 
-  display(pool, { agentBound: true, driver: "codex" });
+  display(pool, { agentBound: true, configuredDriver: "codex" });
   expect(chip()?.textContent).toBe("rotation");
   expect(chip()?.hasAttribute("data-driver")).toBe(false);
   expect(chip()?.querySelector(".task-bar-pool-marker")).toBeNull();
@@ -1523,7 +1523,7 @@ describe("existing task details", () => {
           {
             status: "completed",
             agentName: "claude",
-            driver: "claude",
+            configuredDriver: "claude",
             alive,
             agentBound: true,
             firstSubmissionAccepted: true,
@@ -1639,7 +1639,7 @@ describe("existing task details", () => {
           {
             status: "completed",
             agentName: pool.name,
-            driver: "claude",
+            configuredDriver: "claude",
             agentBound: true,
             firstSubmissionAccepted: true,
           },
@@ -1807,7 +1807,11 @@ describe("existing task details", () => {
       ) => {
         roots.render(
           session(
-            { status: "completed", agentName: agent.name, driver: "claude" },
+            {
+              status: "completed",
+              agentName: agent.name,
+              configuredDriver: "claude",
+            },
             false,
             undefined,
             undefined,

@@ -1863,7 +1863,8 @@ unittest
 	runner.forkSourceOperations_.remove(1);
 
 	auto session = new YieldGateTestSession;
-	runner.sessions_[1] = session;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
 	AgentSession bound;
 	runner.wakeSession(1, (AgentSession target) {

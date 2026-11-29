@@ -172,10 +172,11 @@ export function taskStateFromEntry(
       entry.archiving || false,
       entry.canKill ?? entry.alive,
       entry.killScope ?? undefined,
-      entry.driver || undefined,
     );
     return {
       ...base,
+      driver: entry.runtime_driver ?? undefined,
+      configuredDriver: entry.driver ?? undefined,
       browseOnly,
       importWorkspaces,
       importUnavailableReason: entry.import_unavailable_reason,
@@ -232,7 +233,11 @@ export function taskStateFromEntry(
     taskType: entry.task_type || existing.taskType,
     entryPoint: entry.entry_point || existing.entryPoint,
     agentName: entry.agent_name || existing.agentName,
-    driver: entry.driver || existing.driver,
+    driver:
+      entry.runtime_driver === undefined
+        ? existing.driver
+        : (entry.runtime_driver ?? undefined),
+    configuredDriver: entry.driver ?? undefined,
     usageProfile,
     usageModel,
     suggestions:

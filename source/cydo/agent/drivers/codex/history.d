@@ -95,7 +95,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 						if (turn.id !in live)
 							nativeTurns ~= turn.id;
 					return DriverHistory(translateThreadHistory(thread, turns, items, systemKeyword, live),
-						CodexHistoryMode.paginated, nativeTurns);
+						CodexHistoryMode.paginated, nativeTurnIds: nativeTurns);
 				});
 			});
 	}

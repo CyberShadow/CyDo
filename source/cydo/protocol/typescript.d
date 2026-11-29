@@ -269,10 +269,10 @@ string generateAll() pure
 	static foreach (S; DepStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	static foreach (E; AliasSeq!(PlanUsageStatus, PlanUsageMeasureKind, UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
+	static foreach (E; AliasSeq!(TaskResourceKind, PlanUsageStatus, PlanUsageMeasureKind, UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
 		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason, WorkspaceDiscoveryState))
 		out_ ~= generateEnum!E() ~ "\n";
-	static foreach (S; AliasSeq!(AgentUsageMeasureMessage, AgentUsageRowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi,
+	static foreach (S; AliasSeq!(TaskCapabilities, AgentUsageMeasureMessage, AgentUsageRowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi,
 		ServerRenderedTasksUi, ServerPerformanceUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,
 		DirectoryEntry, DirectoryListing,

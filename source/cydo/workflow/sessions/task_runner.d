@@ -556,7 +556,12 @@ class TaskSessionRunner
 	}
 
 	package(cydo) TaskSessionRunnerHost host_;
-	package(cydo) AgentSession[int] sessions_;
+	package(cydo) struct SessionBinding
+	{
+		AgentSession session;
+		Agent agent;
+	}
+	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
 	package(cydo) SharedTmpRuns sharedTmpRuns_;
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
@@ -903,8 +908,14 @@ class TaskSessionRunner
 	AgentSession sessionForTask(int tid)
 	{
 		if (auto session = tid in sessions_)
-			return *session;
+			return session.session;
 		return null;
+	}
+
+	Agent liveAgentForTask(int tid)
+	{
+		auto binding = tid in sessions_;
+		return binding !is null && binding.session.alive ? binding.agent : null;
 	}
 
 	bool taskAlive(int tid)
@@ -990,17 +1001,26 @@ class TaskSessionRunner
 
 	private void removeSession(int tid)
 	{
-		auto session = sessionForTask(tid);
+		import cydo.workflow.tasks.capabilities : taskCapabilities;
+
+		scope(exit) completeSessionDrain();
+		auto binding = sessions_[tid];
 		removeLiveHistoryBinding(tid);
 		sessions_.remove(tid);
 		liveUsageBindings_.remove(tid);
 		host_.closeToolCalls(tid);
 		if (host_.usageSessionEnded !is null)
 			host_.usageSessionEnded(tid);
-		if (!host_.shuttingDown() && host_.getTask(tid) !is null
-			&& (cast(CodexSession) session !is null || cast(ClaudeCodeSession) session !is null))
+		auto task = host_.getTask(tid);
+		if (host_.shuttingDown() || task is null)
+			return;
+		auto configured = host_.taskAgent(task).agent;
+		bool changed = taskCapabilities(*task, binding.agent) != taskCapabilities(*task, configured);
+		if (changed)
+			host_.publishTaskSnapshot(tid);
+		if (changed || cast(CodexSession) binding.session !is null
+			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
-		completeSessionDrain();
 	}
 
 	bool forkSourceOperationInProgress(int tid)
@@ -1097,7 +1117,7 @@ class TaskSessionRunner
 		if (auto binding = tid in liveHistoryBindings_)
 		{
 			auto owner = tid in sessions_;
-			enforce(owner !is null && *owner is (*binding).owner,
+			enforce(owner !is null && owner.session is (*binding).owner,
 				"Live history binding does not match the mapped session owner");
 			if (matchesDriver !is null && !matchesDriver(binding.profile.driver))
 				return Nullable!NativeSessionLocation.init;
@@ -1170,7 +1190,7 @@ class TaskSessionRunner
 		if (binding is null)
 			return LiveHistoryWatchResolution.noLiveBinding();
 		auto owner = tid in sessions_;
-		enforce(owner !is null && *owner is (*binding).owner,
+		enforce(owner !is null && owner.session is (*binding).owner,
 			"Live history watch binding does not match the mapped session owner");
 		// A driver that serves its history knows its boundaries as it emits
 		// them; there is no file to watch for them.
@@ -1191,7 +1211,7 @@ class TaskSessionRunner
 		enforce(binding !is null,
 			"Live history launch requires a live history binding");
 		auto owner = tid in sessions_;
-		enforce(owner !is null && *owner is (*binding).owner,
+		enforce(owner !is null && owner.session is (*binding).owner,
 			"Live history launch binding does not match the mapped session owner");
 		enforce(access.agent is (*binding).agent
 			&& access.profile.driver == (*binding).profile.driver
@@ -1370,7 +1390,7 @@ public:
 	private void endSessionToolCalls(int tid, AgentSession session)
 	{
 		auto mapped = tid in sessions_;
-		if (mapped is null || *mapped !is session)
+		if (mapped is null || mapped.session !is session)
 			return;
 		host_.failPendingPermissionPromptOnExit(tid);
 		host_.closeToolCalls(tid);
@@ -1786,10 +1806,10 @@ public:
 		if (auto binding = tid in liveHistoryBindings_)
 		{
 			auto previous = tid in sessions_;
-			if (previous is null || (*binding).owner is *previous)
+			if (previous is null || (*binding).owner is previous.session)
 				removeLiveHistoryBinding(tid);
 		}
-		sessions_[tid] = session;
+		sessions_[tid] = SessionBinding(session, taskAgent);
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
@@ -1809,7 +1829,7 @@ public:
 			if (current is null)
 				return;
 			auto mapped = tid in sessions_;
-			enforce(mapped !is null && *mapped is session,
+			enforce(mapped !is null && mapped.session is session,
 				"Native session lifecycle callback does not own the mapped session");
 			const wasBound = current.agentBound;
 			if (current.agentSessionId.length > 0)
@@ -1836,7 +1856,7 @@ public:
 			if (current is null)
 				return;
 			auto mapped = tid in sessions_;
-			enforce(mapped !is null && *mapped is session,
+			enforce(mapped !is null && mapped.session is session,
 				"Native session persistence callback does not own the mapped session");
 			recordConfirmedNativeSession(tid, current, sessionId);
 		};
@@ -1847,7 +1867,7 @@ public:
 				if (current is null)
 					return;
 				auto mapped = tid in sessions_;
-				enforce(mapped !is null && *mapped is session,
+				enforce(mapped !is null && mapped.session is session,
 					"Live native turn callback does not own the mapped session");
 				current.history.noteLiveNativeTurn(id);
 			};
@@ -1857,7 +1877,7 @@ public:
 
 		session.onOutput = (TranslatedEvent ev) {
 			auto stored = tid in sessions_;
-			if (stored is null || *stored !is session)
+			if (stored is null || stored.session !is session)
 				return;
 			if (host_.shuttingDown())
 				return;
@@ -1999,7 +2019,7 @@ public:
 
 		session.onEnding = (EndingCause cause, string reason) {
 			auto stored = tid in sessions_;
-			if (stored is null || *stored !is session)
+			if (stored is null || stored.session !is session)
 				return;
 			auto current = host_.getTask(tid);
 			if (current is null)
@@ -2036,7 +2056,7 @@ public:
 
 		session.onToolCallsAbandoned = () {
 			auto stored = tid in sessions_;
-			if (stored !is null && *stored is session)
+			if (stored !is null && stored.session is session)
 				host_.abandonToolCalls(tid);
 		};
 
@@ -2045,7 +2065,7 @@ public:
 		bool showProcessText(string line)
 		{
 			auto stored = tid in sessions_;
-			if (stored is null || *stored !is session || host_.shuttingDown())
+			if (stored is null || stored.session !is session || host_.shuttingDown())
 				return false;
 			ProcessStderrEvent ev;
 			ev.text = line;
@@ -2064,7 +2084,7 @@ public:
 			if (host_.publishUndoTurnChange)
 				codex.onUndoTurnChanged = () {
 					auto stored = tid in sessions_;
-					if (stored !is null && *stored is session && !host_.shuttingDown())
+					if (stored !is null && stored.session is session && !host_.shuttingDown())
 						host_.publishUndoTurnChange(tid);
 				};
 			codex.onSharedKill = () => codexOwnerKilled(tid, session);
@@ -2077,13 +2097,13 @@ public:
 			if (host_.observeUsageReport !is null)
 				source.onPlanUsage = (PlanUsageReport report) {
 					auto stored = tid in sessions_;
-					if (stored !is null && *stored is session && !host_.shuttingDown())
+					if (stored !is null && stored.session is session && !host_.shuttingDown())
 						host_.observeUsageReport(tid, report);
 				};
 			if (host_.observeUsageRejection !is null)
 				source.onPlanUsageRejected = (string reason) {
 					auto stored = tid in sessions_;
-					if (stored !is null && *stored is session && !host_.shuttingDown())
+					if (stored !is null && stored.session is session && !host_.shuttingDown())
 						host_.observeUsageRejection(tid, reason);
 				};
 			if (host_.usageSessionStarted !is null)
@@ -2105,7 +2125,7 @@ public:
 			claude.onIdleOperationsChanged = () => publishMappedSessionHistoryOperations(tid, session);
 			claude.onTranscriptRows = (const(string)[] rows) {
 				auto stored = tid in sessions_;
-				if (stored is null || *stored !is session)
+				if (stored is null || stored.session !is session)
 					return;
 				if (host_.shuttingDown())
 					return;
@@ -2121,7 +2141,7 @@ public:
 				if (!diskExitPending)
 					sharedTmpRuns_.finish(sharedTmpRun);
 			auto stored = tid in sessions_;
-			if (stored is null || *stored !is session)
+			if (stored is null || stored.session !is session)
 				return;
 			scope (exit)
 				if (tid !in sessions_)
@@ -3129,7 +3149,8 @@ unittest
 		task.processQueue = new TaskProcessQueue((ProcessState goal) {
 			observedGoal = goal;
 			assert(goal == ProcessState.Alive);
-			runner.sessions_[tid] = new YieldGateTestSession;
+			runner.sessions_[tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession,
+				new ClaudeCodeAgent);
 			return resolve(goal);
 		});
 		runner.resumeInFlightTasks();
@@ -5479,6 +5500,32 @@ unittest
 			assert(projectMode.get.effectiveMode == PathMode.rw);
 			assert(launch.processLaunch.sandbox.paths.exact(fixture.commonGitDir).isNull);
 		});
+}
+
+unittest
+{
+	import cydo.workflow.tasks.capabilities : taskCapabilities;
+
+	auto task = TaskData(1, "local", "/tmp");
+	auto claude = new ClaudeCodeAgent;
+	auto codex = new CodexAgent;
+	int snapshots, historyUpdates;
+	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, codex),
+		closeToolCalls: (int) {},
+		shuttingDown: () => false,
+		publishTaskSnapshot: (int) { snapshots++; },
+		broadcastHistoryOperations: (int) { historyUpdates++; },
+	));
+	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, claude);
+	assert(runner.liveAgentForTask(task.tid) is claude);
+	assert(taskCapabilities(task, runner.liveAgentForTask(task.tid)).background_tool_call);
+
+	runner.removeSession(task.tid);
+	assert(runner.liveAgentForTask(task.tid) is null);
+	assert(!taskCapabilities(task, codex).background_tool_call);
+	assert(snapshots == 1 && historyUpdates == 1);
 }
 
 version (unittest) class YieldGateTestSession : AgentSession

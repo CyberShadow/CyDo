@@ -1,3 +1,4 @@
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it } from "vitest";
 import type { TaskListEntry } from "./protocol";
 import { makeWorkerCode } from "./useNotifications";
@@ -25,6 +26,7 @@ function task(
   notificationBody = `Body ${tid}`,
 ): TaskListEntry {
   return {
+    capabilities: testTaskCapabilities,
     tid,
     alive: false,
     resumable: true,

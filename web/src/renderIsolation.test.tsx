@@ -1,6 +1,7 @@
 import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 /** @vitest-environment jsdom */
 
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { options, type VNode } from "preact";
 import { act } from "preact/test-utils";
 import { assert, expect, it, onTestFinished, vi } from "vitest";
@@ -204,6 +205,7 @@ function taskEntry(
   overrides: Partial<TaskListEntry> = {},
 ): TaskListEntry {
   return {
+    capabilities: testTaskCapabilities,
     tid: id,
     title: `Task ${id}`,
     workspace: "source",
@@ -371,6 +373,7 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
     assert(correlationId);
     await flushPublication(() => {
       connection.onControlMessage({
+        capabilities: testTaskCapabilities,
         type: "task_created",
         tid,
         workspace: "source",
@@ -1086,6 +1089,7 @@ it.each([
         connection.onControlMessage({
           type: "task_updated",
           task: {
+            capabilities: testTaskCapabilities,
             tid: id,
             title: `Task ${id}`,
             workspace: isDestination ? "source" : "",

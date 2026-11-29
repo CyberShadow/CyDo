@@ -24,7 +24,7 @@ import ae.utils.time.types : AbsTime;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
-	RewindResult, SessionConfig, SessionMeta;
+	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : parseClaudeUsageReport, toPlanUsageReport;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
@@ -84,6 +84,17 @@ class ClaudeCodeAgent : Agent
 	@property string gitName() { return "Claude Code"; }
 	@property string gitEmail() { return "noreply@anthropic.com"; }
 	override @property AgentDriver driver() { return AgentDriver.claude; }
+	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		assert(kind == TaskResourceKind.whole_session);
+		auto caps = wholeSessionCapabilities;
+		caps.edit_message = true;
+		caps.edit_raw_event = true;
+		caps.unsend = true;
+		caps.file_revert = true;
+		caps.background_tool_call = true;
+		return caps;
+	}
 	override @property NativeHistoryRule nativeHistoryRule()
 	{
 		return NativeHistoryRule(

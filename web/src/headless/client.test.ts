@@ -1,3 +1,4 @@
+import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
 import type { AgnosticEvent, ServerStatusMessage } from "../protocol";
@@ -264,8 +265,16 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   const client = new HarnessClient();
   const oldSocket = completeHandshake(sockets[0]!);
   oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
-  const taskCreated = { type: "task_created", tid: 2 } as const;
-  oldSocket.receive({ type: "task_created", tid: 1 });
+  const taskCreated = {
+    type: "task_created",
+    tid: 2,
+    capabilities: testTaskCapabilities,
+  } as const;
+  oldSocket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   oldSocket.receive(taskCreated);
   const unknown = {
     tid: 1,
@@ -336,7 +345,11 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
 it("replaces live messages with the empty replay", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   socket.receive({
     type: "task_history_start",
     tid: 1,
@@ -509,7 +522,11 @@ it("returns the replay state even when a live message arrives before the next po
 it("waits for the replay to end after a server-initiated task reload", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   historyReply(socket, 1);
   await client.waitForHistory();
 
@@ -571,7 +588,11 @@ function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
 it("rejects ambiguous attribution before either distinct bundle arrives", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   const explicit = client.reloadHistory(1);
   expect(socket.sentFrames()).toEqual([{ type: "request_history", tid: 1 }]);
   historyReply(socket, 1, "initial");
@@ -594,7 +615,11 @@ it("rejects ambiguous attribution before either distinct bundle arrives", async 
 it("settles after both overlapping history bundles without duplicating the final user row", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toHaveLength(2);
 
@@ -617,7 +642,11 @@ it("settles after both overlapping history bundles without duplicating the final
 it("rejects a deleted task’s pending reload while another task finishes replaying", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({ type: "task_created", tid: 1 });
+  socket.receive({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   historyReply(socket, 1);
   await client.waitForHistory();
 
@@ -626,7 +655,11 @@ it("rejects a deleted task’s pending reload while another task finishes replay
     { type: "request_history", tid: 1 },
     { type: "request_history", tid: 1 },
   ]);
-  socket.receive({ type: "task_created", tid: 2 });
+  socket.receive({
+    type: "task_created",
+    tid: 2,
+    capabilities: testTaskCapabilities,
+  });
   const drained = vi.fn();
   const history = client
     .waitForHistory()
@@ -663,11 +696,19 @@ it.each(["queued", "started", "crossing"] as const)(
   async (phase) => {
     const client = new HarnessClient();
     const socket = completeHandshake(sockets[0]!);
-    socket.receive({ type: "task_created", tid: 1 });
+    socket.receive({
+      type: "task_created",
+      tid: 1,
+      capabilities: testTaskCapabilities,
+    });
     if (phase === "started") startHistory(socket, 1, 0);
     if (phase === "crossing")
       socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
-    socket.receive({ type: "task_created", tid: 2 });
+    socket.receive({
+      type: "task_created",
+      tid: 2,
+      capabilities: testTaskCapabilities,
+    });
     socket.receive({ type: "task_deleted", tid: 1 });
 
     const drained = vi.fn();

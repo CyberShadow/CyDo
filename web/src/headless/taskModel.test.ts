@@ -11,6 +11,7 @@ import {
 import type { ControlMessage, TaskListEntry } from "../protocol";
 import type { TaskState } from "../types";
 import { TaskModel } from "./taskModel";
+import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 
 function userMessage(text: string): ItemStartedEvent {
   return {
@@ -24,24 +25,31 @@ function userMessage(text: string): ItemStartedEvent {
 describe("TaskModel", () => {
   it("finds child IDs by both parent and relation", () => {
     const model = new TaskModel();
-    model.applyControl({ type: "task_created", tid: 1 });
+    model.applyControl({
+      type: "task_created",
+      tid: 1,
+      capabilities: testTaskCapabilities,
+    });
     model.applyControl({
       type: "task_created",
       tid: 2,
       parent_tid: 1,
       relation_type: "subtask",
+      capabilities: testTaskCapabilities,
     });
     model.applyControl({
       type: "task_created",
       tid: 3,
       parent_tid: 1,
       relation_type: "continuation",
+      capabilities: testTaskCapabilities,
     });
     model.applyControl({
       type: "task_created",
       tid: 4,
       parent_tid: 2,
       relation_type: "subtask",
+      capabilities: testTaskCapabilities,
     });
 
     expect(model.childTids(1, "subtask")).toEqual([2]);
@@ -88,6 +96,7 @@ describe("TaskModel", () => {
         resumable: true,
         agent_bound: true,
         isProcessing: false,
+        capabilities: testTaskCapabilities,
         driver: "claude",
         title: "Child task",
       },
@@ -119,7 +128,7 @@ describe("TaskModel", () => {
     const task = model.tasks.get(2)!;
     expect(task).toMatchObject({
       parentTid: 1,
-      driver: "claude",
+      configuredDriver: "claude",
       title: "Child task",
       historyLoaded: true,
       everLoaded: true,
@@ -206,7 +215,11 @@ describe("TaskModel", () => {
       ...userMessage("Stored prompt"),
       history_boundary: { anchor: "line:12", kind: "user" },
     };
-    model.applyControl({ type: "task_created", tid: 1 });
+    model.applyControl({
+      type: "task_created",
+      tid: 1,
+      capabilities: testTaskCapabilities,
+    });
     model.requestHistory(1);
     model.applyControl({
       type: "task_history_start",
@@ -225,7 +238,11 @@ describe("TaskModel", () => {
 
 it("tracks permission and Ask User forms until their control frames clear them", () => {
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyControl({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   const ask = {
     type: "ask_user_question",
     tid: 1,
@@ -266,6 +283,7 @@ it("loads a task list and merges a later snapshot into the same task", () => {
     resumable: true,
     agent_bound: true,
     isProcessing: false,
+    capabilities: testTaskCapabilities,
   };
   model.applyControl({ type: "tasks_list", complete: true, tasks: [entry] });
   expect(model.tasks.get(1)).toMatchObject({
@@ -328,8 +346,16 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
   },
 ])("routes $frame.type to the addressed task", ({ frame, expected }) => {
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
-  model.applyControl({ type: "task_created", tid: 2 });
+  model.applyControl({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
+  model.applyControl({
+    type: "task_created",
+    tid: 2,
+    capabilities: testTaskCapabilities,
+  });
   const otherTask = model.tasks.get(2);
   if (frame.type === "undo_preview") {
     const task = model.tasks.get(1)!;
@@ -352,7 +378,11 @@ it.each([true, false])(
   "restores only unconfirmed input across repeated reloads (pending: %s)",
   (pending) => {
     const model = new TaskModel();
-    model.applyControl({ type: "task_created", tid: 1 });
+    model.applyControl({
+      type: "task_created",
+      tid: 1,
+      capabilities: testTaskCapabilities,
+    });
     model.tasks.set(1, { ...model.tasks.get(1)!, driver: "claude" });
     applyFixtureEvent(
       model,
@@ -389,7 +419,11 @@ it.each([true, false])(
 
 it("applies remote draft updates to the ordinary composer store", () => {
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyControl({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   const uuid = model.tasks.get(1)!.uuid;
   model.draftStore.ensure(uuid, "Before");
   model.applyControl({
@@ -404,8 +438,16 @@ it("applies remote draft updates to the ordinary composer store", () => {
 
 it("removes the deleted task and retires its draft", () => {
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
-  model.applyControl({ type: "task_created", tid: 2 });
+  model.applyControl({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
+  model.applyControl({
+    type: "task_created",
+    tid: 2,
+    capabilities: testTaskCapabilities,
+  });
   const uuid = model.tasks.get(1)!.uuid;
   model.draftStore.ensure(uuid, "Draft");
   model.applyControl({ type: "task_deleted", tid: 1 });
@@ -470,7 +512,11 @@ it("throws on a server error with its task and message", () => {
 
 it("routes a creating receipt and ignores a receipt referencing that row", () => {
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyControl({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
   model.applyUnconfirmed(
     1,
     userMessage("Pending prompt"),
@@ -530,6 +576,7 @@ it("loads draft image metadata from the headless task list", () => {
         isProcessing: false,
         child_count: 0,
         draft_images: { images, seq: 1 },
+        capabilities: testTaskCapabilities,
       },
     ],
   });
@@ -538,8 +585,16 @@ it("loads draft image metadata from the headless task list", () => {
 
 it("applies a draft image broadcast to the addressed headless task", () => {
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
-  model.applyControl({ type: "task_created", tid: 2 });
+  model.applyControl({
+    type: "task_created",
+    tid: 1,
+    capabilities: testTaskCapabilities,
+  });
+  model.applyControl({
+    type: "task_created",
+    tid: 2,
+    capabilities: testTaskCapabilities,
+  });
   const images = [{ id: "added", name: "photo.png", media_type: "image/png" }];
   model.applyControl({
     type: "draft_images_updated",
@@ -562,7 +617,11 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
   const tid = 1;
   const count = 1_000;
   const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid });
+  model.applyControl({
+    type: "task_created",
+    tid,
+    capabilities: testTaskCapabilities,
+  });
   const deliver = (index: number) => {
     const [receipt, cancellation] = receiptAndCancellation(tid, index);
     model.applyUnconfirmed(

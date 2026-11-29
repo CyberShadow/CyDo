@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 44;
+enum protocolRevision = 45;
 
 enum WorkspaceRouteSegment : string
 {
@@ -323,6 +323,36 @@ struct AgentUsageMessage
 	AgentUsageRowMessage[] rows;
 	@JSONOptional string error;
 	@JSONOptional string credential_expires_at;
+}
+
+enum TaskResourceKind : string
+{
+	whole_session = "",
+	claude_subagent = "claude_subagent",
+	claude_pre_undo = "claude_pre_undo",
+	codex_thread = "codex_thread",
+	copilot_subagent = "copilot_subagent",
+}
+
+struct TaskCapabilities
+{
+	bool send;
+	bool interrupt;
+	bool stop;
+	bool resume;
+	bool fork;
+	bool undo;
+	bool edit_message;
+	bool edit_raw_event;
+	bool unsend;
+	bool draft;
+	bool configure;
+	bool respond;
+	bool manage;
+	bool promote;
+	bool ask_target;
+	bool file_revert;
+	bool background_tool_call;
 }
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }

@@ -9,6 +9,7 @@ import {
 } from "./testing/isolatedEventFixtures";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { h, render } from "preact";
 import renderToString from "preact-render-to-string";
 import { SessionView } from "./components/SessionView";
@@ -152,8 +153,10 @@ function publishTaskList() {
       complete: true,
       tasks: [
         {
+          capabilities: testTaskCapabilities,
           tid,
           driver: "claude",
+          runtime_driver: "claude",
           child_count: 0,
           browse_only: false,
           alive: true,
@@ -276,6 +279,7 @@ describe("task event batches", () => {
         connection.onControlMessage({
           type: "task_updated",
           task: {
+            capabilities: testTaskCapabilities,
             tid,
             child_count: 0,
             browse_only: false,
@@ -697,6 +701,7 @@ describe("task event batches", () => {
       connection.onControlMessage({
         type: "task_updated",
         task: {
+          capabilities: testTaskCapabilities,
           tid: survivorTid,
           child_count: 0,
           browse_only: false,
@@ -1418,6 +1423,7 @@ describe("task event batches", () => {
       connection.onControlMessage({
         type: "task_updated",
         task: {
+          capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
           alive: true,
@@ -1437,6 +1443,7 @@ describe("task event batches", () => {
       connection.onControlMessage({
         type: "task_updated",
         task: {
+          capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
           alive: false,
@@ -1679,6 +1686,7 @@ describe("task event batches", () => {
       connection.onControlMessage({
         type: "task_updated",
         task: {
+          capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
           browse_only: false,
@@ -1771,6 +1779,7 @@ describe("task event batches", () => {
       connection.onControlMessage({
         type: "task_updated",
         task: {
+          capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
           browse_only: false,
