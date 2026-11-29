@@ -99,10 +99,11 @@ type Filters = {
 
 const filters: Filters = {
   INPUT(el) {
-    if (el instanceof HTMLInputElement && el.checked) {
-      return "[x] ";
-    }
-    return "[ ] ";
+    const marker = el instanceof HTMLInputElement && el.checked ? "[x]" : "[ ]";
+    const next = el.nextSibling;
+    return next instanceof Text && next.data.startsWith(" ")
+      ? marker
+      : marker + " ";
   },
   CODE(el) {
     const text = el.textContent || "";
@@ -337,8 +338,14 @@ function markdownAncestorsAtEdge(
     }
     let sibling = start ? current.previousSibling : current.nextSibling;
     while (
-      sibling instanceof Element &&
-      (sibling.getAttribute(sourceAttribute) === "" || isCheckbox(sibling))
+      (sibling instanceof Element &&
+        (sibling.getAttribute(sourceAttribute) === "" ||
+          isCheckbox(sibling))) ||
+      (start &&
+        sibling instanceof Text &&
+        sibling.data === " " &&
+        sibling.previousSibling !== null &&
+        isCheckbox(sibling.previousSibling))
     ) {
       sibling = start ? sibling.previousSibling : sibling.nextSibling;
     }

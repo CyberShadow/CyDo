@@ -117,11 +117,15 @@ function decodeCharacterReferences(value: string): string {
 // A5: Autolink entities decode just as they do in marked's rendered HTML.
 // A6: Unresolved image alt and reference labels are plain strings with literal markup.
 // A7: Prefer the outer link for nested anchors; some inner references arrive flattened as text.
+// A8: htmldiff can merge block-type replacements and omit attribute-only changes.
 // A9: Raw inline tags that Incremark emits as text show decoded character references.
 // A10: Inline Markdown in image alt remains literal without re-parsing.
 // A11: Web URLs use browser serialization, which can differ from marked's encodeURI.
 // A12: A definition's escaped entity remains literal where marked would decode it.
 // A13: When quoted documents conflict on a reference label, the first definition wins.
+// A14: Incremark's definition regex truncates some titles with parentheses or nested quotes.
+// A15: The legacy numeric reference &#128; decodes to U+FFFD instead of the browser's euro sign.
+// A16: Loose tasks put the checkbox in the first paragraph when the AST cannot distinguish placement.
 // A17: Incremark treats an ordered list starting at zero as starting at one.
 // A18: The definition regex can truncate titles containing nested quotes.
 // A19: Incremark can extract a definition immediately after prose where marked keeps it as text.
@@ -274,7 +278,7 @@ function BlockNode({
           start={node.ordered && node.start != null ? node.start : undefined}
         >
           {items.map((li, i) => (
-            <ListItemNode key={i} node={li} isTask={isTask} />
+            <ListItemNode key={i} node={li} loose={node.spread === true} />
           ))}
         </Tag>
       );
@@ -314,9 +318,13 @@ function BlockNode({
 function ParagraphNode({
   nodes,
   markdown,
+  tight = false,
+  prefix,
 }: {
   nodes: PhrasingContent[];
   markdown?: string;
+  tight?: boolean;
+  prefix?: VNode;
 }): VNode {
   const lines: PhrasingContent[][] = [];
   const lineEnds: number[] = [];
@@ -341,26 +349,36 @@ function ParagraphNode({
     if (panels.length === 0 && !last) return;
 
     const end = lineEnds[line]!;
-    children.push(
-      <p
-        key={start}
-        data-markdown={start === 0 ? markdown : undefined}
-        data-markdown-part={
-          markdown === undefined || (start === 0 && last)
-            ? undefined
-            : start === 0
-              ? "head"
-              : last
-                ? "last"
-                : "middle"
-        }
-        class={
-          `${start > 0 ? "paragraph-continuation" : ""} ${last ? "" : "paragraph-interrupted"}`.trim() ||
-          undefined
-        }
-      >
+    const content = (
+      <>
+        {start === 0 && prefix}
         <InlineChildren nodes={nodes.slice(start, end)} />
-      </p>,
+      </>
+    );
+    children.push(
+      tight ? (
+        <Fragment key={start}>{content}</Fragment>
+      ) : (
+        <p
+          key={start}
+          data-markdown={start === 0 ? markdown : undefined}
+          data-markdown-part={
+            markdown === undefined || (start === 0 && last)
+              ? undefined
+              : start === 0
+                ? "head"
+                : last
+                  ? "last"
+                  : "middle"
+          }
+          class={
+            `${start > 0 ? "paragraph-continuation" : ""} ${last ? "" : "paragraph-interrupted"}`.trim() ||
+            undefined
+          }
+        >
+          {content}
+        </p>
+      ),
     );
     // Keep figures as siblings so their link keys survive line regrouping.
     children.push(...panels);
@@ -375,38 +393,32 @@ function ParagraphNode({
 // Render a list item
 function ListItemNode({
   node,
-  isTask,
+  loose,
 }: {
   node: MdastListItem;
-  isTask: boolean;
+  loose: boolean;
 }): VNode {
-  if (isTask && node.checked != null) {
-    return (
-      <li class="task-list-item">
-        <LinkHost
-          nodes={node.children.flatMap((child) =>
-            child.type === "paragraph" ? child.children : [],
-          )}
-        >
-          <label>
-            <input type="checkbox" checked={node.checked} disabled />
-            {node.children.map((child, i) => {
-              // For task items, paragraphs are rendered inline (unwrap the <p>)
-              if (child.type === "paragraph") {
-                return <InlineChildren key={i} nodes={child.children} />;
-              }
-              return <BlockNode key={i} node={child} />;
-            })}
-          </label>
-        </LinkHost>
-      </li>
+  const checkbox =
+    node.checked == null ? undefined : (
+      <>
+        <input type="checkbox" checked={node.checked} disabled />{" "}
+      </>
     );
-  }
   return (
-    <li>
-      {node.children.map((child, i) => (
-        <BlockNode key={i} node={child} />
-      ))}
+    <li class={checkbox ? "task-list-item" : undefined}>
+      {node.children[0]?.type !== "paragraph" && checkbox}
+      {node.children.map((child, i) =>
+        child.type === "paragraph" ? (
+          <ParagraphNode
+            key={i}
+            nodes={child.children}
+            tight={!loose}
+            prefix={i === 0 ? checkbox : undefined}
+          />
+        ) : (
+          <BlockNode key={i} node={child} />
+        ),
+      )}
     </li>
   );
 }

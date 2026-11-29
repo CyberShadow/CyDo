@@ -351,7 +351,7 @@ describe("Markdown local file layout", () => {
   it.each([
     ["heading", "## ![file](/x/a.txt)", "h2"],
     ["table", "| File |\n| --- |\n| ![file](/x/a.txt) |\n", "table"],
-    ["task item", "- [ ] ![file](/x/a.txt)", "li > label"],
+    ["loose task item", "- [ ] ![file](/x/a.txt)\n\n- [ ] More", "li > p"],
   ])("places a preview after its %s host", async (_name, text, selector) => {
     const root = await mount(text);
     const host = root.querySelector(selector)!;
@@ -361,15 +361,15 @@ describe("Markdown local file layout", () => {
 
   it("expands a task item link without changing its disabled checkbox", async () => {
     const root = await mount("- [ ] [file](/x/a.txt)");
-    const label = root.querySelector("li > label")!;
-    const checkbox = label.querySelector("input")!;
+    const item = root.querySelector("li")!;
+    const checkbox = item.querySelector("input")!;
     expect(checkbox.disabled).toBe(true);
     expect(checkbox.checked).toBe(false);
-    expect(label.nextElementSibling).toBeNull();
+    expect(item.querySelector("figure")).toBeNull();
 
-    await click(controls(label)[0]!);
+    await click(controls(item)[0]!);
 
-    expect(captions(label.nextElementSibling!)).toEqual(["/x/a.txt"]);
+    expect(captions(item)).toEqual(["/x/a.txt"]);
     expect(checkbox.checked).toBe(false);
   });
 
@@ -378,14 +378,14 @@ describe("Markdown local file layout", () => {
       "- outer ![first](/x/first.txt)\n  - nested ![second](/x/second.txt)",
     );
     const outer = root.querySelector(".markdown > ul > li")!;
-    const outerPanels = outer.querySelector(":scope > p")!.nextElementSibling!;
+    const outerPanels = outer.querySelector(":scope > figure")!;
     const nestedList = outerPanels.nextElementSibling!;
 
     expect(caption(outerPanels)).toBe("/x/first.txt");
     expect(nestedList.tagName).toBe("UL");
-    expect(
-      caption(nestedList.querySelector("li > p")!.nextElementSibling!),
-    ).toBe("/x/second.txt");
+    expect(caption(nestedList.querySelector("li > figure")!)).toBe(
+      "/x/second.txt",
+    );
   });
 
   it("places both multiline item previews before the nested list", async () => {
@@ -394,14 +394,13 @@ describe("Markdown local file layout", () => {
     );
     const outer = root.querySelector(".markdown > ul > li")!;
     const [first, second] = controls(outer);
-    const firstPanels = first!.closest("p")!.nextElementSibling!;
-    const secondLine = second!.closest("p")!;
-    const secondPanels = secondLine.nextElementSibling!;
-
-    expect(caption(firstPanels)).toBe("/x/one.txt");
-    expect(firstPanels.nextElementSibling).toBe(secondLine);
-    expect(caption(secondPanels)).toBe("/x/two.txt");
-    expect(secondPanels.nextElementSibling).toBe(
+    const figures = [...outer.querySelectorAll(":scope > figure")];
+    const [firstPanels, secondPanels] = figures;
+    expect(firstPanels!.previousElementSibling?.contains(first!)).toBe(true);
+    expect(secondPanels!.previousElementSibling?.contains(second!)).toBe(true);
+    expect(caption(firstPanels!)).toBe("/x/one.txt");
+    expect(caption(secondPanels!)).toBe("/x/two.txt");
+    expect(secondPanels!.nextElementSibling).toBe(
       outer.querySelector(":scope > ul"),
     );
   });

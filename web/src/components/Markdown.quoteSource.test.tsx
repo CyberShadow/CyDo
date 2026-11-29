@@ -212,7 +212,7 @@ it.each([false, true])(
     const root = roots.create();
     await show(root, source);
     const start = root.querySelector("li strong")!.firstChild as Text;
-    const end = root.querySelector("li:last-child label")!.lastChild as Text;
+    const end = root.querySelector("li:last-child")!.lastChild as Text;
     const selection = window.getSelection()!;
     if (reverse) selection.setBaseAndExtent(end, end.length, start, 0);
     else selection.setBaseAndExtent(start, 0, end, end.length);

@@ -139,7 +139,7 @@ it.each([
   ["emphasis", "*[7](/task/7)*", "em"],
   ["a table cell", "| Task |\n| --- |\n| [7](/task/7) |", "td"],
   ["a list item", "- [7](/task/7)", "li"],
-  ["a task-list item", "- [ ] [7](/task/7)", "li > label"],
+  ["a task-list item", "- [ ] [7](/task/7)", "li.task-list-item"],
   ["a blockquote", "> [7](/task/7)", "blockquote"],
 ])("renders the chip inside %s", async (_name, text, host) => {
   const { root } = await mount(text);
