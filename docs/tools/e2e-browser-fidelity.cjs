@@ -910,7 +910,7 @@ for (const stem of stems) {
     const regs = registrations(sf, branchProject);
     const expected = projected[dir];
     if (!expected) fail(`INVENTORY ${file}: unexpected spec`);
-    else
+    else if (expected.registrations.length > 0 || !expected.moved?.length)
       checkContext(
         context(masterFile, masterRegs),
         context(sf, regs),
@@ -939,9 +939,13 @@ for (const stem of stems) {
   }
   for (const key of remaining.keys())
     fail(`INVENTORY ${stem}: missing ${key.replace("\0", " ")}`);
-  for (const dir of Object.keys(projected)) {
-    if (!paths.some(([actual]) => actual === dir))
+  for (const [dir, entry] of Object.entries(projected)) {
+    const exists = paths.some(([actual]) => actual === dir);
+    if (entry.registrations.length === 0 && entry.moved?.length) {
+      if (exists) fail(`INVENTORY ${stem}: unexpected ${dir} spec after port`);
+    } else if (!exists) {
       fail(`INVENTORY ${stem}: missing ${dir} spec`);
+    }
   }
 
   console.log(`== ${stem}: ${all.length} browser registrations`);

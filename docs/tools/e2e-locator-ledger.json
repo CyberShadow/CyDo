@@ -73,5 +73,80 @@
     "site": "subtask-result.spec.ts:15",
     "registration": "sub-task result text delivered to parent",
     "ruling": "S1"
+  },
+  {
+    "site": "fd-leak.spec.ts:72",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fd-leak.spec.ts:73",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fd-leak.spec.ts:116",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fd-leak.spec.ts:117",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:128",
+    "ruling": "nav",
+    "coveredBy": "tests/harness-ui/fixtures.ts:38 and tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:129",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:145",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:146",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:147",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:150",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:151",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:154",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:155",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:156",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:158",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
   }
 ]

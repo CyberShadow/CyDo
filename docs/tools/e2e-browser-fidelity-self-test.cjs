@@ -101,7 +101,7 @@ const tagged = first
   .replace(title, taggedTitle)
   .replace("unknown question id", "tagged question id")
   .replace('", async', '", { tag: "@claude-only" }, async');
-function writeInventory(titles, includeTagged = false) {
+function writeInventory(titles, includeTagged = false, moved = false) {
   write(
     "e2e-browser-inventory.json",
     JSON.stringify({
@@ -116,7 +116,7 @@ function writeInventory(titles, includeTagged = false) {
       stems: {
         "session-lifecycle": {
           ui: {
-            context: [0, 1],
+            ...(moved ? { moved: [{ title, tags: [] }] } : { context: [0, 1] }),
             registrations: titles.map((title) => ({ title, tags: [] })),
           },
           ...(includeTagged
@@ -319,6 +319,13 @@ try {
   writeInventory([title]);
   write(spec, imports);
   check("deleted K registration", /FAIL INVENTORY .*missing/);
+  writeInventory([], false, true);
+  write(spec, imports + first);
+  check(
+    "restored moved-only spec",
+    /FAIL INVENTORY .*unexpected ui spec after port/,
+  );
+  writeInventory([title]);
   write(spec, imports + first + second);
   check("extra registration", /FAIL INVENTORY .*unexpected/);
   write(

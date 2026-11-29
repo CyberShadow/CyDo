@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { readdirSync, readlinkSync } from "node:fs";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { harnessTest } from "../lib/harness";
-import { stopTask, waitForPaneElement } from "../lib/session-lifecycle";
+import { assistantText } from "../lib/rendered-fixtures";
+import { stopTask } from "../lib/session-lifecycle";
 
 function getFdCount(pid: number): number {
   return readdirSync(`/proc/${pid}/fd`).length;
@@ -58,8 +61,15 @@ async function runSessionCycle(
     agentType,
     `Please reply with "${reply}"`,
   );
-  await client.waitForAssistantText(tid, reply);
-  await waitForPaneElement(client, tid, ".suggestions");
+  const view = taskView(client, tid);
+  // master fd-leak.spec.ts:74
+  // master fd-leak.spec.ts:118
+  await expect(assistantText(view, reply)).toBeVisible();
+  // master fd-leak.spec.ts:77
+  // master fd-leak.spec.ts:121
+  await expect(view.locator(".suggestions")).toBeVisible();
+  // master fd-leak.spec.ts:81
+  // master fd-leak.spec.ts:124
   await stopTask(client, tid);
 }
 
@@ -83,6 +93,7 @@ harnessTest(
     const leakedFds = fdDetailsAfter.filter((fd) => !beforeSet.has(fd));
 
     // FD count should not grow — leaked ThreadAnchor socket pairs add 2 FDs each
+    // master fd-leak.spec.ts:92
     assert.ok(
       fdAfter <= fdBefore,
       `FD count grew from ${fdBefore} to ${fdAfter} after session teardown (leak of ${fdAfter - fdBefore} FDs).\n` +
@@ -114,6 +125,7 @@ harnessTest(
     const fdFinal = fdCounts[fdCounts.length - 1]!;
     const fdDetailsAfter = getFdDetails(backend.pid);
 
+    // master fd-leak.spec.ts:134
     assert.ok(
       fdFinal <= fdBaseline + 1, // allow 1 FD of slack
       `FD count drifted over ${cycles} cycles: ${fdCounts.join(" → ")}\n` +

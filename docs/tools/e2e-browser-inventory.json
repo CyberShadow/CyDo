@@ -296,7 +296,7 @@
     },
     "fd-leak": {
       "harness-ui": {
-        "registrations": [
+        "moved": [
           {
             "title": "agent session teardown does not leak file descriptors",
             "tags": []
@@ -306,7 +306,7 @@
             "tags": []
           }
         ],
-        "context": [0, 1, 2, 3, 4]
+        "registrations": []
       }
     },
     "project-memory": {},
