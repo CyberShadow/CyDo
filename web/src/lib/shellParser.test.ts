@@ -2513,6 +2513,32 @@ describe.sequential("shell parser service", () => {
     });
   });
 
+  it.each([
+    ["<&", "error_node"],
+    [">&", "error_node"],
+    ["<>", "error_node"],
+    ["<<<", "missing_node"],
+    ["<", "missing_node"],
+    [">", "missing_node"],
+    [">>", "missing_node"],
+    ["&>", "missing_node"],
+    ["&>>", "missing_node"],
+    [">|", "missing_node"],
+  ])("reports an unterminated operand after %s", async (operator, issue) => {
+    const service = await freshRealByteService();
+    const prefix = "cat > a.md <<'A'\n# a\nA\n";
+    for (const suffix of ["", "\necho ok"]) {
+      await expect(
+        service.loadParsedShellDocument(prefix + `cat ${operator}"` + suffix),
+      ).resolves.toMatchObject({
+        ok: false,
+        reason: "unsafe_shell_syntax",
+        issue,
+        completePrefix: { source: prefix },
+      });
+    }
+  });
+
   it("reports an incomplete trailing heredoc after a complete one", async () => {
     const service = await freshRealByteService();
     const source = "cat > a.md <<'A'\n# a\nA\ncat > b.md <<'B'\n# partial";

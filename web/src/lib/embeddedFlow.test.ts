@@ -569,6 +569,19 @@ it.each([
   ).toBe(source);
 });
 
+it("renders Markdown before an unterminated redirect target", async () => {
+  const source = completeHeredoc + 'cat <&"';
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
+  expect(flow).not.toBeNull();
+  expect(buildSourceRenderPieces(buildFlowSourceTree(flow!))).toContainEqual(
+    expect.objectContaining({
+      kind: "rich",
+      mode: "rich-markdown",
+      text: "# a",
+    }),
+  );
+});
+
 it.each([
   ["bash -c 'true'", true],
   ["bash -c 'true'\necho \"x\"", false],

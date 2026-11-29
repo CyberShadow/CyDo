@@ -555,7 +555,7 @@ function decodeWordNode(
   }
 
   if (node.type === "raw_string") {
-    if (!(raw.startsWith("'") && raw.endsWith("'")))
+    if (raw.length < 2 || !(raw.startsWith("'") && raw.endsWith("'")))
       return nonliteralWord("raw_string", rawSpan, "invalid_quoting", [
         node.type,
       ]);
@@ -574,7 +574,7 @@ function decodeWordNode(
   }
 
   if (node.type === "string") {
-    if (!(raw.startsWith('"') && raw.endsWith('"')))
+    if (raw.length < 2 || !(raw.startsWith('"') && raw.endsWith('"')))
       return nonliteralWord("string", rawSpan, "invalid_quoting", [node.type]);
     const contentSpan = sourceSpan(source, rawSpan.start + 1, rawSpan.end - 1);
     for (const child of node.children) {
