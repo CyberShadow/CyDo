@@ -1,10 +1,9 @@
-import { type FlowDocument, type FlowSource } from "./contentFlow";
+import type { FlowDocument, FlowSource, ProcessOutput } from "./contentFlow";
 import {
-  assertValidParsedShellDocument,
   type ParsedShellDocument,
   type ParsedShellHeredocRedirect,
 } from "./shellParser";
-import { shellFdTable } from "./shellFdTable";
+import { shellDescriptors } from "./shellFdTable";
 import {
   ownsWholeCommand,
   shellInvocations,
@@ -34,6 +33,7 @@ function heredocOrigin(
 function invocationSource(
   document: ParsedShellDocument,
   invocation: ShellInvocation,
+  output: ProcessOutput,
 ): FlowSource {
   const { payload, interpreter } = invocation;
   const attributes: Record<string, string | number | boolean> = {
@@ -58,6 +58,7 @@ function invocationSource(
         kind: "program",
         language: interpreter.language,
         channel: "argv",
+        output,
       },
     ],
     child: null,
@@ -66,13 +67,22 @@ function invocationSource(
 
 export function analyzeShellDocument(
   document: ParsedShellDocument,
+  inherited: ProcessOutput,
 ): FlowDocument {
+  const descriptorsFor = shellDescriptors(document, inherited);
   const sources: FlowSource[] = [];
   for (const invocation of shellInvocations(document))
-    sources.push(invocationSource(document, invocation));
+    sources.push(
+      invocationSource(
+        document,
+        invocation,
+        descriptorsFor(invocation.commandId).output,
+      ),
+    );
   for (const redirect of document.redirects) {
     if (redirect.kind !== "heredoc") continue;
-    const stdin = shellFdTable(document, redirect.ownerId).get(0)!;
+    const descriptors = descriptorsFor(redirect.ownerId);
+    const stdin = descriptors.table.get(0)!;
     const span = redirect.contentSpan;
     const text = document.source.slice(span.start, span.end);
     const points = [{ child: 0, parent: 0 }];
@@ -85,7 +95,7 @@ export function analyzeShellDocument(
       value: { text, projection: { points } },
       sinks:
         stdin.kind === "source" && stdin.redirectId === redirect.id
-          ? stdinConsumerSinks(document, redirect.ownerId)
+          ? stdinConsumerSinks(document, redirect.ownerId, descriptors)
           : [unknownSink],
       child: null,
     });
@@ -93,9 +103,11 @@ export function analyzeShellDocument(
   return { language: "bash", text: document.source, sources };
 }
 
-export function shellFlowDocument(document: ParsedShellDocument): FlowDocument {
-  assertValidParsedShellDocument(document);
-  return analyzeShellDocument(document);
+export function shellFlowDocument(
+  document: ParsedShellDocument,
+  inherited: ProcessOutput,
+): FlowDocument {
+  return analyzeShellDocument(document, inherited);
 }
 
 export function hasProgramStdinBlock(flow: FlowDocument): boolean {

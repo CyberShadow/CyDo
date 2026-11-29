@@ -3,7 +3,7 @@ import { beforeAll, describe, it, expect } from "vitest";
 import type { SourceNode, SourceSegment } from "./sourceTree";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
-import { analyzeEmbedded } from "./embeddedFlow";
+import { toolProgram, analyzeEmbedded } from "./embeddedFlow";
 import { buildFlowSourceTree } from "./contentFlow";
 import {
   buildSourceRenderPieces,
@@ -46,7 +46,7 @@ beforeAll(() => {
 });
 
 async function buildLoadedShellSourceTree(source: string) {
-  const flow = await analyzeEmbedded("bash", source);
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
   if (!flow) throw new Error(source);
   return buildFlowSourceTree(flow);
 }

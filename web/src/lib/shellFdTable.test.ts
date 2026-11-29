@@ -1,3 +1,4 @@
+import { toolOutput as toolOutputContext } from "./contentFlow";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   loadParsedShellDocument,
@@ -6,6 +7,7 @@ import {
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
+  commandOutput,
   shellArgumentWords,
   shellFdTable,
   type ShellFdBinding,
@@ -76,7 +78,11 @@ async function expectBindings(
     }
   }
   expect(
-    shellFdTable(document, ownerIdAt(document, source, searchStart)),
+    shellFdTable(
+      document,
+      ownerIdAt(document, source, searchStart),
+      toolOutputContext,
+    ),
     source,
   ).toEqual(expected);
 }
@@ -283,7 +289,9 @@ describe("shell fd table parser boundaries", () => {
 describe("shell fd table invariants", () => {
   it("fails fast for an unknown command ID", async () => {
     const document = await loadDocument("cat >out.py");
-    expect(() => shellFdTable(document, 999)).toThrow("command id invariant");
+    expect(() => shellFdTable(document, 999, toolOutputContext)).toThrow(
+      "command id invariant",
+    );
   });
 
   it("validates command and redirect ownership before applying redirects", async () => {
@@ -307,7 +315,7 @@ describe("shell fd table invariants", () => {
         })),
       },
     ] as const)
-      expect(() => shellFdTable(malformed, ownerId)).toThrow(
+      expect(() => shellFdTable(malformed, ownerId, toolOutputContext)).toThrow(
         parsedShellDocumentInvariant,
       );
   });
@@ -334,7 +342,57 @@ describe("shell fd table invariants", () => {
           ],
         },
         redirect.ownerId,
+        toolOutputContext,
       ),
     ).toThrow("parsed shell document invariant: redirect descriptor value");
+  });
+});
+
+describe("command output context", () => {
+  const inherited = {
+    stdout: { kind: "file", path: "stdout.md", mode: "append" },
+    stderr: { kind: "file", path: "stderr.md", mode: "overwrite" },
+  } as const;
+  const unknown = { kind: "unknown" } as const;
+  const pipe = { kind: "pipe" } as const;
+
+  it.each([
+    ["cat", 0, inherited.stdout],
+    ["true; cat", 1, inherited.stdout],
+    ["cat | true", 0, unknown],
+    ["true | cat >f | true", 1, unknown],
+    ["true | cat", 1, inherited.stdout],
+    ["cat <<EOF | true\nx\nEOF", 0, unknown],
+    ["cat >f", 0, file("f")],
+    ["cat >>f", 0, file("f", "append")],
+    ["cat >/dev/null", 0, discard],
+    ["cat 2>e 1>&2", 0, file("e")],
+    ["cat >a >b", 0, unknown],
+    ["exec >f; cat", 1, unknown],
+    ["cat >/dev/stdout", 0, inherited.stdout],
+    ["cat 2>e >/dev/stderr", 0, file("e")],
+    ["cat 1>&2", 0, inherited.stderr],
+    ["cat 1</dev/stderr <<EOF\nx\nEOF", 0, inherited.stderr],
+    ["cat 1</dev/stdout", 0, inherited.stdout],
+  ] as const)("resolves stdout for %s stage %s", async (source, id, stdout) => {
+    const document = await loadDocument(source);
+    expect(commandOutput(document, id, inherited).stdout).toEqual(stdout);
+  });
+
+  it("binds each stage's open pipe ends before replaying redirects", async () => {
+    const document = await loadDocument("cat | cat >f | cat");
+    const first = shellFdTable(document, 0, inherited);
+    const middle = shellFdTable(document, 1, inherited);
+    const last = shellFdTable(document, 2, inherited);
+    expect([first.get(0), first.get(1)]).toEqual([inheritedStdin, pipe]);
+    expect([middle.get(0), middle.get(1)]).toEqual([pipe, file("f")]);
+    expect([last.get(0), last.get(1)]).toEqual([pipe, inherited.stdout]);
+  });
+
+  it("duplicates final stdout onto stderr for |&", async () => {
+    const document = await loadDocument("cat 2>e |& cat");
+    expect(shellFdTable(document, 0, inherited).get(2)).toEqual(pipe);
+    const redirected = await loadDocument("cat >f 2>e |& cat");
+    expect(shellFdTable(redirected, 0, inherited).get(2)).toEqual(file("f"));
   });
 });

@@ -1,11 +1,14 @@
+import { toolOutput, unknownOutput } from "./contentFlow";
 import { beforeAll, expect, it, vi } from "vitest";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
+  toolProgram,
   analyzeEmbedded,
   getCachedEmbeddedAnalysis,
   pendingProgramSources,
 } from "./embeddedFlow";
 import { buildFlowSourceTree } from "./contentFlow";
+import * as codeModeFlow from "./codeModeFlow";
 import * as shellParser from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import * as treeSitterTree from "./treeSitterTree";
@@ -63,7 +66,9 @@ it.each([
 ] as const)(
   "attaches Python analysis in a %s",
   async (_route, command, source) => {
-    await expect(analyzeEmbedded("bash", command)).resolves.toMatchObject({
+    await expect(
+      analyzeEmbedded(toolProgram("bash"), command),
+    ).resolves.toMatchObject({
       sources: [source],
     });
   },
@@ -71,11 +76,11 @@ it.each([
 
 it("attaches Python analysis inside a Codex cell's Bash child", async () => {
   const cell = `tools.exec_command({cmd: ${JSON.stringify(pythonHeredoc)}})`;
-  await expect(analyzeEmbedded("codex-code-mode", cell)).resolves.toMatchObject(
-    {
-      sources: [bashSource(pythonHeredoc)],
-    },
-  );
+  await expect(
+    analyzeEmbedded(toolProgram("codex-code-mode"), cell),
+  ).resolves.toMatchObject({
+    sources: [bashSource(pythonHeredoc)],
+  });
 });
 
 it("keeps a plain Python leaf when only the Python grammar fails", async () => {
@@ -90,7 +95,7 @@ it("keeps a plain Python leaf when only the Python grammar fails", async () => {
   );
   configureTreeSitterAssets({ ...installedTreeSitterBytes, loadLanguage });
 
-  const analysis = await analyzeEmbedded("bash", pythonHeredoc);
+  const analysis = await analyzeEmbedded(toolProgram("bash"), pythonHeredoc);
   expect(loadLanguage.mock.calls).toEqual([["bash"], ["python"]]);
   expect(analysis).toMatchObject({
     language: "bash",
@@ -120,7 +125,7 @@ except* TypeError:
     handle.write("witness fragment")
 handle.close()`;
   const analysis = await analyzeEmbedded(
-    "bash",
+    toolProgram("bash"),
     `python3 - <<'PY'\n${script}\nPY`,
   );
   expect(analysis?.sources[0]?.child).toEqual({
@@ -146,20 +151,25 @@ it("peeks at the cached Python child without parsing it again", async () => {
   const parse = vi.spyOn(treeSitterTree, "withTreeSitterTree");
   try {
     await shellParser.loadParsedShellDocument(command);
-    expect(getCachedEmbeddedAnalysis("python", script)).toBeUndefined();
-    expect(getCachedEmbeddedAnalysis("bash", command)).toBeUndefined();
+    expect(
+      getCachedEmbeddedAnalysis(toolProgram("python"), script),
+    ).toBeUndefined();
+    expect(
+      getCachedEmbeddedAnalysis(toolProgram("bash"), command),
+    ).toBeUndefined();
 
-    const analysis = await analyzeEmbedded("bash", command);
-    const python = getCachedEmbeddedAnalysis("python", script);
+    const analysis = await analyzeEmbedded(toolProgram("bash"), command);
+    const python = getCachedEmbeddedAnalysis(toolProgram("python"), script);
     expect(python).toMatchObject({
       language: "python",
       text: script,
       sources: [{ value: { text: "# Cached" } }],
     });
     expect(analysis?.sources[0]?.child).toBe(python);
-    expect(getCachedEmbeddedAnalysis("bash", command)?.sources[0]?.child).toBe(
-      python,
-    );
+    expect(
+      getCachedEmbeddedAnalysis(toolProgram("bash"), command)?.sources[0]
+        ?.child,
+    ).toBe(python);
     expect(
       parse.mock.calls.filter(([grammar]) => grammar === "python"),
     ).toEqual([["python", script, expect.any(Function)]]);
@@ -170,7 +180,7 @@ it("peeks at the cached Python child without parsing it again", async () => {
 
 it("excludes a heredoc written to a shell file from pending programs", async () => {
   const analysis = await analyzeEmbedded(
-    "bash",
+    toolProgram("bash"),
     "cat > x.sh <<EOF\nprintf hello\nEOF",
   );
   expect(analysis?.sources).toMatchObject([
@@ -183,36 +193,114 @@ it("excludes a heredoc written to a shell file from pending programs", async () 
   expect([...pendingProgramSources(analysis!)]).toEqual([]);
 });
 
-it("attaches Bash analysis to a Codex cell's exec command", async () => {
-  const command = "printf from-codex";
+it("routes a Codex cell's Bash child output to unknown sinks", async () => {
+  const command = "cat <<OUT\nstdout\nOUT\ncat 1>&2 <<ERR\nstderr\nERR";
   const cell = `tools.exec_command({cmd: ${JSON.stringify(command)}})`;
 
-  await expect(analyzeEmbedded("codex-code-mode", cell)).resolves.toMatchObject(
-    {
-      sources: [
-        {
-          value: { text: command },
-          child: { language: "bash", text: command },
+  await expect(
+    analyzeEmbedded(toolProgram("codex-code-mode"), cell),
+  ).resolves.toMatchObject({
+    sources: [
+      {
+        value: { text: command },
+        child: {
+          language: "bash",
+          text: command,
+          sources: [
+            { value: { text: "stdout" }, sinks: [unknownOutput.stdout] },
+            { value: { text: "stderr" }, sinks: [unknownOutput.stderr] },
+          ],
         },
-      ],
-    },
-  );
+      },
+    ],
+  });
 });
+
+it.each(["stdout", "stderr"] as const)(
+  "joins conflicting %s independently for a shared code-mode Bash literal",
+  async (conflict) => {
+    const command = "cat <<OUT\nstdout\nOUT\ncat 1>&2 <<ERR\nstderr\nERR";
+    const cell = [
+      `const command = ${JSON.stringify(command)};`,
+      "tools.exec_command({cmd: command});",
+      "tools.exec_command({cmd: command});",
+      `// ${conflict} differs between the two calls`,
+    ].join("\n");
+    const file = {
+      kind: "file",
+      path: "shared.md",
+      mode: "overwrite",
+    } as const;
+    const output = { stdout: file, stderr: file };
+    const analyzeCell = codeModeFlow.analyzeCodeModeCell;
+    // Real code-mode calls currently all produce identical output bindings.
+    const producer = vi.spyOn(codeModeFlow, "analyzeCodeModeCell");
+    producer.mockImplementationOnce((root, text) => {
+      const document = analyzeCell(root, text);
+      return {
+        ...document,
+        sources: document.sources.map((source) => ({
+          ...source,
+          sinks: source.sinks.map((sink, index) =>
+            sink.kind === "program"
+              ? {
+                  ...sink,
+                  output: {
+                    stdout: { ...file },
+                    stderr: { ...file },
+                    [conflict]:
+                      index === 0 ? file : { ...file, path: "other.md" },
+                  },
+                }
+              : sink,
+          ),
+        })),
+      };
+    });
+    try {
+      const joined = { ...output, [conflict]: unknownOutput[conflict] };
+      await expect(
+        analyzeEmbedded(toolProgram("codex-code-mode"), cell),
+      ).resolves.toMatchObject({
+        sources: [
+          {
+            value: { text: command },
+            child: {
+              language: "bash",
+              sources: [
+                { value: { text: "stdout" }, sinks: [joined.stdout] },
+                { value: { text: "stderr" }, sinks: [joined.stderr] },
+              ],
+            },
+          },
+        ],
+      });
+    } finally {
+      producer.mockRestore();
+    }
+  },
+);
 
 it("peeks at the Bash analysis after it has loaded", async () => {
   const source = "printf hello";
 
-  expect(getCachedEmbeddedAnalysis("bash", source)).toBeUndefined();
-  const analysis = await analyzeEmbedded("bash", source);
+  expect(
+    getCachedEmbeddedAnalysis(toolProgram("bash"), source),
+  ).toBeUndefined();
+  const analysis = await analyzeEmbedded(toolProgram("bash"), source);
   expect(analysis).toMatchObject({ language: "bash", text: source });
-  expect(getCachedEmbeddedAnalysis("bash", source)).toEqual(analysis);
+  expect(getCachedEmbeddedAnalysis(toolProgram("bash"), source)).toEqual(
+    analysis,
+  );
 });
 
 it("returns null for a Bash parse failure", async () => {
   const source = "if";
 
-  await expect(analyzeEmbedded("bash", source)).resolves.toBeNull();
-  expect(getCachedEmbeddedAnalysis("bash", source)).toBeNull();
+  await expect(
+    analyzeEmbedded(toolProgram("bash"), source),
+  ).resolves.toBeNull();
+  expect(getCachedEmbeddedAnalysis(toolProgram("bash"), source)).toBeNull();
   await expect(
     shellParser.loadParsedShellDocument(source),
   ).resolves.toMatchObject({
@@ -227,7 +315,9 @@ it("returns null when loading the Bash parse rejects", async () => {
     .spyOn(shellParser, "loadParsedShellDocument")
     .mockRejectedValueOnce(new Error("Bash parser unavailable"));
   try {
-    await expect(analyzeEmbedded("bash", source)).resolves.toBeNull();
+    await expect(
+      analyzeEmbedded(toolProgram("bash"), source),
+    ).resolves.toBeNull();
     expect(load).toHaveBeenCalledExactlyOnceWith(source);
   } finally {
     load.mockRestore();
@@ -237,7 +327,7 @@ it("returns null when loading the Bash parse rejects", async () => {
 it("keeps Bash analysis when a nested Bash payload cannot parse", async () => {
   const source = "bash -c 'cat <<EOF'";
 
-  const analysis = await analyzeEmbedded("bash", source);
+  const analysis = await analyzeEmbedded(toolProgram("bash"), source);
   expect(analysis).toMatchObject({
     language: "bash",
     text: source,
@@ -245,19 +335,28 @@ it("keeps Bash analysis when a nested Bash payload cannot parse", async () => {
       {
         layout: "inline",
         value: { text: "cat <<EOF" },
-        sinks: [{ kind: "program", language: "bash", channel: "argv" }],
+        sinks: [
+          {
+            kind: "program",
+            language: "bash",
+            channel: "argv",
+            output: toolOutput,
+          },
+        ],
         child: null,
       },
     ],
   });
-  expect(getCachedEmbeddedAnalysis("bash", source)).toEqual(analysis);
+  expect(getCachedEmbeddedAnalysis(toolProgram("bash"), source)).toEqual(
+    analysis,
+  );
 });
 
 it("starts loading the Bash parse before returning", async () => {
   const source = "printf synchronous";
   const load = vi.spyOn(shellParser, "loadParsedShellDocument");
   try {
-    const analysis = analyzeEmbedded("bash", source);
+    const analysis = analyzeEmbedded(toolProgram("bash"), source);
     expect(load).toHaveBeenCalledExactlyOnceWith(source);
     await analysis;
   } finally {
@@ -268,7 +367,7 @@ it("starts loading the Bash parse before returning", async () => {
 it("peeks a complete Bash parent after its child's parsed document is evicted", async () => {
   const child = "ruby -e 'puts 8675309'";
   const parent = `bash -c "${child}"`;
-  const analysis = await analyzeEmbedded("bash", parent);
+  const analysis = await analyzeEmbedded(toolProgram("bash"), parent);
   expect(analysis?.sources[0]?.child?.sources[0]?.value.text).toBe(
     "puts 8675309",
   );
@@ -279,7 +378,9 @@ it("peeks a complete Bash parent after its child's parsed document is evicted", 
   }
   expect(shellParser.getCachedParsedShellDocument(parent)?.ok).toBe(true);
   expect(shellParser.getCachedParsedShellDocument(child)).toBeUndefined();
-  expect(getCachedEmbeddedAnalysis("bash", parent)).toEqual(analysis);
+  expect(getCachedEmbeddedAnalysis(toolProgram("bash"), parent)).toEqual(
+    analysis,
+  );
 });
 
 it("evicts the least recently analyzed Bash flow after eight entries", async () => {
@@ -290,15 +391,19 @@ it("evicts the least recently analyzed Bash flow after eight entries", async () 
     (_, index) => `echo flow-cache-fill-${index}`,
   );
   for (const source of [recent, oldest, ...fillers]) {
-    await analyzeEmbedded("bash", source);
+    await analyzeEmbedded(toolProgram("bash"), source);
   }
-  await analyzeEmbedded("bash", recent);
+  await analyzeEmbedded(toolProgram("bash"), recent);
   const overflow = "echo flow-cache-overflow";
-  await analyzeEmbedded("bash", overflow);
+  await analyzeEmbedded(toolProgram("bash"), overflow);
 
-  expect(getCachedEmbeddedAnalysis("bash", oldest)).toBeUndefined();
+  expect(
+    getCachedEmbeddedAnalysis(toolProgram("bash"), oldest),
+  ).toBeUndefined();
   for (const source of [recent, ...fillers, overflow]) {
-    expect(getCachedEmbeddedAnalysis("bash", source)?.text).toBe(source);
+    expect(getCachedEmbeddedAnalysis(toolProgram("bash"), source)?.text).toBe(
+      source,
+    );
   }
 });
 
@@ -307,11 +412,42 @@ it("peeks a newly settled Bash parent after its nested payloads fill the cache",
   const parent = bodies
     .map((body) => "bash -c " + JSON.stringify(`bash -c 'ruby -e "${body}"'`))
     .join("; ");
-  const flow = await analyzeEmbedded("bash", parent);
+  const flow = await analyzeEmbedded(toolProgram("bash"), parent);
   expect(
     flow?.sources.map(
       (source) => source.child?.sources[0]?.child?.sources[0]?.value.text,
     ),
   ).toEqual(bodies);
-  expect(getCachedEmbeddedAnalysis("bash", parent)).toBe(flow);
+  expect(getCachedEmbeddedAnalysis(toolProgram("bash"), parent)).toBe(flow);
+});
+
+it("keys Bash flow and deduplicates concurrent loads by inherited output", async () => {
+  const source = "cat <<'EOF'\n# context cache test\nEOF";
+  const top = toolProgram("bash");
+  const redirected = {
+    ...top,
+    output: {
+      ...top.output,
+      stdout: { kind: "file", path: "cache.md", mode: "overwrite" },
+    },
+  } as const;
+  const first = analyzeEmbedded(top, source);
+  const second = analyzeEmbedded(redirected, source);
+  expect(analyzeEmbedded(top, source)).toBe(first);
+  expect(analyzeEmbedded(redirected, source)).toBe(second);
+  const [original, redirectedFlow] = await Promise.all([first, second]);
+  expect(original?.sources[0]?.sinks).toEqual([top.output.stdout]);
+  expect(redirectedFlow?.sources[0]?.sinks).toEqual([redirected.output.stdout]);
+  expect(getCachedEmbeddedAnalysis(top, source)).toBe(original);
+  expect(getCachedEmbeddedAnalysis(redirected, source)).toBe(redirectedFlow);
+});
+
+it("reuses Python analysis across output contexts", async () => {
+  const source = "# context cache test\npass";
+  const top = toolProgram("python");
+  const captured = { ...top, output: unknownOutput };
+  const flow = await analyzeEmbedded(top, source);
+  expect(flow).not.toBeNull();
+  expect(await analyzeEmbedded(captured, source)).toBe(flow);
+  expect(getCachedEmbeddedAnalysis(captured, source)).toBe(flow);
 });

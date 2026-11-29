@@ -12,12 +12,38 @@ export type FlowValue = Readonly<{
   projection: SourceProjection;
 }>;
 
-export type StreamSink =
+export type OutputBinding =
   | Readonly<{ kind: "file"; path: string; mode: "overwrite" | "append" }>
-  | Readonly<{ kind: "program"; language: string; channel: "stdin" | "argv" }>
   | Readonly<{ kind: "discard" }>
   | Readonly<{ kind: "tool-output" }>
   | Readonly<{ kind: "unknown" }>;
+
+export type ProcessOutput = Readonly<{
+  stdout: OutputBinding;
+  stderr: OutputBinding;
+}>;
+
+const toolOutputBinding = { kind: "tool-output" } as const;
+const unknownBinding = { kind: "unknown" } as const;
+
+export const toolOutput: ProcessOutput = {
+  stdout: toolOutputBinding,
+  stderr: toolOutputBinding,
+};
+
+export const unknownOutput: ProcessOutput = {
+  stdout: unknownBinding,
+  stderr: unknownBinding,
+};
+
+export type ProgramSink = Readonly<{
+  kind: "program";
+  language: string;
+  channel: "stdin" | "argv";
+  output: ProcessOutput;
+}>;
+
+export type StreamSink = OutputBinding | ProgramSink;
 
 export type FlowSink =
   | StreamSink

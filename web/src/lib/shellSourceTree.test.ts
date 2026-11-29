@@ -1,5 +1,6 @@
+import { toolOutput } from "./contentFlow";
 import { buildFlowSourceTree } from "./contentFlow";
-import { analyzeEmbedded } from "./embeddedFlow";
+import { toolProgram, analyzeEmbedded } from "./embeddedFlow";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
 import { assert, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -42,7 +43,7 @@ describe("hasProgramStdinBlock", () => {
   ] as const)(
     "reports a program stdin block for %j as %s",
     async (source, expected) => {
-      const flow = await analyzeEmbedded("bash", source);
+      const flow = await analyzeEmbedded(toolProgram("bash"), source);
       if (!flow) throw new Error("expected a Bash flow");
       expect(hasProgramStdinBlock(flow)).toBe(expected);
     },
@@ -61,11 +62,11 @@ function findFirstEmbed(
 }
 
 function buildValidatedTree(document: ParsedShellDocument) {
-  return buildFlowSourceTree(shellFlowDocument(document));
+  return buildFlowSourceTree(shellFlowDocument(document, toolOutput));
 }
 
 async function buildLoadedShellSourceTree(source: string) {
-  const flow = await analyzeEmbedded("bash", source);
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
   assert(flow, source);
   return buildFlowSourceTree(flow);
 }
@@ -118,7 +119,7 @@ describe("local shell source failures", () => {
     "isolates %s and keeps the Markdown sibling",
     async (_label, affected, language) => {
       const source = affected + sibling;
-      const flow = await analyzeEmbedded("bash", source);
+      const flow = await analyzeEmbedded(toolProgram("bash"), source);
       expect(flow, source).not.toBeNull();
       if (!flow) throw new Error("expected a Bash flow");
       const tree = buildFlowSourceTree(flow);
@@ -226,7 +227,7 @@ it.each([
   ["| cat", "python"],
 ])("renders an interpreter heredoc with %s as %s", async (header, language) => {
   const source = `python3 - <<PY ${header}\nprint(7)\nPY`;
-  const flow = await analyzeEmbedded("bash", source);
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
   assert(flow);
   const tree = buildFlowSourceTree(flow);
   expect(findFirstEmbed(tree.segments)).toMatchObject({
@@ -255,7 +256,7 @@ it.each([
     const control = `${wrapper}${join}cat${tail}`;
     const command = `${wrapper}${join}cat <<DOC${tail}\nouter\nDOC`;
     for (const source of [control, command]) {
-      const flow = await analyzeEmbedded("bash", source);
+      const flow = await analyzeEmbedded(toolProgram("bash"), source);
       assert(flow);
       expect(hasProgramStdinBlock(flow)).toBe(keepsWrapper);
       const tree = buildFlowSourceTree(flow);
@@ -284,7 +285,7 @@ it.each([
   "suppresses both an earlier wrapper and an interpreter heredoc after %j with %j",
   async (join, tail) => {
     const command = `bash -c "python3 - <<INNER\nprint(1)\nINNER"${join}python3 - <<PY${tail}\nprint(2)\nPY`;
-    const flow = await analyzeEmbedded("bash", command);
+    const flow = await analyzeEmbedded(toolProgram("bash"), command);
     assert(flow);
     const tree = buildFlowSourceTree(flow);
     expect(
@@ -1355,10 +1356,10 @@ describe("sourceTree projection parser", () => {
       ["cat", "&>>/tmp/output.py", "python"],
       ["cat", "&>/tmp/output.py 2>/tmp/error", "python"],
       ["cat", "2>/tmp/error &>/tmp/output.py", "python"],
-      ["cat", ">/tmp/output.txt >/tmp/output.py", "python"],
+      ["cat", ">/tmp/output.txt >/tmp/output.py", "text"],
       ["cat", ">/tmp/output.py 1>&2", "text"],
       ["cat", ">$OUTPUT.py", "text"],
-      ["cat", ">$OUTPUT >/tmp/output.py", "python"],
+      ["cat", ">$OUTPUT >/tmp/output.py", "text"],
       ["cat", '2>/tmp/output.py 1>&"02"', "python"],
       ["cat", "2>/tmp/output.py 1>&'0'2", "python"],
       ["cat", '2>/tmp/output.py >&"02"', "python"],
@@ -1372,12 +1373,12 @@ describe("sourceTree projection parser", () => {
       ["/usr/bin/cat", ">/tmp/output.py", "python"],
       ["cat", ">&/tmp/output.py", "python"],
       ["cat", "2>/tmp/output.py 1>&2", "python"],
-      ["cat", "&>/tmp/output.py 1>&2", "python"],
+      ["cat", "&>/tmp/output.py 1>&2", "text"],
       ["cat", "1>&2 2>/tmp/output.py", "text"],
       ["cat", "2>/tmp/output.py >&2", "python"],
       ["cat", "3>/tmp/output.py 1>&3", "python"],
-      ["cat", ">/tmp/output.py 2>&1 1>&2", "python"],
-      ["cat", ">&/tmp/output.py 1>/tmp/final.md", "markdown"],
+      ["cat", ">/tmp/output.py 2>&1 1>&2", "text"],
+      ["cat", ">&/tmp/output.py 1>/tmp/final.md", "text"],
       ["cat", "1>&/tmp/output.py", "python"],
       ["cat", "3>/tmp/output.py 3</tmp/input 1>&3", "text"],
       ["cat", "3>/tmp/output.py 4<&3 1>&4", "python"],
@@ -1951,12 +1952,47 @@ describe("heredoc routing", () => {
     );
   });
 
+  it("renders a wrapper heredoc as text when tee writes to Markdown and Rust", async () => {
+    const tree = await buildLoadedShellSourceTree(
+      `bash -lc 'tee a.md <<EOF${body}' >b.rs`,
+    );
+    const wrapper = findFirstEmbed(tree.segments);
+    assert(wrapper);
+    const heredoc = findFirstEmbed(wrapper.content.segments);
+    expect(heredoc?.content.language).toBe("text");
+  });
+
+  it("routes a wrapper child's stdout to the wrapper's redirected stderr", async () => {
+    const tree = await buildLoadedShellSourceTree(
+      `bash -lc 'cat 1>&2 <<EOF${body}' >out.rs 2>err.md`,
+    );
+    const wrapper = findFirstEmbed(tree.segments);
+    assert(wrapper);
+    const heredoc = findFirstEmbed(wrapper.content.segments);
+    expect(heredoc?.content.language).toBe("markdown");
+  });
+
+  it("keeps tee's file sink and marks inherited stdout unknown after exec", async () => {
+    const flow = await analyzeEmbedded(
+      toolProgram("bash"),
+      "exec >b.rs; tee a.md <<'EOF'" + body,
+    );
+    expect(flow?.sources).toMatchObject([
+      {
+        sinks: [
+          { kind: "file", path: "a.md", mode: "overwrite" },
+          { kind: "unknown" },
+        ],
+      },
+    ]);
+  });
+
   it("keeps Markdown when tee has an additional numeric file sink", async () => {
     const parsed = await loadParsedShellDocument(
       "tee out.md 2147483648>/dev/null <<'EOF'" + body,
     );
     if (!parsed.ok) throw new Error(parsed.reason);
-    const { sources } = analyzeShellDocument(parsed.document);
+    const { sources } = analyzeShellDocument(parsed.document, toolOutput);
     expect(sources).toMatchObject([
       {
         sinks: [

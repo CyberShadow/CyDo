@@ -24,7 +24,7 @@ import {
   type ShellInvocation,
 } from "./shellCommandModel";
 import { redirectEffect, shellArgumentWords } from "./shellFdTable";
-import { isFileWriteFlow } from "./contentFlow";
+import { isFileWriteFlow, toolOutput } from "./contentFlow";
 import { analyzeShellDocument } from "./shellSourceTree";
 
 // GNU Bash 5.3 Reference Manual, §§5.1–5.2 (Bourne Shell Variables and
@@ -1766,7 +1766,7 @@ function classifyHeredocWrite(
   heredocs: readonly ParsedShellHeredocRedirect[],
   originalCommand: string,
 ): ShellSemanticResult {
-  const sources = analyzeShellDocument(document).sources.filter(
+  const sources = analyzeShellDocument(document, toolOutput).sources.filter(
     ({ origin }) => origin.construct === "heredoc-body",
   );
   if (sources.some(({ sinks }) => !isFileWriteFlow(sinks)))

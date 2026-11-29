@@ -5,7 +5,7 @@ import { beforeAll, expect, it, vi } from "vitest";
 import * as treeSitter from "web-tree-sitter";
 import { renderHighlightedSource, tokenize } from "../highlight";
 import { buildFlowSourceTree } from "../lib/contentFlow";
-import { analyzeEmbedded } from "../lib/embeddedFlow";
+import { toolProgram, analyzeEmbedded } from "../lib/embeddedFlow";
 import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
 import type { SourceNode } from "../lib/sourceTree";
@@ -251,7 +251,7 @@ it("renders decoded Markdown escapes and shows their raw Python spelling", (cont
       'a b "q"',
     );
     const document = (await analyzeEmbedded(
-      "bash",
+      toolProgram("bash"),
       pythonNoteHeredoc(script),
     ))!;
     const richPieces = buildSourceRenderPieces(

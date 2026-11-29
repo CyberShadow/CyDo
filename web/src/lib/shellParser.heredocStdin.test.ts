@@ -1,3 +1,4 @@
+import { toolOutput } from "./contentFlow";
 import { beforeAll, expect, it } from "vitest";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { loadParsedShellDocument } from "./shellParser";
@@ -29,7 +30,7 @@ it.each([
     },
   ]);
 
-  const tree = buildFlowSourceTree(shellFlowDocument(document));
+  const tree = buildFlowSourceTree(shellFlowDocument(document, toolOutput));
 
   const body = tree.segments.find(
     (segment) =>

@@ -2,6 +2,11 @@ import { AsyncLruCache } from "./asyncLruCache";
 import { analyzeCodeModeCell } from "./codeModeFlow";
 import {
   resolveFlowLanguage,
+  toolOutput,
+  unknownOutput,
+  type OutputBinding,
+  type ProcessOutput,
+  type ProgramSink,
   type FlowDocument,
   type FlowSource,
 } from "./contentFlow";
@@ -14,13 +19,16 @@ import { withTreeSitterTree } from "./treeSitterTree";
 export type EmbeddedLanguage = "bash" | "codex-code-mode" | "python";
 
 type EmbeddedAnalyzer = {
-  peek(text: string): FlowDocument | null | undefined;
-  load(text: string): Promise<FlowDocument | null>;
+  peek(text: string, output: ProcessOutput): FlowDocument | null | undefined;
+  load(text: string, output: ProcessOutput): Promise<FlowDocument | null>;
 };
 
-function parsedShellFlow(parsed: ParseResult): FlowDocument | null {
+function parsedShellFlow(
+  parsed: ParseResult,
+  output: ProcessOutput,
+): FlowDocument | null {
   if (!parsed.ok) return null;
-  return shellFlowDocument(parsed.document);
+  return shellFlowDocument(parsed.document, output);
 }
 
 export function* pendingProgramSources(
@@ -41,12 +49,35 @@ export function* pendingProgramSources(
   }
 }
 
-type PendingChild = { source: FlowSource; language: EmbeddedLanguage };
+type PendingChild = { source: FlowSource; program: ProgramSink };
+
+export function toolProgram(language: EmbeddedLanguage): ProgramSink {
+  return { kind: "program", language, channel: "argv", output: toolOutput };
+}
+
+function bindingKey(binding: OutputBinding): string {
+  return binding.kind === "file"
+    ? JSON.stringify([binding.kind, binding.path, binding.mode])
+    : binding.kind;
+}
+
+function bashKey(text: string, { stdout, stderr }: ProcessOutput): string {
+  return JSON.stringify([text, bindingKey(stdout), bindingKey(stderr)]);
+}
 
 function* pendingChildren(document: FlowDocument): Generator<PendingChild> {
   for (const { source, language } of pendingProgramSources(document)) {
     if (Object.hasOwn(registry, language)) {
-      yield { source, language: language as EmbeddedLanguage };
+      const programs = source.sinks.filter((sink) => sink.kind === "program");
+      const first = programs[0]!;
+      const output = { ...first.output };
+      for (const { output: binding } of programs.slice(1)) {
+        if (bindingKey(output.stdout) !== bindingKey(binding.stdout))
+          output.stdout = unknownOutput.stdout;
+        if (bindingKey(output.stderr) !== bindingKey(binding.stderr))
+          output.stderr = unknownOutput.stderr;
+      }
+      yield { source, program: { ...first, output } };
     }
   }
 }
@@ -79,8 +110,8 @@ async function attachChildren(
 ): Promise<FlowDocument> {
   const children = new Map<FlowSource, FlowDocument>();
   await Promise.all(
-    Array.from(sources, async ({ source, language }) => {
-      const child = await analyzeEmbedded(language, source.value.text);
+    Array.from(sources, async ({ source, program }) => {
+      const child = await analyzeEmbedded(program, source.value.text);
       if (child !== null) children.set(source, child);
     }),
   );
@@ -89,9 +120,12 @@ async function attachChildren(
 
 const bashCache = new AsyncLruCache<FlowDocument | null>(8);
 
-async function loadBash(text: string): Promise<FlowDocument | null> {
+async function loadBash(
+  text: string,
+  output: ProcessOutput,
+): Promise<FlowDocument | null> {
   const flow = await loadParsedShellDocument(text).then(
-    parsedShellFlow,
+    (parsed) => parsedShellFlow(parsed, output),
     () => null,
   );
   if (flow === null) return null;
@@ -137,11 +171,13 @@ async function loadPython(text: string): Promise<FlowDocument | null> {
 
 const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
   bash: {
-    peek(text) {
-      return bashCache.peek(text);
+    peek(text, output) {
+      return bashCache.peek(bashKey(text, output));
     },
-    load(text) {
-      return bashCache.load(text, () => loadBash(text));
+    load(text, output) {
+      return bashCache.load(bashKey(text, output), () =>
+        loadBash(text, output),
+      );
     },
   },
   "codex-code-mode": {
@@ -163,15 +199,21 @@ const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
 };
 
 export function analyzeEmbedded(
-  language: EmbeddedLanguage,
+  program: ProgramSink,
   text: string,
 ): Promise<FlowDocument | null> {
-  return registry[language].load(text);
+  return registry[program.language as EmbeddedLanguage].load(
+    text,
+    program.output,
+  );
 }
 
 export function getCachedEmbeddedAnalysis(
-  language: EmbeddedLanguage,
+  program: ProgramSink,
   text: string,
 ): FlowDocument | null | undefined {
-  return registry[language].peek(text);
+  return registry[program.language as EmbeddedLanguage].peek(
+    text,
+    program.output,
+  );
 }

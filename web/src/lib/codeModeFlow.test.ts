@@ -1,3 +1,4 @@
+import { unknownOutput } from "./contentFlow";
 import { beforeAll, expect, it, vi } from "vitest";
 import { Node } from "web-tree-sitter";
 import * as literalDecoder from "./javascriptLiteral";
@@ -5,7 +6,7 @@ import { analyzeCodeModeCell } from "./codeModeFlow";
 import { withTreeSitterTree } from "./treeSitterTree";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { buildFlowSourceTree } from "./contentFlow";
-import { analyzeEmbedded } from "./embeddedFlow";
+import { toolProgram, analyzeEmbedded } from "./embeddedFlow";
 import * as shellParser from "./shellParser";
 import type { SourceNode } from "./sourceTree";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
@@ -29,10 +30,11 @@ const patchSink = {
   kind: "program",
   language: "apply-patch",
   channel: "argv",
+  output: unknownOutput,
 };
 
 async function analyze(cell: string) {
-  const flow = await analyzeEmbedded("codex-code-mode", cell);
+  const flow = await analyzeEmbedded(toolProgram("codex-code-mode"), cell);
   expect(flow).toMatchObject({ language: "javascript", text: cell });
   const tree = buildFlowSourceTree(flow!);
   const pieces = buildSourceRenderPieces(tree);
@@ -98,6 +100,7 @@ function expectSource(
       kind: "program",
       language: "bash",
       channel: "argv",
+      output: unknownOutput,
     })),
   );
 }
@@ -356,7 +359,12 @@ it("keeps a const shared by Bash and apply_patch as JavaScript", async () => {
     {
       value: { text: patch },
       sinks: [
-        { kind: "program", language: "bash", channel: "argv" },
+        {
+          kind: "program",
+          language: "bash",
+          channel: "argv",
+          output: unknownOutput,
+        },
         patchSink,
       ],
       layout: "inline",

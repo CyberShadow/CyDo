@@ -2,7 +2,7 @@
 import { render } from "preact";
 import { beforeAll, expect, it } from "vitest";
 import { tokenize } from "../highlight";
-import { analyzeEmbedded } from "../lib/embeddedFlow";
+import { toolProgram, analyzeEmbedded } from "../lib/embeddedFlow";
 import { buildFlowSourceTree } from "../lib/contentFlow";
 import type { SourceNode } from "../lib/sourceTree";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
@@ -74,7 +74,7 @@ async function expectContextHighlight(
 it("preserves whole-command Bash colors after a quoted shell wrapper payload", (context) =>
   run(context, async (row) => {
     const command = 'zsh -lc "printf x" && echo done';
-    const flow = await analyzeEmbedded("bash", command);
+    const flow = await analyzeEmbedded(toolProgram("bash"), command);
     if (!flow) throw new Error(command);
     const tree = buildFlowSourceTree(flow);
     await expectContextHighlight(row, tree, command.indexOf(payload));

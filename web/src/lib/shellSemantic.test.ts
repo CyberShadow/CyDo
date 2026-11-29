@@ -15,11 +15,12 @@ import type {
   RowsSegment,
 } from "./shellOutput";
 import { analyzeShellDocument } from "./shellSourceTree";
-import { analyzeEmbedded } from "./embeddedFlow";
+import { toolProgram, analyzeEmbedded } from "./embeddedFlow";
 import {
   buildFlowSourceTree,
   isFileWriteFlow,
   resolveFlowLanguage,
+  toolOutput,
 } from "./contentFlow";
 import type { ShellSemantic } from "./shellSemantic";
 
@@ -105,7 +106,7 @@ beforeAll(() => {
 });
 
 async function buildLoadedShellSourceTree(source: string) {
-  const flow = await analyzeEmbedded("bash", source);
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
   assert(flow, source);
   return buildFlowSourceTree(flow);
 }
@@ -1685,7 +1686,7 @@ describe("heredoc writes", () => {
     const parsed = await loadParsedShellDocument(command);
     assert(parsed.ok);
     expect(
-      buildFlowSourceTree(analyzeShellDocument(parsed.document)),
+      buildFlowSourceTree(analyzeShellDocument(parsed.document, toolOutput)),
     ).toMatchObject({
       text: command,
       segments: [
@@ -2022,12 +2023,15 @@ describe("plain-context heredoc flow", () => {
         : `${header}\n# Title\n- a\nEOF`;
       const parsed = await loadParsedShellDocument(command);
       assert(parsed.ok);
-      const source = analyzeShellDocument(parsed.document).sources.find(
-        ({ origin }) => origin.construct === "heredoc-body",
-      );
+      const source = analyzeShellDocument(
+        parsed.document,
+        toolOutput,
+      ).sources.find(({ origin }) => origin.construct === "heredoc-body");
       assert(source);
 
-      const tree = buildFlowSourceTree(analyzeShellDocument(parsed.document));
+      const tree = buildFlowSourceTree(
+        analyzeShellDocument(parsed.document, toolOutput),
+      );
       const embed = tree.segments.find(
         (segment) =>
           segment.kind === "embed" &&
@@ -2788,7 +2792,9 @@ describe("source tree parsing and invariants", () => {
     );
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    const tree = buildFlowSourceTree(analyzeShellDocument(parsed.document));
+    const tree = buildFlowSourceTree(
+      analyzeShellDocument(parsed.document, toolOutput),
+    );
     expect(tree.segments).toEqual([
       { kind: "text", span: { start: 0, end: tree.text.length } },
     ]);
@@ -4826,7 +4832,7 @@ it("classifies a recovered tee dash as a file write", async () => {
   const parsed = await loadParsedShellDocument(command);
   if (!parsed.ok) throw new Error(JSON.stringify(parsed));
   expect(
-    analyzeShellDocument(parsed.document).sources[0]?.sinks,
+    analyzeShellDocument(parsed.document, toolOutput).sources[0]?.sinks,
   ).toContainEqual({
     kind: "file",
     path: "-",
@@ -4845,4 +4851,49 @@ it("rejects a Bash wrapper with an overflowing descriptor operand", async () => 
     ok: false,
     code: "unsupported_command",
   });
+});
+
+describe("heredoc writer output context", () => {
+  it.each([
+    "cat >a.md >b.py <<'EOF'\nx\nEOF",
+    "tee a.md <<'EOF'\nx\nEOF\nexec >b.rs",
+  ])("does not credit an ambiguous output binding in %j", async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+      code: "unsupported_command",
+    });
+  });
+
+  it("rejects tee whose inherited stdout is unknown after exec", async () => {
+    await expect(
+      parseShellSemantic("exec >b.rs; tee a.md <<'EOF'\nx\nEOF"),
+    ).resolves.toMatchObject({ ok: false, code: "unsupported_command" });
+  });
+
+  it.each(["/dev/stdout", "/dev/stderr"])(
+    "does not credit a cat redirect to %s as a file writer",
+    async (device) => {
+      const cat = `cat >${device} <<B\ny\nB`;
+      for (const command of [
+        cat,
+        `cat >a <<A\nx\nA\n${cat}\nls -l a && sed -n '1,2p' a`,
+      ]) {
+        await expect(parseShellSemantic(command)).resolves.toMatchObject({
+          ok: false,
+          code: "unsupported_command",
+        });
+      }
+    },
+  );
+
+  it.each(["/dev/stdout", "/dev/stderr"])(
+    "omits trailing readback when tee echoes via %s",
+    async (device) => {
+      const command = `cat >a <<A\nx\nA\ntee b >${device} <<B\ny\nB\nls -l a && sed -n '1,2p' a`;
+      await expect(parseShellSemantic(command)).resolves.toEqual({
+        ok: true,
+        value: { kind: "write", command, output: undefined },
+      });
+    },
+  );
 });

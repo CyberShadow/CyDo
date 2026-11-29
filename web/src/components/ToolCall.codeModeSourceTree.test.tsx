@@ -291,10 +291,11 @@ it("shows a single highlighted JavaScript pre for a malformed cell", (context) =
   run(context, async ({ root, poll }) => {
     const cell = 'await tools.exec_command({cmd: "echo hi"';
     // Wait for the real analysis to settle before checking the steady-state view.
-    const { analyzeEmbedded } = await import("../lib/embeddedFlow");
+    const { analyzeEmbedded, toolProgram } =
+      await import("../lib/embeddedFlow");
     await act(async () => {
       render(toolInput(cell), root);
-      await analyzeEmbedded("codex-code-mode", cell);
+      await analyzeEmbedded(toolProgram("codex-code-mode"), cell);
     });
     await poll(coloredPre(root, pre));
     expectWholeCell(root, cell);
@@ -309,7 +310,7 @@ it.for(["loads", "fails"] as const)(
       const [
         { configureTreeSitterAssets },
         { ToolCall },
-        { analyzeEmbedded },
+        { analyzeEmbedded, toolProgram },
         { ThemeContext: FreshTheme },
       ] = await Promise.all([
         import("../lib/treeSitterRuntime"),
@@ -333,7 +334,10 @@ it.for(["loads", "fails"] as const)(
       expect(root.querySelector(tree)).toBeNull();
       expectWholeCell(root, templateCell);
 
-      const pending = analyzeEmbedded("codex-code-mode", templateCell);
+      const pending = analyzeEmbedded(
+        toolProgram("codex-code-mode"),
+        templateCell,
+      );
       if (outcome === "loads") {
         await act(async () => {
           gate.resolve(

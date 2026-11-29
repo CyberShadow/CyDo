@@ -1,3 +1,4 @@
+import { unknownOutput } from "./contentFlow";
 import type { Node } from "web-tree-sitter";
 import type {
   FlowDocument,
@@ -394,6 +395,7 @@ export function analyzeCodeModeCell(root: Node, source: string): FlowDocument {
         kind: "program",
         language: tool === "exec_command" ? "bash" : "apply-patch",
         channel: "argv",
+        output: unknownOutput,
       } as const;
       const id = initializer.node.id;
       let group = groups.get(id);

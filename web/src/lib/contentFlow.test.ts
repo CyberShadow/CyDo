@@ -1,3 +1,4 @@
+import { toolOutput } from "./contentFlow";
 import { describe, expect, it } from "vitest";
 import {
   buildFlowSourceTree,
@@ -34,7 +35,14 @@ describe("resolveFlowLanguage", () => {
     },
     {
       name: "a program",
-      sinks: [{ kind: "program", language: "python", channel: "stdin" }],
+      sinks: [
+        {
+          kind: "program",
+          language: "python",
+          channel: "stdin",
+          output: toolOutput,
+        },
+      ],
       language: "python",
     },
     { name: "discard", sinks: [{ kind: "discard" }], language: "text" },
@@ -70,7 +78,12 @@ describe("resolveFlowLanguage", () => {
       name: "a program and a file with the same language",
       sinks: [
         file("main.py"),
-        { kind: "program", language: "python", channel: "argv" },
+        {
+          kind: "program",
+          language: "python",
+          channel: "argv",
+          output: toolOutput,
+        },
       ],
       language: "python",
     },
@@ -133,7 +146,7 @@ function literal(start: number, text: string, language: string): FlowSource {
         ],
       },
     },
-    sinks: [{ kind: "program", language, channel: "argv" }],
+    sinks: [{ kind: "program", language, channel: "argv", output: toolOutput }],
     child: null,
   };
 }

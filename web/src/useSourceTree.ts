@@ -3,6 +3,7 @@ import { buildFlowSourceTree, type FlowDocument } from "./lib/contentFlow";
 import {
   analyzeEmbedded,
   getCachedEmbeddedAnalysis,
+  toolProgram,
   type EmbeddedLanguage,
 } from "./lib/embeddedFlow";
 import type { SourceNode } from "./lib/sourceTree";
@@ -29,7 +30,7 @@ function cachedSourceTree(
   text: string | null,
 ): SourceTreeAnalysis | null {
   if (text === null) return null;
-  const cached = getCachedEmbeddedAnalysis(language, text);
+  const cached = getCachedEmbeddedAnalysis(toolProgram(language), text);
   return sourceTreeAnalysis(cached ?? null);
 }
 
@@ -48,7 +49,7 @@ export function useSourceTree(
       setState({ language, text, analysis: null });
       return;
     }
-    const cached = getCachedEmbeddedAnalysis(language, text);
+    const cached = getCachedEmbeddedAnalysis(toolProgram(language), text);
     if (cached !== undefined) {
       setState({
         language,
@@ -59,7 +60,7 @@ export function useSourceTree(
     }
 
     let active = true;
-    void analyzeEmbedded(language, text).then(
+    void analyzeEmbedded(toolProgram(language), text).then(
       (flow) => {
         if (active) {
           setState({

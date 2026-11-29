@@ -1,3 +1,4 @@
+import { toolOutput } from "./contentFlow";
 import {
   ownsWholeCommand,
   shellInvocations,
@@ -174,6 +175,7 @@ const pythonStdin = {
   kind: "program",
   language: "python",
   channel: "stdin",
+  output: toolOutput,
 } as const;
 const unknown = { kind: "unknown" } as const;
 
@@ -191,7 +193,7 @@ it("routes the literal heredoc body through an env-prefixed interpreter", async 
 
 it("keeps a heredoc off fd 0 out of the interpreter's stdin", async () => {
   const document = await loadDocument("python3 2<<'PY'\nprint(1)\nPY");
-  expect(analyzeShellDocument(document).sources).toMatchObject([
+  expect(analyzeShellDocument(document, toolOutput).sources).toMatchObject([
     { value: { text: "print(1)" }, sinks: [unknown] },
   ]);
 });
@@ -257,7 +259,9 @@ it.each([
   "classifies the heredoc stdin consumer for %s",
   async (header, sink) => {
     const document = await loadDocument(header + "\nprint(1)\nPY");
-    expect(analyzeShellDocument(document).sources[0]?.sinks).toEqual([sink]);
+    expect(
+      analyzeShellDocument(document, toolOutput).sources[0]?.sinks,
+    ).toEqual([sink]);
   },
 );
 
@@ -265,9 +269,37 @@ const note = { kind: "file", path: "note.md", mode: "overwrite" } as const;
 const output = { kind: "tool-output" } as const;
 
 it.each([
-  ["python3 -u >out.json", [pythonStdin]],
-  ["bash -", [{ kind: "program", language: "bash", channel: "stdin" }]],
-  ["node", [{ kind: "program", language: "javascript", channel: "stdin" }]],
+  [
+    "python3 -u >out.json",
+    [
+      {
+        ...pythonStdin,
+        output: { ...toolOutput, stdout: { ...note, path: "out.json" } },
+      },
+    ],
+  ],
+  [
+    "bash -",
+    [
+      {
+        kind: "program",
+        language: "bash",
+        channel: "stdin",
+        output: toolOutput,
+      },
+    ],
+  ],
+  [
+    "node",
+    [
+      {
+        kind: "program",
+        language: "javascript",
+        channel: "stdin",
+        output: toolOutput,
+      },
+    ],
+  ],
   ["node -u", [unknown]],
   ["python3 - -u", [unknown]],
   ["cat -", [output]],
@@ -292,7 +324,9 @@ it.each([
   "routes bytes arriving on stdin for %s",
   async (source, sinks) => {
     const document = await loadDocument(source + " <<EOF\nbody\nEOF");
-    expect(analyzeShellDocument(document).sources[0]?.sinks).toEqual(sinks);
+    expect(
+      analyzeShellDocument(document, toolOutput).sources[0]?.sinks,
+    ).toEqual(sinks);
   },
 );
 
@@ -328,19 +362,34 @@ it.each([
   ["env X=1 2147483648<input python3 <<EOF", { kind: "unknown" }],
   [
     "python3 <<EOF <&0",
-    { kind: "program", language: "python", channel: "stdin" },
+    {
+      kind: "program",
+      language: "python",
+      channel: "stdin",
+      output: toolOutput,
+    },
   ],
   [
     "python3 2<<EOF <&2",
-    { kind: "program", language: "python", channel: "stdin" },
+    {
+      kind: "program",
+      language: "python",
+      channel: "stdin",
+      output: { ...toolOutput, stderr: unknown },
+    },
   ],
   [
     "python3 <<EOF 3<&0 <&3",
-    { kind: "program", language: "python", channel: "stdin" },
+    {
+      kind: "program",
+      language: "python",
+      channel: "stdin",
+      output: toolOutput,
+    },
   ],
 ])("routes the published heredoc for %s", async (header, sink) => {
   const document = await loadDocument(header + "\nprint(7)\nEOF");
-  const flow = analyzeShellDocument(document);
+  const flow = analyzeShellDocument(document, toolOutput);
   expect(flow.sources[0]?.sinks).toEqual([sink]);
   expect(hasProgramStdinBlock(flow)).toBe(sink.kind === "program");
 });

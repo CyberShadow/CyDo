@@ -1,4 +1,4 @@
-import type { StreamSink } from "./contentFlow";
+import { toolOutput, type StreamSink } from "./contentFlow";
 import type { SourceProjection, SourceSpan } from "./sourceTree";
 import {
   foldParsedShellUnit,
@@ -9,7 +9,7 @@ import {
   type ParsedShellOperator,
   type ParsedShellUnit,
 } from "./shellParser";
-import { fileSink, shellArgumentWords, shellFdTable } from "./shellFdTable";
+import { shellDescriptors, fileSink, shellArgumentWords } from "./shellFdTable";
 
 type ParsedShellEnvironmentAssignment = Readonly<{
   argumentIndex: number;
@@ -366,11 +366,12 @@ function usesInterpreterStdin(
 export function stdinConsumerSinks(
   document: ParsedShellDocument,
   commandId: ParsedShellCommandId,
+  descriptors = shellDescriptors(document, toolOutput)(commandId),
 ): readonly StreamSink[] {
   const owner = document.commands[commandId]!;
   if (owner.name.kind !== "literal") return [unknownSink];
-  const fds = shellFdTable(document, commandId);
-  const stdin = fds.get(0)!;
+  const { table, output } = descriptors;
+  const stdin = table.get(0)!;
   const source =
     stdin.kind === "source" ? document.redirects[stdin.redirectId]! : null;
   const heredoc = source?.kind === "heredoc" ? source : null;
@@ -386,6 +387,7 @@ export function stdinConsumerSinks(
             kind: "program",
             language: resolved.interpreter.language,
             channel: "stdin",
+            output,
           },
         ]
       : [unknownSink];
@@ -396,11 +398,7 @@ export function stdinConsumerSinks(
     (executable !== "cat" && executable !== "tee")
   )
     return [unknownSink];
-  const output = fds.get(1)!;
-  const stdout =
-    output.kind === "source" || output.kind === "inherited-stdin"
-      ? unknownSink
-      : output;
+  const { stdout } = output;
   const args = shellArgumentWords(
     [...owner.arguments, ...(heredoc?.header.arguments ?? [])],
     redirects,
