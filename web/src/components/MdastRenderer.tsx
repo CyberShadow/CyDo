@@ -13,7 +13,6 @@ import {
   rootProvenance,
   type BlockRange,
 } from "../lib/rawHtml";
-import viewFileIcon from "../icons/view-file.svg?raw";
 import {
   h,
   Fragment,
@@ -29,6 +28,8 @@ import { CopyButton } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
 import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
 import { PathDisplay } from "./PathDisplay";
+import { ExpandToggle } from "./file-preview/ExpandToggle";
+import { OpenInFileViewerButton } from "./file-preview/OpenInFileViewerButton";
 import { LiveFilePreview, fileTabUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
@@ -1165,39 +1166,10 @@ function LocalFileControls({
   toggle: () => void;
 }) {
   const access = useLocalFileAccess()!;
-  const action = expanded ? "Collapse" : "Expand";
   return (
     <span class="local-file-link-controls" data-markdown="">
-      <button
-        type="button"
-        class="msg-action-btn"
-        aria-expanded={expanded}
-        aria-label={`${action} ${path}`}
-        title={action}
-        onClick={toggle}
-      >
-        <span class="action-icon" aria-hidden="true">
-          <svg viewBox="0 0 12 12" fill="currentColor">
-            <path
-              d={expanded ? "M2 3.5L6 8.5L10 3.5Z" : "M3.5 2L8.5 6L3.5 10Z"}
-            />
-          </svg>
-        </span>
-      </button>
-      <button
-        type="button"
-        class="msg-action-btn"
-        aria-label={`Open ${path} in the file viewer`}
-        title="Open in file viewer"
-        onClick={() => {
-          access.openInFileViewer(path);
-        }}
-      >
-        <span
-          class="action-icon"
-          dangerouslySetInnerHTML={{ __html: viewFileIcon }}
-        />
-      </button>
+      <ExpandToggle label={path} expanded={expanded} toggle={toggle} />
+      <OpenInFileViewerButton path={path} access={access} />
     </span>
   );
 }

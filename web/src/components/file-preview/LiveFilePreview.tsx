@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import type { DirectoryListing as DirectoryListingData } from "../../generated/protocol";
 import {
   isContentDocumentPath,
   isPatchPath,
   isSvgPath,
 } from "../../lib/fileFormats";
-import { useLiveFileAccess } from "../LocalFileContext";
+import { type LocalFileAccess, useLiveFileAccess } from "../LocalFileContext";
 import { DiffResult } from "../diff/DiffResult";
 import { ResultImages } from "../ResultImages";
+import { DirectoryListing } from "./DirectoryListing";
 import { FileContentPreview } from "./FileContentPreview";
 
 type LiveFileState =
   | { kind: "loading" }
   | { kind: "image"; dataUrl: string }
+  | { kind: "directory"; listing: DirectoryListingData }
   | { kind: "text"; text: string }
   | { kind: "unavailable"; reason: string };
 
@@ -48,7 +51,14 @@ function useLiveFile(tid: number, path: string) {
       if (!response.ok) {
         return { kind: "unavailable", reason: await response.text() };
       }
-      if (response.headers.get("Content-Type")?.startsWith("image/")) {
+      const mediaType = response.headers.get("Content-Type");
+      if (mediaType === "application/json") {
+        return {
+          kind: "directory",
+          listing: (await response.json()) as DirectoryListingData,
+        };
+      }
+      if (mediaType?.startsWith("image/")) {
         const blob = await response.blob();
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -99,23 +109,31 @@ export function LiveFilePreview({
 }) {
   const access = useLiveFileAccess(path);
   return access ? (
-    <LiveFileContent tid={access.tid} path={path} linkImage={linkImage} />
+    <LiveFileContent access={access} path={path} linkImage={linkImage} />
   ) : null;
 }
 
 function LiveFileContent({
-  tid,
+  access,
   path,
   linkImage,
 }: {
-  tid: number;
+  access: LocalFileAccess;
   path: string;
   linkImage: boolean;
 }) {
+  const { tid } = access;
   const { placeholder, state } = useLiveFile(tid, path);
 
   return (
-    <div ref={placeholder} style={{ minHeight: "4rem" }}>
+    <div
+      ref={placeholder}
+      style={
+        state.kind === "loading" || state.kind === "unavailable"
+          ? { minHeight: "4rem" }
+          : undefined
+      }
+    >
       {state.kind === "loading" && <div class="source-loading">Loading…</div>}
       {state.kind === "unavailable" && (
         <div class="source-loading">Unavailable: {state.reason}</div>
@@ -133,6 +151,9 @@ function LiveFileContent({
         ) : (
           <ResultImages srcs={[state.dataUrl]} />
         ))}
+      {state.kind === "directory" && (
+        <DirectoryListing path={path} listing={state.listing} access={access} />
+      )}
       {state.kind === "text" &&
         (isPatchPath(path) ? (
           <DiffResult content={state.text} />

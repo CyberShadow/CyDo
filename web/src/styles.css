@@ -1889,7 +1889,8 @@ button.task-bar-title {
 }
 
 /* Markdown */
-.markdown {
+.markdown,
+.directory-listing {
   display: flow-root;
   font-family: var(--font-sans);
   line-height: 1.6;
@@ -2005,7 +2006,8 @@ button.task-bar-title {
   text-decoration: underline;
 }
 
-.markdown .local-file-link-label {
+.markdown .local-file-link-label,
+.directory-listing .local-file-link-label {
   color: var(--filepath);
 }
 
@@ -2068,6 +2070,132 @@ button.task-bar-title {
 .local-file-expansion-body .tool-result-images,
 .local-file-expansion-body .tool-result-image {
   margin-bottom: 0;
+}
+
+/* Previews span both tracks so the entry column can size to its labels. */
+.directory-listing {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  width: fit-content;
+  max-width: 100%;
+  background: var(--bg-secondary);
+}
+
+:where([data-theme="light"]) .directory-listing {
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.local-file-expansion:has(
+  > .local-file-expansion-body > div > .directory-listing
+) {
+  width: fit-content;
+  max-width: 100%;
+  background: var(--bg-secondary);
+}
+
+.local-file-expansion:has(
+    > .local-file-expansion-body > div > .directory-listing
+  )
+  > .local-file-expansion-caption {
+  contain: inline-size;
+  contain-intrinsic-inline-size: 8rem;
+}
+
+:where([data-theme="light"])
+  .local-file-expansion:has(
+    > .local-file-expansion-body > div > .directory-listing
+  ) {
+  background: var(--bg);
+}
+
+.local-file-expansion-body > div > .directory-listing {
+  border: 0;
+  background: none;
+}
+
+.directory-listing > div:has(> .tool-path-wrap) {
+  display: contents;
+}
+
+.directory-listing > div > .tool-path-wrap {
+  display: grid;
+  grid-column: 1;
+  grid-template-columns: minmax(0, 1fr) 38px;
+  min-height: 26px;
+  padding: 2px 6px;
+}
+
+.directory-listing > div > .tool-path-wrap:hover,
+.directory-listing > div > .tool-path-wrap:focus-within {
+  background: var(--bg-tertiary);
+}
+
+.directory-listing .local-file-link-label > code {
+  padding: 0;
+  background: none;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
+
+.directory-listing > div > .tool-path-wrap > .local-file-link-controls {
+  grid-column: 2;
+  margin: 0;
+}
+
+@media (hover: hover) {
+  .directory-listing
+    > div
+    > .tool-path-wrap:not(:hover, :focus-within)
+    > .local-file-link-controls
+    > .msg-action-btn[aria-expanded="false"],
+  .directory-listing
+    > div
+    > .tool-path-wrap:not(:hover, :focus-within)
+    > .local-file-link-controls
+    > .msg-action-btn:not([aria-expanded]) {
+    opacity: 0.65;
+  }
+}
+
+.directory-listing > div > .local-file-expansion-body {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 0 0 4px 12px;
+}
+
+.directory-listing
+  > div
+  > .local-file-expansion-body:has(> div > .directory-listing) {
+  margin-left: 12px;
+  padding: 0 0 0 5px;
+  border-left: 1px solid var(--border);
+}
+
+.directory-listing .local-file-expansion {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  background: var(--bg-secondary);
+}
+
+.directory-listing .code-pre-wrap > .btn-copy:focus-visible {
+  opacity: 1;
+}
+
+.directory-entry-name {
+  font-weight: 600;
+}
+
+.directory-listing .local-file-link-label.directory-entry-hidden,
+.directory-entry-target {
+  color: var(--text-dim);
+}
+
+.directory-listing > div:last-child:not(:has(> .tool-path-wrap)) {
+  grid-column: 1;
+  padding: 4px 6px;
+  color: var(--text-dim);
 }
 
 .live-file-frame {

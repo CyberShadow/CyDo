@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DirectoryListing } from "../generated/protocol";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import {
   extractFragment,
@@ -15,11 +16,12 @@ const context = {
   tid: 7,
   baseDir: "/w",
   ancestorPaths: [],
-  openInFileViewer() {},
+  openInFileViewer: vi.fn<(path: string) => void>(),
 };
 const fetchMock = vi.fn<typeof fetch>();
 
 beforeEach(() => {
+  context.openInFileViewer.mockClear();
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   vi.stubGlobal(
@@ -82,6 +84,133 @@ function click(button: HTMLButtonElement) {
     button.click();
   });
 }
+
+describe("Markdown directory links", () => {
+  const listing: DirectoryListing = {
+    entries: [
+      { name: "zebra", kind: "directory" },
+      { name: "alias", kind: "directory", symlink_target: "zebra" },
+      { name: ".hidden.txt", kind: "file" },
+      { name: "broken", kind: "broken_symlink", symlink_target: "missing" },
+      { name: "pipe", kind: "other" },
+      { name: "lossy�.txt", kind: "file", name_lossy: true },
+    ],
+    total: 9,
+  };
+
+  function directoryResponse(body: DirectoryListing) {
+    return new Response(JSON.stringify(body), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  function button(root: ParentNode, label: string) {
+    return root.querySelector<HTMLButtonElement>(
+      `button[aria-label="${label}"]`,
+    );
+  }
+
+  async function expandDirectory() {
+    fetchMock.mockResolvedValueOnce(directoryResponse(listing));
+    const root = await mount("[d](/x/d/)");
+    await click(controls(root)[0]!);
+    await actPoll({
+      description: "the directory listing",
+      steps: 100,
+      ready: () => root.querySelector(".directory-listing") !== null,
+    });
+    return { root, directory: root.querySelector(".directory-listing")! };
+  }
+
+  it("renders entries in server order with directory, symlink, hidden and truncation cues", async () => {
+    const { directory } = await expandDirectory();
+    expect(directory.textContent.replace(/\s+/g, " ")).toMatch(
+      /zebra\/.*alias\/\s*→\s*zebra.*\.hidden\.txt.*broken\s*→\s*missing.*pipe.*lossy�\.txt.*… and 3 more/,
+    );
+    const hidden = directory.querySelectorAll(".directory-entry-hidden");
+    expect(hidden).toHaveLength(1);
+    expect(hidden[0]!.textContent).toContain(".hidden.txt");
+  });
+
+  it("normalizes the trailing slash and fetches only the directory while its rows are collapsed", async () => {
+    const { directory } = await expandDirectory();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/live-file?tid=7&path=%2Fx%2Fd",
+    ]);
+    expect(
+      controls(directory).map((toggle) => toggle.getAttribute("aria-expanded")),
+    ).toEqual(["false", "false", "false"]);
+  });
+
+  it("fetches a subdirectory on expansion and renders its listing inside the parent", async () => {
+    const { directory } = await expandDirectory();
+    fetchMock.mockResolvedValueOnce(
+      directoryResponse({
+        entries: [{ name: "nested.txt", kind: "file" }],
+        total: 1,
+      }),
+    );
+
+    await click(button(directory, "Expand /x/d/zebra")!);
+    await actPoll({
+      description: "the nested directory listing",
+      steps: 100,
+      ready: () =>
+        directory
+          .querySelector(".directory-listing")
+          ?.textContent.includes("nested.txt") === true,
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/live-file?tid=7&path=%2Fx%2Fd",
+      "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra",
+    ]);
+  });
+
+  it("fetches and renders a captioned file preview on expansion", async () => {
+    const { directory } = await expandDirectory();
+    fetchMock.mockResolvedValueOnce(
+      new Response("Contents of the hidden file", {
+        headers: { "Content-Type": "text/plain" },
+      }),
+    );
+
+    await click(button(directory, "Expand /x/d/.hidden.txt")!);
+    await actPoll({
+      description: "the nested file preview",
+      steps: 100,
+      ready: () =>
+        directory.textContent.includes("Contents of the hidden file"),
+    });
+    const preview = directory.querySelector("figure");
+    expect(preview?.querySelector("figcaption")?.textContent).toContain(
+      ".hidden.txt",
+    );
+    expect(preview?.textContent).toContain("Contents of the hidden file");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/live-file?tid=7&path=%2Fx%2Fd",
+      "/api/live-file?tid=7&path=%2Fx%2Fd%2F.hidden.txt",
+    ]);
+  });
+
+  it("offers actions for expandable entries and opens a file row in the viewer", async () => {
+    const { root, directory } = await expandDirectory();
+    const fileViewerLabel = "Open /x/d/.hidden.txt in the file viewer";
+    expect(
+      Array.from(directory.querySelectorAll("button"), (control) =>
+        control.getAttribute("aria-label"),
+      ).sort(),
+    ).toEqual([
+      "Expand /x/d/.hidden.txt",
+      "Expand /x/d/alias",
+      "Expand /x/d/zebra",
+      fileViewerLabel,
+    ]);
+    expect(button(root, "Open /x/d in the file viewer")).not.toBeNull();
+    await click(button(directory, fileViewerLabel)!);
+    expect(context.openInFileViewer.mock.calls).toEqual([["/x/d/.hidden.txt"]]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("Markdown local file layout", () => {
   beforeEach(() => {
