@@ -8,6 +8,7 @@ import type {
 } from "./protocol";
 import {
   beginTaskHistoryReplay,
+  excludeReloadDraft,
   mergeReloadDrafts,
   reconcileInputDraft,
   resetTaskForReload,
@@ -318,6 +319,17 @@ export function reduceTaskEventIn(
   let updated = reduceMessageIn(batch, task, msg, seq, ts);
   if (hasHistoryBoundary(msg) && seq !== undefined)
     updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
+  if (msg.type === "user_message/consumed" && msg.consumed_as === "cancelled") {
+    const drafts = excludeReloadDraft(
+      updated.preReloadDrafts,
+      msg.uuid,
+      msg.correlation_id,
+    );
+    if (drafts !== updated.preReloadDrafts) {
+      updated = batch.object(updated);
+      updated.preReloadDrafts = drafts;
+    }
+  }
   if (isReplaying(updated)) {
     updated = batch.object(updated);
     updated.historyReceived = (updated.historyReceived ?? 0) + 1;

@@ -20,6 +20,18 @@ test(
     const kept = 'Please reply with "KEPT_AS_STEERING"';
     const edited = "EDITED_STEERING";
 
+    const cancellationPositions: unknown[] = [];
+    page.on("websocket", (socket) => {
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame.event?.type === "user_message/consumed" &&
+          frame.event.consumed_as === "cancelled"
+        )
+          cancellationPositions.push(frame.seq);
+      });
+    });
+
     await enterSession(page);
     // Keep the turn busy so the next message queues behind it.
     await sendMessage(page, "run command sleep 15");
@@ -64,6 +76,7 @@ test(
     await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
       steer,
     );
+    expect(cancellationPositions).toEqual([expect.any(Number)]);
 
     await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
       timeout: responseTimeout(agentType),

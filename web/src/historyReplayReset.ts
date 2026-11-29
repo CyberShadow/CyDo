@@ -22,6 +22,22 @@ function isOutboxOwnedUserInput(message: DisplayMessage): boolean {
   return message.type === "user" && message.ackState === 4 && !!message.nonce;
 }
 
+/** Exclude an explicitly removed user message by its snapshot identity. */
+export function excludeReloadDraft(
+  drafts: PreReloadDraft[] | undefined,
+  excludedNativeUuid: string | null | undefined,
+  excludedNonce?: string,
+): PreReloadDraft[] | undefined {
+  if (!drafts || (!excludedNativeUuid && !excludedNonce)) return drafts;
+  const remaining = drafts.filter(
+    (draft) =>
+      !draft.identities.some(
+        (id) => id === excludedNativeUuid || id === excludedNonce,
+      ),
+  );
+  return remaining.length > 0 ? remaining : undefined;
+}
+
 export function mergeReloadDrafts(
   carried: PreReloadDraft[] | undefined,
   fresh: PreReloadDraft[] | undefined,

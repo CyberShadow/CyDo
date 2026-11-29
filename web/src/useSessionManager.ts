@@ -1703,12 +1703,13 @@ export function useTaskManager(
       let recoveredDraft: string | undefined;
       if (
         msg.type === "user_message/consumed" &&
-        msg.consumed_as === "cancelled" &&
-        msg.correlation_id
+        msg.consumed_as === "cancelled"
       ) {
-        recoveredDraft = unsendRequestsRef.current.get(msg.correlation_id);
-        if (recoveredDraft !== undefined)
-          unsendRequestsRef.current.delete(msg.correlation_id);
+        if (msg.correlation_id) {
+          recoveredDraft = unsendRequestsRef.current.get(msg.correlation_id);
+          if (recoveredDraft !== undefined)
+            unsendRequestsRef.current.delete(msg.correlation_id);
+        }
       }
       if (recoveredDraft !== undefined)
         commitTask(uuid, { ...updated, inputDraft: recoveredDraft });

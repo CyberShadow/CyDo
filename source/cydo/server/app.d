@@ -3268,6 +3268,7 @@ class App
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
 			import std.datetime : Clock;
+			import ae.utils.time.types : AbsTime;
 
 			auto current = tid in tasks;
 			// A reload can reuse the UUID before the withdrawal settles.
@@ -3279,9 +3280,8 @@ class App
 				current.withdrawNativeSubmission(uuid, generation);
 			auto translated = toJson(UserMessageConsumedEvent(uuid: uuid,
 				consumed_as: "cancelled", correlation_id: uuid));
-			current.history.appendLive(Data(toJson(TaskEventEnvelope(tid,
-				Clock.currStdTime, JSONFragment(translated))).representation), null);
-			broadcastAppendedTaskEvent(tid, translated);
+			historyPipeline.appendAndBroadcastTaskEvent(tid,
+				TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
 		}, (Exception e) {
 			// Errors from a previous lineage cannot settle the current attempt.
 			if (auto current = tid in tasks)
@@ -4659,21 +4659,10 @@ class App
 	private void appendClaudeMirrorEvent(int tid, string translated)
 	{
 		import std.datetime : Clock;
+		import ae.utils.time.types : AbsTime;
 
-		tasks[tid].history.appendLive(Data(toJson(TaskEventEnvelope(tid,
-			Clock.currStdTime, JSONFragment(translated))).representation), null);
-		broadcastAppendedTaskEvent(tid, translated);
-	}
-
-	private void broadcastAppendedTaskEvent(int tid, string translated)
-	{
-		import std.datetime : Clock;
-
-		if (translated.length == 0)
-			return;
-		clientHub.sendToSubscribed(tid, Data(
-			toJson(TaskEventEnvelope(tid, Clock.currStdTime,
-				JSONFragment(translated))).representation));
+		historyPipeline.appendAndBroadcastTaskEvent(tid,
+			TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
 	}
 
 	private void touchAndPersistLastActive(int tid)
@@ -7016,7 +7005,8 @@ version (unittest) private final class GatedSubmissionFixture
 		{
 			auto payload = cast(string) data.toGC().as!string;
 			auto event = jsonParse!TestPublicationProbe(payload).event.json;
-			if (event.length > 0 && jsonParse!TestPublicationProbe(event).type == "cydo/task_diagnostic")
+			auto type = event.length > 0 ? jsonParse!TestPublicationProbe(event).type : null;
+			if (type == "cydo/task_diagnostic" || type == "user_message/merged")
 			{
 				app.clientHub.sendToSubscribed(broadcastTid, data);
 				return;
@@ -8484,7 +8474,8 @@ unittest
 		foreach (payload; fixture.socket.sent)
 		{
 			auto event = jsonParse!TestPublicationProbe(payload).event.json;
-			if (event.length > 0 && jsonParse!TestPublicationProbe(event).type == "cydo/task_diagnostic")
+			auto type = event.length > 0 ? jsonParse!TestPublicationProbe(event).type : null;
+			if (type == "cydo/task_diagnostic" || type == "user_message/merged")
 				diagnostics ~= jsonParse!TaskEventSeqEnvelope(payload);
 		}
 		assert(diagnostics.length == 1);
@@ -17336,11 +17327,14 @@ unittest
 	assert(td.nativeSubmissionCount == 0);
 	assert(td.history.length == firstAppend + 1);
 	assert(fixture.socket.sent.length == firstBroadcast + 1);
+	auto live = jsonParse!TaskEventSeqEnvelope(fixture.socket.sent[firstBroadcast]);
+	auto stored = parseRawTaskEnvelope(cast(string) td.history[firstAppend].toGC());
+	assert(live.seq == firstAppend && live.ts == stored.ts && live.event.json == stored.event);
 	foreach (payload; [fixture.socket.sent[firstBroadcast],
 		cast(string) td.history.opIndex(firstAppend).unsafeContents])
 	{
-		auto envelope = jsonParse!TaskEventEnvelope(payload);
-		auto merged = jsonParse!UserMessageMergedEvent(envelope.event.json);
+		auto envelope = parseRawTaskEnvelope(payload);
+		auto merged = jsonParse!UserMessageMergedEvent(envelope.event);
 		assert(envelope.tid == tid && merged.type == "user_message/merged");
 		assert(merged.uuid == canonical && merged.merged_uuids == [member]);
 	}
@@ -17406,8 +17400,8 @@ unittest
 		cast(string) td.history.opIndex(firstAppend).unsafeContents,
 		cast(string) td.history.opIndex(firstAppend + 1).unsafeContents]])
 	{
-		auto published = jsonParse!TaskEventEnvelope(payloads[0]);
-		auto merged = jsonParse!UserMessageMergedEvent(published.event.json);
+		auto published = parseRawTaskEnvelope(payloads[0]);
+		auto merged = jsonParse!UserMessageMergedEvent(published.event);
 		assert(published.tid == tid && merged.type == "user_message/merged");
 		assert(merged.uuid == first && merged.merged_uuids == [member]);
 
@@ -17499,8 +17493,8 @@ unittest
 			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
 			assert(td.nativeSubmissionCount == 0, scenario.name);
 			assert(fixture.socket.sent.length == start + 1, scenario.name);
-			auto envelope = jsonParse!TaskEventEnvelope(fixture.socket.sent[start]);
-			auto merged = jsonParse!UserMessageMergedEvent(envelope.event.json);
+			auto envelope = parseRawTaskEnvelope(fixture.socket.sent[start]);
+			auto merged = jsonParse!UserMessageMergedEvent(envelope.event);
 			assert(merged.type == "user_message/merged" && merged.uuid == scenario.canonical
 				&& merged.merged_uuids == members, scenario.name);
 		}
