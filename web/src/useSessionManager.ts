@@ -50,6 +50,7 @@ import { outbox } from "./outbox";
 import {
   canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
+  submissionIdentities,
 } from "./userText";
 import {
   beginTaskHistoryReplay,
@@ -1537,30 +1538,34 @@ export function useTaskManager(
         { type: "text" as const, text: extractTextContent(msg) },
       ];
 
-      // If a local ackState=4 placeholder with this nonce exists, upgrade it
-      // to ackState=3 (backend acked). Otherwise insert a fresh ackState=3 bubble.
-      let messages = prev.messages;
-      if (nonce) {
-        const idx = messages.findIndex(
-          (m) => m.type === "user" && m.nonce === nonce,
+      const messages = prev.messages;
+      const index = messages.findIndex((message) => {
+        if (message.type !== "user") return false;
+        const identities = submissionIdentities(message);
+        return (
+          (nativeUuid !== undefined && identities.includes(nativeUuid)) ||
+          (nonce !== undefined && identities.includes(nonce))
         );
-        if (idx >= 0) {
-          messages = messages.map((m, i) =>
-            i === idx
-              ? {
-                  ...m,
-                  ackState: 3 as const,
-                  pending: true,
-                  nativeSubmissionUuid: nativeUuid,
-                  isProvisional: true,
-                }
-              : m,
-          );
-          const updated = { ...prev, messages };
-          commitTask(uuid, updated);
-          executeDraftEffectsRef.current(effects);
-          return;
+      });
+      if (index >= 0) {
+        const message = messages[index]!;
+        if (
+          nonce !== undefined &&
+          message.nonce === nonce &&
+          message.ackState === 4
+        ) {
+          const updated = messages.slice();
+          updated[index] = {
+            ...message,
+            ackState: 3,
+            pending: true,
+            nativeSubmissionUuid: nativeUuid,
+            isProvisional: true,
+          };
+          commitTask(uuid, { ...prev, messages: updated });
         }
+        executeDraftEffectsRef.current(effects);
+        return;
       }
 
       const msgIdCounter = prev.msgIdCounter + 1;
@@ -3194,7 +3199,7 @@ export function useTaskManager(
 
   const unsendMessage = useCallback((tid: number, nonce: string) => {
     const message = findByTid(tid)?.messages.find(
-      (m) => m.type === "user" && m.nonce === nonce,
+      (m) => m.type === "user" && submissionIdentities(m).includes(nonce),
     );
     if (!message) return;
     unsendRequestsRef.current.set(

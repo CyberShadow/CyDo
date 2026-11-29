@@ -678,23 +678,19 @@ describe("submission acknowledgement routing", () => {
     testState.animationFrames.clear();
   });
 
-  it("records a harness message's native UUID on its provisional bubble", async () => {
+  it("reconciles a harness receipt by native UUID alone", async () => {
     const { connection } = await seedOrdinaryTask(42);
     const nativeUuid = "a32a27af-7cc1-429d-888d-637c6cfcf9dd";
+    const event = {
+      type: "item/started",
+      item_id: "harness-user",
+      item_type: "user_message",
+      content: [{ type: "text", text: "harness prompt" }],
+    } satisfies AgnosticEvent;
+    const receipt = () =>
+      connection.onUnconfirmedUserMessage?.(42, event, undefined, nativeUuid);
 
-    await act(() => {
-      connection.onUnconfirmedUserMessage?.(
-        42,
-        {
-          type: "item/started",
-          item_id: "harness-user",
-          item_type: "user_message",
-          content: [{ type: "text", text: "harness prompt" }],
-        },
-        undefined,
-        nativeUuid,
-      );
-    });
+    await act(receipt);
 
     const messages = manager!.getByTid(42)?.messages;
     expect(messages).toMatchObject([
@@ -702,6 +698,22 @@ describe("submission acknowledgement routing", () => {
     ]);
     expect(messages?.[0]?.uuid).toBeUndefined();
     expect(messages?.[0]?.nonce).toBeUndefined();
+
+    await act(() => {
+      connection.onTaskMessage?.(42, {
+        ...event,
+        uuid: nativeUuid,
+        is_replay: true,
+      });
+    });
+    const echoed = manager!.getByTid(42)!.messages.map((message) => ({
+      id: message.id,
+      uuid: message.uuid,
+      pending: message.pending,
+    }));
+    expect(echoed).toMatchObject([{ uuid: nativeUuid }]);
+    await act(receipt);
+    expect(manager!.getByTid(42)!.messages).toMatchObject(echoed);
     expect(testState.outbox.acceptSend).not.toHaveBeenCalled();
   });
 
@@ -1207,6 +1219,141 @@ describe("submission acknowledgement routing", () => {
     ]);
     expect(updated.messages[1]!.id).not.toBe(updated.messages[0]!.id);
     deepFreeze(manager!.tasks);
+  });
+
+  it.each(["receipt first", "echo first", "assistant before receipt"] as const)(
+    "shows one confirmed bubble for an idle Claude plan_mode send (%s)",
+    async (order) => {
+      const tid = 42;
+      await renderManager();
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onControlMessage?.(
+          tasksList([
+            {
+              ...activeSnapshot(tid),
+              driver: "claude",
+              isProcessing: false,
+              task_type: "plan_mode",
+            },
+          ]),
+        );
+      });
+      const task = manager!.getByTid(tid)!;
+      const text = "Review the plan";
+      const content = [{ type: "text" as const, text }];
+      const userEvent = {
+        type: "item/started" as const,
+        item_id: "cc-user-msg",
+        item_type: "user_message",
+        content,
+      };
+
+      await act(() => {
+        manager!.send(task.uuid, text);
+      });
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        content,
+        expect.any(String),
+      );
+      const nonce = connection.sendMessage.mock.calls[0]![2] as string;
+      const receipt = () =>
+        connection.onUnconfirmedUserMessage?.(
+          tid,
+          { ...userEvent, pending: true },
+          nonce,
+          nonce,
+        );
+      const echo = () =>
+        connection.onTaskMessage?.(tid, {
+          ...userEvent,
+          is_replay: true,
+          uuid: nonce,
+          browser_nonce: nonce,
+          correlation_id: nonce,
+        });
+
+      const reply = () =>
+        connection.onTaskMessage?.(tid, {
+          type: "item/started",
+          item_id: "claude-reply",
+          item_type: "text",
+        });
+      const userMessages = () =>
+        manager!
+          .getByTid(tid)!
+          .messages.filter((message) => message.type === "user");
+
+      if (order === "receipt first") {
+        await act(receipt);
+        await act(echo);
+        await act(reply);
+      } else {
+        await act(echo);
+        if (order === "assistant before receipt") await act(reply);
+        const { id, pending, ackState, echoPending } = userMessages()[0]!;
+        expect(pending === true).toBe(order === "echo first");
+        await act(receipt);
+        expect(userMessages()).toMatchObject([
+          { id, pending, ackState, echoPending },
+        ]);
+        if (order === "echo first") await act(reply);
+      }
+
+      expect(
+        userMessages().map((message) => ({
+          content: message.content,
+          pending: message.pending === true,
+        })),
+      ).toEqual([{ content, pending: false }]);
+    },
+  );
+
+  it("keeps identical text from distinct sends in separate bubbles", async () => {
+    const tid = 42;
+    const { connection, task } = await seedOrdinaryTask(tid);
+    const text = "Review the plan";
+    const content = [{ type: "text" as const, text }];
+    const event = {
+      type: "item/started" as const,
+      item_type: "user_message",
+      content,
+    };
+
+    await act(() => {
+      manager!.send(task.uuid, text);
+    });
+    const nonce = connection.sendMessage.mock.calls[0]![2] as string;
+    await act(() => {
+      connection.onTaskMessage?.(tid, {
+        ...event,
+        item_id: "first-user",
+        uuid: nonce,
+        browser_nonce: nonce,
+        is_replay: true,
+      });
+    });
+
+    const peerNonce = "peer-nonce";
+    await act(() => {
+      connection.onUnconfirmedUserMessage?.(
+        tid,
+        { ...event, item_id: "second-user", pending: true },
+        peerNonce,
+        peerNonce,
+      );
+      connection.onUnconfirmedUserMessage?.(
+        tid,
+        { ...event, item_id: "first-user", pending: true },
+        nonce,
+        nonce,
+      );
+    });
+    expect(manager!.getByTid(tid)!.messages).toMatchObject([
+      { type: "user", content, uuid: nonce },
+      { type: "user", content, nonce: peerNonce, pending: true },
+    ]);
   });
 
   it("does not route a submission acknowledgement after attachment changes", async () => {

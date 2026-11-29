@@ -19,6 +19,7 @@ import type {
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { AgnosticEvent, TurnEndReason } from "../protocol";
 import { outbox, type OutboxEntry } from "../outbox";
+import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { AssistantMessage } from "./AssistantMessage";
 import { UserImage, UserMessage } from "./UserMessage";
@@ -1044,16 +1045,19 @@ export function MessageList({
   }, []);
 
   // Compose outbox entries at render time: show synthetic ack-4 placeholders
-  // for entries not yet reflected in liveStates (no matching nonce in messages).
+  // for sends whose identity is absent from the timeline.
   const composedMessages = useMemo(() => {
     const pending = outbox.byTid(taskTid);
     if (pending.length === 0) return messages;
-    const existingNonces = new Set(
-      messages.filter((m) => m.nonce).map((m) => m.nonce!),
+    const existingIdentities = new Set(
+      messages.flatMap((message) =>
+        message.type === "user" ? submissionIdentities(message) : [],
+      ),
     );
     const extras = pending
       .filter(
-        (e) => e.recoveredDraft === undefined && !existingNonces.has(e.nonce),
+        (e) =>
+          e.recoveredDraft === undefined && !existingIdentities.has(e.nonce),
       )
       .map(makeOutboxPlaceholder);
     return extras.length === 0 ? messages : [...messages, ...extras];

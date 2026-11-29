@@ -16,6 +16,7 @@ import {
   type UndoPending,
 } from "../types";
 import { reduceMessage } from "../sessionReducer";
+import { outbox } from "../outbox";
 import type { AgnosticEvent } from "../protocol";
 
 afterEach(() => {
@@ -343,6 +344,65 @@ describe("MessageList top-edge badges", () => {
     ).not.toBeNull();
     expect(wrappers.item(1).querySelector(".message-actions")).toBeNull();
   });
+});
+
+it("shows one user bubble when a Claude echo precedes the outbox receipt", () => {
+  const root = roots.create();
+  const tid = 7;
+  const nonce = "send-nonce";
+  const content = [{ type: "text" as const, text: "Review the plan" }];
+  const pending: TaskState = {
+    ...makeTaskState(tid),
+    driver: "claude",
+    messages: [
+      {
+        id: "optimistic",
+        type: "user",
+        content,
+        nonce,
+        ackState: 4,
+        pending: true,
+        isProvisional: true,
+      },
+    ],
+  };
+  const show = (state: TaskState) => {
+    roots.render(
+      <MessageListWithTaskLinks
+        taskTid={tid}
+        messages={state.messages}
+        replacementEvents={state.replacementEvents}
+        blocks={state.blocks}
+        isProcessing={false}
+        bandStatus=""
+      />,
+      root,
+    );
+  };
+
+  outbox.add({ tid, nonce, content, createdAt: 1 });
+  try {
+    show(pending);
+    expect(root.querySelectorAll(".user-message")).toHaveLength(1);
+
+    const echoed = reduceMessage(pending, {
+      type: "item/started",
+      item_id: "cc-user-msg",
+      item_type: "user_message",
+      content,
+      is_replay: true,
+      uuid: nonce,
+      browser_nonce: nonce,
+    });
+    expect(echoed.messages[0]?.nonce).toBeUndefined();
+    show(echoed);
+
+    expect(outbox.byTid(tid)).toHaveLength(1);
+    expect(root.querySelectorAll(".user-message")).toHaveLength(1);
+    expect(root.querySelector("#msg-outbox-send-nonce")).toBeNull();
+  } finally {
+    outbox.remove(nonce);
+  }
 });
 
 describe("MessageList sub-task end footer", () => {

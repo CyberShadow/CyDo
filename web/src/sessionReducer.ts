@@ -1362,7 +1362,7 @@ export function rejectOrdinarySubmissionIn(
     if (
       message.type !== "user" ||
       !message.isProvisional ||
-      message.nonce !== nonce
+      !submissionIdentities(message).includes(nonce)
     )
       continue;
     t = b.object(t);
@@ -1380,9 +1380,9 @@ export function reduceAgentAckIn(
   const idx = s.messages.findIndex(
     (m) =>
       m.type === "user" &&
-      m.nonce === nonce &&
       m.ackState !== undefined &&
-      m.ackState > 1,
+      m.ackState > 1 &&
+      submissionIdentities(m).includes(nonce),
   );
   if (idx < 0) return s;
   const t = b.object(s);
