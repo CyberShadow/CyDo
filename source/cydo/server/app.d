@@ -78,14 +78,15 @@ import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
 	RawSourceReady, TransportAdapter, WebSocketCallbacks;
-import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile;
+import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile,
+	readGitCommitSubjects;
 import cydo.workflow.usage.service : ClaudeUsageService;
 
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
-import cydo.protocol : RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -514,7 +515,7 @@ class App
 			),
 			auth,
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &lookupContentFile),
-			GitRoutes(&lookupGitCommit, &lookupGitCommitFile),
+			GitRoutes(&lookupGitCommit, &lookupGitCommitFile, &lookupGitCommitSubjects),
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			tryGetTask: &tryGetArchiveTask,
@@ -1431,6 +1432,13 @@ class App
 	private void lookupGitCommitFile(int tid, GitCommitFileQuery query, SandboxReadReady ready)
 	{
 		readInSandbox(tid, () => readGitCommitFile(&taskSessionRunner.runInTaskSandbox, tid, query)
+			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
+			ready);
+	}
+
+	private void lookupGitCommitSubjects(int tid, GitCommitSubjectsRequest request, SandboxReadReady ready)
+	{
+		readInSandbox(tid, () => readGitCommitSubjects(&taskSessionRunner.runInTaskSandbox, tid, request)
 			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
 			ready);
 	}
@@ -15063,4 +15071,93 @@ unittest // The sandbox verdict override accepts literal verdicts only.
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
 		false, false, AgentDriver.claude, null);
 	assert(error.canFind("unsandboxed commands"), error);
+}
+
+unittest // Subject batches cross the real CLI and report sandbox availability failures.
+{
+	import core.sys.posix.sys.stat : chmod;
+	import std.conv : octal;
+	import std.path : dirName, isAbsolute;
+	import cydo.protocol : GitCommitReference, GitCommitSubject, GitCommitSubjects, GitReferenceStatus;
+	import cydo.workflow.git_view : GitViewTestRepo;
+
+	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
+	assert(isAbsolute(cli) && exists(cli),
+		"CYDO_TEST_CYDO_BIN must name an existing absolute path. "
+		~ "Run nix develop -ic dub build and set CYDO_TEST_CYDO_BIN=$PWD/build/cydo.");
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	fixture.put("file", "content\n");
+	auto hash = fixture.commit("Subject through the CLI");
+	auto empty = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "", "");
+
+	enum tid = 44;
+	auto app = new App();
+	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
+	auto task = &app.tasks[tid];
+	task.launch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
+			assert(id == tid);
+			snapshot.tid = id;
+			return true;
+		},
+	));
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int id) {
+			assert(id == tid && !task.archived, "Archived Git reads must be refused before launch");
+			return task;
+		},
+		agentForTask: delegate Agent(int id) {
+			assert(0, "Git reads must reuse the existing launch");
+		},
+	));
+
+	void useGitPath(string path)
+	{
+		// Replace the runner's executable with the freshly built test binary.
+		task.launch.sandboxPrefix = ["/bin/sh", "-c",
+			`export PATH="$2"; cli="$1"; shift 3; exec "$cli" "$@"`, "cydo", cli, path];
+	}
+
+	SandboxReadResult lookup()
+	{
+		Nullable!SandboxReadResult result;
+		app.lookupGitCommitSubjects(tid, GitCommitSubjectsRequest([
+			GitCommitReference(hash[0 .. 12], [fixture.repo]),
+			GitCommitReference(empty, [fixture.repo]),
+		]), (SandboxReadResult value) { result = value; });
+		socketManager.loop();
+		assert(!result.isNull, "Git subject lookup did not settle");
+		return result.get;
+	}
+
+	useGitPath(dirName(fixture.gitPath));
+	auto success = lookup();
+	assert(success.status == SandboxReadStatus.ok, success.reason);
+	assert(success.mediaType == "application/json");
+	auto body = cast(string) success.bytes;
+	assert(jsonParse!GitCommitSubjects(body).results == [
+		GitCommitSubject(GitReferenceStatus.resolved, fixture.repo, hash, "Subject through the CLI"),
+		GitCommitSubject(GitReferenceStatus.resolved, fixture.repo, empty, ""),
+	]);
+
+	auto testPath = buildPath(fixture.root, "bin");
+	mkdirRecurse(testPath);
+	useGitPath(testPath);
+	auto missing = lookup();
+	assert(missing.status == SandboxReadStatus.unavailable);
+	assert(missing.reason.canFind("git is not on PATH in this task's sandbox"), missing.reason);
+
+	auto fakeGit = buildPath(testPath, "git");
+	write(fakeGit, "#!/bin/sh\nprintf '%s\\n' 'git version 2.30.2'\n");
+	assert(chmod((fakeGit ~ "\0").ptr, octal!755) == 0);
+	auto outdated = lookup();
+	assert(outdated.status == SandboxReadStatus.unavailable);
+	assert(outdated.reason.canFind("older than 2.31"), outdated.reason);
+
+	task.archived = true;
+	auto archived = lookup();
+	assert(archived.status == SandboxReadStatus.unavailable);
+	assert(archived.reason == "The task is archived");
 }

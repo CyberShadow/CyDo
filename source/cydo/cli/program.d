@@ -310,6 +310,30 @@ static:
 		}
 	}
 
+	@(`Internal command that reads Git commit subjects inside a task's sandbox.`)
+	void readGitSubjects(Parameter!(string, "Reference indices as JSON.") references,
+		Parameter!(string[], "Absolute repository paths.") repositories)
+	{
+		import core.stdc.stdlib : exit;
+		import std.stdio : stdout;
+		import ae.utils.json : jsonParse, toJson;
+		import cydo.workflow.git_view : GitSubjectsCommand, GitSubjectsCommandReference,
+			readGitSubjects, sandboxGitPath;
+
+		initializeProcessSignals();
+		try
+		{
+			// Known limit: ae jsonParse gives absent fields their default values.
+			auto command = GitSubjectsCommand(repositories, jsonParse!(GitSubjectsCommandReference[])(references));
+			stdout.write(toJson(readGitSubjects(sandboxGitPath(), command)));
+		}
+		catch (Exception e)
+		{
+			stderr.writeln(e.msg);
+			exit(1);
+		}
+	}
+
 	version (linux)
 	{
 		@(`Internal command that reads a file beneath a directory inside a task's sandbox.`)

@@ -86,6 +86,8 @@ export type GitChangeStatus = "added" | "copied" | "deleted" | "modified" | "ren
 
 export type GitFileDiffKind = "text" | "binary" | "too_large" | "no_content_change";
 
+export type GitReferenceStatus = "resolved" | "ambiguous" | "not_a_commit" | "too_large" | "not_found";
+
 export interface ServerUsageUi {
   coloring: UsageColoring;
   remaining: boolean;
@@ -178,6 +180,27 @@ export interface GitDiffHunk {
 export interface GitFileDiff {
   kind: GitFileDiffKind;
   hunks: GitDiffHunk[];
+}
+
+export interface GitCommitReference {
+  hash: string;
+  repositories: string[];
+}
+
+export interface GitCommitSubjectsRequest {
+  references: GitCommitReference[];
+}
+
+export interface GitCommitSubject {
+  status: GitReferenceStatus;
+  repository?: string;
+  hash?: string;
+  subject?: string;
+  reason?: string;
+}
+
+export interface GitCommitSubjects {
+  results: GitCommitSubject[];
 }
 
 export interface RequestHistory {
@@ -571,4 +594,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "05fb71cec2a0f589";
+export const PROTOCOL_FINGERPRINT = "250cbd5669956070";

@@ -266,11 +266,12 @@ string generateAll() pure
 		out_ ~= generateStruct!S() ~ "\n";
 
 	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
-		GitChangeStatus, GitFileDiffKind))
+		GitChangeStatus, GitFileDiffKind, GitReferenceStatus))
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing,
-		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileDiff))
+		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileDiff,
+		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects))
 		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";

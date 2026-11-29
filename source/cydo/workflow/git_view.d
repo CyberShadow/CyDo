@@ -13,7 +13,8 @@ import std.string : representation, split, strip, toLower;
 import ae.utils.json : jsonParse, toJson;
 import ae.utils.promise : Promise;
 import cydo.protocol : GitChangedFile, GitChangeStatus, GitCommitView, GitDiffHunk, GitFileDiff,
-	GitFileDiffKind, GitMessageReference, GitPerson;
+	GitFileDiffKind, GitMessageReference, GitPerson, GitCommitSubjectsRequest, GitCommitSubjects,
+	GitCommitSubject, GitReferenceStatus;
 import cydo.runtime.launch.sandbox : cydoBinaryPath, resolveExecutablePath;
 import cydo.workflow.sessions.task_runner : SandboxedCommandResult;
 import cydo.workflow.show : showMaxBytes;
@@ -22,6 +23,9 @@ private enum maxCommitObjectBytes = 1024 * 1024;
 private enum maxDiffBytes = 1024 * 1024;
 private enum maxChangedFiles = 1000;
 private enum maxMessageCandidates = 64;
+private enum maxBatchReferences = 64;
+private enum maxBatchRepositories = 16;
+enum maxGitSubjectsBodyBytes = 256 * 1024;
 private enum emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 private enum zeroOid = "0000000000000000000000000000000000000000";
 private enum maxGitDiagnostics = 64 * 1024;
@@ -1347,10 +1351,16 @@ struct GitCommitFileQuery
 
 alias GitSandboxRunner = Promise!SandboxedCommandResult delegate(int, string[]);
 
-private immutable(ubyte)[] checkedGitOutput(T)(SandboxedCommandResult result)
+private T parseGitOutput(T)(SandboxedCommandResult result)
 {
 	enforce(result.status == 0, result.stderr.strip);
-	return cast(immutable(ubyte)[]) toJson(jsonParse!T(cast(string) result.stdout));
+	// Known limit: ae jsonParse gives absent fields their default values.
+	return jsonParse!T(cast(string) result.stdout);
+}
+
+private immutable(ubyte)[] checkedGitOutput(T)(SandboxedCommandResult result)
+{
+	return cast(immutable(ubyte)[]) toJson(parseGitOutput!T(result));
 }
 
 Promise!(immutable(ubyte)[]) readGitCommit(GitSandboxRunner run, int tid, GitCommitQuery query)
@@ -1368,6 +1378,231 @@ Promise!(immutable(ubyte)[]) readGitCommitFile(GitSandboxRunner run, int tid, Gi
 	if (query.oldPath !is null)
 		args ~= query.oldPath;
 	return run(tid, args).then((SandboxedCommandResult result) => checkedGitOutput!GitFileDiff(result));
+}
+
+struct GitSubjectsCommandReference
+{
+	string hash;
+	uint[] repositories;
+}
+
+struct GitSubjectsCommand
+{
+	string[] repositories;
+	GitSubjectsCommandReference[] references;
+}
+
+GitSubjectsCommand buildSubjectsCommand(GitCommitSubjectsRequest request)
+{
+	enforce(request.references.length >= 1 && request.references.length <= maxBatchReferences,
+		"expected 1–64 git references");
+	GitSubjectsCommand command;
+	uint[string] indices;
+	foreach (reference; request.references)
+	{
+		validateGitReference(reference.hash, reference.repositories);
+		GitSubjectsCommandReference mapped;
+		mapped.hash = reference.hash;
+		foreach (repository; reference.repositories)
+		{
+			auto index = repository in indices;
+			if (index is null)
+			{
+				enforce(command.repositories.length < maxBatchRepositories,
+					"expected at most 16 distinct repositories");
+				indices[repository] = cast(uint) command.repositories.length;
+				command.repositories ~= repository;
+				index = repository in indices;
+			}
+			mapped.repositories ~= *index;
+		}
+		command.references ~= mapped;
+	}
+	return command;
+}
+
+GitCommitSubjects readGitSubjects(string gitPath, GitSubjectsCommand command, Duration timeout = gitDeadline)
+{
+	enforce(command.references.length >= 1 && command.references.length <= maxBatchReferences,
+		"expected 1–64 git references");
+	enforce(command.repositories.length <= maxBatchRepositories, "expected at most 16 repositories");
+	foreach (repo; command.repositories)
+		validateRepository(repo);
+
+	checkGitVersion(gitPath);
+	struct RepositoryTable
+	{
+		Resolution[string] resolutions;
+		GitRepositoryFailure failure;
+	}
+	RepositoryTable[string] tables;
+	GitCommitSubjects subjects;
+	subjects.results.length = command.references.length;
+	ReferenceWalk[] walks;
+	bool[] finalResults = new bool[command.references.length];
+	size_t[] pending;
+	foreach (i, ref reference; command.references)
+	{
+		string[] repositories;
+		foreach (index; reference.repositories)
+		{
+			enforce(index < command.repositories.length, "invalid git subjects repository index");
+			repositories ~= command.repositories[index];
+		}
+		validateGitReference(reference.hash, repositories);
+		walks ~= ReferenceWalk(repositories);
+		pending ~= i;
+	}
+
+	Resolution lookup(string repository, string hash)
+	{
+		import std.algorithm : any;
+		auto table = repository in tables;
+		if (table is null)
+		{
+			string[] names;
+			foreach (i, ref reference; command.references)
+				if (!finalResults[i] && reference.repositories.any!(index => command.repositories[index] == repository))
+					names ~= reference.hash;
+
+			RepositoryTable loaded;
+			try
+			{
+				auto objects = new RepositoryObjects(gitPath, repository, timeout);
+				scope (exit) objects.close();
+				loaded.resolutions = objects.resolve(names);
+				objects.finish();
+			}
+			catch (GitRepositoryFailure failure)
+				loaded.failure = failure;
+			tables[repository] = loaded;
+			table = repository in tables;
+		}
+		if (table.failure !is null)
+			throw table.failure;
+		return table.resolutions[hash];
+	}
+
+	alias Status = GitReferenceStatus;
+	while (pending.length)
+	{
+		struct Group
+		{
+			string repository;
+			string[] oids;
+			size_t[] indices;
+			string[] requestedOids;
+		}
+		Group[] groups;
+		size_t[string] groupIndices;
+		foreach (i; pending)
+		{
+			auto resolved = walks[i].resolve((repository) => lookup(repository, command.references[i].hash));
+			auto result = resolved.resolution;
+			final switch (result.kind)
+			{
+				case ResolutionKind.commit:
+					if (resolved.repository !in groupIndices)
+					{
+						groupIndices[resolved.repository] = groups.length;
+						groups ~= Group(resolved.repository);
+					}
+					auto group = &groups[groupIndices[resolved.repository]];
+					if (!group.oids.canFind(result.oid))
+						group.oids ~= result.oid;
+					group.indices ~= i;
+					group.requestedOids ~= result.oid;
+					break;
+				case ResolutionKind.missing:
+					finalResults[i] = true;
+					subjects.results[i] = GitCommitSubject(Status.not_found, reason: result.reason);
+					break;
+				case ResolutionKind.ambiguous:
+					finalResults[i] = true;
+					subjects.results[i] = GitCommitSubject(Status.ambiguous, reason: result.reason);
+					break;
+				case ResolutionKind.notACommit:
+					finalResults[i] = true;
+					subjects.results[i] = GitCommitSubject(Status.not_a_commit, reason: result.reason);
+					break;
+				case ResolutionKind.tooLarge:
+					finalResults[i] = true;
+					subjects.results[i] = GitCommitSubject(Status.too_large, reason: result.reason);
+					break;
+				case ResolutionKind.unsupportedObjectFormat:
+					assert(0, "the walk must aggregate per-repository failures");
+			}
+		}
+
+		pending = null;
+		foreach (ref group; groups)
+		{
+			auto formatted = readSubjectsByOid(gitPath, group.repository, group.oids, timeout);
+			foreach (position, i; group.indices)
+			{
+				auto oid = group.requestedOids[position];
+				auto result = formatted[oid];
+				if (result.repositoryReason.length)
+				{
+					walks[i].reject(group.repository, result.repositoryReason);
+					pending ~= i;
+				}
+				else
+				{
+					finalResults[i] = true;
+					subjects.results[i] = GitCommitSubject(Status.resolved, group.repository, oid, result.subject);
+				}
+			}
+		}
+	}
+	return subjects;
+}
+
+private struct SubjectRead
+{
+	string subject;
+	string repositoryReason;
+}
+
+private SubjectRead[string] readSubjectsByOid(string gitPath, string repository, string[] oids, Duration timeout)
+{
+	enum subjectFields = "%H%x00%s";
+	SubjectRead[string] results;
+	try
+	{
+		auto records = readCommitLog(gitPath, repository, oids, subjectFields, 1, timeout);
+		foreach (i, oid; oids)
+			results[oid] = SubjectRead(wireText(records[i]));
+	}
+	catch (GitRepositoryFailure e)
+	{
+		// A rejected multi-object formatter can still read some of the
+		// commits individually. Keep the outcome scoped to each object.
+		if (oids.length > 1)
+			foreach (oid; oids)
+			{
+				try
+					results[oid] = SubjectRead(wireText(readCommitLog(gitPath, repository, [oid], subjectFields, 1, timeout)[0]));
+				catch (GitRepositoryFailure singleFailure)
+					results[oid] = SubjectRead(repositoryReason: singleFailure.msg);
+			}
+		else
+			foreach (oid; oids)
+				results[oid] = SubjectRead(repositoryReason: e.msg);
+	}
+	return results;
+}
+
+Promise!(immutable(ubyte)[]) readGitCommitSubjects(GitSandboxRunner run, int tid, GitCommitSubjectsRequest request)
+{
+	auto command = buildSubjectsCommand(request);
+	return run(tid, [cydoBinaryPath, "read-git-subjects", "--", toJson(command.references)] ~ command.repositories)
+		.then((SandboxedCommandResult result) {
+			auto subjects = parseGitOutput!GitCommitSubjects(result);
+			enforce(subjects.results.length == request.references.length,
+				"git subject results do not match the reference count");
+			return cast(immutable(ubyte)[]) toJson(subjects);
+		});
 }
 
 unittest
@@ -3167,6 +3402,7 @@ unittest // Textconv runs while other configured helpers stay inactive.
 	import std.exception : collectException;
 	import std.file : exists, mkdir, write;
 	import std.path : buildPath;
+	import cydo.protocol : GitCommitReference;
 
 	auto fixture = GitViewTestRepo("sha1");
 	scope (exit) fixture.cleanup();
@@ -3208,5 +3444,459 @@ unittest // Textconv runs while other configured helpers stay inactive.
 	assert(exists(converted));
 	auto missing = collectException(fixture.view("0123456789abcdef0123456789abcdef01234567"));
 	assert(missing && missing.msg.canFind("unknown object"));
+	auto subjects = readGitSubjects(fixture.gitPath, buildSubjectsCommand(
+		GitCommitSubjectsRequest([GitCommitReference(hash, [fixture.repo])])));
+	assert(subjects.results == [
+		GitCommitSubject(GitReferenceStatus.resolved, fixture.repo, hash, "Signed-looking fixture"),
+	]);
 	assert(!exists(marker), "Repository-configured Git helper ran");
+}
+
+unittest // Subject batches preserve reference order and report each lookup outcome.
+{
+	import std.array : replicate;
+	import std.path : buildPath;
+	import cydo.protocol : GitCommitReference;
+
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	fixture.put("file", "content\n");
+	auto hash = fixture.commit("First subject");
+	auto empty = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "", "");
+	auto blob = fixture.object("blob", "cydo collision 6028");
+	auto collision = fixture.object("blob", "cydo collision 9752");
+	assert(blob != collision && blob[0 .. 7] == collision[0 .. 7]);
+	auto missingRepo = buildPath(fixture.root, "missing");
+	auto sha256 = GitViewTestRepo("sha256");
+	scope (exit) sha256.cleanup();
+	sha256.put("file", "content\n");
+	auto unsupported = sha256.commit("SHA-256 subject");
+	auto huge = fixture.rawCommit(fixture.git("rev-parse", "HEAD^{tree}"), "",
+		"x".replicate(maxCommitObjectBytes + 1));
+
+	auto request = GitCommitSubjectsRequest([
+		GitCommitReference(hash[0 .. 12], [missingRepo, fixture.repo]),
+		GitCommitReference("0".replicate(40), [missingRepo, fixture.repo]),
+		GitCommitReference(blob[0 .. 7], [fixture.repo]),
+		GitCommitReference(blob, [fixture.repo]),
+		GitCommitReference(unsupported, [sha256.repo]),
+		GitCommitReference(huge, [fixture.repo]),
+		GitCommitReference(empty, [fixture.repo]),
+	]);
+	auto results = readGitSubjects(fixture.gitPath, buildSubjectsCommand(request)).results;
+	alias Status = GitReferenceStatus;
+	assert(results.length == request.references.length);
+	assert(results[0] == GitCommitSubject(Status.resolved, fixture.repo, hash, "First subject"));
+	assert(results[1].status == Status.not_found);
+	assert(results[1].reason.canFind(missingRepo ~ ": "));
+	assert(results[1].reason.canFind(fixture.repo ~ ": unknown object"));
+	assert(results[2].status == Status.ambiguous && results[2].reason.canFind("ambiguous"));
+	assert(results[3].status == Status.not_a_commit && results[3].reason.canFind("is a blob"));
+	assert(results[4].status == Status.not_found);
+	assert(results[4].reason.canFind(sha256.repo ~ ": SHA-256 repositories are not supported"));
+	assert(results[5].status == Status.too_large);
+	assert(results[6] == GitCommitSubject(Status.resolved, fixture.repo, empty, ""));
+}
+
+unittest // A hash-shaped branch cannot hide a batch's two-commit ambiguity.
+{
+	import cydo.protocol : GitCommitReference;
+
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	auto prefix = shadowGitTestCommitCollision(fixture);
+	auto request = GitCommitSubjectsRequest([GitCommitReference(prefix, [fixture.repo])]);
+	auto results = readGitSubjects(fixture.gitPath, buildSubjectsCommand(request)).results;
+	assert(results.length == 1 && results[0].status == GitReferenceStatus.ambiguous);
+}
+
+unittest // The batch reuses each repository's cat-file process.
+{
+	import core.sys.posix.sys.stat : chmod;
+	import std.algorithm : sort;
+	import std.conv : octal;
+	import std.file : readText, write;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import cydo.protocol : GitCommitReference;
+
+	auto first = GitViewTestRepo("sha1");
+	scope (exit) first.cleanup();
+	auto second = GitViewTestRepo("sha1");
+	scope (exit) second.cleanup();
+	first.put("file", "one\n");
+	second.put("file", "two\n");
+	auto firstHash = first.commit("First");
+	auto secondHash = second.commit("Second");
+	auto wrapper = buildPath(first.root, "git");
+	auto count = buildPath(first.root, "git-process-count");
+	write(wrapper, "#!/bin/sh\n"
+		~ "for arg do\n"
+		~ "  if [ \"$previous\" = -C ]; then repo=$arg; fi\n"
+		~ "  case \"$arg\" in\n"
+		~ "    cat-file|log|core.disambiguate) operation=$arg ;;\n"
+		~ "    --disambiguate=*) operation=disambiguate ;;\n"
+		~ "  esac\n"
+		~ "  previous=$arg\n"
+		~ "done\n"
+		~ "if [ -n \"$operation\" ]; then printf '%s %s\\n' \"$operation\" \"$repo\" >> '" ~ count ~ "'; fi\n"
+		~ "exec '" ~ first.gitPath ~ "' \"$@\"\n");
+	assert(chmod((wrapper ~ "\0").ptr, octal!755) == 0);
+
+	GitCommitSubjectsRequest request;
+	foreach (i; 0 .. 5)
+	{
+		request.references ~= GitCommitReference(firstHash[0 .. 12 + i], [first.repo, second.repo]);
+		request.references ~= GitCommitReference(secondHash[0 .. 12 + i], [first.repo, second.repo]);
+	}
+	auto results = readGitSubjects(wrapper, buildSubjectsCommand(request)).results;
+	assert(results.length == 10);
+	foreach (i, result; results)
+		assert(result == (i % 2 == 0
+			? GitCommitSubject(GitReferenceStatus.resolved, first.repo, firstHash, "First")
+			: GitCommitSubject(GitReferenceStatus.resolved, second.repo, secondHash, "Second")));
+	auto invocations = count.readText.splitLines;
+	auto expected = ["cat-file " ~ first.repo, "cat-file " ~ second.repo,
+		"disambiguate " ~ first.repo, "disambiguate " ~ second.repo,
+		"log " ~ first.repo, "log " ~ second.repo];
+	assert(invocations.sort.release == expected.sort.release);
+}
+
+unittest // Batch limits and malformed references are rejected before a sandbox launch.
+{
+	import std.array : replicate;
+	import std.exception : assertThrown;
+	import cydo.protocol : GitCommitReference;
+
+	auto valid = GitCommitReference("abcd", ["/b", "/a"]);
+	auto request = GitCommitSubjectsRequest([valid, GitCommitReference("deadbeef", ["/a", "/c", "/b"])]);
+	auto command = buildSubjectsCommand(request);
+	assert(command.repositories == ["/b", "/a", "/c"]);
+	assert(command.references == [
+		GitSubjectsCommandReference("abcd", [0, 1]),
+		GitSubjectsCommandReference("deadbeef", [1, 2, 0]),
+	]);
+	assertThrown(buildSubjectsCommand(GitCommitSubjectsRequest()));
+	assertThrown(buildSubjectsCommand(GitCommitSubjectsRequest([valid].replicate(65))));
+	assertThrown(buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference("abcd", ["/repo"].replicate(9)),
+	])));
+	GitCommitReference[] distinct;
+	foreach (i; 0 .. 17)
+		distinct ~= GitCommitReference("abcd", ["/repo" ~ i.to!string]);
+	assertThrown(buildSubjectsCommand(GitCommitSubjectsRequest(distinct)));
+	foreach (bad; [GitCommitReference("abcd", ["relative"]), GitCommitReference("abcg", ["/repo"]),
+		GitCommitReference("a".replicate(41), ["/repo"]), GitCommitReference("a".replicate(63), ["/repo"])])
+		assertThrown(buildSubjectsCommand(GitCommitSubjectsRequest([bad])));
+	assertThrown(readGitCommitSubjects(
+		delegate Promise!SandboxedCommandResult(int tid, string[] args) {
+			assert(0, "NUL repository reached the runner");
+		},
+		17, GitCommitSubjectsRequest([GitCommitReference("abcd", ["/with\0nul"])])));
+}
+
+unittest // The sandbox receives indexed references and must return one result per reference.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : GitCommitReference;
+
+	auto response = new Promise!SandboxedCommandResult;
+	auto read = readGitCommitSubjects((int tid, string[] args) {
+		assert(tid == 17);
+		assert(args.length == 6 && args[0 .. 3] == [cydoBinaryPath, "read-git-subjects", "--"]);
+		assert(args[4 .. $] == ["/second repo", "/first"]);
+		assert(jsonParse!(GitSubjectsCommandReference[])(args[3]) == [
+			GitSubjectsCommandReference("abcd", [0, 1]),
+			GitSubjectsCommandReference("1234", [1]),
+		]);
+		return response;
+	}, 17, GitCommitSubjectsRequest([
+		GitCommitReference("abcd", ["/second repo", "/first"]),
+		GitCommitReference("1234", ["/first"]),
+	]));
+	string reason;
+	read.then((immutable(ubyte)[] result) { assert(0, "Accepted a partial batch"); },
+		(Exception e) { reason = e.msg; }).ignoreResult();
+	response.fulfill(SandboxedCommandResult(0,
+		cast(immutable(ubyte)[]) `{"results":[{"status":"not_found"}]}`));
+	drainNextTicks();
+	assert(reason.canFind("results do not match the reference count"), reason);
+}
+
+unittest // A rejected commit can resolve in the next repository while its neighbors stay readable.
+{
+	import cydo.protocol : GitCommitReference;
+
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	auto later = GitViewTestRepo("sha1");
+	scope (exit) later.cleanup();
+	auto sha256 = GitViewTestRepo("sha256");
+	scope (exit) sha256.cleanup();
+	fixture.put("file", "data\n");
+	auto first = fixture.commit("First");
+	fixture.put("file", "more data\n");
+	fixture.commit("Last");
+	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
+	enum corrupt = "author A <a@x> 1112911993 +0200\ncommitter C <c@x> 1112911993 +0200\n\nno tree";
+	auto malformed = fixture.object("commit", corrupt);
+	assert(later.object("commit", corrupt) == malformed);
+	later.put("file", "valid\n");
+	auto replacement = later.commit("Readable replacement");
+	later.git("replace", malformed, replacement);
+	assert(later.view(malformed).subject == "Readable replacement");
+	auto last = fixture.rawCommit(tree, "", "  indented\n second  \n\nbody");
+	auto command = buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference(first[0 .. 12], [sha256.repo, fixture.repo]),
+		GitCommitReference(malformed, [fixture.repo, later.repo]),
+		GitCommitReference(last, [fixture.repo]),
+		GitCommitReference(first[0 .. 12], [sha256.repo]),
+	]));
+	auto subjects = readGitSubjects(fixture.gitPath, command).results;
+	assert(subjects[0] == GitCommitSubject(GitReferenceStatus.resolved, fixture.repo, first, "First"));
+	assert(subjects[1] == GitCommitSubject(GitReferenceStatus.resolved, later.repo, malformed, "Readable replacement"));
+	assert(subjects[2] == GitCommitSubject(GitReferenceStatus.resolved, fixture.repo, last, "  indented  second"));
+	assert(subjects[3] == GitCommitSubject(GitReferenceStatus.not_found,
+		reason: sha256.repo ~ ": " ~ unsupportedFormat));
+}
+
+unittest // Batch subjects use Git's encoding and ignore notes and pretty aliases.
+{
+	import cydo.protocol : GitCommitReference;
+
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	fixture.put("file", "text\n");
+	fixture.commit("Root");
+	auto tree = fixture.git("rev-parse", "HEAD^{tree}");
+	auto oid = fixture.rawCommit(tree, "encoding ISO-8859-1\n", "  caf\xE9\n second  \n\nbody");
+	auto command = buildSubjectsCommand(GitCommitSubjectsRequest([GitCommitReference(oid, [fixture.repo])]));
+	auto expected = [GitCommitSubject(GitReferenceStatus.resolved, fixture.repo, oid, "  caf\u00e9  second")];
+	assert(readGitSubjects(fixture.gitPath, command).results == expected);
+	fixture.git("notes", "add", "-m", "Note", oid);
+	fixture.git("config", "notes.displayRef", "refs/notes/*");
+	fixture.git("config", "format.pretty", "nosuchalias");
+	fixture.git("config", "log.showSignature", "true");
+	fixture.git("config", "i18n.logOutputEncoding", "ISO-8859-1");
+	assert(readGitSubjects(fixture.gitPath, command).results == expected);
+}
+
+unittest // Batch repository failures preserve their reason and continue the walk.
+{
+	import cydo.protocol : GitCommitReference;
+	auto first = GitViewTestRepo("sha1");
+	scope (exit) first.cleanup();
+	auto second = GitViewTestRepo("sha1");
+	scope (exit) second.cleanup();
+	first.put("file", "same\n");
+	second.put("file", "same\n");
+	auto oid = first.commit("Same");
+	assert(oid == second.commit("Same"));
+	first.git("config", "log.mailmap", "invalid");
+	auto results = readGitSubjects(first.gitPath, buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference(oid, [first.repo]), GitCommitReference(oid, [first.repo, second.repo]),
+	]))).results;
+	assert(results[0].status == GitReferenceStatus.not_found);
+	assert(results[0].reason.startsWith(first.repo ~ ": git could not read log.mailmap as a boolean"));
+	assert(results[1] == GitCommitSubject(GitReferenceStatus.resolved, second.repo, oid, "Same"));
+}
+
+unittest // Framing failure and output overflow are whole-call failures.
+{
+	import core.sys.posix.sys.stat : chmod;
+	import std.conv : octal;
+	import std.exception : collectException;
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.protocol : GitCommitReference;
+
+	auto fixture = GitViewTestRepo("sha1");
+	scope (exit) fixture.cleanup();
+	fixture.put("file", "data\n");
+	auto oid = fixture.commit("Valid");
+	auto command = buildSubjectsCommand(GitCommitSubjectsRequest([GitCommitReference(oid, [fixture.repo])]));
+	auto wrapper = buildPath(fixture.root, "git");
+	foreach (operation, reason; [
+		"printf 'invalid\\000'": "unexpected git log object ID",
+		"i=0; while [ $i -lt 100000 ]; do printf '%064d' 0; i=$((i + 1)); done": "git output exceeds its byte limit",
+	])
+	{
+		write(wrapper, "#!/bin/sh\nfor arg do\n"
+			~ "  if [ \"$arg\" = log ]; then\n"
+			~ "    while IFS= read -r oid; do :; done\n    " ~ operation ~ "\n    exit\n  fi\ndone\n"
+			~ "exec '" ~ fixture.gitPath ~ "' \"$@\"\n");
+		assert(chmod((wrapper ~ "\0").ptr, octal!755) == 0);
+		auto failure = collectException(readGitSubjects(wrapper, command));
+		assert(failure && failure.msg.canFind(reason), failure ? failure.msg : reason);
+	}
+}
+
+unittest // Late formatter failures return to each reference's ordered repository walk.
+{
+	import cydo.protocol : GitCommitReference;
+	import std.path : buildPath;
+
+	auto first = GitViewTestRepo("sha1");
+	scope (exit) first.cleanup();
+	auto second = GitViewTestRepo("sha1");
+	scope (exit) second.cleanup();
+	second.put("file", "content\n");
+	second.commit("Seed");
+	auto tree = second.git("rev-parse", "HEAD^{tree}");
+	auto oid = first.rawCommit(tree, "", "Same commit\n");
+	assert(second.rawCommit(tree, "", "Same commit\n") == oid);
+	assert(first.git("cat-file", "commit", oid).startsWith("tree " ~ tree));
+	auto request = buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference(oid, [first.repo, second.repo]),
+	]));
+	foreach (setting; ["diff.algorithm", "log.showRoot"])
+	{
+		first.git("config", setting, "invalid");
+		auto results = readGitSubjects(first.gitPath, request).results;
+		assert(results == [GitCommitSubject(GitReferenceStatus.resolved, second.repo, oid, "Same commit")]);
+		second.git("config", setting, "invalid");
+		auto failures = readGitSubjects(first.gitPath, request).results;
+		assert(failures[0].status == GitReferenceStatus.not_found);
+		assert(failures[0].reason.startsWith(first.repo ~ ": git cannot format commit log"));
+		assert(failures[0].reason.canFind("\n" ~ second.repo ~ ": git cannot format commit log"));
+		first.git("config", "--unset", setting);
+		second.git("config", "--unset", setting);
+	}
+	first.git("config", "diff.orderFile", buildPath(first.root, "missing-order"));
+	assert(readGitSubjects(first.gitPath, request).results
+		== [GitCommitSubject(GitReferenceStatus.resolved, first.repo, oid, "Same commit")]);
+}
+
+unittest // The internal CLI survives a Git reader that closes stdin before the next request.
+{
+	import core.sys.posix.signal : SIG_DFL, SIGPIPE, sigaction, sigaction_t, sigemptyset;
+	import core.sys.posix.sys.stat : chmod;
+	import std.conv : octal;
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.protocol : GitCommitReference;
+
+	auto first = GitViewTestRepo("sha1");
+	scope (exit) first.cleanup();
+	auto second = GitViewTestRepo("sha1");
+	scope (exit) second.cleanup();
+	first.put("file", "same\n");
+	second.put("file", "same\n");
+	auto oid = first.commit("Same");
+	assert(second.commit("Same") == oid);
+	first.put("file", "new\n");
+	second.put("file", "new\n");
+	auto next = first.commit("Next");
+	assert(second.commit("Next") == next);
+
+	auto wrapper = buildPath(first.root, "git");
+	write(wrapper, "#!/bin/sh\nrepo=\nprevious=\nfor arg do\n"
+		~ "  if [ \"$previous\" = -C ]; then repo=$arg; fi\n"
+		~ "  if [ \"$arg\" = cat-file ] && [ \"$repo\" = '" ~ first.repo ~ "' ]; then\n"
+		~ "    IFS= read -r oid || exit 1\n    exec 0<&-\n    printf '%s commit 10\\n' \"$oid\"\n    exit 128\n  fi\n"
+		~ "  previous=$arg\ndone\nexec '" ~ first.gitPath ~ "' \"$@\"\n");
+	assert(chmod((wrapper ~ "\0").ptr, octal!755) == 0);
+	auto cli = environment.get("CYDO_TEST_CYDO_BIN", "");
+	assert(cli.length);
+	auto request = buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference(oid, [first.repo]), GitCommitReference(next, [first.repo, second.repo]),
+	]));
+	// The unittest runner already ignores SIGPIPE. Restore the default in
+	// the child so only the internal CLI's initialization can prevent it.
+	auto config = Config(preExecFunction: () @trusted {
+		sigaction_t action;
+		action.sa_handler = SIG_DFL;
+		sigemptyset(&action.sa_mask);
+		return sigaction(SIGPIPE, &action, null) == 0;
+	});
+	auto run = execute([cli, "read-git-subjects", "--", toJson(request.references)] ~ request.repositories,
+		["PATH": first.root ~ ":" ~ environment.get("PATH", "")], config);
+	assert(run.status == 0, run.output);
+	auto results = jsonParse!GitCommitSubjects(run.output).results;
+	assert(results[0].status == GitReferenceStatus.not_found
+		&& results[0].reason.canFind("git could not resolve objects"), run.output);
+	assert(results[1] == GitCommitSubject(GitReferenceStatus.resolved, second.repo, next, "Next"), run.output);
+}
+
+unittest // A stalled formatter does not invalidate another repository's completed object exchange.
+{
+	import core.sys.posix.sys.stat : mkfifo;
+	import std.conv : octal;
+	import std.path : buildPath;
+	import cydo.protocol : GitCommitReference;
+
+	auto first = GitViewTestRepo("sha1");
+	scope (exit) first.cleanup();
+	auto second = GitViewTestRepo("sha1");
+	scope (exit) second.cleanup();
+	first.put("file", "old\n");
+	second.put("file", "old\n");
+	auto older = first.commit("Older");
+	assert(second.commit("Older") == older);
+	first.put("file", "new\n");
+	second.put("file", "new\n");
+	auto newer = first.commit("Newer");
+	assert(second.commit("Newer") == newer);
+	auto fifo = buildPath(first.root, "mailmap");
+	assert(mkfifo((fifo ~ "\0").ptr, octal!600) == 0);
+	first.git("config", "mailmap.file", fifo);
+	auto command = buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference(newer, [first.repo, second.repo]),
+		GitCommitReference(older, [second.repo]),
+	]));
+	assert(readGitSubjects(first.gitPath, command, 2.seconds).results == [
+		GitCommitSubject(GitReferenceStatus.resolved, second.repo, newer, "Newer"),
+		GitCommitSubject(GitReferenceStatus.resolved, second.repo, older, "Older"),
+	]);
+}
+
+unittest // Subject fallback requires well-framed formatter and cat-file output.
+{
+	import core.sys.posix.sys.stat : chmod;
+	import std.conv : octal;
+	import std.exception : collectException;
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.protocol : GitCommitReference;
+
+	auto first = GitViewTestRepo("sha1");
+	scope (exit) first.cleanup();
+	auto second = GitViewTestRepo("sha1");
+	scope (exit) second.cleanup();
+	first.put("file", "same\n");
+	second.put("file", "same\n");
+	auto oid = first.commit("Same");
+	assert(second.commit("Same") == oid);
+	auto command = buildSubjectsCommand(GitCommitSubjectsRequest([
+		GitCommitReference(oid, [first.repo, second.repo]),
+	]));
+	auto wrapper = buildPath(first.root, "git");
+	void writeWrapper(string process, string action)
+	{
+		write(wrapper, "#!/bin/sh\nrepo=\nprevious=\nfor arg do\n"
+			~ "  if [ \"$previous\" = -C ]; then repo=$arg; fi\n"
+			~ "  if [ \"$arg\" = '" ~ process ~ "' ] && [ \"$repo\" = '" ~ first.repo ~ "' ]; then\n"
+			~ action ~ "\n  fi\n"
+			~ "  previous=$arg\ndone\nexec '" ~ first.gitPath ~ "' \"$@\"\n");
+		assert(chmod((wrapper ~ "\0").ptr, octal!755) == 0);
+	}
+
+	enum drain = "    while IFS= read -r oid; do :; done\n";
+	writeWrapper("log", drain ~ "exit 128");
+	assert(readGitSubjects(wrapper, command).results == [
+		GitCommitSubject(GitReferenceStatus.resolved, second.repo, oid, "Same"),
+	]);
+
+	writeWrapper("log", drain ~ "printf 'invalid\\000'\nexit 128");
+	auto failure = collectException(readGitSubjects(wrapper, command));
+	enum reason = "unexpected git log object ID";
+	assert(cast(GitMalformed) failure && failure.msg.canFind(reason), failure ? failure.msg : reason);
+
+	enum reply = "IFS= read -r oid || exit 1\nprintf '%s commit 10\\n' \"$oid\"\n";
+	writeWrapper("cat-file", reply ~ "exit 128");
+	assert(readGitSubjects(wrapper, command).results == [
+		GitCommitSubject(GitReferenceStatus.resolved, second.repo, oid, "Same"),
+	]);
+	writeWrapper("cat-file", reply ~ "printf 'unsolicited\\n'\nexit 0");
+	assert(cast(GitMalformed) collectException(readGitSubjects(wrapper, command)));
 }

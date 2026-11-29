@@ -373,6 +373,40 @@ struct GitFileDiff
 	GitDiffHunk[] hunks;
 }
 
+struct GitCommitReference
+{
+	string hash;
+	string[] repositories;
+}
+
+struct GitCommitSubjectsRequest
+{
+	GitCommitReference[] references;
+}
+
+enum GitReferenceStatus
+{
+	resolved,
+	ambiguous,
+	not_a_commit,
+	too_large,
+	not_found,
+}
+
+struct GitCommitSubject
+{
+	GitReferenceStatus status;
+	@JSONOptional string repository;
+	@JSONOptional string hash;
+	@JSONOptional string subject;
+	@JSONOptional string reason;
+}
+
+struct GitCommitSubjects
+{
+	GitCommitSubject[] results;
+}
+
 struct ServerStatusMessage
 {
 	string type = "server_status";

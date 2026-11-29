@@ -16,15 +16,17 @@ import ae.net.http.responseex : HttpResponseEx;
 import ae.net.http.server : HttpServer, HttpServerConnection, HttpsServer;
 import ae.net.http.websocket : WebSocketAdapter, accept;
 import ae.sys.data : Data;
-import ae.sys.dataset : joinData;
+import ae.sys.dataset : bytes, joinData;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
+import cydo.protocol : GitCommitSubjectsRequest;
 import cydo.runtime.launch.sandbox : runtimeDir;
-import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile;
+import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
+	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.web.auth_http : AuthGate;
 import cydo.web.content;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
@@ -108,6 +110,7 @@ struct GitRoutes
 {
 	void delegate(int tid, GitCommitQuery query, SandboxReadReady ready) commit;
 	void delegate(int tid, GitCommitFileQuery query, SandboxReadReady ready) commitFile;
+	void delegate(int tid, GitCommitSubjectsRequest request, SandboxReadReady ready) subjects;
 }
 
 struct ContentRoutes
@@ -336,8 +339,9 @@ class TransportAdapter
 		const liveFile = request.path == "/api/live-file";
 		const gitCommit = request.path == "/api/git-commit";
 		const gitCommitFile = request.path == "/api/git-commit-file";
+		const gitSubjects = request.path == "/api/git-commit-subjects";
 		const staticFile = !webSocket && !rawSource && !liveFile && !gitCommit && !gitCommitFile
-			&& !preview && isStaticFile(resource);
+			&& !gitSubjects && !preview && isStaticFile(resource);
 		auto response = webSocket ? null : new HttpResponseEx();
 		Nullable!string session;
 		if (auth_.enabled)
@@ -376,6 +380,12 @@ class TransportAdapter
 		if (gitCommit || gitCommitFile)
 		{
 			handleGitRequest(request, conn, response, gitCommit);
+			return;
+		}
+
+		if (gitSubjects)
+		{
+			handleGitSubjectsRequest(request, conn, response);
 			return;
 		}
 
@@ -734,6 +744,37 @@ class TransportAdapter
 			git_.commit(tid, commit, ready);
 		else
 			git_.commitFile(tid, file, ready);
+	}
+
+	private void handleGitSubjectsRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
+	{
+		if (request.method != "POST")
+		{
+			response.headers["Allow"] = "POST";
+			response.setStatus(HttpStatusCode.MethodNotAllowed);
+			conn.sendResponse(response);
+			return;
+		}
+
+		import std.exception : enforce;
+		int tid;
+		GitCommitSubjectsRequest query;
+		try
+		{
+			tid = request.urlParameters.get("tid", "").to!int;
+			enforce(request.data.bytes.length <= maxGitSubjectsBodyBytes, "git subjects body exceeds 256 KiB");
+			// Known limit: ae jsonParse gives absent fields their default values.
+			query = jsonParse!GitCommitSubjectsRequest(cast(string) request.data[].joinData().toGC());
+			buildSubjectsCommand(query);
+		}
+		catch (Exception e)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText(e.msg));
+			return;
+		}
+
+		git_.subjects(tid, query, serveSandboxRead(conn, response));
 	}
 
 	private SandboxReadReady serveSandboxRead(HttpServerConnection conn, HttpResponseEx response)
@@ -1320,7 +1361,8 @@ unittest
 version (unittest) private HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
-	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init)
+	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
+	string contentType = "application/x-www-form-urlencoded")
 {
 	import std.file : mkdir, rmdirRecurse, write;
 	import std.uuid : randomUUID;
@@ -1380,7 +1422,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 		request.headers.add("Cookie", extraCookieField);
 	if (body !is null)
 	{
-		request.headers["Content-Type"] = "application/x-www-form-urlencoded";
+		request.headers["Content-Type"] = contentType;
 		request.data = DataVec(Data(body.asBytes));
 	}
 
@@ -1731,6 +1773,66 @@ unittest // Git routes validate query parameters before dispatching and preserve
 	assert(calls == 5);
 }
 
+unittest // Subject POSTs enforce Origin and body validation before dispatch.
+{
+	import std.array : replicate;
+	import cydo.protocol : GitCommitReference;
+	import cydo.web.request_policy : unsafeOriginText;
+
+	enum route = "/api/git-commit-subjects";
+	enum resource = route ~ "?tid=17";
+	enum origin = "http://localhost";
+	enum payload = `{"results":[{"status":"not_found"},{"status":"not_found"}]}`;
+	auto query = GitCommitSubjectsRequest([
+		GitCommitReference("abcd", ["/second", "/first"]),
+		GitCommitReference("1234", ["/first"]),
+	]);
+	auto body = toJson(query);
+	int calls;
+	auto routes = GitRoutes(subjects: (int tid, GitCommitSubjectsRequest request, SandboxReadReady ready) {
+		++calls;
+		assert(tid == 17 && request == query);
+		ready(SandboxReadResult(SandboxReadStatus.ok, "application/json", payload.asBytes));
+	});
+
+	auto get = requestOverUnixSocket(false, resource, "localhost", git: routes);
+	assert(get.status == HttpStatusCode.MethodNotAllowed);
+	assert(get.headers.get("Allow", "") == "POST");
+	foreach (unsafe; [null, "http://other.example"])
+	{
+		auto rejected = requestOverUnixSocket(false, resource, "localhost", unsafe,
+			"POST", body: body, git: routes, contentType: "application/json");
+		assert(rejected.status == HttpStatusCode.Forbidden && responseBody(rejected) == unsafeOriginText);
+	}
+
+	foreach (invalid; ["{", toJson(GitCommitSubjectsRequest([query.references[0]].replicate(65))),
+		body ~ " ".replicate(256 * 1024)])
+	{
+		auto rejected = requestOverUnixSocket(false, resource, "localhost", origin,
+			"POST", body: invalid, git: routes, contentType: "application/json");
+		assert(rejected.status == HttpStatusCode.BadRequest, responseBody(rejected));
+	}
+	auto missingTid = requestOverUnixSocket(false, route, "localhost", origin,
+		"POST", body: body, git: routes, contentType: "application/json");
+	assert(missingTid.status == HttpStatusCode.BadRequest);
+	assert(calls == 0);
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto login = auth.post("/auth/login", "password=correct");
+	auto cookie = sessionCookie(login);
+	auto unauthenticated = requestOverUnixSocket(true, resource, auth.host, auth.origin,
+		"POST", auth.gate, body: body, git: routes, contentType: "application/json");
+	assert(unauthenticated.status == HttpStatusCode.Unauthorized && calls == 0);
+	auto success = requestOverUnixSocket(true, resource, auth.host, auth.origin,
+		"POST", auth.gate, cookie, body: body, git: routes, contentType: "application/json");
+	assert(success.status == HttpStatusCode.OK && responseBody(success) == payload);
+	assert(success.headers.get("Content-Type", "") == "application/json");
+	assert(success.headers.get("X-Content-Type-Options", "") == "nosniff");
+	assert(success.headers.get("Content-Security-Policy", "") == "sandbox; default-src 'none'");
+	assert(success.headers.get("Cache-Control", "") == "no-store");
+	assert(calls == 1);
+}
+
 unittest // Login redirects are restricted to safe local paths.
 {
 	import cydo.web.auth_http : sanitizeNext;
@@ -1836,7 +1938,7 @@ unittest // Protected routes reject unauthenticated subresource and upgrade requ
 	assert(home.status == HttpStatusCode.SeeOther);
 	assert(home.headers.get("Location", "") == "/auth/login?next=%2F");
 	foreach (resource; ["/assets/x.js", "/api/raw-source?tid=1&seq=1", "/api/live-file?tid=1&path=/file",
-		"/api/git-commit", "/api/git-commit-file", "/ws"])
+		"/api/git-commit", "/api/git-commit-file", "/api/git-commit-subjects", "/ws"])
 		assert(auth.get(resource).status == HttpStatusCode.Unauthorized, resource);
 }
 
@@ -2127,6 +2229,7 @@ unittest // Authenticated Git route validation failures must not be cached.
 	assertAuthenticatedCachePolicy("/api/git-commit?tid=17&hash=xyz", HttpStatusCode.BadRequest);
 	assertAuthenticatedCachePolicy("/api/git-commit-file?tid=17&repository=/repo&commit=abcd&path=file",
 		HttpStatusCode.BadRequest);
+	assertAuthenticatedCachePolicy("/api/git-commit-subjects?tid=17", HttpStatusCode.MethodNotAllowed);
 }
 
 unittest // Authenticated status must not be cached.
