@@ -11,8 +11,11 @@ import {
   test,
   expect,
   assistantText,
+  currentTaskTid,
   enterSession,
+  historyPathForTask,
   queryLiveBackendDb,
+  readHistoryFile,
   sendMessage,
 } from "./fixtures";
 
@@ -517,5 +520,87 @@ test(
       .getByText("follow-up-answered", { exact: true })
       .last();
     await expect(followUpAnswer).toBeVisible();
+  },
+);
+
+// Claude-only: uses the native user UUID from Claude's persisted transcript.
+test(
+  "retires a replayed Claude send after a backend restart",
+  { tag: "@claude-only" },
+  async ({ page, backend }) => {
+    const prompt = 'reply with "restart-dedup-reply"';
+    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
+    if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
+
+    await enterSession(page);
+    await sendMessage(page, 'reply with "restart-dedup-ready"');
+    await expect(assistantText(page, "restart-dedup-ready")).toBeVisible();
+    await sendMessage(page, prompt);
+    await expect(assistantText(page, "restart-dedup-reply")).toBeVisible();
+
+    const tid = currentTaskTid(page);
+    const userRow = readHistoryFile(historyPathForTask(tid))
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .find(
+        (row) =>
+          row.type === "user" &&
+          (row.message.content === prompt ||
+            (Array.isArray(row.message.content) &&
+              row.message.content.some(
+                (block: { type: string; text?: string }) =>
+                  block.type === "text" && block.text === prompt,
+              ))),
+      );
+    const nonce: string = userRow?.uuid;
+    expect(nonce).toMatch(/^[0-9a-f-]{36}$/);
+
+    await backend.stop();
+    let receivedDuplicate = false;
+    page.on("websocket", (socket) => {
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame.type === "cydo/submission_duplicate" &&
+          frame.tid === tid &&
+          frame.browser_nonce === nonce
+        ) {
+          receivedDuplicate = true;
+        }
+      });
+    });
+    await page.evaluate(
+      (entry) => localStorage.setItem("cydo.outbox.v1", JSON.stringify([entry])),
+      {
+        tid,
+        nonce,
+        content: [{ type: "text", text: prompt }],
+        createdAt: Date.now(),
+      },
+    );
+    await backend.start();
+
+    await expect
+      .poll(() => receivedDuplicate, {
+        message: "expected the duplicate receipt for the replayed send",
+      })
+      .toBe(true);
+
+    await expect
+      .poll(() => page.evaluate(() => localStorage.getItem("cydo.outbox.v1")))
+      .toBe("[]");
+    await page.locator(`.sidebar-item[data-tid="${tid}"]`).click();
+    await expect(assistantText(page, "restart-dedup-reply")).toBeVisible();
+    await expect(
+      page.locator(".message.user-message:visible", { hasText: prompt }),
+    ).toHaveCount(1);
+
+    const deliveries = readFileSync(capture, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { userText: string | null })
+      .filter(({ userText }) => userText === prompt);
+    expect(deliveries).toHaveLength(1);
   },
 );
