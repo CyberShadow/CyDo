@@ -807,10 +807,11 @@ function oaiStreamFunctionCallResponse(
   args,
   totalTokensOverride,
   text,
+  namespace,
 ) {
   const respId = nextRespId();
   const callId = nextCallId();
-  const fn = splitResponsesFunctionName(name);
+  const fn = namespace ? { name, namespace } : splitResponsesFunctionName(name);
   oaiSseEvent(res, "response.created", {
     type: "response.created",
     response: { id: respId },
@@ -1063,7 +1064,7 @@ function extractUserTextSpan(item) {
     }
   }
   if (typeof item.content === "string") return item.content;
-  return null;
+  return "";
 }
 
 function extractLastUserTextFromInput(input) {
@@ -1233,6 +1234,67 @@ function handleResponses(req, res) {
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
+
+    // A delegated message starts a turn just like a user message.
+    const fixtureInputIndex = input.findLastIndex((item) => {
+      if (item.type === "agent_message") return true;
+      const text = extractUserTextSpan(item);
+      return text !== null && !isResponsesContextOnlyText(text);
+    });
+    const fixtureInput = input[fixtureInputIndex];
+    const fixtureText = extractUserTextSpan(fixtureInput);
+    const fixtureIntent = fixtureText === intentText ? intent : null;
+
+    if (fixtureIntent?.type === "spawn_child") {
+      if (hasToolOutput(input.slice(fixtureInputIndex))) {
+        oaiStreamTextResponse(res, "spawn child done");
+      } else if (parsed.tools?.some((tool) => tool.name === "collaboration")) {
+        oaiStreamFunctionCallResponse(
+          res,
+          "spawn_agent",
+          { message: "SPIKE_CHILD", task_name: "spike_child", fork_turns: "none" },
+          undefined,
+          undefined,
+          "collaboration",
+        );
+      } else {
+        oaiStreamFunctionCallResponse(
+          res,
+          "spawn_agent",
+          { message: "SPIKE_CHILD" },
+          undefined,
+          undefined,
+          "multi_agent_v1",
+        );
+      }
+      return;
+    }
+
+    if (
+      fixtureText === "SPIKE_CHILD" ||
+      (fixtureInput?.type === "agent_message" &&
+        fixtureInput.content.some(
+          (span) =>
+            span.type === "encrypted_content" &&
+            span.encrypted_content === "SPIKE_CHILD",
+        ))
+    ) {
+      oaiStreamTextResponse(res, "SPIKE_CHILD reply");
+      return;
+    }
+
+    if (fixtureIntent?.type === "child_approval") {
+      if (hasToolOutput(input.slice(fixtureInputIndex))) {
+        oaiStreamTextResponse(res, "SPIKE_APPROVE reply");
+      } else {
+        oaiStreamFunctionCallResponse(res, "exec_command", {
+          cmd: "printf spike-approval-marker",
+          sandbox_permissions: "require_escalated",
+          justification: "Verify approval routing for a harmless printf",
+        });
+      }
+      return;
+    }
 
     if (intentText === "hold turn for rejected steer") {
       if (rejectedSteerCarrier)

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { canKillTask, computeStatusClass } from "../../web/src/taskStatus";
 import type { AgentType } from "../lib/agent";
@@ -23,7 +29,11 @@ type ResponsesItem = {
   namespace?: string;
   call_id?: string;
   output?: unknown;
-  content?: Array<{ text?: string }>;
+  content?: Array<{
+    type?: string;
+    text?: string;
+    encrypted_content?: string;
+  }>;
 };
 type ResponsesRequest = {
   input: ResponsesItem[];
@@ -805,3 +815,174 @@ harnessTest(
     );
   },
 );
+
+const nativeSubagentConfig = `
+default_agent: codex
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+agents:
+  codex:
+    model_aliases:
+      large: codex-mini-latest
+`;
+
+// Only Codex has the V1 and V2 collaboration namespaces.
+harnessTest(
+  "Codex V1 native subagent sends a model request on its own thread",
+  {
+    only: ["codex"],
+    because: "only Codex has the V1 and V2 collaboration namespaces",
+    cydoConfig: () => nativeSubagentConfig,
+  },
+  async ({ client }) => {
+    await expectNativeSubagentRequest(client, "v1");
+  },
+);
+
+// Only Codex has the V1 and V2 collaboration namespaces.
+harnessTest(
+  "Codex V2 native subagent sends a model request on its own thread",
+  {
+    only: ["codex"],
+    because: "only Codex has the V1 and V2 collaboration namespaces",
+    cydoConfig: () => nativeSubagentConfig,
+  },
+  async ({ client }) => {
+    const codexHome = process.env.CODEX_HOME;
+    if (!codexHome) throw new Error("CODEX_HOME is unset");
+    appendFileSync(
+      `${codexHome}/config.toml`,
+      "\n[features]\nmulti_agent_v2 = true\n",
+    );
+    const child = await expectNativeSubagentRequest(client, "v2");
+    const approvalInput = [
+      ...child.input,
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "SPIKE_APPROVE" }],
+      },
+    ];
+    const response = await fetch("http://127.0.0.1:9000/v1/responses", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "thread-id": child.threadId!,
+      },
+      body: JSON.stringify({
+        model: "codex-mini-latest",
+        input: approvalInput,
+      }),
+    });
+    assert.ok(response.ok);
+    const events = (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice("data: ".length)) as JsonRecord);
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === "response.output_item.done" &&
+          isJsonRecord(event.item) &&
+          event.item.type === "function_call" &&
+          event.item.name === "exec_command",
+      ),
+      "Expected an approval-requesting exec_command call",
+    );
+    const imageOnlyResponse = await fetch(
+      "http://127.0.0.1:9000/v1/responses",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "thread-id": child.threadId!,
+        },
+        body: JSON.stringify({
+          model: "codex-mini-latest",
+          input: [
+            ...approvalInput,
+            {
+              type: "message",
+              role: "user",
+              content: [
+                {
+                  type: "input_image",
+                  image_url: "data:image/png;base64,AA==",
+                },
+              ],
+            },
+          ],
+        }),
+      },
+    );
+    assert.ok(imageOnlyResponse.ok);
+    const done = (await imageOnlyResponse.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice("data: ".length)) as JsonRecord)
+      .filter((event) => event.type === "response.output_item.done");
+    const item = requireJsonRecord(
+      exactlyOne(done, "Expected one output item for the image-only turn").item,
+      "image-only output item",
+    );
+    assert.equal(item.type, "message");
+    assert.deepEqual(item.content, [{ type: "output_text", text: "" }]);
+  },
+);
+
+async function expectNativeSubagentRequest(
+  client: HarnessClient,
+  version: "v1" | "v2",
+) {
+  const captured = responsesCapture();
+  const tid = await client.createTask(
+    "codex",
+    "spawn child",
+    undefined,
+    "blank",
+  );
+  await expect(
+    assistantText(taskView(client, tid), /^spawn child done$/),
+  ).toBeVisible();
+
+  const parent = captured().find((request) =>
+    request.input.some(
+      (item) =>
+        item.type === "message" &&
+        item.role === "user" &&
+        item.content?.some(
+          (span) =>
+            span.type === "input_text" &&
+            span.text?.split("\n").includes("spawn child"),
+        ),
+    ),
+  );
+  const parentThreadId = parent?.threadId;
+  assert.ok(parentThreadId && /\S/.test(parentThreadId), "parent request thread ID");
+  const child = await client.waitFor(
+    "SPIKE_CHILD as input on a separate thread",
+    () =>
+      captured().find(
+        (request) =>
+          request.threadId &&
+          request.threadId !== parentThreadId &&
+          request.input.some((item) =>
+            version === "v1"
+              ? item.type === "message" &&
+                item.role === "user" &&
+                item.content?.some(
+                  (span) =>
+                    span.type === "input_text" && span.text === "SPIKE_CHILD",
+                )
+              : item.type === "agent_message" &&
+                item.content?.some(
+                  (span) =>
+                    span.type === "encrypted_content" &&
+                    span.encrypted_content === "SPIKE_CHILD",
+                ),
+          ),
+      ),
+  );
+  return child;
+}

@@ -230,6 +230,10 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
 
   let match;
 
+  if (userText.trim() === "spawn child") return { type: "spawn_child" };
+
+  if (userText.trim() === "SPIKE_APPROVE") return { type: "child_approval" };
+
   if (/sequential required commit children/i.test(userText))
     return {
       type: "tool_call",
