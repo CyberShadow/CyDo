@@ -236,152 +236,6 @@ function assertRepairedContinuationHistory(
   }
 }
 
-test("keep_context continuation injects prompt template", async ({
-  page,
-  agentType,
-}) => {
-  const captured = agentType === "codex" ? responsesCapture() : null;
-  await enterSession(page);
-
-  await sendMessage(page, "call switchmode plan");
-
-  // Verify MCP tool call shows correct tool name (not "cydo__SwitchMode" or "unknown").
-  // Codex does not keep a tool call its session's end cut short: the call
-  // is on screen only until the continuation reloads the history.
-  if (agentType !== "codex")
-    await expect(
-      page.locator(".tool-name", { hasText: "SwitchMode" }),
-    ).toBeVisible();
-
-  await expect(
-    page.locator(".result-divider.system-user-message", {
-      hasText: "Mode switch: plan",
-    }),
-  ).toBeVisible();
-
-  await expect(
-    assistantText(page, "SwitchMode to plan successful."),
-  ).toBeVisible();
-
-  if (agentType === "codex") {
-    const wrapper = "[SYSTEM: Mode switch:";
-    const preface = "`SwitchMode` to `plan` successful.";
-    const promptTemplate = "Get the initial draft";
-    const first = captured!().find((request) =>
-      request.userText?.startsWith(wrapper),
-    );
-    expect(
-      first,
-      "Expected the first SwitchMode continuation request",
-    ).toBeDefined();
-    const { input } = first!;
-    const call = exactlyOne(
-      input.filter(
-        (item) =>
-          item.type === "function_call" &&
-          item.namespace === "mcp__cydo" &&
-          item.name === "SwitchMode",
-      ),
-      "Expected one SwitchMode function call",
-    );
-    expect(call.call_id).toBeTruthy();
-    const abort = exactlyOne(
-      input.filter(
-        (item) =>
-          item.type === "function_call_output" && item.call_id === call.call_id,
-      ),
-      "Expected one native output for the SwitchMode call",
-    );
-    expect(JSON.stringify(abort.output)).toMatch(/aborted by user/i);
-    const correction = input.findIndex(
-      (item) =>
-        item.type === "message" &&
-        item.role === "developer" &&
-        item.content?.some(
-          (span) =>
-            span.text?.includes("Your `SwitchMode` call") &&
-            span.text.includes("was accepted and took effect"),
-        ),
-    );
-    const prompt = input.findIndex(
-      (item) =>
-        item.type === "message" &&
-        item.role === "user" &&
-        item.content?.some(
-          (span) =>
-            span.text?.startsWith(wrapper) &&
-            span.text.includes(preface) &&
-            span.text.includes(promptTemplate),
-        ),
-    );
-    expect(
-      correction,
-      "Expected the developer correction after the native abort",
-    ).toBeGreaterThan(input.indexOf(abort));
-    expect(
-      prompt,
-      "Expected the wrapped continuation prompt after the correction",
-    ).toBeGreaterThan(correction);
-    return;
-  }
-
-  assertRepairedContinuationHistory(
-    agentType,
-    readHistoryFile(historyPathForTask(currentTaskTid(page))),
-    "SwitchMode",
-  );
-
-  if (agentType !== "copilot") {
-    const encodedNeedle = Buffer.from(
-      "The user doesn't want to proceed",
-    ).toString("base64");
-    await sendMessage(page, `check context contains ${encodedNeedle}`);
-    await expect(assistantText(page, "context-check-failed")).toBeVisible({
-      timeout: responseTimeout(agentType),
-    });
-  }
-});
-
-test("keep_context SwitchMode preface uses continuation key", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-
-  await sendMessage(page, "call switchmode implement");
-
-  await expect(
-    page.locator(".result-divider.system-user-message", {
-      hasText: "Mode switch: implement",
-    }),
-  ).toBeVisible();
-
-  await expect(
-    assistantText(page, "SwitchMode to implement successful."),
-  ).toBeVisible();
-});
-
-test("mode switch replay rebuilds known system message metadata", async ({
-  page,
-  agentType,
-}) => {
-  await enterSession(page);
-  const timeout = responseTimeout(agentType);
-
-  await sendMessage(page, "call switchmode plan");
-  await expect(
-    assistantText(page, "SwitchMode to plan successful."),
-  ).toBeVisible({ timeout });
-
-  await page.reload();
-
-  await expect(
-    page.locator(".result-divider.system-user-message", {
-      hasText: "Mode switch: plan",
-    }),
-  ).toBeVisible({ timeout });
-});
-
 test("unsent steer is either recovered into input box or shown in history after kill", async ({
   page,
   agentType,
@@ -857,3 +711,109 @@ function interruptedClaudeUserUuid(frame: JsonRecord): string | undefined {
     ? event.uuid
     : undefined;
 }
+
+test("keep_context continuation injects prompt template", async ({
+  page,
+  agentType,
+}) => {
+  const captured = agentType === "codex" ? responsesCapture() : null;
+  await enterSession(page);
+
+  await sendMessage(page, "call switchmode plan");
+
+  // Verify MCP tool call shows correct tool name (not "cydo__SwitchMode" or "unknown").
+  // Codex does not keep a tool call its session's end cut short: the call
+  // is on screen only until the continuation reloads the history.
+  if (agentType !== "codex")
+    await expect(
+      page.locator(".tool-name", { hasText: "SwitchMode" }),
+    ).toBeVisible();
+
+  await expect(
+    page.locator(".result-divider.system-user-message", {
+      hasText: "Mode switch: plan",
+    }),
+  ).toBeVisible();
+
+  await expect(
+    assistantText(page, "SwitchMode to plan successful."),
+  ).toBeVisible();
+
+  if (agentType === "codex") {
+    const wrapper = "[SYSTEM: Mode switch:";
+    const preface = "`SwitchMode` to `plan` successful.";
+    const promptTemplate = "Get the initial draft";
+    const first = captured!().find((request) =>
+      request.userText?.startsWith(wrapper),
+    );
+    expect(
+      first,
+      "Expected the first SwitchMode continuation request",
+    ).toBeDefined();
+    const { input } = first!;
+    const call = exactlyOne(
+      input.filter(
+        (item) =>
+          item.type === "function_call" &&
+          item.namespace === "mcp__cydo" &&
+          item.name === "SwitchMode",
+      ),
+      "Expected one SwitchMode function call",
+    );
+    expect(call.call_id).toBeTruthy();
+    const abort = exactlyOne(
+      input.filter(
+        (item) =>
+          item.type === "function_call_output" && item.call_id === call.call_id,
+      ),
+      "Expected one native output for the SwitchMode call",
+    );
+    expect(JSON.stringify(abort.output)).toMatch(/aborted by user/i);
+    const correction = input.findIndex(
+      (item) =>
+        item.type === "message" &&
+        item.role === "developer" &&
+        item.content?.some(
+          (span) =>
+            span.text?.includes("Your `SwitchMode` call") &&
+            span.text.includes("was accepted and took effect"),
+        ),
+    );
+    const prompt = input.findIndex(
+      (item) =>
+        item.type === "message" &&
+        item.role === "user" &&
+        item.content?.some(
+          (span) =>
+            span.text?.startsWith(wrapper) &&
+            span.text.includes(preface) &&
+            span.text.includes(promptTemplate),
+        ),
+    );
+    expect(
+      correction,
+      "Expected the developer correction after the native abort",
+    ).toBeGreaterThan(input.indexOf(abort));
+    expect(
+      prompt,
+      "Expected the wrapped continuation prompt after the correction",
+    ).toBeGreaterThan(correction);
+    return;
+  }
+
+  assertRepairedContinuationHistory(
+    agentType,
+    readHistoryFile(historyPathForTask(currentTaskTid(page))),
+    "SwitchMode",
+  );
+
+  if (agentType !== "copilot") {
+    const encodedNeedle = Buffer.from(
+      "The user doesn't want to proceed",
+    ).toString("base64");
+    await sendMessage(page, `check context contains ${encodedNeedle}`);
+    await expect(assistantText(page, "context-check-failed")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+  }
+});

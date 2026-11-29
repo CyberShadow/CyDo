@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 import { existsSync, readFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { canKillTask, computeStatusClass } from "../../web/src/taskStatus";
 import type { AgentType } from "../lib/agent";
+import { assistantText } from "../lib/rendered-fixtures";
 import { harnessTest } from "../lib/harness";
 import { historyPathForTask, readHistoryFile } from "../lib/history";
 
@@ -85,12 +88,15 @@ function parseHistoryJsonl(rawHistory: string): JsonRecord[] {
 }
 
 function exactlyOne<T>(items: T[], label: string): T {
+  // master continuation.spec.ts:86
   assert.equal(items.length, 1, label);
   return items[0]!;
 }
 
 function assertAcceptedContinuationText(text: string, prefix: string) {
+  // master continuation.spec.ts:108
   assert.ok(text.startsWith(prefix), `Expected ${prefix} success text`);
+  // master continuation.spec.ts:109
   assert.ok(text.includes("' accepted."));
 }
 
@@ -177,6 +183,7 @@ function assertCopilotContinuationResult(
     completion.data,
     `Copilot ${tool} completion data`,
   );
+  // master continuation.spec.ts:195
   assert.equal(completionData.success, true);
   const result = requireJsonRecord(
     completionData.result,
@@ -187,6 +194,7 @@ function assertCopilotContinuationResult(
     `Copilot ${tool} completion result content`,
   );
   assertAcceptedContinuationText(content, successPrefix);
+  // master continuation.spec.ts:205
   assert.equal(
     requireJsonString(
       result.detailedContent,
@@ -218,6 +226,7 @@ function assertRepairedContinuationHistory(
     assert.ok(!hasToolDenial(row), "Unexpected Claude tool denial");
     for (const value of decodedTextFields(row)) {
       for (const fragment of rejectedContinuationHistoryFragments) {
+        // master continuation.spec.ts:231
         assert.ok(
           !value.includes(fragment),
           `Unexpected stale continuation history: ${fragment}`,
@@ -302,16 +311,24 @@ harnessTest(
   async ({ client, agentType }) => {
     const captured = agentType === "codex" ? responsesCapture() : null;
     const tid = await client.createTask(agentType, "call switchmode plan");
+    const view = taskView(client, tid);
     // Codex discards the tool block when the interrupted turn is reloaded.
     if (agentType !== "codex") {
-      await client.waitForOne("SwitchMode tool", () =>
-        client.toolBlocks(tid, "cydo:SwitchMode"),
-      );
+      // master continuation.spec.ts:250
+      await expect(
+        view.locator(".tool-name", { hasText: "SwitchMode" }),
+      ).toBeVisible();
     }
-    await client.waitForOne("Mode switch: plan", () =>
-      client.systemMessages(tid, "Mode switch: plan"),
-    );
-    await client.waitForAssistantText(tid, "SwitchMode to plan successful.");
+    // master continuation.spec.ts:254
+    await expect(
+      view.locator(".result-divider.system-user-message", {
+        hasText: "Mode switch: plan",
+      }),
+    ).toBeVisible();
+    // master continuation.spec.ts:260
+    await expect(
+      assistantText(view, "SwitchMode to plan successful."),
+    ).toBeVisible();
     await client.waitForTurnIdle(tid, 540_000);
 
     if (agentType === "codex") {
@@ -321,6 +338,7 @@ harnessTest(
       const first = captured!().find((request) =>
         request.userText?.startsWith(wrapper),
       );
+      // master continuation.spec.ts:271
       assert.ok(first, "Expected the first SwitchMode continuation request");
       const { input } = first;
       const call = exactlyOne(
@@ -332,6 +350,7 @@ harnessTest(
         ),
         "Expected one SwitchMode function call",
       );
+      // master continuation.spec.ts:282
       assert.ok(call.call_id);
       const abort = exactlyOne(
         input.filter(
@@ -341,6 +360,7 @@ harnessTest(
         ),
         "Expected one native output for the SwitchMode call",
       );
+      // master continuation.spec.ts:290
       assert.ok(
         [...decodedTextFields(abort.output)].some((text) =>
           /aborted by user/i.test(text),
@@ -367,10 +387,12 @@ harnessTest(
               span.text.includes(promptTemplate),
           ),
       );
+      // master continuation.spec.ts:312
       assert.ok(
         correction > input.indexOf(abort),
         "Expected the developer correction after the native abort",
       );
+      // master continuation.spec.ts:314
       assert.ok(
         prompt > correction,
         "Expected the wrapped continuation prompt after the correction",
@@ -389,7 +411,8 @@ harnessTest(
         "The user doesn't want to proceed",
       ).toString("base64");
       client.sendMessage(tid, `check context contains ${encodedNeedle}`);
-      await client.waitForAssistantText(tid, "context-check-failed");
+      // master continuation.spec.ts:330
+      await expect(assistantText(view, "context-check-failed")).toBeVisible();
       await client.waitForTurnIdle(tid, 540_000);
     }
   },
@@ -400,13 +423,17 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "call switchmode implement");
-    await client.waitForOne("Mode switch: implement", () =>
-      client.systemMessages(tid, "Mode switch: implement"),
-    );
-    await client.waitForAssistantText(
-      tid,
-      "SwitchMode to implement successful.",
-    );
+    const view = taskView(client, tid);
+    // master continuation.spec.ts:344
+    await expect(
+      view.locator(".result-divider.system-user-message", {
+        hasText: "Mode switch: implement",
+      }),
+    ).toBeVisible();
+    // master continuation.spec.ts:350
+    await expect(
+      assistantText(view, "SwitchMode to implement successful."),
+    ).toBeVisible();
     await client.waitForTurnIdle(tid, 540_000);
   },
 );
@@ -416,10 +443,21 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "call switchmode plan");
-    await client.waitForAssistantText(tid, "SwitchMode to plan successful.");
+    const view = taskView(client, tid);
+    // master continuation.spec.ts:363
+    await expect(
+      assistantText(view, "SwitchMode to plan successful."),
+    ).toBeVisible();
     await client.waitForTurnIdle(tid, 540_000);
-    const replay = await client.reloadHistory(tid);
-    assert.equal(client.systemMessages(replay, "Mode switch: plan").length, 1);
+    client.disconnect();
+    await client.reconnect();
+    await client.reloadHistory(tid);
+    // master continuation.spec.ts:369
+    await expect(
+      view.locator(".result-divider.system-user-message", {
+        hasText: "Mode switch: plan",
+      }),
+    ).toBeVisible();
   },
 );
 

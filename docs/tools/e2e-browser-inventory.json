@@ -133,17 +133,25 @@
     },
     "continuation": {
       "harness-ui": {
-        "registrations": [
-          {
-            "title": "keep_context continuation injects prompt template",
-            "tags": []
-          },
+        "moved": [
           {
             "title": "keep_context SwitchMode preface uses continuation key",
             "tags": []
           },
           {
             "title": "mode switch replay rebuilds known system message metadata",
+            "tags": []
+          }
+        ],
+        "mirrored": [
+          {
+            "title": "keep_context continuation injects prompt template",
+            "tags": []
+          }
+        ],
+        "registrations": [
+          {
+            "title": "keep_context continuation injects prompt template",
             "tags": []
           },
           {
