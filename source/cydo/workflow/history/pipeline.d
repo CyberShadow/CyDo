@@ -218,8 +218,10 @@ class HistoryEventPipeline
 		if (td !is null && td.history.generation == load.generation)
 		{
 			LoadedHistory loaded;
+			bool prefixHasInit;
 			foreach (event; filterTransientSessionStatusEvents(value.events))
 			{
+				prefixHasInit = prefixHasInit || isSessionInit(event.translated);
 				auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
 					td.agentName);
 				loaded.history ~= Data(toJson(TaskEventEnvelope(tid,
@@ -228,7 +230,10 @@ class HistoryEventPipeline
 				loaded.sourceLine ~= event.sourceLine;
 			}
 			import std.algorithm.mutation : move;
-			td.history.completeDriverLoad(load.generation, move(loaded), value.mode);
+			td.history.completeDriverLoad(load.generation, move(loaded), value.mode,
+				prefixHasInit
+					? delegate bool(const(char)[] envelope) { return envelopeHasSessionInit(envelope); }
+					: null);
 			if (failure !is null)
 			{
 				auto unavailable = TaskHistoryResolution.unavailable(UnavailableHistory(
@@ -693,6 +698,17 @@ class HistoryEventPipeline
 		return translated;
 	}
 
+	private static bool isSessionInit(const(char)[] event)
+	{
+		return jsonParse!HistoryBoundaryEvent(event).type == "session/init";
+	}
+
+	private static bool envelopeHasSessionInit(const(char)[] envelope)
+	{
+		auto event = extractEventFromEnvelope(envelope);
+		return event.length > 0 && isSessionInit(event);
+	}
+
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
 		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary)
 	{
@@ -700,6 +716,10 @@ class HistoryEventPipeline
 		if (td is null)
 			return 0;
 		auto event = jsonParse!HistoryBoundaryEvent(ev.translated);
+		if (event.type == "session/init" && td.history.isDriverServed
+			&& td.history.anyEvent(envelope => envelopeHasSessionInit(envelope)))
+			return cast(size_t) -1;
+
 		if (event.type == "turn/result" || event.type == "process/exit")
 			td.clearLastSessionStatus();
 
@@ -2188,6 +2208,113 @@ version (unittest) private final class DriverHistoryPipelineFixture
 }
 
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
+
+// Resume provides an init even when the driver read cannot supply one.
+@("codex-child-history-init-order")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.agent.drivers.codex.rpc : ThreadMetadata, Turn;
+	import cydo.agent.drivers.codex.thread_items : translateThreadHistory;
+	import cydo.protocol : SessionInitEvent, SessionMetadataEvent;
+
+	foreach (status; ["completed", "inProgress"])
+	foreach (resumeBeforeLoad; [true, false])
+	{
+		auto fixture = new DriverHistoryPipelineFixture;
+		auto pipeline = fixture.pipeline;
+		enum tid = DriverHistoryPipelineFixture.tid;
+		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+		pipeline.host_.onHistorySubscribed = (int) {};
+
+		auto recordUnavailable = pipeline.host_.reportUnavailableHistory;
+		pipeline.host_.makeTaskDiagnosticEventJson =
+			(string subject, string body) => `{"type":"cydo/task_diagnostic"}`;
+		pipeline.host_.reportUnavailableHistory = (int t, const ref TaskHistoryResolution resolution) {
+			recordUnavailable(t, resolution);
+			pipeline.appendTaskDiagnostic(t, "Failed to load session history", "");
+		};
+		auto ws = new StubWebSocketAdapter();
+		scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+		pipeline.handleRequestHistory(ws, tid);
+
+		void resume()
+		{
+			SessionInitEvent init;
+			init.session_id = fixture.sessionId;
+			init.model = "resume-model";
+			pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(toJson(init), "resume raw"));
+			if (resumeBeforeLoad)
+				pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(toJson(init), "duplicate raw"));
+
+			SessionMetadataEvent metadata;
+			metadata.model = "resume-model";
+			pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(toJson(metadata), "metadata raw"));
+		}
+		if (resumeBeforeLoad)
+			resume();
+
+		ThreadMetadata thread;
+		thread.id = fixture.sessionId;
+		Turn turn;
+		turn.id = "test-turn";
+		turn.status = status;
+		try
+		{
+			fixture.reads[0].fulfill(
+				DriverHistory(translateThreadHistory(thread, [turn], [], "SYSTEM"), 1));
+		}
+		catch (Exception failure)
+		{
+			fixture.reads[0].reject(failure);
+		}
+		drainNextTicks();
+		if (!resumeBeforeLoad)
+			resume();
+
+		if (status == "inProgress")
+		{
+			assert(fixture.reports.length == 1);
+			assert(fixture.reports[0].detail ==
+				"Codex turn test-turn is inProgress but no live session runs it");
+		}
+		else
+			assert(fixture.reports.length == 0);
+		assert(ws.sent[0].canFind("task_history_start"));
+		assert(ws.sent[$ - 1].canFind("task_history_end"));
+
+		string[] types(string[] frames)
+		{
+			string[] result;
+			foreach (frame; frames)
+			{
+				auto event = extractEventFromEnvelope(frame);
+				if (event.length > 0)
+					result ~= jsonParse!HistoryBoundaryEvent(event).type;
+			}
+			return result;
+		}
+
+		auto replay = types(ws.sent);
+		auto broadcastTypes = types(fixture.sent);
+		auto prefix = status == "completed" ? ["session/init", "turn/result"] : [];
+		auto resumed = ["session/init", "session/metadata"];
+		if (status == "completed")
+			resumed = resumed[1 .. $];
+		auto expectedReplay = resumeBeforeLoad ? prefix ~ resumed : prefix;
+		if (status == "inProgress")
+			expectedReplay ~= "cydo/task_diagnostic";
+		assert(replay == expectedReplay, format("%s", replay));
+		assert(broadcastTypes == (resumeBeforeLoad ? [] : resumed), format("%s", broadcastTypes));
+		assert(fixture.task.history.rawAt(status == "inProgress" && !resumeBeforeLoad ? 1 : 0) ==
+			(status == "completed" ? toJson(thread) : "resume raw"));
+		assert(fixture.task.history.rawAt(fixture.task.history.length
+			- (status == "inProgress" && resumeBeforeLoad ? 2 : 1)) == "metadata raw");
+	}
+}
 
 unittest
 {

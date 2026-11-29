@@ -950,9 +950,8 @@ test(
       expect(replayDone).toBe(true);
     }).toPass();
 
-    // Exactly one session/init from the JSONL session_meta line.
-    // A second synthetic one would appear if onThreadStarted emitted
-    // a synthetic init on resume (gated by resumeId.length == 0).
+    // Driver history supplies the single session/init in replay.
+    // The history pipeline drops the resumed session's duplicate.
     expect(sessionInitInReplay).toBe(1);
     expect(sessionMetadataInReplay).toContainEqual(
       expect.objectContaining({ model: modelBeforeRestart }),

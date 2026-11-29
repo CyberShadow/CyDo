@@ -1479,10 +1479,16 @@ unittest
 	auto lateConnection = new TestCodexConnection;
 	auto lateServer = makeTestAppServerProcess(lateConnection);
 	auto lateSession = new CodexSession(lateServer, 2, SessionConfig.init, "SYSTEM");
+	@JSONPartial static struct EventType { string type; }
+	string[] resumeEvents;
+	lateSession.onOutput = (TranslatedEvent event) {
+		resumeEvents ~= jsonParse!EventType(event.translated).type;
+	};
 	ThreadStartResult lateStarted;
 	lateStarted.thread.id = "codex-late-id";
 	lateSession.onThreadStarted(lateStarted, "codex-late-id", "test-model",
 		"/test/workdir", `{"thread":{"id":"codex-late-id"}}`);
+	assert(resumeEvents == ["session/init", "session/metadata"]);
 	string delivered;
 	lateSession.onNativeSessionStarted = (string sessionId) { delivered = sessionId; };
 	assert(delivered == "codex-late-id");
@@ -2267,10 +2273,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		initEv.agent           = "codex";
 		initEv.agent_name      = agentName_;
 
-		// On resume the JSONL-derived session_meta line provides a canonical
-		// session/init; a second synthetic one here would duplicate it.
-		if (resumeId.length == 0)
-			output_.publish(TranslatedEvent(toJson(initEv), rawResultJson.length > 0 ? rawResultJson : null));
+		// The history generation keeps the first init (see the pipeline);
+		// a resumed session bootstraps its own events if the history supplies none.
+		output_.publish(TranslatedEvent(toJson(initEv), rawResultJson.length > 0 ? rawResultJson : null));
 
 		SessionMetadataEvent metadataEv;
 		metadataEv.model = model;

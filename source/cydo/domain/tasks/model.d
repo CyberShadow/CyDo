@@ -286,6 +286,16 @@ public:
             : null;
     }
 
+    /// Search the events already held by the current generation.
+    bool anyEvent(scope bool delegate(const(char)[] envelope) predicate) const
+    {
+        assertInitialized();
+        foreach (ref event; state_ == State.loaded ? history_ : pendingEvents_)
+            if (predicate(cast(const(char)[]) event.unsafeContents))
+                return true;
+        return false;
+    }
+
     /// Timestamp parsed from the envelope of the most recent event, or 0.
     long lastEventTs() const
     {
@@ -457,16 +467,18 @@ public:
         return generation_;
     }
 
-    void completeDriverLoad(ulong generation, LoadedHistory loaded, ubyte mode)
+    void completeDriverLoad(ulong generation, LoadedHistory loaded, ubyte mode,
+        scope bool delegate(const(char)[] envelope) skipPending = null)
     {
         assert(generation == generation_, "Driver load completed for a reset store");
         assert(state_ == State.loading && isDriverServed);
         historyMode_ = mode;
-        install(loaded);
+        install(loaded, skipPending);
     }
 
 private:
-    void install(ref LoadedHistory loaded)
+    void install(ref LoadedHistory loaded,
+        scope bool delegate(const(char)[] envelope) skipPending = null)
     {
         foreach (i, ref ev; loaded.history)
         {
@@ -476,6 +488,8 @@ private:
         }
         foreach (i, ref ev; pendingEvents_)
         {
+            if (skipPending !is null && skipPending(cast(const(char)[]) ev.unsafeContents))
+                continue;
             history_ ~= ev;
             rawSource_ ~= (i < pendingRaw_.length ? pendingRaw_[i] : null);
             sourceLine_ ~= noSourceLine;
