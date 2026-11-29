@@ -22,16 +22,28 @@ import {
 } from "../lib/localFileLinks";
 
 import type {
+  Definition,
   Link,
   Root,
   RootContent,
   PhrasingContent,
+  LinkReference,
+  ImageReference,
   ListItem as MdastListItem,
   Table,
   TableRow,
   TableCell,
   Parent,
 } from "mdast";
+
+interface ReferenceQuote {
+  markdown: string;
+  definition: readonly [key: string, source: string];
+}
+
+const ReferenceQuoteContext = createContext<
+  ReadonlyMap<FileLinkNode, ReferenceQuote>
+>(new Map());
 
 // Render the full AST root
 export function MdastRenderer({
@@ -41,16 +53,19 @@ export function MdastRenderer({
   ast: Root;
   blockSource: ReadonlyMap<RootContent, string>;
 }): VNode {
-  return h(
-    Fragment,
-    null,
-    ast.children.map((node, i) => (
-      <BlockNode
-        key={i}
-        node={decodeDestinations(node)}
-        markdown={blockSource.get(node)}
-      />
-    )),
+  const definitions = new Map<string, Definition>();
+  for (const node of ast.children) collectDefinitions(node, definitions);
+  const quotes = new Map<FileLinkNode, ReferenceQuote>();
+  return (
+    <ReferenceQuoteContext.Provider value={quotes}>
+      {ast.children.map((node, i) => (
+        <BlockNode
+          key={i}
+          node={resolveDestinations(node, definitions, quotes)}
+          markdown={blockSource.get(node)}
+        />
+      ))}
+    </ReferenceQuoteContext.Provider>
   );
 }
 
@@ -61,6 +76,24 @@ function isParent(
   return "children" in node;
 }
 
+function referenceKey(
+  node: Definition | LinkReference | ImageReference,
+): string {
+  return (node.label ?? node.identifier).toLowerCase().replace(/\s+/g, " ");
+}
+
+function collectDefinitions(
+  node: RootContent,
+  definitions: Map<string, Definition>,
+) {
+  if (node.type === "definition") {
+    const key = referenceKey(node);
+    if (!definitions.has(key)) definitions.set(key, node);
+  } else if ("children" in node) {
+    for (const child of node.children) collectDefinitions(child, definitions);
+  }
+}
+
 function decodeInlineDestination(url: string): string {
   // Incremark already processes inline backslash escapes. Protect the
   // remaining literal backslashes so the decoder only touches references.
@@ -68,17 +101,102 @@ function decodeInlineDestination(url: string): string {
   return decodeString(url.replaceAll("\\", "\\\\"));
 }
 
-function decodeDestinations(node: RootContent): RootContent {
-  const decoded =
-    node.type === "link" || node.type === "image"
-      ? { ...node, url: decodeInlineDestination(node.url) }
+// Incremark's marked engine exposes marked strings with references still encoded.
+// R1: Decode inline URL references once. The parser already handles escapes.
+// R2: Strip definition angle delimiters and decode raw escapes and references.
+// R3: Resolve AST references by normalized label, first definition wins; unwrap inner links and keep unresolved references literal.
+// R4: Reconstruct unresolved references only from AST children, alt, and label.
+// A1: The definition regex truncates space-bearing angles and misses multiline definitions.
+// A2: Escaped label brackets can arrive as nested reference nodes.
+// A3: Whitespace-separated references can arrive merged.
+// A4: Escaped and unescaped inline ampersand entities can have identical URLs.
+// A5: Autolink entities decode just as they do in marked's rendered HTML.
+// A6: Unresolved image alt and reference labels are plain strings with literal markup.
+// A7: Prefer the outer link for nested anchors; some inner references arrive flattened as text.
+// A10: Inline Markdown in image alt remains literal without re-parsing.
+// A11: Web URLs use browser serialization, which can differ from marked's encodeURI.
+// A12: A definition's escaped entity remains literal where marked would decode it.
+// A13: When quoted documents conflict on a reference label, the first definition wins.
+// A17: Incremark treats an ordered list starting at zero as starting at one.
+// A18: The definition regex can truncate titles containing nested quotes.
+// A19: Incremark can extract a definition immediately after prose where marked keeps it as text.
+function resolveDestinations(
+  node: RootContent,
+  definitions: ReadonlyMap<string, Definition>,
+  quotes: Map<FileLinkNode, ReferenceQuote>,
+  insideLink = false,
+): RootContent {
+  if (node.type === "link" || node.type === "image") {
+    node = { ...node, url: decodeInlineDestination(node.url) };
+  }
+  let reference: LinkReference | ImageReference | undefined;
+  let resolvedDefinition: Definition | undefined;
+  if (
+    (!insideLink && node.type === "linkReference") ||
+    node.type === "imageReference"
+  ) {
+    const definition = definitions.get(referenceKey(node));
+    if (definition) {
+      reference = node;
+      resolvedDefinition = definition;
+      const { url, title } = definition;
+      // Incremark leaves definition escapes and references raw, along
+      // with the angle delimiters on explicit definitions.
+      const destination = decodeString(
+        url.startsWith("<") && url.endsWith(">") ? url.slice(1, -1) : url,
+      );
+      node =
+        node.type === "linkReference"
+          ? { type: "link", children: node.children, url: destination, title }
+          : { type: "image", alt: node.alt, url: destination, title };
+    }
+  }
+  node =
+    "children" in node
+      ? ({
+          ...node,
+          children: resolveChildren(
+            node.children,
+            definitions,
+            quotes,
+            insideLink || node.type === "link",
+          ),
+        } as RootContent)
       : node;
-  return "children" in decoded
-    ? ({
-        ...decoded,
-        children: decoded.children.map(decodeDestinations),
-      } as RootContent)
-    : decoded;
+  if (
+    reference &&
+    resolvedDefinition &&
+    (node.type === "link" || node.type === "image")
+  ) {
+    const label = reference.label ?? reference.identifier;
+    const content =
+      node.type === "link"
+        ? node.children.map(labelMarkdown).join("")
+        : escapeLabel(node.alt ?? "");
+    const markdown = `${node.type === "image" ? "!" : ""}[${content}][${label}]`;
+    const { title, url } = resolvedDefinition;
+    const definition = `[${resolvedDefinition.label ?? resolvedDefinition.identifier}]: ${url}${title == null ? "" : ` "${title}"`}`;
+    quotes.set(node, {
+      markdown,
+      definition: [referenceKey(resolvedDefinition), definition],
+    });
+  }
+  return node;
+}
+
+function resolveChildren(
+  children: readonly RootContent[],
+  definitions: ReadonlyMap<string, Definition>,
+  quotes: Map<FileLinkNode, ReferenceQuote>,
+  insideLink: boolean,
+): RootContent[] {
+  return children.flatMap((child) =>
+    insideLink &&
+    (child.type === "link" ||
+      (child.type === "linkReference" && definitions.has(referenceKey(child))))
+      ? resolveChildren(child.children, definitions, quotes, insideLink)
+      : [resolveDestinations(child, definitions, quotes, insideLink)],
+  );
 }
 
 // Render a block-level node
@@ -331,6 +449,17 @@ function InlineChildren({ nodes }: { nodes: PhrasingContent[] }): VNode {
   );
 }
 
+function referenceSuffix(node: LinkReference | ImageReference): string {
+  switch (node.referenceType) {
+    case "shortcut":
+      return "";
+    case "collapsed":
+      return "[]";
+    case "full":
+      return `[${node.label ?? node.identifier}]`;
+  }
+}
+
 // Render a single inline/phrasing node
 function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
   switch (node.type) {
@@ -358,7 +487,15 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
       return <code>{node.value}</code>;
     case "link":
     case "image":
-      return <InlineLink node={node} />;
+      return <AnnotatedInlineLink node={node} />;
+    case "linkReference":
+      return (
+        <>
+          [<InlineChildren nodes={node.children} />]{referenceSuffix(node)}
+        </>
+      );
+    case "imageReference":
+      return <>{`![${node.alt ?? ""}]${referenceSuffix(node)}`}</>;
     case "break":
       return <br />;
     case "html":
@@ -512,6 +649,14 @@ function labelMarkdown(node: PhrasingContent): string {
     case "image":
     case "link":
       return linkMarkdown(node);
+    case "linkReference":
+      return (
+        escapeLabel("[") +
+        node.children.map(labelMarkdown).join("") +
+        escapeLabel("]" + referenceSuffix(node))
+      );
+    case "imageReference":
+      return escapeLabel(`![${node.alt ?? ""}]${referenceSuffix(node)}`);
     case "break":
       return "\\\n";
     default:
@@ -540,6 +685,21 @@ function linkMarkdown(node: FileLinkNode): string {
   const title =
     node.title == null ? "" : ' "' + node.title.replace(/[\\"]/g, "\\$&") + '"';
   return label + "(" + url + title + ")";
+}
+
+function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
+  const quote = useContext(ReferenceQuoteContext).get(node);
+  const link = <InlineLink node={node} />;
+  return quote ? (
+    <span
+      data-markdown={quote.markdown}
+      data-markdown-definition={JSON.stringify(quote.definition)}
+    >
+      {link}
+    </span>
+  ) : (
+    link
+  );
 }
 
 function InlineLink({ node }: { node: FileLinkNode }) {

@@ -688,13 +688,18 @@ describe("Markdown local file quote source", () => {
     },
   );
 
-  it("keeps the visible text of a reference inside a local link label", async () => {
+  it("preserves a literal reference in a quoted local link label", async () => {
     const root = await mount("[a [b]](./file.txt)");
     const link = root.querySelector(".local-file-link")!;
     expect(link.querySelector(".local-file-link-label")!.textContent).toBe(
-      "a b",
+      "a [b]",
     );
-    expect(link.getAttribute("data-markdown")).toBe("[a b](./file.txt)");
+    const source = link.getAttribute("data-markdown")!;
+    expect(source).toBe(String.raw`[a \[b\]](./file.txt)`);
+
+    const reparsed = await mount(`${source}\n\n[b]: x`);
+    const labels = reparsed.querySelectorAll(".local-file-link-label");
+    expect(Array.from(labels, (label) => label.textContent)).toEqual(["a [b]"]);
   });
 
   it("keeps an all-space inline code label the same length after reparsing", async () => {

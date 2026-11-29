@@ -203,7 +203,7 @@ it("updates the same chip when task context changes behind memoized Markdown", a
   expect(chip.title).toBe(newTitle);
 });
 
-it("renders only the label for a task reference nested in a web link", async () => {
+it("renders the label of a task link nested in a web link", async () => {
   const { root } = await mount("[[7](/task/7)](https://example.com)");
   const anchors = root.querySelectorAll("a");
   expect(anchors).toHaveLength(1);

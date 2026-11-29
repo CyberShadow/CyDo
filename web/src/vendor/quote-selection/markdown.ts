@@ -195,6 +195,7 @@ for (let level = 2; level <= 6; ++level) {
 }
 
 const sourceAttribute = "data-markdown";
+const definitionAttribute = "data-markdown-definition";
 const partAttribute = "data-markdown-part";
 
 // File previews sit between paragraph segments. The last segment must
@@ -374,6 +375,15 @@ function partialCloneAncestors(
 }
 
 export function insertMarkdownSyntax(root: DocumentFragment): void {
+  const definitions = new Map<string, string>();
+  for (const el of root.querySelectorAll(`[${definitionAttribute}]`)) {
+    if (el.closest(`[${sourceAttribute}=""]`)) continue;
+    const [key, source] = JSON.parse(el.getAttribute(definitionAttribute)!) as [
+      string,
+      string,
+    ];
+    if (!definitions.has(key)) definitions.set(key, source);
+  }
   const sources = replaceMarkdownSource(root);
   const nodeIterator = document.createNodeIterator(
     root,
@@ -411,6 +421,12 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
   }
 
   restoreMarkdownSource(root, sources);
+  if (definitions.size > 0) {
+    const block = document.createElement("span");
+    block.style.whiteSpace = "pre-wrap";
+    block.textContent = "\n\n" + [...definitions.values()].join("\n");
+    root.append(block);
+  }
 }
 
 export function extractFragment(
@@ -436,6 +452,7 @@ export function extractFragment(
   ]) {
     ancestor.removeAttribute(sourceAttribute);
     ancestor.removeAttribute(partAttribute);
+    ancestor.removeAttribute(definitionAttribute);
   }
   if (selector) {
     const contentElement = fragment.querySelector(selector);
