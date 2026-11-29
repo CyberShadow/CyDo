@@ -209,7 +209,8 @@ export type ParseResult =
         | "missing_node"
         | "no_tree"
         | "word_boundary"
-        | "signed_descriptor";
+        | "signed_descriptor"
+        | "heredoc_operator";
       span: ParsedShellSpan;
     }>
   | Readonly<{
@@ -3542,6 +3543,19 @@ function finalizeDocument(
       } satisfies ParsedShellCommand;
     });
     const mappedProgram = mapRedirectedUnitIds(program, redirectIdByNativeId);
+    // A native << token may absorb an adjacent word. Preserve failures
+    // from normalization before checking the published operator spans.
+    for (const redirect of redirectResult.redirects) {
+      if (redirect.kind !== "heredoc") continue;
+      const { start, end } = redirect.operatorSpan;
+      if (source.slice(start, end) !== "<<")
+        return {
+          ok: false,
+          reason: "unsafe_shell_syntax",
+          issue: "heredoc_operator",
+          span: redirect.operatorSpan,
+        };
+    }
     return {
       ok: true,
       document: {

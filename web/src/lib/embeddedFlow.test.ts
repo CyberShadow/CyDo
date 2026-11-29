@@ -451,3 +451,70 @@ it("reuses Python analysis across output contexts", async () => {
   expect(await analyzeEmbedded(captured, source)).toBe(flow);
   expect(getCachedEmbeddedAnalysis(captured, source)).toBe(flow);
 });
+
+it.each(["cat -", "cat -n", "sort -u", "mysql -uroot"])(
+  "rejects a published heredoc operator that absorbs a word after %s",
+  async (command) => {
+    const source = command + "<<E\nx\nE";
+    const start = command.lastIndexOf(" ") + 1;
+    await expect(shellParser.loadParsedShellDocument(source)).resolves.toEqual({
+      ok: false,
+      reason: "unsafe_shell_syntax",
+      issue: "heredoc_operator",
+      span: { start, end: command.length + 2 },
+    });
+    await expect(
+      analyzeEmbedded(toolProgram("bash"), source),
+    ).resolves.toBeNull();
+  },
+);
+
+it.each([
+  ["cat <<-F\ny\nF", "indented", { start: 17, end: 20 }],
+  ["cat <<'x-y'\ny\nx-y", "unsupported_delimiter", { start: 19, end: 24 }],
+  ["cat <<F\ny\nF ", "incomplete", { start: 17, end: 24 }],
+  ["cat >a <<A\nx\\\nA\nA", "terminator_mismatch", { start: 27, end: 28 }],
+] as const)(
+  "preserves the normalization failure %s after a glued operator",
+  async (tail, issue, span) => {
+    const source = "cat -<<E\nx\nE\n" + tail;
+    await expect(
+      shellParser.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue,
+      span,
+    });
+  },
+);
+
+it.each([
+  ["command substitution", "echo \"$(cat -<<'EOF'\nbody\nEOF\n)\""],
+  ["subshell", "(cat -<<E\nbody\nE\n)"],
+  ["if body", "if true; then cat -<<E\nbody\nE\nfi"],
+  ["for body", "for i in 1; do cat -<<E\nbody\nE\ndone"],
+  ["function body", "f() { cat -<<E\nbody\nE\n}"],
+  [
+    "commit message substitution",
+    "git commit -m \"$(cat -<<'EOF'\nmsg\nEOF\n)\"",
+  ],
+])("keeps rich siblings of an unpublished heredoc in a %s", async (_, tail) => {
+  const source = "cat > a.md <<'A'\n# a\nA\n" + tail;
+  const parsed = await shellParser.loadParsedShellDocument(source);
+  expect(parsed.ok).toBe(true);
+  if (!parsed.ok) throw new Error("expected a Bash document");
+  expect(parsed.document.redirects.map(({ kind }) => kind)).toEqual([
+    "file",
+    "heredoc",
+  ]);
+  const flow = await analyzeEmbedded(toolProgram("bash"), source);
+  expect(flow?.text).toBe(source);
+  expect(
+    buildFlowSourceTree(flow!).segments.flatMap((segment) =>
+      segment.kind === "embed" && segment.presentation?.kind === "rich"
+        ? [segment.content.language]
+        : [],
+    ),
+  ).toEqual(["markdown"]);
+});
