@@ -174,11 +174,33 @@ For a browserless test, add a `*.test.ts` file in `tests/harness/` or
 `tests/backend/` and register it with
 `harnessTest(title, options, async ({ client, agentType, backend }) => { … })`
 from `tests/lib/harness.ts`. Drive the backend through the client and use
-`client.waitFor` to assert on reduced task state. For markup rendered from
-task state, use `renderTaskPane` or `renderSidebar` and query the real
-component tree with `one` or `all`. The probe covers element presence,
-text and attributes. Use Playwright for computed CSS visibility, layout,
-effects, interactions and rendering paths that depend on browser globals. In `harness`, set `only` or
+`client.waitFor` to assert on reduced task state.
+For markup rendered from task state, build a view with `taskView(client,
+tid)` or `welcomeView(client)` and query it with the locator adapter from
+`web/src/headless/locator.ts`. It runs the pinned Playwright engine on an
+isolated DOM snapshot of the real components and supports `locator`,
+`getByText`, `filter`, `first`/`last`/`nth`, the reads `count`,
+`isVisible`, `textContent` and `getAttribute`, and `expect(...)` with
+`toBeVisible`, `toHaveCount`, `toHaveText`, `toContainText`,
+`toHaveAttribute` and `toBeEnabled`/`toBeDisabled`. When porting a
+browser assertion, copy master's chain literally. The only rewrites are
+`page` → view, `[style*="display: contents"]` → `view.pane`, and dropping
+`{timeout}`. Tag each site `// master <spec>:<line>`. A strengthening is
+an extra tagged expectation, never a replacement. S2 requires a unique
+user-message row containing the submitted prompt. The first prompt can appear
+with the session-start preface in a system-styled user row. `:visible` means
+"present in the snapshot". The adapter throws if a `:visible` step
+matches more than one element, or matches inside a subtree hidden by
+`hidden`, inline `display:none`/`visibility:hidden`, a closed `<details>`
+or a desktop-hidden stylesheet rule. A two-compound descendant or child
+selector checks its matched ancestor.
+Other non-subject `:visible` compounds fail explicitly. Native pseudos
+require parity coverage and an allowlist entry. Each V1 ledger ID
+authorizes one source-mapped call site and one visible step. The
+markup-hidden check still applies to every candidate in the active pane. Positive
+visibility reads also check their resolved match for markup-hidden ancestors.
+Role queries, layout, computed style, interactive CSS state pseudos,
+interactions and hiddenness assertions stay in Playwright. In `harness`, set `only` or
 `except` with a `because` string when an agent capability restricts the test.
 The runner checks backend exit and unknown agent data after the test.
 Use `allowUnknownAgentData` only in tests that assert on that data themselves.

@@ -906,7 +906,7 @@ EOF
               };
               node = {
                 inputs = [];
-                command = "env CYDO_SHELL_PARSER_ASSETS=${self.packages.${system}.frontend}/dist/assets node ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
+                command = "env CYDO_SHELL_PARSER_ASSETS=${self.packages.${system}.frontend}/dist/assets node --enable-source-maps ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
               };
             }.${runner};
           in pkgs.stdenv.mkDerivation ({
@@ -1326,6 +1326,8 @@ EOF
                 entryPoints: process.argv.slice(2),
                 bundle: true,
                 splitting: true,
+                sourcemap: "inline",
+                sourcesContent: false,
                 platform: "node",
                 format: "esm",
                 target: "node22",

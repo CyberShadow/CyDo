@@ -126,13 +126,14 @@ export class HarnessClient {
 
   async waitFor<T>(
     label: string | (() => string),
-    find: () => T | undefined | false,
+    find: () => T | undefined | false | Promise<T | undefined | false>,
     timeoutMs = 540_000,
   ): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       this.assertHealthy();
-      const result = find();
+      const sample = find();
+      const result = sample instanceof Promise ? await sample : sample;
       if (result !== undefined && result !== false) return result;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }

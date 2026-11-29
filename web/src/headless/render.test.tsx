@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import {
   applyTaskControl,
@@ -6,7 +6,17 @@ import {
   requestHistoryReply,
 } from "../taskFrames";
 import { makeTaskState, type Block } from "../types";
-import { all, one, renderSidebar, renderTaskPane } from "./render";
+import type { HarnessClient } from "./client";
+import { closeSnapshots } from "./snapshot";
+import {
+  all,
+  follow,
+  one,
+  renderSidebar,
+  renderTaskPane,
+  taskView,
+  welcomeView,
+} from "./render";
 
 function fixture() {
   const task = makeTaskState(1);
@@ -127,5 +137,122 @@ it("rejects a composer while the InputBox draft recovery effect is pending", () 
   client.tasks.set(1, recovered);
   expect(() => renderTaskPane(client, 1)).toThrow(
     "pending InputBox draft recovery effect",
+  );
+});
+
+function viewFixture() {
+  const { client, task } = fixture();
+  const workspace = "Workspace";
+  const projectPath = "/workspace/project";
+  Object.assign(task, { title: "Project root", workspace, projectPath });
+  client.tasks.set(2, {
+    ...makeTaskState(2),
+    title: "Child task",
+    parentTid: 1,
+    workspace,
+    projectPath,
+  });
+  client.tasks.set(3, { ...makeTaskState(3), title: "Ungrouped root" });
+  const frames: HarnessClient["frames"] = [
+    { type: "workspaces_list", workspaces: [] },
+    {
+      type: "workspaces_list",
+      workspaces: [
+        {
+          name: workspace,
+          projects: [{ name: "My Project", path: projectPath }],
+        },
+      ],
+    },
+  ];
+  const waitFor: HarnessClient["waitFor"] = async (label, find) => {
+    const result = await find();
+    if (result === false || result === undefined)
+      throw new Error(
+        `Unsatisfied view assertion: ${typeof label === "string" ? label : label()}`,
+      );
+    return result;
+  };
+  // Views read only these client fields. This fixture has no live connection.
+  return { ...client, frames, waitFor } as HarnessClient;
+}
+
+afterAll(closeSnapshots);
+
+it("renders one active task pane alongside the real Sidebar", async () => {
+  const view = taskView(viewFixture(), 1);
+  const app = view.locator(".app.has-sidebar");
+  expect(await app.locator("a.sidebar-item[data-tid='1']").count()).toBe(1);
+  expect(await app.locator("div[data-tid='2']").count()).toBe(0);
+  expect(await view.activePane.getAttribute("data-tid")).toBe("1");
+  expect(await view.activePane.locator(".btn-banner-archive").count()).toBe(1);
+});
+
+it("renders project and ungrouped roots from the latest workspace list in the welcome view", async () => {
+  const view = welcomeView(viewFixture());
+  const welcome = view.locator(".app.welcome-page-container");
+  const labels = welcome.locator(".sidebar-item .sidebar-label");
+  expect(await labels.count()).toBe(2);
+  expect(await labels.first().textContent()).toBe("Project root");
+  expect(await labels.last().textContent()).toBe("Ungrouped root");
+  expect(await view.locator(".app.has-sidebar").count()).toBe(0);
+});
+
+it("follows a welcome link into its project task pane", async () => {
+  const view = welcomeView(viewFixture());
+  const link = view.locator("a.sidebar-item", { hasText: "Project root" });
+  expect(await link.getAttribute("href")).toBe("/Workspace/My Project/task/1");
+  const destination = await follow(link, 1);
+  expect(await destination.activePane.getAttribute("data-tid")).toBe("1");
+});
+
+it("follows a Sidebar link into a different task pane", async () => {
+  const view = taskView(viewFixture(), 1);
+  const link = view.locator("a.sidebar-item[data-tid='3']");
+  const destination = await follow(link, 3);
+  expect(await destination.activePane.getAttribute("data-tid")).toBe("3");
+});
+
+it("rejects a Sidebar link for the wrong task", async () => {
+  const view = taskView(viewFixture(), 1);
+  const link = view.locator("a.sidebar-item[data-tid='1']");
+  await expect(follow(link, 2)).rejects.toThrow(/Navigation identity/);
+});
+
+it("requires a single link before following it", async () => {
+  const view = welcomeView(viewFixture());
+  await expect(follow(view.locator("a.sidebar-item"), 1)).rejects.toThrow(
+    /strict mode violation/,
+  );
+});
+
+it("follows a nested welcome label through its enclosing anchor", async () => {
+  const view = welcomeView(viewFixture());
+  const label = view.locator("a.sidebar-item .sidebar-label", {
+    hasText: "Project root",
+  });
+  const destination = await follow(label, 1);
+  expect(await destination.activePane.getAttribute("data-tid")).toBe("1");
+});
+
+it("follows a nested Sidebar label through its enclosing task row", async () => {
+  const view = taskView(viewFixture(), 1);
+  const label = view.locator("a.sidebar-item[data-tid='3'] .sidebar-label");
+  const destination = await follow(label, 3);
+  expect(await destination.activePane.getAttribute("data-tid")).toBe("3");
+});
+
+it("rejects a visible element with no enclosing navigation identity", async () => {
+  const view = welcomeView(viewFixture());
+  await expect(
+    follow(view.locator(".app.welcome-page-container"), 1),
+  ).rejects.toThrow(/Navigation identity/);
+});
+
+it("rejects the active pane as a navigation target even with a matching data-tid", async () => {
+  const view = taskView(viewFixture(), 1);
+  expect(await view.activePane.getAttribute("data-tid")).toBe("1");
+  await expect(follow(view.activePane, 1)).rejects.toThrow(
+    /Navigation identity data-tid/,
   );
 });

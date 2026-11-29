@@ -1,0 +1,561 @@
+export type LocatorFilter = {
+  hasText?: string | RegExp;
+  has?: LocatorStep[];
+};
+
+export type LocatorStep =
+  | ["locator", string, LocatorFilter?]
+  | ["getByText", string | RegExp, { exact?: boolean }?]
+  | ["filter", LocatorFilter]
+  | ["first" | "last" | "rescope"]
+  | ["nth", number];
+
+export type LocatorMatcher =
+  | "toBeVisible"
+  | "toHaveCount"
+  | "toHaveText"
+  | "toContainText"
+  | "toHaveAttribute"
+  | "toBeEnabled"
+  | "toBeDisabled";
+
+export type LocatorOutcome = {
+  op:
+    | LocatorMatcher
+    | "ids"
+    | "count"
+    | "textContent"
+    | "getAttribute"
+    | "property"
+    | "isVisible"
+    | "waitFor";
+  args?: (string | RegExp | number)[];
+  value?: string[] | number | string | boolean | null;
+  pass?: boolean;
+  not?: boolean;
+  error?:
+    | "strict"
+    | "VisibleAmbiguity"
+    | "VisibleHidden"
+    | "UnsupportedProbeOperation";
+};
+
+export type LocatorCase = {
+  name: string;
+  html: string;
+  css?: "app";
+  pane?: string;
+  chain: LocatorStep[];
+  node: LocatorOutcome;
+  browser?: LocatorOutcome | "n/a";
+};
+
+function ids(
+  name: string,
+  html: string,
+  chain: LocatorStep[],
+  ...value: string[]
+): LocatorCase {
+  return { name, html, chain, node: { op: "ids", value } };
+}
+
+const nestedText = '<div id="scope"><b id="inner">Hello   World</b></div>';
+const rows =
+  '<div id="a" class="row">First</div><div id="b" class="row">Second</div>';
+const selectOptions =
+  '<select><option id="a">First</option><option id="b" selected>Second</option></select>';
+
+function unsupportedIds(
+  name: string,
+  html: string,
+  selector: string,
+  ...value: string[]
+): LocatorCase {
+  return {
+    name,
+    html,
+    chain: [["locator", selector]],
+    node: { op: "ids", error: "UnsupportedProbeOperation" },
+    browser: { op: "ids", value },
+  };
+}
+
+const strictOperations: LocatorOutcome[] = [
+  { op: "textContent" },
+  { op: "getAttribute", args: ["id"] },
+  { op: "isVisible" },
+  { op: "toBeVisible" },
+  { op: "toHaveText", args: ["First"] },
+  { op: "toContainText", args: ["First"] },
+  { op: "toHaveAttribute", args: ["id", "a"] },
+  { op: "toBeEnabled" },
+  { op: "toBeDisabled" },
+];
+
+function hidden(
+  name: string,
+  html: string,
+  chain: LocatorStep[] = [["locator", "#target:visible"]],
+  css?: "app",
+): LocatorCase {
+  return {
+    name,
+    html,
+    chain,
+    css,
+    node: { op: "toBeVisible", error: "VisibleHidden" },
+    browser: { op: "toBeVisible", pass: false },
+  };
+}
+
+export const locatorCases: LocatorCase[] = [
+  ids(
+    "text includes the scope root",
+    '<b id="scope">Hello</b>',
+    [
+      ["locator", "#scope"],
+      ["getByText", "Hello"],
+    ],
+    "scope",
+  ),
+  ids(
+    "lax text folds case and whitespace and selects the deepest match",
+    nestedText,
+    [["getByText", "HELLO WORLD"]],
+    "inner",
+  ),
+  ids(
+    "exact text normalizes whitespace",
+    nestedText,
+    [["getByText", "Hello World", { exact: true }]],
+    "inner",
+  ),
+  ids("exact text keeps case", nestedText, [
+    ["getByText", "hello world", { exact: true }],
+  ]),
+  ids(
+    "a regex runs on raw text",
+    nestedText,
+    [["getByText", /^Hello {3}World$/]],
+    "inner",
+  ),
+  ids("CSS excludes the scope root", nestedText, [
+    ["locator", "#scope"],
+    ["locator", "div"],
+  ]),
+  ids(
+    "a compound cannot use an ancestor outside the scope",
+    '<div id="outside"><div id="scope"><b id="a" class="row">Text</b></div></div>',
+    [
+      ["locator", "#scope"],
+      ["locator", "#outside .row"],
+    ],
+  ),
+  ids(
+    "hasText filters the candidate's own subtree",
+    rows,
+    [["locator", ".row", { hasText: "second" }]],
+    "b",
+  ),
+  ids(
+    "has locates descendants relative to each candidate",
+    '<div id="a" class="row"><b>Needle</b></div><div id="b" class="row"><i>Needle</i></div>',
+    [
+      ["locator", ".row"],
+      [
+        "filter",
+        {
+          has: [
+            ["locator", "b"],
+            ["getByText", "Needle"],
+          ],
+        },
+      ],
+    ],
+    "a",
+  ),
+  ids(
+    "first selects the first match",
+    rows,
+    [["locator", ".row"], ["first"]],
+    "a",
+  ),
+  ids(
+    "last selects the last match",
+    rows,
+    [["locator", ".row"], ["last"]],
+    "b",
+  ),
+  ids(
+    "negative nth counts backward",
+    rows,
+    [
+      ["locator", ".row"],
+      ["nth", -1],
+    ],
+    "b",
+  ),
+  ids("out-of-range nth matches nothing", rows, [
+    ["locator", ".row"],
+    ["nth", 2],
+  ]),
+  ...strictOperations.map(
+    (op): LocatorCase => ({
+      name: `${op.op} rejects multiple matches`,
+      html: rows,
+      chain: [["locator", ".row"]],
+      node: { ...op, error: "strict" },
+    }),
+  ),
+  {
+    name: "toHaveCount accepts multiple matches",
+    html: rows,
+    chain: [["locator", ".row"]],
+    node: { op: "toHaveCount", args: [2] },
+  },
+  {
+    name: "toHaveText normalizes whitespace",
+    html: nestedText,
+    chain: [["locator", "#inner"]],
+    node: { op: "toHaveText", args: ["Hello World"] },
+  },
+  {
+    name: "toContainText matches a normalized substring",
+    html: nestedText,
+    chain: [["locator", "#inner"]],
+    node: { op: "toContainText", args: ["lo Wo"] },
+  },
+  {
+    name: "a text matcher preserves regex flags",
+    html: nestedText,
+    chain: [["locator", "#inner"]],
+    node: { op: "toHaveText", args: [/^hello {3}world$/i] },
+  },
+  {
+    name: "attribute values preserve whitespace",
+    html: '<b title="a  b">Text</b>',
+    chain: [["locator", "b"]],
+    node: { op: "toHaveAttribute", args: ["title", "a b"], pass: false },
+  },
+  {
+    name: "attribute reads return the raw value",
+    html: '<b title="a  b">Text</b>',
+    chain: [["locator", "b"]],
+    node: { op: "getAttribute", args: ["title"], value: "a  b" },
+  },
+  {
+    name: "text reads return the raw value",
+    html: nestedText,
+    chain: [["locator", "#inner"]],
+    node: { op: "textContent", value: "Hello   World" },
+  },
+  {
+    name: "missing attributes return null",
+    html: nestedText,
+    chain: [["locator", "#inner"]],
+    node: { op: "getAttribute", args: ["title"], value: null },
+  },
+  ...(
+    [
+      ["native disabled", "<button disabled>Button</button>", "toBeDisabled"],
+      [
+        "fieldset child",
+        "<fieldset disabled><button>Button</button></fieldset>",
+        "toBeDisabled",
+      ],
+      [
+        "first legend exception",
+        "<fieldset disabled><legend><button>Button</button></legend></fieldset>",
+        "toBeEnabled",
+      ],
+      [
+        "aria-disabled button",
+        '<button aria-disabled="true">Button</button>',
+        "toBeDisabled",
+      ],
+      [
+        "aria-disabled ancestor",
+        '<div aria-disabled="true"><button>Button</button></div>',
+        "toBeDisabled",
+      ],
+    ] satisfies [string, string, LocatorMatcher][]
+  ).map(
+    ([name, html, op]): LocatorCase => ({
+      name,
+      html,
+      chain: [["locator", "button"]],
+      node: { op },
+    }),
+  ),
+  ids(
+    "text queries skip scripts and styles",
+    '<script type="text/plain">Needle</script><style>/* Needle */</style>',
+    [["getByText", "Needle"]],
+  ),
+  ids(
+    "only submit inputs expose their value to text queries",
+    '<input id="submit" type="submit" value="Needle"><input id="text" type="text" value="Needle"><input id="reset" type="reset" value="Needle">',
+    [["getByText", "Needle"]],
+    "submit",
+  ),
+  {
+    ...ids(
+      "style attribute selectors are unsupported",
+      '<div id="a" style="display: contents">Text</div>',
+      [["locator", '[style*="display: contents"]']],
+      "a",
+    ),
+    node: { op: "ids", error: "UnsupportedProbeOperation" },
+    browser: { op: "ids", value: ["a"] },
+  },
+  ids(
+    "implicit tbody",
+    '<table><tr id="a"><td>Text</td></tr></table>',
+    [["locator", "table > tbody > tr"]],
+    "a",
+  ),
+  ids(
+    "default input and button types do not add type attributes",
+    '<input id="a"><button id="b">Text</button>',
+    [["locator", "input:not([type]), button:not([type])"]],
+    "a",
+    "b",
+  ),
+  ...(
+    [
+      ["default input type", "<input>", "input", "type", "text"],
+      [
+        "default button type",
+        "<button>Text</button>",
+        "button",
+        "type",
+        "submit",
+      ],
+      ["select value", selectOptions, "select", "value", "Second"],
+      ["selected option state", selectOptions, "#b", "selected", true],
+      ["unselected option state", selectOptions, "#a", "selected", false],
+    ] satisfies [string, string, string, string, string | boolean][]
+  ).map(
+    ([name, html, selector, property, value]): LocatorCase => ({
+      name,
+      html,
+      chain: [["locator", selector]],
+      node: { op: "property", args: [property], value },
+    }),
+  ),
+  unsupportedIds(
+    "CSS :checked is unsupported",
+    selectOptions,
+    "option:checked",
+    "b",
+  ),
+  ...(
+    [
+      ["enabled", '<button id="target">Button</button>', "target"],
+      ["disabled", '<button id="target" disabled>Button</button>', "target"],
+      ["read-write", '<input id="target">', "target"],
+      ["read-only", '<input id="target" readonly>', "target"],
+      ["default", '<form><button id="target">Submit</button></form>', "target"],
+      ["indeterminate", '<progress id="target"></progress>', "target"],
+      ["placeholder-shown", '<input id="target" placeholder="Text">', "target"],
+      ["focus", '<input id="target">'],
+      ["focus-visible", '<input id="target">'],
+      ["focus-within", '<input id="target">'],
+      ["hover", '<button id="target">Button</button>'],
+      ["active", '<button id="target">Button</button>'],
+    ] satisfies [string, string, ...string[]][]
+  ).map(([state, html, ...value]) =>
+    unsupportedIds(
+      `CSS :${state} is unsupported`,
+      html,
+      `#target:${state}`,
+      ...value,
+    ),
+  ),
+  {
+    name: "textarea content decodes entities",
+    html: "<textarea>one &amp; two</textarea>",
+    chain: [["locator", "textarea"]],
+    node: { op: "textContent", value: "one & two" },
+  },
+  {
+    name: "boolean attributes are empty strings",
+    html: "<button disabled>Text</button>",
+    chain: [["locator", "button"]],
+    node: { op: "getAttribute", args: ["disabled"], value: "" },
+  },
+  ids(
+    "entities are decoded in text selectors",
+    '<b id="a">&lt; &amp; &gt;</b>',
+    [["getByText", "< & >", { exact: true }]],
+    "a",
+  ),
+  {
+    ...ids(
+      "SSR compact style does not match the spaced selector",
+      '<div id="a" style="display:contents">Text</div>',
+      [["locator", '[style*="display: contents"]']],
+    ),
+    node: { op: "ids", error: "UnsupportedProbeOperation" },
+    browser: { op: "ids", value: [] },
+  },
+  ids(
+    "SVG class selectors",
+    '<svg><circle id="a" class="dot" r="4"/></svg>',
+    [["locator", "svg .dot"]],
+    "a",
+  ),
+  ...(["p", "a"] as const).map((tag) => {
+    const inner = tag === "p" ? "div" : tag;
+    return ids(
+      `parser closes ${tag} before ${inner}`,
+      `<${tag} id="outer">Before<${inner} id="inner">Inside</${inner}></${tag}>`,
+      [["locator", "#outer + #inner"]],
+      "inner",
+    );
+  }),
+  unsupportedIds(
+    "Chromium repairs nested buttons into siblings",
+    '<button id="outer">Before<button id="inner">Inside</button></button>',
+    "#outer + #inner",
+    "inner",
+  ),
+  ids(
+    "open details body is visible",
+    '<details open><summary>Title</summary><b id="a">Body</b></details>',
+    [["locator", "#a:visible"]],
+    "a",
+  ),
+  ids("one visible match", rows, [["locator", "#a:visible"]], "a"),
+  ids(
+    "visible ancestor in a compound selector",
+    '<div class="a"><b id="target" class="b">Text</b></div>',
+    [["locator", ".a:visible .b"]],
+    "target",
+  ),
+  ids(
+    "closed details summary is visible",
+    '<details><summary><b id="target">Title</b></summary><div>Body</div></details>',
+    [["locator", "#target:visible"]],
+    "target",
+  ),
+  ...(
+    [
+      [
+        "first cannot mask visible ambiguity",
+        rows,
+        [["locator", ".row:visible"], ["first"]],
+        { op: "ids", value: ["a"] },
+      ],
+      [
+        "last cannot mask a hidden candidate",
+        rows.replace('id="b"', 'id="b" hidden'),
+        [["locator", ".row:visible"], ["last"]],
+        { op: "ids", value: ["a"] },
+      ],
+      [
+        "count cannot mask visible ambiguity",
+        rows,
+        [["locator", ".row:visible"]],
+        { op: "count", value: 2 },
+      ],
+    ] satisfies [string, string, LocatorStep[], LocatorOutcome][]
+  ).map(
+    ([name, html, chain, browser]): LocatorCase => ({
+      name,
+      html,
+      chain,
+      node: { op: browser.op, error: "VisibleAmbiguity" },
+      browser,
+    }),
+  ),
+  hidden("hidden attribute", '<b id="target" hidden>Text</b>'),
+  hidden("inline display none", '<b id="target" style="display:none">Text</b>'),
+  hidden(
+    "inline visibility hidden",
+    '<b id="target" style="visibility:hidden">Text</b>',
+  ),
+  hidden(
+    "inline visibility collapse",
+    '<b id="target" style="visibility:collapse">Text</b>',
+  ),
+  hidden(
+    "closed details body",
+    '<details><summary>Title</summary><b id="target">Body</b></details>',
+  ),
+  hidden(
+    "hidden ancestor in a visible compound",
+    '<div class="a" hidden><b id="target" class="b">Text</b></div>',
+    [["locator", ".a:visible .b"]],
+  ),
+  ...[
+    "tool-view-file",
+    "hamburger-btn",
+    "sidebar-backdrop",
+    "task-panel-mobile-action",
+  ].map((name) =>
+    hidden(
+      `app stylesheet hides .${name}`,
+      `<b id="target" class="${name}">Text</b>`,
+      undefined,
+      "app",
+    ),
+  ),
+  hidden(
+    "app stylesheet hides the first task bar ID child",
+    '<div class="task-bar-id"><b id="target">First</b><b>Second</b></div>',
+    undefined,
+    "app",
+  ),
+  {
+    name: "negative visibility rejects a markup-hidden match",
+    html: '<b id="target" hidden>Text</b>',
+    chain: [["locator", "#target"]],
+    node: { op: "toBeVisible", not: true, error: "VisibleHidden" },
+    browser: { op: "toBeVisible", not: true },
+  },
+  {
+    name: "negative visibility passes on absence",
+    html: "",
+    chain: [["locator", "#missing"]],
+    node: { op: "toBeVisible", not: true },
+  },
+  ...(
+    [
+      [
+        "rescope allows multiple visible elements inside the pane",
+        rows,
+        "#pane",
+        { op: "ids", value: ["a", "b"] },
+      ],
+      [
+        "rescope still rejects hidden elements",
+        rows.replace('id="b"', 'id="b" hidden'),
+        "#pane",
+        { op: "ids", error: "VisibleHidden" },
+      ],
+      [
+        "rescope requires an active-pane anchor",
+        rows,
+        ".outside",
+        { op: "ids", error: "UnsupportedProbeOperation" },
+      ],
+    ] satisfies [string, string, string, LocatorOutcome][]
+  ).map(
+    ([name, content, anchor, node]): LocatorCase => ({
+      name,
+      html: `<div id="pane" class="outside">${content}</div>`,
+      pane: "#pane",
+      chain: [["locator", anchor], ["locator", ".row:visible"], ["rescope"]],
+      node,
+      browser: "n/a",
+    }),
+  ),
+  {
+    name: "an empty span has snapshot presence",
+    html: "<span></span>",
+    chain: [["locator", "span"]],
+    node: { op: "toBeVisible" },
+    browser: { op: "toBeVisible", pass: false },
+  },
+];

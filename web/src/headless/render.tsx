@@ -2,6 +2,13 @@ import { parse } from "node-html-parser";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
+import { buildProjectHref } from "../routing";
+import {
+  locatorView,
+  navigationIdentity,
+  ProbeView,
+  type ProbeLocator,
+} from "./locator";
 import type { HarnessClient } from "./client";
 
 type RenderClient = Pick<
@@ -107,11 +114,13 @@ if (typeof document === "undefined") {
     }),
   });
 }
-const [{ SessionView }, { Sidebar }, { TaskLinkContext }] = await Promise.all([
-  import("../components/SessionView"),
-  import("../components/Sidebar"),
-  import("../components/TaskLink"),
-]);
+const [{ SessionView }, { Sidebar }, { TaskLinkContext }, { WelcomePage }] =
+  await Promise.all([
+    import("../components/SessionView"),
+    import("../components/Sidebar"),
+    import("../components/TaskLink"),
+    import("../components/WelcomePage"),
+  ]);
 
 const unexpectedInteraction = () => {
   throw new Error("The render probe cannot invoke browser event handlers");
@@ -124,7 +133,7 @@ function getTaskHref(...args: unknown[]) {
   return "/task/" + id;
 }
 
-export function renderTaskPane(client: RenderClient, tid: number) {
+function taskMarkup(client: RenderClient, tid: number, projectLayout: boolean) {
   const { connected, devMode, draftStore, tasks } = client;
   if (devMode === undefined)
     throw new Error("Cannot render before server_status sets devMode");
@@ -134,100 +143,165 @@ export function renderTaskPane(client: RenderClient, tid: number) {
   // handlers are stubbed, including Archive, whose presence is meaningful.
   // The task list is loaded and dark theme is fixed for this probe.
   const heicConversion = { available: false };
-  const pane = parse(
-    renderToString(
-      <OverlayProvider>
-        <DevModeContext.Provider value={devMode}>
-          <TaskLinkContext.Provider
-            value={{
-              tasks: new Map(
-                [...tasks.values()].map((task) => [task.uuid, task]),
-              ),
-              getTask: (taskTid) => tasks.get(taskTid),
-              getTaskHref,
-              taskTypes: [],
-            }}
-          >
-            <SessionView
-              task={task}
-              connectionStatus={connected ? "connected" : "disconnected"}
-              tasksLoading={false}
-              isActive
-              onSend={unexpectedInteraction}
-              onInterrupt={unexpectedInteraction}
-              onStop={unexpectedInteraction}
-              onCloseStdin={unexpectedInteraction}
-              onResume={unexpectedInteraction}
-              onPromote={unexpectedInteraction}
-              onFork={unexpectedInteraction}
-              onUndo={unexpectedInteraction}
-              onUnsend={unexpectedInteraction}
-              onBackgroundToolCall={unexpectedInteraction}
-              onApproveRetry={unexpectedInteraction}
-              onUndoConfirm={unexpectedInteraction}
-              onUndoDismiss={unexpectedInteraction}
-              onClearInputDraft={unexpectedInteraction}
-              ordinaryDraftStore={draftStore}
-              onSaveDraft={unexpectedInteraction}
-              theme="dark"
-              onToggleTheme={unexpectedInteraction}
-              onToggleSidebar={unexpectedInteraction}
-              onSetArchived={unexpectedInteraction}
-              onAskUserResponse={unexpectedInteraction}
-              onPermissionPromptResponse={unexpectedInteraction}
-              onPermissionPromptCancelTimeout={unexpectedInteraction}
-              onEditMessage={unexpectedInteraction}
-              onEditRawEvent={unexpectedInteraction}
-              heicConversion={heicConversion}
-              getHeicConversion={() => heicConversion}
-            />
-          </TaskLinkContext.Provider>
-        </DevModeContext.Provider>
-      </OverlayProvider>,
-    ),
-    { blockTextElements: { script: true, noscript: true, style: true } },
+  const sessionMarkup = (
+    <SessionView
+      task={task}
+      connectionStatus={connected ? "connected" : "disconnected"}
+      tasksLoading={false}
+      isActive
+      onSend={unexpectedInteraction}
+      onInterrupt={unexpectedInteraction}
+      onStop={unexpectedInteraction}
+      onCloseStdin={unexpectedInteraction}
+      onResume={unexpectedInteraction}
+      onPromote={unexpectedInteraction}
+      onFork={unexpectedInteraction}
+      onUndo={unexpectedInteraction}
+      onUnsend={unexpectedInteraction}
+      onBackgroundToolCall={unexpectedInteraction}
+      onApproveRetry={unexpectedInteraction}
+      onUndoConfirm={unexpectedInteraction}
+      onUndoDismiss={unexpectedInteraction}
+      onClearInputDraft={unexpectedInteraction}
+      ordinaryDraftStore={draftStore}
+      onSaveDraft={unexpectedInteraction}
+      theme="dark"
+      onToggleTheme={unexpectedInteraction}
+      onToggleSidebar={unexpectedInteraction}
+      onSetArchived={unexpectedInteraction}
+      onAskUserResponse={unexpectedInteraction}
+      onPermissionPromptResponse={unexpectedInteraction}
+      onPermissionPromptCancelTimeout={unexpectedInteraction}
+      onEditMessage={unexpectedInteraction}
+      onEditRawEvent={unexpectedInteraction}
+      heicConversion={heicConversion}
+      getHeicConversion={() => heicConversion}
+    />
   );
-  // InputBox's effect applies the draft and clears task.inputDraft. A
-  // still-pending draft means the initial SSR composer is not authoritative.
-  if (task.inputDraft && pane.querySelector(".input-textarea"))
+  const rendered = renderToString(
+    <OverlayProvider>
+      <DevModeContext.Provider value={devMode}>
+        <TaskLinkContext.Provider
+          value={{
+            tasks: new Map(
+              [...tasks.values()].map((task) => [task.uuid, task]),
+            ),
+            getTask: (taskTid) => tasks.get(taskTid),
+            getTaskHref,
+            taskTypes: [],
+          }}
+        >
+          {projectLayout ? (
+            <div class="app has-sidebar">
+              {sidebarMarkup(client, String(tid))}
+              <div data-tid={tid} style={{ display: "contents" }}>
+                {sessionMarkup}
+              </div>
+            </div>
+          ) : (
+            sessionMarkup
+          )}
+        </TaskLinkContext.Provider>
+      </DevModeContext.Provider>
+    </OverlayProvider>,
+  );
+  // The initial SSR composer cannot represent an InputBox recovery effect.
+  if (task.inputDraft && parse(rendered).querySelector(".input-textarea"))
     throw new Error(
       `Cannot render composer for task ${tid}: pending InputBox draft recovery effect`,
     );
-  return pane;
+  return rendered;
 }
 
-export function renderSidebar(client: RenderClient) {
+export function renderTaskPane(client: RenderClient, tid: number) {
+  return parse(taskMarkup(client, tid, false), {
+    blockTextElements: { script: true, noscript: true, style: true },
+  });
+}
+
+function sidebarMarkup(client: RenderClient, activeTaskId: string | null) {
   // app.tsx:456–480 renders project-scoped tasks. The cell has one
   // workspace/project and the reload starts without a selected task.
   // Use the wide layout with no active filter, attention, or local expansion.
-  return parse(
-    renderToString(
-      <OverlayProvider>
-        <Sidebar
-          tasks={[...client.tasks]
-            .sort(([a], [b]) => a - b)
-            .map(([tid, task]) => ({
-              ...task,
-              tid,
-              hasMessages: task.messages.length > 0,
-            }))}
-          tasksLoading={false}
-          activeTaskId={null}
+  return (
+    <Sidebar
+      tasks={[...client.tasks]
+        .sort(([a], [b]) => a - b)
+        .map(([tid, task]) => ({
+          ...task,
+          tid,
+          hasMessages: task.messages.length > 0,
+        }))}
+      tasksLoading={false}
+      activeTaskId={activeTaskId}
+      attention={new Set()}
+      onSelectTask={unexpectedInteraction}
+      onNewTask={unexpectedInteraction}
+      newTaskHref="/"
+      showBackButton
+      onBack={unexpectedInteraction}
+      backHref="/"
+      getTaskHref={getTaskHref}
+      taskTypes={[]}
+      visible
+      onOpenSearch={unexpectedInteraction}
+      onArchive={unexpectedInteraction}
+    />
+  );
+}
+
+export function renderSidebar(client: RenderClient) {
+  return parse(renderToString(sidebarMarkup(client, null)));
+}
+
+function latestWorkspaces(client: Pick<HarnessClient, "frames">) {
+  const workspaceList = client.frames
+    .filter((frame) => "type" in frame && frame.type === "workspaces_list")
+    .at(-1);
+  if (!workspaceList)
+    throw new Error("Cannot render WelcomePage before workspaces_list");
+  return workspaceList.workspaces;
+}
+
+function projectTaskHref(
+  workspaces: ReturnType<typeof latestWorkspaces>,
+  task: ReturnType<HarnessClient["tasks"]["get"]>,
+  tid: string,
+) {
+  const workspace = workspaces.find(({ name }) => name === task?.workspace);
+  const project = workspace?.projects.find(
+    ({ path }) => path === task?.projectPath,
+  );
+  return workspace && project
+    ? `${buildProjectHref(workspace.name, project.name)}/task/${tid}`
+    : undefined;
+}
+
+function welcomeMarkup(client: Pick<HarnessClient, "frames" | "tasks">) {
+  const workspaces = latestWorkspaces(client);
+  return renderToString(
+    <OverlayProvider>
+      <div class="app welcome-page-container">
+        <WelcomePage
+          workspaces={workspaces}
+          tasks={
+            new Map([...client.tasks.values()].map((task) => [task.uuid, task]))
+          }
+          tasksLoaded
           attention={new Set()}
-          onSelectTask={unexpectedInteraction}
-          onNewTask={unexpectedInteraction}
-          newTaskHref="/"
-          showBackButton
-          onBack={unexpectedInteraction}
-          backHref="/"
-          getTaskHref={getTaskHref}
+          onNavigateToProject={unexpectedInteraction}
+          getProjectHref={buildProjectHref}
+          getTaskHref={(id) =>
+            projectTaskHref(workspaces, client.tasks.get(Number(id)), id) ??
+            getTaskHref(id)
+          }
           taskTypes={[]}
-          visible
-          onOpenSearch={unexpectedInteraction}
-          onArchive={unexpectedInteraction}
+          notices={{}}
+          onRefreshWorkspaces={unexpectedInteraction}
+          scanState="idle"
         />
-      </OverlayProvider>,
-    ),
+      </div>
+    </OverlayProvider>,
   );
 }
 
@@ -254,4 +328,50 @@ export function one(
       `Expected one match for ${selector}, found ${matches.length}`,
     );
   return matches[0];
+}
+
+const navigation = new WeakMap<
+  ProbeView,
+  { client: HarnessClient; welcome: boolean }
+>();
+
+export function taskView(client: HarnessClient, tid: number) {
+  const view = new ProbeView(
+    client.waitFor.bind(client),
+    () => taskMarkup(client, tid, true),
+    `div[data-tid="${tid}"]`,
+  );
+  navigation.set(view, { client, welcome: false });
+  return view;
+}
+
+export function welcomeView(client: HarnessClient) {
+  const view = new ProbeView(client.waitFor.bind(client), () =>
+    welcomeMarkup(client),
+  );
+  navigation.set(view, { client, welcome: true });
+  return view;
+}
+
+export async function follow(link: ProbeLocator, tid: number) {
+  const target = navigation.get(link[locatorView]);
+  if (!target)
+    throw new Error("Cannot follow a link outside a task or welcome view");
+  const { client, welcome } = target;
+  const attribute = welcome ? "href" : "data-tid";
+  const actual = await link[navigationIdentity](attribute);
+  const expected = welcome
+    ? projectTaskHref(
+        latestWorkspaces(client),
+        client.tasks.get(tid),
+        String(tid),
+      )
+    : String(tid);
+  if (expected === undefined)
+    throw new Error(`Cannot find workspace project for task ${tid}`);
+  if (actual !== expected)
+    throw new Error(
+      `Navigation identity ${attribute}: expected ${expected}, received ${actual}`,
+    );
+  return taskView(client, tid);
 }

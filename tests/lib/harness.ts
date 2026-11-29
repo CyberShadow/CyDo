@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { configureTreeSitterAssets } from "../../web/src/lib/treeSitterRuntime";
 import { HarnessClient } from "../../web/src/headless/client";
+import { closeSnapshots } from "../../web/src/headless/snapshot";
 import { parseTestAgent, type AgentType } from "./agent";
 import { withBackend, type TestBackend } from "./backend";
 
@@ -91,7 +92,8 @@ export async function runHarness(file: string) {
   configureTreeSitterAssets({
     kind: "bytes",
     loadRuntime: () => Promise.resolve(runtime),
-    loadLanguage: async (grammar) => readAsset(new RegExp(`^tree-sitter-${grammar}-.+\\.wasm$`)),
+    loadLanguage: async (grammar) =>
+      readAsset(new RegExp(`^tree-sitter-${grammar}-.+\\.wasm$`)),
   });
   const agentType = parseTestAgent(process.env.CYDO_TEST_AGENT);
   assert.ok(
@@ -125,6 +127,7 @@ export async function runHarness(file: string) {
       } finally {
         connection.close();
         closeClient = undefined;
+        await closeSnapshots();
       }
     },
     { budget: budget.signal, readinessRequest: options.backendReadiness },

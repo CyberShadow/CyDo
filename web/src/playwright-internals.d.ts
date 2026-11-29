@@ -23,3 +23,16 @@ declare module "cydo-playwright-core/lib/client/locator.js" {
     last(): Locator;
   }
 }
+
+declare module "cydo-playwright-core/lib/utils/isomorphic/locatorUtils.js" {
+  export function getByTextSelector(
+    text: string | RegExp,
+    options?: { exact?: boolean },
+  ): string;
+}
+
+declare module "cydo-playwright-core/lib/utils/isomorphic/cssTokenizer.js" {
+  export function tokenize(
+    css: string,
+  ): { tokenType: string; value?: string }[];
+}

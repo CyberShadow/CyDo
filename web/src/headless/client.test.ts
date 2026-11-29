@@ -239,6 +239,53 @@ it("matches both the label and body of system user messages", () => {
   expect(client.systemMessages(1, "body match")).toEqual([task.messages[0]]);
 });
 
+it("polls again when an async predicate resolves to false", async () => {
+  const client = new HarnessClient();
+  const find = vi
+    .fn<() => Promise<string | false>>()
+    .mockResolvedValue("ready");
+  find.mockResolvedValueOnce(false);
+
+  const check = expect(client.waitFor("readiness", find)).resolves.toBe(
+    "ready",
+  );
+  await Promise.all([check, vi.advanceTimersByTimeAsync(25)]);
+  expect(find).toHaveBeenCalledTimes(2);
+});
+
+it("returns the value from a successful async predicate", async () => {
+  const client = new HarnessClient();
+  const find = vi.fn<() => Promise<number>>().mockResolvedValue(0);
+
+  await expect(client.waitFor("count", find)).resolves.toBe(0);
+  expect(find).toHaveBeenCalledOnce();
+});
+
+it("propagates an async predicate rejection without retrying", async () => {
+  const client = new HarnessClient();
+  const error = new Error("predicate failed");
+  const find = vi.fn<() => Promise<string>>().mockResolvedValue("ready");
+  find.mockRejectedValueOnce(error);
+
+  const check = expect(client.waitFor("readiness", find)).rejects.toBe(error);
+  await Promise.all([check, vi.advanceTimersByTimeAsync(50)]);
+  expect(find).toHaveBeenCalledOnce();
+});
+
+it("calls a sync predicate immediately and polls on undefined and false", async () => {
+  const client = new HarnessClient();
+  const find = vi
+    .fn<() => number | false | undefined>()
+    .mockReturnValueOnce(undefined)
+    .mockReturnValueOnce(false)
+    .mockReturnValue(0);
+
+  const check = expect(client.waitFor("count", find)).resolves.toBe(0);
+  expect(find).toHaveBeenCalledOnce();
+  await Promise.all([check, vi.advanceTimersByTimeAsync(50)]);
+  expect(find).toHaveBeenCalledTimes(3);
+});
+
 it("rejects duplicate matches immediately, before another poll", async () => {
   const client = new HarnessClient();
   const find = vi.fn(() => ["a", "b"]).mockReturnValueOnce([]);
