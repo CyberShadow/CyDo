@@ -207,7 +207,7 @@ it("renders only the label for a task reference nested in a web link", async () 
   const { root } = await mount("[[7](/task/7)](https://example.com)");
   const anchors = root.querySelectorAll("a");
   expect(anchors).toHaveLength(1);
-  expect(anchors[0]?.getAttribute("href")).toBe("https://example.com");
+  expect(anchors[0]?.getAttribute("href")).toBe("https://example.com/");
   expect(anchors[0]?.textContent).toBe("7");
   expect(root.querySelector(".task-link")).toBeNull();
 });

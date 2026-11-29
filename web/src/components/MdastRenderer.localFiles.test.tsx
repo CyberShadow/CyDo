@@ -512,7 +512,7 @@ describe("Markdown local file layout", () => {
     ).toEqual(["Local link", "Local embed"]);
     const anchors = root.querySelectorAll("a");
     expect(anchors).toHaveLength(1);
-    expect(anchors[0]!.getAttribute("href")).toBe("https://example.org");
+    expect(anchors[0]!.getAttribute("href")).toBe("https://example.org/");
     expect(anchors[0]!.target).toBe("_blank");
     expect(controls(root)).toHaveLength(0);
     expect(captions(root)).toEqual([]);

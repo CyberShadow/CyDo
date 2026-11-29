@@ -7,7 +7,7 @@ import type {
 } from "mdast";
 
 export type LinkTarget =
-  | { kind: "web" }
+  | { kind: "web"; url: string }
   | { kind: "task"; tid: number }
   | { kind: "local"; path: string }
   | { kind: "unresolved"; reason: string };
@@ -31,7 +31,21 @@ export function classifyLinkTarget(
   url: string,
   baseDir: string | URL | null,
 ): LinkTarget {
-  if (baseDir instanceof URL) return { kind: "web" };
+  const destination = url.split("#", 1)[0]!;
+  const path = destination.replace(/:\d+(?::\d+)?$/, "");
+  const fileWithLine = path !== destination && /^[^:]*[./][^:]*$/.test(path);
+  // Match schemes after the browser's URL preprocessing.
+  const scheme = /^[a-z][a-z0-9+.-]*:/i
+    .exec(url.replace(/^[\x00-\x20]+/, "").replace(/[\t\n\r]/g, ""))?.[0]
+    .toLowerCase();
+  if (
+    scheme &&
+    !fileWithLine &&
+    !["http:", "https:", "mailto:", "file:"].includes(scheme)
+  ) {
+    return { kind: "unresolved", reason: "unsupported URL scheme" };
+  }
+  if (baseDir instanceof URL) return classifyWebLink(url, baseDir);
   if (baseDir !== null && !baseDir.startsWith("/")) {
     throw new Error("A local file base directory must be absolute");
   }
@@ -40,8 +54,8 @@ export function classifyLinkTarget(
     const tid = Number(task[1]);
     if (Number.isSafeInteger(tid)) return { kind: "task", tid };
   }
-  if (url.startsWith("#")) return { kind: "web" };
-  if (/^file:/i.test(url)) {
+  if (url.startsWith("#")) return classifyWebLink(url);
+  if (scheme === "file:") {
     try {
       const parsed = new URL(url);
       if (parsed.hostname && parsed.hostname !== "localhost") {
@@ -56,14 +70,8 @@ export function classifyLinkTarget(
     }
   }
 
-  const destination = url.split("#", 1)[0]!;
-  const path = destination.replace(/:\d+(?::\d+)?$/, "");
-  const fileWithLine = path !== destination && /^[^:]*[./][^:]*$/.test(path);
-  if (
-    url.startsWith("//") ||
-    (!fileWithLine && /^[a-z][a-z0-9+.-]*:/i.test(url))
-  ) {
-    return { kind: "web" };
+  if (url.startsWith("//") || (scheme && !fileWithLine)) {
+    return classifyWebLink(url);
   }
   if (!path) return { kind: "unresolved", reason: "empty path" };
   if (!path.startsWith("/") && baseDir === null) {
@@ -75,17 +83,20 @@ export function classifyLinkTarget(
   return { kind: "local", path: resolvePosixPath(baseDir ?? "/", path) };
 }
 
-export function resolveWebLink(url: string, baseUrl: URL): string | null {
-  let target: URL;
+function classifyWebLink(url: string, baseUrl?: URL): LinkTarget {
   try {
-    target = new URL(url, baseUrl);
+    const target = new URL(url, baseUrl);
+    if (
+      target.protocol === "http:" ||
+      target.protocol === "https:" ||
+      (!baseUrl && target.protocol === "mailto:")
+    ) {
+      return { kind: "web", url: target.href };
+    }
   } catch (error) {
-    if (error instanceof TypeError) return null;
-    throw error;
+    if (!(error instanceof TypeError)) throw error;
   }
-  return target.protocol === "http:" || target.protocol === "https:"
-    ? target.href
-    : null;
+  return { kind: "unresolved", reason: "unsupported web destination" };
 }
 
 export type FileLinkNode = Link | Image;
@@ -97,16 +108,13 @@ export function collectHostedLinks(
   const links: {
     node: FileLinkNode;
     anchor: Link | null;
-    target: Exclude<LinkTarget, { kind: "web" }>;
+    target: LinkTarget;
   }[] = [];
   function visit(node: RootContent, anchor: Link | null) {
     if (node.type === "link" || node.type === "image") {
       const target = classifyLinkTarget(node.url, baseDir);
-      if (target.kind === "web") {
-        if (node.type === "link") anchor ??= node;
-      } else if (target.kind !== "task" || node.type === "link") {
-        links.push({ node, target, anchor });
-      }
+      if (target.kind === "web" && node.type === "link") anchor ??= node;
+      links.push({ node, target, anchor });
     }
     if ("children" in node) {
       for (const child of node.children) visit(child, anchor);

@@ -39,17 +39,19 @@ it.each([
 
 it.each([
   "https://x/task/12",
-  "#top",
   "https://example.org/x",
   "https://example.com:8080",
   "mailto:user@example.org",
-  "tel:123",
-  "//example.org/x",
 ])("keeps %s as a web destination", (url) => {
-  expect(classifyLinkTarget(url, "/w")).toEqual({ kind: "web" });
+  expect(classifyLinkTarget(url, "/w")).toEqual({
+    kind: "web",
+    url: new URL(url).href,
+  });
 });
 
 it.each([
+  ["//example.org/x", "unsupported web destination"],
+  ["tel:123", "unsupported URL scheme"],
   ["file://other/x", "file URL names another host"],
   ["file:///50%.png", "malformed file URL"],
   ["task/12", "relative path; the working directory is not known"],

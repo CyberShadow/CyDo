@@ -1,3 +1,4 @@
+import { decodeString } from "micromark-util-decode-string";
 import viewFileIcon from "../icons/view-file.svg?raw";
 import {
   h,
@@ -16,7 +17,6 @@ import { PathDisplay } from "./PathDisplay";
 import { LiveFilePreview, fileTabUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
-  resolveWebLink,
   type FileLinkNode,
   type LinkTarget,
 } from "../lib/localFileLinks";
@@ -45,7 +45,11 @@ export function MdastRenderer({
     Fragment,
     null,
     ast.children.map((node, i) => (
-      <BlockNode key={i} node={node} markdown={blockSource.get(node)} />
+      <BlockNode
+        key={i}
+        node={decodeDestinations(node)}
+        markdown={blockSource.get(node)}
+      />
     )),
   );
 }
@@ -55,6 +59,26 @@ function isParent(
   node: RootContent | PhrasingContent,
 ): node is Parent & (RootContent | PhrasingContent) {
   return "children" in node;
+}
+
+function decodeInlineDestination(url: string): string {
+  // Incremark already processes inline backslash escapes. Protect the
+  // remaining literal backslashes so the decoder only touches references.
+  // Incremark has already lost the distinction between \&amp; and &amp;.
+  return decodeString(url.replaceAll("\\", "\\\\"));
+}
+
+function decodeDestinations(node: RootContent): RootContent {
+  const decoded =
+    node.type === "link" || node.type === "image"
+      ? { ...node, url: decodeInlineDestination(node.url) }
+      : node;
+  return "children" in decoded
+    ? ({
+        ...decoded,
+        children: decoded.children.map(decodeDestinations),
+      } as RootContent)
+    : decoded;
 }
 
 // Render a block-level node
@@ -352,8 +376,7 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
 }
 
 type HostedLink =
-  | Extract<LinkTarget, { kind: "task" }>
-  | Extract<LinkTarget, { kind: "unresolved" }>
+  | Exclude<LinkTarget, { kind: "local" }>
   | (Extract<LinkTarget, { kind: "local" }> & {
       expanded: boolean;
       toggle: () => void;
@@ -384,7 +407,7 @@ function useLinkHost(
       nodes,
       base && "webUrl" in base ? base.webUrl : (access?.baseDir ?? null),
     )) {
-      if (target.kind === "unresolved" || target.kind === "task") {
+      if (target.kind !== "local") {
         links.set(node, target);
         continue;
       }
@@ -507,9 +530,13 @@ function linkMarkdown(node: FileLinkNode): string {
     node.type === "image"
       ? "!" + "[" + escapeLabel(node.alt ?? "") + "]"
       : "[" + node.children.map(labelMarkdown).join("") + "]";
-  const url = /[\s()<>]/.test(node.url)
-    ? "<" + node.url.replace(/[\\<>]/g, "\\$&") + ">"
-    : node.url.replaceAll("\\", "\\\\");
+  const escapedUrl = node.url
+    .replaceAll("&", "&amp;")
+    .replaceAll("\r", "&#13;")
+    .replaceAll("\n", "&#10;");
+  const url = /[\s()<>]/.test(escapedUrl)
+    ? "<" + escapedUrl.replace(/[\\<>]/g, "\\$&") + ">"
+    : escapedUrl.replaceAll("\\", "\\\\");
   const title =
     node.title == null ? "" : ' "' + node.title.replace(/[\\"]/g, "\\$&") + '"';
   return label + "(" + url + title + ")";
@@ -517,13 +544,21 @@ function linkMarkdown(node: FileLinkNode): string {
 
 function InlineLink({ node }: { node: FileLinkNode }) {
   const access = useLocalFileAccess();
-  const base = useContext(LocalFileContext);
   const host = useContext(LinkHostContext);
   if (!host) throw new Error("Markdown link has no host");
   const insideAnchor = useContext(InsideAnchorContext);
   const link = host.links.get(node);
-  if (link?.kind === "task") {
-    if (node.type !== "link") throw new Error("Task reference must be a link");
+  if (!link) throw new Error("Markdown link was not classified by its host");
+  if (link.kind === "task") {
+    if (node.type === "image") {
+      return (
+        <img
+          src={node.url}
+          alt={node.alt ?? ""}
+          title={node.title ?? undefined}
+        />
+      );
+    }
     if (insideAnchor) return <InlineChildren nodes={node.children} />;
     return <TaskReference node={node} tid={link.tid} />;
   }
@@ -533,12 +568,8 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     ) : (
       (node.alt ?? "")
     );
-  if (!link) {
-    const url =
-      base && "webUrl" in base
-        ? resolveWebLink(node.url, base.webUrl)
-        : node.url;
-    if (url === null) return <>{label}</>;
+  if (link.kind === "web") {
+    const { url } = link;
     if (node.type === "image") {
       return (
         <img src={url} alt={node.alt ?? ""} title={node.title ?? undefined} />
@@ -581,7 +612,8 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   const nestedControls =
     !insideAnchor && node.type === "link"
       ? collectHostedLinks(node.children, access.baseDir).map(
-          ({ node: child }, index) => {
+          ({ node: child, target }, index) => {
+            if (target.kind !== "local") return null;
             const nested = host.links.get(child)!;
             return nested.kind === "local" ? (
               <LocalFileControls
