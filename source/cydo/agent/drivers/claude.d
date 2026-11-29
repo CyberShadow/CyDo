@@ -1594,6 +1594,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	private AgentProcess process;
 	private string nativeSessionId_;
 	private string resumeSessionId_;
+	private string preInitMirrorSessionId_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
 	private void delegate(string sessionId, string cwd) historyPathRegistrar_;
 	private void delegate(TranslatedEvent) outputHandler;
@@ -1988,6 +1989,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			"Claude session initialization did not provide a native session ID");
 		enforce(resumeSessionId_ is null || sessionId == resumeSessionId_,
 			"Claude resumed under a different native session ID");
+		enforce(preInitMirrorSessionId_ is null || sessionId == preInitMirrorSessionId_,
+			"Claude session init disagrees with the pre-init transcript mirror session ID");
 		enforce(nativeSessionId_ is null || nativeSessionId_ == sessionId,
 			"Claude session reported conflicting native session IDs");
 	}
@@ -2000,6 +2003,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		if (nativeSessionId_ !is null)
 			return;
 		nativeSessionId_ = sessionId;
+		preInitMirrorSessionId_ = null;
 		if (nativeSessionStartedHandler_)
 			nativeSessionStartedHandler_(sessionId);
 	}
@@ -2611,7 +2615,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	private void handleTranscriptMirror(string rawLine)
 	{
 		import std.algorithm.searching : startsWith;
-		import std.path : baseName, isAbsolute;
+		import std.path : baseName, extension, isAbsolute, stripExtension;
+		import std.uuid : UUID;
 
 		@JSONPartial static struct Frame
 		{
@@ -2623,11 +2628,11 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		{
 			string type;
 			@JSONOptional string uuid;
+			@JSONOptional string sessionId;
 		}
 
 		auto sessionId = nativeSessionId_ !is null ? nativeSessionId_ : resumeSessionId_;
-		enforce(sessionId !is null,
-			"Claude transcript mirror arrived before session init in a fresh session");
+		const freshBeforeInit = sessionId is null;
 		auto frame = jsonParse!Frame(rawLine);
 		enforce(frame.type.json.startsWith('"'), "Claude transcript mirror type must be a string");
 		enforce(frame.filePath.json.startsWith('"'), "Claude transcript mirror filePath must be a string");
@@ -2639,9 +2644,19 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		foreach (entry; entries)
 			enforce(entry.json.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
 
-		if (baseName(filePath) != sessionId ~ ".jsonl")
+		auto fileName = baseName(filePath);
+		auto parent = dirName(filePath);
+		if (freshBeforeInit)
 		{
-			auto parent = dirName(filePath);
+			enforce(extension(fileName) == ".jsonl" && baseName(parent) != "subagents",
+				"Claude pre-init transcript mirror must use a main transcript path: " ~ filePath);
+			sessionId = stripExtension(fileName);
+			enforce(!UUID(sessionId).empty, "Claude transcript mirror requires a native session ID");
+			enforce(preInitMirrorSessionId_ is null || preInitMirrorSessionId_ == sessionId,
+				"Claude transcript mirror path belongs to another session: " ~ filePath);
+		}
+		else if (fileName != sessionId ~ ".jsonl")
+		{
 			enforce(baseName(parent) == "subagents" && baseName(dirName(parent)) == sessionId,
 				"Claude transcript mirror path belongs to another session: " ~ filePath);
 			return;
@@ -2651,11 +2666,12 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		foreach (i, entry; entries)
 		{
 			auto row = jsonParse!RowProbe(entry.json);
-			// A resumed process can mirror intake bookkeeping during turn
-			// setup or flush metadata on idle exit before init. A UUID-bearing
-			// row would be silently skipped by the attach baseline.
+			// Claude can mirror bookkeeping before init. A UUID-bearing row
+			// would be silently skipped by the attach baseline.
 			enforce(nativeSessionId_ !is null || row.uuid.length == 0,
 				"Claude transcript mirror carried a conversation row before session init");
+			enforce(!freshBeforeInit || row.sessionId is null || row.sessionId == sessionId,
+				"Claude pre-init transcript mirror row belongs to another session");
 			switch (row.type)
 			{
 				case "user", "assistant", "attachment", "system":
@@ -2665,6 +2681,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					break;
 			}
 			rows[i] = entry.json;
+		}
+		if (freshBeforeInit)
+		{
+			// Claude already appended these rows. The init callback attaches
+			// the feed and reads them from disk.
+			preInitMirrorSessionId_ = sessionId;
+			return;
 		}
 		enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
 		transcriptRowsHandler_(rows);
@@ -3359,21 +3382,75 @@ unittest
 	assert(!registered);
 }
 
-@("Claude fresh mirror frames require init")
+@("Claude can rename a fresh session before init")
 unittest
 {
+	import std.array : join;
 	import std.exception : collectException;
 
+	// Claude Code 2.1.330 emits the title and agent name mirrors around
+	// session_title_changed when /rename test is the first input.
+	enum id = "a0648377-3414-4e42-bdc6-e2c80002dd02";
+	enum frame = `{"type":"transcript_mirror","filePath":"/project/` ~ id ~ `.jsonl","entries":[`;
+	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) stopAndAwaitExit(session);
-	session.onTranscriptRows = (const(string)[] rows) {
-		assert(false, "A fresh mirror frame before init cannot reach the handler");
-	};
-	auto failure = collectException(session.translateLiveLine(
-		`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl",`
-		~ `"entries":[{"type":"mode","mode":"normal"}]}`));
-	assert(failure && failure.msg ==
-		"Claude transcript mirror arrived before session init in a fresh session");
+	const(string)[] received;
+	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
+	string initializedId;
+	session.onNativeSessionStarted = (string sessionId) { initializedId = sessionId; };
+
+	string[] failures;
+	foreach (line; [
+		frame ~ `{"type":"custom-title","customTitle":"test","sessionId":"` ~ id ~ `"}]}`,
+		`{"type":"system","subtype":"session_title_changed","title":"test",`
+			~ `"uuid":"79fb6452-c4f6-4c73-a179-218c5585d385","session_id":"` ~ id ~ `"}`,
+		frame ~ `{"type":"agent-name","agentName":"test","sessionId":"` ~ id ~ `"}]}`,
+		`{"type":"system","subtype":"init","session_id":"` ~ id ~ `","cwd":"/project",`
+			~ `"model":"claude-sonnet-5-5","claude_code_version":"fixture",`
+			~ `"mcp_servers":[{"name":"cydo","status":"connected"}]}`,
+	])
+	{
+		if (auto failure = collectException(session.translateLiveLine(line)))
+			failures ~= "Failed to process agent stdout: " ~ failure.msg;
+	}
+	assert(initializedId == id, "Claude must initialize after renaming the fresh session");
+	assert(failures.length == 0, failures.join("\n"));
+	assert(received.length == 0, "Attach reads the pre-init mirrors from disk");
+	enum user = `{"type":"user","uuid":"prompt"}`;
+	session.translateLiveLine(frame ~ user ~ "]}");
+	assert(received == [user]);
+}
+
+@("Claude fresh pre-init mirrors reject foreign sessions and conversation rows")
+unittest
+{
+	import std.exception : assertThrown, collectException;
+
+	enum id = "a0648377-3414-4e42-bdc6-e2c80002dd02";
+	enum other = "79fb6452-c4f6-4c73-a179-218c5585d385";
+	bool registered;
+	auto session = new ClaudeCodeSession("true",
+		historyPathRegistrar: (string id, string cwd) { registered = true; });
+	scope(exit) stopAndAwaitExit(session);
+	auto mirror(string path, string row)
+	{
+		return `{"type":"transcript_mirror","filePath":"/project/` ~ path ~
+			`","entries":[` ~ row ~ "]}";
+	}
+
+	enum mode = `{"type":"mode","mode":"normal"}`;
+	assertThrown(session.translateLiveLine(mirror(id ~ "/subagents/agent-x.jsonl", mode)));
+	assertThrown(session.translateLiveLine(mirror(other ~ ".jsonl", `{"type":"user","uuid":"prompt"}`)));
+	assertThrown(session.translateLiveLine(mirror(other ~ ".jsonl",
+		`{"type":"mode","sessionId":"` ~ id ~ `"}`)));
+	session.translateLiveLine(mirror(id ~ ".jsonl", mode));
+	assertThrown(session.translateLiveLine(mirror(other ~ ".jsonl", mode)));
+	auto mismatch = collectException(session.translateLiveLine(
+		`{"type":"system","subtype":"init","session_id":"` ~ other ~ `","cwd":"/project"}`));
+	assert(mismatch && mismatch.msg ==
+		"Claude session init disagrees with the pre-init transcript mirror session ID");
+	assert(!registered);
 }
 
 @("Claude validates mirror path and frame shape before delivery")
