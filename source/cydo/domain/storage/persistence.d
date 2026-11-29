@@ -312,7 +312,7 @@ struct Persistence
 		import std.datetime : Clock;
 		// tasks.agent_type stores the configured agent name from config.agents.
 		auto createdAt = Clock.currStdTime;
-		db.stmt!"INSERT INTO tasks (workspace, project_path, agent_type, created_at, last_active, entry_point) VALUES (?, ?, ?, ?, ?, ?)".exec(workspace, projectPath, agentName, createdAt, createdAt, entryPoint);
+		db.stmt!"INSERT INTO tasks (workspace, project_path, agent_type, created_at, last_active, entry_point) VALUES (COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''))".exec(workspace, projectPath, agentName, createdAt, createdAt, entryPoint);
 		return cast(int) db.db.lastInsertRowID;
 	}
 
@@ -323,12 +323,12 @@ struct Persistence
 
 	void setTitle(int tid, string title)
 	{
-		db.stmt!"UPDATE tasks SET title = ? WHERE tid = ?".exec(title, tid);
+		db.stmt!"UPDATE tasks SET title = COALESCE(?, '') WHERE tid = ?".exec(title, tid);
 	}
 
 	void setDescription(int tid, string description)
 	{
-		db.stmt!"UPDATE tasks SET description = ? WHERE tid = ?".exec(description, tid);
+		db.stmt!"UPDATE tasks SET description = COALESCE(?, '') WHERE tid = ?".exec(description, tid);
 	}
 
 	void setStatus(int tid, string status)
@@ -347,7 +347,7 @@ struct Persistence
 
 	void promoteImportableTask(int tid, string workspace)
 	{
-		db.stmt!"UPDATE tasks SET workspace = ?, status = 'completed' WHERE tid = ? AND status = 'importable'"
+		db.stmt!"UPDATE tasks SET workspace = COALESCE(?, ''), status = 'completed' WHERE tid = ? AND status = 'importable'"
 			.exec(workspace, tid);
 	}
 
@@ -363,7 +363,7 @@ struct Persistence
 
 	void setEntryPoint(int tid, string entryPoint)
 	{
-		db.stmt!"UPDATE tasks SET entry_point = ? WHERE tid = ?".exec(entryPoint, tid);
+		db.stmt!"UPDATE tasks SET entry_point = COALESCE(?, '') WHERE tid = ?".exec(entryPoint, tid);
 	}
 
 	void setAgentName(int tid, string agentName)
@@ -378,7 +378,7 @@ struct Persistence
 
 	void setRelationType(int tid, string relationType)
 	{
-		db.stmt!"UPDATE tasks SET relation_type = ? WHERE tid = ?".exec(relationType, tid);
+		db.stmt!"UPDATE tasks SET relation_type = COALESCE(?, '') WHERE tid = ?".exec(relationType, tid);
 	}
 
 	void setWorktreeTid(int tid, int worktreeTid)
@@ -388,7 +388,7 @@ struct Persistence
 
 	void setTaskStartHead(int tid, string sha)
 	{
-		db.stmt!"UPDATE tasks SET task_start_head = ? WHERE tid = ?".exec(sha, tid);
+		db.stmt!"UPDATE tasks SET task_start_head = COALESCE(?, '') WHERE tid = ?".exec(sha, tid);
 	}
 
 	void setArchived(int tid, bool archived)
@@ -468,7 +468,7 @@ struct Persistence
 		{
 			auto normalized = normalize(row.projectPath);
 			if (normalized != row.projectPath)
-				db.stmt!"UPDATE tasks SET project_path = ? WHERE tid = ?"
+				db.stmt!"UPDATE tasks SET project_path = COALESCE(?, '') WHERE tid = ?"
 					.exec(normalized, row.tid);
 		}
 
@@ -494,7 +494,7 @@ struct Persistence
 
 	void setDraft(int tid, string draft)
 	{
-		db.stmt!"UPDATE tasks SET draft = ? WHERE tid = ?".exec(draft, tid);
+		db.stmt!"UPDATE tasks SET draft = COALESCE(?, '') WHERE tid = ?".exec(draft, tid);
 	}
 
 	struct DeletedTaskDraft
@@ -659,7 +659,7 @@ int createForkTask(ref Persistence persistence, int sourceTid, string agentSessi
 {
 	import std.datetime : Clock;
 	auto forkTitle = title.length > 0 ? title ~ " (fork)" : "(fork)";
-	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active) VALUES (?, ?, COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?)"
 		.exec(agentSessionId, forkTitle, workspace, projectPath, sourceTid, "fork", "completed",
 			description, taskType.length > 0 ? taskType : "blank", agentName,
 			Clock.currStdTime, Clock.currStdTime);
@@ -1130,6 +1130,87 @@ unittest
 	auto row = persistence.loadTasks()[0];
 	assert(row.tid == tid);
 	assert(row.createdAt != 0 && row.lastActive == row.createdAt);
+}
+
+version (unittest)
+private void assertEmptyTaskText(string column)(ref Persistence persistence, int tid)
+{
+	string[] values;
+	foreach (string value;
+		persistence.db.stmt!("SELECT quote(" ~ column ~ ") FROM tasks WHERE tid = ?").iterate(tid))
+		values ~= value;
+	assert(values == ["''"], column ~ " must contain empty TEXT");
+}
+
+@("Creating a task stores null optional strings as empty text")
+unittest
+{
+	auto persistence = Persistence(":memory:");
+	auto tid = persistence.createTask(null, null, "claude", null);
+	assertEmptyTaskText!"workspace"(persistence, tid);
+	assertEmptyTaskText!"project_path"(persistence, tid);
+	assertEmptyTaskText!"entry_point"(persistence, tid);
+}
+
+@("Creating a fork stores null optional strings as empty text")
+unittest
+{
+	auto persistence = Persistence(":memory:");
+	auto parentTid = persistence.createTask();
+	auto tid = createForkTask(persistence, parentTid, "fork-session", null, null, "Parent", null);
+	assertEmptyTaskText!"workspace"(persistence, tid);
+	assertEmptyTaskText!"project_path"(persistence, tid);
+	assertEmptyTaskText!"description"(persistence, tid);
+}
+
+@("Task setters clear populated text fields when passed null")
+unittest
+{
+	auto persistence = Persistence(":memory:");
+	auto tid = persistence.createTask("local", "/project", "claude", "initial entry point");
+	persistence.setTitle(tid, "Initial title");
+	persistence.setDescription(tid, "Initial description");
+	persistence.setRelationType(tid, "fork");
+	persistence.setTaskStartHead(tid, "7f3a9c2");
+	persistence.setDraft(tid, "Initial draft");
+
+	persistence.setTitle(tid, null);
+	assertEmptyTaskText!"title"(persistence, tid);
+	persistence.setDescription(tid, null);
+	assertEmptyTaskText!"description"(persistence, tid);
+	persistence.setEntryPoint(tid, null);
+	assertEmptyTaskText!"entry_point"(persistence, tid);
+	persistence.setRelationType(tid, null);
+	assertEmptyTaskText!"relation_type"(persistence, tid);
+	persistence.setTaskStartHead(tid, null);
+	assertEmptyTaskText!"task_start_head"(persistence, tid);
+	persistence.setDraft(tid, null);
+	assertEmptyTaskText!"draft"(persistence, tid);
+}
+
+@("Promoting an importable task clears its workspace when passed null")
+unittest
+{
+	auto persistence = Persistence(":memory:");
+	auto tid = persistence.createTask("old-workspace", "/project");
+	persistence.setStatus(tid, "importable");
+
+	persistence.promoteImportableTask(tid, null);
+
+	assertEmptyTaskText!"workspace"(persistence, tid);
+	assert(persistence.loadTasks()[0].status == "completed");
+}
+
+@("Normalizing a populated task project path to null stores empty text")
+unittest
+{
+	auto persistence = Persistence(":memory:");
+	auto tid = persistence.createTask("local", "/project");
+	persistence.normalizeProjectPaths((string path) {
+		assert(path == "/project");
+		return cast(string) null;
+	});
+	assertEmptyTaskText!"project_path"(persistence, tid);
 }
 
 unittest // Legacy auth sessions keep their cookies and receive distinct public IDs.

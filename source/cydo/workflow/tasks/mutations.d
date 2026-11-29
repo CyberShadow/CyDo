@@ -1903,6 +1903,74 @@ unittest
 	assert(sideEffects == 0 && readText(historyPath) == history);
 }
 
+@("Undo backs up an adopted offline Claude task with no description")
+unittest
+{
+	import ae.utils.promise : resolve;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.array : replace;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-undo-backup-" ~ randomUUID().toString());
+	mkdir(root);
+	scope(exit) rmdirRecurse(root);
+	auto sourcePath = buildPath(root, "adopted-session.jsonl");
+	auto destination = HistoryForkDestination("backup-session", buildPath(root, "backup-session.jsonl"));
+	enum history =
+		`{"type":"user","uuid":"prompt","sessionId":"adopted-session","message":{"role":"user","content":"hello"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"reply-record","parentUuid":"prompt","sessionId":"adopted-session","message":{"id":"reply","role":"assistant","content":[{"type":"text","text":"hello back"}]}}` ~ "\n";
+	write(sourcePath, history);
+
+	auto persistence = Persistence(":memory:");
+	auto tid = persistence.createTask("", root);
+	persistence.setAgentSessionId(tid, "adopted-session");
+	persistence.setTitle(tid, "Adopted conversation");
+	persistence.setStatus(tid, "importable");
+	persistence.promoteImportableTask(tid, "local");
+	auto task = TaskData(tid, "local", root);
+	task.agentSessionId = "adopted-session";
+	task.title = "Adopted conversation";
+	task.status = TaskStatus.completed;
+	assert(task.description is null);
+
+	TaskData backup;
+	TaskMutationServiceHost host;
+	host.getTask = (int id) => id == tid ? &task : (id == backup.tid ? &backup : null);
+	host.putTask = (int id, TaskData data) { backup = move(data); };
+	host.persistence = () => &persistence;
+	host.prepareHistoryForkDestination = (int) => destination;
+	host.setTitle = (int id, string title) { persistence.setTitle(id, title); };
+	host.setRelationType = (int id, string relation) { persistence.setRelationType(id, relation); };
+	host.makeProcessQueueSF = (int) => (ProcessState state) => resolve(state);
+	host.makeArchiveQueueSF = (int) => (ArchiveState state) => resolve(state);
+	host.broadcastTaskCreated = (TaskCreatedMessage) {};
+	host.broadcastTaskUpdate = (int) {};
+
+	Agent agent = new ClaudeCodeAgent();
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, root),
+		task.agentSessionId, sourcePath);
+	(new TaskMutationService(host)).createUndoBackup(tid, access, "reply");
+
+	auto rows = persistence.loadTasks();
+	assert(rows.length == 2);
+	assert(backup.tid > 0 && backup.tid != tid);
+	foreach (row; rows)
+	{
+		if (row.tid == tid)
+			continue;
+		assert(row.tid == backup.tid && row.parentTid == tid);
+		assert(row.agentSessionId == destination.sessionId);
+		assert(row.title == "Adopted conversation (pre-undo)");
+		assert(row.relationType == "undo-backup" && row.status == "completed");
+		assert(row.description == "");
+	}
+	assert(readText(destination.path) == history.replace("adopted-session", "backup-session"));
+	assert(readText(sourcePath) == history);
+}
+
 unittest
 {
 	import ae.utils.json : JSONFragment;
