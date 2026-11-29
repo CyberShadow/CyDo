@@ -371,13 +371,13 @@
     },
     "subtask-result": {
       "harness-ui": {
-        "registrations": [
+        "moved": [
           {
             "title": "sub-task result text delivered to parent",
             "tags": []
           }
         ],
-        "context": [0]
+        "registrations": []
       }
     }
   },
