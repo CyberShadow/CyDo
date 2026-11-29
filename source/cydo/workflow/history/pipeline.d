@@ -670,6 +670,8 @@ class HistoryEventPipeline
 		td = host_.getTask(tid);
 		if (td is null)
 			return;
+		if (nativeUuid.length > 0)
+			td.publishNativeSubmissionReceipt(nativeUuid, td.history.generation);
 		if (td.history.appendLive(data, null) != cast(size_t) -1)
 			host_.sendToSubscribed(tid, data);
 		td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);

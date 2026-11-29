@@ -562,12 +562,37 @@ private struct AppServerAcceptedSubmission
 	bool browserOriginated;
 }
 
+final class SendOrderingViolation : Exception
+{
+	NativeSubmissionObservation observation;
+
+	this(string details, NativeSubmissionObservation observation)
+	{
+		super(details);
+		this.observation = observation;
+	}
+}
+
+private enum NativeSendStep { reserved, stdinEnqueueRequested, receiptPublished, stdoutEchoObserved, mirrorTailObserved }
+
+private struct NativeSendTrace
+{
+	long timestamp;
+	NativeSendStep step;
+	string uuid;
+	string correlationId;
+	ulong generation;
+	bool browserOriginated;
+}
+
 private struct NativeSubmission
 {
 	bool browserOriginated;
 	string correlationId;
 	ulong generation;
 	bool stdoutSeen;
+	bool receiptPublished;
+	bool orderingViolationReported;
 	SubmissionTailState tailState;
 }
 
@@ -650,6 +675,9 @@ struct TaskData
 	/// Exact caller UUID registrations for this history lineage. Browser nonces
 	/// are correlation metadata only; UUID ownership is never FIFO-derived.
 	private NativeSubmission[string] nativeSubmissions;
+	private enum nativeSendTraceCapacity = 32;
+	private NativeSendTrace[] nativeSendTrace;
+	private size_t nativeSendTraceCount;
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
 	/// Browser nonce delivery leases held until the matching submission settles.
 	ulong[string] inFlightUiNonceGeneration;
@@ -700,8 +728,71 @@ struct TaskData
 	{
 		assert(uuid.length > 0, "native submission UUID must not be empty");
 		assert(uuid !in nativeSubmissions, "duplicate native submission UUID");
-		nativeSubmissions[uuid] = NativeSubmission(browserOriginated, correlationId, generation, false,
-			SubmissionTailState.pending);
+		nativeSubmissions[uuid] = NativeSubmission(browserOriginated, correlationId, generation);
+		recordNativeSendStep(NativeSendStep.reserved, uuid, nativeSubmissions[uuid]);
+	}
+
+	void recordNativeStdinEnqueueRequested(string uuid, ulong generation)
+	{
+		auto submission = uuid in nativeSubmissions;
+		assert(submission !is null && submission.generation == generation,
+			"stdin enqueue must belong to a current reservation");
+		recordNativeSendStep(NativeSendStep.stdinEnqueueRequested, uuid, *submission);
+	}
+
+	void publishNativeSubmissionReceipt(string uuid, ulong generation)
+	{
+		auto submission = uuid in nativeSubmissions;
+		assert(submission !is null && submission.generation == generation,
+			"receipt must belong to a current reservation");
+		assert(!submission.receiptPublished, "native submission receipt already published");
+		// observeNativeStdout is the only writer of stdoutSeen. Its caller
+		// reports early echoes before returning to the event loop, so an
+		// unreported early echo here violates the model invariant.
+		assert(!submission.stdoutSeen || submission.orderingViolationReported,
+			"early stdout echo ordering violation was not reported");
+		submission.receiptPublished = true;
+		recordNativeSendStep(NativeSendStep.receiptPublished, uuid, *submission);
+		if (submission.stdoutSeen && submission.tailState != SubmissionTailState.pending)
+			nativeSubmissions.remove(uuid);
+	}
+
+	private void recordNativeSendStep(NativeSendStep step, string uuid, ref const NativeSubmission submission)
+	{
+		import std.datetime : Clock;
+
+		if (nativeSendTrace is null)
+			nativeSendTrace = new NativeSendTrace[nativeSendTraceCapacity];
+		nativeSendTrace[nativeSendTraceCount++ % nativeSendTraceCapacity] =
+			NativeSendTrace(Clock.currStdTime, step, uuid, submission.correlationId,
+				submission.generation, submission.browserOriginated);
+	}
+
+	private SendOrderingViolation sendOrderingViolation(string reason, string uuid, ref const NativeSubmission submission,
+		NativeSubmissionObservation observation) const
+	{
+		return new SendOrderingViolation(format("tid=%s uuid=%s %s=%s generation=%s: %s; timeline: %s",
+			tid, uuid, submission.browserOriginated ? "browser_nonce" : "correlation_id",
+			submission.correlationId, submission.generation, reason, nativeSendTimeline()), observation);
+	}
+
+	private string nativeSendTimeline() const
+	{
+		import std.array : appender;
+
+		auto timeline = appender!string;
+		auto count = nativeSendTraceCount;
+		auto first = count > nativeSendTraceCapacity ? count - nativeSendTraceCapacity : 0;
+		foreach (i; first .. count)
+		{
+			const entry = nativeSendTrace[i % nativeSendTraceCapacity];
+			if (i != first)
+				timeline.put(", ");
+			timeline.put(format("%s %s uuid=%s %s=%s generation=%s",
+				entry.timestamp, entry.step, entry.uuid,
+				entry.browserOriginated ? "browser_nonce" : "correlation_id", entry.correlationId, entry.generation));
+		}
+		return timeline.data;
 	}
 
 	/// Whether the browser submission under this UUID is still withdrawable.
@@ -731,11 +822,18 @@ struct TaskData
 		if (submission is null) return NativeSubmissionObservation.init;
 		assert((*submission).generation == generation,
 			"native submission belongs to a stale history lineage");
-		(*submission).stdoutSeen = true;
+		recordNativeSendStep(NativeSendStep.stdoutEchoObserved, uuid, *submission);
+		const reportEarlyEcho = !submission.receiptPublished && !submission.orderingViolationReported;
+		submission.stdoutSeen = true;
 		auto result = NativeSubmissionObservation(true, (*submission).browserOriginated,
 			(*submission).correlationId,
 			true, (*submission).tailState);
-		if ((*submission).tailState != SubmissionTailState.pending)
+		if (reportEarlyEcho)
+		{
+			submission.orderingViolationReported = true;
+			throw sendOrderingViolation("stdout echo before receipt", uuid, *submission, result);
+		}
+		if (submission.receiptPublished && submission.tailState != SubmissionTailState.pending)
 			nativeSubmissions.remove(uuid);
 		return result;
 	}
@@ -760,11 +858,12 @@ struct TaskData
 		assert((*submission).tailState == SubmissionTailState.pending
 			|| (*submission).tailState == terminal,
 			"native submission has conflicting terminal observations");
+		recordNativeSendStep(NativeSendStep.mirrorTailObserved, uuid, *submission);
 		(*submission).tailState = terminal;
 		auto result = NativeSubmissionObservation(true, (*submission).browserOriginated,
 			(*submission).correlationId,
 			(*submission).stdoutSeen, terminal);
-		if ((*submission).stdoutSeen)
+		if (submission.receiptPublished && submission.stdoutSeen)
 			nativeSubmissions.remove(uuid);
 		return result;
 	}
@@ -971,6 +1070,7 @@ unittest
 
 	auto task = TaskData(1, "local", "/tmp");
 	task.reserveNativeSubmission("u-one", false, 4);
+	task.publishNativeSubmissionReceipt("u-one", 4);
 	assert(task.nativeSubmissionCount == 1
 		&& task.nativeSubmission("u-one").found);
 	auto canonical = task.observeNativeTail("u-one", SubmissionTailState.canonical, 4);
@@ -979,6 +1079,7 @@ unittest
 	assert(stdout.found && stdout.tailState == SubmissionTailState.canonical
 		&& task.nativeSubmissionCount == 0);
 	task.reserveNativeSubmission("u-two", true, 4);
+	task.publishNativeSubmissionReceipt("u-two", 4);
 	auto absorbed = task.observeNativeStdout("u-two", 4);
 	assert(absorbed.browserOriginated);
 	task.observeNativeTail("u-two", SubmissionTailState.absorbed, 4);
@@ -1910,4 +2011,58 @@ unittest
     assert(cast(string) store[2].unsafeContents == "second live");
     assert(store.rawAt(0) == "persisted raw" && store.sourceLineAt(0) == 7);
     assert(store.rawAt(1) == "first raw" && store.rawAt(2) == "second raw");
+}
+
+@("Native submission records receipt before echo and mirror tail")
+unittest
+{
+	import std.algorithm.searching : endsWith;
+	import std.array : split;
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.reserveNativeSubmission("native-uuid", true, 4, "browser-nonce");
+	task.recordNativeStdinEnqueueRequested("native-uuid", 4);
+	task.publishNativeSubmissionReceipt("native-uuid", 4);
+	auto echo = task.observeNativeStdout("native-uuid", 4);
+	assert(echo.found && echo.browserOriginated && echo.correlationId == "browser-nonce");
+	task.observeNativeTail("native-uuid", SubmissionTailState.canonical, 4);
+	assert(task.nativeSubmissionCount == 0);
+
+	auto timeline = task.nativeSendTimeline().split(", ");
+	auto steps = ["reserved", "stdinEnqueueRequested", "receiptPublished",
+		"stdoutEchoObserved", "mirrorTailObserved"];
+	assert(timeline.length == steps.length);
+	foreach (index, step; steps)
+		assert(timeline[index].endsWith(" " ~ step
+			~ " uuid=native-uuid browser_nonce=browser-nonce generation=4"), timeline[index]);
+}
+
+@("Duplicate native receipt fails fast after normal stdout echo")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.reserveNativeSubmission("native-uuid", false, 4);
+	task.publishNativeSubmissionReceipt("native-uuid", 4);
+	task.observeNativeStdout("native-uuid", 4);
+	assertThrown!AssertError(task.publishNativeSubmissionReceipt("native-uuid", 4));
+}
+
+@("Early harness stdout echo labels the correlation in its ordering diagnostic")
+unittest
+{
+	import std.algorithm.searching : canFind, endsWith, startsWith;
+	import std.array : split;
+	import std.exception : collectException;
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.reserveNativeSubmission("native-uuid", false, 4, "follow-up:1");
+	auto violation = collectException!SendOrderingViolation(task.observeNativeStdout("native-uuid", 4));
+	assert(violation !is null);
+	assert(violation.msg.startsWith("tid=1 uuid=native-uuid correlation_id=follow-up:1 generation=4:"));
+	assert(!violation.msg.canFind("browser_nonce="));
+	foreach (entry; task.nativeSendTimeline().split(", "))
+		assert(entry.endsWith(" uuid=native-uuid correlation_id=follow-up:1 generation=4"), entry);
 }

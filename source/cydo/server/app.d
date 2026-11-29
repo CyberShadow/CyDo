@@ -2058,7 +2058,14 @@ class App
 				&& probe.item_type == "user_message"
 				&& !probe.is_meta && !probe.pending)
 			{
-				auto local = td.observeNativeStdout(probe.uuid, td.history.generation);
+				NativeSubmissionObservation local;
+				try
+					local = td.observeNativeStdout(probe.uuid, td.history.generation);
+				catch (SendOrderingViolation e)
+				{
+					local = e.observation;
+					reportSendOrderingViolation(tid, e);
+				}
 				if (local.found)
 				{
 					plan.localUserProvenance = LocalUserProvenance.registeredLocal;
@@ -2079,6 +2086,13 @@ class App
 		}
 
 		return plan;
+	}
+
+	private void reportSendOrderingViolation(int tid, SendOrderingViolation e)
+	{
+		errorf("Send ordering violation: %s", e.msg);
+		auto translated = historyPipeline.appendTaskDiagnostic(tid, "Send ordering violation", e.msg);
+		broadcastAppendedTaskEvent(tid, translated);
 	}
 
 	/// Refusal text for a task whose native undo forbids delivery, or
@@ -2779,10 +2793,16 @@ class App
 			return resolve(SubmissionOutcome(e));
 		}
 
+		if (nativeSubmissionUuid.length > 0)
+			td.recordNativeStdinEnqueueRequested(nativeSubmissionUuid, submissionGeneration);
+
 		return submission.then((AgentSubmissionReceipt receipt) {
 			auto accepted = tid in tasks;
 			assert(accepted !is null,
 				"Task disappeared while committing accepted message submission");
+			// A deferred Claude transcript load can invalidate the reservation.
+			if (nativeSubmissionUuid.length > 0 && accepted.history.generation == submissionGeneration)
+				historyPipeline.ensureHistoryLoaded(tid);
 			if (accepted.history.generation != submissionGeneration)
 			{
 				releaseReservation();
@@ -5387,6 +5407,7 @@ version (unittest) private final class GatedSubmissionFixture
 	string[] submissionMessages;
 	int[] submissionTids;
 	string[] publicationOrder;
+	LocalUserProvenance[] liveProvenances;
 	size_t titlePromptReads;
 	int[] titlePromptTids;
 	Exception submissionPublicationFailure;
@@ -5495,6 +5516,8 @@ version (unittest) private final class GatedSubmissionFixture
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
 			},
+			resolveTaskHistory: &app.resolveTaskHistory,
+			reportUnavailableHistory: &app.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: (string subject, string body) {
 				TaskDiagnosticEvent event;
 				event.severity = TaskDiagnosticSeverity.error;
@@ -5513,6 +5536,7 @@ version (unittest) private final class GatedSubmissionFixture
 			noteLiveBoundaryCandidate: (int broadcastTid, size_t seq, string event,
 				string raw, int sourceLine,
 				LocalUserProvenance localUserProvenance) {
+				liveProvenances ~= localUserProvenance;
 				app.jsonlTracker.noteLiveBoundaryCandidate(broadcastTid, seq, event, raw,
 					sourceLine,
 					localUserProvenance == LocalUserProvenance.registeredLocal);
@@ -6167,6 +6191,117 @@ unittest
 	assert(userEchoes.length == 2);
 	assertCorrelation(userEchoes[1], "following-nonce");
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
+}
+
+@("Early Claude stdout echo reports one ordering violation and leaves delivery running")
+unittest
+{
+	import cydo.protocol : UnconfirmedUserEventEnvelope;
+
+	foreach (tailFirst; [false, true])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		app.tasks[tid].agentName = "claude";
+		fixture.attachClaudeMirror(tid);
+		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+
+		enum nonce = "00000000-0000-4000-8000-000000000088";
+		bool accepted;
+		app.sendTaskMessage(tid, [ContentBlock("text", "early echo")], null,
+			null, nonce, false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
+			assert(outcome.rejection is null);
+			accepted = true;
+		}).ignoreResult();
+		auto uuid = fixture.session.nativeSubmissionUuids[0];
+		app.historyPipeline.broadcastTask(tid,
+			fixture.session.nativeUserEcho("early echo", null, uuid));
+		assert(fixture.liveProvenances == [LocalUserProvenance.registeredLocal]);
+		auto published = jsonParse!TaskEventEnvelope(app.tasks[tid].history.lastEventContents());
+		auto user = jsonParse!ItemStartedEvent(published.event.json);
+		assert(user.uuid == uuid && user.correlation_id == nonce && user.browser_nonce == nonce);
+		assert(!app.tasks[tid].unconsumedNativeSubmission(uuid));
+
+		void ingestTail()
+		{
+			app.jsonlTracker.ingestMirrorRows(tid, [
+				format(`{"type":"user","uuid":"%s","message":{"role":"user","content":"early echo"}}`, uuid)]);
+		}
+		if (tailFirst)
+		{
+			ingestTail();
+			assert(app.tasks[tid].nativeSubmission(uuid).tailState == SubmissionTailState.canonical);
+		}
+
+		auto beforeReceipt = fixture.submissionMessages.length;
+		fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(accepted);
+		assert(fixture.submissionMessages.length == beforeReceipt + 1);
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[beforeReceipt]);
+		assert(receipt.native_uuid == uuid && receipt.browser_nonce == nonce);
+
+		if (!tailFirst)
+			ingestTail();
+		assert(!app.tasks[tid].nativeSubmission(uuid).found);
+
+		app.historyPipeline.broadcastTask(tid,
+			TranslatedEvent(`{"type":"turn/stop","item_id":"message-after-echo","api_block_count":0}`, null));
+		auto historyEvent = jsonParse!TaskEventEnvelope(app.tasks[tid].history.lastEventContents());
+		assert(jsonParse!TestPublicationProbe(historyEvent.event.json).type == "turn/stop");
+
+		@JSONPartial static struct DiagnosticProbe { string subject, severity, body; }
+		DiagnosticProbe[] diagnostics;
+		foreach (payload; fixture.socket.sent)
+		{
+			auto event = jsonParse!TestPublicationProbe(payload).event.json;
+			if (event.length > 0 && jsonParse!TestPublicationProbe(event).type == "cydo/task_diagnostic")
+				diagnostics ~= jsonParse!DiagnosticProbe(event);
+		}
+		assert(diagnostics.length == 1);
+		assert(diagnostics[0].subject == "Send ordering violation"
+			&& diagnostics[0].severity == "error");
+		auto body = diagnostics[0].body;
+		assert(body.canFind(format("tid=%s uuid=%s browser_nonce=%s generation=%s",
+			tid, uuid, nonce, app.tasks[tid].history.generation)), body);
+		assert(body.canFind("stdout echo before receipt")
+			&& body.canFind("reserved") && body.canFind("stdinEnqueueRequested")
+			&& body.canFind("stdoutEchoObserved"), body);
+	}
+}
+
+@("Claude receipt cancels when loading an unavailable transcript resets history")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+	td.history.reset(Watermark.unreadable());
+	auto generation = td.history.generation;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.resolveTaskHistoryOverride = (int) =>
+		TaskHistoryResolution.unavailable(UnavailableHistory(
+			UnavailableHistoryKind.context, "claude", "missing-session",
+			"The derived history file does not exist"));
+
+	Exception failure;
+	app.sendPreparedTaskMessage(tid, [ContentBlock("text", "pending receipt")],
+		null, null, false).then((SubmissionOutcome outcome) {
+		failure = outcome.rejection;
+	}).ignoreResult();
+	assert(td.nativeSubmissionCount == 1 && !td.history.isLoaded);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+	assert(cast(SubmissionHistoryCancelled) failure !is null);
+	assert(td.history.generation != generation && td.history.isLoaded);
+	assert(td.nativeSubmissionCount == 0 && td.pendingSubmissions.length == 0);
+	assert(fixture.submissionMessages.length == 0);
+	assert(fixture.publicationOrder.canFind("task_reload"));
 }
 
 unittest
@@ -7954,7 +8089,9 @@ unittest
 	enum localTwo = "20000000-0000-4000-8000-000000000002";
 	enum unknown = "20000000-0000-4000-8000-000000000003";
 	td.reserveNativeSubmission(localOne, true, td.history.generation);
+	td.publishNativeSubmissionReceipt(localOne, td.history.generation);
 	td.reserveNativeSubmission(localTwo, true, td.history.generation);
+	td.publishNativeSubmissionReceipt(localTwo, td.history.generation);
 
 	// Attachments carry the only native identity for absorption. Their order is
 	// independent from queue presentation, so each retires only its exact UUID.
@@ -8014,6 +8151,7 @@ unittest
 		fixture.attachClaudeMirror(tid, split ? path : null);
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 		td.reserveNativeSubmission("native-user", true, td.history.generation);
+		td.publishNativeSubmissionReceipt("native-user", td.history.generation);
 		auto publicationStart = fixture.submissionMessages.length;
 		string[] rows = [
 			`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-06-11T06:00:00Z","sessionId":"S","content":"turn opener"}`,
@@ -10376,7 +10514,9 @@ unittest
 	enum canonical = "00000000-0000-4000-8000-000000000002";
 	enum mergedText = "reply with text 1\nreply with text 2";
 	td.reserveNativeSubmission(member, true, td.history.generation);
+	td.publishNativeSubmissionReceipt(member, td.history.generation);
 	td.reserveNativeSubmission(canonical, true, td.history.generation);
+	td.publishNativeSubmissionReceipt(canonical, td.history.generation);
 	app.historyPipeline.broadcastTask(tid,
 		fixture.session.nativeUserEcho("reply with text 1", null, member));
 	app.historyPipeline.broadcastTask(tid,
@@ -10436,6 +10576,7 @@ unittest
 	foreach (uuid; [first, second])
 	{
 		td.reserveNativeSubmission(uuid, true, td.history.generation);
+		td.publishNativeSubmissionReceipt(uuid, td.history.generation);
 		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho(mergedText, null, uuid));
 	}
 	assert(td.nativeSubmissionCount == 2 && !td.nativeSubmission(member).found);
@@ -10535,6 +10676,7 @@ unittest
 		foreach (uuid; [localMember, scenario.canonical])
 		{
 			td.reserveNativeSubmission(uuid, true, td.history.generation);
+			td.publishNativeSubmissionReceipt(uuid, td.history.generation);
 			app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first\nsecond", null, uuid));
 		}
 		auto members = scenario.canonical == member ? [localMember] : [localMember, member];
@@ -10657,6 +10799,7 @@ unittest
 		if (scenario.priorTail != SubmissionTailState.pending)
 		{
 			td.reserveNativeSubmission(prior, true, td.history.generation);
+			td.publishNativeSubmissionReceipt(prior, td.history.generation);
 			auto priorRow = scenario.priorTail == SubmissionTailState.absorbed
 				? `{"type":"attachment","uuid":"prior-attachment","attachment":{"type":"queued_command","source_uuid":"`
 					~ prior ~ `"}}`
@@ -10673,7 +10816,9 @@ unittest
 		}
 
 		td.reserveNativeSubmission(member, true, td.history.generation);
+		td.publishNativeSubmissionReceipt(member, td.history.generation);
 		td.reserveNativeSubmission(canonical, true, td.history.generation);
+		td.publishNativeSubmissionReceipt(canonical, td.history.generation);
 		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first", null, member));
 		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first\nsecond", null, canonical));
 
