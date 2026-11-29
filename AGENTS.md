@@ -39,6 +39,7 @@ nix develop -ic env -C tests CYDO_TEST_AGENT=claude playwright ...
 The CLI tests run the binary at `CYDO_TEST_CYDO_BIN` and fail fast if it is unset.
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
+`locator-parity`,
 `typecheck`, `lint`, `lint-css`, `format`, `protocol-types-fresh`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
 `release-smoke`, `release-build` and `vm-memory-limits`. Run the VM check with

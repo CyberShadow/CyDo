@@ -884,6 +884,9 @@ EOF
             ];
           };
 
+          playwrightFontConfig = pkgs.makeFontsConf {
+            fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
+          };
           mkCell = {
             name,
             specFile,
@@ -1163,9 +1166,7 @@ EOF
               profile = mkCell (cell // { profile = true; });
             };
           } // lib.optionalAttrs (runner == "playwright") {
-            FONTCONFIG_FILE = pkgs.makeFontsConf {
-              fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
-            };
+            FONTCONFIG_FILE = playwrightFontConfig;
             CYDO_EXPORT_CDN_FIXTURES = "${exportCdnFixtures}";
             CYDO_EXPORT_CDN_EXPECTED_MANIFEST = "${exportCdnFixtures}/manifest.json";
           });
@@ -1233,7 +1234,8 @@ EOF
           testFiles = builtins.filter
             (file:
               let name = lib.toLower (builtins.baseNameOf file);
-              in lib.hasInfix ".spec." name || lib.hasInfix ".test." name)
+              in !lib.hasPrefix "locator-parity/" file
+                && (lib.hasInfix ".spec." name || lib.hasInfix ".test." name))
             (map (path: lib.removePrefix "${toString ./tests}/" (toString path))
               (lib.filesystem.listFilesRecursive ./tests));
           testFileKind = file: builtins.head (lib.splitString "/" file);
@@ -1579,6 +1581,24 @@ EOF
               touch $out
             '';
           };
+          locator-parity = pkgs.buildNpmPackage (nodeTestToolchain // {
+            pname = "cydo-locator-parity";
+            nativeBuildInputs = [ (playwrightForE2e pkgs) ];
+            CYDO_TEST_AGENT = defaultTestAgent;
+            FONTCONFIG_FILE = playwrightFontConfig;
+            buildPhase = ''
+              cd workspace/tests
+              mkdir -p lib
+              cp ${./tests/playwright-fixtures.ts} playwright-fixtures.ts
+              cp ${./tests/lib/agent.ts} lib/agent.ts
+              cp ${./tests/locator-parity.config.ts} locator-parity.config.ts
+              cp -r ${./tests/locator-parity} locator-parity
+              ln -s ${playwrightForE2e pkgs}/lib/node_modules node_modules
+              ../../node_modules/.bin/tsc --noEmit -p locator-parity/tsconfig.json
+              playwright test -c locator-parity.config.ts --reporter=line
+            '';
+            installPhase = "touch $out";
+          });
           tests-typecheck = pkgs.buildNpmPackage (nodeTestToolchain // {
             pname = "cydo-tests-typecheck";
             nativeBuildInputs = [ pkgs.git pkgs.nixVersions.latest ];

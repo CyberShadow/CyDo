@@ -308,6 +308,12 @@ export const locatorCases: LocatorCase[] = [
     node: { op: "ids", error: "UnsupportedProbeOperation" },
     browser: { op: "ids", value: ["a"] },
   },
+  unsupportedIds(
+    "escaped style attribute selectors are unsupported",
+    '<div id="a" style="color: red">Text</div>',
+    String.raw`[\73 tyle]`,
+    "a",
+  ),
   ids(
     "implicit tbody",
     '<table><tr id="a"><td>Text</td></tr></table>',
@@ -320,6 +326,18 @@ export const locatorCases: LocatorCase[] = [
     [["locator", "input:not([type]), button:not([type])"]],
     "a",
     "b",
+  ),
+  ids(
+    "first-child selects the first sibling",
+    `<section>${rows}</section>`,
+    [["locator", "section > :first-child"]],
+    "a",
+  ),
+  ids(
+    "only-child selects a child without siblings",
+    `<section>${rows}</section><section><b id="single">Only</b></section>`,
+    [["locator", "section > :only-child"]],
+    "single",
   ),
   ...(
     [
@@ -358,6 +376,13 @@ export const locatorCases: LocatorCase[] = [
       ["default", '<form><button id="target">Submit</button></form>', "target"],
       ["indeterminate", '<progress id="target"></progress>', "target"],
       ["placeholder-shown", '<input id="target" placeholder="Text">', "target"],
+      ["required", '<input id="target" required>', "target"],
+      ["optional", '<input id="target">', "target"],
+      [
+        "open",
+        '<details id="target" open><summary>Title</summary></details>',
+        "target",
+      ],
       ["focus", '<input id="target">'],
       ["focus-visible", '<input id="target">'],
       ["focus-within", '<input id="target">'],
@@ -371,6 +396,18 @@ export const locatorCases: LocatorCase[] = [
       `#target:${state}`,
       ...value,
     ),
+  ),
+  unsupportedIds(
+    "escaped CSS state pseudos are unsupported",
+    '<button id="target">Button</button>',
+    String.raw`#target:\65 nabled`,
+    "target",
+  ),
+  unsupportedIds(
+    "escaped CSS :open is unsupported",
+    '<details id="target" open><summary>Title</summary></details>',
+    String.raw`#target:\6f pen`,
+    "target",
   ),
   {
     name: "textarea content decodes entities",
@@ -426,12 +463,47 @@ export const locatorCases: LocatorCase[] = [
     [["locator", "#a:visible"]],
     "a",
   ),
+  ids(
+    "CSS scope limits the search to a direct child of each locator root",
+    '<section><p id="outer"></p><div><p id="inner"></p></div></section>',
+    [
+      ["locator", "section"],
+      ["locator", ":scope > p"],
+    ],
+    "outer",
+  ),
   ids("one visible match", rows, [["locator", "#a:visible"]], "a"),
+  {
+    name: "escaped visible still checks markup hiddenness",
+    html: '<b id="target" hidden>Text</b>',
+    chain: [["locator", String.raw`#target:\76 isible`]],
+    node: { op: "ids", error: "VisibleHidden" },
+    browser: { op: "ids", value: [] },
+  },
   ids(
     "visible ancestor in a compound selector",
     '<div class="a"><b id="target" class="b">Text</b></div>',
     [["locator", ".a:visible .b"]],
     "target",
+  ),
+  {
+    name: "two visible ancestor candidates for one descendant are ambiguous",
+    html: '<div class="a"><div class="a"><b id="target">Text</b></div></div>',
+    chain: [["locator", ".a:visible #target"]],
+    node: { op: "ids", error: "VisibleAmbiguity" },
+    browser: { op: "ids", value: ["target"] },
+  },
+  ...["+", "~"].map((combinator) =>
+    unsupportedIds(
+      `visible on the predecessor of a ${combinator} selector is unsupported`,
+      '<b id="previous" hidden>Before</b><b id="target">After</b>',
+      `#previous:visible ${combinator} #target`,
+    ),
+  ),
+  unsupportedIds(
+    "escaped visible on a sibling predecessor is unsupported",
+    '<b id="previous" hidden>Before</b><b id="target">After</b>',
+    String.raw`#previous:\76 isible + #target`,
   ),
   ids(
     "closed details summary is visible",
