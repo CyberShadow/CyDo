@@ -6,7 +6,7 @@ import cydo.runtime.storage.disk_usage : DiskCategory, maxDiskNixClosures,
 	maxDiskNixLinksPerClosure, maxDiskUnmeasuredPaths;
 import cydo.runtime.storage.nix_roots : nixClosureLabel;
 import cydo.workflow.workspace.worktree : WorktreeHeadStatus, worktreeBranchName;
-import std.algorithm : sort;
+import std.algorithm : sort, startsWith;
 import std.conv : to;
 import std.array : join;
 import std.path : buildPath;
@@ -64,7 +64,7 @@ bool shouldRetryYieldGate(NaggedYieldGates nagged, YieldGateFinding finding)
 }
 
 YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
-	string taskDir, string temporaryDir, string sharedTmpDir)
+	string taskDir, string temporaryDir, string sharedTmpDir, string hostTemporaryDir)
 {
 	bool over = evaluation.usage.totalBytes >= threshold;
 	foreach (entry; evaluation.nix.entries)
@@ -88,10 +88,14 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		auto omitted = unmeasured.length - maxDiskUnmeasuredPaths;
 		unmeasured = unmeasured[0 .. maxDiskUnmeasuredPaths] ~ ("... and " ~ to!string(omitted) ~ " more");
 	}
-	string[string] sharedLinkPaths;
+	string[string] displayLinkPaths;
+	auto hostTemporaryPrefix = hostTemporaryDir ~ "/";
 	foreach (link; evaluation.usage.symlinks)
 		if (link.sharedRelativePath.length > 0)
-			sharedLinkPaths[link.linkPath] = buildPath(sharedTmpDir, link.sharedRelativePath);
+			displayLinkPaths[link.linkPath] = buildPath(sharedTmpDir, link.sharedRelativePath);
+		else if (link.linkPath.startsWith(hostTemporaryPrefix))
+			displayLinkPaths[link.linkPath] = buildPath(temporaryDir,
+				link.linkPath[hostTemporaryPrefix.length .. $]);
 	string[] closures;
 	auto sortedEntries = evaluation.nix.entries.dup.sort!((a, b) =>
 		a.closureSize != b.closureSize ? a.closureSize > b.closureSize : a.storePath < b.storePath);
@@ -99,7 +103,7 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 	{
 		string[] linkPaths;
 		foreach (path; entry.linkPaths)
-			linkPaths ~= sharedLinkPaths.get(path, path);
+			linkPaths ~= displayLinkPaths.get(path, path);
 		auto links = linkPaths.sort().take(maxDiskNixLinksPerClosure).join(", ");
 		if (entry.linkPaths.length > maxDiskNixLinksPerClosure)
 			links ~= ", and "
@@ -135,20 +139,20 @@ unittest
 	evaluation.usage.taskBytes = 120;
 	evaluation.usage.temporaryBytes = -21;
 	evaluation.usage.totalBytes = 99;
-	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp").found);
-	assert(checkDiskCleanupGate(evaluation, 99, "/task", "/tmp/task", "/tmp").found);
+	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
+	assert(checkDiskCleanupGate(evaluation, 99, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
 	evaluation.usage.taskBytes = -30;
 	evaluation.usage.temporaryBytes = 10;
 	evaluation.usage.totalBytes = -20;
-	assert(!checkDiskCleanupGate(evaluation, 1, "/task", "/tmp/task", "/tmp").found);
+	assert(!checkDiskCleanupGate(evaluation, 1, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
 	evaluation.usage = typeof(evaluation.usage).init;
 	evaluation.nix.entries = [
 		NixClosureEntry(["/task/first"], "/nix/store/first", 49),
 		NixClosureEntry(["/task/second"], "/nix/store/second", 49),
 	];
-	assert(!checkDiskCleanupGate(evaluation, 50, "/task", "/tmp/task", "/tmp").found);
+	assert(!checkDiskCleanupGate(evaluation, 50, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
 	evaluation.nix.entries[1].closureSize = 50;
-	auto finding = checkDiskCleanupGate(evaluation, 50, "/task", "/tmp/task", "/tmp");
+	auto finding = checkDiskCleanupGate(evaluation, 50, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.found);
 	assert(finding.gate == YieldGate.diskCleanup);
 	assert(finding.vars["total_bytes"] == "0");
@@ -168,12 +172,12 @@ unittest
 	auto sharedFile = DiskEntry(DiskCategory.sharedTemporary, "scratch", "/host-tmp/scratch",
 		10, 1, 2);
 	evaluation.usage = aggregateDiskUsage(DiskScanInput.init, [taskFile], null);
-	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp").found);
+	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
 
 	evaluation.usage = aggregateDiskUsage(DiskScanInput.init, [taskFile, sharedFile], null);
 	foreach (sharedTmpDir; ["/tmp", "/host-tmp"])
 	{
-		auto finding = checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", sharedTmpDir);
+		auto finding = checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", sharedTmpDir, "/host-tmp/task");
 		assert(finding.found);
 		assert(finding.vars["total_bytes"] == "100");
 		assert(finding.vars["shared_tmp_bytes"] == "10");
@@ -185,7 +189,7 @@ unittest
 	evaluation.usage.unmeasured = [
 		DiskUnmeasured(DiskCategory.sharedTemporary, "blocked", "Permission denied"),
 	];
-	auto finding = checkDiskCleanupGate(evaluation, 101, "/task", "/tmp/task", "/tmp");
+	auto finding = checkDiskCleanupGate(evaluation, 101, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.found);
 	assert(finding.vars["unmeasured_paths"] == "sharedTemporary /tmp/blocked");
 }
@@ -196,15 +200,15 @@ unittest
 
 	DiskEvaluation evaluation;
 	evaluation.usage.totalBytes = 99;
-	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp").found);
-	auto finding = checkDiskCleanupGate(evaluation, 98, "/task", "/tmp/task", "/tmp");
+	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
+	auto finding = checkDiskCleanupGate(evaluation, 98, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.found);
 	assert(finding.vars["unmeasured_paths"] == "(none)");
 
 	evaluation.usage.unmeasured = [
 		DiskUnmeasured(DiskCategory.temporary, "nested/blocked", "Permission denied"),
 	];
-	finding = checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp");
+	finding = checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.found);
 	assert(finding.vars["unmeasured_paths"] == "temporary nested/blocked");
 }
@@ -277,7 +281,7 @@ unittest
 		evaluation.usage.unmeasured ~= DiskUnmeasured(DiskCategory.task,
 			format("unmeasured-%02d", index), "Permission denied");
 
-	auto finding = checkDiskCleanupGate(evaluation, 25, "/task", "/tmp/task", "/tmp");
+	auto finding = checkDiskCleanupGate(evaluation, 25, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.found && finding.gate == YieldGate.diskCleanup);
 
 	auto closures = finding.vars["nix_closures"].splitLines;
@@ -319,7 +323,7 @@ unittest
 		["/host-z/shared/a", "/host-z/shared/z", "/task/m", "/task/n"],
 		"/nix/store/example", 10)];
 
-	auto finding = checkDiskCleanupGate(evaluation, 10, "/task", "/tmp/task", "/tmp");
+	auto finding = checkDiskCleanupGate(evaluation, 10, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.vars["nix_closures"] == nixClosureLabel ~ "\n"
 		~ "10 /nix/store/example /task/m, /task/n, /tmp/a, and 1 more");
 }

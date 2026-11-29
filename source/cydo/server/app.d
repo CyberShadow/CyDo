@@ -8531,7 +8531,7 @@ unittest
 	evaluation.nix.entries = [
 		NixClosureEntry(["/task/result", "/host-tmp/nested/result"], "/nix/store/example", 100),
 	];
-	auto vars = checkDiskCleanupGate(evaluation, 10, "/task", "/tmp/task", "/tmp").vars;
+	auto vars = checkDiskCleanupGate(evaluation, 10, "/task", "/tmp/task", "/tmp", "/host-tmp/task").vars;
 	vars["x"] = "must-not-expand";
 	auto bundledBody = app.readPromptFile("gates/disk_cleanup.md", project, vars);
 	assert(bundledBody.canFind("Task directory /task: -10 bytes"));
@@ -8546,7 +8546,7 @@ unittest
 	assert(bundledBody.canFind("100 /nix/store/example /task/result, /tmp/nested/result"));
 	assert(!bundledBody.canFind("/host-tmp/nested/result"));
 	auto nonIsolatedVars = checkDiskCleanupGate(evaluation, 10,
-		"/task", "/host-tmp/task", "/host-tmp").vars;
+		"/task", "/host-tmp/task", "/host-tmp", "/host-tmp/task").vars;
 	auto nonIsolatedBody = app.readPromptFile("gates/disk_cleanup.md", project, nonIsolatedVars);
 	assert(nonIsolatedBody.canFind("100 /nix/store/example /host-tmp/nested/result, /task/result"));
 	assert(bundledBody.canFind("Retain required outputs, shared inputs, and needed build"));

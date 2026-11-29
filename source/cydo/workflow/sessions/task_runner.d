@@ -28,7 +28,7 @@ import cydo.domain.usage.claude_usage : UsageSource;
 import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, SandboxConfig, UnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
-import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
+import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
 import cydo.runtime.launch.types : AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ProcessLaunch;
 import launchSandbox = cydo.runtime.launch.sandbox;
@@ -1580,9 +1580,10 @@ public:
 					auto threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
 					auto taskDir = host_.taskDir(current);
 					auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
-					auto temporaryDir = taskTmpHostPath(sharedTmpPath, tid);
-					auto sharedTmpDir = launch.processLaunch.sandbox.isolate_filesystem
-						? "/tmp" : sharedTmpPath;
+					auto isolateFilesystem = launch.processLaunch.sandbox.isolate_filesystem;
+					auto temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
+					auto sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
+					auto hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
 					Promise!DiskEvaluation evaluationPromise;
 					try
 						evaluationPromise = host_.evaluateDiskUsage(tid);
@@ -1605,7 +1606,7 @@ public:
 						}
 						auto task = host_.getTask(tid);
 						auto finding = checkDiskCleanupGate(evaluation, threshold,
-							taskDir, temporaryDir, sharedTmpDir);
+							taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir);
 						if (shouldRetryYieldGate(task.naggedYieldGates, finding))
 						{
 							host_.markYieldGateNagged(tid, finding.gate);
@@ -3989,14 +3990,16 @@ version (unittest) private void assertYieldGateRunnerCase(
 	bool bothNagged = false, bool diskFirstThenMissing = false,
 	bool laterHigh = false, bool laterMissing = false,
 	bool diskRetryFails = false, bool heldEventAtIdle = false,
-	bool unansweredFollowUp = false, bool branchOff = false)
+	bool unansweredFollowUp = false, bool branchOff = false,
+	bool isolateFilesystem = false)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import ae.utils.statequeue : StateQueue;
 	import std.algorithm.searching : canFind;
 	import std.conv : to;
 	import std.file : readText, write;
-	import cydo.runtime.storage.disk_usage : DiskScanInput, measureDiskUsage;
+	import cydo.runtime.storage.disk_usage : DiskScanInput, DiskSymlink, measureDiskUsage;
+	import cydo.runtime.storage.nix_roots : NixClosureEntry;
 	import std.process : environment;
 	import configy.attributes : SetInfo;
 	import cydo.domain.task_types.definition : substituteVars;
@@ -4010,6 +4013,16 @@ version (unittest) private void assertYieldGateRunnerCase(
 
 	withGitMetadataLaunchFixture("cydo-yield-gate-" ~ caseName,
 		(GitMetadataLaunchFixture fixture) {
+			auto oldPath = environment.get("PATH", "");
+			scope (exit) environment["PATH"] = oldPath;
+			if (isolateFilesystem)
+			{
+				// The test agent never executes the sandbox command.
+				auto fakeBin = buildPath(fixture.root, "bin");
+				mkdirRecurse(fakeBin);
+				write(buildPath(fakeBin, "bwrap"), "");
+				environment["PATH"] = fakeBin ~ ":" ~ oldPath;
+			}
 			auto yaml = "task_types:\n"
 				~ "  runner:\n"
 				~ "    model_class: large\n";
@@ -4027,8 +4040,10 @@ version (unittest) private void assertYieldGateRunnerCase(
 				"CLAUDE_CONFIG_DIR": buildPath(fixture.root, "claude-profile"),
 			];
 			config.agents["claude"] = configuredAgent;
+			auto workspaceSandbox = unrestrictedLaunchTestSandbox();
+			workspaceSandbox.isolate_filesystem = SetInfo!bool(isolateFilesystem);
 			config.workspaces = [WorkspaceConfig(name: "local", root: fixture.workspaceRoot,
-				sandbox: unrestrictedLaunchTestSandbox())];
+				sandbox: workspaceSandbox)];
 
 			auto persistence = Persistence(buildPath(fixture.root, "yield-gates.db"));
 			assert(persistence.createTask("local", fixture.linkedCheckout) == 1);
@@ -4057,6 +4072,12 @@ version (unittest) private void assertYieldGateRunnerCase(
 			auto diskRetryError = new Exception("simulated disk retry failure");
 			DiskEvaluation diskEvaluation;
 			diskEvaluation.usage.totalBytes = highDisk ? 10_485_760 : 0;
+			auto sharedTmp = buildPath(fixture.root, "shared-tmp");
+			auto hostTemporaryDir = buildPath(sharedTmp, "cydo-task-1");
+			auto hostLink = buildPath(hostTemporaryDir, "result");
+			enum storePath = "/nix/store/example";
+			diskEvaluation.usage.symlinks = [DiskSymlink(hostLink, storePath, "")];
+			diskEvaluation.nix.entries = [NixClosureEntry([hostLink], storePath, 1)];
 			YieldGate[] retryGates;
 			WorkflowToolsBackend backend;
 			auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
@@ -4070,7 +4091,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
 				reportMcpToolDescriptionLimit: (string path, string type,
 					ToolDescriptionViolation[] violations) {},
-				resolveSharedTmpPath: (int tid) => buildPath(fixture.root, "shared-tmp"),
+				resolveSharedTmpPath: (int tid) => sharedTmp,
 				mcpSocketPath: () => "",
 				agentForTask: (int tid) => agent,
 				tryAgentForTask: (int tid) => agent,
@@ -4167,6 +4188,13 @@ version (unittest) private void assertYieldGateRunnerCase(
 					{
 						assert(finding.gate == YieldGate.diskCleanup);
 						assert(finding.vars["total_bytes"] == "10485760");
+						auto templatePath = buildPath(environment.get("CYDO_TEST_DEFS", "defs"),
+							"gates", "disk_cleanup.md");
+						auto body = substituteVars(readText(templatePath), finding.vars);
+						auto temporaryDir = isolateFilesystem ? "/tmp/cydo-task-1" : hostTemporaryDir;
+						assert(body.canFind("\nTemporary directory " ~ temporaryDir ~ ": 0 bytes\n"), body);
+						assert(body.canFind("\n1 " ~ storePath ~ " "
+							~ buildPath(temporaryDir, "result") ~ "\n"), body);
 						diskRetries++;
 					}
 					retryGates ~= finding.gate;
@@ -4285,7 +4313,6 @@ version (unittest) private void assertYieldGateRunnerCase(
 				return;
 			}
 
-			auto sharedTmp = buildPath(fixture.root, "shared-tmp");
 			mkdirRecurse(sharedTmp);
 			write(buildPath(sharedTmp, "pre-launch"), "preexisting");
 			runner.spawnTaskSession(1);
@@ -4657,6 +4684,15 @@ unittest
 	assertYieldGateRunnerCase("no-consumer", false, false, false, 0, false, false, false);
 	assertYieldGateRunnerCase("continuation", false, true, false, 0, true, false, false);
 	assertYieldGateRunnerCase("on-yield", false, true, false, 0, false, true, false);
+}
+
+@("disk cleanup prompt uses the task-visible temporary directory")
+unittest
+{
+	assertYieldGateRunnerCase("disk-path-isolated", true, true, false, 0,
+		false, false, false, highDisk: true, isolateFilesystem: true);
+	assertYieldGateRunnerCase("disk-path-host", true, true, false, 0,
+		false, false, false, highDisk: true);
 }
 
 unittest
