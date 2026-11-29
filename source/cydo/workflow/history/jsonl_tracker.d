@@ -718,7 +718,8 @@ struct JsonlTracker
 			// covers delivery of rows received without an attached feed.
 			if (feed is null || !feed.attached)
 				continue;
-			if (input.probe.type == "last-prompt" && input.probe.wire.rewound.json == "true")
+			auto rewound = input.probe.wire.rewound.json;
+			if (input.probe.type == "last-prompt" && rewound.length && rewound[0] == 't')
 			{
 				foreach (ref preceding; contextRows)
 					publishClaudeContextRow(tid, *feed, preceding);

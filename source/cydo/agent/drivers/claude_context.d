@@ -320,7 +320,7 @@ struct ClaudeContextChains
 
 	private static string strictString(JSONFragment field, string name, bool nullable = false)
 	{
-		if (!field.json.length || (nullable && field.json == "null"))
+		if (!field.json.length || (nullable && field.json[0] == 'n'))
 			return null;
 		requireToken(field, "\"", name ~ " must be a string");
 		return jsonParse!string(field.json);
@@ -328,9 +328,8 @@ struct ClaudeContextChains
 
 	private static bool strictBool(JSONFragment field, string name)
 	{
-		enforce(!field.json.length || field.json == "true" || field.json == "false",
-			name ~ " must be a boolean");
-		return field.json == "true";
+		requireToken(field, "tf", name ~ " must be a boolean");
+		return field.json.length && field.json[0] == 't';
 	}
 
 	private static string strictInt(JSONFragment field, string name)

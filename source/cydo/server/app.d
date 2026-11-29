@@ -4043,7 +4043,8 @@ class App
 			return true;
 
 		import cydo.agent.drivers.claude_history_user :
-			ClaudeQueueHistoryError, claudeQueueObject, claudeQueueString, requireClaudeQueueUuid, isClaudeRootUser;
+			ClaudeQueueHistoryError, claudeQueueObject, claudeQueueString, partialClaudeQueueString,
+			requireClaudeQueueUuid, isClaudeRootUser;
 		import cydo.agent.drivers.claude_queue : decodeClaudeQueueUser;
 
 		@JSONPartial static struct Header { @JSONOptional JSONFragment type, uuid, attachment, mergedSendUuids,
@@ -4064,14 +4065,14 @@ class App
 			try jsonParse(row, header);
 			catch (Exception error)
 			{
-				const rawUuid = header.uuid.json;
-				const registered = rawUuid.length >= 2 && rawUuid[0] == '"'
-					&& td.nativeSubmission(rawUuid[1 .. $ - 1]).found;
-				if (!registered && header.type.json != `"attachment"`)
+				// Partial fields only route or attribute the malformed-row diagnostic.
+				const uuid = partialClaudeQueueString(header.uuid);
+				const registered = uuid.length && td.nativeSubmission(uuid).found;
+				isAttachment = partialClaudeQueueString(header.type) == "attachment";
+				if (!registered && !isAttachment)
 					return true; // Structural errors outside the mirror queue path belong to generic replay.
-				isAttachment = header.type.json == `"attachment"`;
 				if (registered)
-					rowUuid = rawUuid[1 .. $ - 1];
+					rowUuid = uuid;
 				throw new ClaudeQueueHistoryError(error.msg, physicalLine, "record");
 			}
 
@@ -4092,7 +4093,7 @@ class App
 				return true;
 			}
 			if (isAttachment && header.attachment.json.length
-				&& header.attachment.json != "null")
+				&& header.attachment.json[0] != 'n')
 			{
 				auto attachment = claudeQueueObject!Attachment(header.attachment, physicalLine, "attachment");
 				auto type = claudeQueueString(attachment.type, physicalLine, "attachment.type");
@@ -4118,8 +4119,7 @@ class App
 			const bool registered = !identityOnly && td.nativeSubmission(rowUuid).found;
 			// Historical non-merge metadata remains on the ordinary rendering path.
 			auto rawMembers = header.mergedSendUuids.json;
-			import std.string : strip;
-			if (rawMembers.length && (registered || (rawMembers[0] == '[' && rawMembers[1 .. $ - 1].strip.length)))
+			if (rawMembers.length && (registered || (rawMembers[0] == '[' && jsonParse!(JSONFragment[])(rawMembers).length)))
 			{
 				auto merge = decodeClaudeQueueUser(row, physicalLine);
 				canonical = merge.uuid;
@@ -12258,6 +12258,34 @@ unittest
 	assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.absorbed);
 }
 
+@("Malformed Claude mirror rows use a partially parsed UUID only for diagnostics")
+unittest
+{
+	enum uuid = "00000000-0000-4000-8000-000000000001";
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	fixture.attachClaudeMirror(tid);
+	auto td = &app.tasks[tid];
+	td.reserveNativeSubmission(uuid, true, td.history.generation, "nonce");
+
+	assert(app.admitClaudeQueueRow(tid, `{"type":"user"} trailing`, 1, false, null));
+	assert(td.history.length == 0);
+	@JSONPartial static struct Diagnostic { string subject, body; }
+	foreach (i, spelling; [uuid, `\u0030` ~ uuid[1 .. $]])
+	{
+		assert(!app.admitClaudeQueueRow(tid,
+			`{"type":"user","uuid":"` ~ spelling ~ `"} []`, 2, false, null));
+		assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.pending);
+		assert(td.history.length == i + 1);
+		auto envelope = jsonParse!TaskEventEnvelope(cast(string) td.history[i].toGC());
+		auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+		assert(diagnostic.subject == "Invalid Claude transcript merge");
+		assert(diagnostic.body.canFind("Live mirror row " ~ uuid ~ ": "));
+	}
+}
+
 @("Claude mirror recognizes the canonical echo after nested user-shaped tool input")
 unittest
 {
@@ -13312,8 +13340,9 @@ unittest
 	};
 	app.historyPipeline.broadcastTask(tid,
 		fixture.session.nativeUserEcho("reply with text 1", null, member));
+	// Empty membership keeps this unregistered row on the ordinary mirror path.
 	app.jsonlTracker.ingestMirrorRows(tid, [
-		`{"type":"user","uuid":"later-user","message":{"role":"user","content":"next"}}`]);
+		`{"type":"user","uuid":"later-user","mergedSendUuids":[ ],"message":{"role":"user","content":"next"}}`]);
 	assert(resolved.length == 0);
 	app.historyPipeline.broadcastTask(tid,
 		fixture.session.nativeUserEcho("next", null, "later-user"));

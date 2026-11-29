@@ -679,10 +679,10 @@ struct Row
 		try jsonParse(line, header);
 		catch (Exception error)
 		{
-			// The by-reference probe retains a type read before a later
-			// lexical error. Outside queue attribution ordinary malformed
-			// rows still belong to the generic replay decoder.
-			if (runOpen || header.type.json == `"queue-operation"` || header.type.json == `"queue/operation"`)
+			// A type parsed before the error only routes the diagnostic.
+			// Generic replay handles malformed rows outside queue attribution.
+			import cydo.agent.drivers.claude_history_user : partialClaudeQueueString;
+			if (runOpen || isQueueOperationType(partialClaudeQueueString(header.type)))
 				throw new ClaudeQueueHistoryError(error.msg, lineNum, "record");
 			return row;
 		}
@@ -737,7 +737,7 @@ struct Row
 			auto parent = claudeQueueString(assistant.parent_tool_use_id, lineNum, "parent_tool_use_id");
 			auto sidechain = claudeQueueBoolean(assistant.isSidechain, lineNum, "isSidechain");
 			string model;
-			if (assistant.message.json.length && assistant.message.json != "null")
+			if (assistant.message.json.length && assistant.message.json[0] != 'n')
 			{
 				auto message = claudeQueueObject!Message(assistant.message, lineNum, "message");
 				model = claudeQueueString(message.model, lineNum, "message.model");
@@ -747,7 +747,6 @@ struct Row
 		}
 		else if (type == "user")
 		{
-			import std.string : strip;
 			import cydo.agent.drivers.claude_history_user : isClaudeRootUser;
 
 			row.kind = RowKind.user;
@@ -755,7 +754,7 @@ struct Row
 				&& header.uuid.json.length && header.uuid.json[0] == '"')
 				row.uuid = claudeQueueString(header.uuid, lineNum, "uuid");
 			auto members = header.mergedSendUuids.json;
-			row.hasMergeMembers = members.length && members[0] == '[' && members[1 .. $ - 1].strip.length
+			row.hasMergeMembers = members.length && members[0] == '[' && jsonParse!(JSONFragment[])(members).length
 				&& !claudeQueueString(header.parent_tool_use_id, lineNum, "parent_tool_use_id").length
 				&& !claudeQueueBoolean(header.isSidechain, lineNum, "isSidechain");
 		}
@@ -812,13 +811,13 @@ struct Row
 					throw new ClaudeQueueHistoryError(error.msg, lineNum, "timestamp");
 			}
 		}
-		if (data.origin.json.length && data.origin.json != "null")
+		if (data.origin.json.length && data.origin.json[0] != 'n')
 		{
 			auto origin = claudeQueueObject!Origin(data.origin, lineNum, "origin");
 			row.peerOrigin = claudeQueueString(origin.kind, lineNum, "origin.kind") == "peer";
 		}
 
-		auto content = data.message.json.length && data.message.json != "null"
+		auto content = data.message.json.length && data.message.json[0] != 'n'
 			? claudeQueueObject!Message(data.message, lineNum, "message").content.json : null;
 		row.promptContent = content;
 		ClaudeHistoryUser.Item[] items;
@@ -835,7 +834,7 @@ struct Row
 				{
 					claudeQueueString(block.tool_use_id, lineNum, path ~ ".tool_use_id");
 					claudeQueueBoolean(block.is_error, lineNum, path ~ ".is_error");
-					if (block.source.json.length && block.source.json != "null")
+					if (block.source.json.length && block.source.json[0] != 'n')
 					{
 						auto source = claudeQueueObject!ImageSource(block.source, lineNum, path ~ ".source");
 						claudeQueueString(source.data, lineNum, path ~ ".source.data");
@@ -845,7 +844,7 @@ struct Row
 				items ~= ClaudeHistoryUser.Item(type: type, text: text);
 			}
 		}
-		else if (content.length && content != "null")
+		else if (content.length && content[0] != 'n')
 			items ~= ClaudeHistoryUser.Item(type: "text", text: claudeQueueString(JSONFragment(content),
 				lineNum, "message.content", false));
 
@@ -865,7 +864,7 @@ struct Row
 		row.hasText = echo.hasText;
 		row.hasImage = echo.hasImage;
 		auto index = data.apiBlockIndex.json;
-		if (index.length && index != "null")
+		if (index.length && index[0] != 'n')
 		{
 			import std.algorithm : all;
 			import std.ascii : isDigit;
@@ -1396,6 +1395,17 @@ unittest
 	foreach (rows; [[enqueue, pop], [enqueue, dequeue, dequeue, assistant, merge], [enqueue, absorbB], [enqueue, dequeue, dequeue, merge],
 		[enqueue, dequeue, absorbA], [enqueue, enqueue, dequeue, dequeue, unidentifiedMerge]])
 		assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+}
+
+@("Claude queue replays a direct prompt with whitespace-only merge membership")
+unittest
+{
+	enum content = q"JSONL
+{"type":"user","uuid":"ordinary-user","mergedSendUuids":[ ],"message":{"role":"user","content":"direct prompt"}}
+JSONL";
+	auto result = classifyClaudeQueueRecords(content, null);
+	assert(result.outcomes.length == 0);
+	assert(result.mergedSendUuids.length == 0);
 }
 
 @("Claude queue matching agrees with exhaustive search on bounded histories")
@@ -2128,4 +2138,8 @@ unittest
 	foreach (line; ["", `"queue-operation"`, `{"type":"user"} garbage`])
 		assert(Row.parse(line) == Row.init, line);
 	assertThrown!ClaudeQueueHistoryError(Row.parse(enqueue ~ " garbage"));
+	enum escapedEnqueue = `{"type":"queue\u002doperation","operation":"enqueue","content":"hello"}`;
+	assert(Row.parse(escapedEnqueue).kind == RowKind.queueOperation);
+	assertThrown!ClaudeQueueHistoryError(Row.parse(escapedEnqueue ~ " []"));
+	assert(Row.parse(`{"type":123} []`) == Row.init);
 }

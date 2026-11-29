@@ -619,7 +619,7 @@ class ClaudeCodeAgent : Agent
 		private static bool isStringOrAbsent(JSONFragment value)
 		{
 			auto json = value.json;
-			return json.length == 0 || json == "null" || json[0] == '"';
+			return json.length == 0 || json[0] == 'n' || json[0] == '"';
 		}
 
 		Nullable!string timestampText() const
@@ -627,7 +627,7 @@ class ClaudeCodeAgent : Agent
 			import std.exception : enforce;
 
 			enforce(isStringOrAbsent(timestamp), "Claude history timestamp must be a string");
-			return timestamp.json.length && timestamp.json != "null"
+			return timestamp.json.length && timestamp.json[0] != 'n'
 				? Nullable!string(jsonParse!string(timestamp.json)) : Nullable!string.init;
 		}
 	}

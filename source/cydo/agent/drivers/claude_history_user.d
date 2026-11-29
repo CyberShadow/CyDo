@@ -252,20 +252,31 @@ T claudeQueueObject(T)(JSONFragment value, int line, string field)
 
 string claudeQueueString(JSONFragment value, int line, string field, bool nullable = true)
 {
-	if (!value.json.length || (nullable && value.json == "null"))
+	if (!value.json.length || (nullable && value.json[0] == 'n'))
 		return null;
 	if (value.json[0] != '"')
 		throw new ClaudeQueueHistoryError("Claude queue " ~ field ~ " must be a string", line, field);
 	return claudeQueueProbe!string(value.json, line, field);
 }
 
+/// Decode a complete string retained by a probe whose enclosing row failed to parse.
+package(cydo) string partialClaudeQueueString(JSONFragment value)
+{
+	if (!value.json.length || value.json[0] != '"')
+		return null;
+	try return jsonParse!string(value.json);
+	catch (Exception) return null;
+}
+
 bool claudeQueueBoolean(JSONFragment value, int line, string field, bool nullable = false)
 {
-	switch (value.json)
+	if (value.json.length == 0)
+		return false;
+	switch (value.json[0])
 	{
-		case "true": return true;
-		case "", "false": return false;
-		case "null":
+		case 't': return true;
+		case 'f': return false;
+		case 'n':
 			if (nullable)
 				return false;
 			goto default;
@@ -323,8 +334,9 @@ string[] claudeMergeMembers(JSONFragment value, int line, string canonicalUuid)
 /// A root user record owns its UUID independently of echo attribution.
 package(cydo) bool isClaudeRootUser(JSONFragment parent, JSONFragment sidechain)
 {
-	return (!parent.json.length || parent.json == "null" || parent.json == `""`)
-		&& sidechain.json != "true";
+	auto json = parent.json;
+	return (!json.length || json[0] == 'n' || (json[0] == '"' && jsonParse!string(json).length == 0))
+		&& (!sidechain.json.length || sidechain.json[0] != 't');
 }
 
 /// Persisted identity ownership within a Claude transcript lineage.

@@ -66,7 +66,7 @@ string replaceClaudeQueueMessageContent(string content, string target,
 				if (lineNum in inactiveLines || !line.length)
 					continue;
 				auto row = claudeQueueProbe!Row(line, lineNum, "record");
-				if (claudeQueueString(row.type, lineNum, "type") != "attachment" || !row.attachment.json.length || row.attachment.json == "null")
+				if (claudeQueueString(row.type, lineNum, "type") != "attachment" || !row.attachment.json.length || row.attachment.json[0] == 'n')
 					continue;
 				auto attachment = claudeQueueObject!Attachment(row.attachment, lineNum, "attachment");
 				if (claudeQueueString(attachment.type, lineNum, "attachment.type") == "queued_command"
