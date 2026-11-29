@@ -1,3 +1,12 @@
+import {
+  basename,
+  resolveInterpreter,
+  stdinPassThrough,
+  supportsInterpreterFlag,
+  usesInterpreterStdin,
+  type ParsedShellInterpreter,
+  type ParsedShellInvocationPrefix,
+} from "./shellStreamModel";
 import { toolOutput, type StreamSink } from "./contentFlow";
 import type { SourceProjection, SourceSpan } from "./sourceTree";
 import {
@@ -9,27 +18,6 @@ import {
   type ParsedShellUnit,
 } from "./shellParser";
 import { shellDescriptors, fileSink, shellArgumentWords } from "./shellFdTable";
-
-type ParsedShellEnvironmentAssignment = Readonly<{
-  argumentIndex: number;
-  name: string;
-  value: string;
-}>;
-
-type ParsedShellInvocationPrefix =
-  | Readonly<{ kind: "direct" }>
-  | Readonly<{
-      kind: "env";
-      assignments: readonly ParsedShellEnvironmentAssignment[];
-    }>;
-
-type ParsedShellInterpreter = Readonly<{
-  location:
-    | Readonly<{ kind: "command_name" }>
-    | Readonly<{ kind: "argument"; index: number }>;
-  basename: string;
-  language: string;
-}>;
 
 type ParsedShellPayloadQuoteKind = "single" | "double" | "projected";
 
@@ -51,97 +39,6 @@ export type ShellInvocation = Readonly<{
   flagArgumentIndex: number;
   payloadArgumentIndex: number;
 }>;
-
-const INTERPRETERS: Readonly<
-  Record<string, Readonly<{ flags: readonly string[]; language: string }>>
-> = {
-  sh: { flags: ["-c", "-lc", "-cl"], language: "bash" },
-  bash: { flags: ["-c", "-lc", "-cl"], language: "bash" },
-  zsh: { flags: ["-c", "-lc", "-cl"], language: "bash" },
-  python: { flags: ["-c"], language: "python" },
-  python3: { flags: ["-c"], language: "python" },
-  node: { flags: ["-e"], language: "javascript" },
-  nodejs: { flags: ["-e"], language: "javascript" },
-  ruby: { flags: ["-e"], language: "ruby" },
-  perl: { flags: ["-e"], language: "perl" },
-  lua: { flags: ["-e"], language: "lua" },
-  php: { flags: ["-r"], language: "php" },
-  Rscript: { flags: ["-e"], language: "r" },
-  R: { flags: ["-e"], language: "r" },
-};
-
-function basename(value: string): string {
-  const parts = value.split("/");
-  return parts[parts.length - 1] ?? value;
-}
-
-type ResolvedInterpreter = Readonly<{
-  prefix: ParsedShellInvocationPrefix;
-  interpreter: ParsedShellInterpreter;
-  interpreterIndex: number | null;
-}>;
-
-type ArgumentWords = ReturnType<typeof shellArgumentWords>;
-
-function resolveInterpreter(
-  command: ParsedShellCommand,
-  args: ArgumentWords,
-  source: string,
-): ResolvedInterpreter | null {
-  if (command.name.kind !== "literal") return null;
-  const commandBasename = basename(command.name.value);
-  if (commandBasename !== "env") {
-    if (!Object.hasOwn(INTERPRETERS, commandBasename)) return null;
-    const info = INTERPRETERS[commandBasename]!;
-    return {
-      prefix: { kind: "direct" },
-      interpreter: {
-        location: { kind: "command_name" },
-        basename: commandBasename,
-        language: info.language,
-      },
-      interpreterIndex: null,
-    };
-  }
-
-  const assignments: ParsedShellEnvironmentAssignment[] = [];
-  let index = 0;
-  while (index < args.length) {
-    const argument = args[index]!;
-    if (argument.kind !== "literal") {
-      const raw = source.slice(argument.rawSpan.start, argument.rawSpan.end);
-      if (/^(?:['"])?[A-Za-z_][A-Za-z0-9_]*=.*$/.test(raw)) return null;
-      break;
-    }
-    const assignmentName = argument.value.match(
-      /^([A-Za-z_][A-Za-z0-9_]*)=.*$/,
-    )?.[1];
-    if (assignmentName === undefined) break;
-    assignments.push({
-      argumentIndex: index,
-      name: assignmentName,
-      value: argument.value.slice(assignmentName.length + 1),
-    });
-    index++;
-  }
-  if (index === 0) return null;
-  const interpreterArgument = args[index];
-  if (interpreterArgument === undefined) return null;
-  if (interpreterArgument.kind !== "literal") return null;
-  if (interpreterArgument.value.startsWith("-")) return null;
-  const interpreterBasename = basename(interpreterArgument.value);
-  if (!Object.hasOwn(INTERPRETERS, interpreterBasename)) return null;
-  const info = INTERPRETERS[interpreterBasename]!;
-  return {
-    prefix: { kind: "env", assignments },
-    interpreter: {
-      location: { kind: "argument", index },
-      basename: interpreterBasename,
-      language: info.language,
-    },
-    interpreterIndex: index,
-  };
-}
 
 function invocationPayload(
   word: Extract<ParsedShellCommand["name"], { kind: "literal" }>,
@@ -255,7 +152,7 @@ export function shellInvocations(
     const flag = args[0]!;
     if (
       flag.kind !== "literal" ||
-      !INTERPRETERS[resolved.interpreter.basename]!.flags.includes(flag.value)
+      !supportsInterpreterFlag(resolved, flag.value)
     ) {
       continue;
     }
@@ -317,24 +214,6 @@ export function ownsWholeCommand(
 
 const unknownSink = { kind: "unknown" } as const;
 
-function usesInterpreterStdin(
-  argv: ArgumentWords,
-  resolved: ResolvedInterpreter,
-): boolean {
-  let args = argv.slice((resolved.interpreterIndex ?? -1) + 1);
-  const last = args.at(-1);
-  if (last?.kind === "literal" && last.value === "-") args = args.slice(0, -1);
-  if (args.length === 0) return true;
-  const word = args[0]!;
-  return (
-    args.length === 1 &&
-    (resolved.interpreter.basename === "python" ||
-      resolved.interpreter.basename === "python3") &&
-    word.kind === "literal" &&
-    word.value === "-u"
-  );
-}
-
 export function stdinConsumerSinks(
   document: ParsedShellDocument,
   commandId: ParsedShellCommandId,
@@ -343,7 +222,7 @@ export function stdinConsumerSinks(
   suppressed = suppressedCommands(document),
 ): readonly StreamSink[] {
   const sinks: StreamSink[] = [];
-  stages: for (;;) {
+  for (;;) {
     const owner = document.commands[commandId]!;
     if (owner.name.kind !== "literal") break;
     const { table, output, consumerId } = descriptors;
@@ -371,41 +250,15 @@ export function stdinConsumerSinks(
       break;
     }
 
-    const executable = basename(owner.name.value);
-    if (executable !== "cat" && executable !== "tee") break;
     const args = shellArgumentWords(
       [...owner.arguments, ...(heredoc?.header.arguments ?? [])],
       redirects,
     );
-    if (executable === "cat") {
-      if (!args.every((word) => word.kind === "literal" && word.value === "-"))
-        break;
-    } else {
-      let mode: "overwrite" | "append" = "overwrite";
-      let options = true;
-      const paths: (string | null)[] = [];
-      for (const word of args) {
-        if (word.kind !== "literal") {
-          paths.push(null);
-        } else if (options && word.value === "--") {
-          options = false;
-        } else if (
-          options &&
-          (word.value === "-a" || word.value === "--append")
-        ) {
-          mode = "append";
-        } else if (
-          options &&
-          word.value.startsWith("-") &&
-          word.value !== "-"
-        ) {
-          break stages;
-        } else {
-          paths.push(word.value);
-        }
-      }
-      for (const path of paths)
-        sinks.push(path === null ? unknownSink : fileSink(path, mode));
+    const routing = stdinPassThrough(basename(owner.name.value), args);
+    if (routing === null) break;
+    if (routing.kind === "fan-out") {
+      for (const path of routing.paths)
+        sinks.push(path === null ? unknownSink : fileSink(path, routing.mode));
     }
 
     if (consumerId !== undefined) {
