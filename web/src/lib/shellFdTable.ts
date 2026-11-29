@@ -12,14 +12,20 @@ import {
   type ParsedShellRedirect,
 } from "./shellParser";
 
+type PipeBinding = Readonly<{ kind: "pipe" }>;
+
 export type ShellFdBinding =
   | OutputBinding
-  | { kind: "pipe" }
+  | PipeBinding
   | { kind: "source"; redirectId: number }
   | { kind: "inherited-stdin" };
 
 const unknown = { kind: "unknown" } as const;
-const pipe = { kind: "pipe" } as const;
+type OutgoingPipe = {
+  binding: PipeBinding;
+  operator: "|" | "|&";
+  consumerId: ParsedShellCommandId | undefined;
+};
 
 const maxDescriptor = 2147483647;
 
@@ -87,7 +93,7 @@ export function shellFdTable(
   commandId: ParsedShellCommandId,
   inherited: ProcessOutput,
 ): ReadonlyMap<number, ShellFdBinding> {
-  return shellDescriptors(document, inherited)(commandId).table;
+  return shellDescriptors(document, inherited).forCommand(commandId).table;
 }
 
 export function commandOutput(
@@ -95,7 +101,7 @@ export function commandOutput(
   commandId: ParsedShellCommandId,
   inherited: ProcessOutput,
 ): ProcessOutput {
-  return shellDescriptors(document, inherited)(commandId).output;
+  return shellDescriptors(document, inherited).forCommand(commandId).output;
 }
 
 function outputBinding(fd: ShellFdBinding): OutputBinding {
@@ -114,8 +120,8 @@ export function shellDescriptors(
   inherited: ProcessOutput,
 ) {
   assertValidParsedShellDocument(document);
-  const pipeInputs = new Set<ParsedShellCommandId>();
-  const pipeOutputs = new Map<ParsedShellCommandId, "|" | "|&">();
+  const pipeInputs = new Map<ParsedShellCommandId, PipeBinding>();
+  const pipeOutputs = new Map<ParsedShellCommandId, OutgoingPipe>();
   const context = { degradesInheritedOutput: false };
   foldParsedShellUnit<ParsedShellCommandId | null>(
     document.program,
@@ -129,11 +135,22 @@ export function shellDescriptors(
       }
       if (unit.kind === "pipeline") {
         for (const [index, id] of children.entries()) {
-          if (id === null) continue;
-          if (index > 0) pipeInputs.add(id);
           const operator = unit.operators[index]?.text;
-          if (operator === "|" || operator === "|&")
-            pipeOutputs.set(id, operator);
+          if (operator !== "|" && operator !== "|&") continue;
+          const binding: PipeBinding = { kind: "pipe" };
+          const next = children[index + 1] ?? undefined;
+          if (next !== undefined) pipeInputs.set(next, binding);
+          if (id === null) continue;
+          const target = unit.children[index + 1]!;
+          const simple =
+            target.kind === "command" ||
+            (target.kind === "redirected_statement" &&
+              target.body.kind === "command");
+          pipeOutputs.set(id, {
+            operator,
+            binding,
+            consumerId: simple ? next : undefined,
+          });
         }
       }
       return children.at(-1) ?? null;
@@ -143,17 +160,21 @@ export function shellDescriptors(
     ? unknownOutput
     : inherited;
 
-  return (commandId: ParsedShellCommandId) => {
-    const owner = document.commands[commandId];
-    if (owner === undefined || owner.id !== commandId)
-      throw new Error("command id invariant");
-    return replayRedirects(
-      document,
-      owner,
-      inheritedOutput,
-      pipeInputs.has(commandId),
-      pipeOutputs.get(commandId),
-    );
+  return {
+    hasOutgoingPipe: (commandId: ParsedShellCommandId) =>
+      pipeOutputs.has(commandId),
+    forCommand: (commandId: ParsedShellCommandId) => {
+      const owner = document.commands[commandId];
+      if (owner === undefined || owner.id !== commandId)
+        throw new Error("command id invariant");
+      return replayRedirects(
+        document,
+        owner,
+        inheritedOutput,
+        pipeInputs.get(commandId),
+        pipeOutputs.get(commandId),
+      );
+    },
   };
 }
 
@@ -161,21 +182,23 @@ function replayRedirects(
   document: ParsedShellDocument,
   owner: ParsedShellCommand,
   inherited: ProcessOutput,
-  pipeIn: boolean,
-  pipeOut: "|" | "|&" | undefined,
+  pipeIn: PipeBinding | undefined,
+  pipeOut: OutgoingPipe | undefined,
 ) {
   const redirects = owner.redirectIds
     .map((id) => document.redirects[id]!)
     .sort((a, b) => a.span.start - b.span.start || a.span.end - b.span.end);
   const table = new Map<number, ShellFdBinding>([
-    [0, pipeIn ? pipe : { kind: "inherited-stdin" }],
-    [1, pipeOut ? pipe : inherited.stdout],
+    [0, pipeIn ?? { kind: "inherited-stdin" }],
+    [1, pipeOut?.binding ?? inherited.stdout],
     [2, inherited.stderr],
   ]);
   let stdoutRedirects = 0;
+  let hasStdoutRedirect = false;
   for (const redirect of redirects) {
     const { fd, path, duplicates, duplicateFd, combined } =
       describeRedirect(redirect);
+    hasStdoutRedirect ||= fd === 1 || combined;
     if (redirect.kind !== "file") {
       table.set(fd, { kind: "source", redirectId: redirect.id });
       continue;
@@ -212,7 +235,7 @@ function replayRedirects(
       table.set(fd, binding);
     }
   }
-  if (pipeOut === "|&") table.set(2, table.get(1)!);
+  if (pipeOut?.operator === "|&") table.set(2, table.get(1)!);
   const output: ProcessOutput = {
     stdout:
       pipeOut !== undefined || stdoutRedirects > 1
@@ -220,7 +243,11 @@ function replayRedirects(
         : outputBinding(table.get(1)!),
     stderr: outputBinding(table.get(2)!),
   };
-  return { table, output };
+  return {
+    table,
+    output,
+    consumerId: hasStdoutRedirect ? undefined : pipeOut?.consumerId,
+  };
 }
 
 export function redirectEffect(

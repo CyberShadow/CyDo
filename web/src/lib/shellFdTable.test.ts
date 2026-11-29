@@ -10,6 +10,7 @@ import {
   commandOutput,
   shellArgumentWords,
   shellFdTable,
+  shellDescriptors,
   type ShellFdBinding,
 } from "./shellFdTable";
 
@@ -395,4 +396,16 @@ describe("command output context", () => {
     const redirected = await loadDocument("cat >f 2>e |& cat");
     expect(shellFdTable(redirected, 0, inherited).get(2)).toEqual(file("f"));
   });
+});
+
+it("preserves the input pipe through /dev/stdout while MULTIOS obscures stdout", async () => {
+  const document = await loadDocument(
+    "cat <<EOF | cat 1>&0 </dev/stdout >x.md\nx\nEOF",
+  );
+  const { forCommand } = shellDescriptors(document, toolOutputContext);
+  const producer = forCommand(0);
+  const consumer = forCommand(producer.consumerId!);
+  expect(producer.consumerId).toBe(1);
+  expect(consumer.table.get(0)).toBe(producer.table.get(1));
+  expect(consumer.output.stdout).toEqual({ kind: "unknown" });
 });

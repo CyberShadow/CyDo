@@ -23,7 +23,11 @@ import {
   shellInvocations,
   type ShellInvocation,
 } from "./shellCommandModel";
-import { redirectEffect, shellArgumentWords } from "./shellFdTable";
+import {
+  redirectEffect,
+  shellArgumentWords,
+  shellDescriptors,
+} from "./shellFdTable";
 import { isFileWriteFlow, toolOutput } from "./contentFlow";
 import { analyzeShellDocument } from "./shellSourceTree";
 
@@ -1766,9 +1770,14 @@ function classifyHeredocWrite(
   heredocs: readonly ParsedShellHeredocRedirect[],
   originalCommand: string,
 ): ShellSemanticResult {
-  const sources = analyzeShellDocument(document, toolOutput).sources.filter(
-    ({ origin }) => origin.construct === "heredoc-body",
-  );
+  const descriptors = shellDescriptors(document, toolOutput);
+  if (heredocs.some(({ ownerId }) => descriptors.hasOutgoingPipe(ownerId)))
+    return reject("unsupported_command", "unsupported heredoc command");
+  const sources = analyzeShellDocument(
+    document,
+    toolOutput,
+    descriptors.forCommand,
+  ).sources.filter(({ origin }) => origin.construct === "heredoc-body");
   if (sources.some(({ sinks }) => !isFileWriteFlow(sinks)))
     return reject("unsupported_command", "unsupported heredoc command");
 
@@ -1901,6 +1910,12 @@ async function classifyNormalizedDocument(
   allowWholeCommand: boolean,
   wrapperRejection: ReturnType<typeof rejectRedirectEffect> = null,
 ): Promise<ShellSemanticResult> {
+  // An inline wrapper requires a sole command with only file redirects.
+  const heredocs = document.redirects.filter(
+    (redirect) => redirect.kind === "heredoc",
+  );
+  if (heredocs.length > 0)
+    return classifyHeredocWrite(document, heredocs, originalCommand);
   assertValidParsedShellDocument(document);
   const invocation = allowWholeCommand ? oneEligibleInvocation(document) : null;
   if (invocation !== null) {
@@ -1911,11 +1926,6 @@ async function classifyNormalizedDocument(
       );
     return classifyInlineInvocation(document, invocation, originalCommand);
   }
-  const heredocs = document.redirects.filter(
-    (redirect) => redirect.kind === "heredoc",
-  );
-  if (heredocs.length > 0)
-    return classifyHeredocWrite(document, heredocs, originalCommand);
   return classifyNormalizedAST(
     adaptUnit(document, document.program),
     originalCommand,

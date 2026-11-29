@@ -8,6 +8,7 @@ import {
   ownsWholeCommand,
   shellInvocations,
   stdinConsumerSinks,
+  suppressedCommands,
   type ShellInvocation,
 } from "./shellCommandModel";
 import type { SourceSegment } from "./sourceTree";
@@ -68,10 +69,11 @@ function invocationSource(
 export function analyzeShellDocument(
   document: ParsedShellDocument,
   inherited: ProcessOutput,
+  descriptorsFor = shellDescriptors(document, inherited).forCommand,
 ): FlowDocument {
-  const descriptorsFor = shellDescriptors(document, inherited);
   const sources: FlowSource[] = [];
-  for (const invocation of shellInvocations(document))
+  const suppressed = suppressedCommands(document);
+  for (const invocation of shellInvocations(document, suppressed))
     sources.push(
       invocationSource(
         document,
@@ -95,7 +97,13 @@ export function analyzeShellDocument(
       value: { text, projection: { points } },
       sinks:
         stdin.kind === "source" && stdin.redirectId === redirect.id
-          ? stdinConsumerSinks(document, redirect.ownerId, descriptors)
+          ? stdinConsumerSinks(
+              document,
+              redirect.ownerId,
+              descriptorsFor,
+              descriptors,
+              suppressed,
+            )
           : [unknownSink],
       child: null,
     });

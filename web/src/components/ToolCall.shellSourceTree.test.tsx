@@ -1357,3 +1357,19 @@ it.for(scopeCommands)(
       ).toBe(keepsPython);
     }),
 );
+
+it("renders a piped Python heredoc inside the script wrapper", (context) =>
+  run(context, async ({ root, poll }) => {
+    const command = "cat <<'EOF' | python3\nprint(1)\nEOF";
+    void act(() => {
+      render(toolInput(command, "dark"), root);
+    });
+    const script = '[data-testid="semantic-shell-script"]';
+    await poll({
+      description: "separate Python heredoc block in the shell script wrapper",
+      ready: () =>
+        Array.from(
+          root.querySelectorAll(`${script} pre.source-tree-block`),
+        ).some((block) => block.textContent === "print(1)"),
+    });
+  }));

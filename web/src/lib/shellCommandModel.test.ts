@@ -401,3 +401,16 @@ it.each([
   const document = await loadDocument(source);
   expect(shellInvocations(document)).toEqual([]);
 });
+
+it.each([false, true])(
+  "routes a 10,000-stage pipeline (header %s)",
+  async (header) => {
+    const stages = "cat | ".repeat(10_000) + "python3";
+    const source = header ? `cat <<EOF | ${stages}\nx\nEOF` : stages;
+    const document = await loadDocument(source);
+    const sinks = header
+      ? analyzeShellDocument(document, toolOutput).sources[0]?.sinks
+      : stdinConsumerSinks(document, 0);
+    expect(sinks).toEqual([pythonStdin]);
+  },
+);

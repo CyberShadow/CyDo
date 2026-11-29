@@ -2,7 +2,7 @@ import { toolOutput } from "./contentFlow";
 import { buildFlowSourceTree } from "./contentFlow";
 import { toolProgram, analyzeEmbedded } from "./embeddedFlow";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
-import { assert, beforeAll, describe, expect, it } from "vitest";
+import { assert, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   prepareEmbedProjection,
   type SourceNode,
@@ -14,6 +14,7 @@ import {
 } from "./shellParser";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
+import * as shellParser from "./shellParser";
 import { shellInvocations } from "./shellCommandModel";
 import {
   analyzeShellDocument,
@@ -2073,12 +2074,12 @@ describe("heredoc routing", () => {
   );
 });
 
-it("retains a known tee operand under an outgoing pipe", async () => {
+it("retains a known tee operand and follows its outgoing pipe", async () => {
   const source = "tee f.md <<'EOF' | cat\n# Heading\nEOF";
   const flow = await analyzeEmbedded(toolProgram("bash"), source);
   expect(flow?.sources[0]?.sinks).toEqual([
     { kind: "file", path: "f.md", mode: "overwrite" },
-    { kind: "unknown" },
+    { kind: "tool-output" },
   ]);
   expect(
     buildFlowSourceTree(flow!).segments.find(({ kind }) => kind === "embed"),
@@ -2101,4 +2102,98 @@ it("keeps a normalized header pipeline local to its wrapper payload", async () =
     end: inner.indexOf("\nEOF"),
   });
   expect(body?.value.text).toBe("print(1)");
+});
+
+describe("heredoc pipe routing", () => {
+  it.each([
+    ["| python3", "python", true],
+    ["| python3 -", "python", true],
+    ["| tee f.md", "markdown", false],
+    ["| cat > f.md", "markdown", false],
+    ["| cat | cat > f.md", "markdown", false],
+    ["| tee f.md | cat > g.md", "markdown", false],
+    ["| python3 script.py", "text", false],
+    ["| a | b", "text", false],
+    ["| cat <input >f.md", "text", false],
+    ["| cat 1<&0 </dev/stdout >x.md", "markdown", false],
+    ["| cat <&1 | python3", "text", false],
+    ["| cat >f.md | python3", "text", false],
+    ["| (cat >f.md)", "text", false],
+    ["|& python3", "text", false],
+  ] as const)("routes %s to %s", async (pipeline, language, isProgram) => {
+    const command = `cat <<'EOF' ${pipeline}\nprint(1)\nEOF`;
+    const flow = await analyzeEmbedded(toolProgram("bash"), command);
+    if (flow === null) throw new Error("expected shell flow");
+    const tree = buildFlowSourceTree(flow);
+    expect(findFirstEmbed([...tree.segments])).toMatchObject({
+      content: { language, text: "print(1)" },
+    });
+    expect(hasProgramStdinBlock(flow)).toBe(isProgram);
+    expect(
+      buildSourceRenderPieces(tree)
+        .map((piece) => (piece.kind === "rich" ? piece.sourceText : piece.text))
+        .join(""),
+    ).toBe(command);
+  });
+
+  it.each(["cd d && ", "bash wrapper"])(
+    "routes a pipe under %s",
+    async (context) => {
+      const command = "cat <<EOF | python3\nprint(1)\nEOF";
+      const root =
+        context === "bash wrapper"
+          ? `bash -lc '${command}'`
+          : context + command;
+      const flow = await analyzeEmbedded(toolProgram("bash"), root);
+      const shell = context === "bash wrapper" ? flow?.sources[0]?.child : flow;
+      expect(shell?.sources[0]?.child?.language).toBe("python");
+      expect(hasProgramStdinBlock(flow!)).toBe(true);
+    },
+  );
+
+  it("passes the pipeline Bash stage's redirected output to its child analysis", async () => {
+    const command =
+      "cat <<'EOF' | bash >outer.md\ncat <<'INNER'\n# Nested\nINNER\nEOF";
+    const flow = await analyzeEmbedded(toolProgram("bash"), command);
+    const source = flow?.sources[0];
+    const file = { kind: "file", path: "outer.md", mode: "overwrite" };
+    expect(source?.sinks).toEqual([
+      {
+        kind: "program",
+        language: "bash",
+        channel: "stdin",
+        output: { ...toolOutput, stdout: file },
+      },
+    ]);
+    expect(source?.child?.sources[0]?.sinks).toEqual([file]);
+    expect(hasProgramStdinBlock(flow!)).toBe(true);
+  });
+});
+
+it("shares one suppression scan across independent heredoc pipelines", async () => {
+  const count = 200;
+  const parsed = await loadParsedShellDocument(
+    "cat <<'EOF' | python3\npass\nEOF\n".repeat(count),
+  );
+  assert(parsed.ok);
+  const first = parsed.document.program.children[0];
+  const fold = vi.spyOn(shellParser, "foldParsedShellUnit");
+  try {
+    const flow = shellFlowDocument(parsed.document, toolOutput);
+    expect(flow.sources).toHaveLength(count);
+    expect(
+      flow.sources.every(({ sinks }) =>
+        sinks.some(
+          (sink) => sink.kind === "program" && sink.language === "python",
+        ),
+      ),
+    ).toBe(true);
+    // Suppression folds each statement once for operators and once for commands.
+    expect(fold.mock.calls.filter(([unit]) => unit === first)).toHaveLength(2);
+    expect(
+      fold.mock.calls.filter(([unit]) => unit === parsed.document.program),
+    ).toHaveLength(1);
+  } finally {
+    fold.mockRestore();
+  }
 });

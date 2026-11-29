@@ -4905,3 +4905,15 @@ describe("heredoc writer output context", () => {
     },
   );
 });
+
+it.each(["tee f.md", "cat > f.md"])(
+  "keeps the pipeline heredoc rejected when routed to %s",
+  async (stage) => {
+    const source = `cat <<'EOF' | ${stage}\nx\nEOF`;
+    await expect(parseShellSemantic(source)).resolves.toEqual({
+      ok: false,
+      code: "unsupported_command",
+      reason: "unsupported heredoc command",
+    });
+  },
+);
