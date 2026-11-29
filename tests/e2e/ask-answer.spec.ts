@@ -1441,6 +1441,7 @@ test("Ask/Answer: Ask to busy (waiting) sub-task is enqueued", async ({
   page,
   agentType,
 }) => {
+  const statuses = observeTaskStatuses(page, 1);
   const childResults = observeTaskResultItems(page, 2);
   await enterSession(page);
 
@@ -1471,12 +1472,11 @@ test("Ask/Answer: Ask to busy (waiting) sub-task is enqueued", async ({
   ).toBeVisible();
 
   // Parent asks the busy (waiting) child tid=2.
+  const statusIndex = statuses.length;
   await sendMessage(page, "call ask 2 hey are you done?");
 
   // Ask is enqueued — parent enters "waiting" state (no error returned).
-  await expect(
-    page.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
-  ).toBeVisible();
+  await expect.poll(() => statuses.slice(statusIndex)).toContain("waiting");
   const question = await waitForTaskResultItem(
     childResults,
     (item) =>

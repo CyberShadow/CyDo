@@ -139,6 +139,7 @@ struct WorkflowToolsHost
 	int delegate(int askerTid, int answererTid, string text) persistInsertQuestion;
 	void delegate(int qid, string answer) persistAnswerQuestion;
 	void delegate(int qid) persistCancelQuestion;
+	void delegate(int qid) persistRemindQuestion;
 	void delegate(int qid) persistDeleteQuestion;
 
 	void delegate(int tid) broadcastTaskUpdate;
@@ -251,6 +252,7 @@ unittest
 		persistInsertQuestion: (int, int, string) => ++lastQid,
 		persistAnswerQuestion: (int, string) {},
 		persistCancelQuestion: (int) {},
+		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
 		broadcastTaskUpdate: (int tid) {}, broadcastFocusHint: (int fromTid, int toTid) {},
 		sendAskUserQuestionPrompt: (int tid, JSONFragment questions, string toolUseId) {},
@@ -1585,16 +1587,19 @@ public:
 			pump(askerTid);
 	}
 
-	void sendPendingChildAnswerReminder(int tid)
+	bool sendPendingChildAnswerReminder(int tid)
 	{
 		import std.conv : to;
 
-		int childTid;
-		string question;
-		int qid;
-		if (!findPendingChildQuestion(tid, childTid, question, qid))
-			return;
+		auto qid = presentedQuestionFor(tid, 0, true);
+		if (qid == 0)
+			return false;
 
+		host_.persistRemindQuestion(qid);
+		auto q = &questions_[qid];
+		q.reminded = true;
+		auto childTid = q.askerTid;
+		auto question = q.text;
 		auto childTd = requireTask(childTid,
 			"Pending question must belong to a live asker task");
 		auto parentTd = requireTask(tid,
@@ -1617,7 +1622,7 @@ public:
 		catch (Exception e)
 		{
 			failReminder(e);
-			return;
+			return true;
 		}
 		auto reminder = wrapKnownSystemMessage(
 			host_.systemKeyword(),
@@ -1630,6 +1635,7 @@ public:
 			["question": question], "question");
 		observeSubmission(host_.sendTaskMessage(tid, [ContentBlock("text", reminder)],
 			null, askReminderMeta, null), &failReminder, {});
+		return true;
 	}
 
 	bool finalizeCompletedSubTask(int tid)
@@ -2001,13 +2007,13 @@ private:
 		return false;
 	}
 
-	int presentedQuestionFor(int tid, int askerTid = 0)
+	int presentedQuestionFor(int tid, int askerTid = 0, bool unremindedOnly = false)
 	{
 		int earliest = int.max;
 		foreach (qid, q; questions_)
 			if (q.answererTid == tid && q.state == QuestionState.open
 				&& (askerTid == 0 || q.askerTid == askerTid)
-				&& q.presented && qid < earliest)
+				&& q.presented && (!unremindedOnly || !q.reminded) && qid < earliest)
 				earliest = qid;
 		return earliest == int.max ? 0 : earliest;
 	}
@@ -2746,6 +2752,7 @@ unittest
 		persistInsertQuestion: (int, int, string) => ++lastQid,
 		persistAnswerQuestion: (int, string) {},
 		persistCancelQuestion: (int) {},
+		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
 		broadcastTaskUpdate: (int tid) {},
 		broadcastFocusHint: (int fromTid, int toTid) {},
@@ -3114,6 +3121,7 @@ version (unittest)
 				persistInsertQuestion: &persistence.insertQuestion,
 				persistAnswerQuestion: &persistence.answerQuestion,
 				persistCancelQuestion: &persistence.cancelQuestion,
+				persistRemindQuestion: &persistence.remindQuestion,
 				persistDeleteQuestion: &persistence.deleteQuestion,
 				broadcastTaskUpdate: (int tid) {
 					if (!tasks[tid].isProcessing)
@@ -4342,10 +4350,14 @@ unittest
 			failPresentedChildQuestions: &b.failPresentedChildQuestions,
 			sendPendingChildAnswerReminder: (int tid) {
 				auto hintsBeforeReminder = f.focusHints.length;
-				b.sendPendingChildAnswerReminder(tid);
+				auto sent = b.sendPendingChildAnswerReminder(tid);
 				assert(f.focusHints.length == hintsBeforeReminder);
-				assert(askOutcomes == 0);
-				reminders++;
+				if (sent)
+				{
+					assert(askOutcomes == 0);
+					reminders++;
+				}
+				return sent;
 			},
 			recordChildTerminal: (int tid) {
 				auto recorded = b.recordChildTerminal(tid);
@@ -4698,23 +4710,37 @@ unittest
 
 		auto f = new BatchInvariantFixture;
 		auto b = f.makeBackend();
-		McpResult presented, failure;
+		McpResult presented;
+		McpResult[] failures;
 		b.awaitEvent(1).then((McpResult r) { presented = r; }).ignoreResult();
 		b.handleAsk("2", new RecordingEnricher, "question awaiting an answer", 1).then((McpResult r) {
-			failure = r;
+			failures ~= r;
 		}).ignoreResult();
 		drainNextTicks();
 		assert(!presented.isError && presented.text.jsonParse!QuestionResult.qid > 0);
 		b.onToolCallDelivered("1", presented);
 		assert(b.hasPendingChildQuestion(1));
 		assert(f.focusHints == [[2, 1]]);
-		f.sendFailure = "injected answer-reminder rejection";
-		b.sendPendingChildAnswerReminder(1);
+		auto submission = new Promise!SubmissionOutcome;
+		b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
+			const(ContentBlock)[] broadcastContent, string meta, string nonce) {
+			f.sendCalls++;
+			return submission;
+		};
+		auto claimed = b.sendPendingChildAnswerReminder(1);
+		auto claimedAgain = b.sendPendingChildAnswerReminder(1);
+		assert(claimed && !claimedAgain && f.sendCalls == 1);
+		assert(failures.length == 0);
+		enum rejection = "injected answer-reminder rejection";
+		submission.fulfill(SubmissionOutcome(new Exception(rejection)));
 		drainNextTicks();
-		assert(failure.isError && failure.text.canFind("injected answer-reminder rejection"));
+		assert(failures.length == 1);
+		auto failure = failures[0];
+		assert(failure.isError && failure.text.canFind(rejection));
 		assert(!b.hasPendingChildQuestion(1));
 		b.onToolCallDelivered("2", failure);
 		assert(b.questions_.length == 0 && f.persistence.loadQuestions().length == 0);
+		assert(b.mailbox(2).empty);
 		assert(f.focusHints == [[2, 1], [1, 2]],
 			format!"reminder failure delivered to asker, focus hints were %s"(f.focusHints));
 	}
@@ -7254,6 +7280,105 @@ unittest
 	assert(b.presentedQuestionFor(1) == qid);
 }
 
+version (unittest) private int presentReminderTestQuestion(WorkflowToolsBackend b,
+	string asker, string text)
+{
+	McpResult question;
+	b.awaitEvent(1).then((McpResult result) { question = result; }).ignoreResult();
+	b.handleAsk(asker, new RecordingEnricher, text, 1).ignoreResult();
+	drainNextTicks();
+	assert(!question.isError);
+	auto qid = question.text.jsonParse!QuestionResult.qid;
+	assert(qid > 0);
+	b.onToolCallDelivered("1", question);
+	return qid;
+}
+
+@("A later question gets its own reminder while the first remains open")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	f.tasks[3] = TaskData(3, "local", f.tasks[1].projectPath);
+	f.tasks[3].taskType = "child";
+	f.tasks[3].parentTid = 1;
+	f.tasks[3].status = TaskStatus.active;
+	auto b = f.makeBackend();
+	string[] reminders;
+	b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
+		const(ContentBlock)[] broadcastContent, string meta, string nonce) {
+		assert(tid == 1 && content.length == 1);
+		reminders ~= content[0].text;
+		return resolve(SubmissionOutcome());
+	};
+
+	auto first = presentReminderTestQuestion(b, "2", "first question");
+	auto claimedFirst = b.sendPendingChildAnswerReminder(1);
+	drainNextTicks();
+	assert(claimedFirst && reminders.length == 1 && reminders[0].canFind("first question"));
+
+	auto later = presentReminderTestQuestion(b, "3", "later question");
+	assert(later != first);
+	auto claimedLater = b.sendPendingChildAnswerReminder(1);
+	drainNextTicks();
+	assert(claimedLater && reminders.length == 2 && reminders[1].canFind("later question"));
+	assert(b.presentedQuestionFor(1, 2) == first);
+}
+
+@("Restart replay presents an open question without rearming its reminder")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	auto beforeRestart = f.makeBackend();
+	auto qid = presentReminderTestQuestion(beforeRestart, "2", "question before restart");
+	auto claimed = beforeRestart.sendPendingChildAnswerReminder(1);
+	drainNextTicks();
+	assert(claimed && f.sendCalls == 1);
+
+	auto b = f.makeBackend();
+	b.rebuildWaits();
+	b.pumpRestoredMailboxes();
+	drainNextTicks();
+	assert(f.acceptedPreparedTids == [1] && b.presentedQuestionFor(1) == qid);
+	auto sendsAfterReplay = f.sendCalls;
+	auto claimedAgain = b.sendPendingChildAnswerReminder(1);
+	drainNextTicks();
+	assert(!claimedAgain && f.sendCalls == sendsAfterReplay);
+}
+
+@("An accepted SwitchMode and idle share the question reminder claim")
+unittest
+{
+	auto f = new BatchInvariantFixture;
+	auto b = f.makeBackend();
+	auto qid = presentReminderTestQuestion(b, "2", "question before mode switch");
+	auto readPrompt = b.host_.readPromptFile;
+	b.host_.readPromptFile = (string path, string project, string[string] vars) {
+		if (path == "prompts/aborted_tool_call_accepted.md")
+			return "accepted mode switch correction";
+		return readPrompt(path, project, vars);
+	};
+	b.host_.correctAbortedToolCall = (int tid, string correction) => resolve();
+	string[] prompts;
+	b.host_.sendTaskMessage = (int tid, const(ContentBlock)[] content,
+		const(ContentBlock)[] broadcastContent, string meta, string nonce) {
+		assert(tid == 1 && content.length == 1);
+		prompts ~= content[0].text;
+		return resolve(SubmissionOutcome());
+	};
+
+	auto accepted = b.handleSwitchMode("1", "keep");
+	assert(!accepted.isError);
+	b.spawnContinuation(1);
+	drainNextTicks();
+	assert(prompts.length == 2 && prompts[0].canFind("Continue from where you left off."));
+	assert(prompts[1].canFind("question before mode switch"));
+	assert(b.presentedQuestionFor(1) == qid);
+
+	auto claimedAtIdle = b.sendPendingChildAnswerReminder(1);
+	drainNextTicks();
+	assert(!claimedAtIdle && prompts.length == 2);
+}
+
 version (unittest) private WorkflowToolsBackend restoreContinuationBatch(
 	BatchInvariantFixture f, PendingContinuation continuation)
 {
@@ -7511,7 +7636,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
 			failPresentedChildQuestions: &b.failPresentedChildQuestions,
-			sendPendingChildAnswerReminder: (int tid) { assert(false, "Unexpected reminder"); },
+			sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
 			checkOutputGate: (int tid) {
 				gateChecks++;
 				return YieldGateFinding(YieldGate.outputs, "missing report");

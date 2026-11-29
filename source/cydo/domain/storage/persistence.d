@@ -58,6 +58,7 @@ struct QuestionRecord
 	string text, answer;
 	QuestionState state;
 	bool presented; // in memory only
+	bool reminded;
 }
 
 struct PersistedBatch
@@ -67,6 +68,12 @@ struct PersistedBatch
 	int[] childTids;
 	string[] results;
 }
+
+private enum questionsSchema =
+	"CREATE TABLE questions (" ~
+	"qid INTEGER PRIMARY KEY AUTOINCREMENT, asker_tid INTEGER NOT NULL, " ~
+	"answerer_tid INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT, " ~
+	"cancelled INTEGER NOT NULL DEFAULT 0);";
 
 private enum sessionMetaCacheSchema =
 	"CREATE TABLE session_meta_cache (" ~
@@ -185,10 +192,7 @@ struct Persistence
 			// Migration 23: durable independent pre-yield retry opportunities.
 			"ALTER TABLE tasks ADD COLUMN yield_gates_nagged INTEGER NOT NULL DEFAULT 0;",
 			// Migration 24: retain outstanding questions and Task batch grouping.
-			"CREATE TABLE questions (" ~
-			"qid INTEGER PRIMARY KEY AUTOINCREMENT, asker_tid INTEGER NOT NULL, " ~
-			"answerer_tid INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT, " ~
-			"cancelled INTEGER NOT NULL DEFAULT 0);" ~
+			questionsSchema ~
 			"ALTER TABLE task_deps ADD COLUMN batch_id INTEGER NOT NULL DEFAULT 0;" ~
 			"ALTER TABLE task_deps ADD COLUMN ordinal INTEGER NOT NULL DEFAULT 0;" ~
 			"DELETE FROM task_deps " ~
@@ -223,6 +227,8 @@ struct Persistence
 			"ALTER TABLE task_deps ADD COLUMN result TEXT;",
 			// Migration 31: mark the outcome when it is yielded.
 			"ALTER TABLE tasks ADD COLUMN yielded INTEGER NOT NULL DEFAULT 0;",
+			// Migration 32: preserve answer reminder claims through restart.
+			"ALTER TABLE questions ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -289,6 +295,11 @@ struct Persistence
 		db.stmt!"UPDATE questions SET cancelled = 1 WHERE qid = ?".exec(qid);
 	}
 
+	void remindQuestion(int qid)
+	{
+		db.stmt!"UPDATE questions SET reminded = 1 WHERE qid = ?".exec(qid);
+	}
+
 	void deleteQuestion(int qid)
 	{
 		db.stmt!"DELETE FROM questions WHERE qid = ?".exec(qid);
@@ -298,11 +309,12 @@ struct Persistence
 	{
 		QuestionRecord[] questions;
 		foreach (int qid, int askerTid, int answererTid, string text, string answer,
-			bool answered, bool cancelled;
-			db.stmt!"SELECT qid, asker_tid, answerer_tid, text, COALESCE(answer, ''), answer IS NOT NULL, cancelled FROM questions ORDER BY qid".iterate())
+			bool answered, bool cancelled, bool reminded;
+			db.stmt!"SELECT qid, asker_tid, answerer_tid, text, COALESCE(answer, ''), answer IS NOT NULL, cancelled, reminded FROM questions ORDER BY qid".iterate())
 			questions ~= QuestionRecord(qid, askerTid, answererTid, text, answer,
 				answered ? QuestionState.answered
-					: cancelled ? QuestionState.cancelled : QuestionState.open);
+					: cancelled ? QuestionState.cancelled : QuestionState.open,
+				false, reminded);
 		return questions;
 	}
 
@@ -775,7 +787,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 32);
+	assert(userVersion == 33);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -883,7 +895,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 32);
+	assert(userVersion == 33);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -911,6 +923,7 @@ unittest
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
 		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
+		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("PRAGMA user_version = 25;");
 	}
 
@@ -918,7 +931,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 32);
+	assert(userVersion == 33);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
 }
@@ -1011,6 +1024,7 @@ unittest
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
 		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
+		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("PRAGMA user_version = 26;");
 	}
 
@@ -1018,7 +1032,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 32);
+	assert(userVersion == 33);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1070,6 +1084,7 @@ unittest
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER, batch_id INTEGER, ordinal INTEGER);");
 		legacy.db.exec("INSERT INTO task_deps VALUES (1, 2, 2, 0);");
 		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY);");
+		legacy.db.exec(questionsSchema);
 		legacy.db.exec("PRAGMA user_version = 30;");
 	}
 	auto persistence = Persistence(path);
@@ -1239,6 +1254,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 				legacy.db.exec("UPDATE auth_sessions SET persistent = 0 WHERE token_hash = 'legacy-a';");
 			}
 			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY);");
+			legacy.db.exec(questionsSchema);
 			legacy.db.exec(versionNumber == 28 ? "PRAGMA user_version = 28;" : "PRAGMA user_version = 29;");
 		}
 
@@ -1280,6 +1296,7 @@ unittest
 		legacy.setResultText(tid, "legacy report");
 		legacy.setYieldGatesNagged(tid, NaggedYieldGates(1));
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
+		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("PRAGMA user_version = 31;");
 	}
 	auto row = Persistence(path).loadTasks()[0];

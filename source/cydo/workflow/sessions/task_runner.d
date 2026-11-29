@@ -222,7 +222,7 @@ struct TaskSessionRunnerHost
 	bool delegate(int tid) pump;
 	bool delegate(int tid) hasLiveBatchOwner;
 	bool delegate(int tid) hasPendingChildQuestion;
-	void delegate(int tid) sendPendingChildAnswerReminder;
+	bool delegate(int tid) sendPendingChildAnswerReminder;
 	void delegate(int tid, string reason) failPresentedChildQuestions;
 	void delegate(int tid, const(BackgroundWork)[] running) sendBackgroundWorkReminder;
 	YieldGateFinding delegate(int tid) checkOutputGate;
@@ -1357,9 +1357,12 @@ public:
 
 			bool canRemind = !current.lastTurnFailed && (completesOnIdle
 				|| (consumerWaiting && current.pendingContinuation is null));
-			if (canRemind && host_.hasPendingChildQuestion(tid))
-				host_.sendPendingChildAnswerReminder(tid);
-			else if (consumerWaiting)
+			if (canRemind && host_.sendPendingChildAnswerReminder(tid))
+			{
+				host_.publishTaskSnapshot(tid);
+				return;
+			}
+			if (consumerWaiting)
 			{
 				if (awaited && current.lastTurnFailed && !failedYield)
 					settleFailedOutcome(tid, failureReason, failedTurnSubject);
@@ -2920,6 +2923,7 @@ version (unittest) private void assertRunnerMcpConfigCleanup(
 				pump: (int tid) => false,
 				hasLiveBatchOwner: (int tid) => false,
 				hasPendingChildQuestion: (int tid) => false,
+				sendPendingChildAnswerReminder: (int tid) => false,
 				touchAndPersistLastActive: (int tid) { assert(tid == 1); lifecycle ~= "last-active"; },
 					ensureHistoryLoadedForExit: (int tid) => Nullable!TaskHistoryResolution.init,
 					finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution) {},
@@ -4086,7 +4090,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 	bool laterHigh = false, bool laterMissing = false,
 	bool diskRetryFails = false, bool heldEventAtIdle = false,
 	bool unansweredFollowUp = false, bool branchOff = false,
-	bool isolateFilesystem = false)
+	bool isolateFilesystem = false, bool repeatReminderTurn = false)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import ae.utils.statequeue : StateQueue;
@@ -4100,6 +4104,8 @@ version (unittest) private void assertYieldGateRunnerCase(
 	import cydo.domain.task_types.definition : substituteVars;
 	import cydo.domain.tasks.yield_gate : YieldGate;
 	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.mcp : McpResult;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
@@ -4175,6 +4181,11 @@ version (unittest) private void assertYieldGateRunnerCase(
 			diskEvaluation.nix.entries = [NixClosureEntry([hostLink], storePath, 1)];
 			YieldGate[] retryGates;
 			WorkflowToolsBackend backend;
+			auto lifecycle = TaskLifecycle(
+				getTask: (int tid) => tid in tasks,
+				persistStatus: &persistence.setLifecycleStatus,
+				onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
+			);
 			auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 				taskDir: (const TaskData* td) => buildPath(fixture.root, "tasks", "task"),
@@ -4207,9 +4218,8 @@ version (unittest) private void assertYieldGateRunnerCase(
 				failPresentedChildQuestions: (int tid, string reason) {
 					backend.failPresentedChildQuestions(tid, reason);
 				},
-				sendPendingChildAnswerReminder: (int tid) {
-					backend.sendPendingChildAnswerReminder(tid);
-				},
+				sendPendingChildAnswerReminder: (int tid) =>
+					backend !is null && backend.sendPendingChildAnswerReminder(tid),
 				checkOutputGate: (int tid) {
 					checks++;
 					return YieldGateFinding(YieldGate.outputs,
@@ -4247,7 +4257,12 @@ version (unittest) private void assertYieldGateRunnerCase(
 				transitionTask: (int tid, TaskStatus from, TaskStatus to,
 					TaskNotificationChange change) { tasks[tid].status = to; },
 				transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
-					TaskNotificationChange change) { tasks[tid].status = to; },
+					TaskNotificationChange change) {
+					if (repeatReminderTurn)
+						lifecycle.applyTransition(tid, from, to, change);
+					else
+						tasks[tid].status = to;
+				},
 				persistResultText: &persistence.setResultText,
 				persistYieldedOutcome: &persistence.setYieldedOutcome,
 				markYieldGateNagged: (int tid, YieldGate gate) {
@@ -4332,6 +4347,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					shuttingDown: () => false,
 					tasksShareWorkspace: (int asker, int answerer) => true,
 					persistInsertQuestion: &persistence.insertQuestion,
+					persistRemindQuestion: &persistence.remindQuestion,
 					persistDeleteQuestion: &persistence.deleteQuestion,
 					transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 						TaskNotificationChange change) {
@@ -4364,7 +4380,9 @@ version (unittest) private void assertYieldGateRunnerCase(
 					},
 				));
 
-				backend.handleAsk("2", null, question, 1).ignoreResult();
+				McpResult askResult;
+				backend.handleAsk("2", null, question, 1)
+					.then((McpResult result) { askResult = result; }).ignoreResult();
 				socketManager.loop();
 				assert(presented.length == 1 && presented[0].canFind(question));
 				assert(backend.hasPendingChildQuestion(1));
@@ -4404,6 +4422,20 @@ version (unittest) private void assertYieldGateRunnerCase(
 				assert(reminders.length == 1 && reminders[0].canFind(question),
 					"idle must send the existing answer reminder");
 				assert(!agent.session.stdinClosed);
+				if (repeatReminderTurn)
+				{
+					auto questions = persistence.loadQuestions();
+					assert(questions.length == 1 && questions[0].reminded);
+					// The asker receives the failure through its outstanding Ask.
+					tasks[2].isProcessing = true;
+					agent.session.result(false, "I finished verifying the report.");
+					socketManager.loop();
+					assert(reminders.length == 1);
+					assert(tasks[1].status == TaskStatus.completed && agent.session.stdinClosed);
+					assert(!backend.hasPendingChildQuestion(1) && persistence.loadQuestions().length == 0);
+					assert(askResult.isError
+						&& askResult.text.canFind("Session ended while waiting for Ask response"));
+				}
 				return;
 			}
 
@@ -4751,6 +4783,13 @@ unittest
 	assertYieldGateRunnerCase("unanswered-follow-up", false, false, false, 0,
 		false, false, false, false, false, false, null, false, false, false,
 		false, false, false, false, true);
+}
+
+@("successful reminder turn does not remind a settled subtask again for the same question")
+unittest
+{
+	assertYieldGateRunnerCase("repeated-answer-reminder", false, false, false, 0,
+		false, false, false, unansweredFollowUp: true, repeatReminderTurn: true);
 }
 
 @("translated error turns do not send answer reminders to a settled subtask")
@@ -5118,7 +5157,12 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				backend.failPresentedChildQuestions(tid, reason),
 			spawnContinuation: (int tid) => backend.spawnContinuation(tid),
 			spawnOnYieldContinuation: (int tid) { assert(false, "Failed task dispatched on_yield"); },
-			sendPendingChildAnswerReminder: (int tid) { reminders++; },
+			sendPendingChildAnswerReminder: (int tid) {
+				if (!answerOwed && !backend.hasPendingChildQuestion(tid))
+					return false;
+				reminders++;
+				return true;
+			},
 			transitionTaskFrom: &transition,
 			persistResultText: (int tid, string text) { persistence.setResultText(tid, text); },
 			persistYieldedOutcome: (int tid, string text) { persistence.setYieldedOutcome(tid, text); },
@@ -5809,6 +5853,7 @@ unittest
 		getTask: (int tid) => tid == 2 ? &child : null,
 		hasLiveBatchOwner: (int tid) => false,
 		hasPendingChildQuestion: (int tid) => false,
+		sendPendingChildAnswerReminder: (int tid) => false,
 		recordChildTerminal: (int tid) {
 			assert(tid == 2);
 			recordCalls++;
@@ -5971,6 +6016,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		publishTaskSnapshot = lifecycle.publishSnapshot;
 		broadcastTask = (int tid, TranslatedEvent event) {};
 		hasPendingChildQuestion = (int tid) => false;
+		sendPendingChildAnswerReminder = (int tid) => false;
 		touchAndPersistLastActive = (int tid) {};
 		ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
 		finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
@@ -6231,6 +6277,7 @@ unittest
 		checkOutputGate = (int tid) => YieldGateFinding(YieldGate.outputs, null);
 		checkWorktreeBranchGate = (int tid) => YieldGateFinding(YieldGate.worktreeBranch);
 		hasPendingChildQuestion = (int tid) => false;
+		sendPendingChildAnswerReminder = (int tid) => false;
 		pump = (int tid) => false;
 		touchAndPersistLastActive = (int tid) {};
 		ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
@@ -6333,6 +6380,7 @@ unittest
 				publishTaskSnapshot = (int tid) {};
 				broadcastTask = (int tid, TranslatedEvent event) {};
 				hasPendingChildQuestion = (int tid) => false;
+				sendPendingChildAnswerReminder = (int tid) => false;
 				failPendingPermissionPromptOnExit = (int tid) {};
 				touchAndPersistLastActive = (int tid) {};
 				ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution(
@@ -6446,6 +6494,7 @@ unittest
 					exitCodes ~= cast(int) fields["code"].integer;
 			};
 			hasPendingChildQuestion = (int tid) => false;
+			sendPendingChildAnswerReminder = (int tid) => false;
 			pump = (int tid) => false;
 			touchAndPersistLastActive = (int tid) {};
 			ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
