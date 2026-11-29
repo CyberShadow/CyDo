@@ -67,6 +67,26 @@
 
       lib = nixpkgs.lib;
 
+      # Keys and dependency paths are relative to tests/.
+      e2eSpecInputs = {
+        "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
+        "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
+        "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
+        "ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
+        "harness-ui/export-html.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
+        "ui/export-cdn-fixtures.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
+        "ui/export-html.spec.ts" = [
+          "ui/export-cdn-fixtures.ts"
+          "harness-ui/semantic-shell-helpers.ts"
+        ];
+        "ui/shell-parser-assets.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
+        "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
+        "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
+        "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
+        "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
+        "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
+      };
+
       backendSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
@@ -835,25 +855,6 @@ EOF
             ./tests/ui/fixtures.ts
           ];
 
-          # Keys and dependency paths are relative to tests/.
-          extraSpecInputs = {
-            "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
-            "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
-            "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
-            "ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
-            "harness-ui/export-html.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
-            "ui/export-cdn-fixtures.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
-            "ui/export-html.spec.ts" = [
-              "ui/export-cdn-fixtures.ts"
-              "harness-ui/semantic-shell-helpers.ts"
-            ];
-            "ui/shell-parser-assets.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
-            "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
-            "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
-            "ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
-            "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
-            "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
-          };
           specInputPath = file:
             let path = ./tests + "/${file}";
             in
@@ -864,9 +865,9 @@ EOF
             path;
           extraSpecPaths = lib.mapAttrs (spec: files:
             assert lib.assertMsg (builtins.elem spec testFiles)
-              "Unknown integration spec tests/${spec} in extraSpecInputs";
+              "Unknown integration spec tests/${spec} in e2eSpecInputs";
             map specInputPath files
-          ) extraSpecInputs;
+          ) e2eSpecInputs;
           cellSources = lib.genAttrs testFiles (specFile: lib.fileset.toSource {
             root = ./tests;
             fileset = lib.fileset.unions (cellSupport
@@ -1079,7 +1080,7 @@ EOF
 
               cp -r $src /tmp/tests
               ${lib.optionalString (builtins.elem "harness-ui/ask-answer-helpers.ts"
-                (extraSpecInputs.${specFile} or [])) ''
+                (e2eSpecInputs.${specFile} or [])) ''
               ln -s ${playwrightResultSources} /tmp/web
               ''}
               chmod -R u+w /tmp/tests
@@ -1261,7 +1262,7 @@ EOF
           ) testFiles;
           # Helper modules split out of specs carry selectors too.
           selectorGuardFiles = lib.unique (
-            playwrightSpecFiles ++ lib.concatLists (builtins.attrValues extraSpecInputs)
+            playwrightSpecFiles ++ lib.concatLists (builtins.attrValues e2eSpecInputs)
           );
           manifestTestKind = test:
             assert lib.assertMsg (builtins.hasAttr test.kind playwrightKinds)
@@ -1559,9 +1560,12 @@ EOF
           };
           tests-typecheck = pkgs.buildNpmPackage (nodeTestToolchain // {
             pname = "cydo-tests-typecheck";
+            nativeBuildInputs = [ pkgs.git pkgs.nixVersions.latest ];
             buildPhase = ''
               node_modules/.bin/tsc --noEmit -p tsconfig.tests.json
               node_modules/.bin/tsc --noEmit -p workspace/tests/lib/tsconfig.json
+              node ${./docs/tools/e2e-browser-fidelity-self-test.cjs} \
+                ${./docs/tools/e2e-browser-fidelity.cjs} "$PWD/node_modules/typescript"
             '';
             installPhase = "touch $out";
           });
@@ -1702,6 +1706,7 @@ EOF
       );
 
       legacyPackages = forAllSystems (system: {
+        inherit e2eSpecInputs;
         e2eProfile = lib.mapAttrs (_: check: check.profile)
           (lib.filterAttrs (name: _: lib.hasPrefix "e2e-" name) self.checks.${system});
       });

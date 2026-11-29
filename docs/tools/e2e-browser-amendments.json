@@ -1,0 +1,16 @@
+[
+  {
+    "stem": "ask-answer",
+    "title": "Ask/Answer: follow-up to completed sub-task",
+    "finding": "R4a/R4b",
+    "reason": "Observe the automatic focus round trip and require the exact reply in assistant text.",
+    "sha256": "b8a238a7b8954f1c01313a0e2f7d230c5d054dda6c0fe002d0a70ac3a7b8221f"
+  },
+  {
+    "stem": "ask-answer",
+    "title": "Ask/Answer: two children asking simultaneously are queued",
+    "finding": "R4a",
+    "reason": "Observe focus on the child receiving the second answer and return to the parent. Resolve that child from the first question's sender because questions can arrive in either order.",
+    "sha256": "f2791b41aeb6209056606a0e5301b55728517355ad5d5da1cc901f6d3ee9e23f"
+  }
+]

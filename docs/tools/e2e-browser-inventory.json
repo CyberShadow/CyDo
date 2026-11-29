@@ -1,0 +1,546 @@
+{
+  "stems": {
+    "ask-answer": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "Ask/Answer: completed task result exposes success status and preserved fields",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: task validation errors expose error status and error field",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: task summaries preserve literal JSON-looking child final text",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: follow-up to completed sub-task",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: child asks parent, parent answers",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: parent can answer child question after another Task call",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: batch with one completing child and one asking child",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: tid field present in Task results",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: parent returns to waiting after answering mid-batch",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: held question reaches a busy child at idle as a system message",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: yield enforcement steers parent with unanswered child question",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: answer reaches the parent's Ask",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: answer delivery tolerates an eagerly dispatched Ask",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "Ask/Answer: grandchild Ask reaches grandparent's pending Task",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: SwitchMode preserves unanswered child question",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "Ask/Answer: Handoff rejected while child question is pending",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "Ask/Answer: question for a completed child arrives as a system message",
+            "tags": []
+          }
+        ],
+        "context": [
+          3,
+          {
+            "sha256": "a58f4f5b152c5e43619920a2e7fa5382abe29a2d6755a3ffe03708412f404a0c",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          },
+          0,
+          1,
+          2
+        ]
+      },
+      "ui": {
+        "registrations": [
+          {
+            "title": "Ask/Answer: two children asking simultaneously are queued",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: same-workspace top-level peer Ask succeeds",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: same-workspace non-direct Ask succeeds",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: wrong answerer gets Unknown question ID",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: self Ask is rejected",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: invalid Ask target returns error",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: Ask to active sub-task delivers follow-up message",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: Ask to busy (waiting) sub-task is enqueued",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: Answer with invalid qid returns error",
+            "tags": []
+          }
+        ],
+        "context": [
+          3,
+          {
+            "sha256": "b1664bf24ed0817d2e5af95f1f37562dd1909c7dc23a977b5f08460998a4e9cf",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          }
+        ]
+      }
+    },
+    "continuation": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "keep_context continuation injects prompt template",
+            "tags": []
+          },
+          {
+            "title": "keep_context SwitchMode preface uses continuation key",
+            "tags": []
+          },
+          {
+            "title": "mode switch replay rebuilds known system message metadata",
+            "tags": []
+          },
+          {
+            "title": "unsent steer is either recovered into input box or shown in history after kill",
+            "tags": []
+          },
+          {
+            "title": "handoff continuation exit navigates to grandparent, not completed parent",
+            "tags": []
+          },
+          {
+            "title": "handoff replay rebuilds known system message metadata",
+            "tags": []
+          },
+          {
+            "title": "on_yield does not fire on non-zero exit",
+            "tags": ["@no-codex"]
+          },
+          {
+            "title": "input box stays empty after mode switch",
+            "tags": []
+          }
+        ],
+        "context": [
+          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+          20
+        ]
+      }
+    },
+    "resume": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "restores the composer and waits for a manual resend after reload",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "deferred history: no duplicate session/init on Codex resume after restart",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "idle task is not nudged after resume + restart",
+            "tags": ["@no-codex"]
+          },
+          {
+            "title": "MCP tools work after backend restart",
+            "tags": []
+          },
+          {
+            "title": "Answer a restored child question before asking the child a follow-up",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "active task receives nudge and continues after restart",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "task waiting for a background command is nudged after restart",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "sub-task result delivered to parent after backend restart",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "waiting parent receives batch results after restart",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "waiting parent retains pre-restart completed child in batch results",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "restart restores a partial batch and outstanding questions",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "waiting parent with completed children gets results after restart",
+            "tags": []
+          },
+          {
+            "title": "resumed waiting parent can create a sub-task after batch delivery",
+            "tags": ["@claude-only"]
+          }
+        ],
+        "context": [
+          3,
+          {
+            "sha256": "97ece921ea4bdb1e3c3dda1b9f3589c757f62f86e0a4793846fbe50c0f468f86",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          },
+          {
+            "sha256": "3c336f94c9556c07bf419f3944c6012453ce79372ae9435b8d8663fd3d60f6c0",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          },
+          {
+            "sha256": "27fd15caafbb65746cfefb22417922a0ed184c3f541f736e0a8e5987bc1afe4e",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          },
+          {
+            "sha256": "d695645c0e67458e33bca68017df4d96b0c84f27798d59f079c013bf5dba2f88",
+            "reason": "Use the shared restart fixture with the existing Codex relay configuration."
+          },
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ]
+      }
+    },
+    "session-lifecycle": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "sending message to stopped session auto-resumes it",
+            "tags": []
+          },
+          {
+            "title": "codex reload replays a file change",
+            "tags": ["@codex-only"]
+          }
+        ],
+        "context": [
+          {
+            "sha256": "258617b7dfd5195d406fc8b15fb2f24114b7844f2a63bbfd1327fa93eb03315f",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          }
+        ]
+      },
+      "ui": {
+        "registrations": [
+          {
+            "title": "history survives page reload",
+            "tags": []
+          },
+          {
+            "title": "session stop shows resume button",
+            "tags": []
+          }
+        ],
+        "context": [
+          {
+            "sha256": "258617b7dfd5195d406fc8b15fb2f24114b7844f2a63bbfd1327fa93eb03315f",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          }
+        ]
+      }
+    },
+    "fd-leak": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "agent session teardown does not leak file descriptors",
+            "tags": []
+          },
+          {
+            "title": "FD count stays stable across multiple session cycles",
+            "tags": []
+          }
+        ],
+        "context": [0, 1, 2, 3, 4]
+      }
+    },
+    "project-memory": {},
+    "basic-flow": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "basic message and response",
+            "tags": []
+          },
+          {
+            "title": "tool call flow",
+            "tags": []
+          },
+          {
+            "title": "codex tool call renders output content",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "codex agent type indicator",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "codex file fixture shows view-file action",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "codex update fixture shows patch preview",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "codex delete fixture shows deleted state",
+            "tags": ["@codex-only"]
+          }
+        ],
+        "context": [
+          0,
+          {
+            "sha256": "263115350d47a6e2dc35ebc528278446100967019a1652be755b014333700576",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          }
+        ]
+      },
+      "ui": {
+        "registrations": [
+          {
+            "title": "page loads and shows CyDo branding",
+            "tags": []
+          },
+          {
+            "title": "welcome filter value survives back navigation after Enter opens a project",
+            "tags": []
+          }
+        ],
+        "context": [
+          {
+            "sha256": "1350a9169ad74c2ea5bc77a3d1e8985201df4a02e4041e1c6d3c04471fa117e4",
+            "reason": "Reviewed import projection for the split specs and moved helpers."
+          }
+        ]
+      }
+    },
+    "subtask-result": {
+      "harness-ui": {
+        "registrations": [
+          {
+            "title": "sub-task result text delivered to parent",
+            "tags": []
+          }
+        ],
+        "context": [0]
+      }
+    }
+  },
+  "revisions": {
+    "86673249ba5a8b2ea5ebb7df0e5256779b3a6bd7": {
+      "ask-answer": {
+        "harness-ui": {
+          "registrations": [
+            {
+              "title": "Ask/Answer: completed task result exposes success status and preserved fields",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: task validation errors expose error status and error field",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: task summaries preserve literal JSON-looking child final text",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: follow-up to completed sub-task",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: child asks parent, parent answers",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: parent can answer child question after another Task call",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: batch with one completing child and one asking child",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: tid field present in Task results",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: parent returns to waiting after answering mid-batch",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: held question reaches a busy child at idle as a system message",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: yield enforcement steers parent with unanswered child question",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: answer reaches the parent's Ask",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: answer delivery tolerates an eagerly dispatched Ask",
+              "tags": ["@claude-only"]
+            },
+            {
+              "title": "Ask/Answer: grandchild Ask reaches grandparent's pending Task",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: SwitchMode preserves unanswered child question",
+              "tags": ["@claude-only"]
+            },
+            {
+              "title": "Ask/Answer: Handoff rejected while child question is pending",
+              "tags": ["@claude-only"]
+            },
+            {
+              "title": "Ask/Answer: question for a completed child arrives as a system message",
+              "tags": []
+            }
+          ],
+          "context": [
+            3,
+            {
+              "sha256": "a58f4f5b152c5e43619920a2e7fa5382abe29a2d6755a3ffe03708412f404a0c",
+              "reason": "Reviewed import projection for the split specs and moved helpers."
+            },
+            0,
+            1,
+            2
+          ]
+        },
+        "ui": {
+          "registrations": [
+            {
+              "title": "Ask/Answer: same-workspace top-level peer Ask succeeds",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: same-workspace non-direct Ask succeeds",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: wrong answerer gets Unknown question ID",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: self Ask is rejected",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: invalid Ask target returns error",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: two children asking simultaneously are queued",
+              "tags": [],
+              "amendment": false
+            },
+            {
+              "title": "Ask/Answer: Ask to active sub-task delivers follow-up message",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: Ask to busy (waiting) sub-task is enqueued",
+              "tags": []
+            },
+            {
+              "title": "Ask/Answer: Answer with invalid qid returns error",
+              "tags": []
+            }
+          ],
+          "context": [
+            3,
+            {
+              "sha256": "3dcd82c99f61200d8fc6c73b00f35ded20700792d182f99d420233d49bf91c7c",
+              "reason": "Reviewed import projection for the split specs and moved helpers."
+            }
+          ]
+        }
+      }
+    }
+  },
+  "helperHashes": {
+    "tests/harness-ui/ask-answer-helpers.ts:parseTaskResultItems": "9d06c87db6e785ed9b4f510bfa09d9876b8a315601ae8c550b0aecdc77b5052f",
+    "web/src/toolResultFields.ts:getCydoTaskResultItems": "c11b463265f152be7e69c2a9969e63da3a3f7a26ddd23ae6a850d1b7ca68936b",
+    "web/src/toolResultFields.ts:parseCydoTaskResultPayload": "9304162882e1eb4ea606df0f45b96b72a65e6887a32dc362a93a59c69722ebf9",
+    "web/src/toolResultFields.ts:extractResultText": "2925074c555bdcbca7c313685a2b6851686f4bdc5d6e309abcab22431765dfdb",
+    "web/src/toolResultFields.ts:parseCydoTaskResult": "414e9b55579e35cf90789a9ed6781c81faa5c86d270e4c463c4bf947a34b1964",
+    "tests/lib/config.ts:testConfigBasePath": "5405de21ce94d7dd5586d727c018de994b7401069059e4fc4a81ff29e3f8f081"
+  },
+  "amendmentHelpers": {
+    "observers": {
+      "tests/harness-ui/ask-answer-helpers.ts:observeSelectionHistory": "ccb2ee956b5961b8f22145adaa879d06484dfcab55de72324e4fe6c698c8961e"
+    },
+    "locators": {
+      "tests/harness-ui/ask-answer-helpers.ts:currentMessageList": "551c0e740003b10a2b1a7a19a74df8d8c34335ed844ede9cbd6c6e2c616c88ed"
+    }
+  },
+  "inputHashes": {
+    "tests/harness-ui/ask-answer-helpers.ts": "73a032a297f544f8ff96a270e15f64d9246c7c306079757d30da6b3ef29f69b7"
+  },
+  "specInputs": {
+    "tests/harness-ui/resume.spec.ts": ["tests/codex-steer-relay.mjs"],
+    "tests/harness-ui/ask-answer.spec.ts": [
+      "tests/harness-ui/ask-answer-helpers.ts"
+    ],
+    "tests/ui/ask-answer.spec.ts": ["tests/harness-ui/ask-answer-helpers.ts"]
+  }
+}
