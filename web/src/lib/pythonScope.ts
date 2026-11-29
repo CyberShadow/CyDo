@@ -566,7 +566,10 @@ export function buildCensus(root: Node): Census {
             const [first] = semanticChildren(body);
             if (first?.type === "expression_statement") {
               const expressions = semanticChildren(first);
-              if (expressions.length === 1) {
+              if (
+                expressions.length === 1 &&
+                !first.children.some((child) => child.type === ",")
+              ) {
                 const literal = unparenthesized(expressions[0]!);
                 const strings =
                   literal.type === "concatenated_string"

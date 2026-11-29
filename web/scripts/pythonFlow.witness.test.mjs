@@ -119,6 +119,18 @@ export const bindingWitnessCases = [
     "binder / class __doc__ falls back after a tuple expression",
     '"wrong.md", "unused"',
   ),
+  classDocFallback(
+    'binder / "unused", leaves class __doc__ unset',
+    '"unused",',
+  ),
+  classDocFallback(
+    'binder / ("unused"), leaves class __doc__ unset',
+    '("unused"),',
+  ),
+  classDocFallback(
+    'binder / "un" "used", leaves class __doc__ unset',
+    '"un" "used",',
+  ),
   row(
     "binder / exception alias is bound in the handler",
     `try: raise ValueError("actual.py")\nexcept ValueError as p:\n    ${output("p.args[0]")}`,
