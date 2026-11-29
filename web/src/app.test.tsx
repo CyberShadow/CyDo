@@ -11,16 +11,18 @@ import {
 } from "preact";
 import renderToString from "preact-render-to-string";
 import { act } from "preact/test-utils";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { actPoll, actStep, ownedRoots } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
 import type { ControlledImageStore } from "./controlledImageStore";
 import type { ControlMessage } from "./protocol";
 import type { DraftViewSnapshot, TaskManager } from "./useSessionManager";
-import { makeTaskState, type TaskState } from "./types";
+import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
 const state = vi.hoisted(() => ({
+  realNavigation: false,
+  dismissUndo: vi.fn(),
   serverError: null as TaskManager["serverError"],
   dismissServerError: vi.fn(),
   toggleTheme: vi.fn(),
@@ -104,6 +106,18 @@ vi.mock("./connection", () => ({
 
 vi.mock("./useSessionManager", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./useSessionManager")>();
+  const { useLocation } = await import("preact-iso");
+  const undoDismiss = (tid: number) => {
+    const task = Array.from(state.tasks.values()).find(
+      (task) => task.tid === tid,
+    );
+    if (!task?.undoPending) return;
+    state.dismissUndo(tid);
+    state.tasks = new Map(state.tasks).set(task.uuid, {
+      ...task,
+      undoPending: null,
+    });
+  };
   return {
     parseTaskId: (id: string | null) => {
       if (id === null) return null;
@@ -115,14 +129,24 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         liveManager.manager = actual.useTaskManager(...args);
         return liveManager.manager;
       }
+      const { path, route } = useLocation();
       return {
         tasks: state.tasks,
         agentUsage: state.agentUsage,
         ordinaryDraftStore: (state.ordinaryDraftStore ??=
           createOrdinaryDraftStore()),
-        activeTaskId: state.activeTaskId,
-        getActiveTaskId: () => state.activeTaskId,
-        setActiveTaskId: state.setActiveTaskId,
+        activeTaskId: state.realNavigation
+          ? path.split("/").at(-1) || null
+          : state.activeTaskId,
+        getActiveTaskId: () =>
+          state.realNavigation
+            ? location.pathname.split("/").at(-1) || null
+            : state.activeTaskId,
+        setActiveTaskId: state.realNavigation
+          ? (id: string) => {
+              route("/task/" + id);
+            }
+          : state.setActiveTaskId,
         connected: state.connected,
         connectionStatus:
           state.connectionStatus ??
@@ -141,7 +165,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         backgroundToolCall: vi.fn(),
         approveRetry: vi.fn(),
         undoConfirm: vi.fn(),
-        undoDismiss: vi.fn(),
+        undoDismiss,
         dismissAttention: vi.fn(),
         clearInputDraft: vi.fn(),
         setArchived: vi.fn(),
@@ -177,7 +201,9 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         navigateHome: vi.fn(),
         navigateToProject: state.navigateToProject,
         getProjectHref: vi.fn(),
-        getTaskHref: vi.fn(),
+        getTaskHref: state.realNavigation
+          ? (id: string) => "/task/" + id
+          : vi.fn(),
         getByTid: state.getByTid,
         refreshWorkspaces: vi.fn(),
         scanState: "idle",
@@ -200,16 +226,25 @@ vi.mock("./controlledImageStore", async (importOriginal) => {
   };
 });
 
-vi.mock("preact-iso", () => ({
-  useLocation: () => ({ route: liveManager.route, path: "/" }),
-  Router: ({ children }: { children: ComponentChildren }) => {
-    const firstRoute = toChildArray(children)[0] as VNode<{
-      component: () => VNode;
-    }>;
-    return h(firstRoute.props.component, {});
-  },
-  Route: () => null,
-}));
+vi.mock("preact-iso", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("preact-iso")>();
+  return {
+    useLocation: () =>
+      state.realNavigation
+        ? actual.useLocation()
+        : { route: liveManager.route, path: "/" },
+    Router: ({ children }: Parameters<typeof actual.Router>[0]) => {
+      if (state.realNavigation)
+        return h(actual.LocationProvider, {}, h(actual.Router, { children }));
+      const firstRoute = toChildArray(children)[0] as VNode<{
+        component: () => VNode;
+      }>;
+      return h(firstRoute.props.component, {});
+    },
+    Route: (props: Parameters<typeof actual.Route>[0]) =>
+      state.realNavigation ? h(actual.Route, props) : null,
+  };
+});
 
 vi.mock("./components/Sidebar", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./components/Sidebar")>()),
@@ -248,12 +283,17 @@ vi.mock("./components/SessionView", async (importOriginal) => {
   };
 });
 
-vi.mock("./components/SearchPopup", () => ({
-  SearchPopup: (props: { tasksLoaded: boolean }) => {
-    componentProps.searchPopup.push({ tasksLoaded: props.tasksLoaded });
-    return null;
-  },
-}));
+vi.mock("./components/SearchPopup", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./components/SearchPopup")>();
+  return {
+    ...actual,
+    SearchPopup: (props: Parameters<typeof actual.SearchPopup>[0]) => {
+      componentProps.searchPopup.push({ tasksLoaded: props.tasksLoaded });
+      return h(actual.SearchPopup, props);
+    },
+  };
+});
 
 vi.mock("./components/WelcomePage", () => ({
   WelcomePage: (props: { tasksLoaded: boolean }) => {
@@ -294,6 +334,8 @@ beforeEach(() => {
   liveManager.manager = null;
   liveManager.receive = null;
   liveManager.undoTask.mockClear();
+  state.realNavigation = false;
+  state.dismissUndo.mockReset();
   state.serverError = null;
   state.dismissServerError.mockReset();
   state.draftView = null;
@@ -2163,6 +2205,596 @@ describe("completion-aware task loading", () => {
     expectPlaceholderFrame(html, "disconnected");
     expect(html).not.toContain("connection-overlay");
     expect(html).not.toContain("Connecting…");
+  });
+
+  it.each([
+    { draft: "empty", text: "", remount: false, closeKey: "Escape" },
+    { draft: "typed", text: "draft text", remount: false, closeKey: "k" },
+    { draft: "typed", text: "draft text", remount: true, closeKey: "Escape" },
+  ])(
+    "keeps search focused and restores the $draft draft on $closeKey (remount: $remount)",
+    async ({ text, remount, closeKey }) => {
+      const container = roots.create();
+      state.activeWorkspace = "workspace";
+      state.activeProject = "project";
+      const draft = {
+        ...makeDraftView(),
+        text,
+        metadataReady: false,
+        submitReady: false,
+      };
+      state.draftView = draft;
+      roots.render(h(App, {}), container);
+
+      const composer =
+        container.querySelector<HTMLTextAreaElement>("textarea")!;
+      expect(composer.value).toBe(text);
+      expect(document.activeElement).toBe(composer);
+      await pressSearchKey("k");
+
+      const search = container.querySelector(".search-input");
+      expect(search).not.toBeNull();
+      expect(document.activeElement).toBe(search);
+
+      state.entryPoints = [
+        {
+          name: "implement",
+          task_type: "implement",
+          description: "Implement a change",
+          model_class: "general",
+          read_only: false,
+        },
+      ];
+      state.draftView = {
+        ...draft,
+        viewKey: remount ? "composition:remounted" : draft.viewKey,
+        metadataReady: true,
+        entryPoint: "implement",
+      };
+      roots.render(h(App, {}), container);
+
+      expect(container.querySelector(".search-input")).toBe(search);
+      expect(container.querySelector("textarea") === composer).toBe(!remount);
+      expect(document.activeElement).toBe(search);
+
+      const target = container.querySelector(
+        text ? "textarea" : ".task-type-picker",
+      );
+      expect(target).not.toBeNull();
+      await pressSearchKey(closeKey);
+      expect(container.querySelector(".search-input")).toBeNull();
+      expect(document.activeElement).toBe(target);
+    },
+  );
+
+  function pressSearchKey(key: string) {
+    return act(() => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          ctrlKey: key === "k",
+          key,
+        }),
+      );
+    });
+  }
+
+  it("defers focus when an active task mounts under search", async ({
+    onTestFinished,
+  }) => {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    onTestFinished(() => {
+      Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    });
+    const container = roots.create();
+    state.activeWorkspace = "workspace";
+    state.activeProject = "project";
+    state.draftView = makeDraftView();
+    roots.render(h(App, {}), container);
+    await pressSearchKey("k");
+    const search = container.querySelector(".search-input");
+    expect(search).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+
+    const task = {
+      ...makeTaskState(41, true, false, "Active task", true),
+      status: "active" as const,
+    };
+    state.draftView = null;
+    state.activeTaskId = "41";
+    state.tasks = new Map([[task.uuid, task]]);
+    roots.render(h(App, {}), container);
+    const composer = container.querySelector("textarea");
+    expect(composer).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+
+    await pressSearchKey("Escape");
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("defers draft focus until search and the command error both close", async () => {
+    const container = roots.create();
+    state.activeWorkspace = "workspace";
+    state.activeProject = "project";
+    const draft = { ...makeDraftView(), text: "draft text" };
+    state.draftView = draft;
+    roots.render(h(App, {}), container);
+    await pressSearchKey("k");
+    const search = container.querySelector(".search-input");
+    expect(search).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+
+    state.serverError = { message: "Pending command error" };
+    state.draftView = { ...draft, viewKey: "composition:remounted" };
+    roots.render(h(App, {}), container);
+    const dialog = container.querySelector(".command-error-dialog");
+    const composer = container.querySelector("textarea");
+    expect(dialog).not.toBeNull();
+    expect(composer).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+
+    await pressSearchKey("Escape");
+    expect(container.querySelector(".search-input")).toBeNull();
+    expect(container.querySelector(".command-error-dialog")).toBe(dialog);
+    expect(document.activeElement).toBe(document.body);
+    await pressSearchKey("x");
+    expect(document.activeElement).toBe(document.body);
+
+    state.serverError = null;
+    roots.render(h(App, {}), container);
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("autofocuses the next cached task after leaving task details open", async () => {
+    const container = roots.create();
+    state.activeWorkspace = "workspace";
+    state.activeProject = "project";
+    const first = {
+      ...makeTaskState(41, true, false, "First task", true),
+      status: "active" as const,
+      everLoaded: true,
+    };
+    const second = {
+      ...makeTaskState(42, true, false, "Second task", true),
+      status: "active" as const,
+      everLoaded: true,
+    };
+    state.tasks = new Map([
+      [first.uuid, first],
+      [second.uuid, second],
+    ]);
+    state.activeTaskId = "41";
+    roots.render(h(App, {}), container);
+
+    const pane = container.querySelector('[data-tid="41"]')!;
+    await act(() => {
+      pane.querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!.click();
+    });
+    expect(pane.querySelector(".task-panel")).not.toBeNull();
+
+    state.activeTaskId = "42";
+    roots.render(h(App, {}), container);
+
+    expect(container.querySelector('[data-tid="41"]')).toBe(pane);
+    expect(pane.querySelector(".task-panel")).toBeNull();
+    const composer = container.querySelector<HTMLTextAreaElement>(
+      '[data-tid="42"] textarea',
+    )!;
+    expect(document.activeElement).toBe(composer);
+    composer.blur();
+    await pressSearchKey("x");
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("keeps the composer unfocused after search closes on a coarse pointer", async ({
+    onTestFinished,
+  }) => {
+    const media = globalThis.matchMedia;
+    const match = vi
+      .spyOn(globalThis, "matchMedia")
+      .mockImplementation((query) =>
+        Object.assign(media(query), { matches: query === "(pointer: coarse)" }),
+      );
+    onTestFinished(() => {
+      match.mockRestore();
+    });
+
+    const container = roots.create();
+    state.activeWorkspace = "workspace";
+    state.activeProject = "project";
+    state.draftView = { ...makeDraftView(), text: "draft text" };
+    roots.render(h(App, {}), container);
+    const composer = container.querySelector("textarea");
+    expect(composer).not.toBeNull();
+    expect(document.activeElement).toBe(document.body);
+
+    await pressSearchKey("k");
+    expect(document.activeElement).toBe(
+      container.querySelector(".search-input"),
+    );
+    await pressSearchKey("Escape");
+    await act(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => {
+          resolve();
+        }),
+      );
+    });
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  describe("search and cached task overlays", () => {
+    const firstPane = '[data-tid="41"]';
+    const secondPane = '[data-tid="42"]';
+    const preview = {
+      kind: "history_entries",
+      anchor: "before:first",
+      retainsPrompt: false,
+      messagesRemoved: 1,
+      canRevertFiles: false,
+    } satisfies UndoPending;
+
+    beforeEach(() => {
+      state.activeWorkspace = "workspace";
+      state.activeProject = "project";
+    });
+
+    function mockScrolling(cleanup: (fn: () => void) => void) {
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+        configurable: true,
+        value: vi.fn(),
+      });
+      cleanup(() => {
+        Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+      });
+    }
+
+    function mount(undo?: UndoPending | true) {
+      const first = {
+        ...makeTaskState(41, true, false, "First task", true),
+        status: "active" as const,
+        everLoaded: true,
+      };
+      if (undo) {
+        first.messages = [{ id: "first", type: "user", content: [], seq: 1 }];
+        first.replacementEvents = new Map([
+          [
+            1,
+            {
+              type: "item/started",
+              item_type: "user_message",
+              item_id: "first",
+              history_boundary: { anchor: "before:first", kind: "user" },
+            },
+          ],
+        ]);
+        first.historyOperations = { fork: {}, undo: { first_user: "jsonl" } };
+        if (undo !== true) first.undoPending = undo;
+      }
+      const second = {
+        ...makeTaskState(42, true, false, "Second task", true),
+        status: "active" as const,
+        everLoaded: true,
+      };
+      state.activeTaskId = "41";
+      state.tasks = new Map([
+        [first.uuid, first],
+        [second.uuid, second],
+      ]);
+      const root = roots.create();
+      roots.render(h(App, {}), root);
+      return { root, first };
+    }
+
+    async function openUndo(
+      root: HTMLDivElement,
+      task: TaskState,
+      pending: UndoPending,
+    ) {
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>(firstPane + " .undo-btn")!
+          .click();
+      });
+      state.tasks = new Map(state.tasks).set(task.uuid, {
+        ...task,
+        undoPending: pending,
+      });
+      roots.render(h(App, {}), root);
+    }
+
+    function setUpHistory(cleanup: (fn: () => void) => void) {
+      state.realNavigation = true;
+      const initial = location.pathname;
+      cleanup(() => {
+        history.replaceState(null, "", initial);
+      });
+      history.replaceState(null, "", "/task/41");
+      history.pushState(null, "", "/task/42");
+      history.back();
+      return actPoll({
+        description: "initial A history entry",
+        ready: () => location.pathname === "/task/41",
+      });
+    }
+
+    async function navigate(
+      root: HTMLElement,
+      direction: "back" | "forward",
+      pane: string,
+    ) {
+      await actStep(() => {
+        history[direction]();
+      });
+      await actPoll({
+        description: "requested task pane is visible",
+        ready: () =>
+          root.querySelector<HTMLElement>(pane)?.style.display === "contents",
+      });
+    }
+
+    async function editTitle(root: HTMLElement) {
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>(
+            firstPane + " .task-bar-panel-toggle",
+          )!
+          .click();
+      });
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>(
+            firstPane + ' [aria-label="Edit title"]',
+          )!
+          .click();
+      });
+      const input = root.querySelector<HTMLInputElement>(
+        firstPane + " .task-panel input",
+      )!;
+      expect(document.activeElement).toBe(input);
+      await act(() => {
+        input.value = "Unsaved title";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return input;
+    }
+
+    async function pasteText(target: Element) {
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", {
+        value: { getData: () => "clipboard text" },
+      });
+      await act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    }
+
+    it("leaves paste on a focused Undo preview out of the active composer", async ({
+      onTestFinished,
+    }) => {
+      mockScrolling(onTestFinished);
+      const { root } = mount(preview);
+      const menu = root.querySelector(".undo-menu")!;
+      const composer = root.querySelector<HTMLTextAreaElement>(
+        firstPane + " textarea",
+      )!;
+      expect(document.activeElement).toBe(menu);
+
+      const paste = await pasteText(menu);
+
+      expect.soft(paste.defaultPrevented).toBe(false);
+      expect.soft(composer.value).toBe("");
+      expect(document.activeElement).toBe(menu);
+    });
+
+    it.each(["draft", "active"])(
+      "ignores a body paste behind a command error in the %s view",
+      async (view) => {
+        let root: HTMLDivElement;
+        if (view === "draft") {
+          state.draftView = { ...makeDraftView(), metadataReady: false };
+          root = roots.create();
+          roots.render(h(App, {}), root);
+        } else {
+          ({ root } = mount());
+        }
+        const composer = root.querySelector<HTMLTextAreaElement>("textarea")!;
+        expect(document.activeElement).toBe(composer);
+
+        state.serverError = { message: "Command failed" };
+        roots.render(h(App, {}), root);
+        expect(root.querySelector(".command-error-dialog")).not.toBeNull();
+        composer.blur();
+        expect(document.activeElement).toBe(document.body);
+
+        const paste = await pasteText(document.body);
+
+        expect.soft(paste.defaultPrevented).toBe(false);
+        expect.soft(composer.value).toBe("");
+        expect(document.activeElement).toBe(document.body);
+      },
+    );
+
+    it("does not record overlay-close focus restoration on coarse pointers", async ({
+      onTestFinished,
+    }) => {
+      let coarse = false;
+      const media = globalThis.matchMedia;
+      const match = vi
+        .spyOn(globalThis, "matchMedia")
+        .mockImplementation((query) =>
+          Object.assign(media(query), {
+            matches: coarse && query === "(pointer: coarse)",
+          }),
+        );
+      onTestFinished(() => {
+        match.mockRestore();
+      });
+      const { root } = mount();
+      const composer = root.querySelector(firstPane + " textarea");
+      expect(composer).not.toBeNull();
+      expect(document.activeElement).toBe(composer);
+
+      mockScrolling(onTestFinished);
+      coarse = true;
+      await pressSearchKey("k");
+      const search = root.querySelector(".search-input")!;
+      expect(document.activeElement).toBe(search);
+      await act(() => {
+        search.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+        coarse = false;
+      });
+      expect(root.querySelector(".search-input")).toBeNull();
+      expect(root.querySelector(firstPane + " textarea")).toBe(composer);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("closes search before the Undo preview and preserves the Undo trigger", async ({
+      onTestFinished,
+    }) => {
+      mockScrolling(onTestFinished);
+      const { root, first } = mount(true);
+      await openUndo(root, first, preview);
+      const menu = root.querySelector(".undo-menu");
+      expect(menu).not.toBeNull();
+      expect(document.activeElement).toBe(menu);
+
+      await pressSearchKey("k");
+      expect(document.activeElement).toBe(root.querySelector(".search-input"));
+      await pressSearchKey("Escape");
+      roots.render(h(App, {}), root);
+      expect(root.querySelector(".search-input")).toBeNull();
+      expect(root.querySelector(".undo-menu")).toBe(menu);
+      expect(state.dismissUndo).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(document.body);
+
+      const trigger = root.querySelector(".undo-btn");
+      await pressSearchKey("Escape");
+      roots.render(h(App, {}), root);
+      expect(root.querySelector(".undo-menu")).toBeNull();
+      expect(state.dismissUndo).toHaveBeenCalledExactlyOnceWith(41);
+      expect(document.activeElement).toBe(trigger);
+    });
+
+    it("keeps the unsaved title editor open when Escape closes search", async ({
+      onTestFinished,
+    }) => {
+      mockScrolling(onTestFinished);
+      const { root } = mount();
+      const input = await editTitle(root);
+      await pressSearchKey("k");
+      expect(document.activeElement).toBe(root.querySelector(".search-input"));
+      await pressSearchKey("Escape");
+      expect(root.querySelector(".search-input")).toBeNull();
+      expect(root.querySelector(".task-panel input")).toBe(input);
+      expect(input.value).toBe("Unsaved title");
+    });
+
+    it("discards the title editor when history leaves a cached pane", async ({
+      onTestFinished,
+    }) => {
+      mockScrolling(onTestFinished);
+      await setUpHistory(onTestFinished);
+      const { root } = mount();
+      await editTitle(root);
+      await navigate(root, "forward", secondPane);
+      await pressSearchKey("k");
+      const search = root.querySelector(".search-input")!;
+      expect(document.activeElement).toBe(search);
+
+      await navigate(root, "back", firstPane);
+      expect(document.activeElement).toBe(search);
+      expect(root.querySelector(".task-panel")).toBeNull();
+      await pressSearchKey("Escape");
+      expect(root.querySelector(".search-input")).toBeNull();
+
+      await navigate(root, "forward", secondPane);
+      await navigate(root, "back", firstPane);
+      expect(root.querySelector(".task-panel")).toBeNull();
+    });
+
+    const previews = [
+      preview,
+      {
+        kind: "requesting",
+        requestId: "pending",
+        anchor: "before:first",
+        retainsPrompt: false,
+      },
+    ] satisfies UndoPending[];
+
+    it.each(previews)(
+      "dismisses a $kind Undo preview when Back unmounts the task pane at Home",
+      async (pending) => {
+        mockScrolling(onTestFinished);
+        state.realNavigation = true;
+        state.activeWorkspace = null;
+        state.activeProject = null;
+        const initial = location.pathname;
+        onTestFinished(() => {
+          history.replaceState(null, "", initial);
+        });
+        history.replaceState(null, "", "/");
+        history.pushState(null, "", "/task/41");
+
+        const { root } = mount(pending);
+        const menu = root.querySelector(".undo-menu");
+        expect(menu).not.toBeNull();
+        expect(document.activeElement).toBe(menu);
+
+        await actStep(() => {
+          history.back();
+        });
+        await actPoll({
+          description: "Home is visible and the task pane is unmounted",
+          ready: () =>
+            root.querySelector(".welcome-page-container") !== null &&
+            root.querySelector(firstPane) === null,
+        });
+        await pressSearchKey("k");
+        expect(document.activeElement).toBe(
+          root.querySelector(".search-input"),
+        );
+
+        await navigate(root, "forward", firstPane);
+        const search = root.querySelector(".search-input");
+        expect(search).not.toBeNull();
+        expect(root.querySelector(".undo-menu")).toBeNull();
+        expect(document.activeElement).toBe(search);
+        expect(state.dismissUndo).toHaveBeenCalledExactlyOnceWith(41);
+      },
+    );
+
+    it.each(previews)(
+      "dismisses a $kind Undo preview when history leaves a cached pane",
+      async (pending) => {
+        mockScrolling(onTestFinished);
+        await setUpHistory(onTestFinished);
+        const { root } = mount(pending);
+        const menu = root.querySelector(".undo-menu");
+        expect(menu).not.toBeNull();
+        expect(document.activeElement).toBe(menu);
+
+        await navigate(root, "forward", secondPane);
+        await pressSearchKey("k");
+        const search = root.querySelector(".search-input")!;
+        expect(document.activeElement).toBe(search);
+
+        await navigate(root, "back", firstPane);
+        expect(root.querySelector(".undo-menu")).toBeNull();
+        expect(state.dismissUndo).toHaveBeenCalledExactlyOnceWith(41);
+        expect(document.activeElement).toBe(search);
+        await pressSearchKey("Escape");
+        expect(root.querySelector(".search-input")).toBeNull();
+        expect(state.dismissUndo).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 
   it("closes search on disconnect and ignores its shortcut until reconnect", async () => {

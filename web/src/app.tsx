@@ -1,3 +1,4 @@
+import { OverlayProvider, useOverlay } from "./overlay";
 import { TaskLinkContext } from "./components/TaskLink";
 import { AccountMenu } from "./components/AccountMenu";
 import { ThemeToggle } from "./components/ThemeToggle";
@@ -251,6 +252,10 @@ function AppContent() {
     tasks,
   ]);
 
+  const handleSearchClose = useCallback(() => {
+    setShowSearch(false);
+  }, []);
+
   // Ctrl+K: open search popup
   useLayoutEffect(() => {
     if (!connected) {
@@ -261,14 +266,15 @@ function AppContent() {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "k") {
         e.preventDefault();
-        setShowSearch((v) => !v);
+        if (showSearch) handleSearchClose();
+        else setShowSearch(true);
       }
     };
     document.addEventListener("keydown", handler);
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [connected]);
+  }, [connected, handleSearchClose, showSearch]);
 
   const handleSearchSelect = useCallback(
     (tid: number) => {
@@ -276,16 +282,6 @@ function AppContent() {
     },
     [setActiveTaskId],
   );
-
-  const handleSearchClose = useCallback(() => {
-    setShowSearch(false);
-    // Re-focus the input box or resume button after dismissing search
-    requestAnimationFrame(() => {
-      const input = document.querySelector(".input-textarea");
-      const resume = document.querySelector(".btn-banner-resume");
-      ((input ?? resume) as HTMLElement | null)?.focus();
-    });
-  }, []);
 
   const searchPopup = showSearch && (
     <SearchPopup
@@ -728,8 +724,9 @@ function CommandErrorDialog({
   message: string;
   onDismiss: () => void;
 }) {
+  const overlayRef = useOverlay();
   return (
-    <div class="modal-overlay" onClick={onDismiss}>
+    <div class="modal-overlay" onClick={onDismiss} ref={overlayRef}>
       <div
         class="modal-dialog command-error-dialog"
         onClick={(e) => {
@@ -761,26 +758,28 @@ function NotFound() {
 export function App() {
   return (
     <ErrorBoundary>
-      <Router>
-        <Route path="/task/:tid" component={AppContent} />
-        <Route path="/:workspace/:project/task/:tid" component={AppContent} />
-        <Route
-          path="/:workspace/:project/archive/:parentTid"
-          component={AppContent}
-        />
-        <Route path="/:workspace/:project/archive" component={AppContent} />
-        <Route path="/:workspace/:project/import" component={AppContent} />
-        <Route
-          path="/:workspace/:project/session/:sid"
-          component={AppContent}
-        />
-        <Route path="/archive/:parentTid" component={AppContent} />
-        <Route path="/archive" component={AppContent} />
-        <Route path="/:workspace/:project" component={AppContent} />
-        <Route path="/import" component={AppContent} />
-        <Route path="/" component={AppContent} />
-        <Route default component={NotFound} />
-      </Router>
+      <OverlayProvider>
+        <Router>
+          <Route path="/task/:tid" component={AppContent} />
+          <Route path="/:workspace/:project/task/:tid" component={AppContent} />
+          <Route
+            path="/:workspace/:project/archive/:parentTid"
+            component={AppContent}
+          />
+          <Route path="/:workspace/:project/archive" component={AppContent} />
+          <Route path="/:workspace/:project/import" component={AppContent} />
+          <Route
+            path="/:workspace/:project/session/:sid"
+            component={AppContent}
+          />
+          <Route path="/archive/:parentTid" component={AppContent} />
+          <Route path="/archive" component={AppContent} />
+          <Route path="/:workspace/:project" component={AppContent} />
+          <Route path="/import" component={AppContent} />
+          <Route path="/" component={AppContent} />
+          <Route default component={NotFound} />
+        </Router>
+      </OverlayProvider>
     </ErrorBoundary>
   );
 }

@@ -1,3 +1,4 @@
+import { useOverlay } from "../overlay";
 import {
   useCallback,
   useId,
@@ -77,31 +78,47 @@ export function AccountMenu() {
         </svg>
       </button>
       {open && (
-        <div class="account-menu-panel" id={panelId}>
-          <form method="post" action="/auth/logout">
-            <button class="btn account-menu-item" type="submit">
-              Log out
-            </button>
-          </form>
-          <form method="post" action="/auth/logout-all">
-            <button class="btn account-menu-item" type="submit">
-              Log out everywhere
-            </button>
-          </form>
-          <button
-            class="btn account-menu-item"
-            type="button"
-            onClick={() => {
-              trigger.current!.focus();
-              setOpen(false);
-              setShowSessions(true);
-            }}
-          >
-            Sessions…
-          </button>
-        </div>
+        <AccountMenuPanel
+          id={panelId}
+          onShowSessions={() => {
+            trigger.current!.focus();
+            setOpen(false);
+            setShowSessions(true);
+          }}
+        />
       )}
       {showSessions && <AuthSessions onClose={closeSessions} />}
+    </div>
+  );
+}
+
+function AccountMenuPanel({
+  id,
+  onShowSessions,
+}: {
+  id: string;
+  onShowSessions: () => void;
+}) {
+  const overlayRef = useOverlay();
+  return (
+    <div class="account-menu-panel" id={id} ref={overlayRef}>
+      <form method="post" action="/auth/logout">
+        <button class="btn account-menu-item" type="submit">
+          Log out
+        </button>
+      </form>
+      <form method="post" action="/auth/logout-all">
+        <button class="btn account-menu-item" type="submit">
+          Log out everywhere
+        </button>
+      </form>
+      <button
+        class="btn account-menu-item"
+        type="button"
+        onClick={onShowSessions}
+      >
+        Sessions…
+      </button>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { useOverlay } from "../overlay";
 import {
   useState,
   useRef,
@@ -47,6 +48,7 @@ export function SearchPopup({
   const [includeSubtasks, setIncludeSubtasks] = useState(
     () => localStorage.getItem(INCLUDE_SUBTASKS_KEY) === "true",
   );
+  const overlayRef = useOverlay();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -110,6 +112,8 @@ export function SearchPopup({
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
+      // Search owns Escape so overlays underneath do not close too.
+      e.stopPropagation();
       onClose();
     } else if (
       e.altKey &&
@@ -134,7 +138,7 @@ export function SearchPopup({
   };
 
   return (
-    <div class="search-overlay" onClick={onClose}>
+    <div class="search-overlay" onClick={onClose} ref={overlayRef}>
       <div
         class="search-popup"
         onClick={(e) => {

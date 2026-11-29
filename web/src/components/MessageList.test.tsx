@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { OverlayProvider } from "../overlay";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "../test-support/waitFor";
 import { render, type ComponentProps } from "preact";
@@ -52,22 +53,24 @@ it("opens undo beside the matching message and closes it on a second click", asy
   const blocks = new Map();
   function renderHistory(undoPending: UndoPending | null) {
     roots.render(
-      <MessageList
-        taskTid={7}
-        messages={messages}
-        replacementEvents={replacementEvents}
-        historyOperations={{
-          fork: {},
-          undo: { first_user: "jsonl", user: "jsonl" },
-        }}
-        blocks={blocks}
-        isProcessing={false}
-        bandStatus=""
-        undoPending={undoPending}
-        onUndo={onUndo}
-        onUndoConfirm={onUndoConfirm}
-        onUndoDismiss={onUndoDismiss}
-      />,
+      <OverlayProvider>
+        <MessageList
+          taskTid={7}
+          messages={messages}
+          replacementEvents={replacementEvents}
+          historyOperations={{
+            fork: {},
+            undo: { first_user: "jsonl", user: "jsonl" },
+          }}
+          blocks={blocks}
+          isProcessing={false}
+          bandStatus=""
+          undoPending={undoPending}
+          onUndo={onUndo}
+          onUndoConfirm={onUndoConfirm}
+          onUndoDismiss={onUndoDismiss}
+        />
+      </OverlayProvider>,
       root,
     );
   }

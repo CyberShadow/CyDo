@@ -10,6 +10,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { ensureIconStyles } from "./TaskTypeIcon";
 
 interface Props {
+  isActive?: boolean;
   sessionInfo?: SessionInfo | null;
   tid?: number;
   title?: string;
@@ -56,6 +57,7 @@ export function isCompactingStatus(status: string): boolean {
 }
 
 export function SystemBanner({
+  isActive = true,
   sessionInfo,
   tid,
   title,
@@ -91,6 +93,7 @@ export function SystemBanner({
 }: Props) {
   if (onToggleSidebar && globalAttention) ensureIconStyles();
   const [panelOpen, setPanelOpen] = useState(false);
+  const panelVisible = isActive && panelOpen;
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const editingTitle = titleDraft !== null;
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -105,10 +108,13 @@ export function SystemBanner({
     setPanelOpen(false);
     setTitleDraft(null);
   };
+  useLayoutEffect(() => {
+    if (!isActive) closePanel();
+  }, [isActive]);
   const panelRef = useRef<HTMLElement>(null);
   const panelToggleRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
-    if (!panelOpen) return;
+    if (!panelVisible) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (editingTitle) setTitleDraft(null);
@@ -133,7 +139,7 @@ export function SystemBanner({
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("click", onClick, true);
     };
-  }, [panelOpen, editingTitle]);
+  }, [panelVisible, editingTitle]);
   const connection = exportMode
     ? undefined
     : connectionStatus === "connected" && tasksLoading
@@ -297,7 +303,7 @@ export function SystemBanner({
           ref={panelToggleRef}
           class="task-bar-panel-toggle"
           aria-label="Task details"
-          aria-expanded={panelOpen}
+          aria-expanded={panelVisible}
           onClick={() => {
             if (panelOpen) closePanel();
             else setPanelOpen(true);
@@ -306,7 +312,7 @@ export function SystemBanner({
           ▾
         </button>
       )}
-      {panelOpen && tid !== undefined && (
+      {panelVisible && tid !== undefined && (
         <TaskPanel
           tid={tid}
           panelRef={panelRef}

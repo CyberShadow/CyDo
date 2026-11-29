@@ -3196,7 +3196,7 @@ export function useTaskManager(
   const undoDismiss = useCallback(
     (tid: number) => {
       const t = findByTid(tid);
-      if (!t) return;
+      if (!t?.undoPending) return;
       const updated = { ...t, undoPending: null };
       commitTask(t.uuid, updated);
     },

@@ -1,3 +1,4 @@
+import { OverlayProvider } from "./overlay";
 import { h, render } from "preact";
 import renderToString from "preact-render-to-string";
 import { SessionView } from "./components/SessionView";
@@ -611,30 +612,32 @@ describe("task event batches", () => {
   function renderSession() {
     const noop = () => {};
     return renderToString(
-      h(SessionView, {
-        heicConversion: { available: false },
-        getHeicConversion: () => ({ available: false }),
-        task: currentTask(),
-        connectionStatus: "connected",
-        tasksLoading: false,
-        isActive: true,
-        onSend: noop,
-        onInterrupt: noop,
-        onStop: noop,
-        onCloseStdin: noop,
-        onResume: noop,
-        onFork: noop,
-        onUndo: noop,
-        onUndoConfirm: noop,
-        onUndoDismiss: noop,
-        onClearInputDraft: noop,
-        ordinaryDraftStore: manager.ordinaryDraftStore,
-        onAskUserResponse: noop,
-        onPermissionPromptResponse: noop,
-        onPermissionPromptCancelTimeout: noop,
-        theme: "dark",
-        onToggleTheme: noop,
-        onToggleSidebar: noop,
+      h(OverlayProvider, {
+        children: h(SessionView, {
+          heicConversion: { available: false },
+          getHeicConversion: () => ({ available: false }),
+          task: currentTask(),
+          connectionStatus: "connected",
+          tasksLoading: false,
+          isActive: true,
+          onSend: noop,
+          onInterrupt: noop,
+          onStop: noop,
+          onCloseStdin: noop,
+          onResume: noop,
+          onFork: noop,
+          onUndo: noop,
+          onUndoConfirm: noop,
+          onUndoDismiss: noop,
+          onClearInputDraft: noop,
+          ordinaryDraftStore: manager.ordinaryDraftStore,
+          onAskUserResponse: noop,
+          onPermissionPromptResponse: noop,
+          onPermissionPromptCancelTimeout: noop,
+          theme: "dark",
+          onToggleTheme: noop,
+          onToggleSidebar: noop,
+        }),
       }),
     );
   }

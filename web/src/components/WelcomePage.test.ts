@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { OverlayProvider } from "../overlay";
 import { h } from "preact";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
@@ -143,18 +144,20 @@ describe("WelcomePage", () => {
     attention = new Set<number>(),
   ) => {
     roots.render(
-      h(WelcomePage, {
-        workspaces: [workspace],
-        tasks,
-        tasksLoaded,
-        attention,
-        onNavigateToProject: () => {},
-        getProjectHref: () => "/workspace/project",
-        getTaskHref: (id: string) => `/task/${id}`,
-        taskTypes: [],
-        notices: {},
-        onRefreshWorkspaces: () => {},
-        scanState: "idle",
+      h(OverlayProvider, {
+        children: h(WelcomePage, {
+          workspaces: [workspace],
+          tasks,
+          tasksLoaded,
+          attention,
+          onNavigateToProject: () => {},
+          getProjectHref: () => "/workspace/project",
+          getTaskHref: (id: string) => `/task/${id}`,
+          taskTypes: [],
+          notices: {},
+          onRefreshWorkspaces: () => {},
+          scanState: "idle",
+        }),
       }),
       container,
     );

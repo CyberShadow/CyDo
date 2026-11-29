@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { OverlayProvider } from "../overlay";
 import { options, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -43,14 +44,16 @@ describe("SearchPopup", () => {
     const onSelect = vi.fn();
     const onClose = vi.fn();
     roots.render(
-      <SearchPopup
-        tasks={tasks}
-        tasksLoaded={tasksLoaded}
-        taskTypes={[]}
-        onSelect={onSelect}
-        onClose={onClose}
-        getTaskHref={(tid) => `/task/${tid}`}
-      />,
+      <OverlayProvider>
+        <SearchPopup
+          tasks={tasks}
+          tasksLoaded={tasksLoaded}
+          taskTypes={[]}
+          onSelect={onSelect}
+          onClose={onClose}
+          getTaskHref={(tid) => `/task/${tid}`}
+        />
+      </OverlayProvider>,
       container,
     );
     return { onSelect, onClose };
@@ -121,6 +124,22 @@ describe("SearchPopup", () => {
       delete (HTMLElement.prototype as { scrollIntoView?: unknown })
         .scrollIntoView;
     }
+  });
+
+  it("consumes Escape before it reaches document keydown listeners", ({
+    onTestFinished,
+  }) => {
+    const { onClose } = mount(new Map(), true);
+    const onDocumentKeyDown = vi.fn();
+    document.addEventListener("keydown", onDocumentKeyDown);
+    onTestFinished(() => {
+      document.removeEventListener("keydown", onDocumentKeyDown);
+    });
+
+    keydown("Escape");
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onDocumentKeyDown).not.toHaveBeenCalled();
   });
 
   it("reports that more sessions are loading for an empty partial list", () => {
@@ -346,14 +365,16 @@ describe("SearchPopup", () => {
 
     // Direct render lets this assertion run before passive effects flush.
     render(
-      <SearchPopup
-        tasks={new Map()}
-        tasksLoaded
-        taskTypes={[]}
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-        getTaskHref={(tid) => `/task/${tid}`}
-      />,
+      <OverlayProvider>
+        <SearchPopup
+          tasks={new Map()}
+          tasksLoaded
+          taskTypes={[]}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+          getTaskHref={(tid) => `/task/${tid}`}
+        />
+      </OverlayProvider>,
       popupRoot,
     );
 

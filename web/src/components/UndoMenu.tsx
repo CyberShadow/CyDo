@@ -1,3 +1,4 @@
+import { useOverlay } from "../overlay";
 import type { RefObject } from "preact";
 import { useLayoutEffect, useRef } from "preact/hooks";
 import type { UndoPending } from "../types";
@@ -19,6 +20,7 @@ export function UndoMenu({
   onSelect: UndoSelection;
   onDismiss: () => void;
 }) {
+  const overlayRef = useOverlay();
   const menuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const menu = menuRef.current!;
@@ -98,7 +100,7 @@ export function UndoMenu({
       tabIndex={-1}
       ref={menuRef}
     >
-      <div class="undo-menu-content">
+      <div class="undo-menu-content" ref={overlayRef}>
         <div class="undo-menu-header">
           {pending.retainsPrompt
             ? "Remove this response and later history?"

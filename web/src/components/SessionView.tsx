@@ -1,3 +1,4 @@
+import { useOverlayOpen } from "../overlay";
 import type { GlobalAttention } from "./Sidebar";
 import { normalizeFilePath } from "../lib/localFileLinks";
 import { isInteractiveTarget } from "../utils";
@@ -100,6 +101,34 @@ interface Props {
   getHeicConversion: () => HeicConversionStatus;
 }
 
+function useSessionAutofocus() {
+  const { overlayOpen, isOverlayOpen } = useOverlayOpen();
+  const lastFocusTargetRef = useRef<HTMLElement | null>(null);
+  const wasOverlayOpen = useRef(false);
+
+  const focus = useCallback(
+    (target: HTMLElement | null, enabled: boolean) => {
+      if (!enabled) lastFocusTargetRef.current = null;
+      if (matchMedia("(pointer: coarse)").matches) return;
+
+      const open = isOverlayOpen();
+      const restoreFocus =
+        !open &&
+        wasOverlayOpen.current &&
+        document.activeElement === document.body;
+      wasOverlayOpen.current = open;
+
+      if (!enabled || open || !target) return;
+      if (target === lastFocusTargetRef.current && !restoreFocus) return;
+      target.focus();
+      lastFocusTargetRef.current = target;
+    },
+    [isOverlayOpen],
+  );
+
+  return { focus, overlayOpen, isOverlayOpen };
+}
+
 function SessionViewInner({
   task,
   connectionStatus,
@@ -148,6 +177,12 @@ function SessionViewInner({
 
   const tid = task.tid as number;
   const canMutateHistory = task.status !== "importable";
+  useLayoutEffect(() => {
+    if (!isActive) return;
+    return () => {
+      onUndoDismiss(tid);
+    };
+  }, [isActive, onUndoDismiss, tid]);
   const handleSend = useCallback(
     (text: string, images?: ImageAttachment[]) => {
       requestNotificationPermissionFromGesture();
@@ -235,26 +270,13 @@ function SessionViewInner({
   // Runs after every render while active so we can re-focus when the target
   // element first mounts (loading screen → ready) or when it gets swapped to a
   // different DOM node (e.g. default InputBox → welcome InputBox once
-  // entryPoints arrives via the draft re-adoption effect). Tracking the actual
-  // last-focused element (rather than a boolean) means we only refocus when
-  // the target ref points at a *new* node, not on every render.
-  const lastFocusTargetRef = useRef<HTMLElement | null>(null);
+  // entryPoints arrives via the draft re-adoption effect). Also restore focus
+  // when the last overlay closes and leaves focus on the document body.
+  const { focus, isOverlayOpen } = useSessionAutofocus();
   useLayoutEffect(() => {
-    if (!isActive) {
-      lastFocusTargetRef.current = null;
-      return;
-    }
-    if (matchMedia("(pointer: coarse)").matches) return;
-    let target: HTMLElement | null;
-    if (task.status === "importable") {
-      target = resumeRef.current;
-    } else {
-      target = inputRef.current;
-    }
-    if (!target) return;
-    if (target === lastFocusTargetRef.current) return;
-    target.focus();
-    lastFocusTargetRef.current = target;
+    const target =
+      task.status === "importable" ? resumeRef.current : inputRef.current;
+    focus(target, isActive);
   });
 
   const handleSaveDraft = useCallback(
@@ -351,7 +373,7 @@ function SessionViewInner({
   useLayoutEffect(() => {
     if (!isActive) return;
     const handler = (e: KeyboardEvent) => {
-      if (isInteractiveTarget(e.target)) return;
+      if (isOverlayOpen() || isInteractiveTarget(e.target)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       // Quote-reply: press r with text selected inside the message list
@@ -391,11 +413,12 @@ function SessionViewInner({
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [addToast, isActive, quoteSelection]);
+  }, [addToast, isActive, isOverlayOpen, quoteSelection]);
 
   useLayoutEffect(() => {
     if (!isActive) return;
     const handler = (e: ClipboardEvent) => {
+      if (isOverlayOpen()) return;
       const target = e.target;
       if (
         target instanceof HTMLTextAreaElement ||
@@ -411,7 +434,7 @@ function SessionViewInner({
     return () => {
       document.removeEventListener("paste", handler);
     };
-  }, [isActive]);
+  }, [isActive, isOverlayOpen]);
 
   const toggleTaskChanges = () => {
     if (fileViewerState) {
@@ -436,6 +459,7 @@ function SessionViewInner({
   const view = (
     <>
       <SystemBanner
+        isActive={isActive}
         tid={task.tid ?? undefined}
         title={task.title}
         agentName={
@@ -546,7 +570,8 @@ function SessionViewInner({
           )}
           onFork={canMutateHistory ? onFork : undefined}
           onUndo={canMutateHistory ? onUndo : undefined}
-          undoPending={canMutateHistory ? task.undoPending : null}
+          // Hide the preview in the switch commit, before dismissal clears it.
+          undoPending={isActive && canMutateHistory ? task.undoPending : null}
           onUndoConfirm={onUndoConfirm}
           onUndoDismiss={onUndoDismiss}
           onUnsend={
@@ -708,7 +733,7 @@ export function DraftSessionView({
   const insertTextRef = useRef<((text: string) => void) | null>(null);
   const pasteTextRef = useRef<((text: string) => void) | null>(null);
   const entryPointPickerRef = useRef<HTMLDivElement>(null);
-  const lastFocusTargetRef = useRef<HTMLElement | null>(null);
+  const { focus, overlayOpen, isOverlayOpen } = useSessionAutofocus();
   const disabled = draftView.disabled;
   const configurationDisabled = disabled || !draftView.metadataReady;
 
@@ -720,23 +745,24 @@ export function DraftSessionView({
   }, []);
 
   useLayoutEffect(() => {
-    if (disabled || matchMedia("(pointer: coarse)").matches) {
-      lastFocusTargetRef.current = null;
-      return;
-    }
     const target =
       draftView.text.trim() || configurationDisabled
         ? inputRef.current
         : entryPointPickerRef.current;
-    if (!target || target === lastFocusTargetRef.current) return;
-    target.focus();
-    lastFocusTargetRef.current = target;
-  }, [configurationDisabled, disabled, draftView.text, draftView.viewKey]);
+    focus(target, !disabled);
+  }, [
+    configurationDisabled,
+    disabled,
+    draftView.text,
+    draftView.viewKey,
+    focus,
+    overlayOpen,
+  ]);
 
   useLayoutEffect(() => {
     if (disabled) return;
     const handler = (event: KeyboardEvent) => {
-      if (isInteractiveTarget(event.target)) return;
+      if (isOverlayOpen() || isInteractiveTarget(event.target)) return;
       if (
         event.ctrlKey ||
         event.metaKey ||
@@ -750,11 +776,12 @@ export function DraftSessionView({
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [disabled]);
+  }, [disabled, isOverlayOpen]);
 
   useLayoutEffect(() => {
     if (disabled) return;
     const handler = (event: ClipboardEvent) => {
+      if (isOverlayOpen()) return;
       const target = event.target;
       if (
         target instanceof HTMLTextAreaElement ||
@@ -770,7 +797,7 @@ export function DraftSessionView({
     return () => {
       document.removeEventListener("paste", handler);
     };
-  }, [disabled]);
+  }, [disabled, isOverlayOpen]);
 
   const agentName = draftView.agent || defaultAgent;
   const agent = agents.find((entry) => entry.name === agentName);

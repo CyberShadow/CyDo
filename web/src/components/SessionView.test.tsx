@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+
+import { OverlayProvider } from "../overlay";
 import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
 import { mockMultiRangeSelection } from "../test-support/multiRangeSelection";
@@ -54,36 +56,38 @@ function session(
   >["onBackgroundToolCall"],
 ) {
   return withTaskLinks(
-    <SessionView
-      heicConversion={{ available: false }}
-      getHeicConversion={() => ({ available: false })}
-      task={{ ...makeTaskState(7), ...state }}
-      connectionStatus="connected"
-      tasksLoading={false}
-      isActive={true}
-      exportMode={exportMode}
-      addToast={addToast}
-      onBackgroundToolCall={onBackgroundToolCall}
-      onSend={() => {}}
-      onInterrupt={() => {}}
-      onStop={() => {}}
-      onCloseStdin={() => {}}
-      onResume={() => {}}
-      onFork={() => {}}
-      onUndo={() => {}}
-      onUndoConfirm={() => {}}
-      onUndoDismiss={() => {}}
-      onEditMessage={() => {}}
-      onEditRawEvent={() => {}}
-      onClearInputDraft={() => {}}
-      ordinaryDraftStore={createOrdinaryDraftStore()}
-      onAskUserResponse={() => {}}
-      onPermissionPromptResponse={() => {}}
-      onPermissionPromptCancelTimeout={() => {}}
-      theme="dark"
-      onToggleTheme={() => {}}
-      onToggleSidebar={() => {}}
-    />,
+    <OverlayProvider>
+      <SessionView
+        heicConversion={{ available: false }}
+        getHeicConversion={() => ({ available: false })}
+        task={{ ...makeTaskState(7), ...state }}
+        connectionStatus="connected"
+        tasksLoading={false}
+        isActive={true}
+        exportMode={exportMode}
+        addToast={addToast}
+        onBackgroundToolCall={onBackgroundToolCall}
+        onSend={() => {}}
+        onInterrupt={() => {}}
+        onStop={() => {}}
+        onCloseStdin={() => {}}
+        onResume={() => {}}
+        onFork={() => {}}
+        onUndo={() => {}}
+        onUndoConfirm={() => {}}
+        onUndoDismiss={() => {}}
+        onEditMessage={() => {}}
+        onEditRawEvent={() => {}}
+        onClearInputDraft={() => {}}
+        ordinaryDraftStore={createOrdinaryDraftStore()}
+        onAskUserResponse={() => {}}
+        onPermissionPromptResponse={() => {}}
+        onPermissionPromptCancelTimeout={() => {}}
+        theme="dark"
+        onToggleTheme={() => {}}
+        onToggleSidebar={() => {}}
+      />
+    </OverlayProvider>,
   );
 }
 

@@ -1,3 +1,4 @@
+import { useOverlayOpen } from "../overlay";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
@@ -249,6 +250,7 @@ export function WelcomePage({
       : readWelcomeFilterHistoryValue(window.history.state),
   );
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const { isOverlayOpen } = useOverlayOpen();
   const filterRef = useRef<HTMLInputElement>(null);
   const filterLower = filter.toLowerCase();
 
@@ -269,7 +271,7 @@ export function WelcomePage({
   // Type anywhere to focus the filter input
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (isInteractiveTarget(e.target)) return;
+      if (isOverlayOpen() || isInteractiveTarget(e.target)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.length !== 1) return;
       filterRef.current?.focus();
@@ -278,7 +280,7 @@ export function WelcomePage({
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, []);
+  }, [isOverlayOpen]);
 
   const { filteredWorkspaces, filteredUngrouped } = useMemo(() => {
     // Build path → workspace+project index from the workspaces list

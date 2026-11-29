@@ -1,3 +1,4 @@
+import { OverlayProvider } from "../overlay";
 /**
  * @vitest-environment jsdom
  * @vitest-environment-options { "pretendToBeVisual": true }
@@ -124,20 +125,22 @@ describe("DraftSessionView draft availability", () => {
     },
   ) => {
     roots.render(
-      <DraftSessionView
-        heicConversion={{ available: false }}
-        getHeicConversion={() => ({ available: false })}
-        key={draftView.viewKey}
-        draftView={draftView}
-        imageStore={imageStore}
-        {...connection}
-        entryPoints={entryPoints}
-        agents={agents}
-        defaultAgent="codex"
-        theme="dark"
-        onToggleTheme={() => {}}
-        onToggleSidebar={() => {}}
-      />,
+      <OverlayProvider>
+        <DraftSessionView
+          heicConversion={{ available: false }}
+          getHeicConversion={() => ({ available: false })}
+          key={draftView.viewKey}
+          draftView={draftView}
+          imageStore={imageStore}
+          {...connection}
+          entryPoints={entryPoints}
+          agents={agents}
+          defaultAgent="codex"
+          theme="dark"
+          onToggleTheme={() => {}}
+          onToggleSidebar={() => {}}
+        />
+      </OverlayProvider>,
       container,
     );
   };

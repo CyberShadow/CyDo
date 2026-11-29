@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { OverlayProvider } from "../overlay";
 import { h, options } from "preact";
 import { act } from "preact/test-utils";
 import { describe, expect, it, vi } from "vitest";
@@ -39,7 +40,9 @@ describe("task bar", () => {
     onToggleTheme: () => {},
   } as const;
   const bar = (props: Partial<Parameters<typeof SystemBanner>[0]> = {}) =>
-    h(SystemBanner, { ...defaults, ...props });
+    h(OverlayProvider, {
+      children: h(SystemBanner, { ...defaults, ...props }),
+    });
 
   it("indicates on the sidebar toggle that a session needs an answer", () => {
     const root = roots.create();

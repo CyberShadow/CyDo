@@ -1,4 +1,6 @@
 /** @vitest-environment jsdom */
+
+import { OverlayProvider } from "./overlay";
 import type { Connection } from "./connection";
 import { DraftSessionView } from "./components/SessionView";
 import { actPoll } from "./test-support/preactAct";
@@ -267,21 +269,23 @@ function ManagerProbe() {
   observedTasks?.add(manager.tasks);
   const { draftView } = manager;
   if (!showDraftComposer || !draftView) return null;
-  return h(DraftSessionView, {
-    key: draftView.viewKey,
-    draftView,
-    imageStore,
-    heicConversion: manager.heicConversion,
-    getHeicConversion: manager.getHeicConversion,
-    connectionStatus: manager.connectionStatus,
-    tasksLoading: !manager.tasksLoaded,
-    entryPoints: manager.entryPoints,
-    agents: manager.agents,
-    defaultAgent: manager.defaultAgent,
-    theme: "dark",
-    onToggleTheme: () => {},
-    onToggleSidebar: () => {},
-    globalAttention: null,
+  return h(OverlayProvider, {
+    children: h(DraftSessionView, {
+      key: draftView.viewKey,
+      draftView,
+      imageStore,
+      heicConversion: manager.heicConversion,
+      getHeicConversion: manager.getHeicConversion,
+      connectionStatus: manager.connectionStatus,
+      tasksLoading: !manager.tasksLoaded,
+      entryPoints: manager.entryPoints,
+      agents: manager.agents,
+      defaultAgent: manager.defaultAgent,
+      theme: "dark",
+      onToggleTheme: () => {},
+      onToggleSidebar: () => {},
+      globalAttention: null,
+    }),
   });
 }
 

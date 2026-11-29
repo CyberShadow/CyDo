@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { OverlayProvider } from "../overlay";
 import { createRef } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
@@ -56,7 +57,7 @@ function renderMenu(pending: UndoPending, needed = 60) {
   const onSelect = vi.fn();
   const onDismiss = vi.fn();
   roots.render(
-    <>
+    <OverlayProvider>
       <div
         class="message-list"
         ref={(list) => {
@@ -94,7 +95,7 @@ function renderMenu(pending: UndoPending, needed = 60) {
         </div>
       </div>
       <button data-outside>Outside</button>
-    </>,
+    </OverlayProvider>,
     root,
   );
   const menu = root.querySelector<HTMLElement>('[role="menu"]')!;

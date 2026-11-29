@@ -1,3 +1,4 @@
+import { OverlayProvider } from "./overlay";
 import { TaskLinkContext } from "./components/TaskLink";
 import { useCallback, useMemo, useState } from "preact/hooks";
 import { useExportedTaskManager } from "./useExportedTaskManager";
@@ -69,32 +70,34 @@ export function ExportApp() {
             visible={sidebarOpen}
           />
           {active ? (
-            <SessionView
-              heicConversion={heicConversion}
-              getHeicConversion={getHeicConversion}
-              task={active}
-              connectionStatus="disconnected"
-              tasksLoading={false}
-              isActive={true}
-              onSend={noop}
-              onInterrupt={noop}
-              onStop={noop}
-              onCloseStdin={noop}
-              onResume={noop}
-              onFork={noop}
-              onUndo={noop}
-              onUndoConfirm={noop}
-              onUndoDismiss={noop}
-              onClearInputDraft={noop}
-              ordinaryDraftStore={ordinaryDraftStore}
-              onAskUserResponse={noop}
-              onPermissionPromptResponse={noop}
-              onPermissionPromptCancelTimeout={noop}
-              theme={theme}
-              onToggleTheme={toggleTheme}
-              onToggleSidebar={handleToggleSidebar}
-              exportMode={true}
-            />
+            <OverlayProvider>
+              <SessionView
+                heicConversion={heicConversion}
+                getHeicConversion={getHeicConversion}
+                task={active}
+                connectionStatus="disconnected"
+                tasksLoading={false}
+                isActive={true}
+                onSend={noop}
+                onInterrupt={noop}
+                onStop={noop}
+                onCloseStdin={noop}
+                onResume={noop}
+                onFork={noop}
+                onUndo={noop}
+                onUndoConfirm={noop}
+                onUndoDismiss={noop}
+                onClearInputDraft={noop}
+                ordinaryDraftStore={ordinaryDraftStore}
+                onAskUserResponse={noop}
+                onPermissionPromptResponse={noop}
+                onPermissionPromptCancelTimeout={noop}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onToggleSidebar={handleToggleSidebar}
+                exportMode={true}
+              />
+            </OverlayProvider>
           ) : (
             <div class="session-empty">
               <div class="session-empty-inner">

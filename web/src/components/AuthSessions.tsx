@@ -1,3 +1,4 @@
+import { useOverlay } from "../overlay";
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
@@ -44,6 +45,7 @@ const dateFormat = new Intl.DateTimeFormat(undefined, {
 });
 
 export function AuthSessions({ onClose }: { onClose: () => void }) {
+  const overlayRef = useOverlay();
   const dialog = useRef<HTMLDivElement>(null);
   const [sessions, setSessions] = useState<AuthSession[]>();
   const [error, setError] = useState("");
@@ -117,7 +119,11 @@ export function AuthSessions({ onClose }: { onClose: () => void }) {
   }
 
   return createPortal(
-    <div class="modal-overlay auth-sessions-overlay" onClick={onClose}>
+    <div
+      class="modal-overlay auth-sessions-overlay"
+      onClick={onClose}
+      ref={overlayRef}
+    >
       <div
         ref={dialog}
         class="auth-sessions"

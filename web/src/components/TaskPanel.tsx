@@ -1,3 +1,4 @@
+import { useOverlay } from "../overlay";
 import type { ComponentChildren, Ref } from "preact";
 import editIcon from "../icons/edit.svg?raw";
 import type { SessionInfo } from "../types";
@@ -58,9 +59,10 @@ export function TaskPanel({
   mobileAction,
   onClose,
 }: Props) {
+  const overlayRef = useOverlay();
   return (
     <section ref={panelRef} class="task-panel" aria-label="Task details">
-      <header>
+      <header ref={overlayRef}>
         Task <TaskId tid={tid} />
         <button type="button" onClick={onClose} aria-label="Close task details">
           ×
