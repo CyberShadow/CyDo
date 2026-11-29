@@ -67,6 +67,16 @@
 
       lib = nixpkgs.lib;
 
+      playwrightForE2e = pkgs: pkgs.playwright-test.overrideAttrs (old: {
+        postInstall = (old.postInstall or "") + ''
+          substituteInPlace "$out/bin/playwright" \
+            --replace-fail " $out/lib/node_modules/@playwright/test/cli.js " \
+                           " --max-semi-space-size=1 $out/lib/node_modules/@playwright/test/cli.js "
+        '';
+      });
+
+      playwrightCore = pkgs: "${playwrightForE2e pkgs}/lib/node_modules/playwright-core";
+
       # Keys and dependency paths are relative to tests/.
       e2eSpecInputs = {
         "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
@@ -286,7 +296,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
 
             buildPhase = ''
               runHook preBuild
@@ -315,7 +325,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
             dontNpmBuild = true;
 
             installPhase = ''
@@ -818,14 +828,6 @@ EOF
 
         in
         let
-          playwrightForE2e = pkgs.playwright-test.overrideAttrs (old: {
-            postInstall = (old.postInstall or "") + ''
-              substituteInPlace "$out/bin/playwright" \
-                --replace-fail " $out/lib/node_modules/@playwright/test/cli.js " \
-                               " --max-semi-space-size=1 $out/lib/node_modules/@playwright/test/cli.js "
-            '';
-          });
-
           cellSupport = [
             ./tests/claude-capture-wrapper.sh
             ./tests/defs/task-types.yaml
@@ -899,7 +901,7 @@ EOF
             testMatch = "${specFile}:${toString line}";
             testRunner = {
               playwright = {
-                inputs = [ playwrightForE2e ];
+                inputs = [ (playwrightForE2e pkgs) ];
                 command = "playwright test ${lib.escapeShellArg testMatch} --project=${kind} --workers=1";
               };
               node = {
@@ -1291,7 +1293,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
             postPatch = ''
               mkdir -p workspace/web
               ln -s "$PWD/src" "$PWD/tsconfig.json" "$PWD/node_modules" workspace/web/
@@ -1301,6 +1303,7 @@ EOF
           };
           harnessBundle = pkgs.buildNpmPackage (nodeTestToolchain // {
             pname = "cydo-harness-bundle";
+            CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
             buildPhase = ''
               ${lib.concatMapStringsSep "\n" (file:
                 let
@@ -1318,6 +1321,7 @@ EOF
                 (file: "workspace/tests/${lib.removeSuffix ".test.ts" file}.entry.ts") nodeFiles)} <<'JS'
               import { build } from "esbuild";
               import { readFile } from "node:fs/promises";
+              import { resolve } from "node:path";
               await build({
                 entryPoints: process.argv.slice(2),
                 bundle: true,
@@ -1329,7 +1333,17 @@ EOF
                 outbase: "workspace/tests",
                 outdir: "bundle",
                 outExtension: { ".js": ".mjs" },
+                banner: {
+                  js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
+                },
                 plugins: [{
+                  name: "playwright-core",
+                  setup(builder) {
+                    builder.onResolve({ filter: /^cydo-playwright-core\// }, ({ path }) => ({
+                      path: resolve(process.env.CYDO_PLAYWRIGHT_CORE, path.slice("cydo-playwright-core/".length)),
+                    }));
+                  },
+                }, {
                   name: "inline-logo",
                   setup(builder) {
                     builder.onResolve({ filter: /^\/logo-banner\.svg\?inline$/ }, () => ({
@@ -1351,7 +1365,12 @@ EOF
               '') nodeFiles}
               ${pkgs.jq}/bin/jq -s add manifests > bundle/manifest.json
             '';
-            installPhase = "mv bundle $out";
+            installPhase = ''
+              mv bundle "$out"
+              mkdir "$out/playwright-core"
+              cp ${(playwrightForE2e pkgs).src}/{LICENSE,NOTICE} "$out/playwright-core/"
+              cp ${playwrightCore pkgs}/ThirdPartyNotices.txt "$out/playwright-core/"
+            '';
           });
           harnessManifest = builtins.fromJSON (builtins.readFile "${harnessBundle}/manifest.json");
           nodeTestsByKind = lib.groupBy (test: testFileKind test.file) harnessManifest;
@@ -1574,7 +1593,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
 
             buildPhase = ''
               runHook preBuild
@@ -1591,7 +1610,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
 
             buildPhase = ''
               runHook preBuild
@@ -1608,7 +1627,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
 
             buildPhase = ''
               runHook preBuild
@@ -1625,7 +1644,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
 
             buildPhase = ''
               runHook preBuild
@@ -1661,10 +1680,11 @@ EOF
           };
           frontend-unit-tests = pkgs.buildNpmPackage {
             pname = "cydo-frontend-unit-tests";
+            CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-fQClvubRxlExYY+22HYOOz6bA8cacfLKJ5wke5+eyxY=";
+            npmDepsHash = "sha256-TOgJS+QGYDz9wYSgAwk2tIhrKHHDLnP670+l6r1kqFE=";
 
             nativeBuildInputs = [ pkgs.python314 ];
             CYDO_TEST_PYTHON = "${pkgs.python314}/bin/python3";
@@ -1725,6 +1745,7 @@ EOF
         in
         {
           default = pkgs.mkShell {
+            CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
             buildInputs = with pkgs; [
               git
               ldc

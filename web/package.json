@@ -35,6 +35,7 @@
     "@types/node": "^22.20.5",
     "es-module-lexer": "1.7.0",
     "eslint": "^10.1.0",
+    "happy-dom": "^20.14.6",
     "jsdom": "^30.0.1",
     "node-html-parser": "6.1.13",
     "preact-render-to-string": "6.6.6",

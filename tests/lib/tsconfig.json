@@ -9,6 +9,7 @@
     "../backend/**/*.ts",
     "./*.ts",
     "../../web/node_modules/vite/client.d.ts",
-    "../../web/src/htmldiff-js.d.ts"
+    "../../web/src/htmldiff-js.d.ts",
+    "../../web/src/playwright-internals.d.ts"
   ]
 }

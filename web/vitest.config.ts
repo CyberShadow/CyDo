@@ -1,7 +1,13 @@
 import { defineConfig } from "vitest/config";
 import { hangTimeout } from "./src/test-support/hangTimeout";
 
+const playwrightCore = process.env.CYDO_PLAYWRIGHT_CORE;
+if (!playwrightCore) throw new Error("CYDO_PLAYWRIGHT_CORE is required");
+
 export default defineConfig({
+  resolve: {
+    alias: { "cydo-playwright-core": playwrightCore },
+  },
   test: {
     testTimeout: hangTimeout,
     hookTimeout: hangTimeout,
