@@ -2,7 +2,7 @@
   "stems": {
     "ask-answer": {
       "harness-ui": {
-        "registrations": [
+        "moved": [
           {
             "title": "Ask/Answer: completed task result exposes success status and preserved fields",
             "tags": []
@@ -16,19 +16,7 @@
             "tags": []
           },
           {
-            "title": "Ask/Answer: follow-up to completed sub-task",
-            "tags": []
-          },
-          {
-            "title": "Ask/Answer: child asks parent, parent answers",
-            "tags": []
-          },
-          {
             "title": "Ask/Answer: parent can answer child question after another Task call",
-            "tags": []
-          },
-          {
-            "title": "Ask/Answer: batch with one completing child and one asking child",
             "tags": []
           },
           {
@@ -48,14 +36,6 @@
             "tags": []
           },
           {
-            "title": "Ask/Answer: answer reaches the parent's Ask",
-            "tags": []
-          },
-          {
-            "title": "Ask/Answer: answer delivery tolerates an eagerly dispatched Ask",
-            "tags": ["@claude-only"]
-          },
-          {
             "title": "Ask/Answer: grandchild Ask reaches grandparent's pending Task",
             "tags": []
           },
@@ -72,6 +52,28 @@
             "tags": []
           }
         ],
+        "registrations": [
+          {
+            "title": "Ask/Answer: child asks parent, parent answers",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: follow-up to completed sub-task",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: batch with one completing child and one asking child",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: answer reaches the parent's Ask",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: answer delivery tolerates an eagerly dispatched Ask",
+            "tags": ["@claude-only"]
+          }
+        ],
         "context": [
           3,
           {
@@ -84,19 +86,7 @@
         ]
       },
       "ui": {
-        "registrations": [
-          {
-            "title": "Ask/Answer: two children asking simultaneously are queued",
-            "tags": []
-          },
-          {
-            "title": "Ask/Answer: same-workspace top-level peer Ask succeeds",
-            "tags": []
-          },
-          {
-            "title": "Ask/Answer: same-workspace non-direct Ask succeeds",
-            "tags": []
-          },
+        "moved": [
           {
             "title": "Ask/Answer: wrong answerer gets Unknown question ID",
             "tags": []
@@ -119,6 +109,20 @@
           },
           {
             "title": "Ask/Answer: Answer with invalid qid returns error",
+            "tags": []
+          }
+        ],
+        "registrations": [
+          {
+            "title": "Ask/Answer: same-workspace top-level peer Ask succeeds",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: two children asking simultaneously are queued",
+            "tags": []
+          },
+          {
+            "title": "Ask/Answer: same-workspace non-direct Ask succeeds",
             "tags": []
           }
         ],

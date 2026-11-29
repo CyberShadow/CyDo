@@ -75,6 +75,341 @@
     "ruling": "S1"
   },
   {
+    "site": "ask-answer.spec.ts:332",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:333",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:337",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:342",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:347",
+    "ruling": "nav",
+    "coveredBy": "tests/harness-ui/fixtures.ts:38 and tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:348",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:356",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:358",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:363",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:367",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:368",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:374",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:375",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:706",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:708",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:734",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:751",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:757",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:785",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:786",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:828",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:829",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:854",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:855",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1100",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1102",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1120",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:1130",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1140",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:1152",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1153",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1160",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:1162",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1181",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1184",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1199",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1202",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1209",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:1331",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1336",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1346",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:1372",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:1388",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1393",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1401",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:1434",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:1446",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1452",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1462",
+    "ruling": ".active",
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+  },
+  {
+    "site": "ask-answer.spec.ts:1476",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:1499",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1500",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1525",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:1569",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1570",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1582",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1610",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1617",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1778",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1779",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1821",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/ask-answer.spec.ts:331 and :400"
+  },
+  {
+    "site": "ask-answer.spec.ts:1843",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1844",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1860",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1866",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1923",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "ask-answer.spec.ts:1930",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
     "site": "basic-flow.spec.ts:42",
     "ruling": "composer",
     "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"

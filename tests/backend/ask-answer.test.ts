@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { expect } from "../../web/src/headless/locator";
+import { follow, taskView } from "../../web/src/headless/render";
 import {
   extractResultText,
   getCydoTaskResultItems,
@@ -7,6 +9,7 @@ import {
 import { isTaskWaiting } from "../../web/src/taskStatus";
 import type { TaskState } from "../../web/src/types";
 import { harnessTest } from "../lib/harness";
+import { currentMessageList, toolResult } from "../lib/rendered-fixtures";
 
 const askAnswerTimeout = 90_000;
 
@@ -21,10 +24,14 @@ interface ResultItem {
 }
 
 function waitForReply(client: HarnessClient, tid: number, text: string) {
-  return client.waitForTurnIdle(tid, askAnswerTimeout, (task) =>
-    [...task.blocks.values()].some(
-      (block) => block.type === "text" && block.text.trim() === text,
-    ),
+  const reply = taskView(client, tid)
+    .locator('[data-testid="assistant-text"]')
+    .getByText(text, { exact: true });
+  return client.waitFor(
+    `task ${tid} finishes with ${text}`,
+    async () =>
+      !client.tasks.get(tid)?.isProcessing && (await reply.count()) > 0,
+    askAnswerTimeout,
   );
 }
 
@@ -59,6 +66,7 @@ function waitForResultItem(
   status: string,
   matches: (item: ResultItem) => boolean,
 ) {
+  // master ask-answer.spec.ts:297
   return client.waitFor(
     `task ${tid} ${tools.join("/")} result with status ${status}`,
     () => {
@@ -78,17 +86,20 @@ function waitForResultItem(
 async function waitForError(
   client: HarnessClient,
   tid: number,
-  tool: ResultTool,
+  tool: "Ask" | "Answer",
   error: RegExp,
 ) {
   await client.waitFor(
     `task ${tid} ${tool} error ${error}`,
     () =>
-      toolResults(client, tid, tool).some((result) =>
+      toolResults(client, tid, `cydo:${tool}`).some((result) =>
         error.test(extractResultText(result.content) ?? ""),
       ),
     askAnswerTimeout,
   );
+  await expect(
+    toolResult(taskView(client, tid), tool).getByText(error).last(),
+  ).toBeVisible();
 }
 
 harnessTest(
@@ -101,6 +112,12 @@ harnessTest(
       askAnswerTimeout,
     );
     await waitForReply(client, asker, "peer-root-ready");
+    const view = taskView(client, asker);
+    await expect(
+      currentMessageList(view)
+        .getByText("peer-root-ready", { exact: true })
+        .last(),
+    ).toBeVisible();
     const target = await client.createTask(
       agentType,
       'reply with "top-level-peer-ready"',
@@ -112,10 +129,16 @@ harnessTest(
     const question = () =>
       questionQid(client.tasks.get(target), asker, "peer question");
     client.sendMessage(asker, `call ask ${target} peer question`);
+    const waiting = view.locator(
+      `.sidebar-item[data-tid="${asker}"] .task-type-icon.waiting`,
+    );
+    const delivered = taskView(client, target)
+      .locator(".system-user-message")
+      .filter({ hasText: /Question from task.*qid=/ })
+      .last();
     await client.waitFor(
       "peer Ask waits or reaches the target",
-      () => isTaskWaiting(client.tasks.get(asker)) || question() !== undefined,
-      askAnswerTimeout,
+      async () => (await waiting.isVisible()) || (await delivered.isVisible()),
     );
     const qid = await client.waitFor(
       "question delivered to top-level peer",
@@ -135,11 +158,13 @@ harnessTest(
         item.qid === qid &&
         item.message === "peer-answer",
     );
-    await client.waitFor(
-      "peer asker leaves waiting",
-      () => !isTaskWaiting(client.tasks.get(asker)),
-      askAnswerTimeout,
-    );
+    await expect(
+      toolResult(view, "Ask").getByText("peer-answer", { exact: true }).last(),
+    ).toBeVisible();
+    await expect(waiting).toHaveCount(0);
+    await expect(
+      currentMessageList(view).locator('[data-testid="cydo-call-target-open"]'),
+    ).toHaveAttribute("href", new RegExp(`/task/${target}$`));
   },
 );
 
@@ -236,6 +261,17 @@ harnessTest(
         item.tid === 2 && item.message === "what approach should I use?",
     );
     assert.ok(typeof qid === "number");
+    const parentView = taskView(client, parent);
+    // master ask-answer.spec.ts:1106
+    await expect(
+      currentMessageList(parentView)
+        .getByText("what approach should I use?")
+        .last(),
+    ).toBeVisible();
+    // strengthen: S1 master ask-answer.spec.ts:1106
+    await expect(toolResult(parentView, "Task")).toContainText(
+      "what approach should I use?",
+    );
     await waitForReply(client, parent, "Done.");
     const wrongAnswerer = await client.createTask(
       agentType,
@@ -243,16 +279,41 @@ harnessTest(
       askAnswerTimeout,
     );
     await waitForReply(client, wrongAnswerer, "wrong-answerer-ready");
+    // master ask-answer.spec.ts:349
+    await expect(
+      currentMessageList(taskView(client, wrongAnswerer))
+        .getByText("wrong-answerer-ready", { exact: true })
+        .last(),
+    ).toBeVisible();
     assert.ok(wrongAnswerer > 2);
 
-    client.sendMessage(wrongAnswerer, `call answer ${qid} wrong`);
-    await waitForError(
-      client,
-      wrongAnswerer,
-      "cydo:Answer",
-      /unknown question id/i,
+    // master ask-answer.spec.ts:1126
+    // strengthen: S3 master ask-answer.spec.ts:1126
+    await follow(
+      parentView.locator(`.sidebar-item[data-tid="${parent}"]`),
+      parent,
     );
+    client.sendMessage(wrongAnswerer, `call answer ${qid} wrong`);
+    // master ask-answer.spec.ts:1129
+    // strengthen: S3 master ask-answer.spec.ts:1129
+    const wrongView = await follow(
+      parentView.locator(`.sidebar-item[data-tid="${wrongAnswerer}"]`),
+      wrongAnswerer,
+    );
+    await waitForError(client, wrongAnswerer, "Answer", /unknown question id/i);
+    // master ask-answer.spec.ts:1131
+    await expect(
+      currentMessageList(wrongView)
+        .getByText(/unknown question id/i)
+        .last(),
+    ).toBeVisible();
 
+    // master ask-answer.spec.ts:1139
+    // strengthen: S3 master ask-answer.spec.ts:1139
+    await follow(
+      wrongView.locator(`.sidebar-item[data-tid="${parent}"]`),
+      parent,
+    );
     client.sendMessage(parent, `call answer ${qid} recovered-answer`);
     await waitForResultItem(
       client,
@@ -271,6 +332,25 @@ harnessTest(
       "success",
       (item) => item.tid === 2,
     );
+    // master ask-answer.spec.ts:1142
+    // strengthen: S3 master ask-answer.spec.ts:1142
+    const view = await follow(
+      wrongView.locator(`.sidebar-item[data-tid="${parent}"]`),
+      parent,
+    );
+    // master ask-answer.spec.ts:1143
+    await expect(
+      currentMessageList(view)
+        .getByText("recovered-answer", { exact: true })
+        .last(),
+    ).toBeVisible();
+    const childView = taskView(client, 2);
+    // strengthen: S1 master ask-answer.spec.ts:1143
+    await expect(
+      toolResult(childView, "Ask").getByText("recovered-answer", {
+        exact: true,
+      }),
+    ).toBeVisible();
   },
 );
 
@@ -284,14 +364,34 @@ harnessTest(
       askAnswerTimeout,
     );
     await waitForReply(client, tid, "self-ask-root-ready");
+    const view = taskView(client, tid);
+    // master ask-answer.spec.ts:1154
+    await expect(
+      currentMessageList(view)
+        .getByText("self-ask-root-ready", { exact: true })
+        .last(),
+    ).toBeVisible();
     client.sendMessage(tid, `call ask ${tid} hello`);
     await waitForError(
       client,
       tid,
-      "cydo:Ask",
+      "Ask",
       /ask target must be a different task/i,
     );
-    assert.ok(!isTaskWaiting(client.tasks.get(tid)));
+    // master ask-answer.spec.ts:1164
+    await expect(
+      currentMessageList(view)
+        .getByText(/ask target must be a different task/i)
+        .last(),
+    ).toBeVisible();
+    // strengthen: S4 master ask-answer.spec.ts:1170
+    await expect(
+      view.locator(`.sidebar-item[data-tid="${tid}"]`),
+    ).toBeVisible();
+    // master ask-answer.spec.ts:1170
+    await expect(
+      view.locator(`.sidebar-item[data-tid="${tid}"] .task-type-icon.waiting`),
+    ).not.toBeVisible();
   },
 );
 
@@ -304,7 +404,13 @@ harnessTest(
       "call ask 999 hello",
       askAnswerTimeout,
     );
-    await waitForError(client, tid, "cydo:Ask", /not found/i);
+    await waitForError(client, tid, "Ask", /not found/i);
+    // master ask-answer.spec.ts:1187
+    await expect(
+      currentMessageList(taskView(client, tid))
+        .getByText(/not found/i)
+        .last(),
+    ).toBeVisible();
   },
 );
 
@@ -399,6 +505,17 @@ harnessTest(
       () => client.tasks.get(3)?.parentTid === parent,
       askAnswerTimeout,
     );
+    const current = taskView(client, parent);
+    // master ask-answer.spec.ts:1342
+    await current
+      .locator('.sidebar-item[data-tid="3"]')
+      .waitFor({ state: "visible" });
+    // master ask-answer.spec.ts:1345
+    // strengthen: S3 master ask-answer.spec.ts:1345
+    const view = await follow(
+      current.locator('.sidebar-item[data-tid="1"]'),
+      parent,
+    );
     await waitForResultItem(
       client,
       parent,
@@ -406,14 +523,25 @@ harnessTest(
       "question",
       (item) => item.tid === 3 && item.message === "am I doing this right?",
     );
+    // master ask-answer.spec.ts:1351
+    await expect(
+      currentMessageList(view).getByText("am I doing this right?").last(),
+    ).toBeVisible();
+    // strengthen: S1 master ask-answer.spec.ts:1351
+    await expect(toolResult(view, "Task")).toContainText(
+      "am I doing this right?",
+    );
     await waitForReply(client, parent, "Done.");
+    // master ask-answer.spec.ts:1362
+    await expect(
+      currentMessageList(view).getByText("Done.", { exact: true }).last(),
+    ).toBeVisible();
 
     client.sendMessage(parent, "call ask 2 hey are you done?");
-    await client.waitFor(
-      "parent waits after asking the active child",
-      () => isTaskWaiting(client.tasks.get(parent)),
-      askAnswerTimeout,
-    );
+    // master ask-answer.spec.ts:1377
+    await expect(
+      view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
+    ).toBeVisible();
   },
 );
 
@@ -431,12 +559,38 @@ harnessTest(
       () => client.tasks.get(4)?.parentTid === 2,
       askAnswerTimeout,
     );
+    const current = taskView(client, parent);
+    // master ask-answer.spec.ts:1456
+    await current
+      .locator('.sidebar-item[data-tid="4"]')
+      .waitFor({ state: "visible" });
+    // master ask-answer.spec.ts:1461
+    // strengthen: S3 master ask-answer.spec.ts:1461
+    const view = await follow(
+      current.locator('.sidebar-item[data-tid="1"]'),
+      parent,
+    );
     await waitForReply(client, parent, "Done.");
+    // master ask-answer.spec.ts:1467
+    await expect(
+      currentMessageList(view).getByText("Done.", { exact: true }).last(),
+    ).toBeVisible();
 
+    const beforeAsk = client.frames.length;
     client.sendMessage(parent, "call ask 2 hey are you done?");
+    // master ask-answer.spec.ts:1479
     await client.waitFor(
-      "parent waits after asking the busy child",
-      () => isTaskWaiting(client.tasks.get(parent)),
+      "parent enters waiting after asking the busy child",
+      () =>
+        client.frames
+          .slice(beforeAsk)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "task_updated" &&
+              frame.task.tid === parent &&
+              frame.task.status === "waiting",
+          ),
       askAnswerTimeout,
     );
     const question = await waitForResultItem(
@@ -448,6 +602,7 @@ harnessTest(
         item.tid === parent &&
         item.message?.startsWith("hey are you done?") === true,
     );
+    // master ask-answer.spec.ts:1487
     assert.equal(typeof question.qid, "number");
   },
 );
@@ -461,6 +616,12 @@ harnessTest(
       "call answer 999 hello",
       askAnswerTimeout,
     );
-    await waitForError(client, tid, "cydo:Answer", /unknown question/i);
+    await waitForError(client, tid, "Answer", /unknown question/i);
+    // master ask-answer.spec.ts:1845
+    await expect(
+      currentMessageList(taskView(client, tid))
+        .getByText(/unknown question/i)
+        .last(),
+    ).toBeVisible();
   },
 );
