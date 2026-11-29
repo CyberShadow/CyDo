@@ -8,45 +8,57 @@ import {
 import { makeTaskState, type Block } from "../types";
 import type { HarnessClient } from "./client";
 import { closeSnapshots } from "./snapshot";
-import {
-  all,
-  follow,
-  one,
-  renderSidebar,
-  renderTaskPane,
-  taskView,
-  welcomeView,
-} from "./render";
+import { follow, taskView, welcomeView } from "./render";
 
-function fixture() {
+const waitFor: HarnessClient["waitFor"] = async (label, find) => {
+  const result = await find();
+  if (result === false || result === undefined)
+    throw new Error(
+      `Unsatisfied view assertion: ${typeof label === "string" ? label : label()}`,
+    );
+  return result;
+};
+
+function fixture(
+  {
+    frames = [],
+    devMode,
+  }: Pick<HarnessClient, "devMode"> & Partial<Pick<HarnessClient, "frames">> = {
+    devMode: true,
+  },
+) {
   const task = makeTaskState(1);
   const client = {
     connected: true,
-    devMode: true,
+    devMode,
     draftStore: createOrdinaryDraftStore(),
     tasks: new Map([[1, task]]),
+    frames,
+    waitFor,
   };
-  return { client, task };
+  return { client: client as HarnessClient, task };
 }
 
-describe("renderTaskPane", () => {
-  it("queries the real stopped-task Archive button", () => {
+describe("taskView", () => {
+  it("queries the real stopped-task Archive button", async () => {
     const { client } = fixture();
-    expect(one(renderTaskPane(client, 1), ".btn-banner-archive")).toBeDefined();
+    expect(
+      await taskView(client, 1).locator(".btn-banner-archive").count(),
+    ).toBe(1);
   });
 
-  it("uses the ordinary draft store when rendering suggestions", () => {
+  it("uses the ordinary draft store when rendering suggestions", async () => {
     const { client, task } = fixture();
     task.suggestions = { items: ["Continue"] };
-    expect(one(renderTaskPane(client, 1), ".suggestions")).toBeDefined();
+    const view = taskView(client, 1);
+    expect(await view.locator(".suggestions").count()).toBe(1);
     client.draftStore.ensure(task.uuid, "");
     client.draftStore.write(task.uuid, "Draft");
-    const pane = renderTaskPane(client, 1);
-    expect(one(pane, ".suggestions")).toBeUndefined();
-    expect(one(pane, ".input-textarea")?.textContent).toBe("Draft");
+    expect(await view.locator(".suggestions").count()).toBe(0);
+    expect(await view.locator(".input-textarea").textContent()).toBe("Draft");
   });
 
-  it("queries Task results and nested user rows only under completed tools", () => {
+  it("queries Task results and nested user rows only under completed tools", async () => {
     const { client, task } = fixture();
     const block: Block = {
       type: "tool_use",
@@ -74,33 +86,37 @@ describe("renderTaskPane", () => {
         content: [{ type: "text", text: "Nested user" }],
       },
     ];
-    const result = ".tool-result-container .text-content";
-    const user = ".message.user-message";
-    expect(all(renderTaskPane(client, 1), result, "Done.")).toHaveLength(0);
-    expect(all(renderTaskPane(client, 1), user)).toHaveLength(0);
+    const view = taskView(client, 1);
+    const result = view.locator(".tool-result-container .text-content", {
+      hasText: "Done.",
+    });
+    const user = view.locator(".message.user-message");
+    expect(await result.count()).toBe(0);
+    expect(await user.count()).toBe(0);
     block.completed = true;
-    const completed = renderTaskPane(client, 1);
-    expect(all(completed, result, "Done.")).toHaveLength(1);
-    expect(all(completed, user, "Nested user")).toHaveLength(1);
+    expect(await result.count()).toBe(1);
+    expect(await user.filter({ hasText: "Nested user" }).count()).toBe(1);
   });
 
-  it("fails fast when server status has not arrived", () => {
-    const { client } = fixture();
-    expect(() => renderTaskPane({ ...client, devMode: undefined }, 1)).toThrow(
+  it("fails fast when server status has not arrived", async () => {
+    const { client } = fixture({ devMode: undefined });
+    await expect(taskView(client, 1).activePane.count()).rejects.toThrow(
       "server_status",
     );
   });
 });
 
-it("renders the ordinary task label in the real Sidebar", () => {
+it("renders the ordinary task label in the real Sidebar", async () => {
   const { client, task } = fixture();
   task.title = "Restored task";
-  const label = one(
-    renderSidebar(client),
-    ".sidebar-item .sidebar-label",
-    "Restored task",
-  );
-  expect(label?.closest(".sidebar-item")?.getAttribute("data-tid")).toBe("1");
+  const view = taskView(client, 1);
+  const label = view.locator(".sidebar-item .sidebar-label", {
+    hasText: "Restored task",
+  });
+  expect(await label.textContent()).toBe("Restored task");
+  expect(
+    await (await follow(label, 1)).activePane.getAttribute("data-tid"),
+  ).toBe("1");
   expect(CSS.escape("0:name")).toBe("\\30 \\:name");
 });
 
@@ -112,7 +128,7 @@ it("rejects browser operations outside the render probe surface", () => {
   expect(() => document.getElementById("task")).toThrow("getElementById");
 });
 
-it("rejects a composer while the InputBox draft recovery effect is pending", () => {
+it("rejects a composer while the InputBox draft recovery effect is pending", async () => {
   const { client, task } = fixture();
   const withPrompt = reduceTaskEvent(task, {
     type: "item/started",
@@ -135,24 +151,14 @@ it("rejects a composer while the InputBox draft recovery effect is pending", () 
   expect(recovered.inputDraft).toBe("Recovered input");
 
   client.tasks.set(1, recovered);
-  expect(() => renderTaskPane(client, 1)).toThrow(
-    "pending InputBox draft recovery effect",
-  );
+  await expect(
+    taskView(client, 1).locator(".input-textarea").count(),
+  ).rejects.toThrow("pending InputBox draft recovery effect");
 });
 
 function viewFixture() {
-  const { client, task } = fixture();
   const workspace = "Workspace";
   const projectPath = "/workspace/project";
-  Object.assign(task, { title: "Project root", workspace, projectPath });
-  client.tasks.set(2, {
-    ...makeTaskState(2),
-    title: "Child task",
-    parentTid: 1,
-    workspace,
-    projectPath,
-  });
-  client.tasks.set(3, { ...makeTaskState(3), title: "Ungrouped root" });
   const frames: HarnessClient["frames"] = [
     { type: "workspaces_list", workspaces: [] },
     {
@@ -165,16 +171,17 @@ function viewFixture() {
       ],
     },
   ];
-  const waitFor: HarnessClient["waitFor"] = async (label, find) => {
-    const result = await find();
-    if (result === false || result === undefined)
-      throw new Error(
-        `Unsatisfied view assertion: ${typeof label === "string" ? label : label()}`,
-      );
-    return result;
-  };
-  // Views read only these client fields. This fixture has no live connection.
-  return { ...client, frames, waitFor } as HarnessClient;
+  const { client, task } = fixture({ frames, devMode: true });
+  Object.assign(task, { title: "Project root", workspace, projectPath });
+  client.tasks.set(2, {
+    ...makeTaskState(2),
+    title: "Child task",
+    parentTid: 1,
+    workspace,
+    projectPath,
+  });
+  client.tasks.set(3, { ...makeTaskState(3), title: "Ungrouped root" });
+  return client;
 }
 
 afterAll(closeSnapshots);

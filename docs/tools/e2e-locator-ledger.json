@@ -540,6 +540,20 @@
     "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
   },
   {
+    "site": "project-memory.spec.ts:103",
+    "registration": "MEMORY.md absent: framing injected with placeholder body",
+    "ruling": "rescope",
+    "ledgerId": "memory-placeholder",
+    "reason": "Master selects the second visible result. Limit that selection to the active pane and check every result for markup-hidden ancestors."
+  },
+  {
+    "site": "project-memory.spec.ts:208",
+    "registration": "memory written by one task is visible to the next task",
+    "ruling": "rescope",
+    "ledgerId": "memory-next-task",
+    "reason": "Master selects the second visible result. Limit that selection to the active pane and check every result for markup-hidden ancestors."
+  },
+  {
     "site": "resume.spec.ts:235",
     "ruling": ".active",
     "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"

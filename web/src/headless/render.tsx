@@ -1,4 +1,3 @@
-import { parse } from "node-html-parser";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
@@ -133,7 +132,7 @@ function getTaskHref(...args: unknown[]) {
   return "/task/" + id;
 }
 
-function taskMarkup(client: RenderClient, tid: number, projectLayout: boolean) {
+function taskMarkup(client: RenderClient, tid: number) {
   const { connected, devMode, draftStore, tasks } = client;
   if (devMode === undefined)
     throw new Error("Cannot render before server_status sets devMode");
@@ -178,7 +177,7 @@ function taskMarkup(client: RenderClient, tid: number, projectLayout: boolean) {
       getHeicConversion={() => heicConversion}
     />
   );
-  const rendered = renderToString(
+  return renderToString(
     <OverlayProvider>
       <DevModeContext.Provider value={devMode}>
         <TaskLinkContext.Provider
@@ -191,32 +190,16 @@ function taskMarkup(client: RenderClient, tid: number, projectLayout: boolean) {
             taskTypes: [],
           }}
         >
-          {projectLayout ? (
-            <div class="app has-sidebar">
-              {sidebarMarkup(client, String(tid))}
-              <div data-tid={tid} style={{ display: "contents" }}>
-                {sessionMarkup}
-              </div>
+          <div class="app has-sidebar">
+            {sidebarMarkup(client, String(tid))}
+            <div data-tid={tid} style={{ display: "contents" }}>
+              {sessionMarkup}
             </div>
-          ) : (
-            sessionMarkup
-          )}
+          </div>
         </TaskLinkContext.Provider>
       </DevModeContext.Provider>
     </OverlayProvider>,
   );
-  // The initial SSR composer cannot represent an InputBox recovery effect.
-  if (task.inputDraft && parse(rendered).querySelector(".input-textarea"))
-    throw new Error(
-      `Cannot render composer for task ${tid}: pending InputBox draft recovery effect`,
-    );
-  return rendered;
-}
-
-export function renderTaskPane(client: RenderClient, tid: number) {
-  return parse(taskMarkup(client, tid, false), {
-    blockTextElements: { script: true, noscript: true, style: true },
-  });
 }
 
 function sidebarMarkup(client: RenderClient, activeTaskId: string | null) {
@@ -248,10 +231,6 @@ function sidebarMarkup(client: RenderClient, activeTaskId: string | null) {
       onArchive={unexpectedInteraction}
     />
   );
-}
-
-export function renderSidebar(client: RenderClient) {
-  return parse(renderToString(sidebarMarkup(client, null)));
 }
 
 function latestWorkspaces(client: Pick<HarnessClient, "frames">) {
@@ -305,31 +284,6 @@ function welcomeMarkup(client: Pick<HarnessClient, "frames" | "tasks">) {
   );
 }
 
-export function all(
-  root: ReturnType<typeof parse>,
-  selector: string,
-  hasText?: string,
-) {
-  return root
-    .querySelectorAll(selector)
-    .filter(
-      (node) => hasText === undefined || node.textContent.includes(hasText),
-    );
-}
-
-export function one(
-  root: ReturnType<typeof parse>,
-  selector: string,
-  hasText?: string,
-) {
-  const matches = all(root, selector, hasText);
-  if (matches.length > 1)
-    throw new Error(
-      `Expected one match for ${selector}, found ${matches.length}`,
-    );
-  return matches[0];
-}
-
 const navigation = new WeakMap<
   ProbeView,
   { client: HarnessClient; welcome: boolean }
@@ -338,8 +292,18 @@ const navigation = new WeakMap<
 export function taskView(client: HarnessClient, tid: number) {
   const view = new ProbeView(
     client.waitFor.bind(client),
-    () => taskMarkup(client, tid, true),
+    () => taskMarkup(client, tid),
     `div[data-tid="${tid}"]`,
+    (document) => {
+      // Initial SSR markup cannot represent InputBox's draft recovery effect.
+      if (
+        client.tasks.get(tid)?.inputDraft &&
+        document.querySelector(".input-textarea")
+      )
+        throw new Error(
+          `Cannot render composer for task ${tid}: pending InputBox draft recovery effect`,
+        );
+    },
   );
   navigation.set(view, { client, welcome: false });
   return view;

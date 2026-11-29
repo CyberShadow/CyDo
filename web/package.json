@@ -37,7 +37,6 @@
     "eslint": "^10.1.0",
     "happy-dom": "^20.14.6",
     "jsdom": "^30.0.1",
-    "node-html-parser": "6.1.13",
     "preact-render-to-string": "6.6.6",
     "prettier": "^3.8.1",
     "resolve.exports": "2.0.3",

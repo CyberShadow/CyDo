@@ -137,6 +137,9 @@ export class ProbeView {
     readonly wait: HarnessClient["waitFor"],
     readonly render: () => string,
     readonly pane?: string,
+    readonly validate?: (
+      document: ReturnType<typeof snapshot>["document"],
+    ) => void,
   ) {}
 
   locator(selector: string, options?: Filter) {
@@ -213,6 +216,7 @@ export class ProbeLocator {
 
   private resolve() {
     const { document, injected } = snapshot(this.view.render());
+    this.view.validate?.(document);
     const selector = this.inner._selector;
     const parsed = injected.parseSelector(selector);
     const fail = (reason: string): never => {

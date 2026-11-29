@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
-import { all, renderTaskPane } from "../../web/src/headless/render";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 
 export const MEMORY_DIR = "/tmp/cydo-test-workspace/.cydo/memory";
 const MEMORY_FILE = `${MEMORY_DIR}/MEMORY.md`;
@@ -20,15 +21,13 @@ export function expectSubtaskResult(
   client: HarnessClient,
   tid: number,
   text: string,
-  occurrence = 1,
 ) {
-  return client.waitFor(
-    `rendered Task result ${occurrence} in .tool-result-container .text-content: ${text}`,
-    () =>
-      all(
-        renderTaskPane(client, tid),
-        ".tool-result-container .text-content",
-        text,
-      )[occurrence - 1],
-  );
+  // master project-memory.spec.ts:27
+  return expect(
+    taskView(client, tid)
+      .locator(".tool-result-container .text-content:visible", {
+        hasText: text,
+      })
+      .first(),
+  ).toBeVisible();
 }

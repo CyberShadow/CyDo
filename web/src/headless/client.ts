@@ -1,8 +1,7 @@
-import { all, renderTaskPane } from "./render";
 import { dispatchServerFrame } from "../frameDispatch";
 import type { AgnosticEvent, ControlMessage } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
-import type { DisplayMessage, TaskState } from "../types";
+import type { TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
 import { toolIs } from "../toolIdentity";
 import { HistoryRequests } from "./historyRequests";
@@ -142,7 +141,7 @@ export class HarnessClient {
     );
   }
 
-  /** Mirror an unqualified Playwright toBeVisible locator's strictness. */
+  /** Wait for one state or protocol observation and reject duplicates. */
   waitForOne<T>(label: string, find: () => T[], timeoutMs?: number) {
     return this.waitFor(
       label,
@@ -158,39 +157,7 @@ export class HarnessClient {
     );
   }
 
-  /** Mirror assistantText: top-level text and command-output blocks in render order. */
-  assistantTexts(tid: number, after?: DisplayMessage) {
-    if (!this.tasks.has(tid)) return [];
-    const pane = renderTaskPane(this, tid);
-    const selector = '[data-testid="assistant-text"]';
-    if (!after) return all(pane, selector).map((node) => node.textContent);
-
-    const rows = all(pane, ".message-wrapper[id]");
-    const start = rows.findIndex((row) => row.id === `msg-${after.id}`);
-    if (start < 0)
-      throw new Error(`Missing rendered message ${after.id} in task ${tid}`);
-    return rows
-      .slice(start + 1)
-      .flatMap((row) => all(row, selector))
-      .map((node) => node.textContent);
-  }
-
-  waitForAssistantText(tid: number, text: string) {
-    return this.waitForOne(`task ${tid} assistant text ${text}`, () =>
-      this.assistantTexts(tid).filter((value) => value.includes(text)),
-    );
-  }
-
-  /** Mirror .message.assistant-message, a superset including nested messages. */
-  assistantMessageCount(tid: number) {
-    return (
-      this.tasks
-        .get(tid)
-        ?.messages.filter((message) => message.type === "assistant").length ?? 0
-    );
-  }
-
-  /** Mirror .system-user-message hasText, including both the label and canonical body. */
+  /** Find reduced system messages by label or canonical user text. */
   systemMessages(target: number | TaskState, text: string) {
     const task = typeof target === "number" ? this.tasks.get(target) : target;
     return (
@@ -287,24 +254,6 @@ export class HarnessClient {
         block.name !== undefined &&
         toolIs(block.name, block.driver, block.toolServer, ...tools),
     );
-  }
-
-  /** Mirror a .tool-call matching the command text for the specified task. */
-  shellCommands(tid: number, command: string) {
-    return this.toolBlocks(
-      tid,
-      "claude/Bash",
-      "copilot/bash",
-      "codex/commandExecution",
-      "codex/local_shell_call",
-      "codex/exec_command",
-      "cydo:Bash",
-    ).filter(({ input }) => {
-      if (typeof input !== "object" || input === null) return false;
-      const { command: nativeCommand, cmd } = input as Record<string, unknown>;
-      const text = nativeCommand ?? cmd;
-      return typeof text === "string" && text.includes(command);
-    });
   }
 
   async reloadHistory(tid: number, timeoutMs?: number) {

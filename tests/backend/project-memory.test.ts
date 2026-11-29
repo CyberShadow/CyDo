@@ -1,3 +1,5 @@
+import { expect, rescope } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 import { sendFromComposer } from "../lib/session-lifecycle";
 import { harnessTest } from "../lib/harness";
 import {
@@ -31,7 +33,17 @@ harnessTest(
       tid,
       `call task test_memory_check check context contains ${placeholderMarker}`,
     );
-    await expectSubtaskResult(client, tid, "context-check-passed", 2);
+    // rescope: V1 master project-memory.spec.ts:103
+    await expect(
+      rescope(
+        taskView(client, tid)
+          .activePane.locator(".tool-result-container .text-content:visible", {
+            hasText: "context-check-passed",
+          })
+          .nth(1),
+        "memory-placeholder",
+      ),
+    ).toBeVisible();
   },
 );
 
@@ -79,7 +91,18 @@ harnessTest(
         tid,
         `call task test_memory_check check context contains ${encoded}`,
       );
-      await expectSubtaskResult(client, tid, "context-check-passed", 2);
+      // rescope: V1 master project-memory.spec.ts:208
+      await expect(
+        rescope(
+          taskView(client, tid)
+            .activePane.locator(
+              ".tool-result-container .text-content:visible",
+              { hasText: "context-check-passed" },
+            )
+            .nth(1),
+          "memory-next-task",
+        ),
+      ).toBeVisible();
     } finally {
       cleanupMemory();
     }

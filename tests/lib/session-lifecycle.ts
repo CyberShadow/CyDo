@@ -1,24 +1,14 @@
 import type { HarnessClient } from "../../web/src/headless/client";
-import { one, renderTaskPane } from "../../web/src/headless/render";
-
-export function waitForPaneElement(
-  client: HarnessClient,
-  tid: number,
-  selector: string,
-  enabled = false,
-) {
-  return client.waitFor(`rendered ${selector}`, () => {
-    const node = one(renderTaskPane(client, tid), selector);
-    return node && (!enabled || !node.hasAttribute("disabled"))
-      ? node
-      : undefined;
-  });
-}
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 
 export async function stopTask(client: HarnessClient, tid: number) {
-  await waitForPaneElement(client, tid, ".btn-banner-stop", true);
+  const view = taskView(client, tid);
+  await expect(view.locator(".btn-banner-stop")).toBeEnabled();
+  // master fixtures.ts:206
   client.stopTask(tid);
-  await waitForPaneElement(client, tid, ".btn-banner-archive");
+  // master fixtures.ts:207
+  await expect(view.locator(".btn-banner-archive")).toBeVisible();
 }
 
 export async function fillComposer(
@@ -26,16 +16,15 @@ export async function fillComposer(
   tid: number,
   text: string,
 ) {
-  await waitForPaneElement(client, tid, ".input-textarea", true);
+  const view = taskView(client, tid);
+  await expect(view.activePane.locator(".input-textarea")).toBeEnabled();
   const task = client.tasks.get(tid)!;
   client.draftStore.ensure(task.uuid, task.serverDraft ?? "");
   client.draftStore.write(task.uuid, text);
-  await client.waitFor("enabled Send in the rendered input box", () => {
-    const pane = renderTaskPane(client, tid);
-    const box = one(pane, ".input-textarea")?.closest(".input-box");
-    const button = box && one(box, ".btn-send");
-    return button && !button.hasAttribute("disabled") ? button : undefined;
+  const inputBox = view.activePane.locator(".input-box", {
+    has: view.locator(".input-textarea"),
   });
+  await expect(inputBox.locator(".btn-send")).toBeEnabled();
 }
 
 export async function sendFromComposer(
