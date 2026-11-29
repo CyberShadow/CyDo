@@ -69,10 +69,11 @@ it.each(endings)(
 );
 
 it.each([
-  { name: "empty", body: "", expected: "" },
-  { name: "one blank line", body: "\n", expected: "" },
+  { name: "empty", body: "", expected: "\n" },
+  { name: "one blank line", body: "\n", expected: "\n" },
   { name: "one source line", body: "x\n", expected: "x\n" },
-  { name: "a final blank line", body: "x\n\n", expected: "x\n\n" },
+  { name: "a final blank line", body: "x\n\n", expected: "x\n" },
+  { name: "two final blank lines", body: "x\n\n\n", expected: "x\n\n" },
 ])(
   "renders a normalized Markdown fence body with $name",
   async ({ body, expected }) => {
@@ -83,11 +84,8 @@ it.each([
         root,
       );
     });
-    if (expected) {
-      await expectHighlightedText(root, expected);
-    } else {
-      expect(root.querySelector("pre")?.textContent).toBe("");
-    }
+    if (body.includes("x")) await expectHighlightedText(root, expected);
+    else expect(root.querySelector("pre code")?.textContent).toBe(expected);
   },
 );
 

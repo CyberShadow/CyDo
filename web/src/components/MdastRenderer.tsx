@@ -131,6 +131,11 @@ function decodeCharacterReferences(value: string): string {
 // A17: Incremark treats an ordered list starting at zero as starting at one.
 // A18: The definition regex can truncate titles containing nested quotes.
 // A19: Incremark can extract a definition immediately after prose where marked keeps it as text.
+// A20: Incremark can split a loose list at fenced code or a thematic break inside an item.
+// A21: Incremark can split a list at a Setext heading inside an item.
+// A22: Quoted relative destinations resolve from the session directory, as on master.
+// A23: Raw HTML blocks, including standalone <hr> and <br>, display as escaped source.
+// A24: Heredocs targeting multiple Markdown files stay in chat mode, as on master.
 function resolveDestinations(
   node: RootContent,
   definitions: ReadonlyMap<string, Definition>,
@@ -225,6 +230,11 @@ function resolveChildren(
       ? resolveChildren(child.children, definitions, quotes, insideLink)
       : [resolveDestinations(child, definitions, quotes, insideLink)],
   );
+}
+
+function codeBlockText(value: string): string {
+  // Match marked's final newline without adding one when the value already ends in it.
+  return value.endsWith("\n") ? value : value + "\n";
 }
 
 function FootnoteMarker({
@@ -1076,12 +1086,11 @@ function CodeBlock({
   code: string;
   markdown?: string;
 }): VNode {
-  // Incremark gives empty fences and single blank body lines the same value.
-  const displayCode = code === "" ? "" : code + "\n";
+  const displayCode = codeBlockText(code);
   const tokens = useHighlight(displayCode, lang);
   return (
     <div class="code-pre-wrap" data-markdown={markdown}>
-      <CopyButton text={code} />
+      <CopyButton text={displayCode} />
       <pre class={lang ? `language-${lang}` : undefined}>
         <code>{renderHighlightedSource(displayCode, tokens)}</code>
       </pre>
