@@ -141,103 +141,6 @@ rejectedSteerTest(
   },
 );
 
-// Codex-only: verifies the model displayed after replaying Codex session metadata.
-test(
-  "deferred history: no duplicate session/init on Codex resume after restart",
-  { tag: "@codex-only" },
-  async ({ page, backend }) => {
-    // Create a Codex task and get one response so the JSONL has session_meta +
-    // a completed turn.
-    await page.goto("/");
-    await page.locator('a[title="New task"]').first().click();
-    const input = page.locator(".input-textarea:visible").first();
-    await expect(input).toBeEnabled();
-    await input.fill('reply with "deferred-history-check"');
-    const sendBtn = page.locator(".btn-send:visible").first();
-    await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
-
-    await expect(assistantText(page, "deferred-history-check")).toBeVisible();
-
-    const modelBeforeRestart = await page
-      .locator(".task-bar:visible .banner-model")
-      .textContent();
-    expect(modelBeforeRestart).toBeTruthy();
-
-    // Brief pause for JSONL to finish writing before killing.
-    await page.waitForTimeout(2_000);
-
-    await backend.restart();
-
-    // Track session/init events delivered inside a history replay.
-    // task_history_start resets the counter; only events between
-    // task_history_start and task_history_end are counted.
-    let inReplay = false;
-    let sessionInitInReplay = 0;
-    const sessionMetadataInReplay: Record<string, unknown>[] = [];
-    let replayDone = false;
-    page.on("websocket", (ws) => {
-      ws.on("framereceived", (frame) => {
-        try {
-          const data = JSON.parse(frame.payload.toString()) as Record<
-            string,
-            unknown
-          >;
-          if (data.type === "task_history_start") {
-            inReplay = true;
-            sessionInitInReplay = 0;
-            sessionMetadataInReplay.length = 0;
-            replayDone = false;
-          } else if (data.type === "task_history_end") {
-            inReplay = false;
-            replayDone = true;
-          } else if (
-            inReplay &&
-            typeof data.tid === "number" &&
-            data.event !== undefined
-          ) {
-            const ev = data.event as Record<string, unknown>;
-            if (ev.type === "session/init") {
-              sessionInitInReplay++;
-            } else if (ev.type === "session/metadata") {
-              sessionMetadataInReplay.push(ev);
-            }
-          }
-        } catch {
-          // ignore parse errors
-        }
-      });
-    });
-
-    await page.goto("/");
-    await waitForSidebarTask(page, "deferred-history-check");
-    await page
-      .locator(".sidebar-item .sidebar-label", {
-        hasText: "deferred-history-check",
-      })
-      .click();
-
-    // Wait for history to load (prior turn's assistant response visible).
-    await expect(assistantText(page, "deferred-history-check")).toBeVisible();
-
-    // Wait for the history replay to complete.
-    await expect(async () => {
-      expect(replayDone).toBe(true);
-    }).toPass();
-
-    // Exactly one session/init from the JSONL session_meta line.
-    // A second synthetic one would appear if onThreadStarted emitted
-    // a synthetic init on resume (gated by resumeId.length == 0).
-    expect(sessionInitInReplay).toBe(1);
-    expect(sessionMetadataInReplay).toContainEqual(
-      expect.objectContaining({ model: modelBeforeRestart }),
-    );
-    await expect(page.locator(".task-bar:visible .banner-model")).toHaveText(
-      modelBeforeRestart!,
-    );
-  },
-);
-
 async function waitForSidebarTask(
   page: Page,
   labelText: string,
@@ -304,400 +207,6 @@ async function expectPersistedCompletion(dbPath: string, tid: number) {
     )
     .toBe("completed");
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-// Codex excluded: the original resume suite skipped Codex as a historical
-// lane restriction (1623dc71).
-test(
-  "idle task is not nudged after resume + restart",
-  { tag: "@no-codex" },
-  async ({ page, backend }, testInfo) => {
-    // Create a task and let it become idle (alive)
-    await page.goto("/");
-    await page.locator('a[title="New task"]').first().click();
-    const input = page.locator(".input-textarea:visible").first();
-    await expect(input).toBeEnabled();
-    await input.fill('Please reply with "restart-alive"');
-    const sendBtn = page.locator(".btn-send:visible").first();
-    await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
-
-    // Wait for the response — task becomes "alive" (idle)
-    await expect(assistantText(page, "restart-alive")).toBeVisible();
-
-    // Exactly one assistant message before restart
-    await expect(page.locator(".message.assistant-message")).toHaveCount(1);
-
-    // Brief pause to let the agent binary finish writing its session log
-    // (events.jsonl) before killing the backend.  The binary may write
-    // asynchronously after sending the ACP turn-complete notification, so
-    // without this the file can be incomplete when the new backend reads it.
-    await page.waitForTimeout(1_000);
-
-    // --- First restart ---
-    await backend.restart();
-    await page.goto("/");
-    await waitForSidebarTask(page, "restart-alive");
-    await page
-      .locator(".sidebar-item .sidebar-label", { hasText: "restart-alive" })
-      .click();
-
-    // Click the Resume button (this is where the bug was: handleResumeMsg
-    // set status to "active" even though the session is idle).
-    const resumeBtn = page.locator(".btn-banner-resume");
-    const isResumeVisible = await resumeBtn.isVisible().catch(() => false);
-    if (isResumeVisible) {
-      await resumeBtn.click();
-      await expect(page.locator(".btn-banner-stop")).toBeVisible();
-    }
-
-    // History preserved, still one assistant message
-    await expect(assistantText(page, "restart-alive")).toBeVisible();
-    await expect(page.locator(".message.assistant-message")).toHaveCount(1);
-
-    // --- Second restart ---
-    // Before the fix, handleResumeMsg persisted status="active", so
-    // resumeInFlightTasks would send a [SYSTEM:] nudge here.
-    await backend.restart();
-    await page.goto("/");
-    await waitForSidebarTask(page, "restart-alive");
-    await page
-      .locator(".sidebar-item .sidebar-label", { hasText: "restart-alive" })
-      .click();
-
-    // Wait for history to load
-    await expect(assistantText(page, "restart-alive")).toBeVisible();
-
-    // Wait to give any [SYSTEM:] nudge time to trigger a response.
-    // If nudged, the mock API responds with "Done." — a second assistant message.
-    await page.waitForTimeout(5_000);
-
-    // Still exactly one assistant message — the idle task was NOT nudged
-    await expect(page.locator(".message.assistant-message")).toHaveCount(1);
-  },
-);
-
-test("MCP tools work after backend restart", async ({ page, backend }) => {
-  // Create a task and let it become idle
-  await page.goto("/");
-  await page.locator('a[title="New task"]').first().click();
-  const input = page.locator(".input-textarea:visible").first();
-  await expect(input).toBeEnabled();
-  await input.fill('reply with "mcp-ready"');
-  const sendBtn = page.locator(".btn-send:visible").first();
-  await expect(sendBtn).toBeEnabled();
-  await sendBtn.click();
-
-  await expect(assistantText(page, "mcp-ready")).toBeVisible();
-
-  // Restart — task is auto-resumed with the new MCP socket
-  await backend.restart();
-  await page.goto("/");
-  await waitForSidebarTask(page, "mcp-ready");
-  await page
-    .locator(".sidebar-item .sidebar-label", { hasText: "mcp-ready" })
-    .click();
-
-  // Send a message that triggers an MCP tool call (Task tool).
-  // If the MCP socket is broken, this will fail with "Backend connection failed".
-  const input2 = page.locator(".input-textarea:visible").first();
-  await expect(input2).toBeEnabled();
-  await input2.fill('call task research reply with "sub-task-done"');
-  const sendBtn2 = page.locator(".btn-send:visible").first();
-  await expect(sendBtn2).toBeEnabled();
-  await sendBtn2.click();
-
-  // The sub-task should be created and complete. Its result ("sub-task-done")
-  // appears in the tool result display, proving the MCP socket works.
-  // Scope to the tool result section to avoid matching duplicates elsewhere.
-  await expect(
-    page
-      .locator(".tool-result-section")
-      .getByText("sub-task-done", { exact: true }),
-  ).toBeVisible();
-});
-
-// Codex only: reproduces interrupted Ask delivery in the Codex restart path
-// (47035fc3).
-test(
-  "Answer a restored child question before asking the child a follow-up",
-  { tag: "@codex-only" },
-  async ({ page, backend }) => {
-    const parentTaskUpdates: {
-      status: string;
-      isProcessing: boolean;
-    }[] = [];
-    let refusedQuestionId: string | undefined;
-    page.on("websocket", (ws) => {
-      ws.on("framereceived", (frame) => {
-        try {
-          const data = JSON.parse(frame.payload.toString()) as {
-            type?: string;
-            tid?: number;
-            event?: { type?: string; is_error?: boolean; content?: unknown };
-            task?: {
-              tid?: number;
-              status?: string;
-              isProcessing?: boolean;
-            };
-          };
-          if (
-            data.tid === 1 &&
-            data.event?.type === "item/result" &&
-            data.event.is_error
-          ) {
-            const match = JSON.stringify(data.event.content)?.match(
-              /Sub-task has a pending question \(qid=(\d+)\)\. Use Answer/,
-            );
-            if (match) refusedQuestionId = match[1];
-          }
-          if (
-            data.type === "task_updated" &&
-            data.task?.tid === 1 &&
-            typeof data.task.status === "string" &&
-            typeof data.task.isProcessing === "boolean"
-          ) {
-            parentTaskUpdates.push({
-              status: data.task.status,
-              isProcessing: data.task.isProcessing,
-            });
-          }
-        } catch {
-          // Ignore non-JSON frames and unrelated events.
-        }
-      });
-    });
-
-    await page.goto("/");
-    await page.locator('a[title="New task"]').first().click();
-    await sendMessage(
-      page,
-      "call task research call ask restart-interrupted-question",
-    );
-
-    await expect(page.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
-    await page.locator('.sidebar-item[data-tid="1"]').click();
-
-    // The child is blocked in Ask with a live qid when the backend stops.
-    await expect(
-      page
-        .locator('[style*="display: contents"] .message-list')
-        .getByText("restart-interrupted-question", { exact: true })
-        .last(),
-    ).toBeVisible();
-    const parentUrl = page.url();
-    await backend.restart();
-    await page.goto(parentUrl);
-    await expect(page.locator('.sidebar-item[data-tid="1"]')).toBeVisible();
-    await expect(page.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
-    await page.locator('.sidebar-item[data-tid="1"]').click();
-
-    // The restored question is presented to the parent and must be answered
-    // before a follow-up Ask can reach the child.
-    await sendMessage(page, "call ask 2 restart-follow-up");
-    await expect.poll(() => refusedQuestionId).toMatch(/^\d+$/);
-    await sendMessage(page, `call answer ${refusedQuestionId} restart-reply`);
-    const child = page.locator('.sidebar-item[data-tid="2"]');
-    await expect(
-      child.locator(".task-type-icon.completed, .task-type-icon.resumable"),
-    ).toBeVisible();
-    await page.locator('.sidebar-item[data-tid="1"]').click();
-
-    const updateStart = parentTaskUpdates.length;
-    await sendMessage(page, "call ask 2 restart-follow-up");
-    await expect
-      .poll(() =>
-        parentTaskUpdates
-          .slice(updateStart)
-          .some((update) => update.status === "waiting" && update.isProcessing),
-      )
-      .toBe(true);
-
-    const parentMessages = page.locator('[data-tid="1"] .message-list');
-    const followUpAnswer = parentMessages
-      .getByText("follow-up-answered", { exact: true })
-      .last();
-    await expect(followUpAnswer).toBeVisible();
-  },
-);
-
-// Claude-only: exercises Claude's nudge after a hard restart. Copilot may
-// discover the persisted one-shot title session as a second sidebar row.
-test(
-  "active task receives nudge and continues after restart",
-  { tag: "@claude-only" },
-  async ({ page, backend }, testInfo) => {
-    // Create a task and start a long-running command (will be mid-turn when we kill).
-    // Commands in this file sleep at most 20s: Claude ≥2.1.3xx refuses a
-    // foreground `sleep N` with N ≥ 25 before running it.
-    await page.goto("/");
-    await page.locator('a[title="New task"]').first().click();
-    const input = page.locator(".input-textarea:visible").first();
-    await expect(input).toBeEnabled();
-    await input.fill("run command sleep 20");
-    const sendBtn = page.locator(".btn-send:visible").first();
-    await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
-
-    // Wait until the tool call is visible (task is mid-turn / "active")
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 20" }),
-    ).toBeVisible();
-
-    // Kill and restart the backend while task is "active"
-    await backend.restart();
-
-    // Reload the page
-    await page.goto("/");
-
-    // Task should still be in the sidebar
-    await expect(page.locator(".sidebar-item")).toHaveCount(1);
-
-    // Click on the task
-    await page.locator(".sidebar-item").first().click();
-
-    // The nudge message and the agent's reply should appear
-    // After nudge, the agent retries and eventually responds with "Done."
-    await expect(assistantText(page, "Done.")).toBeVisible();
-  },
-);
-
-// Claude-only: exercises the CLI background_tasks_changed event and restart
-// nudge for an interrupted background command (520f5d2f).
-test(
-  "task waiting for a background command is nudged after restart",
-  { tag: "@claude-only" },
-  async ({ page, backend }) => {
-    // The command blocks on a FIFO nobody writes to: the task's turn ends with
-    // it still running, so the task waits for it. The restart takes the agent
-    // process, and with it the command and the turn its exit would have
-    // started — only the nudge can wake the task again.
-    const fifo = `/tmp/bgw-${Math.random().toString(36).slice(2, 10)}`;
-    try {
-      await page.goto("/");
-      await page.locator('a[title="New task"]').first().click();
-      const input = page.locator(".input-textarea:visible").first();
-      await expect(input).toBeEnabled();
-      await input.fill(
-        `run detached command mkfifo ${fifo} && read r < ${fifo}`,
-      );
-      const sendBtn = page.locator(".btn-send:visible").first();
-      await expect(sendBtn).toBeEnabled();
-      await sendBtn.click();
-
-      // One "Done." ends the turn that started the command, another answers
-      // CyDo asking whether the agent is waiting for it.
-      await expect(
-        page.locator(".sidebar-item .task-type-icon.waiting"),
-      ).toBeVisible();
-      await expect(assistantText(page, "Done.")).toHaveCount(2);
-
-      await backend.restart();
-      await page.goto("/");
-      await expect(page.locator(".sidebar-item")).toHaveCount(1);
-      await page.locator(".sidebar-item").first().click();
-
-      // The agent answers the nudge, and with nothing left to wait for the
-      // task ends up idle.
-      await expect(assistantText(page, "Done.")).toHaveCount(3);
-      await expect(
-        page.locator(".sidebar-item .task-type-icon.alive"),
-      ).toBeVisible();
-    } finally {
-      rmSync(fifo, { force: true });
-    }
-  },
-);
-
-// Claude-only: preserves master's restart coverage for this in-flight child.
-test(
-  "sub-task result delivered to parent after backend restart",
-  { tag: "@claude-only" },
-  async ({ page, backend }, testInfo) => {
-    // Create a parent task that spawns a sub-task running a slow command,
-    // so the sub-task is guaranteed to be in-flight when we kill the backend.
-    await page.goto("/");
-    await page.locator('a[title="New task"]').first().click();
-    const input = page.locator(".input-textarea:visible").first();
-    await expect(input).toBeEnabled();
-    await input.fill("call task research run command sleep 10");
-    const sendBtn = page.locator(".btn-send:visible").first();
-    await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
-
-    // Wait for the sub-task's shell tool call to appear — this confirms the sub-task
-    // is actively running "sleep 10" and is in-flight at kill time.
-    // Use :visible to avoid strict-mode errors from hidden tool-calls in other tasks.
-    await expect(
-      page.locator(".tool-call:visible", { hasText: "sleep 10" }),
-    ).toBeVisible();
-
-    // Kill and restart the backend while the sub-task is still running
-    await backend.restart();
-
-    // Reload the page
-    await page.goto("/");
-
-    // Navigate to the parent task. The parent has the lower task ID so it appears
-    // last when tasks are sorted by descending tid (WelcomePage) or in the Sidebar.
-    const taskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
-    await expect(taskItems).toHaveCount(1);
-    await taskItems.last().click();
-
-    // The parent should eventually process the sub-task result and respond with "Done."
-    await expect(assistantText(page, "Done.")).toBeVisible();
-  },
-);
-
-// Codex 0.171 thread/items/list returns only the user message from the
-// interrupted turn after restart, dropping the in-flight Task tool call.
-// Copilot replay emits the Task start without a turn boundary, merging
-// the resumed reply into the pre-restart assistant message (4a6a10bd).
-test(
-  "waiting parent receives batch results after restart",
-  { tag: "@claude-only" },
-  async ({ page, backend }, testInfo) => {
-    // Create a parent that spawns 2 sub-tasks, both running slow commands.
-    await page.goto("/");
-    await page.locator('a[title="New task"]').first().click();
-    const input = page.locator(".input-textarea:visible").first();
-    await expect(input).toBeEnabled();
-    await input.fill("call 2 tasks research run command sleep 20");
-    const sendBtn = page.locator(".btn-send:visible").first();
-    await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
-
-    // Wait for parent + 2 children to appear in the sidebar.
-    const allTaskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
-    await expect(allTaskItems).toHaveCount(3);
-
-    // Navigate to each child and verify both are running.
-    await openRunningChildTask(page, "Test task 1", "sleep 20");
-    await openRunningChildTask(page, "Test task 2", "sleep 20");
-
-    // Restart while both sub-tasks are still running.
-    await backend.restart();
-    await page.goto("/");
-
-    // Navigate to the parent task (lowest tid → last in desc-sorted sidebar).
-    const taskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
-    await expect(taskItems).toHaveCount(1);
-    await taskItems.last().click();
-
-    // Wait for the parent to respond to the batch delivery.
-    await expect(assistantText(page, "Done.")).toBeVisible();
-
-    // Allow time for any spurious additional messages.
-    await page.waitForTimeout(3_000);
-
-    // With the fix: 2 assistant messages (pre-restart task call + batch "Done.").
-    // Without the fix: 4+ messages (task call + nudge "Done." + 2 per-child "Done.").
-    await expect(page.locator(".message.assistant-message")).toHaveCount(2);
-  },
-);
 
 // Claude-only: preserves master's batch restart coverage. Copilot can leave
 // the persisted title-prompt session discoverable as a second task.
@@ -867,106 +376,146 @@ test(
   },
 );
 
-test("waiting parent with completed children gets results after restart", async ({
-  page,
-  backend,
-}) => {
-  // The parent is "waiting" and all children are "completed", with a batch
-  // still awaiting delivery.
-  //
-  // Strategy: create a simple task (which gets an agent_session_id), then
-  // manipulate the DB to simulate the race condition: set parent to "waiting",
-  // create a fake completed child, and insert a task_deps row.
-
-  // Create a task and let it complete a turn so it has an agent_session_id.
+test("MCP tools work after backend restart", async ({ page, backend }) => {
+  // Create a task and let it become idle
   await page.goto("/");
   await page.locator('a[title="New task"]').first().click();
   const input = page.locator(".input-textarea:visible").first();
   await expect(input).toBeEnabled();
-  await input.fill('reply with "parent-ready"');
+  await input.fill('reply with "mcp-ready"');
   const sendBtn = page.locator(".btn-send:visible").first();
   await expect(sendBtn).toBeEnabled();
   await sendBtn.click();
 
-  // Wait for the response — task is now "alive" with a valid session.
-  await expect(assistantText(page, "parent-ready")).toBeVisible();
+  await expect(assistantText(page, "mcp-ready")).toBeVisible();
 
-  // Stop the backend before manipulating the DB to avoid "database is locked".
-  await backend.stop();
-
-  // Manipulate the DB to simulate the race condition:
-  // 1. Set parent (tid=1) status to "waiting"
-  // 2. Create a fake completed child task (tid=2)
-  // 3. Insert task_deps row linking parent to child
-  const dbPath = `${backend.workDir}/data/cydo/cydo.db`;
-  execSync(
-    `sqlite3 "${dbPath}" "` +
-      `UPDATE tasks SET status='waiting' WHERE tid=1; ` +
-      `INSERT INTO tasks (workspace, project_path, agent_type, status, description, task_type, parent_tid, relation_type) ` +
-      `VALUES ('local', '/tmp/cydo-test-workspace', 'claude', 'completed', 'fake child', 'research', 1, 'subtask'); ` +
-      `INSERT OR IGNORE INTO task_deps (parent_tid, child_tid, batch_id, ordinal) VALUES (1, 2, 2, 0);"`,
-  );
-
-  // Start fresh so mailbox delivery can send the reconstructed batch.
-  await backend.start();
-
-  // Reload and navigate to the parent task.
+  // Restart — task is auto-resumed with the new MCP socket
+  await backend.restart();
   await page.goto("/");
-  await waitForSidebarTask(page, "parent-ready");
+  await waitForSidebarTask(page, "mcp-ready");
   await page
-    .locator(".sidebar-item .sidebar-label", { hasText: "parent-ready" })
+    .locator(".sidebar-item .sidebar-label", { hasText: "mcp-ready" })
     .click();
 
-  // The parent processes the recovered system messages and responds.
-  await expect(assistantText(page, "Done.")).toBeVisible();
+  // Send a message that triggers an MCP tool call (Task tool).
+  // If the MCP socket is broken, this will fail with "Backend connection failed".
+  const input2 = page.locator(".input-textarea:visible").first();
+  await expect(input2).toBeEnabled();
+  await input2.fill('call task research reply with "sub-task-done"');
+  const sendBtn2 = page.locator(".btn-send:visible").first();
+  await expect(sendBtn2).toBeEnabled();
+  await sendBtn2.click();
+
+  // The sub-task should be created and complete. Its result ("sub-task-done")
+  // appears in the tool result display, proving the MCP socket works.
+  // Scope to the tool result section to avoid matching duplicates elsewhere.
+  await expect(
+    page
+      .locator(".tool-result-section")
+      .getByText("sub-task-done", { exact: true }),
+  ).toBeVisible();
 });
 
-// Claude-only mock fixture: Anthropic alone finds the original prompt canary
-// on the resume turn and spawns the follow-up child (0f80c1c6).
+// Codex only: reproduces interrupted Ask delivery in the Codex restart path
+// (47035fc3).
 test(
-  "resumed waiting parent can create a sub-task after batch delivery",
-  { tag: "@claude-only" },
-  async ({ page, backend }, testInfo) => {
-    // A parent spawns 2 slow sub-tasks (in-flight at kill time) and carries a
-    // canary the mock keys off: when the resumed parent processes the batch
-    // results, the mock drives it to create another sub-task. With the fix the
-    // parent is `active` while processing the injected batch message, so the
-    // spawn succeeds; without it the parent is left `alive` and the guarded
-    // pending|active -> waiting transition fails with "origin mismatch", so the
-    // follow-up sub-task is never created.
+  "Answer a restored child question before asking the child a follow-up",
+  { tag: "@codex-only" },
+  async ({ page, backend }) => {
+    const parentTaskUpdates: {
+      status: string;
+      isProcessing: boolean;
+    }[] = [];
+    let refusedQuestionId: string | undefined;
+    page.on("websocket", (ws) => {
+      ws.on("framereceived", (frame) => {
+        try {
+          const data = JSON.parse(frame.payload.toString()) as {
+            type?: string;
+            tid?: number;
+            event?: { type?: string; is_error?: boolean; content?: unknown };
+            task?: {
+              tid?: number;
+              status?: string;
+              isProcessing?: boolean;
+            };
+          };
+          if (
+            data.tid === 1 &&
+            data.event?.type === "item/result" &&
+            data.event.is_error
+          ) {
+            const match = JSON.stringify(data.event.content)?.match(
+              /Sub-task has a pending question \(qid=(\d+)\)\. Use Answer/,
+            );
+            if (match) refusedQuestionId = match[1];
+          }
+          if (
+            data.type === "task_updated" &&
+            data.task?.tid === 1 &&
+            typeof data.task.status === "string" &&
+            typeof data.task.isProcessing === "boolean"
+          ) {
+            parentTaskUpdates.push({
+              status: data.task.status,
+              isProcessing: data.task.isProcessing,
+            });
+          }
+        } catch {
+          // Ignore non-JSON frames and unrelated events.
+        }
+      });
+    });
+
     await page.goto("/");
     await page.locator('a[title="New task"]').first().click();
-    const input = page.locator(".input-textarea:visible").first();
-    await expect(input).toBeEnabled();
-    await input.fill(
-      "RESPAWN-AFTER-RESUME call 2 tasks research run command sleep 20",
+    await sendMessage(
+      page,
+      "call task research call ask restart-interrupted-question",
     );
-    const sendBtn = page.locator(".btn-send:visible").first();
-    await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
 
-    // Parent + 2 children in the sidebar, both running the slow command.
-    const allTaskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
-    await expect(allTaskItems).toHaveCount(3);
-    await openRunningChildTask(page, "Test task 1", "sleep 20");
-    await openRunningChildTask(page, "Test task 2", "sleep 20");
+    await expect(page.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
+    await page.locator('.sidebar-item[data-tid="1"]').click();
 
-    // Restart while both sub-tasks are in-flight → the waiting parent receives
-    // batch results on resume and (with the fix) spawns the follow-up sub-task.
-    await backend.restart();
-    await page.goto("/");
-
-    // Navigate to the parent (lowest tid → last in desc-sorted sidebar).
-    const parent = page.locator(".sidebar-item:not(.sidebar-new-task)").last();
-    await expect(parent).toBeVisible();
-    await parent.click();
-
-    // The follow-up sub-task's result reaching the parent proves the resumed
-    // parent successfully created a new sub-task after batch delivery.
+    // The child is blocked in Ask with a live qid when the backend stops.
     await expect(
       page
         .locator('[style*="display: contents"] .message-list')
-        .getByText("respawn-child-done", { exact: true }),
+        .getByText("restart-interrupted-question", { exact: true })
+        .last(),
     ).toBeVisible();
+    const parentUrl = page.url();
+    await backend.restart();
+    await page.goto(parentUrl);
+    await expect(page.locator('.sidebar-item[data-tid="1"]')).toBeVisible();
+    await expect(page.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
+    await page.locator('.sidebar-item[data-tid="1"]').click();
+
+    // The restored question is presented to the parent and must be answered
+    // before a follow-up Ask can reach the child.
+    await sendMessage(page, "call ask 2 restart-follow-up");
+    await expect.poll(() => refusedQuestionId).toMatch(/^\d+$/);
+    await sendMessage(page, `call answer ${refusedQuestionId} restart-reply`);
+    const child = page.locator('.sidebar-item[data-tid="2"]');
+    await expect(
+      child.locator(".task-type-icon.completed, .task-type-icon.resumable"),
+    ).toBeVisible();
+    await page.locator('.sidebar-item[data-tid="1"]').click();
+
+    const updateStart = parentTaskUpdates.length;
+    await sendMessage(page, "call ask 2 restart-follow-up");
+    await expect
+      .poll(() =>
+        parentTaskUpdates
+          .slice(updateStart)
+          .some((update) => update.status === "waiting" && update.isProcessing),
+      )
+      .toBe(true);
+
+    const parentMessages = page.locator('[data-tid="1"] .message-list');
+    const followUpAnswer = parentMessages
+      .getByText("follow-up-answered", { exact: true })
+      .last();
+    await expect(followUpAnswer).toBeVisible();
   },
 );

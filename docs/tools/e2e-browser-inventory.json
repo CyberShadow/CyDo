@@ -187,11 +187,7 @@
     },
     "resume": {
       "harness-ui": {
-        "registrations": [
-          {
-            "title": "restores the composer and waits for a manual resend after reload",
-            "tags": ["@codex-only"]
-          },
+        "moved": [
           {
             "title": "deferred history: no duplicate session/init on Codex resume after restart",
             "tags": ["@codex-only"]
@@ -199,14 +195,6 @@
           {
             "title": "idle task is not nudged after resume + restart",
             "tags": ["@no-codex"]
-          },
-          {
-            "title": "MCP tools work after backend restart",
-            "tags": []
-          },
-          {
-            "title": "Answer a restored child question before asking the child a follow-up",
-            "tags": ["@codex-only"]
           },
           {
             "title": "active task receives nudge and continues after restart",
@@ -225,19 +213,43 @@
             "tags": ["@claude-only"]
           },
           {
-            "title": "waiting parent retains pre-restart completed child in batch results",
-            "tags": ["@claude-only"]
-          },
-          {
-            "title": "restart restores a partial batch and outstanding questions",
-            "tags": ["@claude-only"]
-          },
-          {
             "title": "waiting parent with completed children gets results after restart",
             "tags": []
           },
           {
             "title": "resumed waiting parent can create a sub-task after batch delivery",
+            "tags": ["@claude-only"]
+          }
+        ],
+        "mirrored": [
+          {
+            "title": "MCP tools work after backend restart",
+            "tags": []
+          },
+          {
+            "title": "Answer a restored child question before asking the child a follow-up",
+            "tags": ["@codex-only"]
+          }
+        ],
+        "registrations": [
+          {
+            "title": "MCP tools work after backend restart",
+            "tags": []
+          },
+          {
+            "title": "Answer a restored child question before asking the child a follow-up",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "restores the composer and waits for a manual resend after reload",
+            "tags": ["@codex-only"]
+          },
+          {
+            "title": "waiting parent retains pre-restart completed child in batch results",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "restart restores a partial batch and outstanding questions",
             "tags": ["@claude-only"]
           }
         ],

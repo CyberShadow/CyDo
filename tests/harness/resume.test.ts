@@ -1,16 +1,17 @@
+import { toolResult } from "../../web/src/headless/renderedTools";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import type { HarnessClient } from "../../web/src/headless/client";
-import { TaskModel } from "../../web/src/headless/taskModel";
-import { buildTree, flattenTree } from "../../web/src/sidebarLayout";
-import type { TaskListEntry } from "../../web/src/protocol";
 import {
-  canKillTask,
-  canResumeTask,
-  computeStatusClass,
-} from "../../web/src/taskStatus";
+  expect,
+  rescope,
+  type ProbeView,
+} from "../../web/src/headless/locator";
+import type { HarnessClient } from "../../web/src/headless/client";
+import { follow, taskView, welcomeView } from "../../web/src/headless/render";
+import type { TaskListEntry } from "../../web/src/protocol";
+import { computeStatusClass } from "../../web/src/taskStatus";
 import {
   extractResultText,
   getCydoTaskResultItems,
@@ -23,6 +24,14 @@ import { historyPathForTask, readHistoryFile } from "../lib/history";
 import type { TestBackend } from "../lib/backend";
 import { queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
+import {
+  assistantText,
+  currentMessageList,
+  expectVisibleToolCall,
+  sidebarTaskByLabel,
+  waitForSidebarTask,
+} from "../lib/rendered-fixtures";
+import { fillComposer } from "../lib/session-lifecycle";
 
 async function reconnectAndRestore(client: HarnessClient, ...tids: number[]) {
   const cursor = client.frames.length;
@@ -114,22 +123,20 @@ async function restartAndCountReplies(
   await backend.stop();
   const priorReplies = persistedReplyCount(tid, agentType);
   await backend.start();
-  const restored = await reconnectAndRestore(client, tid);
-  return { priorReplies, restored };
+  await reconnectAndRestore(client, tid);
+  return { priorReplies };
 }
 
-function assertRestoredTitle(
-  restored: ReadonlyMap<number, TaskListEntry>,
+async function openRestoredTask(
+  client: HarnessClient,
   tid: number,
   label: string,
 ) {
-  const matches = [...restored.values()].filter((task) =>
-    task.title?.includes(label),
-  );
-  assert.deepEqual(
-    matches.map((task) => task.tid),
-    [tid],
-    `restored title ${label}`,
+  const welcome = welcomeView(client);
+  await waitForSidebarTask(welcome, label);
+  return follow(
+    welcome.locator(".sidebar-item .sidebar-label", { hasText: label }),
+    tid,
   );
 }
 
@@ -191,8 +198,7 @@ function waitForPersistedCompletion(
       queryLiveBackendDb<{ status: string }>(
         `${backend.workDir}/data/cydo/cydo.db`,
         `SELECT status FROM tasks WHERE tid = ${tid}`,
-      )[0]?.status ===
-      "completed",
+      )[0]?.status === "completed",
   );
 }
 
@@ -208,11 +214,12 @@ async function waitForChildWithTitle(
   parent: number,
   title: string,
 ) {
-  const [tid, task] = await client.waitForOne(title, () =>
-    [...client.tasks].filter(([, task]) => task.title?.includes(title)),
-  );
-  assert.equal(task.parentTid, parent);
-  return tid;
+  const row = sidebarTaskByLabel(taskView(client, parent), title);
+  // master resume.spec.ts:233
+  await expect(row).toBeVisible();
+  const tid = Number(await row.getAttribute("data-tid"));
+  assert.ok(client.childTids(parent, "subtask").includes(tid));
+  return { row, tid };
 }
 
 async function waitForRunningChild(
@@ -220,17 +227,15 @@ async function waitForRunningChild(
   parent: number,
   title: string,
 ) {
-  const child = await waitForChildWithTitle(client, parent, title);
-  await waitForTask(
-    client,
-    child,
-    `${title} is processing`,
-    (task) => computeStatusClass(task) === "processing",
-  );
-  await client.waitForOne("sleep 20 shell call", () =>
-    client.shellCommands(child, "sleep 20"),
-  );
-  return child;
+  const { row, tid } = await waitForChildWithTitle(client, parent, title);
+  // master resume.spec.ts:234
+  // strengthen: S3 master resume.spec.ts:234
+  const child = await follow(row, tid);
+  // master resume.spec.ts:256
+  await expect(row.locator(".task-type-icon.processing")).toBeVisible();
+  // master resume.spec.ts:259
+  await expectVisibleToolCall(child, "sleep 20");
+  return tid;
 }
 
 function waitForSettlement(client: HarnessClient, tid: number) {
@@ -239,57 +244,25 @@ function waitForSettlement(client: HarnessClient, tid: number) {
   );
 }
 
-// Each cell configures one workspace with one test repository. WelcomePage
-// renders its roots (and any unexpected ungrouped roots) on page.goto("/").
-function assertHomeTasks(
-  restored: ReadonlyMap<number, TaskListEntry>,
-  ...expected: number[]
-) {
-  const roots = [...restored.values()]
-    .filter((task) => !task.parent_tid)
-    .map((task) => task.tid);
-  assert.deepEqual(
-    roots.sort((a, b) => a - b),
-    expected.sort((a, b) => a - b),
-  );
-}
-
-// The same single-project fixture makes the full task map the active project's
-// Sidebar input. Pass it through the shared row projection before counting.
-function sidebarRowIds(
-  states: ReadonlyMap<number, TaskState>,
-  selected: number,
-) {
-  const tasks = [...states]
-    .sort(([a], [b]) => a - b)
-    .map(([tid, task]) => ({ ...task, tid }));
-  return flattenTree(buildTree(tasks), String(selected), [], false).flatMap(
-    (row) => (row.kind === "ordinary" ? [row.id] : []),
-  );
-}
-
-function assertSidebarTasks(
+function repliesAfter(
   client: HarnessClient,
-  selected: number,
-  ...expected: number[]
+  view: ProbeView,
+  tid: number,
+  label: string,
 ) {
-  assert.deepEqual(
-    sidebarRowIds(client.tasks, selected).sort(),
-    expected.map(String).sort(),
-  );
-}
-
-function repliesAfter(client: HarnessClient, tid: number, label: string) {
   const recovery = client.systemMessages(tid, label)[0];
-  return recovery
-    ? client
-        .assistantTexts(tid, recovery)
-        .filter((text) => text.includes("Done."))
-    : [];
+  if (!recovery) return Promise.resolve(0);
+  return view
+    .locator(
+      `#${CSS.escape(`msg-${recovery.id}`)} ~ .message-wrapper [data-testid="assistant-text"]`,
+      { hasText: "Done." },
+    )
+    .count();
 }
 
 function waitForReplyAfter(
   client: HarnessClient,
+  view: ProbeView,
   tid: number,
   label: string,
   priorReplies: number,
@@ -299,20 +272,19 @@ function waitForReplyAfter(
     priorReplies <= maxPriorReplies,
     `persisted pre-recovery reply count ${priorReplies} exceeds scenario limit ${maxPriorReplies}`,
   );
-  // Replay can include a legitimate pre-restart Done. Check that prefix
-  // against the stopped agent's native history and require one recovery reply.
-  return client.waitForOne(`task ${tid} replies after ${label}`, () => {
-    if (client.systemMessages(tid, label).length === 0) return [];
-    const after = repliesAfter(client, tid, label);
-    const all = client
-      .assistantTexts(tid)
-      .filter((text) => text.includes("Done."));
+  const replies = view.locator('[data-testid="assistant-text"]', {
+    hasText: "Done.",
+  });
+  return client.waitFor(`task ${tid} replies after ${label}`, async () => {
+    if (client.systemMessages(tid, label).length === 0) return false;
+    const after = await repliesAfter(client, view, tid, label);
     assert.equal(
-      all.length - after.length,
+      (await replies.count()) - after,
       priorReplies,
       "pre-recovery reply count matches persisted history",
     );
-    return after;
+    assert.ok(after <= 1, "expected at most one recovery reply");
+    return after === 1;
   });
 }
 
@@ -350,34 +322,48 @@ harnessTest(
       agentType,
       'Please reply with "restart-alive"',
     );
-    await client.waitForAssistantText(tid, "restart-alive");
-    assert.equal(client.assistantMessageCount(tid), 1);
+    let view = taskView(client, tid);
+    // master resume.spec.ts:297
+    await expect(assistantText(view, "restart-alive")).toBeVisible();
+    // master resume.spec.ts:300
+    await expect(view.locator(".message.assistant-message")).toHaveCount(1);
 
     // The native writer can finish after the turn-complete notification.
     await delay(1_000);
     const beforeRestart = backend.pid;
-    const restored = await restart(client, backend, tid);
+    await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-    assertRestoredTitle(restored, tid, "restart-alive");
-    const task = client.tasks.get(tid)!;
-    if (canResumeTask(task)) client.resumeTask(tid);
-    await waitForTask(
-      client,
-      tid,
-      "task can be killed after resume",
-      canKillTask,
-    );
-    await client.waitForAssistantText(tid, "restart-alive");
-    assert.equal(client.assistantMessageCount(tid), 1);
+    // master resume.spec.ts:311
+    // master resume.spec.ts:312
+    // strengthen: S3 master resume.spec.ts:312
+    view = await openRestoredTask(client, tid, "restart-alive");
+    const resumeBtn = view.locator(".btn-banner-resume");
+    // master resume.spec.ts:319
+    if (await resumeBtn.isVisible()) {
+      await expect(resumeBtn).toBeEnabled();
+      // master resume.spec.ts:323
+      client.resumeTask(tid);
+      // master resume.spec.ts:324
+      await expect(view.locator(".btn-banner-stop")).toBeVisible();
+    }
+    // master resume.spec.ts:328
+    await expect(assistantText(view, "restart-alive")).toBeVisible();
+    // master resume.spec.ts:329
+    await expect(view.locator(".message.assistant-message")).toHaveCount(1);
 
     const beforeResumeRestart = backend.pid;
-    const restoredAgain = await restart(client, backend, tid);
+    await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeResumeRestart, "backend must restart");
-    assertRestoredTitle(restoredAgain, tid, "restart-alive");
-    await client.waitForAssistantText(tid, "restart-alive");
+    // master resume.spec.ts:336
+    // master resume.spec.ts:337
+    // strengthen: S3 master resume.spec.ts:337
+    view = await openRestoredTask(client, tid, "restart-alive");
+    // master resume.spec.ts:342
+    await expect(assistantText(view, "restart-alive")).toBeVisible();
     await delay(5_000);
     assert.equal(client.systemMessages(tid, "Restart nudge").length, 0);
-    assert.equal(client.assistantMessageCount(tid), 1);
+    // master resume.spec.ts:349
+    await expect(view.locator(".message.assistant-message")).toHaveCount(1);
   },
 );
 
@@ -386,13 +372,38 @@ harnessTest(
   {},
   async ({ client, agentType, backend }) => {
     const tid = await client.createTask(agentType, 'reply with "mcp-ready"');
-    await client.waitForAssistantText(tid, "mcp-ready");
+    // master resume.spec.ts:366
+    await expect(
+      assistantText(taskView(client, tid), "mcp-ready"),
+    ).toBeVisible();
     const beforeRestart = backend.pid;
-    const restored = await restart(client, backend, tid);
+    await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-    assertRestoredTitle(restored, tid, "mcp-ready");
-    client.sendMessage(tid, 'call task research reply with "sub-task-done"');
+    const welcome = welcomeView(client);
+    // master resume.spec.ts:371
+    await waitForSidebarTask(welcome, "mcp-ready");
+    // master resume.spec.ts:372
+    // strengthen: S3 master resume.spec.ts:372
+    const view = await follow(
+      welcome.locator(".sidebar-item .sidebar-label", { hasText: "mcp-ready" }),
+      tid,
+    );
+    // master resume.spec.ts:379
+    await expect(view.locator(".input-textarea:visible").first()).toBeEnabled();
+    const prompt = 'call task research reply with "sub-task-done"';
+    await fillComposer(client, tid, prompt);
+    // master resume.spec.ts:382
+    await expect(view.locator(".btn-send:visible").first()).toBeEnabled();
+    client.draftStore.write(client.tasks.get(tid)!.uuid, "");
+    client.saveDraft(tid, "");
+    client.sendMessage(tid, prompt);
     await waitForTaskResult(client, tid, "sub-task-done");
+    // master resume.spec.ts:388
+    await expect(
+      view
+        .locator(".tool-result-section")
+        .getByText("sub-task-done", { exact: true }),
+    ).toBeVisible();
   },
 );
 
@@ -410,6 +421,12 @@ harnessTest(
       "call task research call ask restart-interrupted-question",
     );
     const child = await waitForChild(client, parent);
+    let view = taskView(client, parent);
+    // master resume.spec.ts:451
+    await expect(view.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
+    // master resume.spec.ts:452
+    // strengthen: S3 master resume.spec.ts:452
+    view = await follow(view.locator('.sidebar-item[data-tid="1"]'), parent);
     await client.waitFor("parent receives the original question", () =>
       client
         .toolBlocks(parent, "cydo:Task")
@@ -419,20 +436,26 @@ harnessTest(
           ),
         ),
     );
+    // master resume.spec.ts:455
+    await expect(
+      currentMessageList(view)
+        .getByText("restart-interrupted-question", { exact: true })
+        .last(),
+    ).toBeVisible();
     const beforeRestart = backend.pid;
-    const restored = await restart(client, backend, parent, child);
+    await restart(client, backend, parent, child);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-    const restoredModel = new TaskModel();
-    restoredModel.applyControl({
-      type: "tasks_list",
-      tasks: [...restored.values()],
-      complete: true,
-    });
-    const rows = sidebarRowIds(restoredModel.tasks, parent);
-    assert.ok(rows.includes(String(parent)) && rows.includes(String(child)));
+    // master resume.spec.ts:464
+    await expect(view.locator('.sidebar-item[data-tid="1"]')).toBeVisible();
+    // master resume.spec.ts:465
+    await expect(view.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
+    // master resume.spec.ts:466
+    // strengthen: S3 master resume.spec.ts:466
+    view = await follow(view.locator('.sidebar-item[data-tid="1"]'), parent);
 
     const start = client.frames.length;
     client.sendMessage(parent, `call ask ${child} restart-follow-up`);
+    // master resume.spec.ts:471
     const qid = await client.waitFor("Ask refuses pending question", () => {
       for (const frame of client.frames.slice(start)) {
         if (!("event" in frame) || frame.tid !== parent) continue;
@@ -448,11 +471,20 @@ harnessTest(
     });
     await client.waitForTurnIdle(parent, 540_000);
     client.sendMessage(parent, `call answer ${qid} restart-reply`);
-    await waitForSettlement(client, child);
+    // master resume.spec.ts:474
+    await expect(
+      view
+        .locator('.sidebar-item[data-tid="2"]')
+        .locator(".task-type-icon.completed, .task-type-icon.resumable"),
+    ).toBeVisible();
+    // master resume.spec.ts:477
+    // strengthen: S3 master resume.spec.ts:477
+    view = await follow(view.locator('.sidebar-item[data-tid="1"]'), parent);
     await client.waitForTurnIdle(parent, 540_000);
 
     const updateStart = client.frames.length;
     client.sendMessage(parent, `call ask ${child} restart-follow-up`);
+    // master resume.spec.ts:481
     await client.waitFor("parent processes follow-up Ask while waiting", () =>
       client.frames
         .slice(updateStart)
@@ -474,6 +506,18 @@ harnessTest(
           ),
         ),
     );
+    const followUpAnswer = view
+      .locator('[data-tid="1"] .message-list')
+      .getByText("follow-up-answered", { exact: true })
+      .last();
+    // master resume.spec.ts:494
+    await expect(followUpAnswer).toBeVisible();
+    // strengthen: S1 master resume.spec.ts:494
+    await expect(
+      toolResult(view, "Ask")
+        .getByText("follow-up-answered", { exact: true })
+        .last(),
+    ).toBeVisible();
   },
 );
 
@@ -482,9 +526,10 @@ harnessTest(
   {},
   async ({ client, agentType, backend }) => {
     const tid = await client.createTask(agentType, "run command sleep 20");
-    await client.waitForOne("sleep 20 shell call", () =>
-      client.shellCommands(tid, "sleep 20"),
-    );
+    // master resume.spec.ts:515
+    await expect(
+      taskView(client, tid).locator(".tool-call", { hasText: "sleep 20" }),
+    ).toBeVisible();
     assert.equal(
       queryLiveBackendDb<{ status: string }>(
         `${backend.workDir}/data/cydo/cydo.db`,
@@ -494,16 +539,30 @@ harnessTest(
     );
     assert.equal(client.tasks.get(tid)?.isProcessing, true);
     const beforeRestart = backend.pid;
-    const { restored, priorReplies } = await restartAndCountReplies(
+    const { priorReplies } = await restartAndCountReplies(
       client,
       backend,
       tid,
       agentType,
     );
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-    assertHomeTasks(restored, tid);
+    const welcome = welcomeView(client);
+    // master resume.spec.ts:526
+    await expect(welcome.locator(".sidebar-item")).toHaveCount(1);
+    // master resume.spec.ts:529
+    // strengthen: S3 master resume.spec.ts:529
+    const view = await follow(welcome.locator(".sidebar-item").first(), tid);
     // The restart interrupts the active sleep before it can produce a reply.
-    await waitForReplyAfter(client, tid, "Restart nudge", priorReplies, 0);
+    await waitForReplyAfter(
+      client,
+      view,
+      tid,
+      "Restart nudge",
+      priorReplies,
+      0,
+    );
+    // master resume.spec.ts:533
+    await expect(assistantText(view, "Done.")).toBeVisible();
   },
 );
 
@@ -522,38 +581,47 @@ harnessTest(
         agentType,
         `run detached command mkfifo ${fifo} && read r < ${fifo}`,
       );
-      await waitForTask(
-        client,
-        tid,
-        "task waits for the background command",
-        (task) => computeStatusClass(task) === "waiting",
-      );
-      await client.waitFor(
-        "2 Done. texts",
-        () =>
-          client.assistantTexts(tid).filter((text) => text.includes("Done."))
-            .length === 2,
-      );
+      let view = taskView(client, tid);
+      // master resume.spec.ts:557
+      await expect(
+        view.locator(".sidebar-item .task-type-icon.waiting"),
+      ).toBeVisible();
+      // rescope: V1 master resume.spec.ts:560
+      await expect(
+        rescope(
+          view.activePane.locator('[data-testid="assistant-text"]:visible', {
+            hasText: "Done.",
+          }),
+          "restart-background-before",
+        ),
+      ).toHaveCount(2);
       const beforeRestart = backend.pid;
-      const restored = await restart(client, backend, tid);
+      await restart(client, backend, tid);
       assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-      assertHomeTasks(restored, tid);
+      const welcome = welcomeView(client);
+      // master resume.spec.ts:564
+      await expect(welcome.locator(".sidebar-item")).toHaveCount(1);
+      // master resume.spec.ts:565
+      // strengthen: S3 master resume.spec.ts:565
+      view = await follow(welcome.locator(".sidebar-item").first(), tid);
       await client.waitFor(
         "reply after restart nudge",
-        () => repliesAfter(client, tid, "Restart nudge").length > 0,
+        async () =>
+          (await repliesAfter(client, view, tid, "Restart nudge")) > 0,
       );
-      await client.waitFor(
-        "3 Done. texts",
-        () =>
-          client.assistantTexts(tid).filter((text) => text.includes("Done."))
-            .length === 3,
-      );
-      await waitForTask(
-        client,
-        tid,
-        "task is idle after the nudge",
-        (task) => computeStatusClass(task) === "alive",
-      );
+      // rescope: V1 master resume.spec.ts:569
+      await expect(
+        rescope(
+          view.activePane.locator('[data-testid="assistant-text"]:visible', {
+            hasText: "Done.",
+          }),
+          "restart-background-after",
+        ),
+      ).toHaveCount(3);
+      // master resume.spec.ts:570
+      await expect(
+        view.locator(".sidebar-item .task-type-icon.alive"),
+      ).toBeVisible();
     } finally {
       rmSync(fifo, { force: true });
     }
@@ -575,26 +643,39 @@ harnessTest(
       "call task research run command sleep 10",
     );
     const child = await waitForChild(client, parent);
-    await client.waitForOne("sleep 10 shell call", () =>
-      client.shellCommands(child, "sleep 10"),
-    );
+    // master resume.spec.ts:596
+    await expect(
+      taskView(client, child).locator(".tool-call:visible", {
+        hasText: "sleep 10",
+      }),
+    ).toBeVisible();
     const beforeRestart = backend.pid;
-    const { restored, priorReplies } = await restartAndCountReplies(
+    const { priorReplies } = await restartAndCountReplies(
       client,
       backend,
       parent,
       agentType,
     );
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
+    const taskItems = welcomeView(client).locator(
+      ".sidebar-item:not(.sidebar-new-task)",
+    );
+    // master resume.spec.ts:609
+    await expect(taskItems).toHaveCount(1);
+    // master resume.spec.ts:610
+    // strengthen: S3 master resume.spec.ts:610
+    const view = await follow(taskItems.last(), parent);
+    // master resume.spec.ts:613
+    await expect(assistantText(view, "Done.")).toBeVisible();
     // The parent can acknowledge the pending single child once before stop.
     await waitForReplyAfter(
       client,
+      view,
       parent,
       "Sub-task results",
       priorReplies,
       1,
     );
-    assertHomeTasks(restored, parent);
   },
 );
 
@@ -614,29 +695,45 @@ harnessTest(
       agentType,
       "call 2 tasks research run command sleep 20",
     );
-    const first = await waitForRunningChild(client, parent, "Test task 1");
-    const second = await waitForRunningChild(client, parent, "Test task 2");
-    assertSidebarTasks(client, parent, parent, first, second);
+    // master resume.spec.ts:633
+    await expect(
+      taskView(client, parent).locator(".sidebar-item:not(.sidebar-new-task)"),
+    ).toHaveCount(3);
+    // master resume.spec.ts:636
+    await waitForRunningChild(client, parent, "Test task 1");
+    // master resume.spec.ts:637
+    await waitForRunningChild(client, parent, "Test task 2");
 
     const beforeRestart = backend.pid;
-    const { restored, priorReplies } = await restartAndCountReplies(
+    const { priorReplies } = await restartAndCountReplies(
       client,
       backend,
       parent,
       agentType,
     );
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
+    const taskItems = welcomeView(client).locator(
+      ".sidebar-item:not(.sidebar-new-task)",
+    );
+    // master resume.spec.ts:645
+    await expect(taskItems).toHaveCount(1);
+    // master resume.spec.ts:646
+    // strengthen: S3 master resume.spec.ts:646
+    const view = await follow(taskItems.last(), parent);
+    // master resume.spec.ts:649
+    await expect(assistantText(view, "Done.")).toBeVisible();
     // The waiting parent can acknowledge its pending batch once before stop.
     await waitForReplyAfter(
       client,
+      view,
       parent,
       "Sub-task results",
       priorReplies,
       1,
     );
-    assertHomeTasks(restored, parent);
     await delay(3_000);
-    assert.equal(client.assistantMessageCount(parent), 2);
+    // master resume.spec.ts:656
+    await expect(view.locator(".message.assistant-message")).toHaveCount(2);
   },
 );
 
@@ -656,18 +753,26 @@ harnessTest(
       "call partial-restart-batch",
     );
     const slow = await waitForRunningChild(client, parent, "Slow child");
-    const fast = await waitForChildWithTitle(client, parent, "Fast child");
-    assertSidebarTasks(client, parent, parent, fast, slow);
+    const { tid: fast } = await waitForChildWithTitle(
+      client,
+      parent,
+      "Fast child",
+    );
+    await expect(
+      taskView(client, parent).locator(".sidebar-item:not(.sidebar-new-task)"),
+    ).toHaveCount(3);
     await waitForPersistedCompletion(client, backend, fast);
     await waitForSettlement(client, fast);
 
     const beforeRestart = backend.pid;
-    const restored = await restart(client, backend, parent);
+    await restart(client, backend, parent);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
     const batch = await waitForRecoveredBatch(client, parent);
     assert.ok(batch.includes(fast));
     assert.ok(batch.includes(slow));
-    assertHomeTasks(restored, parent);
+    await expect(
+      welcomeView(client).locator(".sidebar-item:not(.sidebar-new-task)"),
+    ).toHaveCount(1);
   },
 );
 
@@ -684,12 +789,20 @@ harnessTest(
       agentType,
       'reply with "restart-parent-ready"',
     );
-    await client.waitForAssistantText(parent, "restart-parent-ready");
+    await expect(
+      taskView(client, parent).locator('[data-testid="assistant-text"]', {
+        hasText: "restart-parent-ready",
+      }),
+    ).toBeVisible();
     const answerer = await client.createTask(
       agentType,
       'reply with "restart-answerer-ready"',
     );
-    await client.waitForAssistantText(answerer, "restart-answerer-ready");
+    await expect(
+      taskView(client, answerer).locator('[data-testid="assistant-text"]', {
+        hasText: "restart-answerer-ready",
+      }),
+    ).toBeVisible();
     await client.createTask(
       agentType,
       `call ask ${parent} restart-unanswered-question`,
@@ -708,12 +821,16 @@ harnessTest(
     );
     client.sendMessage(parent, "call partial-restart-batch-with-ask");
 
-    const waiting = await waitForChildWithTitle(
+    const { tid: waiting } = await waitForChildWithTitle(
       client,
       parent,
       "Waiting child",
     );
-    const fast = await waitForChildWithTitle(client, parent, "Fast child");
+    const { tid: fast } = await waitForChildWithTitle(
+      client,
+      parent,
+      "Fast child",
+    );
     await waitForTask(
       client,
       waiting,
@@ -784,7 +901,10 @@ harnessTest(
       agentType,
       'reply with "parent-ready"',
     );
-    await client.waitForAssistantText(parent, "parent-ready");
+    // master resume.spec.ts:838
+    await expect(
+      assistantText(taskView(client, parent), "parent-ready"),
+    ).toBeVisible();
     const beforeRestart = backend.pid;
     client.disconnect();
     await backend.stop();
@@ -799,16 +919,22 @@ harnessTest(
     );
     await backend.start();
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-    const restored = await reconnectAndRestore(client, parent);
-    assertRestoredTitle(restored, parent, "parent-ready");
+    await reconnectAndRestore(client, parent);
+    // master resume.spec.ts:861
+    // master resume.spec.ts:862
+    // strengthen: S3 master resume.spec.ts:862
+    const view = await openRestoredTask(client, parent, "parent-ready");
     // The only initial reply is parent-ready, and the batch is seeded offline.
     await waitForReplyAfter(
       client,
+      view,
       parent,
       "Sub-task results",
       priorReplies,
       0,
     );
+    // master resume.spec.ts:867
+    await expect(assistantText(view, "Done.")).toBeVisible();
   },
 );
 
@@ -825,17 +951,27 @@ harnessTest(
       agentType,
       'reply with "deferred-history-check"',
     );
-    await client.waitForAssistantText(tid, "deferred-history-check");
-    const model = client.tasks.get(tid)?.sessionInfo?.model;
-    assert.ok(model);
+    let view = taskView(client, tid);
+    // master resume.spec.ts:885
+    await expect(assistantText(view, "deferred-history-check")).toBeVisible();
+    // master resume.spec.ts:887
+    const model = await view
+      .locator(".task-bar:visible .banner-model")
+      .textContent();
+    // master resume.spec.ts:888
+    assert.ok(model, "expected a non-empty rendered model before restart");
 
     await delay(2_000);
     const cursor = client.frames.length;
     const beforeRestart = backend.pid;
-    const restored = await restart(client, backend, tid);
+    await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
-    assertRestoredTitle(restored, tid, "deferred-history-check");
-    await client.waitForAssistantText(tid, "deferred-history-check");
+    // master resume.spec.ts:936
+    // master resume.spec.ts:937
+    // strengthen: S3 master resume.spec.ts:937
+    view = await openRestoredTask(client, tid, "deferred-history-check");
+    // master resume.spec.ts:944
+    await expect(assistantText(view, "deferred-history-check")).toBeVisible();
 
     let replays = 0;
     let sessionInits = 0;
@@ -852,7 +988,9 @@ harnessTest(
         assert.equal(replaying, true);
         // Driver history supplies the single session/init in replay.
         // The history pipeline drops the resumed session's duplicate.
+        // master resume.spec.ts:955
         assert.equal(sessionInits, 1);
+        // master resume.spec.ts:956
         assert.equal(modelSeen, true);
         replaying = false;
         replays++;
@@ -865,9 +1003,14 @@ harnessTest(
           modelSeen = true;
       }
     }
+    // master resume.spec.ts:949
+    // master resume.spec.ts:950
     assert.ok(replays > 0);
     assert.equal(replaying, false);
-    assert.equal(client.tasks.get(tid)?.sessionInfo?.model, model);
+    // master resume.spec.ts:959
+    await expect(view.locator(".task-bar:visible .banner-model")).toHaveText(
+      model,
+    );
   },
 );
 
@@ -885,17 +1028,41 @@ harnessTest(
       agentType,
       "RESPAWN-AFTER-RESUME call 2 tasks research run command sleep 20",
     );
-    const first = await waitForRunningChild(client, parent, "Test task 1");
-    const second = await waitForRunningChild(client, parent, "Test task 2");
-    assertSidebarTasks(client, parent, parent, first, second);
+    // master resume.spec.ts:987
+    await expect(
+      taskView(client, parent).locator(".sidebar-item:not(.sidebar-new-task)"),
+    ).toHaveCount(3);
+    // master resume.spec.ts:988
+    await waitForRunningChild(client, parent, "Test task 1");
+    // master resume.spec.ts:989
+    await waitForRunningChild(client, parent, "Test task 2");
 
     const beforeRestart = backend.pid;
     await restart(client, backend, parent);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
+    const welcome = welcomeView(client);
+    const lastRow = welcome
+      .locator(".sidebar-item:not(.sidebar-new-task)")
+      .last();
+    // master resume.spec.ts:1000
+    await expect(lastRow).toBeVisible();
+    // master resume.spec.ts:1001
+    // strengthen: S3 master resume.spec.ts:1001
+    const view = await follow(lastRow, parent);
     await client.waitFor(
       "parent receives recovered batch",
       () => client.systemMessages(parent, "Sub-task results").length > 0,
     );
     await waitForTaskResult(client, parent, "respawn-child-done");
+    // master resume.spec.ts:1005
+    await expect(
+      view
+        .locator(`${view.pane} .message-list`)
+        .getByText("respawn-child-done", { exact: true }),
+    ).toBeVisible();
+    // strengthen: S1 master resume.spec.ts:1005
+    await expect(
+      toolResult(view, "Task").getByText("respawn-child-done", { exact: true }),
+    ).toBeVisible();
   },
 );

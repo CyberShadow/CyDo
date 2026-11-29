@@ -32,6 +32,7 @@ export function lastTaskTool(view: ProbeView) {
 }
 
 export async function waitForSidebarTask(view: ProbeView, labelText: string) {
+  // master resume.spec.ts:216
   await expect(
     view.locator(".sidebar-item .sidebar-label", { hasText: labelText }),
   ).toBeVisible();
@@ -47,6 +48,7 @@ export async function expectVisibleToolCall(
   view: ProbeView,
   commandText: string,
 ) {
+  // master resume.spec.ts:244
   await expect(
     view.locator(".tool-call:visible", { hasText: commandText }),
   ).toBeVisible();

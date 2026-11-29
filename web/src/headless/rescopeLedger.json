@@ -1,1 +1,4 @@
-{}
+{
+  "restart-background-before": "tests/harness/resume.test.ts:591:9",
+  "restart-background-after": "tests/harness/resume.test.ts:614:9"
+}
