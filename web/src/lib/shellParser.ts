@@ -966,6 +966,67 @@ function isWordContinuationGap(
   return pairs > 0 && index === end;
 }
 
+// Quoted words, substitutions, assignments, comments and heredoc bodies
+// are atomic here. Only a newline in the gaps can end a logical line.
+function isShellLineToken(node: Node): boolean {
+  return (
+    node.childCount === 0 ||
+    node.type === "heredoc_body" ||
+    isWordBoundaryToken(node)
+  );
+}
+
+function shellLineTokens(root: Node): Node[] {
+  const tokens: Node[] = [];
+  for (const node of walkNodes(root, (current) =>
+    isShellLineToken(current) ? [] : current.children,
+  )) {
+    if (isShellLineToken(node)) tokens.push(node);
+  }
+  return tokens;
+}
+
+function shellLineTokenEnd(token: Node, source: string): number {
+  // The native comment includes the CR but cannot continue across the LF.
+  return token.type === "comment" &&
+    source.startsWith("\r\n", token.endIndex - 1)
+    ? token.endIndex - 1
+    : token.endIndex;
+}
+
+function firstShellLineBreak(
+  tokens: readonly Node[],
+  source: string,
+  start: number,
+  end: number,
+): ParsedShellSpan | null {
+  let low = 0;
+  let high = tokens.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (tokens[mid]!.endIndex <= start) low = mid + 1;
+    else high = mid;
+  }
+  let cursor = start;
+  for (let index = low; cursor < end; index++) {
+    const token = tokens[index];
+    const gapEnd = Math.min(end, token?.startIndex ?? end);
+    for (; cursor < gapEnd; cursor++) {
+      if (source[cursor] === "\\") {
+        cursor +=
+          cursor + 2 < gapEnd && source.startsWith("\r\n", cursor + 1) ? 2 : 1;
+      } else if (cursor + 1 < gapEnd && source.startsWith("\r\n", cursor)) {
+        return sourceSpan(source, cursor, cursor + 2);
+      } else if (source[cursor] === "\n") {
+        return sourceSpan(source, cursor, cursor + 1);
+      }
+    }
+    if (token === undefined || token.startIndex >= end) break;
+    cursor = Math.max(gapEnd, shellLineTokenEnd(token, source), start);
+  }
+  return null;
+}
+
 function nativeRedirectDescriptor(node: Node): Node | null {
   const descriptor = node.childForFieldName("descriptor");
   return descriptor === null || descriptor.isMissing ? null : descriptor;
@@ -1567,18 +1628,40 @@ function ensureRedirect(
       !state.source.startsWith("\r\n", terminatorSpan.end))
   )
     throwInvalid("incomplete", redirectSpan);
-  const rawBodySpan = nodeSpan(bodyNode);
+  const tokens = shellLineTokens(node);
+  const lastHeader = tokens
+    .filter(
+      (token) =>
+        token.startIndex < bodyNode.startIndex &&
+        token.endIndex <= bodyNode.startIndex,
+    )
+    .at(-1)!;
+  const lineBreak = firstShellLineBreak(
+    tokens,
+    state.source,
+    lastHeader.startIndex,
+    bodyNode.startIndex,
+  );
+  // The native scanner may skip leading body whitespace.
+  if (
+    lineBreak === null ||
+    !/^\p{White_Space}*$/u.test(
+      state.source.slice(lineBreak.end, bodyNode.startIndex),
+    ) ||
+    bodyNode.endIndex !== terminatorSpan.start
+  )
+    throwInvalid("incomplete", redirectSpan);
+  const rawBodySpan = sourceSpan(
+    state.source,
+    lineBreak.end,
+    terminatorSpan.start,
+  );
   const bodyText = state.source.slice(rawBodySpan.start, rawBodySpan.end);
   const contentEnd = bodyText.endsWith("\r\n")
     ? rawBodySpan.end - 2
     : bodyText.endsWith("\n")
       ? rawBodySpan.end - 1
       : rawBodySpan.end;
-  const lineBreakStart =
-    rawBodySpan.start - (state.source[rawBodySpan.start - 2] === "\r" ? 2 : 1);
-  const lineBreakText = state.source.slice(lineBreakStart, rawBodySpan.start);
-  if (lineBreakText !== "\n" && lineBreakText !== "\r\n")
-    throwInvalid("incomplete", redirectSpan);
   const args = node.childrenForFieldName("argument").map((child) => ({
     word: decodeWordNode(child, state.source),
     synthetic: false,
@@ -1620,12 +1703,8 @@ function ensureRedirect(
     span: redirectSpan,
     operatorSpan: nodeSpan(operatorNode),
     descriptor: descriptor.descriptor,
-    headerSpan: sourceSpan(state.source, headerStart, lineBreakStart),
-    headerLineBreakSpan: sourceSpan(
-      state.source,
-      lineBreakStart,
-      rawBodySpan.start,
-    ),
+    headerSpan: sourceSpan(state.source, headerStart, lineBreak.start),
+    headerLineBreakSpan: lineBreak,
     delimiter: {
       value: delimiterValue,
       rawSpan: startSpan,

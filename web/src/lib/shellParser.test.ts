@@ -770,6 +770,84 @@ describe.sequential("shell parser service", () => {
     ).toBe("x\u3000漢字\r\n");
   });
 
+  it.each([
+    ["an indented body", "cat <<EOF", "\n", "    body", "\n"],
+    ["a blank-only body", "cat <<EOF", "\n", "", "\n"],
+    ["a whitespace-only body", "cat <<EOF", "\n", " \t", "\n"],
+    ["an escaped header newline", "cat <<EOF \\\n", "\n", "  body", "\n"],
+    ["an indented CRLF body", "cat <<EOF", "\r\n", "  body", "\r\n"],
+    ["CRLF after a comment", "cat <<EOF # hello", "\r\n", "  body", "\r\n"],
+    ["CRLF after an argument", "cat <<EOF arg", "\r\n", "  body", "\r\n"],
+    ["CRLF after a redirect", "cat <<EOF >out", "\r\n", "  body", "\r\n"],
+    ["CRLF after a continuation", "cat <<EOF | cat", "\r\n", "  body", "\r\n"],
+  ])(
+    "preserves the heredoc source spans for %s",
+    async (_label, header, headerLineBreak, content, bodyLineBreak) => {
+      const rawBody = content + bodyLineBreak;
+      const source = header + headerLineBreak + rawBody + "EOF";
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      const [redirect] = document.redirects;
+      if (redirect?.kind !== "heredoc") throw new Error("expected a heredoc");
+
+      const bodyStart = header.length + headerLineBreak.length;
+      expectSpan(document.source, redirect.headerSpan, {
+        start: 0,
+        end: header.length,
+        text: header,
+      });
+      expectSpan(document.source, redirect.headerLineBreakSpan, {
+        start: header.length,
+        end: bodyStart,
+        text: headerLineBreak,
+      });
+      expectSpan(document.source, redirect.rawBodySpan, {
+        start: bodyStart,
+        end: bodyStart + rawBody.length,
+        text: rawBody,
+      });
+      expectSpan(document.source, redirect.contentSpan, {
+        start: bodyStart,
+        end: bodyStart + content.length,
+        text: content,
+      });
+    },
+  );
+
+  it.each([
+    [
+      "cat > a.md <<A # comment\r\n  x\r\nA",
+      "cat > a.md <<A # comment",
+      "\r\n",
+    ],
+    ["cat > a.md <<A # c \\\nx\nA", "cat > a.md <<A # c \\", "\n"],
+    ["cat > a.md <<A \\\n\nx\nA", "cat > a.md <<A \\\n", "\n"],
+    ["cat > a.md \\\n<<A\nx\nA", "cat > a.md \\\n<<A", "\n"],
+    ["cat <<A | grep x # c\r\nbody\r\nA", "cat <<A | grep x # c", "\r\n"],
+  ])(
+    "keeps the header line break and body start in %j",
+    async (source, header, lineBreak) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      const redirect = document.redirects.find(
+        ({ kind }) => kind === "heredoc",
+      );
+      if (redirect?.kind !== "heredoc") throw new Error("expected a heredoc");
+      const bodyStart = header.length + lineBreak.length;
+      expectSpan(source, redirect.headerSpan, {
+        start: 0,
+        end: header.length,
+        text: header,
+      });
+      expectSpan(source, redirect.headerLineBreakSpan, {
+        start: header.length,
+        end: bodyStart,
+        text: lineBreak,
+      });
+      expect(redirect.rawBodySpan.start).toBe(bodyStart);
+    },
+  );
+
   it.each(["café.md", "漢字.md", "🧪.md"])(
     "normalizes the bare argument %s as a literal",
     async (path) => {
