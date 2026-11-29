@@ -1287,12 +1287,6 @@ class App
 		draftConnections[ws] = connection;
 		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
 		clientHub.add(ws);
-		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
-		ws.send(Data(globalTaskTypesSnapshot("").representation));
-		ws.send(Data(buildAgentsList(snapshotAgentEntries(), config.default_agent).representation));
-		auto taskListPackets = buildCurrentTasksListPackets();
-		foreach (packet; taskListPackets)
-			ws.send(Data(packet.representation));
 		ws.send(Data(buildServerStatus(
 			authEnabled,
 			config.dev_mode,
@@ -1300,6 +1294,12 @@ class App
 			config.ui,
 			heicConverter.status,
 		).representation));
+		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
+		ws.send(Data(globalTaskTypesSnapshot("").representation));
+		ws.send(Data(buildAgentsList(snapshotAgentEntries(), config.default_agent).representation));
+		auto taskListPackets = buildCurrentTasksListPackets();
+		foreach (packet; taskListPackets)
+			ws.send(Data(packet.representation));
 		ws.send(Data(buildNoticesList(activeNotices).representation));
 		if (discoveryService.scanInProgress)
 			ws.send(Data(toJson(ScanStatusMessage("scan_status", true)).representation));
@@ -5839,6 +5839,8 @@ unittest
 
 unittest
 {
+	@JSONPartial static struct FrameHeader { string type; }
+
 	auto defs = buildPath(tempDir(), "cydo-app-websocket-snapshot");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	scope (exit) rmdirRecurse(defs);
@@ -5887,16 +5889,17 @@ unittest
 	app.broadcastTaskUpdate(1);
 
 	assert(ws.sent.length == 10);
-	assert(ws.sent[0].canFind(`"type":"workspaces_list"`));
-	assert(ws.sent[1].canFind(`"type":"task_types_list"`));
-	assert(ws.sent[2].canFind(`"type":"agents_list"`));
+	assert(jsonParse!FrameHeader(ws.sent[0]).type == "server_status");
+	assert(jsonParse!FrameHeader(ws.sent[1]).type == "workspaces_list");
+	assert(jsonParse!FrameHeader(ws.sent[2]).type == "task_types_list");
+	assert(jsonParse!FrameHeader(ws.sent[3]).type == "agents_list");
 
 	int[] snapshotTids;
-	foreach (index; 3 .. 7)
+	foreach (index; 4 .. 8)
 	{
 		auto packet = jsonParse!TasksListMessage(ws.sent[index]);
 		assert(packet.type == "tasks_list");
-		assert(packet.complete == (index == 6));
+		assert(packet.complete == (index == 7));
 		foreach (entry; packet.tasks)
 		{
 			assert(!snapshotTids.canFind(entry.tid));
@@ -5904,22 +5907,20 @@ unittest
 		}
 	}
 	assert(snapshotTids == [1, 6, 4, 5, 7, 2, 3]);
-	auto earlyPacket = jsonParse!TasksListMessage(ws.sent[3]);
+	auto earlyPacket = jsonParse!TasksListMessage(ws.sent[4]);
 	assert(earlyPacket.tasks.length == 2);
 	assert(earlyPacket.tasks[0].tid == 1);
 	assert(earlyPacket.tasks[0].childCount == 1,
 		"Raw-archived same-scope children count in the frozen early packet");
-	auto finalPacket = jsonParse!TasksListMessage(ws.sent[6]);
+	auto finalPacket = jsonParse!TasksListMessage(ws.sent[7]);
 	assert(finalPacket.tasks.length == 2);
 	assert(finalPacket.tasks[0].tid == 2 && finalPacket.tasks[0].archived);
 	assert(finalPacket.tasks[1].tid == 3 && !finalPacket.tasks[1].archived,
 		"Archived ancestry delivers descendants last without changing raw archive state");
-	assert(ws.sent[7].canFind(`"type":"server_status"`));
-	assert(ws.sent[8].canFind(`"type":"notices_list"`));
-	assert(ws.sent[9].canFind(`"type":"task_updated"`));
+	assert(jsonParse!FrameHeader(ws.sent[8]).type == "notices_list");
 
 	auto update = jsonParse!TaskUpdatedMessage(ws.sent[9]);
-	assert(update.task.tid == 1);
+	assert(update.type == "task_updated" && update.task.tid == 1);
 	assert(update.task.childCount == 1,
 		"Raw-archived same-scope children count, while cross-scope rows do not");
 }
