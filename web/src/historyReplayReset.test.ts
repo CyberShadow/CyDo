@@ -60,7 +60,6 @@ function makeRichState(): TaskState {
       cwd: "/tmp/project",
       tools: [],
       permission_mode: "default",
-      supports_file_revert: false,
     },
     totalCost: 1.25,
     msgIdCounter: 4,
@@ -905,7 +904,6 @@ describe("history replay reset", () => {
         agent_version: "2.0.0",
         permission_mode: "default",
         agent: "codex",
-        supports_file_revert: true,
       }),
     );
     const replayed = reduceMessage(

@@ -1373,7 +1373,6 @@ class ClaudeCodeAgent : Agent
 	// Effort levels declared by the pinned Claude Code 2.1.330 parser.
 	@property const(string)[] effortLevels() { return ["low", "medium", "high", "xhigh", "max", "med", "ultracode"]; }
 
-	@property bool supportsFileRevert() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
 	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
@@ -8747,8 +8746,6 @@ private string translateSessionInit(string rawLine, string agentName)
 	ev.mcp_servers   = raw.mcp_servers;
 	ev.agents        = raw.agents;
 	ev.plugins       = raw.plugins;
-	ev.supports_file_revert = true;
-	ev.supports_tool_call_backgrounding = true;
 	ev.extras = extrasToFragment(collectAllExtras(raw));
 	return toJson(ev);
 }
@@ -8873,15 +8870,6 @@ unittest
 		~ linkPrefix ~ encodedPath ~ ">)");
 	import std.string : indexOf;
 	assert(firstBullet[firstBullet.indexOf(linkPrefix) + linkPrefix.length .. $ - 2].decodeComponent == specialPath);
-}
-
-@("Claude session init advertises tool call backgrounding")
-unittest
-{
-	auto translated = parseJSON(translateClaudeEventInner(
-		`{"type":"system","subtype":"init","session_id":"s","claude_code_version":"fixture"}`, "claude"));
-	assert(translated["type"].str == "session/init");
-	assert(translated["supports_tool_call_backgrounding"].boolean);
 }
 
 unittest

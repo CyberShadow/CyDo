@@ -106,7 +106,6 @@ const codexInit = {
   cwd: "/workspace/project",
   tools: [],
   permission_mode: "default",
-  supports_file_revert: false,
 } satisfies Parameters<typeof reduceTaskEvent>[1];
 
 it("seeds configured identity from the first snapshot before the runtime is known", () => {

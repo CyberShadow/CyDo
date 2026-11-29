@@ -312,7 +312,6 @@ function claudeMergeStream(
           tools: [],
           agent_version: "2.1.330",
           permission_mode: "default",
-          supports_file_revert: true,
         }),
         event(29, echo(canonical, prompts.join("\n"))),
         ...(mergeSeq === 30 ? [merge, ...reply] : [...reply, merge]),

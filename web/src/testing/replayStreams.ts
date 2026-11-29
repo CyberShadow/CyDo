@@ -96,7 +96,6 @@ export function* replayStream(
     agent_version: "1.0",
     permission_mode: "default",
     agent: driver,
-    supports_file_revert: true,
   });
   yield* emit({ type: "session/metadata", model: "updated-model" });
   yield { kind: "reject", nonce: "reject" };

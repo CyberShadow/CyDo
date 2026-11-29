@@ -1001,7 +1001,6 @@ class CodexAgent : DriverServedHistoryAgent
 
 	@property const(string)[] effortLevels() { return null; }
 
-	@property bool supportsFileRevert() { return false; }
 	// https://github.com/openai/codex/issues/19045
 	// Codex app-server developerInstructions are unreliable after
 	// thread/resume and keep-context mode switches, so task system prompts

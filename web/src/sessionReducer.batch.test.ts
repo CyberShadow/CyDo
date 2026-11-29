@@ -535,7 +535,6 @@ describe.each(imageCompanionStreams)("$name", ({ events }) => {
         cwd: "/tmp/project",
         tools: [],
         permission_mode: "default",
-        supports_file_revert: false,
       },
     };
     const operations: ReplayOperation[] = events.map((event, i) => ({

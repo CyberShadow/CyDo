@@ -270,10 +270,6 @@ interface Agent
 	/// When false, the Bash tool is excluded from the MCP tools/list.
 	@property bool needsBash();
 
-	/// Whether this agent supports reverting file changes.
-	/// When false, the UI should hide/disable the file revert option.
-	@property bool supportsFileRevert();
-
 	@property bool supportsLiveModelChange();
 
 	/// Accepted effort values for a driver with a closed vocabulary.
@@ -286,7 +282,7 @@ interface Agent
 	@property bool supportsDeveloperPrompt();
 
 	/// Revert files to the state after a given message UUID.
-	/// Only called when supportsFileRevert is true.
+	/// Only called when the task supports file revert.
 	/// The rewind subprocess runs in launch.workDir.
 	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch);
 

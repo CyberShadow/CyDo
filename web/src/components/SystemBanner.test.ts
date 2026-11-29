@@ -850,7 +850,6 @@ describe("task bar", () => {
       permission_mode: "acceptEdits",
       tools: ["Read"],
       mcp_servers: [{ name: "project-mcp", status: "connected" }],
-      supports_file_revert: false,
     } as const;
     const first = reduceMessage(makeTaskState(42), {
       ...init,

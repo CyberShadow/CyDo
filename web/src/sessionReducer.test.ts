@@ -6,6 +6,7 @@ import {
   reduceFixtureMessage as reduceMessage,
   reduceFixtureTaskEvent as reduceTaskEvent,
 } from "./testing/isolatedEventFixtures";
+import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it } from "vitest";
 import {
   replaceHistoryBoundary,
@@ -41,7 +42,6 @@ function makeState() {
       cwd: "/tmp/project",
       tools: [],
       permission_mode: "default",
-      supports_file_revert: false,
     },
   };
 }
@@ -58,7 +58,6 @@ describe("session/status reducer", () => {
       permission_mode: "default",
       agent: "codex",
       agent_name: "work-codex",
-      supports_file_revert: false,
     });
 
     expect(next.agentName).toBe("work-codex");
@@ -503,21 +502,22 @@ describe("agent notices and command output", () => {
 });
 
 describe("session init and metadata reducers", () => {
-  it("records the advertised tool call backgrounding capability", () => {
-    const task = reduceMessage(makeTaskState(1), {
-      type: "session/init",
-      session_id: "sid",
-      model: "claude-sonnet",
-      cwd: "/w",
-      tools: [],
-      agent_version: "1.0.0",
-      permission_mode: "default",
-      agent: "claude",
-      supports_file_revert: false,
-      supports_tool_call_backgrounding: true,
-    });
+  it("preserves the task capabilities when applying session init", () => {
+    const task = reduceMessage(
+      { ...makeTaskState(1), capabilities: testTaskCapabilities },
+      {
+        type: "session/init",
+        session_id: "sid",
+        model: "claude-sonnet",
+        cwd: "/w",
+        tools: [],
+        agent_version: "1.0.0",
+        permission_mode: "default",
+        agent: "claude",
+      },
+    );
 
-    expect(task.sessionInfo?.supports_tool_call_backgrounding).toBe(true);
+    expect(task.capabilities).toBe(testTaskCapabilities);
   });
 
   it("bootstraps session state from init, then applies metadata as a model update", () => {
@@ -531,7 +531,6 @@ describe("session init and metadata reducers", () => {
       permission_mode: "acceptEdits",
       agent: "codex",
       agent_name: "reviewer",
-      supports_file_revert: true,
     };
     const initialized = reduceMessage(
       { ...makeTaskState(1), sessionStatus: "compacting", turnWorking: true },
@@ -552,7 +551,6 @@ describe("session init and metadata reducers", () => {
       permission_mode: "acceptEdits",
       agent: "codex",
       agent_name: "reviewer",
-      supports_file_revert: true,
     });
     expect(initialized.messages).toEqual([
       expect.objectContaining({

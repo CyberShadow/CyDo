@@ -693,7 +693,6 @@ it.each([
         agent_version: "1.0.0",
         permission_mode: "default",
         agent: "claude",
-        supports_file_revert: false,
       },
     );
     task = reduceMessage(
@@ -852,7 +851,6 @@ it.each([
                 cwd: exported ? "/w" : "",
                 tools: [],
                 permission_mode: "default",
-                supports_file_revert: false,
               },
               messages: [
                 {
@@ -979,7 +977,6 @@ describe("SessionView linked files", () => {
       tools: [],
       permission_mode: "default",
       agent: "claude",
-      supports_file_revert: false,
     });
     task = reduceMessage(
       task,

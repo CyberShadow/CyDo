@@ -47,15 +47,15 @@ import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt
 	truncateJsonl;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind;
-version (unittest) import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, HistoryOwner,
 	HistoryOperationLaunchContext, HistorySourceLaunch, CodexHistorySource, TaskAction, TaskRefusal, TaskActionDecision, TaskSessionLaunch, undoRequiresHistoryChild;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.launch.sandbox : cleanup;
 import cydo.runtime.config : AgentDriver;
 
-package(cydo):
+import cydo.workflow.tasks.capabilities : taskCapabilities;
 
+package(cydo):
 
 alias MutationReply = void delegate(Data);
 
@@ -2222,6 +2222,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.native_history : UnavailableHistory, UnavailableHistoryKind;
+	import cydo.agent.contract : ResourceLiveState;
+	import cydo.protocol : TaskCapabilities, TaskResourceKind;
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
@@ -2231,7 +2233,18 @@ unittest
 	auto task = TaskData(tid, "local", scratch.path);
 	task.agentName = "claude";
 	task.agentSessionId = "session";
-	Agent agent = new ClaudeCodeAgent();
+	static class PreviewAgent : ClaudeCodeAgent
+	{
+		bool fileRevert = true;
+
+		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		{
+			auto caps = super.capabilities(kind, state);
+			caps.file_revert = fileRevert;
+			return caps;
+		}
+	}
+	auto agent = new PreviewAgent;
 	auto historyPath = buildPath(scratch.path, "history.jsonl");
 	enum history =
 		`{"type":"user","uuid":"first","message":{"content":"hello"}}` ~ "\n"
@@ -2403,24 +2416,40 @@ unittest
 	]);
 	assert(sideEffects == 0 && readText(historyPath) == history);
 
-	// A resolved assistant boundary is valid for conversation undo but never for
-	// file rewind; both preview and confirmation reject the forged file request.
+	auto assistantScope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+
+	// Either a missing checkpoint or a missing task capability prevents file rewind.
+	foreach (hasCheckpoint; [false, true])
+	{
+		replies = null;
+		resolution = hasCheckpoint ? Resolution.checkpoint : Resolution.noCheckpoint;
+		agent.fileRevert = !hasCheckpoint;
+		foreach (dryRun; [true, false])
+		{
+			service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+				anchor: hasCheckpoint ? "prompt" : "assistant", dry_run: dryRun,
+				revert_conversation: true, revert_files: true,
+				expected_scope: hasCheckpoint ? previewScope : assistantScope,
+				correlation_id: dryRun ? "refused-preview" : "refused-confirmation"));
+		}
+		assert(replies.length == 2);
+		foreach (i, refusal; replies)
+		{
+			auto error = jsonParse!ErrorMessage(refusal);
+			assert(error.type == "error" && error.tid == tid);
+			assert(error.message == "File revert is unavailable for this history boundary");
+			assert(error.operation == (i == 0 ? "undo_preview" : "undo"));
+			assert(error.correlation_id == (i == 0 ? "refused-preview" : "refused-confirmation"));
+		}
+	}
 	replies = null;
-	foreach (dryRun; [true, false])
-	{
-		service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
-			anchor: "assistant", dry_run: dryRun, revert_conversation: true,
-			revert_files: true, correlation_id: dryRun ? "refused-preview" : "refused-confirmation"));
-	}
-	assert(replies.length == 2);
-	foreach (i, refusal; replies)
-	{
-		auto error = jsonParse!ErrorMessage(refusal);
-		assert(error.type == "error" && error.tid == tid);
-		assert(error.message == "File revert is unavailable for this history boundary");
-		assert(error.operation == (i == 0 ? "undo_preview" : "undo"));
-		assert(error.correlation_id == (i == 0 ? "refused-preview" : "refused-confirmation"));
-	}
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		anchor: "prompt", dry_run: true, revert_conversation: true, correlation_id: "preview-no-capability"));
+	assert(replies.length == 1);
+	auto noCapability = jsonParse!UndoPreviewMessage(replies[0]);
+	assert(noCapability.correlation_id == "preview-no-capability"
+		&& noCapability.messages_removed == 2 && !noCapability.can_revert_files
+		&& noCapability.scope_ == previewScope);
 	assert(sideEffects == 0 && readText(historyPath) == history);
 }
 

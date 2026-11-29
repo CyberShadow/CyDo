@@ -1486,7 +1486,6 @@ version (unittest)
 		auto test = new FakePi;
 		test.finishStartup();
 		assert(test.countEvents("session/init") == 1);
-		assert(!jsonParse!SessionInitEvent(test.events[$ - 1].translated).supports_file_revert);
 		AgentSubmissionReceipt[] accepted;
 		auto startupWrites = test.writes.length;
 		foreach (text; ["first", "steer one", "steer two"])

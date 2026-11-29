@@ -709,7 +709,6 @@ class CopilotAgent : Agent
 				initEv.agent_version   = "";
 				initEv.permission_mode = "dangerously-skip-permissions";
 				initEv.agent           = "copilot";
-				initEv.supports_file_revert = false;
 				evStrings = [toJson(initEv)];
 				break;
 			}
@@ -995,7 +994,6 @@ class CopilotAgent : Agent
 
 	@property const(string)[] effortLevels() { return null; }
 
-	@property bool supportsFileRevert() { return false; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
 	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
@@ -2910,7 +2908,6 @@ unittest
 			&& session.expectedUserMessages.length == 1);
 		assert(emitted.length == 1
 			&& emitted[0].canFind(`"type":"session/init"`));
-		assert(!emitted[0].canFind(`"supports_tool_call_backgrounding"`));
 		emitted = null;
 
 		auto sendRequest = connection.takeRequest("session.send");

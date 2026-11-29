@@ -113,7 +113,6 @@ const SESSION_INIT = asEvent({
   permission_mode: "default",
   agent: "claude",
   agent_name: "claude",
-  supports_file_revert: false,
 });
 
 describe.each([
