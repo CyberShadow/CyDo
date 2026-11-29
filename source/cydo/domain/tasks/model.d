@@ -247,6 +247,7 @@ private:
     int[]    sourceLine_;
     DataVec  pendingEvents_;
     string[] pendingRaw_;
+    bool[string] liveNativeTurnIds_;
     enum State : ubyte { uninitialized, loaded, deferred, loading }
     State     state_ = State.uninitialized;
     Watermark watermark_;
@@ -284,6 +285,19 @@ public:
         return history_.length > 0
             ? cast(const(char)[]) history_[$ - 1].unsafeContents
             : null;
+    }
+
+    /// Record a native turn whose events reach this generation live.
+    void noteLiveNativeTurn(string id)
+    {
+        assertInitialized();
+        liveNativeTurnIds_[id] = true;
+    }
+
+    const(bool[string]) liveNativeTurnIds() const
+    {
+        assertInitialized();
+        return liveNativeTurnIds_;
     }
 
     /// Search the events already held by the current generation.
@@ -427,6 +441,7 @@ public:
         sourceLine_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
+        liveNativeTurnIds_ = null;
         historyMode_ = 0;
         watermark_ = wm;
         state_ = wm.isDeferred ? State.deferred : State.loaded;

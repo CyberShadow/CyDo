@@ -777,6 +777,9 @@ public:
 		bool launched;
 		auto history = access.historyDriver.loadHistory(access.sessionId, access.profile,
 			() => sessionForTask(tid), () {
+				auto td = host_.getTask(tid);
+				return td is null ? null : td.history.liveNativeTurnIds;
+			}, () {
 				assert(!launched, "A history read obtains one launch");
 				auto td = requireTask(tid, "History launch requires an existing task");
 				auto launch = buildTaskSessionLaunch(tid, access.agent, currentTaskTypeDef(td),
@@ -1206,6 +1209,17 @@ public:
 			if (!host_.shuttingDown())
 				host_.startJsonlWatch(tid);
 		};
+
+		if (auto codex = cast(CodexSession) session)
+			codex.onLiveTurn = (string id) {
+				auto current = host_.getTask(tid);
+				if (current is null)
+					return;
+				auto mapped = tid in sessions_;
+				enforce(mapped !is null && *mapped is session,
+					"Live native turn callback does not own the mapped session");
+				current.history.noteLiveNativeTurn(id);
+			};
 
 		if (taskAgent.lastMcpConfigPath.length > 0)
 			td.launch.sandbox.tempFiles ~= taskAgent.lastMcpConfigPath;
@@ -2713,6 +2727,7 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 
 	override Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
+		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		assert(currentOwner() is null);
@@ -6397,6 +6412,7 @@ unittest
 		TaskData[int] tasks;
 		tasks[1] = TaskData(1, "local", "");
 		auto task = &tasks[1];
+		task.history.reset(Watermark.none());
 		task.taskType = "runner";
 		task.agentName = agent.driver.to!string;
 		task.status = TaskStatus.alive;
@@ -6507,7 +6523,10 @@ unittest
 			{
 				assert(exitCodes == [0] && !task.lastTurnFailed);
 				assert(task.status == TaskStatus.failed && task.applyCodexUndoStopStatus !is null);
+				task.history.noteLiveNativeTurn("turn-before-revert");
 				rejectBusyCodexRevertForTest(task);
+				assert(task.history.generation == generation + 1);
+				assert(task.history.liveNativeTurnIds.length == 0);
 				assert(task.status == TaskStatus.failed && task.resultText == failure);
 				assert(persistedStatus == "failed" && persistedResult == failure);
 			}

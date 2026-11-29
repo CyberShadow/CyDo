@@ -314,11 +314,13 @@ struct DriverHistory
 interface DriverServedHistoryAgent : Agent
 {
 	/// Reject with the detail to display when history is unavailable.
-	/// `currentOwner` returns the task's live session, if it has one: a
-	/// session can attach while the history is being read. Without one,
-	/// `obtainLaunch` provides the launch of the task's own process.
+	/// Use the server of `currentOwner` when a session is attached at launch.
+	/// Otherwise `obtainLaunch` provides the launch of the task's own process.
+	/// `liveTurnIds` returns the turns delivered live to the history generation,
+	/// including turns from sessions that attach or leave during the read.
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
+		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch);
 }
 

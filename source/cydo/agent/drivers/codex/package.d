@@ -86,6 +86,7 @@ public:
 		enforce(sourceThreadId.length > 0,
 			"Codex fork source owner requires a source thread ID");
 		session_ = session;
+		session_.onLiveTurn = (string id) {};
 		sourceThreadId_ = sourceThreadId;
 		routeReady_ = new Promise!CodexSession;
 		session_.onRouteReady = {
@@ -355,6 +356,7 @@ class CodexAgent : DriverServedHistoryAgent
 	/// for as long as the read takes.
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
+		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		CodexSession liveOwner()
@@ -390,10 +392,7 @@ class CodexAgent : DriverServedHistoryAgent
 			unavailable.reject(e);
 			return unavailable;
 		}
-		return readHistoryOn(server, sessionId, () {
-			auto owner = liveOwner();
-			return owner is null ? null : owner.liveTurnIds;
-		});
+		return readHistoryOn(server, sessionId, liveTurnIds);
 	}
 
 	private Promise!DriverHistory readHistoryOn(AppServerProcess server, string threadId,
@@ -2061,9 +2060,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private bool routeReady_;
 	private void delegate() routeReadyHandler_;
 	private string activeTurnId_;
-	/// The turns this session started. Their events reach the task's history
-	/// live, so a read of the thread leaves them out.
-	private bool[string] liveTurnIds_;
+	/// Report a turn whose events reach the history generation live.
+	package(cydo) void delegate(string id) onLiveTurn;
 	/// Whether the running turn already has the user message it can be cut before.
 	private bool turnHasUserOpener_;
 	/// The request in flight that needs the thread to itself, if any.
@@ -2450,12 +2448,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private void noteLiveTurn(string turnId)
 	{
 		activeTurnId_ = turnId;
-		liveTurnIds_[turnId] = true;
-	}
-
-	package(cydo) const(bool[string]) liveTurnIds() const
-	{
-		return liveTurnIds_;
+		assert(onLiveTurn !is null, "Codex live turn callback is not bound");
+		onLiveTurn(turnId);
 	}
 
 	/// Send a request that needs the thread idle and to itself: submissions
@@ -2523,7 +2517,6 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			toJson(ThreadRevertParams(threadId, beforeTurnId)), (JsonRpcResponse response) {
 				enforce(response.getResult!ThreadStartResult().thread.id == threadId,
 					"thread/revert returned a different thread");
-				liveTurnIds_ = null;
 			});
 	}
 
@@ -3059,6 +3052,14 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	}
 }
 
+version (unittest) private CodexSession makeCodexSessionForTest(
+	AppServerProcess server, int tid, SessionConfig config, string systemKeyword)
+{
+	auto session = new CodexSession(server, tid, config, systemKeyword);
+	session.onLiveTurn = (string id) {};
+	return session;
+}
+
 version (unittest) package(cydo) Session makeUnattachedCodexSessionForTest(Session = CodexSession)(
 	int tid, SessionConfig config, out void delegate(int) confirmedExit)
 {
@@ -3066,6 +3067,7 @@ version (unittest) package(cydo) Session makeUnattachedCodexSessionForTest(Sessi
 
 	auto server = makeTestAppServerProcess(new TestCodexConnection);
 	auto session = new Session(server, tid, config, "SYSTEM");
+	session.onLiveTurn = (string id) {};
 	CodexSession route = session;
 	server.registerSessionByTid(tid, route.asRouteTarget());
 	confirmedExit = &server.confirmedExit;
@@ -3080,6 +3082,7 @@ version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection);
 	auto session = new CodexAgent().makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
+	session.onLiveTurn = (string id) {};
 	ThreadStartResult started;
 	started.thread.id = "submission-thread";
 	session.onThreadStarted(started, null, "model", "/work", "");
@@ -3281,7 +3284,7 @@ unittest
 	@JSONPartial struct CompletedNotification { ItemCompletedParams params; }
 	import cydo.protocol : TurnStopEvent;
 
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
@@ -3321,7 +3324,7 @@ unittest
 
 	// A terminal turn failure (e.g. usage limit exceeded) must surface the
 	// error in the turn/result event instead of reporting an empty success.
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	session.onOutput((TranslatedEvent ev) { emitted ~= ev.translated; });
 	auto failed = jsonParse!CompletedNotification(
@@ -3442,7 +3445,7 @@ unittest
 		~ toJson(userCommand)
 		~ `}]}}}`;
 
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
@@ -3469,10 +3472,12 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 
 	@JSONPartial struct StartedNotification { ItemStartedParams params; }
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	TranslatedEvent[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev; }
 	session.onOutput(&sink);
+	bool[string] reportedTurns;
+	session.onLiveTurn = (string id) { reportedTurns[id] = true; };
 	auto bootstrapSubmission = new CodexSession.PendingMessage(
 		[ContentBlock("text", "ignored")], "ignored", null, true);
 	auto ordinarySubmission = new CodexSession.PendingMessage(
@@ -3528,8 +3533,7 @@ unittest
 	echo("turn-2", "next");
 	assert(jsonParse!ItemStartedEvent(emitted[$ - 1].translated).history_boundary
 		== HistoryBoundary("before:turn-2", HistoryBoundaryKind.user));
-	assert(session.liveTurnIds.length == 2 && "turn-1" in session.liveTurnIds
-		&& "turn-2" in session.liveTurnIds);
+	assert(reportedTurns.length == 2 && "turn-1" in reportedTurns && "turn-2" in reportedTurns);
 
 	session.handleTurnCompleted(jsonParse!CompletedNotification(
 		`{"params":{"threadId":"thread","turn":{"id":"turn-2","status":"completed"}}}`).params,
@@ -3541,7 +3545,7 @@ unittest
 	assert(!confirmed.is_meta, "A confirmed submission echo must remain non-meta");
 	assert(confirmed.history_boundary == HistoryBoundary("before:turn-3", HistoryBoundaryKind.user));
 
-	session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "CYDO");
+	session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "CYDO");
 	emitted = null;
 	session.onOutput(&sink);
 	echo("turn-1", "[CYDO: Mode switch: a -> b]\n\nx\n\n[/CYDO]");
@@ -3573,7 +3577,7 @@ unittest
 	// arriving before the first is a text/order mismatch, not an event that can
 	// be correlated to whichever matching submission happens to be queued.
 	{
-		auto session = new CodexSession(cast(AppServerProcess) null, 1,
+		auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1,
 			SessionConfig.init, "SYSTEM");
 		session.onOutput(&ignoreOutput);
 		auto first = new CodexSession.PendingMessage(
@@ -3591,7 +3595,7 @@ unittest
 	// A native user echo without a live originating submission is an invariant
 	// violation rather than an uncorrelated output event.
 	{
-		auto session = new CodexSession(cast(AppServerProcess) null, 1,
+		auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1,
 			SessionConfig.init, "SYSTEM");
 		session.onOutput(&ignoreOutput);
 		auto unexpected = jsonParse!StartedNotification(
@@ -3612,7 +3616,7 @@ unittest
 	enum startedPayload =
 		`{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"019f815e-a188-7ae1-8802-4bb069784c21","turnId":"019f8595-526f-7df3-9824-f7bda4b4c0f9","item":{"type":"commandExecution","id":"exec-24065314-fcdb-4934-8299-1cd7bd4095bc","command":"/run/current-system/sw/bin/zsh -lc \"wc -l /home/vladimir/work/cydo/.cydo/tasks/32026/output.md && sed -n '1,520p' /home/vladimir/work/cydo/.cydo/tasks/32026/output.md\"","cwd":"/home/vladimir/work/cydo/.cydo/tasks/31903/worktree","status":"inProgress","processId":"16474","commandActions":[{"type":"read","command":"sed -n '1,520p' /home/vladimir/work/cydo/.cydo/tasks/32026/output.md","name":"output.md","path":"/home/vladimir/work/cydo/.cydo/tasks/32026/output.md"}],"source":"unifiedExecStartup"}}}`;
 
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
@@ -3660,6 +3664,7 @@ unittest
 		this()
 		{
 			super(new AppServerProcess(SandboxInitLaunch.init), 1, SessionConfig.init, "SYSTEM");
+			onLiveTurn = (string id) {};
 		}
 
 		override protected Promise!JsonRpcResponse sendCodexRequest(string method,
@@ -3717,7 +3722,7 @@ unittest
 
 	// A message queued before thread/start retains its own UUID until the
 	// thread is ready and drainPendingMessages resubmits it.
-	auto queuedStart = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto queuedStart = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	queuedStart.sendMessage([ContentBlock("text", "queued start")], "uuid-queued-start").ignoreResult();
 	assert(queuedStart.pendingMessages_.length == 1
 		&& queuedStart.pendingMessages_[0].correlationId == "uuid-queued-start"
@@ -3725,7 +3730,7 @@ unittest
 
 	// The same association is retained while waiting for an active turn's
 	// native ID, before the message is resubmitted as turn/steer.
-	auto queuedSteer = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto queuedSteer = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	queuedSteer.threadId = "thread-queued-steer";
 	queuedSteer.turnInProgress = true;
 	queuedSteer.sendMessage([ContentBlock("text", "queued steer")], "uuid-queued-steer").ignoreResult();
@@ -3892,7 +3897,7 @@ unittest
 	enum completedPayload =
 		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thread-ask","item":{"id":"mcp-call-ask","type":"mcpToolCall","result":{"content":[{"type":"text","text":"User has answered your questions: \"Do you agree?\"=\"Yes\"."}]}}}}`;
 
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
@@ -3992,7 +3997,7 @@ unittest
 	enum completedPayload =
 		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thread-task-failed","item":{"id":"call_qQ5hScvoPoBX2kntB3IYtUM9","status":"failed","type":"mcpToolCall","result":null,"server":"cydo","tool":"Task","error":{"message":"tool call error: tool call failed for cydo/Task\n\nCaused by:\n    Transport closed"}}}}`;
 
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
@@ -4088,6 +4093,7 @@ version (unittest) private final class TestCodexEchoOrder
 		agent.setSystemKeyword("SYSTEM");
 		session = agent.makeSession(server, 1, SessionConfig.init,
 			RouteOwnerKind.task);
+		session.onLiveTurn = (string id) {};
 		ThreadStartResult started;
 		started.thread.id = "echo-order";
 		session.onThreadStarted(started, null, "model", "/work", "");
@@ -4726,7 +4732,7 @@ unittest
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
-		auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 		auto first = new TestSubmissionOutcome(session.sendMessage(
 			[ContentBlock("text", "first")], "first-nonce", true));
 		assert(session.pendingMessages_.length == 1);
@@ -4808,7 +4814,7 @@ unittest
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
-		auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 		session.threadId = "echo-order";
 
 		bool firstAccepted;
@@ -4864,7 +4870,7 @@ unittest
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
-		auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 		session.threadId = "thread";
 
 		auto rejected = new TestSubmissionOutcome(session.sendMessage(
@@ -4896,7 +4902,7 @@ unittest
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
-		auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 		session.threadId = "thread";
 
 		auto first = new TestSubmissionOutcome(session.sendMessage(
@@ -4934,7 +4940,7 @@ unittest
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
-		auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 		session.threadId = "thread-" ~ label;
 
 		auto inFlight = new TestSubmissionOutcome(session.sendMessage(
@@ -5040,7 +5046,7 @@ unittest
 	enum completedPayload =
 		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thread-task-structured","item":{"id":"call_structuredTask","status":"completed","type":"mcpToolCall","server":"cydo","tool":"Task","result":{"content":[{"type":"text","text":"{\"status\":\"success\",\"tid\":2,\"summary\":\"structured-success\"}"}],"structuredContent":{"status":"success","tid":2,"summary":"structured-success"}}}}}`;
 
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
@@ -5115,7 +5121,7 @@ unittest
 	// `deltas`: the summary deltas to deliver between the item's start and end.
 	string liveText(string[] deltas)
 	{
-		auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+		auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 		TranslatedEvent[] live;
 		session.onOutput((TranslatedEvent event) { live ~= event; });
 		foreach (line; reasoningLiveNotifications.jsonlRows)
@@ -5218,7 +5224,7 @@ unittest
 	@JSONPartial struct Notification { string method; JSONFragment params; }
 
 	auto thread = fixtureThread();
-	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
 	session.model = thread.model;
 	TranslatedEvent[] live;
 	session.onOutput((TranslatedEvent event) { live ~= event; });
@@ -5317,6 +5323,7 @@ unittest
 	{
 		auto server = makeTestAppServerProcess(connection);
 		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		session.onLiveTurn = (string id) {};
 		session.onOutput = (TranslatedEvent event) {};
 		ThreadStartResult started;
 		started.thread.id = "thread";
@@ -5340,7 +5347,7 @@ unittest
 	// A correction accepted before the thread is attached is the first thing
 	// the thread is sent, and the continuation's message follows it.
 	auto connection = new TestCodexConnection;
-	auto session = new CodexSession(makeTestAppServerProcess(connection), 1,
+	auto session = makeCodexSessionForTest(makeTestAppServerProcess(connection), 1,
 		SessionConfig.init, "SYSTEM");
 	session.onOutput = (TranslatedEvent event) {};
 	observe(session.correctAbortedToolCall("the call was accepted"));
@@ -5373,11 +5380,13 @@ unittest
 	drainNextTicks();
 	assert(outcomes == ["thread not found"] && connection.sentMessages.length == 0);
 
-	// thread/revert names the thread and the turn to cut before. What the
-	// session ran itself is then Codex's to tell again.
+	// thread/revert names the thread and the turn to cut before.
+	string[] reported;
 	outcomes = null;
 	connection = new TestCodexConnection;
 	session = attached(connection);
+	reported = null;
+	session.onLiveTurn = (string id) { reported ~= id; };
 	session.noteLiveTurn("turn-1");
 	observe(session.revertThread("turn-2"));
 	assert(!session.canRevertThread, "one thread request at a time");
@@ -5389,20 +5398,22 @@ unittest
 	connection.respond(revert, result(
 		`{"thread":{"id":"thread","path":"/profile/sessions/new.jsonl"},"turns":[]}`));
 	drainNextTicks();
-	assert(outcomes == ["done"] && session.liveTurnIds.length == 0);
+	assert(outcomes == ["done"] && reported == ["turn-1"]);
 	connection.takeRequest!TurnStartParams("turn/start", "next");
 
 	// A response that names another thread is a failure, and so is Codex's.
 	outcomes = null;
 	connection = new TestCodexConnection;
 	session = attached(connection);
+	reported = null;
+	session.onLiveTurn = (string id) { reported ~= id; };
 	session.noteLiveTurn("turn-1");
 	observe(session.revertThread("turn-2"));
 	connection.respond(connection.takeRequest("thread/revert"),
 		result(`{"thread":{"id":"other"},"turns":[]}`));
 	drainNextTicks();
 	assert(outcomes == ["thread/revert returned a different thread"]);
-	assert(session.liveTurnIds.length == 1 && session.canRevertThread);
+	assert(reported == ["turn-1"] && session.canRevertThread);
 	observe(session.revertThread("turn-9"));
 	auto rejectedRevert = connection.takeRequest("thread/revert");
 	string submissionFailure;
@@ -5427,6 +5438,8 @@ unittest
 	outcomes = null;
 	connection = new TestCodexConnection;
 	session = attached(connection);
+	reported = null;
+	session.onLiveTurn = (string id) { reported ~= id; };
 	session.noteLiveTurn("turn-1");
 	observe(session.revertThread("turn-2"));
 	connection.takeRequest("thread/revert");
@@ -5438,7 +5451,7 @@ unittest
 	assert(outcomes == [disconnectError]);
 	assert(waiting.rejectedCount == 1 && waiting.acceptedCount == 0
 		&& waiting.rejectionMessage == disconnectError);
-	assert(session.liveTurnIds.length == 1 && connection.sentMessages.length == 0);
+	assert(reported == ["turn-1"] && connection.sentMessages.length == 0);
 
 	// Receipts already read win over the owner exit. RPCs still in flight
 	// keep the codec's more specific failure.
@@ -5483,6 +5496,8 @@ unittest
 	outcomes = null;
 	connection = new TestCodexConnection;
 	session = attached(connection);
+	reported = null;
+	session.onLiveTurn = (string id) { reported ~= id; };
 	session.noteLiveTurn("turn-1");
 	observe(session.revertThread("turn-2"));
 	connection.respond(connection.takeRequest("thread/revert"),
@@ -5490,7 +5505,7 @@ unittest
 	connection.disconnect("after successful revert reply", DisconnectType.graceful);
 	session.server.confirmedExit(0);
 	drainNextTicksAndDueTimers();
-	assert(outcomes == ["done"] && session.liveTurnIds.length == 0,
+	assert(outcomes == ["done"] && reported == ["turn-1"],
 		"successful revert reply discarded: " ~ toJson(outcomes));
 
 	// Closing the last route must settle the revert even without a server exit.
@@ -5536,6 +5551,7 @@ unittest
 		auto server = makeTestAppServerProcess(connection);
 		auto session = (new CodexAgent).makeSession(server, 1, SessionConfig.init,
 			RouteOwnerKind.task);
+		session.onLiveTurn = (string id) {};
 		ThreadStartResult started;
 		started.thread.id = "thread";
 		session.onThreadStarted(started, null, "model", "/work", "");
@@ -5692,7 +5708,7 @@ unittest
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection);
 	auto owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
-	observe(agent.loadHistory("thread", profile, () => owner, &noLaunch));
+	observe(agent.loadHistory("thread", profile, () => owner, delegate const(bool[string])() => null, &noLaunch));
 	auto read = connection.takeRequest("thread/read");
 	owner.closeStdin();
 	assert(!server.dead, "the read keeps the app-server");
@@ -5714,7 +5730,7 @@ unittest
 	agent.serverPool[agent.serverPoolKey("workspace", launch)] = server;
 	SessionConfig config;
 	config.workspace = "workspace";
-	observe(agent.loadHistory("thread", profile, () => null,
+	observe(agent.loadHistory("thread", profile, () => null, delegate const(bool[string])() => null,
 		() => DriverHistoryLaunch(launch, config)));
 	read = connection.takeRequest("thread/read");
 
@@ -5729,7 +5745,7 @@ unittest
 	connection = new TestCodexConnection;
 	server = makeTestAppServerProcess(connection);
 	owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
-	observe(agent.loadHistory("thread", profile, () => owner, &noLaunch));
+	observe(agent.loadHistory("thread", profile, () => owner, delegate const(bool[string])() => null, &noLaunch));
 	connection.respond(connection.takeRequest("thread/read"), result(silentThread));
 	drainNextTicks();
 	connection.takeRequest("thread/turns/list");
@@ -5748,7 +5764,7 @@ unittest
 	server = makeTestAppServerProcess(connection);
 	owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
 	owner.onExit = (int status) { outcomes ~= "exit"; };
-	agent.loadHistory("thread", profile, () => owner, &noLaunch)
+	agent.loadHistory("thread", profile, () => owner, delegate const(bool[string])() => null, &noLaunch)
 		.then((DriverHistory history) {
 			assert(history.mode == CodexHistoryMode.paginated);
 			outcomes ~= "read";
@@ -5767,7 +5783,7 @@ unittest
 	// A cold read cannot use a launch from a different profile.
 	outcomes = null;
 	auto otherProfile = NativeHistoryProfile(AgentDriver.codex, "/other-codex-profile");
-	observe(agent.loadHistory("thread", otherProfile, () => null,
+	observe(agent.loadHistory("thread", otherProfile, () => null, delegate const(bool[string])() => null,
 		() => DriverHistoryLaunch(launch, config)));
 	drainNextTicks();
 	assert(outcomes == ["Codex history for session thread belongs to " ~ otherProfile.root
@@ -5775,7 +5791,7 @@ unittest
 
 	// A launch that cannot be had is a history that cannot be read.
 	outcomes = null;
-	observe(agent.loadHistory("thread", profile, () => null,
+	observe(agent.loadHistory("thread", profile, () => null, delegate const(bool[string])() => null,
 		delegate DriverHistoryLaunch() { throw new Exception("no sandbox"); }));
 	drainNextTicks();
 	assert(outcomes == ["no sandbox"]);
@@ -5814,7 +5830,7 @@ version (unittest) private struct TestCodexStartup
 		launch.executablePath = executable;
 		SessionConfig config;
 		config.workspace = workspace;
-		return agent.loadHistory("thread", launch.nativeHistoryProfile, () => null,
+		return agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
 			() => DriverHistoryLaunch(launch, config));
 	}
 }
@@ -5827,6 +5843,61 @@ version (unittest) private class TestCodexHistoryFailure
 	{
 		read.then((DriverHistory) { assert(false, "expected history to fail"); },
 			(Exception e) { errors ~= e.msg; }).ignoreResult();
+	}
+}
+
+// History can observe a running turn before its live owner disappears.
+@("codex-history-owner-race")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.domain.tasks.model : HistoryStore, Watermark;
+	import cydo.protocol : SessionInitEvent;
+
+	JsonRpcResponse result(string json)
+	{
+		JsonRpcResponse response;
+		response.result = jsonParse!SO(json);
+		return response;
+	}
+
+	foreach (loseOwner; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		scope (exit) server.shutdown();
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+		HistoryStore history;
+		history.reset(Watermark.driverServed());
+		session.onLiveTurn = &history.noteLiveNativeTurn;
+		session.noteLiveTurn("turn-1");
+		AgentSession owner = session;
+		auto agent = new CodexAgent;
+		TranslatedEvent[] loaded;
+		string failure;
+		auto profile = NativeHistoryProfile(AgentDriver.codex, "/unused-profile");
+		agent.loadHistory("thread", profile, () => owner, () => history.liveNativeTurnIds,
+			delegate DriverHistoryLaunch() { assert(false, "expected the live session's server"); })
+			.then((DriverHistory value) { loaded = value.events; }, (Exception e) { failure = e.msg; }).ignoreResult();
+		drainNextTicks();
+
+		connection.respond(connection.takeRequest("thread/read"), result(
+			`{"thread":{"id":"thread","historyMode":"paginated","cwd":"/work",`
+			~ `"cliVersion":"test","modelProvider":"test","preview":""}}`));
+		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/turns/list"), result(
+			`{"data":[{"id":"turn-1","status":"inProgress"}],"nextCursor":null}`));
+		drainNextTicks();
+		auto items = connection.takeRequest("thread/items/list");
+		assert(loaded.length == 0 && failure is null);
+		if (loseOwner)
+			owner = null;
+		connection.respond(items, result(`{"data":[],"nextCursor":null}`));
+		drainNextTicks();
+
+		assert(loaded.length == 1, "Expected only the thread init after excluding turn-1: " ~ failure);
+		assert(jsonParse!SessionInitEvent(loaded[0].translated).session_id == "thread");
 	}
 }
 
@@ -6056,7 +6127,7 @@ unittest
 	operation.routeReady.then((CodexSession) { assert(false, "failed startup acquired a route"); },
 		(Exception e) { routeFailure = e.msg; }).ignoreResult();
 	string historyFailure;
-	agent.loadHistory("thread", launch.nativeHistoryProfile, () => null,
+	agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
 		() => DriverHistoryLaunch(launch, config))
 		.then((DriverHistory) { assert(false, "failed startup loaded history"); },
 			(Exception e) { historyFailure = e.msg; }).ignoreResult();
@@ -6626,7 +6697,7 @@ version (linux) unittest
 
 	enum executable = "/nonexistent/codex";
 	auto server = new AppServerProcess(SandboxInitLaunch([], [executable]));
-	auto session = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
+	auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 	server.registerSessionByTid(1, session.asRouteTarget());
 	AgentSession agentSession = session;
 	int exits;
@@ -6645,8 +6716,8 @@ version (linux) unittest
 version (linux) unittest
 {
 	auto server = new AppServerProcess(SandboxInitLaunch([], ["/bin/cat"]));
-	auto closing = new CodexSession(server, 1, SessionConfig.init, "SYSTEM");
-	auto remaining = new CodexSession(server, 2, SessionConfig.init, "SYSTEM");
+	auto closing = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+	auto remaining = makeCodexSessionForTest(server, 2, SessionConfig.init, "SYSTEM");
 	server.registerSessionByTid(1, closing.asRouteTarget());
 	server.registerSessionByTid(2, remaining.asRouteTarget());
 	server.startProcess(null);

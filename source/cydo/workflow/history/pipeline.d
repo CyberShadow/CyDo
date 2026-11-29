@@ -2316,6 +2316,56 @@ unittest
 	}
 }
 
+@("codex-queued-resume-keeps-live-turns")
+unittest
+{
+	import cydo.agent.contract : SessionConfig;
+	import cydo.agent.drivers.codex : CodexSession, makeUnattachedCodexSessionForTest;
+	import cydo.agent.drivers.codex.rpc : ThreadMetadata, Turn;
+	import cydo.agent.drivers.codex.thread_items : translateThreadHistory;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	enum tid = DriverHistoryPipelineFixture.tid;
+	fixture.pipeline.whenHistoryLoaded(tid, () {});
+	auto generation = fixture.task.history.generation;
+	void delegate(int) confirmedExit;
+
+	CodexSession owner;
+	void publishTurn(string id)
+	{
+		owner.onLiveTurn(id);
+		fixture.pipeline.appendAndBroadcastTaskEvent(tid,
+			TranslatedEvent(`{"type":"turn/result","end_reason":"completed"}`, id));
+	}
+
+	owner = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	owner.onLiveTurn = &fixture.task.history.noteLiveNativeTurn;
+	publishTurn("turn-1");
+	owner = null;
+	owner = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	owner.onLiveTurn = &fixture.task.history.noteLiveNativeTurn;
+	publishTurn("turn-2");
+	assert(fixture.task.history.generation == generation);
+
+	ThreadMetadata thread;
+	thread.id = fixture.sessionId;
+	Turn first;
+	first.id = "turn-1";
+	first.status = "completed";
+	Turn second;
+	second.id = "turn-2";
+	second.status = "inProgress";
+	auto events = translateThreadHistory(thread, [first, second], [], "SYSTEM",
+		fixture.task.history.liveNativeTurnIds);
+	fixture.reads[0].fulfill(DriverHistory(events, 1));
+	drainNextTicks();
+
+	assert(fixture.reports.length == 0);
+	assert(fixture.task.history.length == 3);
+	assert(fixture.task.history.rawAt(1) == "turn-1");
+	assert(fixture.task.history.rawAt(2) == "turn-2");
+}
+
 unittest
 {
 	auto fixture = new DriverHistoryPipelineFixture;

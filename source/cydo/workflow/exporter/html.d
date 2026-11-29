@@ -33,7 +33,7 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 	bool launched;
 	DriverHistory history;
 	Exception failure;
-	driver.loadHistory(t.agentSessionId, resolved.profile, () => null, () {
+	driver.loadHistory(t.agentSessionId, resolved.profile, () => null, delegate const(bool[string])() => null, () {
 		launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
 			"", driver.executableName(resolved.sandbox.env));
 		launched = true;
