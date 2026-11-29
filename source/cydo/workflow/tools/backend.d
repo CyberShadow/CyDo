@@ -1,6 +1,7 @@
 module cydo.workflow.tools.backend;
 
-import cydo.agent.contract : Agent;
+version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
+
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentUnavailable, resolveTaskAgentName;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
@@ -35,6 +36,7 @@ import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRec
 import cydo.agent.session : AgentSession, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
+import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	followUpFromParentSubject, handoffSubject, modeSwitchSubject,
@@ -114,7 +116,7 @@ struct WorkflowToolsHost
 	bool[string] delegate(string projectPath) treeReadOnlyForProject;
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
 	string delegate(const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) resolveTaskAgentChoice;
-	Agent delegate(int tid) taskAgent;
+	bool delegate(int tid) canReceiveAsk;
 	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
@@ -264,7 +266,6 @@ unittest
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
-		taskAgent: (int tid) { assert(0); return cast(Agent) null; },
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
@@ -1204,9 +1205,13 @@ public:
 				return resolve(McpResult("Target task not found: " ~ to!string(targetTid), true));
 			if (targetTid == askerTid)
 				return resolve(McpResult("Ask target must be a different task", true));
-			if (explicitTarget && answerer.status == "importable")
-				return resolve(McpResult("Cannot Ask importable task " ~ to!string(targetTid)
-					~ "; import or resume it first", true));
+			if (!host_.canReceiveAsk(targetTid))
+			{
+				auto reason = answerer.status == TaskStatus.importable
+					? "Cannot Ask importable task " ~ to!string(targetTid) ~ "; import or resume it first"
+					: "Task " ~ to!string(targetTid) ~ " cannot receive questions";
+				return resolve(McpResult(reason, true));
+			}
 			if (!host_.tasksShareWorkspace(askerTid, targetTid))
 				return resolve(McpResult("Ask target must be in the same workspace (caller="
 					~ host_.taskWorkspaceLabel(askerTid) ~ ", target="
@@ -3261,10 +3266,6 @@ import std.typecons : Nullable;
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
-		taskAgent: (int tid) {
-			assert(0, "taskAgent should not be needed for this test");
-			return cast(Agent) null;
-		},
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
@@ -3611,6 +3612,7 @@ version (unittest)
 		{
 			WorkflowToolsBackend backend;
 			backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+				canReceiveAsk: (int tid) => tasks[tid].status != TaskStatus.importable,
 				validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
 				validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
 				getTask: (int tid) {
@@ -3858,6 +3860,28 @@ version (unittest) private McpResult awaitCreateTaskResult(Promise!McpResult pen
 	drainNextTicks();
 	assert(results.length == 1);
 	return results[0];
+}
+
+unittest
+{
+	auto batchScratch = TestDir("a");
+	auto f = new BatchInvariantFixture(batchScratch.path);
+	auto backend = f.makeBackend();
+	backend.host_.canReceiveAsk = (int tid) {
+		assert(tid == 2);
+		return false;
+	};
+	auto call = new RecordingEnricher;
+	McpResult result;
+	backend.handleAsk("1", call, "question", 2, new ToolCallCancellation).then((McpResult r) {
+		result = r;
+	}).ignoreResult();
+	drainNextTicks();
+
+	assert(result.isError && result.text == "Task 2 cannot receive questions");
+	assert(f.persistence.loadQuestions().length == 0);
+	assert(f.tasks[1].status == TaskStatus.active);
+	assert(f.wakeCalls == 0 && f.sendCalls == 0);
 }
 
 unittest
@@ -4407,7 +4431,7 @@ version (unittest) package(cydo) final class RestartRoutingTestRunner : TaskSess
 	this(TaskSessionRunnerHost host)
 	{
 		import cydo.agent.drivers.codex : CodexAgent, makeCodexSubmissionSessionForTest;
-		super(host);
+		super(withTestAdmissionDefaults(host));
 		void delegate(int) replyThenExit;
 		route = SessionBinding(makeCodexSubmissionSessionForTest(1, replyThenExit),
 			new CodexAgent);

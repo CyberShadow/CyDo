@@ -348,6 +348,7 @@ struct TaskCapabilities
 	bool draft;
 	bool configure;
 	bool respond;
+	bool approve_retry;
 	bool manage;
 	bool promote;
 	bool ask_target;

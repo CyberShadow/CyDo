@@ -5,6 +5,8 @@ module cydo.workflow.history.native_history;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
+import std.algorithm : canFind;
+import std.process : environment;
 import std.typecons : Nullable;
 import std.exception : enforce;
 import std.file : exists, isFile;
@@ -16,7 +18,7 @@ import cydo.agent.resolver : resolveConfiguredAgent;
 import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
-import cydo.runtime.launch.sandbox_resolver : resolveSandbox;
+import cydo.runtime.launch.sandbox_resolver : expandAllTildes, renderSandboxEnvValue, resolveIsolationFlags, resolveSandbox;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 
@@ -365,11 +367,16 @@ private void validateHistoryAccess(ref HistoryAccess value)
 		"History access requires an existing readable regular file");
 }
 
-ResolvedNativeHistoryContext resolveNativeHistoryContext(
-	ref CydoConfig config,
-	Agent agent,
-	const ref ConfiguredNativeHistoryContext context, Nullable!AgentScopeHost scopeHost,
-	RuntimeDirBase runtimeBase)
+private struct NativeHistoryConfigLayers
+{
+	SandboxConfig agent;
+	SandboxConfig workspace;
+	string workspaceRoot;
+	NativeHistoryRule rule;
+}
+
+private NativeHistoryConfigLayers nativeHistoryConfigLayers(ref CydoConfig config, Agent agent,
+	const ref ConfiguredNativeHistoryContext context)
 {
 	enforce(agent !is null,
 		"Configured native history resolution requires a supplied Agent");
@@ -378,16 +385,16 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 		"Configured native history agent driver does not match supplied Agent: "
 		~ context.agentName);
 
-	SandboxConfig workspaceSandbox;
-	string workspaceRoot;
+	NativeHistoryConfigLayers layers;
+	layers.agent = configured.config.sandbox;
 	if (context.workspaceName.length > 0)
 	{
 		bool foundWorkspace;
 		foreach (ref workspace; config.workspaces)
 			if (workspace.name == context.workspaceName)
 			{
-				workspaceSandbox = workspace.sandbox;
-				workspaceRoot = workspace.root;
+				layers.workspace = workspace.sandbox;
+				layers.workspaceRoot = workspace.root;
 				foundWorkspace = true;
 				break;
 			}
@@ -396,6 +403,111 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 			~ context.workspaceName);
 	}
 
+	layers.rule = agent.nativeHistoryRule;
+	enforce(layers.rule.driver == configured.driver,
+		"Configured native history rule driver does not match the configured Agent: " ~ context.agentName);
+	return layers;
+}
+
+/// Render only profile inputs when a runtime config is accepted. Templates
+/// in these keys see the same host environment as sandbox launch rendering.
+struct PreparedNativeHistoryEnv
+{
+private:
+	enum Scope { global, agent, workspace }
+	struct Key
+	{
+		Scope scope_;
+		string name;
+		string variable;
+	}
+	struct Value
+	{
+		string raw;
+		string rendered;
+		string error;
+	}
+	immutable(Value)[Key] values;
+
+public:
+	this(ref CydoConfig config, Agent[string] agents)
+	{
+		bool[string] keys = ["HOME": true];
+		foreach (agent; agents)
+			keys[agent.nativeHistoryRule.profileEnvName] = true;
+		auto hostEnv = environment.toAA();
+		Value[Key] rendered;
+		void prepare(Scope scope_, string name, const ref SandboxConfig sandbox)
+		{
+			foreach (key; keys.keys)
+				if (auto raw = key in sandbox.env)
+				{
+					Value value;
+					value.raw = *raw;
+					try
+						value.rendered = renderSandboxEnvValue(*raw, hostEnv);
+					catch (Exception error)
+						value.error = "sandbox.env." ~ key ~ ": " ~ error.msg;
+					rendered[Key(scope_, name, key)] = value;
+				}
+		}
+
+		prepare(Scope.global, null, config.sandbox);
+		foreach (name, ref agent; config.agents)
+			prepare(Scope.agent, name, agent.sandbox);
+		foreach (ref workspace; config.workspaces)
+			prepare(Scope.workspace, workspace.name, workspace.sandbox);
+		values = cast(typeof(values)) rendered;
+	}
+
+	NativeHistoryProfile resolve(ref CydoConfig config, Agent agent,
+		const ref ConfiguredNativeHistoryContext context) const
+	{
+		auto layers = nativeHistoryConfigLayers(config, agent, context);
+		ResolvedSandbox profileEnv;
+		resolveIsolationFlags(profileEnv, config.sandbox, layers.agent, layers.workspace, context.isolation);
+		profileEnv.env = effectiveValues(config, layers, context);
+		return resolveNativeHistoryProfile(profileEnv, layers.rule);
+	}
+
+private:
+	string[string] effectiveValues(ref CydoConfig config, const ref NativeHistoryConfigLayers layers,
+		const ref ConfiguredNativeHistoryContext context) const
+	{
+		string[string] result;
+		foreach (key; ["HOME", layers.rule.profileEnvName])
+		{
+			if (auto value = key in layers.workspace.env)
+				result[key] = preparedValue(Key(Scope.workspace, context.workspaceName, key), *value);
+			else if (auto value = key in layers.agent.env)
+				result[key] = preparedValue(Key(Scope.agent, context.agentName, key), *value);
+			else if (auto value = key in config.sandbox.env)
+				result[key] = preparedValue(Key(Scope.global, null, key), *value);
+		}
+		return result;
+	}
+
+	string preparedValue(Key key, string raw) const
+	{
+		auto value = key in values;
+		if (value !is null && value.raw == raw)
+		{
+			enforce(value.error is null, value.error);
+			return value.rendered;
+		}
+		// Programmatically constructed configs can supply literals directly.
+		enforce(!raw.canFind("{{"), "Native history template must be prepared for sandbox.env." ~ key.variable);
+		return expandAllTildes(raw, environment.get("HOME", ""));
+	}
+}
+
+ResolvedNativeHistoryContext resolveNativeHistoryContext(
+	ref CydoConfig config,
+	Agent agent,
+	const ref ConfiguredNativeHistoryContext context, Nullable!AgentScopeHost scopeHost,
+	RuntimeDirBase runtimeBase, const(PreparedNativeHistoryEnv)* prepared = null)
+{
+	auto layers = nativeHistoryConfigLayers(config, agent, context);
 	AgentSandboxConfig agentSandbox;
 	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {
 		agent.configureSandbox(paths, env);
@@ -405,26 +517,19 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 	agentSandbox.agentName = context.agentName;
 	agentSandbox.workspaceName = context.workspaceName;
 
-	auto sandbox = resolveSandbox(config.sandbox, configured.config.sandbox,
-		workspaceSandbox, agentSandbox, context.projectDir, workspaceRoot,
-		context.readOnly, context.isolation);
+	auto sandbox = resolveSandbox(config.sandbox, layers.agent,
+		layers.workspace, agentSandbox, context.projectDir, layers.workspaceRoot,
+		context.readOnly, context.isolation,
+		prepared is null ? null : prepared.effectiveValues(config, layers, context));
 	sandbox.runtimeBase = runtimeBase;
 	version (linux)
 	{
 		import cydo.runtime.launch.memory_scope : resolveAgentMemoryScope;
-		sandbox.memoryScope = resolveAgentMemoryScope(config, configured.config.sandbox,
-			workspaceSandbox, scopeHost);
+		sandbox.memoryScope = resolveAgentMemoryScope(config, layers.agent,
+			layers.workspace, scopeHost);
 	}
-	auto rule = agent.nativeHistoryRule;
-	enforce(rule.driver == configured.driver && rule.driver == agent.driver,
-		"Configured native history rule driver does not match the configured Agent: "
-		~ context.agentName);
-	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	enforce(profile.driver == rule.driver && profile.driver == agent.driver,
-		"Configured native history profile driver does not match the configured Agent: "
-		~ context.agentName);
-
-	return ResolvedNativeHistoryContext(agent, sandbox, rule, profile);
+	auto profile = resolveNativeHistoryProfile(sandbox, layers.rule);
+	return ResolvedNativeHistoryContext(agent, sandbox, layers.rule, profile);
 }
 
 unittest
@@ -1002,4 +1107,89 @@ version (linux) unittest // Only the selected workspace's limits wrap its agent 
 	verifyLaunch("limited", host, systemdRun);
 	verifyLaunch("unlimited", host, "env");
 	verifyLaunch("limited", Nullable!AgentScopeHost.init, "env");
+}
+
+@("Prepared history profiles match launch across sandbox environment layers")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.runtime.config : AgentConfig, AgentDriver, WorkspaceConfig;
+	import std.exception : assertThrown;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("nh");
+	auto vars = ScopedEnv([
+		"PROFILE_ROOT": scratch.path,
+		"PROFILE_HOME": buildPath(scratch.path, "home"),
+	]);
+	foreach (agent; [cast(Agent) new ClaudeCodeAgent, cast(Agent) new CodexAgent])
+	{
+		auto key = agent.nativeHistoryRule.profileEnvName;
+		CydoConfig config;
+		config.sandbox.env["HOME"] = "{{ env.PROFILE_HOME }}";
+		config.sandbox.env[key] = "{{ env.PROFILE_ROOT }}/global";
+		AgentConfig configured;
+		configured.driver = SetInfo!AgentDriver(agent.driver, true);
+		config.agents["profile"] = configured;
+		config.workspaces = [WorkspaceConfig("local", scratch.path)];
+		auto context = ConfiguredNativeHistoryContext("profile", "local", scratch.path);
+		void expectProfile(string suffix)
+		{
+			auto prepared = PreparedNativeHistoryEnv(config, ["profile": agent]);
+			auto admitted = prepared.resolve(config, agent, context);
+			auto launch = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init,
+				RuntimeDirBase(scratch.path, "cydo"), &prepared);
+			assert(admitted == launch.profile && admitted.root == buildPath(scratch.path, suffix));
+		}
+
+		expectProfile("global");
+		config.agents["profile"].sandbox.env[key] = "{{ env.PROFILE_ROOT }}/agent";
+		expectProfile("agent");
+		config.workspaces[0].sandbox.env[key] = "{{ env.PROFILE_ROOT }}/workspace";
+		expectProfile("workspace");
+
+		config.sandbox.env[key] = "{{ env.PROFILE_ROOT + }}";
+		expectProfile("workspace");
+		config.agents["profile"].sandbox.env.remove(key);
+		config.workspaces[0].sandbox.env.remove(key);
+		auto prepared = PreparedNativeHistoryEnv(config, ["profile": agent]);
+		assertThrown!Exception(prepared.resolve(config, agent, context));
+	}
+}
+
+@("An accepted file-backed profile template stays fixed until config is accepted again")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.config : AgentConfig, AgentDriver;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto dir = TestDir("nh");
+	auto profileFile = buildPath(dir.path, "profile");
+	auto oldRoot = buildPath(dir.path, "before");
+	auto newRoot = buildPath(dir.path, "after");
+	write(profileFile, oldRoot ~ "\n");
+	auto env = ScopedEnv(["PROFILE_FILE": profileFile]);
+	Agent agent = new ClaudeCodeAgent;
+	CydoConfig config;
+	config.sandbox.env["HOME"] = dir.path;
+	config.sandbox.env["CLAUDE_CONFIG_DIR"] = "{{ read_file(env.PROFILE_FILE) | trim }}";
+	config.agents["profile"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude, true));
+	auto context = ConfiguredNativeHistoryContext("profile");
+	auto accepted = PreparedNativeHistoryEnv(config, ["profile": agent]);
+	write(profileFile, newRoot ~ "\n");
+	auto reloaded = PreparedNativeHistoryEnv(config, ["profile": agent]);
+	auto runtime = RuntimeDirBase(dir.path, "cydo");
+	foreach (i, prepared; [&accepted, &reloaded])
+	{
+		auto profile = prepared.resolve(config, agent, context);
+		auto launched = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init,
+			runtime, prepared);
+		assert(profile == launched.profile && profile.rootFromEnv);
+		assert(profile.root == (i == 0 ? oldRoot : newRoot));
+	}
 }

@@ -16,6 +16,7 @@ import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
+import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.protocol : TaskCapabilities, TaskReloadReason;
@@ -151,6 +152,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		WorkflowToolsBackend makeBackend()
 		{
 			return makeTestWorkflowToolsBackend(WorkflowToolsHost(
+				canReceiveAsk: (int tid) => true,
 				getTask: (int tid) => withTestProcessQueue(tid in tasks),
 				afterWorkspacesSettled: lookup => resolve().then(lookup),
 				tasksShareWorkspace: (int from, int to) => true,

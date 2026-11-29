@@ -21,6 +21,8 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
+import cydo.workflow.tasks.capabilities : taskCapabilities;
+import cydo.protocol : TaskCapabilities;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
@@ -42,7 +44,7 @@ import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHo
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	MemoryKill, MemoryKiller, NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv,
 	HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution,
 	LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,
 	ResolvedNativeHistoryContext, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
@@ -322,6 +324,124 @@ struct TaskSessionLaunch
 	bool allowPrivilegedTaskOverrides;
 }
 
+bool undoRequiresHistoryChild(const ref TaskData task, AgentSession session)
+{
+	auto codex = cast(CodexSession) session;
+	return codex is null || !codex.threadIdle || task.nativeUndoBlocksDelivery;
+}
+
+enum TaskAction
+{
+	send, interrupt, stop, resume, fork, undo, edit_message, edit_raw_event,
+	unsend, draft, configure, respond, approve_retry, manage, promote, ask_target, background_tool_call,
+}
+
+struct TaskRefusal
+{
+	enum Kind { importable, unsupported, unavailableAgent, destination, launch }
+	Kind kind;
+	string reason;
+	TaskAgentState agentState;
+}
+
+struct TaskActionDecision
+{
+	TaskAction action;
+	Nullable!TaskRefusal refusal;
+	bool admitted() const => refusal.isNull;
+	Agent agent;
+	TaskAgentName agentName;
+	int launchTid;
+	NativeHistoryProfile sourceProfile;
+	bool inPlace;
+	HistoryOperationLaunchContext destination;
+	bool fileRevert;
+}
+
+struct TaskAdmission
+{
+	private Nullable!TaskRefusal[TaskAction.max + 1] refusals;
+	private Agent agent;
+	private Agent configuredAgent;
+	private TaskAgentName agentName;
+	private int launchTid;
+	private NativeHistoryProfile sourceProfile;
+	// Both actions share one captured destination. Copying a launch plan for
+	// every action would put the full table on the MCP fiber stack.
+	private HistoryOperationLaunchContext child;
+	private bool inPlace;
+	private bool fileRevert;
+
+	TaskActionDecision decide(TaskAction action)
+	{
+		auto decision = TaskActionDecision(action, refusals[action], agent, agentName, launchTid, sourceProfile);
+		if (decision.admitted)
+		{
+			if (action == TaskAction.undo)
+			{
+				decision.inPlace = inPlace;
+				decision.fileRevert = fileRevert;
+			}
+			if (action == TaskAction.fork || (action == TaskAction.undo && !inPlace))
+				decision.destination = child;
+		}
+		return decision;
+	}
+
+	Agent displayAgent() => configuredAgent;
+	Agent runtimeAgent() => agent;
+
+	TaskCapabilities capabilities()
+	{
+		TaskCapabilities result;
+		static foreach (name; __traits(allMembers, TaskAction))
+			__traits(getMember, result, name) = refusals[__traits(getMember, TaskAction, name)].isNull;
+		result.file_revert = result.undo && fileRevert;
+		return result;
+	}
+}
+
+struct HistoryOperationLaunchContext
+{
+	ResolvedNativeHistoryContext history;
+	PermissionSettings permissions;
+	TaskAgentName agentName;
+	HistoryLaunchPlan launch;
+}
+
+struct HistorySourceLaunch
+{
+	ResolvedNativeHistoryContext history;
+	SessionConfig sessionConfig;
+	string workDir;
+	string executable;
+
+	ProcessLaunch prepareProcessLaunch(lazy string prefixTempDir = tempDir())
+	{
+		return launchSandbox.prepareProcessLaunch(history.sandbox, history.rule,
+			history.profile, workDir, executable, prefixTempDir);
+	}
+}
+
+/// Configuration is fixed at admission. Only the operation's own paths are
+/// supplied later when its task row exists.
+struct HistoryLaunchPlan
+{
+	HistorySourceLaunch source;
+	string repoPath;
+	string worktreePath;
+	string[] worktreeLinks;
+	string memoryDir;
+	string delegate(int) taskDir;
+	bool allowPrivilegedTaskOverrides;
+}
+
+struct CodexHistorySource
+{
+	Nullable!HistorySourceLaunch live;
+	HistoryLaunchPlan cold;
+}
+
 struct SandboxedCommandResult
 {
 	int status;
@@ -369,12 +489,15 @@ struct TaskSessionRunnerHost
 	void delegate(int, string) observeUsageRejection;
 	TaskData* delegate(int tid) getTask;
 	string delegate(const TaskData* td) taskDir;
+	string delegate(int) delegate(const TaskData* td) captureTaskDir;
 	string delegate(const TaskData* td) outputPath;
 	string delegate(const TaskData* td) effectiveCwd;
 	string delegate(const TaskData* td) worktreePath;
 	CydoConfig* delegate() currentConfig;
+	const(PreparedNativeHistoryEnv)* delegate() currentNativeHistoryEnv;
 	Nullable!AgentScopeHost delegate() currentAgentScopeHost;
 	PermissionSettings delegate(const TaskData*) permissionSettings;
+	string delegate(const TaskData*) taskCreationRefusal;
 	void delegate(string projectPath, string taskType,
 		ToolDescriptionViolation[] violations) reportMcpToolDescriptionLimit;
 	string delegate(int tid) resolveSharedTmpPath;
@@ -544,6 +667,26 @@ private:
 	}
 }
 
+version (unittest) private immutable emptyNativeHistoryEnv = PreparedNativeHistoryEnv.init;
+
+version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults(TaskSessionRunnerHost host)
+{
+	if (host.currentNativeHistoryEnv is null)
+		host.currentNativeHistoryEnv = () => &emptyNativeHistoryEnv;
+	if (host.currentAgentScopeHost is null)
+		host.currentAgentScopeHost = () => Nullable!AgentScopeHost.init;
+	if (host.taskCreationRefusal is null)
+		host.taskCreationRefusal = (const TaskData*) => null;
+	if (host.permissionSettings is null)
+		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
+	return host;
+}
+
+version (unittest) package(cydo) TaskSessionRunner makeTestTaskSessionRunner(TaskSessionRunnerHost host)
+{
+	return new TaskSessionRunner(withTestAdmissionDefaults(host));
+}
+
 class TaskSessionRunner
 {
 	package(cydo) struct PendingDiskExit
@@ -561,7 +704,7 @@ class TaskSessionRunner
 		AgentSession session;
 		Agent agent;
 		NativeHistoryProfile profile;
-		PermissionSettings permissions;
+		SessionConfig sessionConfig;
 	}
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -598,6 +741,9 @@ class TaskSessionRunner
 
 	this(TaskSessionRunnerHost host)
 	{
+		assert(host.currentNativeHistoryEnv !is null, "Task session runner requires currentNativeHistoryEnv");
+		assert(host.taskCreationRefusal !is null, "Task session runner requires taskCreationRefusal");
+		assert(host.permissionSettings !is null, "Task session runner requires permissionSettings");
 		host_ = host;
 		version (unittest)
 		{
@@ -870,7 +1016,11 @@ class TaskSessionRunner
 	{
 		if (session !is null && sessionForTask(tid) is session &&
 			host_.broadcastHistoryOperations !is null && !host_.shuttingDown())
+		{
+			if (cast(CodexSession) session !is null && !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted)
+				host_.publishTaskSnapshot(tid);
 			host_.broadcastHistoryOperations(tid);
+		}
 	}
 
 	private void codexOwnerKilled(int tid, AgentSession session)
@@ -918,9 +1068,11 @@ class TaskSessionRunner
 		return binding is null ? null : cast(AgentSession) binding.session;
 	}
 
-	final Agent taskAgent(int tid, Agent* configured = null)
+	final Agent taskAgent(int tid, Agent* configured = null, const(SessionBinding)** resolvedBinding = null)
 	{
 		auto binding = sessionBinding(tid);
+		if (resolvedBinding !is null)
+			*resolvedBinding = binding;
 		if (binding !is null && configured is null)
 			return cast(Agent) binding.agent;
 		auto agent = host_.taskAgent(host_.getTask(tid)).agent;
@@ -935,11 +1087,142 @@ class TaskSessionRunner
 		return host_.taskAgent(requireTask(tid, "Task does not exist")).require();
 	}
 
+	ResolvedNativeHistoryContext resolveHistoryChildDestination(ref TaskData task,
+		Agent configured, const ref NativeHistoryProfile source)
+	{
+		enforce(configured !is null, "History child destination requires a configured agent");
+		enforce(configured.driver == source.driver,
+			"History children cannot convert between native history drivers");
+		if (source.root.length == 0)
+		{
+			if (task.hasWorktree)
+				forkDestinationReadOnly(&task);
+			return ResolvedNativeHistoryContext(configured);
+		}
+		auto context = forkDestinationHistoryContext(&task);
+		auto profile = host_.currentNativeHistoryEnv().resolve(*host_.currentConfig(), configured, context);
+		enforce(profile.sameHistory(source), "History children cannot move between native history profiles");
+		return ResolvedNativeHistoryContext(configured, profile: profile);
+	}
+
+	/// Decides config and binding eligibility. A handler can still refuse
+	/// request arguments, transient operation state, missing history or launch
+	/// failures. A send refused for an unavailable alias records a launch
+	/// failure if the task had no live process. At an asynchronous launch or copy boundary,
+	/// recheck typed alias availability and, for a fork handoff, workspace eligibility.
+	TaskAdmission admitTask(ref TaskData task)
+	{
+		import cydo.workflow.history.operations : supportsMessageEditing, supportsRawEventEditing;
+
+		auto launchTask = &task;
+		auto selected = host_.taskAgent(launchTask);
+		auto binding = sessionBinding(launchTask.tid);
+		auto agent = binding is null ? selected.agent : cast(Agent) binding.agent;
+		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
+		const alive = mappedSession !is null && mappedSession.alive;
+		auto base = taskCapabilities(task, agent);
+		if (selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
+			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
+				ask_target: base.ask_target);
+
+		NativeHistoryProfile source;
+		string sourceFailure;
+		if (base.fork || base.undo || base.edit_message || base.edit_raw_event)
+		{
+			try
+				source = historySourceProfile(launchTask.tid, launchTask, agent, binding);
+			catch (Exception e)
+				sourceFailure = e.msg;
+		}
+
+		bool inPlace = selected.name.state == TaskAgentState.configured
+			&& base.undo && binding !is null && cast(CodexSession) binding.session !is null
+			&& !undoRequiresHistoryChild(task, writableSession(task.tid));
+		HistoryOperationLaunchContext child;
+		string destinationFailure = sourceFailure;
+		if (selected.name.state == TaskAgentState.configured && destinationFailure.length == 0
+			&& (base.fork || (base.undo && !inPlace)))
+		{
+			try
+			{
+				auto destination = resolveHistoryChildDestination(*launchTask, selected.require(), source);
+				destinationFailure = host_.taskCreationRefusal(launchTask);
+				if (destinationFailure is null)
+					child = HistoryOperationLaunchContext(destination, host_.permissionSettings(launchTask), selected.name);
+			}
+			catch (Exception e)
+				destinationFailure = e.msg;
+		}
+
+		base.approve_retry = base.respond;
+		string launchFailure;
+		const needsLaunch = (base.send || base.resume)
+			&& (!alive || task.ending || task.processQueue.deadPending);
+		if (base.approve_retry || needsLaunch)
+			launchFailure = host_.taskCreationRefusal(launchTask);
+
+		Nullable!TaskRefusal refusalFor(TaskAction action, bool supported)
+		{
+			auto refuse(TaskRefusal.Kind kind, string reason = null,
+				TaskAgentState state = TaskAgentState.init)
+			{
+				return Nullable!TaskRefusal(TaskRefusal(kind, reason, state));
+			}
+
+			if (task.status == TaskStatus.importable && action != TaskAction.promote)
+				return refuse(TaskRefusal.Kind.importable, "Import this session before using task commands");
+
+			enum family = [TaskAction.send, TaskAction.respond, TaskAction.approve_retry, TaskAction.ask_target,
+				TaskAction.resume, TaskAction.unsend, TaskAction.background_tool_call, TaskAction.fork,
+				TaskAction.undo, TaskAction.edit_message, TaskAction.edit_raw_event];
+			if (!supported && (agent !is null || !family.canFind(action)))
+				return refuse(TaskRefusal.Kind.unsupported);
+			if (family.canFind(action) && (selected.name.state == TaskAgentState.unconfigured
+				|| selected.name.state == TaskAgentState.boundPool))
+				return refuse(TaskRefusal.Kind.unavailableAgent, selected.name.unavailable, selected.name.state);
+			if (!supported)
+				return refuse(TaskRefusal.Kind.unsupported);
+
+			if (launchFailure.length && (action == TaskAction.approve_retry
+				|| (needsLaunch && (action == TaskAction.send || action == TaskAction.resume))))
+				return refuse(TaskRefusal.Kind.launch, launchFailure);
+
+			if (action == TaskAction.edit_message && !supportsMessageEditing(agent)
+				|| action == TaskAction.edit_raw_event && !supportsRawEventEditing(agent))
+				return refuse(TaskRefusal.Kind.unsupported);
+
+			if ((action == TaskAction.edit_message || action == TaskAction.edit_raw_event) && sourceFailure.length)
+				return refuse(TaskRefusal.Kind.destination, "Edit failed: " ~ sourceFailure);
+
+			if (action == TaskAction.fork || (action == TaskAction.undo && !inPlace))
+			{
+				auto subject = action == TaskAction.fork ? "Fork failed: " : "Undo failed: ";
+				if (destinationFailure.length)
+					return refuse(TaskRefusal.Kind.destination, subject ~ destinationFailure);
+			}
+			return Nullable!TaskRefusal.init;
+		}
+
+		TaskAdmission admission;
+		admission.agent = agent;
+		admission.configuredAgent = selected.agent;
+		admission.agentName = selected.name;
+		admission.launchTid = launchTask.tid;
+		admission.sourceProfile = source;
+		admission.child = child;
+		admission.inPlace = inPlace;
+		admission.fileRevert = base.file_revert;
+		static foreach (name; __traits(allMembers, TaskAction))
+			admission.refusals[__traits(getMember, TaskAction, name)] =
+				refusalFor(__traits(getMember, TaskAction, name), __traits(getMember, base, name));
+		return admission;
+	}
+
 	final PermissionSettings taskPermissionSettings(int tid)
 	{
 		auto binding = sessionBinding(tid);
 		assert(binding !is null, "Tool permission requires a mapped task session");
-		return binding.permissions;
+		return binding.sessionConfig.permissions;
 	}
 
 	bool taskAlive(int tid)
@@ -1015,7 +1298,7 @@ class TaskSessionRunner
 
 		string profile;
 		try
-			profile = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost(), host_.runtimeBase).profile.root;
+			profile = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost(), host_.runtimeBase, host_.currentNativeHistoryEnv()).profile.root;
 		catch (Exception)
 		{
 			// A historical task can outlive the configuration needed to resolve its profile.
@@ -1025,23 +1308,20 @@ class TaskSessionRunner
 
 	private void removeSession(int tid)
 	{
-		import cydo.workflow.tasks.capabilities : taskCapabilities;
-
 		scope(exit) completeSessionDrain();
 		auto binding = sessions_[tid];
+		auto task = host_.getTask(tid);
+		const publish = !host_.shuttingDown() && task !is null;
+		auto previous = publish ? admitTask(*task).capabilities : TaskCapabilities.init;
 		removeLiveHistoryBinding(tid);
 		sessions_.remove(tid);
 		liveUsageBindings_.remove(tid);
 		host_.closeToolCalls(tid);
 		if (host_.usageSessionEnded !is null)
 			host_.usageSessionEnded(tid);
-		auto task = host_.getTask(tid);
-		if (host_.shuttingDown() || task is null)
+		if (!publish)
 			return;
-		auto configured = taskAgent(tid);
-		auto previous = taskCapabilities(*task, binding.agent);
-		previous.fork = previous.fork && configured !is null && configured.driver == binding.agent.driver;
-		bool changed = previous != taskCapabilities(*task, configured);
+		bool changed = previous != admitTask(*task).capabilities;
 		if (changed)
 			host_.publishTaskSnapshot(tid);
 		if (changed || cast(CodexSession) binding.session !is null
@@ -1054,8 +1334,30 @@ class TaskSessionRunner
 		return (tid in forkSourceOperations_) !is null;
 	}
 
+	CodexHistorySource captureCodexHistorySource(int tid,
+		const ref HistoryAccess source, HistoryOperationLaunchContext destination)
+	{
+		auto sourceAgent = cast(Agent) source.agent;
+		destination.history.agent = sourceAgent;
+		if (auto binding = tid in sessions_)
+		{
+			auto launch = requireLiveHistoryLaunch(tid, source);
+			auto sandbox = launch.preProfileSandbox;
+			sandbox.env = sandbox.env.dup;
+			sandbox.tempFiles = null;
+			return CodexHistorySource(Nullable!HistorySourceLaunch(HistorySourceLaunch(ResolvedNativeHistoryContext(
+				sourceAgent, sandbox, launch.nativeHistoryRule, source.profile),
+				binding.sessionConfig, launch.workDir, launch.requestedExecutable)));
+		}
+		auto td = requireTask(tid, "Codex history source requires an existing task");
+		UnsandboxedCommandExecution verdict;
+		auto plan = planTaskSessionLaunch(td, TaskAgent(destination.agentName, sourceAgent), inheritedTaskTypeDef(td),
+			LaunchOwnership.operation, Nullable!string.init, &destination, verdict);
+		return CodexHistorySource(cold: plan);
+	}
+
 	CodexForkSourceOperation openCodexForkSourceOperation(int tid,
-		const ref HistoryAccess source)
+		const ref HistoryAccess source, CodexHistorySource captured)
 	{
 		auto td = requireTask(tid,
 			"Codex fork source operation requires an existing task");
@@ -1065,21 +1367,21 @@ class TaskSessionRunner
 			"Codex fork source operation requires Codex history access");
 		enforce(source.sessionId == td.agentSessionId,
 			"Codex fork source operation must use the task's exact session ID");
-		auto selected = host_.taskAgent(td);
-		auto configuredAgent = selected.require();
-		enforce(configuredAgent !is null && configuredAgent is sourceAgent,
-			"Codex fork source operation must use the task's configured Agent");
+
 		enforce(tid !in forkSourceOperations_,
 			"Codex fork source operation is already active for this task");
 
-		auto typeDef = inheritedTaskTypeDef(td);
 		TaskSessionLaunch launch;
 		CodexForkSourceOperation operation;
 		try
 		{
-			launch = prepareOperationSessionLaunch(tid, selected, typeDef);
-			enforce(launch.processLaunch.nativeHistoryProfile.driver == source.profile.driver
-				&& launch.processLaunch.nativeHistoryProfile.root == source.profile.root,
+			enforce(sessionBinding(tid) is null, "Codex history source reopen requires an unmapped task");
+			const capturedHistory = captured.live.isNull ? captured.cold.source.history : captured.live.get.history;
+			enforce(capturedHistory.agent is sourceAgent && capturedHistory.profile == source.profile,
+				"Codex fork source operation requires its admitted source context");
+			auto context = captured.live.isNull ? materializeLaunchPaths(td, captured.cold) : captured.live.get;
+			launch = TaskSessionLaunch(context.prepareProcessLaunch(), context.sessionConfig);
+			enforce(launch.processLaunch.nativeHistoryProfile == source.profile,
 				"Codex fork source operation launch must use the captured source profile");
 			operation = new CodexForkSourceOperation(launch.processLaunch);
 			forkSourceOperations_[tid] = operation;
@@ -1125,6 +1427,22 @@ class TaskSessionRunner
 		return (tid in pendingDiskExits_) !is null;
 	}
 
+	private NativeHistoryProfile historySourceProfile(int tid, const TaskData* task, Agent agent,
+		const(SessionBinding)* binding = null)
+	{
+		if (auto live = tid in liveHistoryBindings_)
+			return (*live).profile;
+		if (binding !is null)
+		{
+			return binding.profile.root.length == 0
+				? NativeHistoryProfile((cast(Agent) binding.agent).driver, null) : binding.profile;
+		}
+		if (task.agentSessionId.length == 0)
+			return NativeHistoryProfile(agent.driver, null);
+		auto context = taskNativeHistoryContext(task);
+		return host_.currentNativeHistoryEnv().resolve(*host_.currentConfig(), agent, context);
+	}
+
 	private struct NativeSessionLocation
 	{
 		Agent agent;
@@ -1159,7 +1477,7 @@ class TaskSessionRunner
 			if (matchesDriver !is null && !matchesDriver(agent.driver))
 				return Nullable!NativeSessionLocation.init;
 			return Nullable!NativeSessionLocation(NativeSessionLocation(agent,
-				OwnedNativeSession(binding.profile, td.agentSessionId),
+				OwnedNativeSession(historySourceProfile(tid, td, agent, binding), td.agentSessionId),
 				agent.nativeHistoryRule, td.agentName));
 		}
 
@@ -1173,11 +1491,10 @@ class TaskSessionRunner
 		if (matchesDriver !is null && !matchesDriver(agent.driver))
 			return Nullable!NativeSessionLocation.init;
 
-		ResolvedNativeHistoryContext resolved;
+		NativeHistoryProfile profile;
 		try
 		{
-			auto context = taskNativeHistoryContext(td);
-			resolved = resolveNativeHistoryContext(*host_.currentConfig(), agent, context, host_.currentAgentScopeHost(), host_.runtimeBase);
+			profile = historySourceProfile(tid, td, agent);
 		}
 		catch (Exception e)
 		{
@@ -1186,8 +1503,8 @@ class TaskSessionRunner
 				e.msg, NativeHistoryRule.init, NativeHistoryProfile.init));
 			return Nullable!NativeSessionLocation.init;
 		}
-		return Nullable!NativeSessionLocation(NativeSessionLocation(resolved.agent,
-			OwnedNativeSession(resolved.profile, td.agentSessionId), resolved.rule, td.agentName));
+		return Nullable!NativeSessionLocation(NativeSessionLocation(agent,
+			OwnedNativeSession(profile, td.agentSessionId), agent.nativeHistoryRule, td.agentName));
 	}
 
 	/// The identity used for ownership, before resolving a saved session's profile.
@@ -1248,13 +1565,10 @@ class TaskSessionRunner
 		auto owner = tid in sessions_;
 		enforce(owner !is null && owner.session is (*binding).owner,
 			"Live history launch binding does not match the mapped session owner");
-		enforce(access.agent is (*binding).agent
-			&& access.profile.driver == (*binding).profile.driver
-			&& access.profile.root == (*binding).profile.root
+		enforce(access.profile == (*binding).profile
 			&& access.sessionId == (*binding).sessionId,
 			"Live history access does not match its live binding");
-		enforce(td.launch.nativeHistoryProfile.driver == (*binding).profile.driver
-			&& td.launch.nativeHistoryProfile.root == (*binding).profile.root,
+		enforce(td.launch.nativeHistoryProfile == (*binding).profile,
 			"Live history launch does not match its binding profile");
 		return td.launch;
 	}
@@ -1464,6 +1778,30 @@ public:
 			LaunchOwnership.operation);
 	}
 
+	void captureHistoryOperationLaunch(int tid, const ref HistoryAccess source,
+		ref HistoryOperationLaunchContext destination, bool child)
+	{
+		auto td = requireTask(tid, "History operation requires an existing task");
+		UnsandboxedCommandExecution verdict;
+		auto context = destination;
+		if (!child)
+			context.history.agent = cast(Agent) source.agent;
+		destination.launch = planTaskSessionLaunch(td,
+			TaskAgent(context.agentName, context.history.agent), inheritedTaskTypeDef(td),
+			LaunchOwnership.operation, Nullable!string.init, &context, verdict, child);
+	}
+
+	TaskSessionLaunch prepareHistoryOperationLaunch(int tid,
+		HistoryOperationLaunchContext destination)
+	{
+		enforce(sessionBinding(tid) is null, "History operation launch requires an unmapped task");
+		auto td = requireTask(tid, "History operation requires an existing task");
+		enforce(td.launch.nativeHistoryProfile.root.length == 0,
+			"Operation launch requires TaskData.launch to have been cleared");
+		auto context = materializeLaunchPaths(td, destination.launch);
+		return TaskSessionLaunch(context.prepareProcessLaunch(), context.sessionConfig);
+	}
+
 	/// Use the live session's launch while one runs, else a launch built from
 	/// the current configuration for this one command.
 	Promise!SandboxedCommandResult runInTaskSandbox(int tid, string[] command)
@@ -1513,15 +1851,34 @@ public:
 
 	private TaskSessionLaunch buildTaskSessionLaunch(int tid, TaskAgent selected,
 		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
+		HistoryOperationLaunchContext* destination = null,
 		lazy string prefixTempDir = tempDir())
 	{
 		auto td = requireTask(tid,
 			"Task must exist before preparing session launch");
-		auto taskAgent = selected.require();
 		if (ownership == LaunchOwnership.operation)
 			enforce(td.launch.nativeHistoryProfile.root.length == 0,
 				"Operation launch requires TaskData.launch to have been cleared");
 
+		UnsandboxedCommandExecution verdict;
+		auto plan = planTaskSessionLaunch(td, selected, typeDef, ownership,
+			previewWorkspace, destination, verdict);
+		auto context = materializeLaunchPaths(td, plan);
+		auto processLaunch = context.prepareProcessLaunch(prefixTempDir);
+		if (ownership == LaunchOwnership.task)
+		{
+			td.launch = processLaunch;
+			td.unsandboxedCommandExecution = verdict;
+		}
+		return TaskSessionLaunch(processLaunch, context.sessionConfig, plan.allowPrivilegedTaskOverrides);
+	}
+
+	private HistoryLaunchPlan planTaskSessionLaunch(const TaskData* td, TaskAgent selected,
+		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace,
+		HistoryOperationLaunchContext* destination, out UnsandboxedCommandExecution verdict,
+		bool historyChild = false)
+	{
+		auto taskAgent = selected.require();
 		SessionConfig sessionConfig;
 		auto taskTypes = host_.taskTypeCatalog.getTaskTypesForProject(td.projectPath);
 		auto entryPoints = host_.taskTypeCatalog.getEntryPointsForProject(td.projectPath);
@@ -1532,7 +1889,7 @@ public:
 		auto inherited = typeDef is null ? TaskTypeDef.init : *typeDef;
 		inherited.name = td.taskType;
 		TaskMountPolicy mount;
-		auto verdict = UnsandboxedCommandExecution.no;
+		verdict = UnsandboxedCommandExecution.no;
 		const rendersDeveloperPrompt = ownership == LaunchOwnership.task && taskAgent.supportsDeveloperPrompt;
 		if (ownership == LaunchOwnership.task)
 		{
@@ -1542,7 +1899,7 @@ public:
 			mount = policy.mount;
 		}
 		else
-			mount = resolveTaskMountPolicy(inherited, td.overrides, td.hasWorktree, td.ownsWorktree);
+			mount = resolveTaskMountPolicy(inherited, td.overrides, td.hasWorktree, td.ownsWorktree && !historyChild);
 		auto patched = applyTaskOverrides(inherited, td.overrides);
 		if (patched.allow_native_subagents)
 		{
@@ -1565,17 +1922,17 @@ public:
 
 		auto workDir = td.repoPath.length > 0 ? td.repoPath : null;
 
-		auto tdDir = host_.taskDir(td);
-		mkdirRecurse(tdDir);
-
 		auto taskCwd = host_.effectiveCwd(td);
 		auto chdir = taskCwd.length > 0 ? taskCwd : workDir;
 
 		bool readOnly = mount.readOnly;
 		auto context = ConfiguredNativeHistoryContext(selected.name.configured, workspace, workDir, readOnly,
 			mount.isolation);
-		auto nativeHistoryContext = resolveNativeHistoryContext(*host_.currentConfig(),
-			taskAgent, context, host_.currentAgentScopeHost(), host_.runtimeBase);
+		auto nativeHistoryContext = resolveNativeHistoryContext(*host_.currentConfig(), taskAgent, context,
+			host_.currentAgentScopeHost(), host_.runtimeBase, host_.currentNativeHistoryEnv());
+		if (destination !is null && destination.history.profile.root.length > 0)
+			enforce(nativeHistoryContext.profile == destination.history.profile,
+				"Native history profile changed before launch planning");
 		enforce(nativeHistoryContext.agent.driver == taskAgent.driver,
 			"Configured native history Agent does not match the task Agent driver");
 		auto sandbox = nativeHistoryContext.sandbox;
@@ -1583,6 +1940,8 @@ public:
 		verdict = effectiveUnsandboxedCommandExecution(verdict,
 			sandbox.isolate_filesystem, sandbox.isolate_processes);
 		sandbox.bwrapCandidates = host_.bwrapCandidates;
+		if (destination !is null)
+			sandbox.env = sandbox.env.dup;
 
 		if (td.hasWorktree && workDir.length > 0)
 		{
@@ -1623,28 +1982,16 @@ public:
 						"checkout Git metadata"));
 		}
 
-		sandbox.paths.require(tdDir, PathAccess.rw,
-			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, tdDir,
-				"task directory"));
-
-		// Other tasks' outputs are part of the workflow contract (sub-task
-		// results are delivered to the parent as paths into the sub-tasks'
-		// directories), and the tasks container is not necessarily reachable
-		// through the workspace-root mount (it may live on another volume) —
-		// mount it read-only.
-		auto tasksRoot = dirName(tdDir);
-		sandbox.paths.require(tasksRoot, PathAccess.ro,
-			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, tasksRoot,
-				"task root"));
-
+		string wtPath;
+		string[] checkoutLinks;
 		if (td.hasWorktree && workDir.length > 0)
 		{
 			// An owned worktree lives in the always-writable task directory.
 			// Launching again must preserve that write access.
-			auto wtPath = host_.worktreePath(td);
+			wtPath = host_.worktreePath(td);
 			enforce(wtPath.length > 0, "Worktree path must not be empty for worktree task");
-			linkWorktreeFiles(td);
-			bool worktreeReadOnly = readOnly && !td.ownsWorktree;
+			checkoutLinks = worktreeLinks(td);
+			bool worktreeReadOnly = readOnly && (!td.ownsWorktree || historyChild);
 			auto wtAccess = worktreeReadOnly ? PathAccess.ro : PathAccess.rw;
 			sandbox.paths.require(wtPath, wtAccess,
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, wtPath,
@@ -1674,43 +2021,31 @@ public:
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, mcpSocketPath,
 					"MCP socket"));
 
+		string memoryDir;
 		if (workDir.length > 0)
 		{
-			auto memoryDir = buildPath(workDir, ".cydo", "memory");
-			mkdirRecurse(memoryDir);
+			memoryDir = buildPath(workDir, ".cydo", "memory");
 			sandbox.paths.require(memoryDir, PathAccess.alwaysRw,
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, memoryDir,
 					"canonical memory"));
 		}
 
-		sandbox.sharedTmpPath = host_.resolveSharedTmpPath(tid);
-		auto taskTmpPath = launchSandbox.taskTmpHostPath(sandbox.sharedTmpPath, tid);
-		mkdirRecurse(taskTmpPath);
-		sandbox.env["TMPDIR"] = launchSandbox.taskTmpAgentPath(
-			sandbox.sharedTmpPath, tid, sandbox.isolate_filesystem);
-		auto processLaunch = launchSandbox.prepareProcessLaunch(sandbox,
-			nativeHistoryContext.rule, nativeHistoryContext.profile, chdir,
-			executable, prefixTempDir);
-		if (ownership == LaunchOwnership.task)
-		{
-			td.launch = processLaunch;
-			td.unsandboxedCommandExecution = verdict;
-		}
-
 		sessionConfig.workspace = context.workspaceName;
 		sessionConfig.workDir = chdir !is null ? chdir : "";
-		sessionConfig.tasksDir = tasksRoot;
 		RenderedCydoToolsOptions renderedToolOptions;
 		renderedToolOptions.includeBash = taskAgent.needsBash();
 		renderedToolOptions.includeUnsandboxedCommand = verdict != UnsandboxedCommandExecution.no;
-		renderedToolOptions.includeCreateWorktree = createWorktreeUnavailableReason(td, taskTypes) is null;
+		renderedToolOptions.includeCreateWorktree = !historyChild
+			&& createWorktreeUnavailableReason(td, taskTypes) is null;
 		auto sessionTools = buildCydoSessionTools(taskTypes, entryPoints,
 			td.taskType, singletonsSummary, renderedToolOptions);
 		sessionConfig.toolPlaceholders = sessionTools.placeholders;
 		sessionConfig.includeTools = sessionTools.includeTools;
 		sessionConfig.allowScheduledWakeups = interactive;
 
-		sessionConfig.permissions = host_.permissionSettings(td);
+		sessionConfig.permissions = destination is null
+			? host_.permissionSettings(td)
+			: destination.permissions;
 
 		host_.reportMcpToolDescriptionLimit(td.projectPath, td.taskType,
 			checkToolDescriptionViolations(td.taskType, buildRenderedCydoToolsList(sessionTools)));
@@ -1720,7 +2055,44 @@ public:
 		// Its live session must keep the policy under which it was launched.
 		const allowPrivilegedTaskOverrides = ownership == LaunchOwnership.task && taskAgent.driver == AgentDriver.codex
 			&& resolveAllowPrivilegedTaskOverrides(*host_.currentConfig(), selected.name.require(), td.workspace);
-		return TaskSessionLaunch(processLaunch, sessionConfig, allowPrivilegedTaskOverrides);
+		nativeHistoryContext.sandbox = sandbox;
+		auto source = HistorySourceLaunch(nativeHistoryContext, sessionConfig, chdir, executable);
+		auto taskDir = host_.captureTaskDir is null ? null : host_.captureTaskDir(td);
+		return HistoryLaunchPlan(source, workDir, wtPath, checkoutLinks, memoryDir, taskDir, allowPrivilegedTaskOverrides);
+	}
+
+	private HistorySourceLaunch materializeLaunchPaths(const TaskData* td, HistoryLaunchPlan plan)
+	{
+		auto launch = plan.source;
+		auto sandbox = &launch.history.sandbox;
+		auto tdDir = plan.taskDir is null ? host_.taskDir(td) : plan.taskDir(td.tid);
+		mkdirRecurse(tdDir);
+		sandbox.paths.require(tdDir, PathAccess.rw,
+			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, tdDir,
+				"task directory"));
+
+		// Other tasks' outputs are part of the workflow contract (sub-task
+		// results are delivered to the parent as paths into the sub-tasks'
+		// directories), and the tasks container is not necessarily reachable
+		// through the workspace-root mount (it may live on another volume) —
+		// mount it read-only.
+		auto tasksRoot = dirName(tdDir);
+		sandbox.paths.require(tasksRoot, PathAccess.ro,
+			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, tasksRoot,
+				"task root"));
+
+		if (plan.worktreePath.length > 0)
+			linkCheckoutFiles(plan.repoPath, plan.worktreePath, plan.worktreeLinks);
+		if (plan.memoryDir.length > 0)
+			mkdirRecurse(plan.memoryDir);
+		sandbox.sharedTmpPath = host_.resolveSharedTmpPath(td.tid);
+		auto taskTmpPath = launchSandbox.taskTmpHostPath(sandbox.sharedTmpPath, td.tid);
+		mkdirRecurse(taskTmpPath);
+		sandbox.env = sandbox.env.dup;
+		sandbox.env["TMPDIR"] = launchSandbox.taskTmpAgentPath(
+			sandbox.sharedTmpPath, td.tid, sandbox.isolate_filesystem);
+		launch.sessionConfig.tasksDir = tasksRoot;
+		return launch;
 	}
 
 	immutable(SharedTmpBaseline) sharedTmpBaseline(int tid)
@@ -1756,6 +2128,17 @@ public:
 			selected = host_.taskAgent(td);
 			assert(selected.name.state == TaskAgentState.configured);
 		}
+		auto resume = admitTask(*td).decide(TaskAction.resume);
+		if (!resume.admitted)
+		{
+			auto refusal = resume.refusal.get;
+			if (refusal.kind == TaskRefusal.Kind.unavailableAgent)
+				throw new TaskAgentUnavailable(refusal.agentState, refusal.reason);
+			if (refusal.kind == TaskRefusal.Kind.launch)
+				throw new Exception(refusal.reason);
+		}
+		assert(resume.admitted,
+			"Task must support resume before spawning its session");
 		auto taskAgent = selected.require();
 		auto typeDef = inheritedTaskTypeDef(td);
 		scope (failure) releaseTaskLaunch(td);
@@ -1845,7 +2228,7 @@ public:
 				removeLiveHistoryBinding(tid);
 		}
 		sessions_[tid] = SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
-			launch.sessionConfig.permissions);
+			launch.sessionConfig);
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
@@ -3156,7 +3539,7 @@ unittest
 		auto task = TaskData(tid, "local", "/tmp/cydo-singleton-restart");
 		task.status = before;
 		bool[] nudges;
-		auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) {
 				assert(id == tid);
 				return &task;
@@ -3215,7 +3598,7 @@ unittest
 	tasks[parentTid].turns.observeTurn();
 
 	string[] log;
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		transitionTaskFrom: (int tid, TaskStatus[] expectedFrom, TaskStatus to,
 			TaskNotificationChange notification) {
 			import std.algorithm : canFind;
@@ -3534,7 +3917,7 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 	config.workspaces = [WorkspaceConfig(name: "local", root: fixture.workspaceRoot,
 		sandbox: workspaceSandbox)];
 
-	return new TaskSessionRunner(TaskSessionRunnerHost(
+	return makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 		bwrapCandidates: bwrapCandidates,
 		getTask: (int tid) {
@@ -3865,6 +4248,37 @@ unittest
 		delegate Agent(int) { assert(false, "An importable task must be rejected before building a launch"); });
 }
 
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : collectException;
+	import cydo.agent.contract : ResourceLiveState;
+	import cydo.protocol : TaskCapabilities, TaskResourceKind;
+
+	static final class NoResumeAgent : ClaudeCodeAgent
+	{
+		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		{
+			auto caps = super.capabilities(kind, state);
+			caps.resume = false;
+			return caps;
+		}
+	}
+
+	auto task = TaskData(1, "local", "/tmp/cydo-no-resume");
+	task.taskType = "test";
+	task.wasKilledByUser = true;
+	auto agent = new NoResumeAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => &task,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+	));
+
+	auto failure = collectException!AssertError(runner.startTaskSession(task.tid));
+	assert(failure !is null && failure.msg == "Task must support resume before spawning its session");
+	assert(task.wasKilledByUser);
+}
+
 version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 {
 	Nullable!DriverHistoryLaunch launch;
@@ -3975,7 +4389,7 @@ unittest
 	write(historyFile, "{\"type\":\"user\"}\n");
 
 	Agent agent = new ClaudeCodeAgent();
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(root, "cydo"),
 		getTask: (int tid) {
 			auto task = tid in tasks;
@@ -4042,7 +4456,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 			string[] lifecycle;
 			bool shutdownInProgress;
 			auto taskDir = buildPath(fixture.root, "tasks", "task");
-			auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+			auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 				getTask: (int tid) {
 					auto task = tid in tasks;
@@ -5544,7 +5958,7 @@ unittest
 	auto claude = new ClaudeCodeAgent;
 	auto codex = new CodexAgent;
 	int snapshots, historyUpdates;
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int) => &task,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, codex),
 		closeToolCalls: (int) {},
@@ -5552,6 +5966,7 @@ unittest
 		publishTaskSnapshot: (int) { snapshots++; },
 		broadcastHistoryOperations: (int) { historyUpdates++; },
 	));
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid));
 	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, claude);
 	assert(runner.taskAgent(task.tid) is claude);
 	assertThrown!Exception(runner.launchAgent(task.tid));
@@ -5867,7 +6282,7 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 
 	this(string fixtureRoot, TaskSessionRunnerHost host)
 	{
-		super(host);
+		super(withTestAdmissionDefaults(host));
 		sharedTmpPath_ = buildPath(fixtureRoot, "shared-tmp");
 		mkdirRecurse(sharedTmpPath_);
 	}
@@ -5995,7 +6410,7 @@ unittest
 {
 	import cydo.workflow.history.native_history : DriverHistoryTestAgent;
 
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	auto agent = new DriverHistoryTestAgent();
 	auto profile = NativeHistoryProfile(agent.driver, "/unused-profile");
 	auto resolution = runner.resolveHistoryAccess(agent, profile,
@@ -6695,7 +7110,7 @@ unittest
 	auto task = TaskData(1, "local", "/tmp/cydo-recovery-observer");
 	task.status = TaskStatus.active;
 	auto failure = new Exception("failed to persist recovery transition");
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) {
 			assert(tid == 1);
 			return &task;
@@ -6982,8 +7397,9 @@ unittest
 		tasks[1].taskType = "reader";
 		auto sandbox = unrestrictedLaunchTestSandbox();
 		sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, checkout, checkout);
 		auto agent = new LinkedWorktreeSandboxTestAgent();
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, checkout, checkout,
+			lookupAgent: (int) => cast(Agent) agent);
 		tasks[1].overrides.read_only = false;
 		tasks[1].worktreeTid = 2;
 		auto failure = collectException(runner.prepareTaskSessionLaunch(1, agent, types.byName("reader")));
@@ -6997,6 +7413,8 @@ unittest
 		assert(owned.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.rw);
 		auto forkFailure = collectException(runner.forkDestinationReadOnly(&tasks[1]));
 		assert(forkFailure && forkFailure.msg == failure.msg);
+		auto caps = runner.admitTask(tasks[1]).capabilities;
+		assert(!caps.fork && !caps.undo);
 
 		tasks[1].worktreeTid = 0;
 		auto absent = runner.prepareTaskSessionLaunch(1, agent, types.byName("reader"));
@@ -7648,15 +8066,16 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
 	import std.algorithm : canFind;
 
-	foreach (scenario; ["first launch", "already allocated", "startup recovery", "score failure", "native history"])
+	foreach (scenario; ["first launch", "already allocated", "startup recovery", "score failure", "native history", "removed recovery"])
 	{
 		auto persistence = Persistence(":memory:", Durability.fast);
-		auto name = scenario == "already allocated" ? "claude" : "rotation";
+		auto name = scenario == "removed recovery" ? "removed"
+			: scenario == "already allocated" ? "claude" : "rotation";
 		auto tid = persistence.createTask("local", "", name);
 		auto task = TaskData(tid, "local", "");
 		task.taskType = "worker";
 		task.agentName = name;
-		task.status = scenario == "startup recovery" ? TaskStatus.active : TaskStatus.pending;
+		task.status = scenario.canFind("recovery") ? TaskStatus.active : TaskStatus.pending;
 		if (scenario == "native history")
 		{
 			task.agentSessionId = "existing-history";
@@ -7668,7 +8087,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 		string[] observations;
 		string subject, body;
 		size_t allocations, lookups;
-		auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: id => id == tid ? &task : null,
 			currentConfig: () => &config,
 			snapshotTaskIds: () => [tid],
@@ -7688,6 +8107,8 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 				observations ~= "allocation published";
 			},
 			taskAgent: delegate TaskAgent(const TaskData* current) {
+				if (current.agentName == "removed")
+					return TaskAgent(resolveTaskAgentName(config, current.tid, current.agentName, current.agentBound), null);
 				if (current.agentName == "rotation")
 					return TaskAgent(resolveTaskAgentName(config, current.tid, current.agentName, current.agentBound),
 						current.agentBound ? null : new ClaudeCodeAgent);
@@ -7714,7 +8135,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 			recordChildTerminal: id => true,
 		));
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
-		if (scenario == "startup recovery")
+		if (scenario.canFind("recovery"))
 			runner.resumeInFlightTasks();
 		else
 			runner.resumeTask(tid).except((Exception e) {
@@ -7738,6 +8159,10 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 				assert(allocations == 1 && lookups == 0);
 				assert(task.agentName == "rotation" && persistence.loadTasks()[0].agentName == "rotation");
 				assert(body.canFind("Pool rotation"));
+				break;
+			case "removed recovery":
+				assert(allocations == 0 && lookups == 0);
+				assert(body.canFind("Unknown configured agent: removed"));
 				break;
 			case "native history":
 				assert(allocations == 0 && lookups == 0);

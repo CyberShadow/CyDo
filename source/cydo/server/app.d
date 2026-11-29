@@ -1,5 +1,7 @@
 module cydo.server.app;
 
+version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -61,21 +63,22 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv,
 	HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind,
 	LiveHistoryWatchTarget, ResolvedNativeHistoryContext,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind, resolveNativeHistoryContext;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
-import cydo.workflow.history.operations : compactionMechanism, selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
+import cydo.workflow.history.operations : compactionMechanism, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
-import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 version (unittest) import cydo.workflow.tasks.derived_text : makeTestDerivedTextJobs;
-import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
+import cydo.workflow.tasks.capabilities : taskCapabilities;
+import cydo.workflow.tasks.mutations : MutationReplySocket, TaskMutationService, TaskMutationServiceHost;
+version (unittest) import cydo.workflow.tasks.mutations : makeTestTaskMutationService;
 import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
 import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -83,7 +86,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
-import cydo.workflow.sessions.task_runner : HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -138,8 +141,7 @@ import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.text.title : truncateTitle;
-import cydo.workflow.history.jsonl_store : findNextUserUuid,
-	HistoryForkDestination;
+import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
 import cydo.workflow.workspace.worktree;
 
 private string[] changedTaskOverrides(const TaskOverrides current, const TaskOverrides replacement)
@@ -384,6 +386,7 @@ class App
 	private Persistence persistence;
 	private TaskLifecycle taskLifecycle;
 	private CydoConfig config;
+	private PreparedNativeHistoryEnv nativeHistoryEnv;
 	private Nullable!AgentScopeHost agentScopeHost_;
 	private string taskDirTemplate;
 	private DiscoveryService discoveryService;
@@ -556,6 +559,7 @@ class App
 		));
 		foreach (name, ref ac; config.agents)
 			agentsByName[name] = createConfiguredAppAgent(config, name);
+		nativeHistoryEnv = PreparedNativeHistoryEnv(config, agentsByName);
 		initializeDraftImageService();
 		transport = new TransportAdapter(
 			webDistDir,
@@ -613,7 +617,7 @@ class App
 			tryConfiguredAgent: &tryCreateConfiguredAppAgent,
 			resolveCurrentNativeHistoryContext: (Agent configured,
 				const ref ConfiguredNativeHistoryContext context) {
-				return resolveNativeHistoryContext(config, configured, context, agentScopeHost_, runtimeBase);
+				return resolveNativeHistoryContext(config, configured, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
 			},
 			loadSessionMetaCache: () => persistence.loadSessionMetaCache(),
 			withMutationTransaction: &withDiscoveryMutationTransaction,
@@ -732,7 +736,7 @@ class App
 			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
 				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 			},
-			taskAgent: (int tid) => taskSessionRunner.taskAgent(tid),
+			canReceiveAsk: (int tid) => currentTaskCapabilities(tasks[tid]).ask_target,
 			taskSystemPromptForMessage: &taskSystemPromptForMessage,
 			readPromptFile: &readPromptFile,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
@@ -876,7 +880,7 @@ class App
 			},
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
-			historyOperations: &historyOperationsForTask,
+			historyOperations: (int tid, Agent) => historyOperationsForTask(tid),
 			broadcastHistoryOperations: &scheduleHistoryOperations,
 			noteLiveBoundaryCandidate: (int tid, size_t seq, string event, string raw, int sourceLine,
 				LocalUserProvenance localUserProvenance) {
@@ -936,12 +940,15 @@ class App
 			observeUsageRejection: &planUsageService.observeRejection,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			taskDir: &taskPathResolver.taskDir,
+			captureTaskDir: &taskPathResolver.captureTaskDir,
 			outputPath: &taskPathResolver.outputPath,
 			effectiveCwd: &taskPathResolver.effectiveCwd,
 			worktreePath: &taskPathResolver.worktreePath,
 			currentConfig: () => &config,
+			currentNativeHistoryEnv: () => &nativeHistoryEnv,
 			currentAgentScopeHost: () => agentScopeHost_,
 			permissionSettings: &permissionSettings,
+			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			reportMcpToolDescriptionLimit: &reportMcpToolDescriptionLimit,
 			resolveSharedTmpPath: &resolveSharedTmpPath,
 			mcpSocketPath: () => transport.mcpSocketPath,
@@ -1040,11 +1047,6 @@ class App
 			sessionForTask: &sessionForTask,
 			writableSession: &taskSessionRunner.writableSession,
 			historyOwner: &taskSessionRunner.historyOwner,
-			prepareOperationSessionLaunch: (int tid, TaskAgent taskAgent,
-				TaskTypeDef* typeDef) {
-				return taskSessionRunner.prepareOperationSessionLaunch(tid,
-					taskAgent, typeDef);
-			},
 			taskTypeForProject: (string projectPath, string taskTypeName) {
 				return taskTypeCatalog.getTaskTypesForProject(projectPath).byName(taskTypeName);
 			},
@@ -1076,10 +1078,8 @@ class App
 			requireLiveHistoryLaunch: (int tid, const ref HistoryAccess access) {
 				return taskSessionRunner.requireLiveHistoryLaunch(tid, access);
 			},
-			openCodexForkSourceOperation: (int tid,
-				const ref HistoryAccess access) {
-				return taskSessionRunner.openCodexForkSourceOperation(tid, access);
-			},
+			captureCodexHistorySource: &taskSessionRunner.captureCodexHistorySource,
+			openCodexForkSourceOperation: &taskSessionRunner.openCodexForkSourceOperation,
 			nativeSessionState: &nativeSessionState,
 			historyOperationsChanged: &scheduleHistoryOperations,
 			readHistorySnapshot: (int tid, HistoryAccess access) =>
@@ -1087,7 +1087,21 @@ class App
 			validateHistorySnapshot: &historyPipeline.validateHistorySnapshot,
 			attachClaudeRewindPrefix: &jsonlTracker.attachClaudeRewindPrefix,
 			prepareHistoryForkDestination: &prepareHistoryForkDestination,
-			validateForkDestination: (const TaskData* td) { taskSessionRunner.forkDestinationReadOnly(td); },
+			admitTaskAction: &admitTaskAction,
+			reportTaskRefusal: (MutationReplySocket reply, int tid, const ref TaskActionDecision decision) {
+				string command;
+				switch (decision.action)
+				{
+				case TaskAction.fork: command = "fork_task"; break;
+				case TaskAction.undo: command = "undo_task"; break;
+				case TaskAction.edit_message: command = "edit_message"; break;
+				case TaskAction.edit_raw_event: command = "edit_raw_event"; break;
+				default: assert(0);
+				}
+				reportTaskRefusal(reply, tid, decision, command);
+			},
+			captureHistoryOperationLaunch: &taskSessionRunner.captureHistoryOperationLaunch,
+			prepareHistoryOperationLaunch: &taskSessionRunner.prepareHistoryOperationLaunch,
 			invalidateJsonlLineage: (int tid) {
 				auto td = tid in tasks;
 				assert(td !is null,
@@ -1732,6 +1746,92 @@ class App
 		return a.projectPath.length > 0 && a.projectPath == b.projectPath;
 	}
 
+	private static Nullable!TaskAction commandAction(string command)
+	{
+		switch (command)
+		{
+		case "message":
+			return Nullable!TaskAction(TaskAction.send);
+		case "interrupt":
+			return Nullable!TaskAction(TaskAction.interrupt);
+		case "kill", "close_stdin":
+			return Nullable!TaskAction(TaskAction.stop);
+		case "resume":
+			return Nullable!TaskAction(TaskAction.resume);
+		case "fork_task":
+			return Nullable!TaskAction(TaskAction.fork);
+		case "undo_task":
+			return Nullable!TaskAction(TaskAction.undo);
+		case "edit_message":
+			return Nullable!TaskAction(TaskAction.edit_message);
+		case "edit_raw_event":
+			return Nullable!TaskAction(TaskAction.edit_raw_event);
+		case "unsend_message":
+			return Nullable!TaskAction(TaskAction.unsend);
+		case "set_draft", "remove_draft_images":
+			return Nullable!TaskAction(TaskAction.draft);
+		case "set_task_type", "set_entry_point", "set_agent_name", "set_task_overrides", "set_draft_selection":
+			return Nullable!TaskAction(TaskAction.configure);
+		case "permission_prompt_response", "permission_prompt_cancel_timeout",
+			"ask_user_response", "set_ask_user_draft", "set_permission_draft":
+			return Nullable!TaskAction(TaskAction.respond);
+		case "approve_retry":
+			return Nullable!TaskAction(TaskAction.approve_retry);
+		case "set_archived", "set_task_title", "dismiss_attention",
+			"suggestion_feedback", "delete_task":
+			return Nullable!TaskAction(TaskAction.manage);
+		case "promote_task":
+			return Nullable!TaskAction(TaskAction.promote);
+		case "background_tool_call":
+			return Nullable!TaskAction(TaskAction.background_tool_call);
+		default:
+			return Nullable!TaskAction.init;
+		}
+	}
+
+	private TaskActionDecision admitTaskAction(int tid, TaskAction action)
+	{
+		return taskSessionRunner.admitTask(tasks[tid]).decide(action);
+	}
+
+	private static string taskRefusalReason(const ref TaskActionDecision decision, string command)
+	{
+		auto refusal = decision.refusal.get;
+		return refusal.kind == TaskRefusal.Kind.unsupported
+			? "This task does not support " ~ command : refusal.reason;
+	}
+
+	private void reportTaskRefusal(MutationReplySocket reply, int tid,
+		const ref TaskActionDecision decision, string command)
+	{
+		auto reason = taskRefusalReason(decision, command);
+		reply.sendError(tid, reason);
+		if (decision.refusal.get.kind != TaskRefusal.Kind.unavailableAgent)
+			return;
+		string subject;
+		switch (command)
+		{
+		case "permission_prompt_response", "permission_prompt_cancel_timeout":
+			subject = "Permission denied";
+			break;
+		case "resume":
+			subject = "Failed to resume session";
+			break;
+		case "fork_task":
+			subject = "Fork failed";
+			break;
+		case "undo_task":
+			subject = "Undo failed";
+			break;
+		default:
+			return;
+		}
+		reportUnavailableTaskAgent(tid, subject, reason);
+		broadcastTaskUpdate(tid);
+	}
+
+	version (unittest) private bool delegate(string command, Nullable!TaskActionDecision) interceptTaskCommand;
+
 	private void handleWsMessage(WebSocketAdapter ws, string text)
 	{
 		WsMessage json;
@@ -1786,20 +1886,38 @@ class App
 			return;
 		}
 
+		version (unittest) Nullable!TaskActionDecision gateDecision;
 		auto task = json.tid in tasks;
-		if (task !is null && task.status == TaskStatus.importable
-			&& json.type != "request_history" && json.type != "promote_task")
+		// Browser submissions check send after nonce deduplication.
+		if (task !is null && json.type != "message" && json.type != "request_history")
 		{
-			enum reason = "Import this session before using task commands";
-			if (json.correlation_id.length &&
-				(json.type == "set_draft" || json.type == "remove_draft_images" || settingWrite))
-				return finishTaskWrite(ws, json, reason);
-			if (json.type == "undo_task")
-				TaskMutationService.rejectUndoTask(ws, json, reason);
-			else
-				ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
-			return;
+			auto action = commandAction(json.type);
+			if (!action.isNull)
+			{
+				auto decision = admitTaskAction(json.tid, action.get);
+				version (unittest) gateDecision = decision;
+				if (!decision.admitted)
+				{
+					if (json.correlation_id.length &&
+						(json.type == "set_draft" || json.type == "remove_draft_images" || settingWrite))
+						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
+					auto reply = json.type == "undo_task"
+						? MutationReplySocket.forUndo((Data data) => ws.send(data), json)
+						: MutationReplySocket((Data data) => ws.send(data));
+					return reportTaskRefusal(reply, json.tid, decision, json.type);
+				}
+			}
+			else if (task.status == TaskStatus.importable)
+			{
+				ws.send(Data(toJson(ErrorMessage("error", "Import this session before using task commands", json.tid)).representation));
+				return;
+			}
 		}
+
+		version (unittest)
+			if (json.type != "message" && interceptTaskCommand !is null
+				&& interceptTaskCommand(json.type, gateDecision))
+				return;
 
 		switch (json.type)
 		{
@@ -2624,7 +2742,7 @@ class App
 		auto access = resolution.requireAccess();
 		auto candidate = tryAgentByName(context.agentName);
 		assert(candidate !is null);
-		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_, runtimeBase);
+		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
 		if (!resolved.profile.sameHistory(access.profile))
 		{
 			string explanation;
@@ -3362,12 +3480,6 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		auto task = &tasks[tid];
-		if (auto refusal = taskLaunchRefusal(*task))
-		{
-			ws.send(Data(toJson(ErrorMessage("error", refusal, tid)).representation));
-			return;
-		}
 		@JSONPartial static struct DeniedCall
 		{
 			string tool_name;
@@ -3401,16 +3513,11 @@ class App
 	{
 		BrowserSubmissionRejectionKind kind;
 		string reason;
+		TaskAgentUnavailable unavailableAgent;
+		bool workspaceUnavailable;
 	}
 
-	private string browserLaunchRefusal(ref const TaskData td)
-	{
-		if (!taskAlive(td.tid) || taskSessionRunner.sessionEnding(td.tid))
-			return taskLaunchRefusal(td);
-		return null;
-	}
-
-	private BrowserSubmissionRefusal browserSubmissionRefusal(int tid, ulong lineage)
+	private BrowserSubmissionRefusal browserSubmissionRefusal(int tid, ulong lineage, Agent* probeAgent = null)
 	{
 		auto td = tid in tasks;
 		if (td is null)
@@ -3422,11 +3529,21 @@ class App
 		if (auto refusal = nativeUndoDeliveryRefusal(td))
 			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.native_undo_refused,
 				refusal);
+		auto send = taskSessionRunner.admitTask(*td).decide(TaskAction.send);
+		if (probeAgent !is null)
+			*probeAgent = send.agent;
+		if (!send.admitted)
+		{
+			auto reason = taskRefusalReason(send, "message");
+			if (send.refusal.get.kind == TaskRefusal.Kind.launch)
+				return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.validation, reason, null, true);
+			auto unavailable = send.refusal.get.kind == TaskRefusal.Kind.unavailableAgent
+				? new TaskAgentUnavailable(send.refusal.get.agentState, reason) : null;
+			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.delivery_failed, reason, unavailable);
+		}
 		if (isArchiveTransitioning(tid))
 			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.task_archiving,
 				"Task is being archived");
-		if (auto refusal = browserLaunchRefusal(*td))
-			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.validation, refusal);
 		if (auto refusal = taskTypeLoadRefusal(td.projectPath))
 			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.validation, refusal);
 		return BrowserSubmissionRefusal.init;
@@ -3446,7 +3563,7 @@ class App
 				}
 	}
 
-	private bool validateBrowserMessageNonce(WebSocketAdapter ws, string nonce, int tid)
+	private static bool isValidBrowserMessageNonce(string nonce)
 	{
 		import std.uuid : UUIDParsingException, parseUUID;
 		try
@@ -3460,6 +3577,13 @@ class App
 		{
 			// Report malformed input through the same rejection path.
 		}
+		return false;
+	}
+
+	private bool validateBrowserMessageNonce(WebSocketAdapter ws, string nonce, int tid)
+	{
+		if (isValidBrowserMessageNonce(nonce))
+			return true;
 		sendBrowserSubmissionRejected(ws, nonce, tid,
 			BrowserSubmissionRejectionKind.invalid_message_nonce,
 			"Message correlation id must be a canonical lowercase non-nil UUID");
@@ -3497,8 +3621,6 @@ class App
 				"Task is no longer available");
 			return;
 		}
-		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
-			return;
 		if (auto cancellation = msgNonce in td.cancelledNonces)
 		{
 			sendBrowserSubmissionRejected(ws, msgNonce, tid, cancellation.kind, cancellation.reason);
@@ -3512,8 +3634,27 @@ class App
 		if (msgNonce in td.inFlightUiNonceLineage)
 			return;
 		const submissionLineage = td.history.lineage;
-		auto workspaceRefusal = browserLaunchRefusal(*td);
-		auto agent = taskAgent(td).agent is null ? null : taskSessionRunner.taskAgent(tid);
+		Agent agent;
+		auto eligibility = browserSubmissionRefusal(tid, submissionLineage, &agent);
+		if (eligibility.kind == BrowserSubmissionRejectionKind.delivery_failed && eligibility.reason.length)
+		{
+			if (isValidBrowserMessageNonce(msgNonce))
+			{
+				if (eligibility.unavailableAgent !is null)
+					rejectUnavailableBrowserSubmission(ws, tid, msgNonce, eligibility.unavailableAgent);
+				else
+					sendBrowserSubmissionRejected(ws, msgNonce, tid, eligibility.kind, eligibility.reason);
+			}
+			else
+				ws.send(Data(toJson(ErrorMessage("error", eligibility.reason, tid)).representation));
+			return;
+		}
+		version (unittest)
+			if (interceptTaskCommand !is null && interceptTaskCommand(json.type, Nullable!TaskActionDecision.init))
+				return;
+		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
+			return;
+		auto workspaceRefusal = eligibility.workspaceUnavailable ? eligibility.reason : null;
 		if (agent !is null && agent.driver == AgentDriver.claude)
 		{
 			bool delivered;
@@ -3612,7 +3753,10 @@ class App
 		{
 			if (td !is null)
 				releaseUiNonceLease(td, msgNonce, submissionLineage, refusal.kind, refusal.reason);
-			sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
+			if (refusal.unavailableAgent !is null)
+				rejectUnavailableBrowserSubmission(ws, tid, msgNonce, refusal.unavailableAgent);
+			else
+				sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
 			return;
 		}
 		scope (failure) releaseUiNonceLease(td, msgNonce, submissionLineage);
@@ -3689,6 +3833,13 @@ class App
 		}).except(&failFast).ignoreResult();
 	}
 
+	private void rejectUnavailableBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
+		TaskAgentUnavailable failure)
+	{
+		reportUnavailableTaskLaunch(tid, failure);
+		rejectBrowserSubmission(ws, tid, msgNonce, failure);
+	}
+
 	private void rejectBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce, Exception e)
 	{
 		auto task = tid in tasks;
@@ -3697,7 +3848,7 @@ class App
 		const unavailable = cast(TaskAgentUnavailable) e !is null;
 		if (kind != BrowserSubmissionRejectionKind.session_ended
 			&& kind != BrowserSubmissionRejectionKind.history_cancelled
-			&& (task.status != TaskStatus.failed || (unavailable && (task.agentBound || taskAlive(tid)))))
+			&& (task.status != TaskStatus.failed || (unavailable && taskAlive(tid))))
 		{
 			if (unavailable)
 				reportUnavailableTaskAgent(tid, "Failed to submit message", e.msg);
@@ -3785,29 +3936,26 @@ class App
 		if (tid < 0 || tid !in tasks)
 			return;
 		auto td = &tasks[tid];
-		if (auto refusal = taskLaunchRefusal(*td))
+		void refuse(string reason)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", refusal, tid)).representation));
-			return;
+			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		}
-		if (td.archived)
-			return;
-		if (isArchiveTransitioning(tid))
-			return;
-		// Only resume if we have an agent session ID and no running process
+		if (td.archived || isArchiveTransitioning(tid))
+			return refuse("Unarchive this task before resuming it");
 		if (td.agentSessionId.length == 0)
-			return;
-		if (taskAlive(tid) || (td.processQueue.alivePending && !td.processQueue.deadPending))
-			return;
+			return refuse("This task has no saved session to resume");
+		if (!td.ending && !td.processQueue.deadPending
+			&& (taskAlive(tid) || td.processQueue.alivePending))
+			return refuse("This session is already running or starting");
 		if (taskSessionRunner.forkSourceOperationInProgress(tid))
-			return;
+			return refuse("Wait for the history operation before resuming this session");
 
 		try
 			taskSessionRunner.preflightRetryableTaskLaunch(tid);
 		catch (PrivilegedTaskOverrideRefusal e)
 		{
 			historyPipeline.appendTaskDiagnostic(tid, "Failed to resume session", e.msg);
-			return;
+			return refuse(e.msg);
 		}
 		bool reopensChild = reopensForUser(td);
 		void markAlive()
@@ -4120,7 +4268,7 @@ class App
 	private void initializeDraftImageService()
 	{
 		draftImages = new DraftImageService(&persistence, (int tid) => tid in tasks,
-			&clientHub.broadcast);
+			(ref TaskData task) => currentTaskCapabilities(task).draft, &clientHub.broadcast);
 	}
 
 	private long draftImageSequence()
@@ -4519,9 +4667,14 @@ class App
 	{
 		auto outcome = preparePrompt(prepare);
 		if (auto failure = cast(TaskAgentUnavailable) outcome.rejection)
-			if (!tasks[tid].agentBound && !taskAlive(tid))
-				taskSessionRunner.reportLaunchFailure(tid, failure);
+			reportUnavailableTaskLaunch(tid, failure);
 		return outcome;
+	}
+
+	private void reportUnavailableTaskLaunch(int tid, TaskAgentUnavailable failure)
+	{
+		if (!taskAlive(tid))
+			taskSessionRunner.reportLaunchFailure(tid, failure);
 	}
 
 	private string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
@@ -5155,7 +5308,7 @@ class App
 		auto access = resolution.requireAccess();
 		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false,
 			TaskIsolationOverrides(task.overrides));
-		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_, runtimeBase);
+		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
 		enforce(resolved.profile.sameHistory(access.profile) && task.agentSessionId == access.sessionId,
 			"Import preview for session " ~ access.sessionId ~ " belongs to " ~ access.profile.root
 				~ " but the selected checkout resolves to " ~ resolved.profile.root);
@@ -5174,7 +5327,7 @@ class App
 				continue;
 			ResolvedNativeHistoryContext resolved;
 			try
-				resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_, runtimeBase);
+				resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
 			catch (Exception e)
 			{
 				failure = e.msg;
@@ -5270,30 +5423,17 @@ class App
 		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 	}
 
-	private HistoryForkDestination prepareHistoryForkDestination(int sourceTid)
+	private HistoryForkDestination prepareHistoryForkDestination(int tid, const ref HistoryAccess access,
+		const ref HistoryOperationLaunchContext destination)
 	{
-		import std.exception : enforce;
 		import std.uuid : randomUUID;
 
-		auto td = sourceTid in tasks;
-		assert(td !is null, "History fork destination requires an existing source task");
-		auto context = taskSessionRunner.forkDestinationHistoryContext(td);
-		auto source = resolveTaskHistory(sourceTid);
-		enforce(source.kind == TaskHistoryResolutionKind.access,
-			"History fork destination requires readable source history");
-		auto sourceAccess = source.requireAccess();
-		auto agent = taskAgent(sourceTid).agent;
-		enforce(agent !is null, "History fork destination requires a configured agent");
-		enforce(agent.driver == sourceAccess.agent.driver,
-			"Generic history forks cannot convert between native history drivers");
-		auto resolved = resolveNativeHistoryContext(config, agent, context, agentScopeHost_, runtimeBase);
-		enforce(resolved.profile.root == sourceAccess.profile.root,
-			"Generic history forks cannot move between native history profiles");
+		auto agent = cast(Agent) destination.history.agent;
 		auto sessionId = randomUUID().toString();
-		return HistoryForkDestination(sessionId,
-			agent.createHistoryForkDestination(sessionId, sourceAccess.path,
-				resolved.profile));
+		return HistoryForkDestination(sessionId, agent.createHistoryForkDestination(
+			sessionId, access.path, destination.history.profile));
 	}
+
 
 	private TaskAgent taskAgent(const TaskData* task)
 	{
@@ -5962,7 +6102,7 @@ class App
 	{
 		auto name = taskAgent(task).name.require();
 		if (auto binding = taskSessionRunner.sessionBinding(task.tid))
-			return binding.permissions;
+			return binding.sessionConfig.permissions;
 		return resolvePermissionSettings(config, name, task.workspace);
 	}
 
@@ -6263,7 +6403,7 @@ class App
 		{
 			auto context = ConfiguredNativeHistoryContext(record.agentName,
 				workspace, task.repoPath, false, TaskIsolationOverrides(task.overrides));
-			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, agentScopeHost_, runtimeBase);
+			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, agentScopeHost_, runtimeBase, &nativeHistoryEnv);
 		}
 		catch (Exception e)
 			return e.msg;
@@ -6344,6 +6484,7 @@ class App
 		td.status = TaskStatus.completed;
 		importableScanRecords_.remove(tid);
 		broadcastTaskUpdate(tid);
+		scheduleHistoryOperations(tid);
 	}
 
 	private void configureHeicConverter()
@@ -6421,7 +6562,9 @@ class App
 
 		auto jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
 		const authLifetimeChanged = candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds();
+		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
 		config = candidate;
+		nativeHistoryEnv = historyEnv;
 		poolAllocator.commit(pools);
 		if (jailChanged)
 			configureHeicConverter();
@@ -6682,48 +6825,38 @@ class App
 
 	private TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null)
 	{
-		auto selection = taskAgent(&task);
-		auto configured = selection.agent;
-		auto binding = taskSessionRunner.sessionBinding(task.tid);
-		auto agent = binding is null ? configured : cast(Agent) binding.agent;
+		auto admission = taskSessionRunner.admitTask(task);
 		if (resolved !is null)
-			*resolved = configured;
+			*resolved = admission.displayAgent;
 		if (runtime !is null)
-			*runtime = agent;
-		auto caps = taskCapabilities(task, agent);
-		if (task.status == TaskStatus.importable)
-			return caps;
-		if (selection.name.state == TaskAgentState.unallocatedPool)
-			return TaskCapabilities(send: true, draft: true, configure: true, manage: true,
-				ask_target: caps.ask_target);
-		if (configured is null)
-		{
-			caps.send = false;
-			caps.respond = false;
-			caps.ask_target = false;
-			caps.resume = false;
-			caps.unsend = false;
-			caps.background_tool_call = false;
-			caps.undo = false;
-		}
-		caps.fork = caps.fork && configured !is null && agent.driver == configured.driver;
-		return caps;
+			*runtime = admission.runtimeAgent;
+		return admission.capabilities;
 	}
 
-	private HistoryOperations historyOperationsForTask(int tid, Agent agent)
+	private HistoryOperations historyOperationsForTask(int tid)
 	{
-		auto operations = selectHistoryOperations(agent.driver,
+		if (tasks[tid].status == TaskStatus.importable)
+			return HistoryOperations.init;
+		auto admission = taskSessionRunner.admitTask(tasks[tid]);
+		auto fork = admission.decide(TaskAction.fork);
+		auto undo = admission.decide(TaskAction.undo);
+		auto editMessage = admission.decide(TaskAction.edit_message);
+		auto editRawEvent = admission.decide(TaskAction.edit_raw_event);
+		auto runtime = admission.runtimeAgent;
+		auto operations = runtime is null ? HistoryOperations.init : selectHistoryOperations(runtime.driver,
 			nativeSessionState(tid), servedHistoryMode(tid));
-		if (!currentTaskCapabilities(tasks[tid]).fork)
+		if (!fork.admitted)
 			operations.fork = operations.fork.init;
-		operations.edit_message = supportsMessageEditing(agent);
-		operations.edit_raw_event = supportsRawEventEditing(agent);
+		if (!undo.admitted)
+			operations.undo = operations.undo.init;
+		operations.edit_message = editMessage.admitted;
+		operations.edit_raw_event = editRawEvent.admitted;
 		auto session = sessionForTask(tid);
 		if (session !is null)
 			operations.compact = liveCompactOperation(tid, session, taskSessionRunner.liveHistoryBinding(tid, session));
 		else
 		{
-			auto configured = taskAgent(tid).agent;
+			auto configured = admission.displayAgent;
 			if (configured !is null)
 			{
 				auto mechanism = compactionMechanism(configured.driver);
@@ -6744,7 +6877,7 @@ class App
 	private HistoryOperations resolvedHistoryOperationsForTask(int tid, const ref TaskHistoryResolution resolution)
 	{
 		return resolution.kind == TaskHistoryResolutionKind.access
-			? historyOperationsForTask(tid, resolution.requireAccess().agent)
+			? historyOperationsForTask(tid)
 			: HistoryOperations.init;
 	}
 
@@ -7410,7 +7543,7 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int id) => id in app.tasks,
 	));
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskAgent: &app.taskAgent));
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	app.tasks[tid].taskType = "implement";
@@ -7516,7 +7649,7 @@ version (unittest) private void withShutdownTestApp(void delegate(App) test)
 	withAgentProcessRegistryForTest({
 		auto configScratch = TestDir("a");
 		auto app = new App(configScratch.path);
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			taskAgent: &app.taskAgent));
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
@@ -7600,7 +7733,7 @@ unittest
 		host.startJsonlWatch = &app.jsonlTracker.startJsonlWatch;
 		host.finalReconcileJsonlIfPresent = &app.jsonlTracker.finalReconcileJsonlIfPresent;
 		host.stopJsonlWatch = &app.jsonlTracker.stopJsonlWatch;
-		auto runner = new TaskSessionRunner(host);
+		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
 		app.bindJsonlTrackerToTasks();
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
@@ -8143,11 +8276,16 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 			host.taskAgent = &app.taskAgent;
 		if (host.currentConfig is null)
 			host.currentConfig = () => &app.config;
+		if (host.currentNativeHistoryEnv is null)
+			host.currentNativeHistoryEnv = () => &app.nativeHistoryEnv;
 		if (host.currentAgentScopeHost is null)
 			host.currentAgentScopeHost = () => app.agentScopeHost_;
-		super(host);
+		super(withTestAdmissionDefaults(host));
 		binding = SessionBinding(session, new TestCodexPromptAgent);
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
+		foreach (tid, ref task; app.tasks)
+			if (task.processQueue is null)
+				task.processQueue = new TaskProcessQueue(makeProcessQueueSF(tid));
 	}
 
 	override const(SessionBinding)* sessionBinding(int tid)
@@ -8247,7 +8385,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 	{
 		import std.file : mkdirRecurse;
 
-		super(host);
+		super(withTestAdmissionDefaults(host));
 		checkWorkspace_ = checkWorkspace;
 		sharedTmpPath_ = buildPath(fixtureRoot, "shared-tmp");
 		mkdirRecurse(sharedTmpPath_);
@@ -8509,6 +8647,7 @@ unittest
 		bool archived = false)
 	{
 		app.tasks[tid] = TaskData(tid, workspace, projectPath);
+		app.tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
 		app.tasks[tid].parentTid = parentTid;
 		app.tasks[tid].archived = archived;
 	}
@@ -8867,7 +9006,7 @@ version (unittest) private final class GatedSubmissionFixture
 			},
 			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
-			historyOperations: &app.historyOperationsForTask,
+			historyOperations: (int tid, Agent) => app.historyOperationsForTask(tid),
 			sendReplaySupplementalState: &app.sendHistoryReplaySupplementalState,
 			onHistorySubscribed: &app.onHistorySubscribed,
 			broadcastHistoryOperations: (int) {},
@@ -8899,7 +9038,7 @@ version (unittest) private final class GatedSubmissionFixture
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
 		app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
-		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
+		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	}
 
 }
@@ -8927,6 +9066,34 @@ unittest
 
 	assert(results.length == 1 && results[0].isError);
 	assert(task.status == TaskStatus.alive && task.turns.quiescent);
+}
+
+@("A live Codex task revokes Undo when its configured alias is removed or becomes a pool")
+unittest
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest, readyCodexSessionForTest;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+
+	auto scratch = TestDir("codex-undo-availability");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.agentSessionId = "native";
+	void delegate(int) confirmedExit;
+	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	scope (exit) confirmedExit(0);
+	readyCodexSessionForTest(session);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+	assert(session.threadIdle && app.currentTaskCapabilities(*task).undo);
+
+	app.config.agents.remove("test");
+	assert(!app.currentTaskCapabilities(*task).undo);
+	app.config.agents.pools["test"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+	assert(!app.currentTaskCapabilities(*task).undo);
 }
 
 @("Known system acceptance precedes the Codex echo and preserves a wait entered during flush")
@@ -9021,10 +9188,11 @@ unittest
 		session.onLiveTurn = (string) {};
 		session.onOutput = (TranslatedEvent event) => app.historyPipeline.broadcastTask(tid, event);
 
-		app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
+		app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
 			getTask: (int lookupTid) => lookupTid in app.tasks,
 			historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
+
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
 			servedHistoryMode: (int) => CodexHistoryMode.paginated,
@@ -9341,7 +9509,7 @@ unittest
 	app.tasks[tid].status = TaskStatus.alive;
 	assert(session.idle && app.taskSessionRunner.canWrite(tid, session));
 	assert(app.taskSessionRunner.historyOwner(tid) == HistoryOwner.unbound);
-	auto operations = app.historyOperationsForTask(tid, app.agentsByName["claude"]);
+	auto operations = app.historyOperationsForTask(tid);
 	assert(operations.compact.mechanism == CompactionMechanism.claude_command);
 	assert(!operations.compact.ready);
 
@@ -9383,9 +9551,14 @@ unittest
 	auto transcript = buildPath(scratch.sub("projects"), sessionId ~ ".jsonl");
 	write(transcript, "");
 	agent.registerHistoryPath(sessionId, transcript, profile);
-	auto host = TaskSessionRunnerHost(getTask: (int id) => id in app.tasks);
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.config,
+		currentNativeHistoryEnv: () => &app.nativeHistoryEnv,
+		taskTypeCatalog: app.taskTypeCatalog,
+	);
 	configureControllableSessionHost(host, agent);
-	auto runner = new TaskSessionRunner(host);
+	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
 	runner.installControllableSession(tid, driver.session, agent, profile, sessionId);
 
@@ -9523,8 +9696,18 @@ unittest
 		else if (mode == 1)
 			app.agentsByName["claude"] = app.agentsByName["test"];
 
+		if (mode == 2)
+		{
+			import cydo.agent.drivers.codex.history : CodexHistoryMode;
+
+			td.history.reset(Watermark.driverServed());
+			LoadedHistory loaded;
+			td.history.completeDriverLoad(td.history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);
+		}
+
 		auto caps = app.currentTaskCapabilities(*td);
 		assert(caps.send == (mode != 0) && !caps.fork);
+		assert(caps.respond == (mode != 0) && caps.unsend == (mode == 1));
 		enum nonce = "00000000-0000-4000-8000-000000000077";
 		app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "bound agent send", nonce));
 		drainNextTicks();
@@ -9535,8 +9718,16 @@ unittest
 			assert(fixture.session.sendCalls == 1);
 			assert(fixture.session.nativeSubmissionUuids == [boundClaude ? nonce : null]);
 			assert(td.nativeSubmissionCount == (boundClaude ? 1 : 0));
-			fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
+			fixture.session.accept(0, boundClaude
+				? AgentSubmissionReceipt.localEnqueued : AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
+			if (!boundClaude)
+			{
+				assert(nonce in td.recentNonces);
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "bound agent send", nonce));
+				assert(fixture.session.sendCalls == 1);
+				assert(fixture.socket.sent[$ - 1].canFind("duplicate"));
+			}
 		}
 
 		if (mode == 0)
@@ -9577,6 +9768,83 @@ unittest
 				"A live Codex session needs the same prompt in the message");
 		}
 	}
+}
+
+@("live Claude middle-turn undo requires a compatible configured alias")
+unittest
+{
+	import cydo.protocol : HistoryBoundaryKind;
+	import cydo.domain.tasks.history_operations : HistoryOperation;
+		import cydo.workflow.history.operations : allowsOperation;
+
+	auto workspaceScratch = TestDir("a");
+	auto workspace = workspaceScratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", workspace);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.agentSessionId = "undo-session";
+	auto claude = app.agentsByName["claude"];
+	fixture.configureInitialSubmission(workspace);
+	app.config.sandbox = SandboxConfig(
+		isolate_filesystem: SetInfo!bool(false),
+		isolate_processes: SetInfo!bool(false),
+		isolate_environment: SetInfo!bool(false),
+	);
+	app.config.sandbox.env["HOME"] = workspace;
+	auto profile = buildPath(workspace, "claude-profile");
+	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = claude;
+	runner.binding.profile = NativeHistoryProfile(AgentDriver.claude, profile);
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: delegate TaskData*(int) {
+			assert(0, "An incompatible destination must be refused before entering Undo");
+		},
+	));
+
+	const boundary = HistoryBoundary("before:middle", HistoryBoundaryKind.user, "");
+	assert(app.taskAlive(tid));
+	assert(runner.resolveHistoryChildDestination(*task, claude, runner.binding.profile)
+		.profile.sameHistory(runner.binding.profile));
+	assert(app.currentTaskCapabilities(*task).undo);
+	assert(allowsOperation(boundary, false, app.historyOperationsForTask(tid),
+		HistoryOperation.undo));
+
+	void assertUndoRefused(string reason, bool diagnostic = false)
+	{
+		assert(app.taskSessionRunner.taskAgent(tid) is claude);
+		assert(!app.currentTaskCapabilities(*task).undo);
+		assert(!allowsOperation(boundary, false, app.historyOperationsForTask(tid),
+			HistoryOperation.undo));
+		foreach (preview; [true, false])
+		{
+			auto before = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "undo_task", tid: tid,
+				anchor: boundary.anchor, dry_run: preview, revert_conversation: true,
+				correlation_id: preview ? "middle-undo-preview" : null)));
+			assert(fixture.socket.sent.length > before);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message == reason);
+			assert(diagnostic == (fixture.socket.sent.length > before + 1));
+			if (preview)
+				assert(error.operation == "undo_preview" && error.correlation_id == "middle-undo-preview");
+		}
+	}
+
+	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = profile ~ "-changed";
+	assertUndoRefused("Undo failed: History children cannot move between native history profiles");
+
+	app.agentsByName.remove("claude");
+	app.config.agents.remove("claude");
+	assertUndoRefused("Unknown configured agent: claude", true);
+
+	app.config.agents["claude"] = app.config.agents["test"];
+	app.agentsByName["claude"] = app.agentsByName["test"];
+	assertUndoRefused("Undo failed: History children cannot convert between native history drivers");
 }
 
 // A turn/start reply received just before EOF must commit and ACK while
@@ -10524,6 +10792,8 @@ unittest
 {
 	import std.conv : to;
 
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
 	app.persistence = Persistence(":memory:", Durability.fast);
@@ -10536,12 +10806,14 @@ unittest
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int tid) => tid in app.tasks,
 	));
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+	auto agent = new ClaudeCodeAgent;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		afterWorkspacesSettled: lookup => resolve().then(lookup),
+		canReceiveAsk: (int tid) => true,
 		tasksShareWorkspace: (int, int) => true,
 		shuttingDown: () => false,
 		persistInsertQuestion: &app.persistence.insertQuestion,
@@ -10601,8 +10873,9 @@ version (unittest) private final class PendingBatchDeletionFixture
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: (int tid) => tid in app.tasks,
 		));
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			canReceiveAsk: (int tid) => true,
 			validateContinuationLaunch: &app.validateContinuationLaunch,
 			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
@@ -10730,7 +11003,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 
 		auto agent = new TestClaudePromptAgent;
 		string diagnostic;
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
 			snapshotTaskIds: () => [f.deleted],
 			isSingletonTask: (const TaskData*) => false,
@@ -10830,10 +11103,11 @@ unittest
 
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	runner.binding.agent = agent;
-	runner.binding.permissions = resolvePermissionSettings(app.config, task.agentName, task.workspace);
+	runner.binding.sessionConfig.permissions = resolvePermissionSettings(app.config, task.agentName, task.workspace);
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 		appendTaskDiagnostic: (int id, string subject, string reason) {},
+		canReceiveAsk: (int tid) => true,
 		getTask: (int id) => id in app.tasks,
 		taskTypesForProject: (string path) => TaskTypeDef[].init,
 		entryPointsForProject: (string path) => UserEntryPointDef[].init,
@@ -11323,7 +11597,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	auto childTid = createForkTask(app.persistence, fixture.tid, "fork-session",
 		app.tasks[fixture.tid].projectPath, "local", "Fork source");
 	app.persistence.setDraft(childTid, "fork draft");
@@ -12139,7 +12413,7 @@ unittest
 			return snapshots;
 		},
 	), new TreeTurns);
-	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
+	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
 	auto runner = new GatedSubmissionRunner(fixture.app, fixture.session, true);
 	size_t launchCount;
 	bool launchSawAssignedWorktree;
@@ -12559,7 +12833,7 @@ unittest
 
 		this(TaskSessionRunnerHost host)
 		{
-			super(host);
+			super(withTestAdmissionDefaults(host));
 		}
 
 		override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
@@ -12920,9 +13194,10 @@ unittest
 			assert(rowFor(tid) == before);
 		}
 		fixture.app.tasks[tid].entryPoint = "";
-		fixture.app.tasks[tid].agentName = "";
 		expectResult(WsMessage(type: "set_entry_point", tid: tid, entry_point: ""),
 			null, "Unknown entry point: ");
+		// An orphaned task still validates the requested agent name.
+		fixture.app.tasks[tid].agentName = "";
 		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: ""),
 			null, "Unknown agent: ");
 		fixture.app.tasks[tid].status = TaskStatus.importable;
@@ -13542,6 +13817,7 @@ unittest
 		auto previousWorkflow = app.workflowTools;
 		scope (exit) app.workflowTools = previousWorkflow;
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			canReceiveAsk: (int tid) => true,
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => false,
 		));
@@ -13561,9 +13837,12 @@ unittest
 		drainNextTicks();
 		assert(app.taskAlive(tid) && task.status == TaskStatus.alive && rowFor(tid).status == TaskStatus.alive);
 
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			taskAgent: &fixture.app.taskAgent,
 			getTask: (int tid) => tid in app.tasks,
+			taskTypeCatalog: app.taskTypeCatalog,
+			currentConfig: () => &app.config,
+			currentAgentScopeHost: () => app.agentScopeHost_,
 			shuttingDown: () => true,
 		));
 		auto stoppedTid = app.createTask("create", projectPath, "claude");
@@ -13682,6 +13961,7 @@ unittest
 		auto parentTid = app.createEntryPointTask("create", projectPath, "claude", ep);
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			taskCreationRefusal: &app.taskCreationRefusal,
+			canReceiveAsk: (int tid) => true,
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => false,
 			reserveTask: (string workspace, string project, string agent) => app.reserveTask(workspace, project, agent),
@@ -13834,6 +14114,7 @@ unittest
 	caller.projectPath = unbornProject;
 	caller.taskType = "direct_test";
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
 		validateContinuationLaunch: &fixture.app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &fixture.app.validateStoredTemplateOverrides,
 		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
@@ -14275,6 +14556,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario, bool 
 		));
 	string[] recoveryDiagnostics;
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
 		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
 			recoveryDiagnostics ~= subject ~ ": " ~ body;
 		},
@@ -14364,6 +14646,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario, bool 
 		setAgentSessionId: (int tid, string sessionId) {},
 		startJsonlWatch: (int tid) {},
 		broadcastHistoryOperations: (int tid) {},
+		currentAgentScopeHost: () => fixture.app.agentScopeHost_,
 		broadcastTask: (int tid, TranslatedEvent event) {
 			if (noticeOnly)
 				fixture.app.clientHub.sendTo(fixture.socket, Data(event.translated.representation));
@@ -17134,15 +17417,17 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 	write(path, before);
 	scope(exit) remove(path);
 	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-	app.taskSessionRunner = new GatedSubmissionRunner(app, driver.session);
+	auto runner = new GatedSubmissionRunner(app, driver.session);
+	app.taskSessionRunner = runner;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
 	td.agentSessionId = sessionId;
 	auto agent = app.agentsByName["claude"];
+	runner.binding.agent = agent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), sessionId, path);
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
 	size_t reloads;
-	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
 		taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
 		getTask: (int id) => id in app.tasks,
 		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
@@ -17158,8 +17443,8 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 		nativeSessionState: &app.nativeSessionState,
 		historyOperationsChanged: &app.scheduleHistoryOperations,
 		writableSession: &app.taskSessionRunner.writableSession,
-		validateForkDestination: (const TaskData*) {},
-		prepareHistoryForkDestination: (int) => HistoryForkDestination("backup", backup),
+
+		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => HistoryForkDestination("backup", backup),
 		makeProcessQueueSF: &app.taskSessionRunner.makeProcessQueueSF,
 		broadcastTaskCreated: (TaskCreatedMessage message) { app.clientHub.broadcast(toJson(message)); },
 		broadcastTaskUpdate: &app.broadcastTaskUpdate,
@@ -18095,7 +18380,7 @@ unittest
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => "{{ workspace_root }}/tasks/{{ tid }}",
 	));
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		snapshotTasks: &app.snapshotArchiveTasks,
 	), new TreeTurns);
@@ -18572,7 +18857,7 @@ version (unittest) private App setupProjectConfigReloadTest(string configDir, st
 		&app.configWatcher.ensureProjectWatch);
 	foreach (name; app.config.agents.keys)
 		app.agentsByName[name] = app.createConfiguredAppAgent(app.config, name);
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
@@ -18963,7 +19248,11 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 			&app.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
 		app.taskTypeCatalog.reloadGlobal();
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => tid in app.tasks,
+			taskAgent: &app.taskAgent,
+			taskTypeCatalog: app.taskTypeCatalog,
+		));
 	}
 
 	void repairThroughWatcher()
@@ -19234,6 +19523,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid].taskType = "worker";
 	app.tasks[tid].entryPoint = "start";
 	app.tasks[tid].draft = "Start work";
+	app.agentsByName["claude"] = new ClaudeCodeAgent;
 	app.tasks[tid].processQueue = new TaskProcessQueue(
 		delegate Promise!ProcessState(ProcessState state) {
 			assert(false, "A refused draft must not start the task");
@@ -19326,7 +19616,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		return PermissionSettings.init;
 	}
 
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(tmp, "cydo"),
 		bwrapCandidates: Nullable!(string[])([fakeBwrap]),
 		getTask: &getTask,
@@ -19347,6 +19637,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		getTask: &getTask,
@@ -19453,7 +19744,7 @@ unittest
 		taskDirTemplate: () => app.taskDirTemplate,
 	));
 	app.agentsByName["codex"] = new TestCodexPromptAgent();
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskAgent: &app.taskAgent,
 	));
 
@@ -19526,6 +19817,7 @@ unittest
 
 		string diagnostic;
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			canReceiveAsk: (int tid) => true,
 			validateContinuationLaunch: &app.validateContinuationLaunch,
 			validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 			getTask: (int id) => id in app.tasks,
@@ -19571,7 +19863,7 @@ unittest
 		assert(task.overrides == original && saved.overrides == toJson(original));
 	}
 
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(tmp, "cydo"),
 		taskAgent: &app.taskAgent,
 		getTask: (int tid) {
@@ -19777,7 +20069,7 @@ unittest
 	string[] reportedProjects;
 	string[] reportedTaskTypes;
 
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(tmp, "cydo"),
 		getTask: (int tid) {
 			auto td = tid in tasks;
@@ -20023,7 +20315,7 @@ version (unittest) private final class ArchivePendingExitProbeRunner : TaskSessi
 
 	this(App app)
 	{
-		super(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+		super(withTestAdmissionDefaults(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent)));
 	}
 
 	override void settlePendingExit(int tid)
@@ -20544,7 +20836,7 @@ unittest
 	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
 	app.clientHub.add(ws);
 	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
-		app.historyOperationsForTask(tid, agent)));
+		app.historyOperationsForTask(tid)));
 
 	task.beginConfirmedNativeUndo();
 	app.scheduleHistoryOperations(tid);
@@ -20583,7 +20875,7 @@ unittest
 	auto agent = new DriverHistoryTestAgent;
 	auto access = HistoryAccess.driverServed(agent,
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => tid in app.tasks,
 		historyOwner: (int tid) => HistoryOwner.none,
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
@@ -20623,27 +20915,163 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto agent = new CopilotAgent;
+	agent.setSystemKeyword(app.config.system_keyword);
 	auto access = HistoryAccess(agent,
 		NativeHistoryProfile(agent.driver, tempDir()), "copilot-session", path);
-	app.tasks[fixture.tid].agentSessionId = access.sessionId;
-	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
+	AgentConfig config;
+	config.driver = SetInfo!AgentDriver(AgentDriver.copilot, true);
+	app.config.agents["copilot"] = config;
+	app.agentsByName["copilot"] = agent;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "copilot";
+	task.agentSessionId = access.sessionId;
+	task.history.reset(watermarkFromPath(path));
+	auto runner = new GatedSubmissionRunner(app, null);
+	runner.resolveTaskHistoryOverride = (int) => TaskHistoryResolution.access(access);
+	app.taskSessionRunner = runner;
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => tid in app.tasks,
-		historyOwner: (int tid) => HistoryOwner.none,
-		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
-		invalidateJsonlLineage: (int tid) {
-			assert(0, "A refused edit must not invalidate Copilot history");
-		},
+		admitTaskAction: &app.admitTaskAction,
+		historyOwner: (int) => HistoryOwner.none,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		ensureHistoryLoaded: (int id) { app.historyPipeline.ensureHistoryLoaded(id); },
+		invalidateJsonlLineage: (int) {},
+		unsubscribeTaskHistorySubscribers: (int) {},
+		emitTaskReload: (int, TaskReloadReason, string) {},
+		broadcastTaskUpdate: (int) {},
 	));
 
+	auto caps = app.currentTaskCapabilities(*task);
+	assert(!caps.edit_message && caps.edit_raw_event);
 	auto repliesBefore = fixture.socket.sent.length;
-	app.handleEditMessage(fixture.socket, WsMessage(
-		tid: fixture.tid, anchor: "user-id", content: JSONFragment(toJson("replacement"))));
-	assert(fixture.socket.sent.length == repliesBefore + 1, "Expected an edit refusal");
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "edit_message", tid: tid,
+		anchor: "user-id", content: JSONFragment(toJson("replacement")))));
+	assert(fixture.socket.sent.length == repliesBefore + 1);
 	auto reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
-	assert(reply.type == "error" && reply.tid == fixture.tid
-		&& reply.message == "Editing messages is not supported for this agent");
-	assert(readText(path) == original, "A refused edit must leave Copilot history intact");
+	assert(reply.type == "error" && reply.tid == tid
+		&& reply.message == "This task does not support edit_message");
+	assert(readText(path) == original);
+
+	enum replacement = `{"type":"user.message","id":"user-id","data":{"content":"replacement"}}`;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "edit_raw_event", tid: tid,
+		seq: 0, content: JSONFragment(toJson(replacement)))));
+	assert(parseJSON(readText(path)) == parseJSON(replacement), toJson(fixture.socket.sent));
 	drainNextTicksAndDueTimers();
+}
+
+unittest
+{
+	import cydo.agent.contract : ResourceLiveState;
+	import cydo.protocol : TaskResourceKind;
+
+	static final class CapabilityTestAgent : ClaudeCodeAgent
+	{
+		TaskCapabilities caps;
+
+		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		{
+			return caps;
+		}
+	}
+
+	enum tid = 1;
+	auto scratch = TestDir("a");
+	auto app = new App(buildPath(scratch.path, "config"));
+	auto agent = new CapabilityTestAgent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: (int tid) => tid in app.tasks));
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	AgentConfig testConfig;
+	testConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
+	app.config.agents["test"] = testConfig;
+	app.agentsByName["test"] = agent;
+	app.tasks[tid] = TaskData(tid, "local", scratch.path);
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.status = TaskStatus.active;
+	task.title = "original title";
+	task.draft = "original draft";
+	task.needsAttention = true;
+
+	const supported = TaskCapabilities(
+		send: true, interrupt: true, stop: true, resume: true, fork: true,
+		undo: true, edit_message: true, edit_raw_event: true, unsend: true, draft: true, configure: true,
+		respond: true, manage: true, promote: true, ask_target: true,
+		file_revert: true, background_tool_call: true,
+	);
+
+	void assertRefused(string command, bool preview = false)
+	{
+		import std.algorithm : canFind;
+
+		const settingWrite = ["set_entry_point", "set_agent_name", "set_task_title",
+			"set_task_type", "set_task_overrides"].canFind(command);
+		auto message = WsMessage(type: command, tid: tid, workspace: "local",
+			title: "new title", content: JSONFragment(`"new draft"`),
+			dry_run: preview, correlation_id: preview ? "capability-preview"
+				: settingWrite ? "capability-write" : null);
+		auto before = socket.sent.length;
+		app.handleWsMessage(socket, toJson(message));
+		assert(socket.sent.length == before + 1, command);
+		if (settingWrite)
+		{
+			assertTaskWriteResult(socket.sent[$ - 1], message,
+				"This task does not support " ~ command);
+			return;
+		}
+		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+		assert(error.type == "error" && error.tid == tid
+			&& error.message == "This task does not support " ~ command, command);
+		if (preview)
+			assert(error.operation == "undo_preview"
+				&& error.correlation_id == "capability-preview", command);
+		else
+			assert(error.operation.length == 0 && error.correlation_id.length == 0, command);
+	}
+
+	void assertDenied(string capability)(string[] commands)
+	{
+		agent.caps = supported;
+		__traits(getMember, agent.caps, capability) = false;
+		foreach (command; commands)
+			assertRefused(command);
+	}
+
+	agent.caps = supported;
+	agent.caps.send = false;
+	enum nonce = "00000000-0000-4000-8000-000000000093";
+	app.handleWsMessage(socket, toJson(WsMessage(type: "message", tid: tid,
+		correlation_id: nonce, content: JSONFragment(`[{"type":"text","text":"not admitted"}]`))));
+	assert(socket.sent.length == 1);
+	auto denied = jsonParse!SubmissionRejectionProbe(socket.sent[0]);
+	assert(denied.type == "cydo/submission_rejected" && denied.tid == tid);
+	assert(denied.correlation_id == nonce && denied.reason == "This task does not support message");
+	assert(denied.kind == "delivery_failed");
+	assertDenied!"interrupt"(["interrupt"]);
+	assertDenied!"stop"(["kill", "close_stdin"]);
+	assertDenied!"resume"(["resume"]);
+	assertDenied!"fork"(["fork_task"]);
+	assertDenied!"undo"(["undo_task"]);
+	assertRefused("undo_task", true);
+	assertDenied!"edit_message"(["edit_message"]);
+	assertDenied!"edit_raw_event"(["edit_raw_event"]);
+	assertDenied!"unsend"(["unsend_message"]);
+	assertDenied!"draft"(["set_draft"]);
+	assertDenied!"configure"(["set_task_type", "set_entry_point", "set_agent_name",
+		"set_task_overrides"]);
+	assertDenied!"respond"(["permission_prompt_response", "permission_prompt_cancel_timeout",
+		"ask_user_response", "approve_retry"]);
+	assertDenied!"manage"(["set_archived", "set_task_title", "dismiss_attention",
+		"suggestion_feedback", "delete_task"]);
+	assertDenied!"promote"(["promote_task"]);
+	assertDenied!"background_tool_call"(["background_tool_call"]);
+
+	assert((tid in app.tasks) !is null);
+	assert(task.status == TaskStatus.active && task.needsAttention && !task.archived);
+	assert(task.title == "original title" && task.draft == "original draft");
 }
 
 version (unittest) private final class CodexOfferFixture
@@ -20688,7 +21116,7 @@ version (unittest) private final class CodexOfferFixture
 		app.discoveryService.workspacesInfo = [
 			WorkspaceInfo("local", [ProjectInfo("project", projectPath, false, true)])
 		];
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			runtimeBase: app.runtimeBase,
 			getTask: (int taskId) => taskId in app.tasks,
 			currentConfig: () => &app.config,
@@ -20834,7 +21262,7 @@ unittest
 			TaskSessionRunnerHost host = TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks);
 			configureControllableSessionHost(host, agent);
 			host.shuttingDown = () => shuttingDown;
-			auto runner = new TaskSessionRunner(host);
+			auto runner = makeTestTaskSessionRunner(host);
 			app.taskSessionRunner = runner;
 			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive);
 			runner.installControllableSession(task.tid, fixture.base.session, agent, profile, "");
@@ -20916,7 +21344,7 @@ unittest
 		host.transitionTaskFrom = &app.transitionTask;
 		host.recordChildTerminal = (int) => false;
 		host.appendTaskDiagnostic = (int tid, string subject, string body) {};
-		auto runner = new TaskSessionRunner(host);
+		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive);
 		auto session = fixture.base.session;
@@ -21528,6 +21956,32 @@ unittest
 
 unittest
 {
+	import cydo.domain.tasks.model : HistoryOperationsMessage;
+	import cydo.domain.tasks.history_operations : HistoryOperationMechanism;
+
+	auto rootScratch = TestDir("a");
+	auto root = rootScratch.path;
+	auto fixture = new CodexOfferFixture(root);
+	auto app = fixture.app;
+	auto socket = fixture.base.socket;
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto agent = app.taskSessionRunner.taskAgent(tid);
+	auto operations = app.historyOperationsForTask(tid);
+	assert(operations == HistoryOperations.init);
+	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations(operations));
+
+	app.handleWsMessage(socket, toJson(WsMessage(type: "promote_task",
+		tid: tid, workspace: "local")));
+	drainNextTicks();
+
+	auto updated = jsonParse!HistoryOperationsMessage(socket.sent[$ - 1]);
+	assert(updated.type == "history_operations" && updated.tid == tid);
+	assert(updated.history_operations.undo.user == HistoryOperationMechanism.codex_native);
+}
+
+unittest
+{
 	import std.conv : to;
 	import std.json : parseJSON;
 
@@ -21541,6 +21995,15 @@ unittest
 	auto task = fixture.tid in app.tasks;
 	auto socket = fixture.base.socket;
 	auto message = WsMessage(tid: fixture.tid, workspace: "local");
+	enum sendNonce = "00000000-0000-4000-8000-000000000094";
+	auto beforeSend = socket.sent.length;
+	app.handleWsMessage(socket, toJson(WsMessage(type: "message", tid: fixture.tid,
+		correlation_id: sendNonce)));
+	assert(socket.sent.length == beforeSend + 1);
+	auto denied = jsonParse!SubmissionRejectionProbe(socket.sent[$ - 1]);
+	assert(denied.type == "cydo/submission_rejected" && denied.correlation_id == sendNonce
+		&& denied.kind == "delivery_failed"
+		&& denied.reason == "Import this session before using task commands");
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
 		"background_tool_call", "compact_task", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
@@ -21887,7 +22350,7 @@ unittest
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	size_t editLoads;
-	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => tid in app.tasks,
 		historyOwner: &app.taskSessionRunner.historyOwner,
 		resolveTaskHistory: &app.resolveTaskHistory,
@@ -21954,7 +22417,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 			return true;
 		},
 	), new TreeTurns);
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) {
 			assert(id == tid);
 			return task;
@@ -22032,7 +22495,7 @@ unittest // An archived task refuses live-file reads before building a launch or
 			assert(0, "An archived live-file read must not resolve cold history");
 		},
 	));
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) => id in app.tasks,
 		taskAgent: delegate TaskAgent(const TaskData*) {
 			assert(0, "An archived live-file read must not build a launch");
@@ -22086,7 +22549,7 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 		},
 	), new TreeTurns);
 	bool allowLaunch = true;
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) {
 			assert(id == tid && allowLaunch, "Archived Git reads must be refused before launch");
 			return task;
@@ -22865,6 +23328,7 @@ unittest
 	};
 	app.tasks[caller].taskType = "caller";
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
@@ -23048,6 +23512,7 @@ unittest
 				app.markYieldGateNagged(child, YieldGate.outputs);
 				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 				app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+					canReceiveAsk: (int tid) => true,
 					getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 					persistTaskDepResult: &app.persistence.setTaskDepResult,
 					loadTaskDeps: &app.persistence.loadTaskDeps,
@@ -23155,8 +23620,8 @@ unittest
 			final switch (sender)
 			{
 			case Sender.approveRetry:
-				app.handleApproveRetryMsg(fixture.socket, WsMessage(tid: fixture.tid,
-					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
+				app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "approve_retry", tid: fixture.tid,
+					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`))));
 				break;
 			case Sender.compaction:
 				assert(app.maybeSendCompactionReminderSteering(fixture.tid));
@@ -23252,6 +23717,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 	string[] results;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		canReceiveAsk: (int tid) => true,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		persistTaskDepResult: &app.persistence.setTaskDepResult,
 		persistResultText: &app.persistence.setResultText,
@@ -23359,17 +23825,28 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	}
 	else if (launchFails)
 	{
-		host.taskAgent = delegate TaskAgent(const TaskData* task) {
-			assert(task.tid == child);
-			throw new Exception(launchReason);
-		};
-		app.taskSessionRunner = new TaskSessionRunner(host);
+		static final class RejectedLaunchRunner : TaskSessionRunner
+		{
+			string reason;
+
+			this(TaskSessionRunnerHost host, string reason)
+			{
+				super(withTestAdmissionDefaults(host));
+				this.reason = reason;
+			}
+
+			override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent agent, TaskTypeDef* typeDef)
+			{
+				throw new Exception(reason);
+			}
+		}
+		app.taskSessionRunner = new RejectedLaunchRunner(host, launchReason);
 		task.processQueue = new TaskProcessQueue(
 			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Dead);
 	}
 	else
 	{
-		app.taskSessionRunner = new TaskSessionRunner(host);
+		app.taskSessionRunner = makeTestTaskSessionRunner(host);
 		task.processQueue = new TaskProcessQueue(
 			(ProcessState state) => reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception(""))), ProcessState.Dead);
 	}
@@ -24324,7 +24801,7 @@ unittest // A read-only task can yield after its workspace is removed.
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => (name == "claude") ? [name] : null);
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskAgent: &app.taskAgent,
 		taskTypeCatalog: app.taskTypeCatalog,
 		currentConfig: () => &app.config,
@@ -24603,7 +25080,7 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 			return true;
 		},
 	), new TreeTurns);
-	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) {
 			assert(id == tid && !task.archived, "Archived Git reads must be refused before launch");
 			return task;
@@ -24670,7 +25147,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
-	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
+	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int tid) => tid in fixture.app.tasks,
 		persistStatus: &fixture.app.persistence.setLifecycleStatus,
@@ -24782,7 +25259,7 @@ unittest
 			});
 		configureControllableSessionHost(host, agent);
 		host.startJsonlWatch = &app.jsonlTracker.startJsonlWatch;
-		auto runner = new TaskSessionRunner(host);
+		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
 		app.bindJsonlTrackerToTasks();
 		scope (exit) app.jsonlTracker.stopAllWatches();
@@ -24894,7 +25371,7 @@ unittest
 			if (translatedEventHead(event.translated).type == "session/init")
 				++initialized;
 		};
-		auto runner = new TaskSessionRunner(host);
+		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
 
 		FakePi launch(string journal, string model = null)
@@ -25034,7 +25511,7 @@ unittest
 					backend.spawnContinuation(tid);
 				});
 			};
-			runner = new TaskSessionRunner(host);
+			runner = makeTestTaskSessionRunner(host);
 			app.taskSessionRunner = runner;
 			launchPeer(initialPi);
 		}
@@ -25049,6 +25526,7 @@ unittest
 		auto types = [originalType, nextType];
 		int corrections, failures;
 		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			canReceiveAsk: (int tid) => true,
 			getTask: (int lookupTid) => lookupTid in app.tasks,
 			shuttingDown: () => false,
 			taskTypesForProject: (string path) => types,
@@ -25780,7 +26258,7 @@ version (unittest) private final class AgentChangeFixture
 		app.agentsByName["claude"] = new ClaudeCodeAgent;
 		target = new ClaudeCodeAgent;
 		app.agentsByName["target"] = target;
-		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
 			currentConfig: () => &app.config,
 			currentAgentScopeHost: () => app.agentScopeHost_,
@@ -25984,16 +26462,24 @@ unittest
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "source", path);
 	auto resolveHistory = (int) => TaskHistoryResolution.access(access);
 	fixture.resolveHistoryWith(resolveHistory);
-	auto service = new TaskMutationService(TaskMutationServiceHost(
-		taskCreationRefusal: (const TaskData* td) => app.taskCreationRefusal(td.workspace, td.projectPath),
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		admitTaskAction: (int id, TaskAction action) {
+			auto selected = app.taskAgent(&app.tasks[id], true);
+			auto decision = TaskActionDecision(action, agent: agent, agentName: selected.name,
+				launchTid: id, sourceProfile: access.profile);
+			if (auto reason = app.taskLaunchRefusal(app.tasks[id]))
+				decision.refusal = TaskRefusal(TaskRefusal.Kind.destination, "Fork failed: " ~ reason);
+			return decision;
+		},
 		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
 		getTask: (int id) => id in app.tasks,
 		putTask: (int id, TaskData task) { app.tasks[id] = move(task); },
 		persistence: () => &app.persistence,
 		resolveTaskHistory: resolveHistory,
 		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
+
 		nativeSessionState: (int) => NativeSessionState.dead,
-		prepareHistoryForkDestination: (int) {
+		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 			write(path, complete.replace("reply", "reply changed after validation") ~ torn);
 			return destination;
 		},
@@ -26011,7 +26497,7 @@ unittest
 	task.agentSessionId = "";
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
 	refusal = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
-	assert(refusal.tid == tid && refusal.message == "Fork failed: " ~ App.outsideWorkspaceReason);
+	assert(refusal.tid == tid && refusal.message == "Task has no agent session ID");
 	assert(!exists(destination.path) && app.persistence.loadTasks().length == beforeFork);
 	task.agentSessionId = "source";
 	fixture.configureInitialSubmission(projectScratch.path);
@@ -26041,7 +26527,9 @@ unittest
 	app.persistence.setStatus(tid, "completed");
 	app.persistence.setNeedsAttention(tid, true);
 	app.config.workspaces = [];
-	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null, false, TaskSessionRunnerHost(
+		taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
+	));
 	size_t launches;
 	task.processQueue = new TaskProcessQueue((ProcessState state) {
 		launches++;
@@ -26125,7 +26613,7 @@ unittest
 	string[] messages;
 	string[] diagnostics;
 	auto task = &app.tasks[tid];
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) => id == tid ? task : null,
 		publishTaskSnapshot: (int id) { assert(id == tid); },
 		shuttingDown: () => true,
@@ -27102,10 +27590,12 @@ unittest
 
 	auto selected = fixture.app.taskAgent(fixture.task);
 	assert(selected.name.state == TaskAgentState.unallocatedPool && selected.name.configured == "claude");
+	auto caps = fixture.app.currentTaskCapabilities(*fixture.task);
+	assert(caps.send && caps.draft && caps.configure && caps.manage);
 	assert(fixture.app.permissionSettings(fixture.task).policy == "deny");
 	assert(fixture.app.driverForTask(fixture.tid) == "claude");
 	auto app = fixture.app;
-	auto usageRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto usageRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskTypeCatalog: app.taskTypeCatalog,
 		getTask: (int tid) => tid in app.tasks,
 		taskAgent: &app.taskAgent,
@@ -27177,7 +27667,7 @@ version (unittest) private void configureUnavailableAgentTaskType(GatedSubmissio
 	fixture.configureInitialSubmission(root);
 }
 
-version (unittest) private void testRemovedAgentFirstMessage(bool browser)
+version (unittest) private void testRemovedAgentFirstMessage(bool browser, bool stoppedBound = false)
 {
 	import std.algorithm : find, map;
 
@@ -27194,9 +27684,11 @@ version (unittest) private void testRemovedAgentFirstMessage(bool browser)
 		auto app = fixture.app;
 		auto task = fixture.tid in app.tasks;
 		task.agentName = "removed";
-		task.status = TaskStatus.pending;
-		task.description = null;
-		task.firstSubmissionAccepted = false;
+		task.status = stoppedBound ? TaskStatus.completed : TaskStatus.pending;
+		task.description = stoppedBound ? "Previously submitted" : null;
+		task.firstSubmissionAccepted = stoppedBound;
+		if (stoppedBound)
+			task.agentSessionId = "previous-session";
 		task.overrides = overrides;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true,
 			TaskSessionRunnerHost(
@@ -27236,6 +27728,9 @@ unittest { testRemovedAgentFirstMessage(false); }
 
 @("A first browser message records a failed launch and rejects the submission when the agent was removed")
 unittest { testRemovedAgentFirstMessage(true); }
+
+@("A browser send to a stopped bound task records a failed launch when the agent was removed")
+unittest { testRemovedAgentFirstMessage(true, true); }
 
 version (unittest) private void assertUnavailableAgentReminder(GatedSubmissionFixture fixture, string reason)
 {
@@ -27664,4 +28159,479 @@ unittest
 		assert(fixture.session.nativeSubmissionUuids[0].length > 0);
 		assert(ClaudeCodeAgent.historyRowClassifications == before);
 	});
+}
+
+@("permission admission reports a removed or reclassified alias without settling the prompt")
+unittest
+{
+	import core.time : seconds;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.workflow.tools.backend : PermissionQueueTest;
+
+	foreach (pool; [false, true])
+	{
+		auto scratch = TestDir("permission-admission");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto task = &app.tasks[fixture.tid];
+		task.agentName = "claude";
+		task.agentSessionId = "native";
+		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+		runner.binding.agent = app.agentsByName["claude"];
+		auto permissions = new PermissionQueueTest(3600.seconds, false);
+		assert(fixture.tid == permissions.tid);
+		permissions.request("pending-permission");
+		app.workflowTools = permissions.backend;
+
+		app.config.agents.remove("claude");
+		if (pool)
+			app.config.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["test"], PoolStrategy.round_robin));
+		auto reason = app.taskAgent(task).name.unavailable;
+		assert(reason.length > 0);
+		foreach (command; ["permission_prompt_response", "permission_prompt_cancel_timeout"])
+		{
+			auto first = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(type: command, tid: task.tid,
+				tool_use_id: "pending-permission", content: JSONFragment(toJson(`{"behavior":"allow"}`)))));
+			auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[first]);
+			assert(refusal.type == "error" && refusal.message == reason);
+			assert(task.history.lastEventContents().canFind("Permission denied"));
+			assert(task.history.lastEventContents().canFind(reason));
+			assert(permissions.replay() == ["pending-permission"] && !permissions.cancelledTimers.length);
+			assert(permissions.decisions.length == 0);
+		}
+		permissions.backend.failPendingPermissionPromptOnExit(task.tid);
+		drainNextTicks();
+	}
+}
+
+@("task admission: projection, gate and handler inputs agree for every action")
+unittest
+{
+	import std.algorithm : canFind, sort;
+	import std.conv : text;
+	import std.file : readText;
+	import std.format : format;
+	import std.path : dirName;
+	import std.regex : matchAll, regex;
+	import std.string : indexOf;
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest, readyCodexSessionForTest;
+	import cydo.agent.drivers.codex.history : CodexHistoryMode;
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.domain.tasks.history_operations : NativeSessionState;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.workflow.history.jsonl_store : HistorySnapshot;
+
+	enum Mapping { unmapped, idle, busy, ending }
+	enum Alias { available, removed, unboundRemoved, pool, reclassified, profileChanged, workspaceRemoved,
+		worktreeConflict, workspaceIneligible, projectIneligible }
+	alias A = TaskAction;
+	alias K = TaskRefusal.Kind;
+
+	auto commands = [
+		"message": A.send, "interrupt": A.interrupt, "kill": A.stop, "close_stdin": A.stop,
+		"resume": A.resume, "fork_task": A.fork, "undo_task": A.undo,
+		"edit_message": A.edit_message, "edit_raw_event": A.edit_raw_event, "unsend_message": A.unsend,
+		"set_draft": A.draft, "remove_draft_images": A.draft,
+		"set_task_type": A.configure, "set_entry_point": A.configure,
+		"set_agent_name": A.configure, "set_task_overrides": A.configure, "set_draft_selection": A.configure,
+		"permission_prompt_response": A.respond, "permission_prompt_cancel_timeout": A.respond,
+		"ask_user_response": A.respond, "set_ask_user_draft": A.respond,
+		"set_permission_draft": A.respond, "approve_retry": A.approve_retry,
+		"set_archived": A.manage, "set_task_title": A.manage, "dismiss_attention": A.manage,
+		"suggestion_feedback": A.manage, "delete_task": A.manage, "promote_task": A.promote,
+		"background_tool_call": A.background_tool_call,
+	];
+	// Compact shares the live history operation between its projection and handler.
+	string[] globals = ["create_task", "request_history", "suggestion_outcome", "compact_task",
+		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
+	auto source = readText(repositoryTestPath("source/cydo/server/app.d"));
+	string[] commandCases(string signature, string switchHead)
+	{
+		auto start = source.indexOf(signature);
+		assert(start >= 0);
+		auto body = source[start .. $];
+		auto switchStart = body.indexOf(switchHead);
+		assert(switchStart >= 0);
+		body = body[switchStart .. $];
+		auto switchEnd = body.indexOf("default:");
+		assert(switchEnd >= 0);
+		auto labels = regex(`(?m)^\s*case\s+"([^"]+)"((?:\s*,\s*"[^"]+")*)\s*:`);
+		auto quoted = regex(`"([^"]+)"`);
+		string[] result;
+		foreach (label; body[0 .. switchEnd].matchAll(labels))
+			foreach (value; label[0].matchAll(quoted))
+				result ~= value[1];
+		return result.sort().release;
+	}
+	assert(commandCases("private static Nullable!TaskAction commandAction", "switch (command)")
+		== commands.keys.sort().release);
+	assert(commandCases("private void handleWsMessage(", "switch (json.type)")
+		== (commands.keys ~ globals).sort().release);
+	foreach (command, action; commands)
+		assert(App.commandAction(command).get == action, command);
+	foreach (command; globals)
+		assert(App.commandAction(command).isNull, command);
+
+	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend,
+		A.background_tool_call, A.fork, A.undo, A.edit_message, A.edit_raw_event];
+	enum common = [A.send, A.interrupt, A.stop, A.resume, A.fork, A.undo,
+		A.draft, A.configure, A.respond, A.approve_retry, A.manage, A.ask_target];
+	enum claudeExtra = [A.edit_message, A.edit_raw_event, A.unsend, A.background_tool_call];
+	enum fallback = [A.manage, A.configure];
+
+	void verify(AgentDriver driver, Mapping mapping, Alias change)
+	{
+		auto cell = text(driver, " / ", mapping, " / ", change);
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(scratch.path);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "matrix";
+		task.agentSessionId = change == Alias.unboundRemoved ? null : "test-thread";
+		task.projectPath = scratch.sub("project");
+		auto definitions = buildPath(scratch.path, "task-types.yaml");
+		write(definitions, "task_types:\n  test: {read_only: true}\n");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+			definitions, (string name) => [name]);
+		app.taskTypeCatalog.reloadGlobal();
+		assert(app.taskTypeCatalog.getTaskTypesForProject(task.projectPath).byName("test").read_only);
+		auto profileRoot = buildPath(scratch.path, "history");
+		auto configuredRoot = change == Alias.profileChanged ? profileRoot ~ "-changed" : profileRoot;
+		auto configuredDriver = change == Alias.reclassified
+			? (driver == AgentDriver.claude ? AgentDriver.codex : AgentDriver.claude) : driver;
+		Agent selectDriver(AgentDriver chosen)
+		{
+			final switch (chosen)
+			{
+			case AgentDriver.claude: return app.agentsByName["claude"];
+			case AgentDriver.codex: return app.agentsByName["test"];
+			case AgentDriver.copilot: return new CopilotAgent;
+			case AgentDriver.agy:
+			case AgentDriver.pi: assert(false);
+			}
+		}
+		auto configured = selectDriver(configuredDriver);
+		AgentConfig config;
+		config.driver = typeof(config.driver)(configuredDriver, true);
+		config.sandbox.env[configured.nativeHistoryRule.profileEnvName] = configuredRoot;
+		const removed = change == Alias.removed || change == Alias.unboundRemoved;
+		if (change == Alias.pool)
+			app.config.agents.pools["matrix"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+		else if (!removed)
+		{
+			app.config.agents["matrix"] = config;
+			app.agentsByName["matrix"] = configured;
+		}
+
+		auto mapped = mapping != Mapping.unmapped;
+		auto bound = selectDriver(driver);
+		AgentSession session;
+		void delegate(int) confirmedExit;
+		scope (exit)
+			if (confirmedExit !is null)
+				confirmedExit(0);
+		if (mapped && driver == AgentDriver.codex)
+		{
+			auto codex = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+			readyCodexSessionForTest(codex);
+			if (mapping == Mapping.busy)
+				codex.sendMessage([ContentBlock("text", "busy")], "matrix-busy").ignoreResult();
+			assert(codex.threadIdle == (mapping != Mapping.busy), cell);
+			session = codex;
+		}
+		else if (mapped)
+			session = fixture.session;
+		task.status = change == Alias.unboundRemoved ? TaskStatus.pending
+			: mapping == Mapping.busy ? TaskStatus.active : TaskStatus.completed;
+		if (change == Alias.workspaceRemoved)
+			app.config.workspaces = [];
+		if (change == Alias.worktreeConflict)
+		{
+			task.worktreeTid = tid;
+			task.overrides.read_only = false;
+		}
+		if (change == Alias.workspaceIneligible)
+			app.config.workspaces[0].root = scratch.sub("new-root");
+		if (change == Alias.projectIneligible)
+			task.projectPath = dirName(scratch.path);
+		auto runner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
+			taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
+			transitionTaskFrom: &app.transitionTask,
+			recordChildTerminal: &app.workflowTools.recordChildTerminal,
+			appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+			permissionSettings: (const TaskData*) => PermissionSettings.init,
+		));
+		runner.binding.agent = bound;
+		runner.binding.profile = NativeHistoryProfile(driver, profileRoot, true);
+		task.ending = mapping == Mapping.ending;
+		app.taskSessionRunner = runner;
+
+		auto available = !removed && change != Alias.pool;
+		auto effective = mapped ? bound : (available ? configured : null);
+		auto effectiveDriver = mapped ? driver : configuredDriver;
+		auto expectedProfile = mapped ? runner.binding.profile
+			: NativeHistoryProfile(effectiveDriver, configuredRoot, true);
+		auto inPlace = driver == AgentDriver.codex && mapping == Mapping.idle;
+		string destinationFailure;
+		final switch (change)
+		{
+		case Alias.available, Alias.removed, Alias.unboundRemoved, Alias.pool: break;
+		case Alias.reclassified:
+			if (mapped)
+				destinationFailure = "History children cannot convert between native history drivers";
+			break;
+		case Alias.profileChanged:
+			if (mapped)
+				destinationFailure = "History children cannot move between native history profiles";
+			break;
+		case Alias.workspaceRemoved:
+			destinationFailure = "Configured native history workspace was deleted or is unknown: local";
+			break;
+		case Alias.worktreeConflict:
+			destinationFailure = "A shared worktree cannot be made writable. Reset the override or use a task with its own worktree.";
+			break;
+		case Alias.workspaceIneligible, Alias.projectIneligible:
+			destinationFailure = App.outsideWorkspaceReason;
+			break;
+		}
+
+		auto admission = runner.admitTask(*task);
+		Agent displayed;
+		auto caps = app.currentTaskCapabilities(*task, &displayed);
+		assert(displayed is (available ? configured : null), cell);
+		static foreach (name; __traits(allMembers, TaskAction))
+		{{
+			enum action = __traits(getMember, A, name);
+			auto decision = admission.decide(action);
+			auto context = cell ~ " / " ~ name;
+			auto supported = effective is null ? fallback.canFind(action)
+				: common.canFind(action) || (effectiveDriver == AgentDriver.claude && claudeExtra.canFind(action))
+					|| (effectiveDriver == AgentDriver.copilot && action == A.edit_raw_event);
+			Nullable!K refusal;
+			string reason;
+			if (!supported && (effective !is null || !family.canFind(action)))
+				refusal = K.unsupported;
+			else if (!available && family.canFind(action))
+			{
+				refusal = K.unavailableAgent;
+				reason = removed ? "Unknown configured agent: matrix"
+					: format("Task %s has native history but names pool matrix. Restore the original agent under this name in the config to resume its history.", tid);
+				assert(decision.refusal.get.agentState == (removed
+					? TaskAgentState.unconfigured : TaskAgentState.boundPool), context);
+			}
+			else if ((action == A.approve_retry
+				|| ((!mapped || task.ending) && (action == A.send || action == A.resume)))
+				&& (change == Alias.workspaceRemoved || change == Alias.workspaceIneligible
+					|| change == Alias.projectIneligible))
+			{
+				refusal = K.launch;
+				reason = App.outsideWorkspaceReason;
+			}
+			else if (!mapped && change == Alias.workspaceRemoved && (action == A.edit_message || action == A.edit_raw_event))
+			{
+				refusal = K.destination;
+				reason = "Edit failed: " ~ destinationFailure;
+			}
+			else if (destinationFailure.length && (action == A.fork || (action == A.undo && !inPlace)))
+			{
+				refusal = K.destination;
+				reason = (action == A.fork ? "Fork failed: " : "Undo failed: ") ~ destinationFailure;
+			}
+			assert(decision.admitted == refusal.isNull, context);
+			assert(__traits(getMember, caps, name) == decision.admitted, context);
+			if (!refusal.isNull)
+			{
+				assert(decision.refusal.get.kind == refusal.get, context);
+				assert(decision.refusal.get.reason == reason, context);
+			}
+			else
+			{
+				assert(decision.agent is effective, context);
+				if (action == A.fork || action == A.undo)
+				{
+					assert(decision.launchTid == tid && decision.sourceProfile.sameHistory(expectedProfile), context);
+					assert(decision.inPlace == (action == A.undo && inPlace), context);
+					if (!decision.inPlace)
+						assert(decision.destination.history.profile.sameHistory(expectedProfile), context);
+				}
+			}
+		}}
+		auto undo = admission.decide(A.undo);
+		assert(caps.file_revert == undo.fileRevert, cell);
+		assert(caps.file_revert == (undo.admitted && effectiveDriver == AgentDriver.claude), cell);
+
+		HistoryAccess access;
+		if (auto codex = cast(CodexAgent) effective)
+		{
+			access = HistoryAccess.driverServed(codex, expectedProfile, task.agentSessionId);
+			task.history.reset(Watermark.driverServed());
+			LoadedHistory loaded;
+			task.history.completeDriverLoad(task.history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);
+			foreach (event; [
+				`{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:matrix","kind":"user"}}`,
+				`{"type":"turn/stop","history_boundary":{"anchor":"through:matrix","kind":"agent_turn"}}`,
+			])
+				task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(event))).representation), null);
+		}
+		else
+		{
+			auto historyPath = buildPath(scratch.path, "history.jsonl");
+			write(historyPath, "");
+			access = HistoryAccess(effective, expectedProfile, task.agentSessionId, historyPath);
+		}
+
+		string[] entries;
+		TaskActionDecision[] handlerDecisions;
+		Nullable!TaskActionDecision gateDecision;
+		app.clientHub.subscribe(fixture.socket, tid);
+		app.interceptTaskCommand = (string command, Nullable!TaskActionDecision decision) {
+			if (command == "message" && !admission.decide(A.send).admitted)
+				return false;
+			gateDecision = decision;
+			entries ~= command;
+			return command != "fork_task" && command != "undo_task"
+				&& command != "edit_message" && command != "edit_raw_event";
+		};
+		app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+			getTask: (int tid) => tid in app.tasks,
+			historyOwner: &runner.historyOwner,
+			ensureHistoryLoaded: (int id) {
+				auto history = &app.tasks[id].history;
+				history.reset(watermarkFromPath(access.path));
+				history.load((ulong) => LoadedHistory.init);
+			},
+			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+			readHistorySnapshot: (int, HistoryAccess) => HistorySnapshot.init,
+			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+			// Use a forkable history boundary so transient native busy state does not
+			// prevent the mutation handler from reading the admission decision.
+			nativeSessionState: (int) => NativeSessionState.dead,
+			servedHistoryMode: (int) => CodexHistoryMode.paginated,
+			sessionForTask: &runner.sessionForTask,
+			writableSession: &runner.writableSession,
+			admitTaskAction: (int id, TaskAction action) {
+				auto decision = app.admitTaskAction(id, action);
+				handlerDecisions ~= decision;
+				return decision;
+			},
+			captureHistoryOperationLaunch: (int, const ref HistoryAccess,
+				ref HistoryOperationLaunchContext, bool) {
+				throw new Exception("Stop after Codex fork admission");
+			},
+		));
+
+		foreach (command; commands.keys.sort())
+		{
+			auto action = commands[command];
+			auto decision = admission.decide(action);
+			auto context = cell ~ " / " ~ command;
+			auto isEdit = action == A.edit_message || action == A.edit_raw_event;
+			auto request = WsMessage(type: command, tid: tid,
+				correlation_id: action == A.send ? "00000000-0000-4000-8000-000000000001" : "matrix",
+				dry_run: true, anchor: action == A.fork ? "through:matrix" : "before:matrix",
+				content: JSONFragment(toJson("matrix message")), seq: 0);
+			entries = null;
+			handlerDecisions = null;
+			gateDecision.nullify();
+			fixture.socket.sent = null;
+			app.handleWsMessage(fixture.socket, toJson(request));
+			if (!decision.admitted)
+			{
+				assert(!entries.length && !handlerDecisions.length, context);
+				auto reason = decision.refusal.get.kind == K.unsupported
+					? "This task does not support " ~ command : decision.refusal.get.reason;
+				bool found;
+				auto correlatedWrite = action == A.draft || action == A.configure || command == "set_task_title";
+				foreach (payload; fixture.socket.sent)
+				{
+					switch (jsonParse!TestPublicationProbe(payload).type)
+					{
+					case "cydo/submission_rejected":
+						auto receipt = jsonParse!SubmissionRejectionProbe(payload);
+						auto kind = decision.refusal.get.kind == K.launch ? "validation" : "delivery_failed";
+						assert(action == A.send && receipt.tid == tid && receipt.reason == reason
+							&& receipt.kind == kind
+							&& receipt.correlation_id == request.correlation_id, context ~ ": " ~ payload);
+						found = true;
+						break;
+					case "error":
+						auto error = jsonParse!ErrorMessage(payload);
+						assert(action != A.send && !correlatedWrite && error.tid == tid
+							&& error.message == reason, context ~ ": " ~ payload);
+						if (action == A.undo)
+							assert(error.operation == "undo_preview" && error.correlation_id == request.correlation_id, context);
+						found = true;
+						break;
+					case "task_write_result":
+						auto result = jsonParse!TaskWriteResultMessage(payload);
+						assert(correlatedWrite && result.tid == tid && result.error == reason
+							&& result.correlation_id == request.correlation_id, context ~ ": " ~ payload);
+						found = true;
+						break;
+					default: break;
+					}
+				}
+				assert(found, context ~ ": " ~ text(fixture.socket.sent));
+				if (action == A.send && decision.refusal.get.kind == K.unavailableAgent)
+				{
+					assert((task.status == TaskStatus.failed) == !mapped, context);
+					if (change == Alias.unboundRemoved)
+						assert(task.agentSessionId.length == 0 && submissionRejectionCount(fixture.socket.sent) == 1, context);
+					auto diagnostic = task.history.lastEventContents();
+					assert(diagnostic.canFind(mapped ? "Failed to submit message" : "Failed to resume session")
+						&& diagnostic.canFind(reason), context);
+				}
+			}
+			else
+			{
+				assert(entries == [command], context);
+				if (action != A.send)
+					assert(!gateDecision.isNull && gateDecision.get.admitted && gateDecision.get.action == action, context);
+				if (isEdit)
+				{
+					const message = action == A.edit_message;
+					auto expectedError = mapped
+						? (message ? "Stop the session before editing messages" : "Stop the session before editing events")
+						: (message ? "Message UUID not found in history" : "Seq out of range or no raw source");
+					assert(fixture.socket.sent.length == 1, context ~ ": " ~ text(fixture.socket.sent));
+					auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+					assert(error.type == "error" && error.tid == tid && error.message == expectedError,
+						context ~ ": " ~ fixture.socket.sent[0]);
+					assert(handlerDecisions.length == (mapped ? 0 : 1), context);
+				}
+				if (action == A.fork || action == A.undo || (isEdit && !mapped))
+				{
+					assert(handlerDecisions.length == 1, context ~ ": " ~ text(fixture.socket.sent));
+					auto handler = handlerDecisions[0];
+					auto gate = gateDecision.get;
+					assert(handler.admitted && handler.action == action && handler.agent is gate.agent
+						&& handler.launchTid == gate.launchTid
+						&& handler.sourceProfile == gate.sourceProfile
+						&& handler.inPlace == gate.inPlace
+						&& handler.destination.history.profile == gate.destination.history.profile, context);
+				}
+			}
+		}
+	}
+
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex])
+		foreach (mapping; [Mapping.unmapped, Mapping.idle, Mapping.busy])
+			foreach (change; [Alias.available, Alias.removed, Alias.unboundRemoved, Alias.pool, Alias.reclassified,
+				Alias.profileChanged, Alias.workspaceRemoved, Alias.worktreeConflict,
+				Alias.workspaceIneligible, Alias.projectIneligible])
+			{
+				if ((change == Alias.workspaceRemoved || change == Alias.unboundRemoved)
+					&& mapping != Mapping.unmapped)
+					continue;
+				verify(driver, mapping, change);
+			}
+	verify(AgentDriver.claude, Mapping.idle, Alias.workspaceRemoved);
+	verify(AgentDriver.claude, Mapping.ending, Alias.workspaceRemoved);
+	verify(AgentDriver.copilot, Mapping.unmapped, Alias.available);
+	verify(AgentDriver.copilot, Mapping.unmapped, Alias.workspaceRemoved);
 }

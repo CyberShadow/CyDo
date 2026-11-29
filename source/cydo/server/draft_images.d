@@ -31,13 +31,16 @@ final class DraftImageService
 	private Persistence* persistence;
 	private long sequence_;
 	private TaskData* delegate(int tid) lookupTask;
+	private bool delegate(ref TaskData) canWriteDraft;
 	private void delegate(string payload) broadcast;
 
-	this(Persistence* persistence, TaskData* delegate(int) lookupTask, void delegate(string) broadcast)
+	this(Persistence* persistence, TaskData* delegate(int) lookupTask,
+		bool delegate(ref TaskData) canWriteDraft, void delegate(string) broadcast)
 	{
 		this.persistence = persistence;
 		sequence_ = persistence.draftImageSequence();
 		this.lookupTask = lookupTask;
+		this.canWriteDraft = canWriteDraft;
 		this.broadcast = broadcast;
 	}
 
@@ -48,8 +51,11 @@ final class DraftImageService
 	{
 		if (!validId(id) || name.length == 0)
 			return ready(DraftImageUploadResult(HttpStatusCode.BadRequest, "Expected an image UUID and filename"));
-		if (lookupTask(tid) is null)
+		auto task = lookupTask(tid);
+		if (task is null)
 			return ready(DraftImageUploadResult(HttpStatusCode.NotFound, "Task not found"));
+		if (!canWriteDraft(*task))
+			return ready(forbiddenUpload());
 		if (bytes.length > maxDraftImageBytes)
 			return ready(DraftImageUploadResult(HttpStatusCode.RequestEntityTooLarge, "Image exceeds 32 MiB"));
 
@@ -59,7 +65,7 @@ final class DraftImageService
 
 		auto image = DraftImage(id, name, sniffed);
 		if (sniffed != "image/heic")
-			return ready(store(tid, image, bytes));
+			return ready(store(*task, image, bytes));
 
 		convertAndStore(tid, image, bytes, converter, ready);
 	}
@@ -106,21 +112,28 @@ final class DraftImageService
 			catch (Exception e)
 				return DraftImageUploadResult(HttpStatusCode.UnprocessableContent, e.msg);
 			image.media_type = "image/jpeg";
-			return store(tid, image, jpeg);
+			auto task = lookupTask(tid);
+			if (task is null)
+				return DraftImageUploadResult(HttpStatusCode.NotFound, "Task not found");
+			if (!canWriteDraft(*task))
+				return forbiddenUpload();
+			return store(*task, image, jpeg);
 		}).then(ready).ignoreResult();
 	}
 
-	private DraftImageUploadResult store(int tid, DraftImage image, const(ubyte)[] bytes)
+	private static DraftImageUploadResult forbiddenUpload()
 	{
-		auto task = lookupTask(tid);
-		if (task is null)
-			return DraftImageUploadResult(HttpStatusCode.NotFound, "Task not found");
+		return DraftImageUploadResult(HttpStatusCode.Forbidden, "This task does not support draft images");
+	}
+
+	private DraftImageUploadResult store(ref TaskData task, DraftImage image, const(ubyte)[] bytes)
+	{
 		if (task.draftImages.any!(existing => existing.id == image.id))
 			return DraftImageUploadResult(HttpStatusCode.Conflict, "Image id already exists");
 
-		sequence_ = persistence.addDraftImage(tid, image.id, image.name, image.media_type, bytes);
+		sequence_ = persistence.addDraftImage(task.tid, image.id, image.name, image.media_type, bytes);
 		task.draftImages ~= image;
-		broadcastImages(*task);
+		broadcastImages(task);
 		return DraftImageUploadResult(HttpStatusCode.OK, null, image, sequence_);
 	}
 
@@ -176,6 +189,7 @@ version (unittest) private final class DraftImageTestFixture
 	GatedFakeConverter converter;
 	string[] broadcasts;
 	DraftImageUploadResult[] results;
+	bool canWriteDraft = true;
 
 	this()
 	{
@@ -184,6 +198,7 @@ version (unittest) private final class DraftImageTestFixture
 		converter = new GatedFakeConverter;
 		service = new DraftImageService(&persistence,
 			(int tid) => tid == task.tid ? &task : null,
+			(ref TaskData) => canWriteDraft,
 			(string payload) { broadcasts ~= payload; });
 	}
 
@@ -258,6 +273,25 @@ unittest
 	assert(fixture.results.length == 1 && fixture.results[0].status == HttpStatusCode.NotFound);
 	assert(fixture.service.load(tid, fixture.id).isNull);
 	assert(fixture.broadcasts.length == 0);
+}
+
+@("Draft image upload rechecks admission after HEIC conversion")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto fixture = new DraftImageTestFixture;
+	fixture.upload("photo.heic", "image/heic", fixture.heic);
+	drainNextTicks();
+	assert(fixture.converter.gates.length == 1 && fixture.results.length == 0);
+
+	fixture.canWriteDraft = false;
+	fixture.converter.gates[0].fulfill(testJpegBytes);
+	drainNextTicks();
+
+	assert(fixture.results.length == 1 && fixture.results[0].status == HttpStatusCode.Forbidden);
+	assert(fixture.service.load(fixture.task.tid, fixture.id).isNull);
+	assert(fixture.task.draftImages.length == 0 && fixture.broadcasts.length == 0);
 }
 
 @("Successful draft image upload broadcasts the task's image metadata")

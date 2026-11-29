@@ -1,5 +1,7 @@
 module cydo.workflow.tools.session_integration_test;
 
+version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
+
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
@@ -15,6 +17,8 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
+import cydo.agent.contract : Agent;
+import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation;
 import cydo.protocol : ContentBlock, TranslatedEvent;
@@ -58,6 +62,7 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 			int clears;
 			bool[] attentionWrites;
 			backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+				canReceiveAsk: (int tid) => true,
 				getTask: (int tid) => tid in *tasks,
 				permissionSettings: (const TaskData*) => PermissionSettings.init,
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {
@@ -311,7 +316,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
 			);
 			TaskSessionRunner runner;
-			runner = new TaskSessionRunner(TaskSessionRunnerHost(
+			runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 				taskDir: (const TaskData* td) => buildPath(fixture.root, "tasks", "task"),
@@ -568,6 +573,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					persistence.addTaskDep(1, 3, 1, 0);
 				}
 				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+					canReceiveAsk: (int tid) => true,
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
 					afterWorkspacesSettled: lookup => resolve().then(lookup),
@@ -1100,6 +1106,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				int wakeRequests;
 				string[] preparedAnswers;
 				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+					canReceiveAsk: (int tid) => true,
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
 					persistTaskDepResult: &persistence.setTaskDepResult,
@@ -1826,7 +1833,7 @@ unittest
 	int nudges;
 	void delegate() nudgeTick;
 	SubtaskResultDelivery delivery;
-	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => &task,
 		shuttingDown: () => false,
 		hasLiveBatchOwner: (int tid) => false,
@@ -1863,7 +1870,6 @@ unittest
 	runner.forkSourceOperations_.remove(1);
 
 	auto session = new YieldGateTestSession;
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive);
 	AgentSession bound;

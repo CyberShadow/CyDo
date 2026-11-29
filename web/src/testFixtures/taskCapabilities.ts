@@ -13,6 +13,7 @@ export const testTaskCapabilities: TaskCapabilities = {
   draft: true,
   configure: true,
   respond: true,
+  approve_retry: true,
   manage: true,
   promote: false,
   ask_target: true,

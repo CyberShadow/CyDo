@@ -14,6 +14,8 @@ import ae.sys.data : Data;
 import ae.utils.json : jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
 import cydo.agent.contract : SessionConfig;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision;
+import cydo.workflow.sessions.task_runner : HistoryOperationLaunchContext;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.storage.persistence : Durability, Persistence;
@@ -25,7 +27,7 @@ import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination;
 import cydo.workflow.history.native_history : HistoryAccess, TaskHistoryResolution;
 import cydo.runtime.launch.types : ProcessLaunch;
-import cydo.workflow.tasks.mutations : MutationTestRunner, TaskMutationService, TaskMutationServiceHost;
+import cydo.workflow.tasks.mutations : MutationTestRunner, makeTestTaskMutationService, TaskMutationServiceHost;
 
 unittest
 {
@@ -107,6 +109,13 @@ unittest
 		DeferredSession[] sessions;
 		string historyPath;
 		string[] historyAtLaunch;
+
+		override string createHistoryForkDestination(string, string sourceHistoryPath,
+			const ref NativeHistoryProfile)
+		{
+			import std.path : dirName;
+			return buildPath(dirName(sourceHistoryPath), "backup.jsonl");
+		}
 
 		override AgentSession createSession(int, string, ProcessLaunch, SessionConfig)
 		{
@@ -197,7 +206,7 @@ unittest
 			getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 		int reloads, resumes;
 		string[] replies;
-		auto service = new TaskMutationService(TaskMutationServiceHost(
+		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData*) => cast(string) null,
 			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: &getTask,
@@ -218,11 +227,16 @@ unittest
 			nativeSessionState: (int) => runner.writableSession(tid) is null
 				? NativeSessionState.dead : ordering == Ordering.endBeforeUndo
 					? NativeSessionState.liveReady : NativeSessionState.liveBusy,
-			validateForkDestination: (const TaskData* source) {},
+
 			requireLiveHistoryLaunch: (int, const ref HistoryAccess) => ProcessLaunch.init,
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
-			prepareHistoryForkDestination: (int) =>
+			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) =>
 				HistoryForkDestination("backup", buildPath(root, "backup.jsonl")),
+			admitTaskAction: (int id, TaskAction action) =>
+				TaskActionDecision(action, launchTid: id, sourceProfile: access.profile, fileRevert: true,
+					destination: HistoryOperationLaunchContext(typeof(HistoryOperationLaunchContext.history)(agent,
+						typeof(HistoryOperationLaunchContext.history.sandbox).init,
+						typeof(HistoryOperationLaunchContext.history.rule).init, access.profile))),
 			invalidateJsonlLineage: (int) {},
 			unsubscribeTaskHistorySubscribers: (int) {},
 			emitTaskReload: (int, TaskReloadReason, string) { ++reloads; },

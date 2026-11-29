@@ -64,6 +64,16 @@ class TaskPathResolver
 		throw new PromptConfigException(format!"Cannot resolve task_dir for task %d: missing workspace_root"(tid));
 	}
 
+	string delegate(int) captureTaskDir(const TaskData* task)
+	{
+		auto workspace = task.workspace;
+		auto projectPath = task.projectPath;
+		auto root = workspaceRootForTask(task.tid, workspace, projectPath);
+		auto repoPath = resolveProjectRepoPath(projectPath);
+		auto taskDirTemplate = host_.taskDirTemplate();
+		return (int tid) => resolveTaskDir(tid, workspace, root, projectPath, repoPath, taskDirTemplate);
+	}
+
 	string resolveTaskDirForTask(int tid, string workspace, string projectPath)
 	{
 		auto root = workspaceRootForTask(tid, workspace, projectPath);

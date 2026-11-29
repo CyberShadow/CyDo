@@ -49,7 +49,8 @@ string cydoBinaryDir()
 ResolvedSandbox resolveSandbox(SandboxConfig global, SandboxConfig agentTypeConfig,
 	SandboxConfig workspace, AgentSandboxConfig agent, string projectDir,
 	string wsRoot = "",
-	bool readOnly = false, TaskIsolationOverrides isolation = TaskIsolationOverrides.init)
+	bool readOnly = false, TaskIsolationOverrides isolation = TaskIsolationOverrides.init,
+	const string[string] preparedEnv = null)
 {
 	ResolvedSandbox result;
 
@@ -89,7 +90,7 @@ ResolvedSandbox resolveSandbox(SandboxConfig global, SandboxConfig agentTypeConf
 	agent.configureSandbox(result.paths, result.env);
 	requireCydoBinary(result.paths);
 
-	renderResolvedEnv(result.env);
+	renderResolvedEnv(result.env, preparedEnv);
 	resolveGitIdentity(result, agent.gitName, agent.gitEmail,
 		global.git, agentTypeConfig.git, workspace.git);
 	resolveIsolationFlags(result, global, agentTypeConfig, workspace, isolation);
@@ -515,14 +516,14 @@ string[] pathComponents(string path)
 	return result;
 }
 
-package(cydo) void renderResolvedEnv(ref string[string] env)
+package(cydo) void renderResolvedEnv(ref string[string] env, const string[string] prepared = null)
 {
 	auto hostEnv = environment.toAA();
 	string[string] expandedEnv;
 	foreach (k, v; env)
 	{
 		try
-			expandedEnv[k] = renderSandboxEnvValue(v, hostEnv);
+			expandedEnv[k] = k in prepared ? prepared[k] : renderSandboxEnvValue(v, hostEnv);
 		catch (Exception e)
 			throw new Exception("sandbox.env." ~ k ~ ": " ~ e.msg, __FILE__, __LINE__, e);
 	}
@@ -590,7 +591,7 @@ void overrideBool(ref bool dest, SetInfo!bool source)
 
 /// Replace every occurrence of ~/ with HOME followed by /.
 /// Leave the text unchanged when HOME is empty.
-string expandAllTildes(string value, string home)
+package(cydo) string expandAllTildes(string value, string home)
 {
 	import std.array : replace;
 	if (home.length == 0)
@@ -616,7 +617,7 @@ private final class SandboxEnvRender : Render
 	}
 }
 
-string renderSandboxEnvValue(string raw, const string[string] hostEnv)
+package(cydo) string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 {
 	auto home = hostEnv.get("HOME", "");
 	if (!raw.canFind("{{"))

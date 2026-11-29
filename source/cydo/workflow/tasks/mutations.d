@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.mutations;
 
+version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 import cydo.agent.resolver : TaskAgent, TaskAgentUnavailable;
@@ -39,28 +41,25 @@ import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
 import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationMechanism, NativeSessionState;
 import cydo.workflow.history.operations : HistoryBoundaryEvent, allowsFileRevert, allowsOperation, operationMechanism,
-	selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
+	selectHistoryOperations;
 import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt,
 	AmbiguousClaudePromptUuid, editClaudeJsonlMessage, editJsonlMessage, forkTask, HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary, spliceJsonlByLine,
 	truncateJsonl;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind;
+version (unittest) import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, HistoryOwner,
-	TaskSessionLaunch;
+	HistoryOperationLaunchContext, HistorySourceLaunch, CodexHistorySource, TaskAction, TaskRefusal, TaskActionDecision, TaskSessionLaunch, undoRequiresHistoryChild;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.launch.sandbox : cleanup;
 import cydo.runtime.config : AgentDriver;
 
 package(cydo):
 
-private bool offersFileRevert(Agent agent, HistoryBoundary boundary)
-{
-	return agent.supportsFileRevert && allowsFileRevert(boundary);
-}
 
 alias MutationReply = void delegate(Data);
 
-private struct MutationReplySocket
+package(cydo) struct MutationReplySocket
 {
 	MutationReply reply;
 	string operation;
@@ -90,7 +89,8 @@ private struct MutationReplySocket
 struct TaskMutationServiceHost
 {
 	string delegate(const TaskData* source) taskCreationRefusal;
-	void delegate(const TaskData* source) validateForkDestination;
+	TaskActionDecision delegate(int tid, TaskAction action) admitTaskAction;
+	void delegate(MutationReplySocket, int tid, const ref TaskActionDecision) reportTaskRefusal;
 	TaskData* delegate(int tid) getTask;
 	void delegate(int tid, TaskData td) putTask;
 
@@ -100,8 +100,6 @@ struct TaskMutationServiceHost
 	AgentSession delegate(int tid) writableSession;
 	HistoryOwner delegate(int tid) historyOwner;
 
-	TaskSessionLaunch delegate(int tid, TaskAgent taskAgent,
-		TaskTypeDef* typeDef) prepareOperationSessionLaunch;
 	TaskTypeDef* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
 	Promise!void delegate(int tid, void delegate() granted, EndMode mode) requestTaskDead;
@@ -126,14 +124,18 @@ struct TaskMutationServiceHost
 		reportUnavailableHistory;
 	ProcessLaunch delegate(int tid, const ref HistoryAccess access)
 		requireLiveHistoryLaunch;
-	CodexForkSourceOperation delegate(int tid, const ref HistoryAccess access)
-		openCodexForkSourceOperation;
+	CodexHistorySource delegate(int tid, const ref HistoryAccess access,
+		HistoryOperationLaunchContext destination) captureCodexHistorySource;
+	CodexForkSourceOperation delegate(int tid, const ref HistoryAccess access,
+		CodexHistorySource context) openCodexForkSourceOperation;
 	NativeSessionState delegate(int tid) nativeSessionState;
 	void delegate(int tid) historyOperationsChanged;
 	HistorySnapshot delegate(int tid, HistoryAccess access) readHistorySnapshot;
 	HistorySnapshot delegate(int tid, HistoryAccess access, string bytes) validateHistorySnapshot;
 	void delegate(int tid, string prefix) attachClaudeRewindPrefix;
-	HistoryForkDestination delegate(int sourceTid) prepareHistoryForkDestination;
+	HistoryForkDestination delegate(int sourceTid, const ref HistoryAccess, const ref HistoryOperationLaunchContext) prepareHistoryForkDestination;
+	void delegate(int tid, const ref HistoryAccess source, ref HistoryOperationLaunchContext destination, bool child) captureHistoryOperationLaunch;
+	TaskSessionLaunch delegate(int tid, HistoryOperationLaunchContext destination) prepareHistoryOperationLaunch;
 	void delegate(int tid) invalidateJsonlLineage;
 	void delegate(int tid, Watermark wm) resetSubmissionLineage;
 	void delegate(int tid) stopJsonlWatch;
@@ -221,10 +223,52 @@ unittest
 	assert(rewindCalls == ["reset", "reload", "rewind-failed"]);
 }
 
-version (unittest) private TaskMutationService makeTestTaskMutationService(TaskMutationServiceHost host)
+version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService(TaskMutationServiceHost host)
 {
 	if (host.taskCreationRefusal is null)
 		host.taskCreationRefusal = (const TaskData*) => null;
+	if (host.captureHistoryOperationLaunch is null)
+		host.captureHistoryOperationLaunch = (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool) {};
+	if (host.admitTaskAction is null)
+		host.admitTaskAction = (int tid, TaskAction action) {
+			import cydo.workflow.history.operations : supportsMessageEditing, supportsRawEventEditing;
+
+			auto task = host.getTask(tid);
+			auto history = host.resolveTaskHistory(tid);
+			auto agent = history.kind == TaskHistoryResolutionKind.access ? history.requireAccess().agent : null;
+			auto decision = TaskActionDecision(action, agent: agent, launchTid: tid);
+			if (history.kind == TaskHistoryResolutionKind.access)
+			{
+				decision.sourceProfile = history.requireAccess().profile;
+				decision.destination.history.profile = decision.sourceProfile;
+			}
+			if (host.historySourceAgent !is null)
+			{
+				decision.agentName = host.historySourceAgent(task).name;
+				if (decision.agentName.unavailable.length)
+				{
+					decision.refusal = TaskRefusal(TaskRefusal.Kind.unavailableAgent,
+						decision.agentName.unavailable, decision.agentName.state);
+					return decision;
+				}
+			}
+			auto session = host.writableSession is null ? null : host.writableSession(tid);
+			decision.inPlace = action == TaskAction.undo && !undoRequiresHistoryChild(*task, session);
+			decision.fileRevert = taskCapabilities(*task, agent).file_revert;
+			if (action == TaskAction.edit_message && (agent is null || !supportsMessageEditing(agent)))
+				decision.refusal = TaskRefusal(TaskRefusal.Kind.unsupported, "Editing messages is not supported for this agent");
+			if (action == TaskAction.edit_raw_event && (agent is null || !supportsRawEventEditing(agent)))
+				decision.refusal = TaskRefusal(TaskRefusal.Kind.unsupported, "Editing events is not supported for this agent");
+			return decision;
+		};
+	if (host.reportTaskRefusal is null)
+		host.reportTaskRefusal = (MutationReplySocket reply, int tid, const ref TaskActionDecision decision) {
+			auto refusal = decision.refusal.get;
+			reply.sendError(tid, refusal.reason);
+			if (refusal.kind == TaskRefusal.Kind.unavailableAgent && host.appendTaskDiagnostic !is null)
+				host.appendTaskDiagnostic(tid, decision.action == TaskAction.fork ? "Fork failed" : "Undo failed",
+					refusal.reason);
+		};
 	return new TaskMutationService(host);
 }
 
@@ -245,11 +289,6 @@ public:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return;
-		if (auto refusal = host_.taskCreationRefusal(td))
-		{
-			reply(Data(toJson(ErrorMessage("error", "Fork failed: " ~ refusal, tid)).representation));
-			return;
-		}
 
 		if (td.agentSessionId.length == 0)
 		{
@@ -269,8 +308,15 @@ public:
 		}
 		import cydo.workflow.history.jsonl_store : ForkResult;
 
+		auto ws = MutationReplySocket(reply);
+		auto decision = host_.admitTaskAction(tid, TaskAction.fork);
+		if (!decision.admitted)
+			return host_.reportTaskRefusal(ws, tid, decision);
+
 		ForkResult result;
-		string sourceAgentName;
+		auto sourceAgentName = decision.agentName.configured;
+		auto launchTid = decision.launchTid;
+		auto launchTask = host_.getTask(launchTid);
 		try
 		{
 			HistorySnapshotBoundary entry;
@@ -293,18 +339,10 @@ public:
 				HistoryOperation.fork) == HistoryOperationMechanism.jsonl,
 				"A file-backed history forks by its file");
 
-			sourceAgentName = requireSourceAgent(td, "Fork failed").name.configured;
-			HistoryForkDestination destination;
-			try
-				destination = host_.prepareHistoryForkDestination(tid);
-			catch (Exception e)
-			{
-				reply(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
-				return;
-			}
+			auto destination = host_.prepareHistoryForkDestination(launchTid, source, decision.destination);
 			result = forkTask(*host_.persistence(), tid, source, snapshot.content, entry.lastLine,
-				td.projectPath, td.workspace, td.title, destination,
-				&ta.rewriteSessionId, &ta.historyLinesDependentOn, td.description, td.taskType,
+				launchTask.projectPath, launchTask.workspace, td.title, destination,
+				&ta.rewriteSessionId, &ta.historyLinesDependentOn, launchTask.description, launchTask.taskType,
 				sourceAgentName);
 		}
 		catch (TaskAgentUnavailable error)
@@ -326,20 +364,20 @@ public:
 
 		import std.datetime : Clock;
 
-		if (td.worktreeTid > 0)
-			host_.persistence().setWorktreeTid(result.tid, td.worktreeTid);
-		auto newTd = TaskData(result.tid, td.workspace, td.projectPath);
+		if (launchTask.worktreeTid > 0)
+			host_.persistence().setWorktreeTid(result.tid, launchTask.worktreeTid);
+		auto newTd = TaskData(result.tid, launchTask.workspace, launchTask.projectPath);
 		newTd.title = td.title.length > 0 ? td.title ~ " (fork)" : "(fork)";
 		newTd.agentSessionId = result.agentSessionId;
 		newTd.parentTid = tid;
 		newTd.relationType = "fork";
 		newTd.status = TaskStatus.completed;
 		newTd.agentName = sourceAgentName;
-		newTd.description = td.description;
+		newTd.description = launchTask.description;
 		newTd.firstSubmissionAccepted = true;
-		newTd.taskType = td.taskType;
-		newTd.overrides = td.overrides;
-		newTd.worktreeTid = td.worktreeTid;
+		newTd.taskType = launchTask.taskType;
+		newTd.overrides = launchTask.overrides;
+		newTd.worktreeTid = launchTask.worktreeTid;
 		newTd.createdAt = Clock.currStdTime;
 		newTd.lastActive = newTd.createdAt;
 		host_.putTask(result.tid, move(newTd));
@@ -352,7 +390,7 @@ public:
 		child.history.reset(watermarkFromPath(result.destinationPath));
 
 		host_.broadcastTaskCreated(TaskCreatedMessage("task_created", result.tid,
-			td.workspace, td.projectPath, tid, "fork"));
+			launchTask.workspace, launchTask.projectPath, tid, "fork"));
 		host_.broadcastTaskUpdate(result.tid);
 		host_.broadcastFocusHint(tid, result.tid);
 	}
@@ -404,9 +442,7 @@ public:
 			ws.sendError(tid, "Task not found");
 			return;
 		}
-		if (!json.dry_run && json.revert_conversation)
-			if (auto refusal = host_.taskCreationRefusal(td))
-				return ws.sendError(tid, "Undo failed: " ~ refusal);
+
 		if (td.agentSessionId.length == 0)
 		{
 			ws.sendError(tid, "Task has no agent session ID");
@@ -431,6 +467,9 @@ public:
 				return;
 			}
 			HistorySnapshotBoundary entry;
+			auto decision = host_.admitTaskAction(tid, TaskAction.undo);
+			if (!decision.admitted)
+				return host_.reportTaskRefusal(ws, tid, decision);
 			auto snapshot = host_.readHistorySnapshot(tid, access);
 			if (!snapshot.find(json.anchor, entry))
 			{
@@ -455,7 +494,8 @@ public:
 				ws.sendError(tid, "Native undo is unavailable because the latest Claude prompt UUID is ambiguous");
 				return;
 			}
-			auto canRevertFiles = offersFileRevert(ta, boundary);
+			auto destination = decision.destination;
+			auto canRevertFiles = decision.fileRevert && allowsFileRevert(boundary);
 			if (json.revert_files && !canRevertFiles)
 			{
 				ws.sendError(tid, "File revert is unavailable for this history boundary");
@@ -492,17 +532,6 @@ public:
 				return;
 			}
 
-			try
-			{
-				requireSourceAgent(td, "Undo failed");
-				if (json.revert_conversation)
-					host_.validateForkDestination(td);
-			}
-			catch (Exception e)
-			{
-				ws.sendError(tid, "Undo failed: " ~ e.msg);
-				return;
-			}
 
 			if (mechanism == HistoryOperationMechanism.claude_native)
 			{
@@ -514,27 +543,30 @@ public:
 				auto claudeSession = cast(ClaudeCodeSession) host_.writableSession(tid);
 				assert(claudeSession !is null,
 					"Claude-native undo policy requires a live Claude session");
-				executeClaudeNativeUndo(ws, tid, json, boundary, access, snapshot, claudeSession);
+				executeClaudeNativeUndo(ws, tid, json, boundary, access, snapshot, claudeSession, destination);
 				return;
 			}
 
-			final switch (host_.historyOwner(tid))
+			auto owner = host_.historyOwner(tid);
+			if (json.revert_files && owner != HistoryOwner.bound)
+				host_.captureHistoryOperationLaunch(tid, access, destination, false);
+			final switch (owner)
 			{
 				case HistoryOwner.none:
 					host_.requestTaskDead(tid, {
 						performUndoExecution(ws, tid, json, boundary, mechanism, access,
-							ProcessLaunch.init, snapshot, entry.firstLine);
+							ProcessLaunch.init, snapshot, entry.firstLine, destination);
 					}, EndMode.cancelTurn).except((Exception e) {
 						ws.sendError(tid, "Undo failed: " ~ e.msg);
 					}).ignoreResult();
 					break;
 				case HistoryOwner.unbound:
 					fallbackUndoKillAndTruncate(ws, tid, json, boundary, mechanism, access,
-						ProcessLaunch.init);
+						ProcessLaunch.init, destination);
 					break;
 				case HistoryOwner.bound:
 					fallbackUndoKillAndTruncate(ws, tid, json, boundary, mechanism, access,
-						host_.requireLiveHistoryLaunch(tid, access));
+						host_.requireLiveHistoryLaunch(tid, access), destination);
 					break;
 			}
 		}
@@ -563,16 +595,14 @@ public:
 			return;
 		}
 
+		auto decision = host_.admitTaskAction(tid, TaskAction.edit_message);
+		if (!decision.admitted)
+			return host_.reportTaskRefusal(MutationReplySocket((Data data) => ws.send(data)), tid, decision);
+
 		HistoryAccess access;
 		if (!requireHistoryAccess(MutationReplySocket((Data data) => ws.send(data)), tid,
 			"Message UUID not found in history", access))
 			return;
-		if (!supportsMessageEditing(access.agent))
-		{
-			ws.send(Data(toJson(ErrorMessage("error",
-				"Editing messages is not supported for this agent", tid)).representation));
-			return;
-		}
 		auto ta = access.agent;
 		auto jsonlPath = access.path;
 		auto newContent = json.content.json !is null ? jsonParse!string(json.content.json) : "";
@@ -670,16 +700,14 @@ public:
 			return;
 		}
 
+		auto decision = host_.admitTaskAction(tid, TaskAction.edit_raw_event);
+		if (!decision.admitted)
+			return host_.reportTaskRefusal(MutationReplySocket((Data data) => ws.send(data)), tid, decision);
+
 		HistoryAccess access;
 		if (!requireHistoryAccess(MutationReplySocket((Data data) => ws.send(data)), tid,
 			"Raw event not found in JSONL file", access))
 			return;
-		if (!supportsRawEventEditing(access.agent))
-		{
-			ws.send(Data(toJson(ErrorMessage("error",
-				"Editing events is not supported for this agent", tid)).representation));
-			return;
-		}
 		host_.ensureHistoryLoaded(tid);
 		if (seq >= td.history.length || td.history.rawAt(seq) is null)
 		{
@@ -766,7 +794,7 @@ private:
 
 	void beginCodexNativeFork(MutationReplySocket ws, int tid, HistoryAccess source,
 		HistoryBoundary boundary, string prompt, CodexAgent ca, CodexSession forkOwner,
-		CodexForkSourceOperation operation)
+		CodexForkSourceOperation operation, HistoryOperationLaunchContext destination)
 	{
 		CodexNativeChildSpec childSpec;
 		childSpec.titleSuffix = " (fork)";
@@ -776,7 +804,7 @@ private:
 		childSpec.draft = prompt;
 		materializeCodexNativeChild(
 			ws, tid, source,
-			codexTurnId(boundary), boundary.kind, ca, forkOwner, operation, childSpec,
+			codexTurnId(boundary), boundary.kind, ca, forkOwner, operation, childSpec, destination,
 			(int childTid, string workspace, string projectPath) {
 				host_.broadcastTaskCreated(TaskCreatedMessage("task_created", childTid,
 					workspace, projectPath, tid, "fork"));
@@ -789,7 +817,7 @@ private:
 	void materializeCodexNativeChild(MutationReplySocket ws, int tid,
 		HistoryAccess source, string turnId, HistoryBoundaryKind boundaryKind, CodexAgent ca,
 		CodexSession forkOwner, CodexForkSourceOperation operation,
-		CodexNativeChildSpec childSpec,
+		CodexNativeChildSpec childSpec, HistoryOperationLaunchContext destination,
 		CodexNativeChildMaterialized onMaterialized, void delegate() onFailure = null)
 	{
 		import std.datetime : Clock;
@@ -866,7 +894,6 @@ private:
 			}
 			auto selected = requireSourceAgent(td, childSpec.failurePrefix);
 			auto sourceAgentName = selected.name.configured;
-			host_.validateForkDestination(td);
 			childTid = createForkTask(*host_.persistence(), tid, "", sourceProjectPath,
 				sourceWorkspace, sourceTitle, sourceDescription, sourceTaskType,
 				sourceAgentName);
@@ -899,15 +926,11 @@ private:
 			assert(child !is null, "Fork child task must exist after insertion");
 			child.history.reset(Watermark.none());
 
-			auto childTypeDef = host_.taskTypeForProject(child.projectPath,
-				child.taskType);
-			auto launch = host_.prepareOperationSessionLaunch(childTid, selected,
-				childTypeDef);
+			auto launch = host_.prepareHistoryOperationLaunch(childTid, destination);
 			childLaunch = launch.processLaunch;
 			ownsChildLaunch = true;
-			enforce(childLaunch.nativeHistoryProfile.driver == source.profile.driver
-				&& childLaunch.nativeHistoryProfile.root == source.profile.root,
-				"Codex native fork child launch must use the captured source profile");
+			enforce(childLaunch.nativeHistoryProfile == destination.history.profile,
+				"Codex native fork child launch must use the captured destination profile");
 
 			auto fork = ca.forkSession(forkOwner, childTid, source.sessionId,
 				turnId, boundaryKind, childLaunch, launch.sessionConfig);
@@ -956,7 +979,8 @@ private:
 	/// turn included. `owner` is the thread's live session; a stopped thread
 	/// is resumed into an operation of its own for the fork.
 	void backUpCodexThread(MutationReplySocket ws, int tid, HistoryAccess source,
-		CodexSession owner, void delegate() continueUndo, void delegate() onFailure)
+		CodexSession owner, HistoryOperationLaunchContext destination,
+		CodexHistorySource sourceLaunch, void delegate() continueUndo, void delegate() onFailure)
 	{
 		auto codex = cast(CodexAgent) source.agent;
 		assert(codex !is null, "Only a Codex thread has a Codex backup");
@@ -968,7 +992,7 @@ private:
 		void materialize(CodexSession forkOwner, CodexForkSourceOperation operation)
 		{
 			materializeCodexNativeChild(ws, tid, source, null, HistoryBoundaryKind.agent_turn,
-				codex, forkOwner, operation, childSpec,
+				codex, forkOwner, operation, childSpec, destination,
 				(int childTid, string workspace, string projectPath) {
 					try
 					{
@@ -992,7 +1016,7 @@ private:
 			materialize(owner, null);
 			return;
 		}
-		withCodexOperation(ws, tid, source, childSpec.failurePrefix,
+		withCodexOperation(ws, tid, source, sourceLaunch, childSpec.failurePrefix,
 			(CodexSession operationOwner, CodexForkSourceOperation operation) {
 				materialize(operationOwner, operation);
 			}, onFailure);
@@ -1001,7 +1025,7 @@ private:
 	/// Resume a stopped Codex thread into an operation of its own and hand
 	/// it over once its route is ready. The receiver closes the operation.
 	void withCodexOperation(MutationReplySocket ws, int tid, HistoryAccess source,
-		string failurePrefix,
+		CodexHistorySource sourceLaunch, string failurePrefix,
 		void delegate(CodexSession owner, CodexForkSourceOperation operation) run,
 		void delegate() onFailure = null)
 	{
@@ -1016,8 +1040,7 @@ private:
 		{
 			auto task = host_.getTask(tid);
 			requireSourceAgent(task, failurePrefix);
-			host_.validateForkDestination(task);
-			operation = host_.openCodexForkSourceOperation(tid, source);
+			operation = host_.openCodexForkSourceOperation(tid, source, sourceLaunch);
 		}
 		catch (Exception e)
 		{
@@ -1153,6 +1176,20 @@ private:
 				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
 			if (!allowsOperation(boundary, opensConversation, operations, HistoryOperation.fork))
 				return refuse();
+			auto decision = host_.admitTaskAction(tid, TaskAction.fork);
+			if (!decision.admitted)
+				return host_.reportTaskRefusal(ws, tid, decision);
+			if (source.profile != decision.sourceProfile)
+				return ws.sendError(tid, "Task history changed while loading; open Fork again");
+			auto launchTid = decision.launchTid;
+			auto destination = decision.destination;
+			try
+				host_.captureHistoryOperationLaunch(tid, source, destination, true);
+			catch (Exception e)
+			{
+				ws.sendError(tid, "Fork failed: " ~ e.msg);
+				return;
+			}
 			string prompt;
 			if (boundary.kind == HistoryBoundaryKind.user)
 			{
@@ -1169,14 +1206,22 @@ private:
 			}
 			if (auto owner = cast(CodexSession) host_.writableSession(tid))
 			{
-				beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, owner, null);
+				beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, owner, null, destination);
+				return;
+			}
+			CodexHistorySource sourceLaunch;
+			try
+				sourceLaunch = host_.captureCodexHistorySource(tid, source, destination);
+			catch (Exception e)
+			{
+				ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
 				return;
 			}
 			void forkStopped()
 			{
-				withCodexOperation(ws, tid, source,
+				withCodexOperation(ws, tid, source, sourceLaunch,
 					"Fork failed", (CodexSession owner, CodexForkSourceOperation operation) {
-						beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, owner, operation);
+						beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, owner, operation, destination);
 					});
 			}
 			if (host_.sessionForTask(tid) is null)
@@ -1186,12 +1231,30 @@ private:
 				Promise!void ordering;
 				if (td.processQueue.alivePending)
 					ordering = host_.wakeSession(tid, (AgentSession target) {
+						void refuseSource(string reason)
+						{
+							TaskActionDecision refusal = TaskActionDecision(TaskAction.fork);
+							refusal.refusal = TaskRefusal(TaskRefusal.Kind.destination, "Fork failed: " ~ reason);
+							host_.reportTaskRefusal(ws, tid, refusal);
+						}
 						auto replacement = cast(CodexSession) target;
-						assert(replacement !is null);
+						if (replacement is null)
+						{
+							refuseSource("Codex fork source changed drivers before the queued wake");
+							return resolve();
+						}
 						return replacement.whenRouteReady().then(() {
 							enforce(host_.writableSession(tid) is replacement,
 								"Codex fork source ended before its route was ready");
-							beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, replacement, null);
+							try
+							{
+								enforce(td.agentSessionId == source.sessionId,
+									"Codex fork source no longer owns the saved thread");
+								host_.requireLiveHistoryLaunch(tid, source);
+							}
+							catch (Exception e)
+								return refuseSource(e.msg);
+							beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, replacement, null, destination);
 						});
 					});
 				else
@@ -1225,6 +1288,14 @@ private:
 				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
 			if (!allowsOperation(boundary, opensConversation, operations, HistoryOperation.undo))
 				return fail("UUID not found in task history");
+			auto decision = host_.admitTaskAction(tid, TaskAction.undo);
+			if (!decision.admitted)
+				return host_.reportTaskRefusal(ws, tid, decision);
+			if (access.profile != decision.sourceProfile)
+				return fail("Task history changed while loading; open Undo again");
+			auto session = cast(CodexSession) host_.writableSession(tid);
+			bool needsBackup = !decision.inPlace;
+			auto destination = decision.destination;
 			if (json.revert_files)
 				return fail("File revert is unavailable for this history boundary");
 			auto mapped = host_.sessionForTask(tid);
@@ -1247,17 +1318,20 @@ private:
 			if (!bound || json.expected_scope != undoScope)
 				return fail(undoScopeChanged);
 
-			try
-				requireSourceAgent(td, "Undo failed");
-			catch (TaskAgentUnavailable e)
-				return fail(e.msg);
 
 			auto turnId = codexTurnId(boundary);
-			auto session = cast(CodexSession) host_.writableSession(tid);
-			if (session !is null && session.threadIdle)
+			if (!needsBackup)
 				(new CodexRevert(ws, tid, CodexRevertKind.live, boundary.anchor, session)).dispatch(session, turnId);
 			else
 			{
+				CodexHistorySource sourceLaunch;
+				try
+				{
+					host_.captureHistoryOperationLaunch(tid, access, destination, true);
+					sourceLaunch = host_.captureCodexHistorySource(tid, access, destination);
+				}
+				catch (Exception e)
+					return fail(e.msg);
 				td.nativeUndoState = NativeUndoState.backingUp;
 				host_.historyOperationsChanged(tid);
 				void releaseBackupClaim()
@@ -1278,17 +1352,17 @@ private:
 				}
 				void backUp()
 				{
-					backUpCodexThread(ws, tid, access, session, () {
+					backUpCodexThread(ws, tid, access, session, destination, sourceLaunch, () {
 						releaseBackupClaim();
 						if (session !is null && host_.sessionForTask(tid) is session)
 							stopAndRevertBusyCodexThread(
-								new CodexRevert(ws, tid, CodexRevertKind.busy, boundary.anchor), access, turnId);
+								new CodexRevert(ws, tid, CodexRevertKind.busy, boundary.anchor), access, turnId, sourceLaunch);
 						else
 						{
 							auto kind = tookStop ? CodexRevertKind.busy : CodexRevertKind.stopped;
 							auto revert = new CodexRevert(ws, tid, kind, boundary.anchor);
 							host_.requestTaskDead(tid, {
-								revertStoppedCodexThread(revert, access, turnId);
+								revertStoppedCodexThread(revert, access, turnId, sourceLaunch);
 							}, EndMode.cancelTurn).except(&revert.settle).ignoreResult();
 						}
 					}, &backupFailed);
@@ -1423,13 +1497,14 @@ private:
 	}
 
 	/// Resume a stopped thread into a private operation for the revert.
-	void revertStoppedCodexThread(CodexRevert revert, HistoryAccess access, string turnId)
+	void revertStoppedCodexThread(CodexRevert revert, HistoryAccess access, string turnId,
+		CodexHistorySource sourceLaunch)
 	{
 		CodexForkSourceOperation operation;
 		try
 		{
 			requireSourceAgent(host_.getTask(revert.tid), "Undo failed");
-			operation = host_.openCodexForkSourceOperation(revert.tid, access);
+			operation = host_.openCodexForkSourceOperation(revert.tid, access, sourceLaunch);
 		}
 		catch (Exception e)
 			return revert.settle(e);
@@ -1463,10 +1538,11 @@ private:
 		catch (Exception e) failed(e);
 	}
 
-	void stopAndRevertBusyCodexThread(CodexRevert revert, HistoryAccess access, string turnId)
+	void stopAndRevertBusyCodexThread(CodexRevert revert, HistoryAccess access, string turnId,
+		CodexHistorySource sourceLaunch)
 	{
 		stopForCodexUndo(revert.tid, {
-			revertStoppedCodexThread(revert, access, turnId);
+			revertStoppedCodexThread(revert, access, turnId, sourceLaunch);
 		}, &revert.settle);
 	}
 
@@ -1558,7 +1634,8 @@ private:
 
 	void fallbackUndoKillAndTruncate(MutationReplySocket ws, int tid, WsMessage json,
 		HistoryBoundary boundary, HistoryOperationMechanism mechanism,
-		HistoryAccess access, ProcessLaunch liveLaunch)
+		HistoryAccess access, ProcessLaunch liveLaunch,
+		HistoryOperationLaunchContext destination = HistoryOperationLaunchContext.init)
 	{
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
@@ -1606,13 +1683,13 @@ private:
 					failUndo("Undo is unavailable for this history boundary");
 					return;
 				}
-				if (json.revert_files && !offersFileRevert(access.agent, validatedBoundary))
+				if (json.revert_files && !allowsFileRevert(validatedBoundary))
 				{
 					failUndo("File revert is unavailable for this history boundary");
 					return;
 				}
 				performUndoExecution(ws, tid, json, validatedBoundary, mechanism, access,
-					liveLaunch, snapshot, entry.firstLine, failUndo, () {
+					liveLaunch, snapshot, entry.firstLine, destination, failUndo, () {
 						try transaction.finalize();
 						catch (Exception e)
 						{
@@ -1648,7 +1725,8 @@ private:
 	/// lineage at the mirrored rewind marker, using the on-disk transcript
 	/// prefix through that marker.
 	void executeClaudeNativeUndo(MutationReplySocket ws, int tid, WsMessage json,
-		HistoryBoundary boundary, HistoryAccess access, const HistorySnapshot snapshot, ClaudeCodeSession session)
+		HistoryBoundary boundary, HistoryAccess access, const HistorySnapshot snapshot, ClaudeCodeSession session,
+		HistoryOperationLaunchContext destination)
 	{
 		import std.algorithm : canFind, splitter, startsWith;
 
@@ -1720,7 +1798,7 @@ private:
 				enforce(!confirmed.find(boundary.anchor, active),
 					"Claude rewind marker left the undo anchor active");
 
-				backupFailure = createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount);
+				backupFailure = createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount, destination);
 				trimPendingSteeringTexts(tid, confirmed);
 				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length));
 				host_.emitTaskReload(tid, TaskReloadReason.undo, boundary.anchor);
@@ -1768,7 +1846,8 @@ private:
 
 	/// Preserve the history about to be undone as a completed "(pre-undo)"
 	/// child task containing every complete row in the snapshot.
-	string createUndoBackup(int tid, HistoryAccess access, string content, int lastKeptLine)
+	string createUndoBackup(int tid, HistoryAccess access, string content, int lastKeptLine,
+		const ref HistoryOperationLaunchContext captured)
 	{
 		import std.datetime : Clock;
 
@@ -1780,7 +1859,7 @@ private:
 		catch (TaskAgentUnavailable e)
 			// Publish after reconciliation resets the history lineage.
 			return e.msg;
-		auto destination = host_.prepareHistoryForkDestination(tid);
+		auto destination = host_.prepareHistoryForkDestination(tid, access, captured);
 		auto backup = forkTask(*host_.persistence(), tid, access, content,
 			lastKeptLine, td.projectPath, td.workspace, td.title, destination,
 			&ta.rewriteSessionId, &ta.historyLinesDependentOn,
@@ -1824,7 +1903,8 @@ private:
 	void performUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
 		HistoryBoundary boundary, HistoryOperationMechanism mechanism,
 		HistoryAccess access, ProcessLaunch capturedLiveLaunch, const HistorySnapshot snapshot,
-		int firstRemovedLine, void delegate(string) onFailure = null, void delegate() onSuccess = null)
+		int firstRemovedLine, HistoryOperationLaunchContext destination,
+		void delegate(string) onFailure = null, void delegate() onSuccess = null)
 	{
 		import std.algorithm : canFind, startsWith;
 
@@ -1838,9 +1918,8 @@ private:
 			return;
 		}
 
-		TaskAgent selected;
 		try
-			selected = requireSourceAgent(td, "Undo failed");
+			requireSourceAgent(td, "Undo failed");
 		catch (TaskAgentUnavailable e)
 		{
 			if (onFailure !is null)
@@ -1856,20 +1935,7 @@ private:
 		bool ownsFreshLaunch;
 		if (json.revert_files && rewindLaunch.nativeHistoryProfile.root.length == 0)
 		{
-			auto typeDef = host_.taskTypeForProject(td.projectPath, td.taskType);
-			TaskSessionLaunch fresh;
-			try
-				fresh = host_.prepareOperationSessionLaunch(tid, TaskAgent(selected.name, ta), typeDef);
-			catch (TaskAgentUnavailable e)
-			{
-				warningf("Task %d: File rewind refused: %s", tid, e.msg);
-				host_.appendTaskDiagnostic(tid, "File rewind refused", e.msg);
-				if (onFailure !is null)
-					onFailure(e.msg);
-				else
-					ws.sendError(tid, e.msg);
-				return;
-			}
+			auto fresh = host_.prepareHistoryOperationLaunch(tid, destination);
 			rewindLaunch = fresh.processLaunch;
 			ownsFreshLaunch = true;
 		}
@@ -1895,7 +1961,7 @@ private:
 		}
 
 		auto backupFailure = json.revert_conversation
-			? createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount) : null;
+			? createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount, destination) : null;
 		finishUndoExecution(ws, tid, json, access, snapshot, firstRemovedLine, rewindOutput, onFailure,
 			onSuccess);
 		if (backupFailure.length > 0)
@@ -2160,12 +2226,12 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
+	auto scratch = TestDir("mu");
 	enum tid = 71;
-	auto task = TaskData(tid, "local", "/tmp");
+	auto task = TaskData(tid, "local", scratch.path);
 	task.agentName = "claude";
 	task.agentSessionId = "session";
 	Agent agent = new ClaudeCodeAgent();
-	auto scratch = TestDir("mu");
 	auto historyPath = buildPath(scratch.path, "history.jsonl");
 	enum history =
 		`{"type":"user","uuid":"first","message":{"content":"hello"}}` ~ "\n"
@@ -2183,6 +2249,7 @@ unittest
 	Resolution resolution;
 
 	TaskMutationServiceHost host;
+
 	host.getTask = (int value) => value == tid ? &task : null;
 	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.sessionForTask = (int) => null;
@@ -2194,7 +2261,7 @@ unittest
 				UnavailableHistoryKind.context, "claude", task.agentSessionId,
 				"History file is missing"));
 		return TaskHistoryResolution.access(HistoryAccess(
-			agent, NativeHistoryProfile(agent.driver, "/tmp"), task.agentSessionId,
+			agent, NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId,
 			historyPath));
 	};
 	host.reportUnavailableHistory = (int value, const ref TaskHistoryResolution result) {
@@ -2214,7 +2281,7 @@ unittest
 		sideEffects++; assert(false);
 	};
 	host.generateSuggestions = (int) { sideEffects++; assert(false); };
-	host.validateForkDestination = (const TaskData*) { sideEffects++; assert(false); };
+
 	host.requestTaskDead = (int, void delegate(), EndMode) { sideEffects++; assert(false); return Promise!void.init; };
 	host.readHistorySnapshot = (int, HistoryAccess) {
 		switch (resolution)
@@ -2406,9 +2473,10 @@ unittest
 		TaskData backup;
 		TaskMutationServiceHost host;
 		host.getTask = (int id) => id == tid ? &task : (id == backup.tid ? &backup : null);
+
 		host.putTask = (int id, TaskData data) { backup = move(data); };
 		host.persistence = () => &persistence;
-		host.prepareHistoryForkDestination = (int) => destination;
+		host.prepareHistoryForkDestination = (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => destination;
 		host.setTitle = (int id, string title) { persistence.setTitle(id, title); };
 		host.setRelationType = (int id, string relation) { persistence.setRelationType(id, relation); };
 		host.makeProcessQueueSF = (int) => (ProcessState state) => resolve(state);
@@ -2429,7 +2497,7 @@ unittest
 		host.requestTaskDead = (int, void delegate() granted, EndMode) =>
 			failed ? reject!void(new Exception("test stop failure")) : task.processQueue.requestDead(granted);
 		host.wakeSession = (int, TaskWakeWrite write) => write(null);
-		host.validateForkDestination = (const TaskData*) {};
+
 		host.invalidateJsonlLineage = (int) {};
 		host.unsubscribeTaskHistorySubscribers = (int) {};
 		host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
@@ -2534,7 +2602,7 @@ unittest
 unittest
 {
 	import core.exception : AssertError;
-	import std.algorithm : canFind, move;
+	import std.algorithm : canFind, move, startsWith;
 	import std.conv : to;
 	import std.exception : assertThrown;
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
@@ -2546,7 +2614,7 @@ unittest
 
 	import cydo.agent.contract : SessionConfig;
 	import cydo.agent.drivers.codex : AppServerProcess, CodexForkSourceOwner,
-		makeUnattachedCodexSessionForTest;
+		ThreadForkOutcome, makeUnattachedCodexSessionForTest;
 	import cydo.agent.drivers.codex.history : CodexHistoryMode;
 	import cydo.agent.session : TaskWakeFailed;
 	import cydo.domain.storage.persistence : LoadedHistory;
@@ -2554,7 +2622,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.protocol : TaskEventEnvelope, TranslatedEvent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
+	import cydo.workflow.sessions.task_runner : DeferredExitTestAgent, TaskSessionRunner, TaskSessionRunnerHost;
 
 	enum tid = 72;
 
@@ -2599,12 +2667,30 @@ unittest
 		return makeUnattachedCodexSessionForTest!StubCodexSession(tid, SessionConfig.init, confirmedExit);
 	}
 
-	auto agent = new CodexAgent;
+	static class StubCodexAgent : CodexAgent
+	{
+		CodexSession backupOwner;
+		Promise!ThreadForkOutcome backup;
+
+		override Promise!ThreadForkOutcome forkSession(CodexSession forkOwner, int childTid,
+			string sourceThreadId, string turnId, HistoryBoundaryKind boundaryKind,
+			ProcessLaunch childLaunch, SessionConfig childConfig)
+		{
+			assert(forkOwner is backupOwner && sourceThreadId == "thread");
+			assert(turnId is null && boundaryKind == HistoryBoundaryKind.agent_turn);
+			assert(backup is null);
+			backup = new Promise!ThreadForkOutcome;
+			return backup;
+		}
+	}
+
+	auto agent = new StubCodexAgent;
 	auto access = HistoryAccess.driverServed(agent,
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "thread");
 	auto task = TaskData(tid, "local", "/tmp");
 	task.agentName = "codex";
 	task.agentSessionId = "thread";
+	task.description = "Codex undo source";
 	ubyte mode = CodexHistoryMode.paginated;
 	void loadHistory(bool firstUserAnchored = true)
 	{
@@ -2660,6 +2746,7 @@ unittest
 	string[] replies;
 	string[] effects;
 	TaskMutationServiceHost host;
+
 	host.getTask = (int value) => value == tid ? &task : null;
 	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.sessionForTask = (int) => alive ? session : null;
@@ -2708,12 +2795,20 @@ unittest
 	auto owner = new CodexForkSourceOwner(privateSession, access.sessionId);
 	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 	operation.attachOwner(owner);
+	host.captureCodexHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext) =>
+		CodexHistorySource.init;
 	bool openFails, backupDestinationFails;
-	host.validateForkDestination = (const TaskData*) {
+	host.admitTaskAction = (int value, TaskAction action) {
+		assert(value == tid);
+		auto decision = TaskActionDecision(action, launchTid: tid, sourceProfile: access.profile,
+			inPlace: action == TaskAction.undo && alive && session.threadIdle);
+		decision.destination.history.profile = access.profile;
 		if (backupDestinationFails)
-			throw new Exception("backup destination unavailable");
+			decision.refusal = TaskRefusal(TaskRefusal.Kind.destination, "backup destination unavailable");
+		return decision;
 	};
-	host.openCodexForkSourceOperation = (int value, const ref HistoryAccess source) {
+	host.openCodexForkSourceOperation = (int value, const ref HistoryAccess source,
+		CodexHistorySource context) {
 		assert(!alive && value == tid && source.sessionId == access.sessionId);
 		if (openFails)
 			throw new Exception("operation open failed");
@@ -2782,32 +2877,25 @@ unittest
 	assert(originalPreview.messages_removed == 1);
 	assertScopeRefused("1 465c49ce69b998fd4f6d15bd24f74a9e9fc651f4902cbafb055252008e2d66f7");
 
-	// Both stopped-operation startup and child materialization can fail
-	// while a confirmed undo holds the backup claim.
+	// An undo refuses an invalid destination and releases its claim if
+	// reopening the source fails.
 	foreach (failToOpen; [true, false])
 	{
 		replies = null;
 		alive = false;
 		openFails = failToOpen;
+		backupDestinationFails = !failToOpen;
 		auto request = undo("before:t2", false, originalPreview.scope_);
 		request.correlation_id = "confirm-codex";
 		service.handleUndoTaskMsg(reply, request);
-		if (!failToOpen)
-		{
-			assert(replies.length == 0 && task.nativeUndoState == NativeUndoState.backingUp);
-			backupDestinationFails = true;
-			__traits(getMember, privateSession, "threadId") = access.sessionId;
-			privateSession.notifyRouteReady();
-			drainNextTicks();
-			backupDestinationFails = false;
-		}
+		backupDestinationFails = false;
 		assert(task.nativeUndoState == NativeUndoState.idle);
 		assert(replies.length == 1, toJson(replies));
 		auto error = jsonParse!ErrorMessage(replies[0]);
 		assert(error.type == "error" && error.tid == tid && error.operation == "undo"
 			&& error.correlation_id == request.correlation_id);
-		assert(error.message == "Undo failed: pre-undo backup: " ~
-			(failToOpen ? "operation open failed" : "backup destination unavailable"));
+		assert(error.message == (failToOpen ? "Undo failed: pre-undo backup: operation open failed"
+			: "backup destination unavailable"));
 		assert(session.reverts.length == 0 && privateSession.reverts.length == 0);
 	}
 
@@ -2885,7 +2973,7 @@ unittest
 		}
 		else if (busy)
 		{
-			service.stopAndRevertBusyCodexThread(transaction, access, "t2");
+			service.stopAndRevertBusyCodexThread(transaction, access, "t2", CodexHistorySource.init);
 			drainNextTicks();
 			assert(task.undoStopInProgress && effects == ["unsubscribe", "cancel"]);
 			if (outcome == Outcome.stopFailure)
@@ -2901,7 +2989,7 @@ unittest
 			}
 		}
 		else
-			service.revertStoppedCodexThread(transaction, access, "t2");
+			service.revertStoppedCodexThread(transaction, access, "t2", CodexHistorySource.init);
 
 		drainNextTicks();
 		if (!live && outcome != Outcome.openFailure && outcome != Outcome.stopFailure)
@@ -2956,6 +3044,160 @@ unittest
 		assertThrown!AssertError(transaction.settle(null));
 	}
 
+	// Complete the backup after a config reload, then let the private revert
+	// route become ready. Both undo paths must reopen with the admitted launch.
+	foreach (busy; [true, false])
+	{
+		loadHistory();
+		alive = busy;
+		task.status = busy ? TaskStatus.active : TaskStatus.completed;
+		session = makeSession();
+		session.idle = false;
+		expectResume = busy;
+		replies = null;
+		effects = null;
+
+		auto stopGate = new Promise!ProcessState;
+		task.processQueue = new TaskProcessQueue((ProcessState goal) {
+			if (goal == ProcessState.Dead)
+				return stopGate;
+			assert(busy);
+			return resolve(ProcessState.Alive);
+		}, busy ? ProcessState.Alive : ProcessState.Dead);
+
+		auto backupSession = busy ? session : makeSession();
+		privateSession = makeSession();
+		agent.backupOwner = backupSession;
+		agent.backup = null;
+
+		void makeRouteReady(StubCodexSession routed)
+		{
+			__traits(getMember, routed, "threadId") = access.sessionId;
+			__traits(getMember, routed, "routeReadyHandler_")();
+			drainNextTicks();
+		}
+
+		HistorySourceLaunch admitted;
+		admitted.history.agent = agent;
+		admitted.history.profile = access.profile;
+		admitted.history.sandbox.isolate_filesystem = true;
+		admitted.sessionConfig.permissions.policy = "ask";
+		admitted.workDir = "/admitted-workdir";
+		admitted.executable = "/admitted-codex";
+		auto current = admitted;
+		HistorySourceLaunch[] opened;
+
+		auto persistence = Persistence(":memory:", Durability.fast);
+		auto persistedSource = persistence.createTask(task.workspace, task.projectPath,
+			task.agentName);
+		persistence.db.stmt!"UPDATE tasks SET tid = ? WHERE tid = ?".exec(tid, persistedSource);
+		TaskData child;
+		auto reloadHost = host;
+		reloadHost.getTask = (int value) => value == tid ? &task
+			: value == child.tid ? &child : null;
+		reloadHost.putTask = (int value, TaskData data) { child = move(data); };
+		reloadHost.persistence = () => &persistence;
+		reloadHost.deleteTask = (int id) { persistence.deleteTask(id); };
+		reloadHost.setTitle = &persistence.setTitle;
+		reloadHost.setRelationType = &persistence.setRelationType;
+		reloadHost.setAgentSessionId = &persistence.setAgentSessionId;
+		reloadHost.taskTypeForProject = (string projectPath, string taskType) => null;
+		reloadHost.makeProcessQueueSF = (int) => (ProcessState goal) => resolve(goal);
+		reloadHost.broadcastTaskCreated = (TaskCreatedMessage message) {};
+		reloadHost.broadcastTaskUpdate = (int value) {
+			if (value == tid)
+				host.broadcastTaskUpdate(value);
+		};
+		current.sessionConfig.model = "admitted-model";
+		current.history.sandbox.env["CAPTURED_MOUNT_POLICY"] = "admitted";
+		size_t destinationChecks;
+		reloadHost.admitTaskAction = (int value, TaskAction action) {
+			assert(value == tid && current.history.profile == access.profile);
+			++destinationChecks;
+			return TaskActionDecision(action, launchTid: tid, sourceProfile: access.profile,
+				destination: HistoryOperationLaunchContext(admitted.history));
+		};
+		reloadHost.captureHistoryOperationLaunch = (int sourceTid, const ref HistoryAccess,
+			ref HistoryOperationLaunchContext destination, bool childLaunch) {
+			assert(sourceTid == tid && childLaunch);
+			destination.launch.source = current;
+			destination.launch.source.history.sandbox.env = current.history.sandbox.env.dup;
+		};
+		reloadHost.prepareHistoryOperationLaunch = (int childTid,
+			HistoryOperationLaunchContext destination) {
+			assert(childTid == child.tid);
+			auto plan = destination.launch.source;
+			assert(plan.history.profile == access.profile);
+			assert(plan.sessionConfig.model == "admitted-model");
+			assert(plan.history.sandbox.env["CAPTURED_MOUNT_POLICY"] == "admitted");
+			TaskSessionLaunch launch;
+			launch.processLaunch.nativeHistoryProfile = plan.history.profile;
+			return launch;
+		};
+		reloadHost.emitTaskReload = (int, TaskReloadReason reason, string anchor) {
+			assert(reason == TaskReloadReason.undo && anchor == "before:t2");
+			effects ~= "reload";
+		};
+		reloadHost.captureCodexHistorySource = (int value, const ref HistoryAccess source,
+			HistoryOperationLaunchContext destination) => CodexHistorySource(Nullable!HistorySourceLaunch(current));
+		reloadHost.openCodexForkSourceOperation = (int value, const ref HistoryAccess source,
+			CodexHistorySource captured) {
+			auto launch = captured.live.get;
+			assert(!alive && value == tid && source.sessionId == access.sessionId);
+			auto routed = !busy && opened.length == 0 ? backupSession : privateSession;
+			opened ~= launch;
+			auto privateOperation = new CodexForkSourceOperation(ProcessLaunch.init);
+			privateOperation.attachOwner(new CodexForkSourceOwner(routed, source.sessionId));
+			return privateOperation;
+		};
+
+		auto reloadService = makeTestTaskMutationService(reloadHost);
+		reloadService.handleUndoTaskMsg(reply, undo("before:t2", true));
+		assert(replies.length == 1);
+		auto scope_ = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+		assert(scope_.length > 0);
+		replies = null;
+		reloadService.handleUndoTaskMsg(reply, undo("before:t2", false, scope_));
+		assert(destinationChecks == 2);
+		current.sessionConfig.model = "reloaded-model";
+		current.history.sandbox.env["CAPTURED_MOUNT_POLICY"] = "reloaded";
+		current.history.profile.root = "/reloaded-profile";
+		current.history.sandbox.isolate_filesystem = false;
+		current.sessionConfig.permissions.policy = "deny";
+		current.workDir = "/reloaded-workdir";
+		current.executable = "/reloaded-codex";
+		if (!busy)
+			makeRouteReady(backupSession);
+		assert(agent.backup !is null && replies.length == 0, toJson(replies));
+		assert(opened.length == (busy ? 0 : 1));
+		assert(privateSession.reverts.length == 0 && effects.length == 0);
+		agent.backup.fulfill(ThreadForkOutcome(true, "backup-thread"));
+		drainNextTicks();
+		if (busy)
+		{
+			assert(effects == ["unsubscribe", "cancel"] && opened.length == 0);
+			alive = false;
+			stopGate.fulfill(ProcessState.Dead);
+			drainNextTicks();
+		}
+
+		assert(child.agentSessionId == "backup-thread");
+		assert(opened.length == (busy ? 1 : 2));
+		foreach (launch; opened)
+		{
+			assert(launch.history.agent is admitted.history.agent);
+			assert(launch.history.profile == admitted.history.profile);
+			assert(launch.history.sandbox.isolate_filesystem == admitted.history.sandbox.isolate_filesystem);
+			assert(launch.sessionConfig.permissions == admitted.sessionConfig.permissions);
+			assert(launch.workDir == admitted.workDir && launch.executable == admitted.executable);
+		}
+		makeRouteReady(privateSession);
+		assert(privateSession.reverts == ["t2"] && replies.length == 0);
+		privateSession.revert.fulfill();
+		drainNextTicks();
+		assert(replies.length == 1 && jsonParse!ReplyType(replies[0]).type == "undo_result");
+	}
+
 	// A competing wake cannot spawn a normal task session while the busy
 	// undo's private thread owner is reverting the source.
 	static class RevertAgent : CodexAgent
@@ -2966,6 +3208,7 @@ unittest
 		string forkTurn;
 		HistoryBoundaryKind forkBoundary;
 		int forkCalls;
+		string launchTerm;
 
 		override Promise!ThreadForkOutcome forkSession(CodexSession owner, int childTid,
 			string threadId, string turnId, HistoryBoundaryKind boundaryKind,
@@ -2979,8 +3222,9 @@ unittest
 			return resolve(ThreadForkOutcome(true, "forked-thread"));
 		}
 
-		override AgentSession createSession(int tid, string, ProcessLaunch, SessionConfig config)
+		override AgentSession createSession(int tid, string, ProcessLaunch launch, SessionConfig config)
 		{
+			launchTerm = launch.sandbox.env.get("TERM", null);
 			auto live = makeUnattachedCodexSessionForTest!StubCodexSession(tid, config, confirmedExit);
 			sessions ~= live;
 			return live;
@@ -2996,27 +3240,35 @@ unittest
 	task.status = TaskStatus.active;
 	loadHistory();
 	auto revertAgent = new RevertAgent;
+	auto claude = new DeferredExitTestAgent;
+	Agent configuredAgent = revertAgent;
 	access = HistoryAccess.driverServed(revertAgent,
 		NativeHistoryProfile(revertAgent.driver, root), task.agentSessionId);
 	bool shuttingDown;
 	auto runner = new MutationTestRunner(root, TaskSessionRunnerHost(
 		getTask: host.getTask,
-		agentForTask: (int) => revertAgent,
-		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, revertAgent),
+		agentForTask: (int) => configuredAgent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, configuredAgent),
 		taskTypeCatalog: new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => (name == "codex") ? [name] : null),
 		shuttingDown: () => shuttingDown,
 		publishTaskSnapshot: (int) {},
 		touchAndPersistLastActive: (int) {},
 		broadcastTask: (int, TranslatedEvent) {},
+		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		openToolCalls: (int) {},
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
 		hasPendingChildQuestion: (int) => false,
+		startJsonlWatch: (int) {},
 		stopJsonlWatch: (int) {},
+		ensureHistoryLoadedForExit: (int) => Nullable!TaskHistoryResolution.init,
+		finalReconcileJsonlIfPresent: (int, Nullable!TaskHistoryResolution) {},
 		failSessionQuestionsOnExit: (int, bool) {},
 		failPendingPermissionPromptOnExit: (int) {},
 		cancelExitBackgroundWork: (int) {},
 		resetHistoryWatermarkAfterExit: (int) => false,
+		resetHistoryWatermarkOnly: (int) => false,
+		unsubscribeTaskHistorySubscribers: (int) {},
 		persistResultText: (int, string) {},
 		transitionTaskFrom: (int, TaskStatus[], TaskStatus status, TaskNotificationChange) {
 			task.status = status;
@@ -3025,6 +3277,7 @@ unittest
 		emitTaskReload: (int) {},
 		hasLiveBatchOwner: (int) => false,
 	));
+	runner.testLaunchProfile = access.profile;
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
 	runner.resumeTask(tid).ignoreResult();
 	drainNextTicks();
@@ -3035,7 +3288,11 @@ unittest
 	host.waitForTaskExit = &runner.waitForTaskExit;
 	host.wakeSession = (int id, TaskWakeWrite write) => runner.wakeSession(id, write);
 	StubCodexSession reverting;
-	host.openCodexForkSourceOperation = (int id, const ref HistoryAccess source) {
+	host.requireLiveHistoryLaunch = &runner.requireLiveHistoryLaunch;
+	host.captureCodexHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext) =>
+		CodexHistorySource.init;
+	host.openCodexForkSourceOperation = (int id, const ref HistoryAccess source,
+		CodexHistorySource context) {
 		assert(runner.sessionForTask(id) is null);
 		reverting = makeSession();
 		auto privateOperation = new CodexForkSourceOperation(ProcessLaunch.init);
@@ -3053,7 +3310,7 @@ unittest
 	replies = null;
 	__traits(getMember, revertAgent.sessions[0], "startupOutstanding_") = true;
 	auto busyUndo = service.new CodexRevert(MutationReplySocket(reply), tid, Kind.busy, "anchor");
-	service.stopAndRevertBusyCodexThread(busyUndo, access, "t2");
+	service.stopAndRevertBusyCodexThread(busyUndo, access, "t2", CodexHistorySource.init);
 	drainNextTicks();
 	assert(reverting is null && replies.length == 0);
 	revertAgent.confirmedExit(0);
@@ -3099,7 +3356,7 @@ unittest
 	host.putTask = (int id, TaskData child) { forkChildren[id] = move(child); };
 	host.persistence = () => &forkDatabase;
 	host.taskCreationRefusal = (const TaskData*) => null;
-	host.validateForkDestination = (const TaskData* source) {};
+
 	import cydo.agent.resolver : resolveTaskAgentName;
 	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec, PoolStrategy;
 	CydoConfig forkConfig;
@@ -3116,7 +3373,7 @@ unittest
 	host.nativeSessionState = (int) => runner.writableSession(tid) is null
 		? NativeSessionState.dead : NativeSessionState.liveReady;
 	host.taskTypeForProject = (string project, string type) => cast(TaskTypeDef*) null;
-	host.prepareOperationSessionLaunch = (int, TaskAgent, TaskTypeDef*) {
+	host.prepareHistoryOperationLaunch = (int, HistoryOperationLaunchContext) {
 		TaskSessionLaunch launch;
 		launch.processLaunch.nativeHistoryProfile = access.profile;
 		return launch;
@@ -3151,11 +3408,15 @@ unittest
 			return exitGate;
 		};
 		int validations, opened, closed;
-		gatedHost.validateForkDestination = (const TaskData*) {
+		gatedHost.admitTaskAction = (int value, TaskAction action) {
+			assert(value == tid);
 			++validations;
+			auto decision = TaskActionDecision(action, launchTid: tid, sourceProfile: access.profile);
+			decision.destination.history.profile = access.profile;
+			return decision;
 		};
 		StubCodexSession privateSource;
-		gatedHost.openCodexForkSourceOperation = (int, const ref HistoryAccess source) {
+		gatedHost.openCodexForkSourceOperation = (int, const ref HistoryAccess source, CodexHistorySource) {
 			++opened;
 			privateSource = makeSession();
 			auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
@@ -3199,8 +3460,20 @@ unittest
 		assert(forkDatabase.loadTasks() == rows && revertAgent.forkCalls == forks);
 	}
 
-	foreach (withWake; [true, false])
+	auto queuedHost = host;
+	Nullable!(TaskRefusal.Kind) queuedRefusal;
+	queuedHost.reportTaskRefusal = (MutationReplySocket reply, int id, const ref TaskActionDecision decision) {
+		assert(decision.action == TaskAction.fork);
+		auto refusal = decision.refusal.get;
+		queuedRefusal = refusal.kind;
+		reply.sendError(id, refusal.reason);
+	};
+	auto queuedService = makeTestTaskMutationService(queuedHost);
+	enum Replacement { stopped, matching, unrelatedEnv, profileChanged, driverChanged }
+	foreach (replacement; [Replacement.matching, Replacement.unrelatedEnv,
+		Replacement.profileChanged, Replacement.driverChanged, Replacement.stopped])
 	{
+		const withWake = replacement != Replacement.stopped;
 		loadHistory();
 		task.status = TaskStatus.active;
 		auto original = revertAgent.sessions[$-1];
@@ -3223,24 +3496,95 @@ unittest
 		}
 		auto forks = revertAgent.forkCalls;
 		replies = null;
-		service.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
+		queuedRefusal.nullify();
+		queuedService.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
 		drainNextTicks();
 		assert(replies.length == 0 && revertAgent.forkCalls == forks);
+		auto rows = forkDatabase.loadTasks();
+		// Apply the new launch configuration after fork admission and before the wake.
+		auto reloadAgent = new RevertAgent;
+		if (replacement == Replacement.unrelatedEnv)
+		{
+			configuredAgent = reloadAgent;
+			runner.testLaunchEnv = ["TERM": "xterm"];
+		}
+		if (replacement == Replacement.profileChanged)
+			runner.testLaunchProfile.root = root ~ "-other-profile";
+		if (replacement == Replacement.driverChanged)
+		{
+			configuredAgent = claude;
+			runner.testLaunchProfile = NativeHistoryProfile(AgentDriver.claude, root);
+		}
 		exitOriginal(0);
 		drainNextTicksAndDueTimers();
-		auto forkOwner = withWake ? revertAgent.sessions[$-1] : reverting;
+		if (replacement == Replacement.driverChanged)
+		{
+			assert(claude.sessions.length == 1 && wroteTo is claude.sessions[0]);
+			assert(replies.length == 1 && queuedRefusal.get == TaskRefusal.Kind.destination, toJson(replies));
+			auto error = jsonParse!ErrorMessage(replies[0]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message.startsWith("Fork failed: "), replies[0]);
+			assert(forkDatabase.loadTasks() == rows && revertAgent.forkCalls == forks);
+			configuredAgent = revertAgent;
+			runner.testLaunchProfile = access.profile;
+			claude.sessions[0].exit(0);
+			drainNextTicksAndDueTimers();
+			runner.resumeTask(tid).ignoreResult();
+			drainNextTicks();
+			auto restarted = revertAgent.sessions[$-1];
+			__traits(getMember, restarted, "nativeSessionStartedHandler_")(access.sessionId);
+			__traits(getMember, restarted, "threadId") = access.sessionId;
+			restarted.notifyRouteReady();
+			drainNextTicks();
+			continue;
+		}
+		auto wakeAgent = cast(RevertAgent) configuredAgent;
+		auto forkOwner = withWake ? wakeAgent.sessions[$-1] : reverting;
 		if (withWake)
 			assert(forkOwner !is original && wroteTo is forkOwner);
 		else
 			assert(original !is forkOwner && task.status == TaskStatus.failed
 				&& task.error == "Process exited unexpectedly" && !task.exitRequested);
+		if (withWake)
+		{
+			task.launch.nativeHistoryProfile = runner.testLaunchProfile;
+			__traits(getMember, forkOwner, "nativeSessionStartedHandler_")(access.sessionId);
+		}
+		assert(replies.length == 0 && revertAgent.forkCalls == forks);
 		__traits(getMember, forkOwner, "threadId") = access.sessionId;
 		forkOwner.notifyRouteReady();
 		drainNextTicks();
+		if (replacement == Replacement.profileChanged)
+		{
+			assert(replies.length == 1 && queuedRefusal.get == TaskRefusal.Kind.destination, toJson(replies));
+			auto error = jsonParse!ErrorMessage(replies[0]);
+			assert(error.tid == tid && error.message ==
+				"Fork failed: Live history access does not match its live binding", replies[0]);
+			assert(forkDatabase.loadTasks() == rows && revertAgent.forkCalls == forks);
+			runner.testLaunchProfile = access.profile;
+			continue;
+		}
 		assert(replies.length == 0 && revertAgent.forkCalls == forks + 1,
 			replies.length > 0 ? replies[$-1] : "The selected fork never reached the driver");
 		assert(revertAgent.forkOwner is forkOwner && revertAgent.forkTurn == "t2"
 			&& revertAgent.forkBoundary == HistoryBoundaryKind.user);
+		if (replacement == Replacement.unrelatedEnv)
+		{
+			assert(wakeAgent !is revertAgent && wakeAgent.launchTerm == "xterm");
+			configuredAgent = revertAgent;
+			runner.testLaunchEnv = null;
+			runner.endTask(tid);
+			drainNextTicks();
+			reloadAgent.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+			runner.resumeTask(tid).ignoreResult();
+			drainNextTicks();
+			auto restarted = revertAgent.sessions[$-1];
+			__traits(getMember, restarted, "nativeSessionStartedHandler_")(access.sessionId);
+			__traits(getMember, restarted, "threadId") = access.sessionId;
+			restarted.notifyRouteReady();
+			drainNextTicks();
+		}
 	}
 
 	runner.resumeTask(tid).ignoreResult();
@@ -3325,7 +3669,8 @@ unittest
 	));
 	auto transaction = service.new CodexRevert(MutationReplySocket.init,
 		1, TaskMutationService.CodexRevertKind.busy, null);
-	service.stopAndRevertBusyCodexThread(transaction, HistoryAccess.init, "started");
+	service.stopAndRevertBusyCodexThread(transaction, HistoryAccess.init, "started",
+		CodexHistorySource.init);
 	drainNextTicksAndDueTimers();
 	assert(task.undoStopInProgress && cast(SubmissionHistoryCancelled) rejection);
 	deliverCodexUserEchoForTest(session, "pending before undo");
@@ -3338,17 +3683,25 @@ version (unittest) import cydo.workflow.sessions.task_runner : TaskSessionRunner
 
 version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRunner
 {
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
 	private string sharedTmpPath_;
+	NativeHistoryProfile testLaunchProfile;
+	string[string] testLaunchEnv;
 
 	this(string fixtureRoot, TaskSessionRunnerHost host)
 	{
 		import std.file : mkdir;
 		import std.path : buildPath;
 		import cydo.runtime.config : CydoConfig;
+		import cydo.runtime.launch.types : AgentScopeHost;
 
 		auto config = new CydoConfig;
 		host.currentConfig = () => config;
-		super(host);
+		host.currentAgentScopeHost = () => Nullable!AgentScopeHost.init;
+		if (host.broadcastHistoryOperations is null)
+			host.broadcastHistoryOperations = (int) {};
+		super(withTestAdmissionDefaults(host));
 		sharedTmpPath_ = buildPath(fixtureRoot, "shared-tmp");
 		mkdir(sharedTmpPath_);
 	}
@@ -3357,6 +3710,8 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
+		launch.processLaunch.nativeHistoryProfile = testLaunchProfile;
+		launch.processLaunch.sandbox.env = testLaunchEnv;
 		return launch;
 	}
 }
@@ -3422,6 +3777,7 @@ unittest
 		getTask: &getTask,
 		putTask: (int, TaskData data) { backup = move(data); },
 		persistence: () => &persistence,
+
 		historyOwner: (int) => HistoryOwner.unbound,
 		sessionForTask: (int) => session,
 		nativeSessionState: (int) => NativeSessionState.liveBusy,
@@ -3437,8 +3793,8 @@ unittest
 		},
 		invalidateJsonlLineage: (int) {},
 		unsubscribeTaskHistorySubscribers: (int) {},
-		validateForkDestination: (const TaskData*) {},
-		prepareHistoryForkDestination: (int) =>
+
+		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) =>
 			HistoryForkDestination("backup", buildPath(scratch.path, "backup.jsonl")),
 		setRelationType: &persistence.setRelationType,
 		setTitle: &persistence.setTitle,
@@ -3567,7 +3923,7 @@ unittest
 	auto snapshot = HistorySnapshot(original, null,
 		[HistorySnapshotBoundary(HistoryBoundary("prompt", HistoryBoundaryKind.user, "checkpoint"),
 			false, 2, 2)]);
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int id) => id == tid ? &task : null,
 		taskCreationRefusal: (const TaskData*) => cast(string) null,
 		historyOwner: (int) => HistoryOwner.none,
@@ -3629,6 +3985,7 @@ unittest
 	host.getTask = pipelineHost.getTask;
 	host.resolveTaskHistory = pipelineHost.resolveTaskHistory;
 	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
+
 	host.nativeSessionState = (int) => NativeSessionState.dead;
 	host.sessionForTask = (int) => null;
 	auto service = makeTestTaskMutationService(host);
@@ -3761,7 +4118,7 @@ unittest
 		host.unsubscribeTaskHistorySubscribers = (int) {};
 		host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
 		host.emitTaskReload = (int, TaskReloadReason, string) {};
-		host.prepareHistoryForkDestination = delegate HistoryForkDestination(int) {
+		host.prepareHistoryForkDestination = delegate HistoryForkDestination(int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 			assert(false, "Undo attempted to back up history after the target changed");
 		};
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -3832,7 +4189,7 @@ unittest
 		requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		readHistorySnapshot: &pipeline.readHistorySnapshot,
-		prepareHistoryForkDestination: (int) {
+		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 			assert(readText(path) == currentPrefix ~ target);
 			write(path, replacement);
 			return destination;
@@ -3907,7 +4264,7 @@ unittest
 			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
-			prepareHistoryForkDestination: (int) => destination,
+			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => destination,
 			setRelationType: (int id, string relation) { persistence.setRelationType(id, relation); },
 			setTitle: (int id, string title) { persistence.setTitle(id, title); },
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
@@ -3996,6 +4353,7 @@ unittest
 			putTask: (int id, TaskData data) { backup = move(data); },
 			persistence: () => &persistence,
 			resolveTaskHistory: resolveHistory,
+
 			nativeSessionState: (int) => NativeSessionState.dead,
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			sessionForTask: (int) => null,
@@ -4003,7 +4361,7 @@ unittest
 			unsubscribeTaskHistorySubscribers: (int) {},
 			requestTaskDead: (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
-			prepareHistoryForkDestination: (int) {
+			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 				assert(readText(path) == content);
 				return destination;
 			},
@@ -4078,7 +4436,7 @@ unittest
 			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
-			prepareHistoryForkDestination: (int) => destination,
+			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => destination,
 			setRelationType: &persistence.setRelationType,
 			setTitle: &persistence.setTitle,
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
@@ -4164,18 +4522,19 @@ unittest
 			return TaskAgent(name, name.configured is null ? null : agent);
 		},
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+
 		readHistorySnapshot: &pipeline.readHistorySnapshot,
 		validateHistorySnapshot: &pipeline.validateHistorySnapshot,
 		nativeSessionState: (int) => NativeSessionState.liveReady,
 		sessionForTask: (int) => null,
 		writableSession: (int) => session,
-		validateForkDestination: (const TaskData*) {},
+
 		appendTaskDiagnostic: (int, string subject, string body) {
 			if (subject == "Undo backup failed")
 				assert(task.nativeUndoState == NativeUndoState.idle && task.history.lineage > originalLineage);
 			diagnostics ~= subject ~ ": " ~ body;
 		},
-		prepareHistoryForkDestination: delegate HistoryForkDestination(int) {
+		prepareHistoryForkDestination: delegate HistoryForkDestination(int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 			assert(false, "Unavailable agent must not create a backup");
 		},
 		invalidateJsonlLineage: (int) {},
@@ -4225,4 +4584,89 @@ unittest
 	assert(task.pendingSubmissions == [PendingSubmission("keep", "first")]);
 	assert(task.history.lineage > originalLineage);
 	assert(task.history.watermark == Watermark.atBytes((original ~ rewind).length));
+}
+
+@("cold Codex source materializes checkout paths only after rechecking the alias")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.agent.drivers.codex.process : AppServerProcess;
+	import cydo.agent.resolver : resolveTaskAgentName;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers, testGitEnvironment;
+	import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
+	import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
+	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, gitMetadataTaskCatalog,
+		gitMetadataTestRunner, unrestrictedLaunchTestSandbox, withGitMetadataLaunchFixture;
+	import std.algorithm : canFind;
+	import std.file : exists, write;
+	import std.path : buildPath;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cold-codex-source", (GitMetadataLaunchFixture fixture) {
+		enum tid = 1;
+		TaskData[int] tasks;
+		tasks[tid] = TaskData(tid, "local", fixture.primaryRepo);
+		auto task = &tasks[tid];
+		task.agentName = "codex";
+		task.taskType = "reader";
+		task.agentSessionId = "thread";
+		task.worktreeTid = tid;
+		auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  reader: {model_class: large}\n");
+		auto agent = new CodexAgent;
+		size_t opens;
+		__traits(getMember, AppServerProcess, "spawnForTest") = (string[]) {
+			++opens;
+			throw new Exception("Test source open");
+		};
+		scope (exit) __traits(getMember, AppServerProcess, "spawnForTest") = null;
+		agent.setModelAliases(["large": ModelSpec(ModelSpecFields("captured-model"))]);
+		auto taskDir = buildPath(fixture.root, "tasks", "task");
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout,
+			taskDirPath: taskDir, driver: AgentDriver.codex, lookupAgent: (int) => cast(Agent) agent);
+		runner.host_.broadcastHistoryOperations = (int) {};
+		auto config = runner.host_.currentConfig();
+		config.agents["codex"].sandbox.env["CAPTURE_TEST"] = "admitted";
+		config.workspaces[0].worktree_links = ["shared.txt"];
+		write(buildPath(fixture.primaryRepo, "shared.txt"), "shared");
+		auto link = buildPath(fixture.linkedCheckout, "shared.txt");
+		auto sharedTmp = buildPath(fixture.root, "shared-tmp");
+		auto taskTmp = taskTmpHostPath(sharedTmp, tid);
+		auto decision = runner.admitTask(*task).decide(TaskAction.fork);
+		assert(decision.admitted, decision.refusal.isNull ? "" : decision.refusal.get.reason);
+		auto access = HistoryAccess.driverServed(agent, decision.sourceProfile, task.agentSessionId);
+		auto captured = runner.captureCodexHistorySource(tid, access, decision.destination);
+		assert(captured.live.isNull && !exists(taskDir) && !exists(taskTmp) && !exists(link));
+
+		string[] replies;
+		string diagnostic;
+		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+			getTask: (int id) => id in tasks,
+			historySourceAgent: (const TaskData* task) =>
+				TaskAgent(resolveTaskAgentName(*config, task.tid, task.agentName, true), agent),
+			appendTaskDiagnostic: (int, string, string reason) { diagnostic = reason; },
+			openCodexForkSourceOperation: &runner.openCodexForkSourceOperation,
+		));
+		void reopen()
+		{
+			service.withCodexOperation(MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); }),
+				tid, access, captured, "Fork failed", (CodexSession, CodexForkSourceOperation) { assert(0); });
+		}
+		auto configured = config.agents["codex"];
+		config.agents.remove("codex");
+		reopen();
+		assert(diagnostic == "Unknown configured agent: codex");
+		assert(!opens && !exists(taskDir) && !exists(taskTmp) && !exists(link));
+
+		configured.sandbox.env["CAPTURE_TEST"] = "reloaded";
+		config.agents["codex"] = configured;
+		agent.setModelAliases(["large": ModelSpec(ModelSpecFields("reloaded-model"))]);
+		reopen();
+		assert(opens == 1 && exists(taskDir) && exists(taskTmp) && exists(link));
+		assert(captured.cold.source.sessionConfig.model == "captured-model");
+		assert(captured.cold.source.history.sandbox.env["CAPTURE_TEST"] == "admitted");
+		assert(captured.cold.source.history.profile.sameHistory(access.profile));
+		assert(replies[$ - 1].canFind("Test source open"));
+		drainNextTicksAndDueTimers();
+	});
 }
