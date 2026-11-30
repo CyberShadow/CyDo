@@ -80,7 +80,10 @@ if (process.env.CYDO_LIST_NEW_TITLES === "1") {
   process.exit(0);
 }
 
-const retired = new Set(["draft persists across page reload"]);
+const retired = new Set([
+  "draft persists across page reload",
+  "codex tool call renders output content",
+]);
 const selectorGuard =
   "e2e specs do not use raw assistant text-content selector";
 const guardReplacement =

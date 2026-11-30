@@ -517,10 +517,6 @@
             "tags": []
           },
           {
-            "title": "codex tool call renders output content",
-            "tags": ["@codex-only"]
-          },
-          {
             "title": "codex agent type indicator",
             "tags": ["@codex-only"]
           },

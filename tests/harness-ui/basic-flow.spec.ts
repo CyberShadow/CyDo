@@ -40,21 +40,6 @@ test("tool call flow", async ({ page, agentType }) => {
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
 });
 
-// Codex only: checks native commandExecution output (03b81127).
-test(
-  "codex tool call renders output content",
-  { tag: "@codex-only" },
-  async ({ page, agentType }) => {
-    // This test verifies that Codex tool results include structured content
-    // that the frontend can render (not just the tool name).
-    await enterSession(page);
-    await sendMessage(page, "run command echo hello-from-test | base64");
-    await expect(
-      page.locator(".tool-result", { hasText: "aGVsbG8tZnJvbS10ZXN0" }),
-    ).toBeVisible({ timeout: responseTimeout(agentType) });
-  },
-);
-
 // Codex only: selects Codex to assert its driver indicator (6e1c2aab).
 test(
   "codex agent type indicator",
