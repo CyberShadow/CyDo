@@ -1909,6 +1909,10 @@ button.task-bar-title {
   margin: 0.5em 0;
 }
 
+.markdown .markdown-html-source {
+  white-space: pre-wrap;
+}
+
 .markdown p:first-child {
   margin-top: 0;
 }

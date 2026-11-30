@@ -53,7 +53,7 @@ it("preserves entities in code spans, code blocks and block HTML", async () => {
   expect(markdown.querySelector("pre.language-text code")?.textContent).toBe(
     "&amp;\n",
   );
-  expect(markdown.querySelector("pre.html-raw code")?.textContent).toBe(
+  expect(markdown.querySelector("p.markdown-html-source")?.textContent).toBe(
     "<div>&amp;</div>",
   );
 });

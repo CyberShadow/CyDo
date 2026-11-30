@@ -16,7 +16,7 @@ import {
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import { useHighlight, renderHighlightedSource } from "../highlight";
 import { useCurrentTheme } from "../useTheme";
-import { CopyButton, CodePre } from "./CopyButton";
+import { CopyButton } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
 import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
 import { PathDisplay } from "./PathDisplay";
@@ -318,22 +318,10 @@ function BlockNode({
     case "table":
       return <TableNode node={node} markdown={markdown} />;
     case "html":
-      // Render raw HTML as escaped text — do NOT inject as innerHTML
-      if (staticRendering) {
-        return (
-          <pre class="html-raw">
-            <code>{node.value}</code>
-          </pre>
-        );
-      }
       return (
-        <CodePre
-          class="html-raw"
-          copyText={node.value}
-          data-markdown={markdown}
-        >
-          <code>{node.value}</code>
-        </CodePre>
+        <p class="markdown-html-source" data-markdown={markdown}>
+          {node.value.replace(/\n+$/, "")}
+        </p>
       );
     case "footnoteDefinition": {
       const marker = (
