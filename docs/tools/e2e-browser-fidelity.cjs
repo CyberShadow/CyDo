@@ -829,9 +829,9 @@ function specInputs(inputs, file) {
   );
 }
 
-function checkSpecInputs(file) {
+function checkSpecInputs(file, original) {
   if (branchSpecInputs === null) return;
-  const original = file.replace(/^tests\/(harness-ui|ui)\//, "tests/e2e/");
+  const legacy = original.startsWith("tests/e2e/");
   const actual = specInputs(branchSpecInputs, file);
   const required = new Set([
     ...(masterSpecInputs === null
@@ -844,7 +844,7 @@ function checkSpecInputs(file) {
       fail(`INPUT ${file}: unreviewed input ${input}`);
     const text = source(input);
     const fromMaster = source(
-      input.replace(/^tests\/harness-ui\//, "tests/e2e/"),
+      legacy ? input.replace(/^tests\/harness-ui\//, "tests/e2e/") : input,
       masterRev,
     );
     if (
@@ -886,7 +886,16 @@ const fail = (msg) => {
 };
 
 for (const stem of stems) {
-  const masterPath = `tests/e2e/${stem}.spec.ts`;
+  const legacyPath = `tests/e2e/${stem}.spec.ts`;
+  const masterPaths =
+    source(legacyPath, masterRev) !== null
+      ? [legacyPath]
+      : ["harness-ui", "ui"]
+          .map((dir) => `tests/${dir}/${stem}.spec.ts`)
+          .filter((file) => source(file, masterRev) !== null);
+  if (masterPaths.length !== 1)
+    throw new Error(`Expected one master spec for ${stem}: ${masterPaths}`);
+  const [masterPath] = masterPaths;
   const masterProject = project(masterRev, [masterPath]);
   const masterFile = masterProject.file(masterPath);
   if (!masterFile) throw new Error(`no master spec for ${stem}`);
@@ -906,7 +915,7 @@ for (const stem of stems) {
   const all = paths.flatMap(([dir, file]) => {
     const sf = branchProject.file(file);
     checkImports(masterFile, sf, stem);
-    checkSpecInputs(file);
+    checkSpecInputs(file, masterPath);
     const regs = registrations(sf, branchProject);
     const expected = projected[dir];
     if (!expected) fail(`INVENTORY ${file}: unexpected spec`);

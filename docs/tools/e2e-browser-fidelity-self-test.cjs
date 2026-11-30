@@ -456,6 +456,23 @@ try {
       /not read-only/,
     );
   }
+  write("amendments.json", "[]");
+  write(spec, imports + first);
+  writeInventory([title]);
+  git("rm", "-r", "tests/e2e");
+  git("add", spec, fixture, reexport);
+  git(
+    "-c",
+    "user.name=Checker",
+    "-c",
+    "user.email=checker@example.test",
+    "commit",
+    "-qm",
+    "classified source",
+  );
+  check("resolves a source revision with tests already classified");
+  write(spec, imports + first.replace(firstAnswer, askResult));
+  check("checks classified source bodies for fidelity", /FAIL EDITED/);
 } finally {
   // The local Nix store makes copied flake directories read-only.
   const store = path.join(repo, "nix-store");
