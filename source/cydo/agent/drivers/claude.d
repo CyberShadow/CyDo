@@ -579,7 +579,7 @@ class ClaudeCodeAgent : Agent
 		{
 			@JSONOptional JSONFragment type, uuid, timestamp, attachment, parentUuid, rendered;
 			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id, reason, commandUuid;
-			@JSONOptional JSONFragment isSidechain, isMeta, isCompactSummary, isApiErrorMessage, is_api_error_message;
+			@JSONOptional JSONFragment isSidechain, isMeta, is_meta, isCompactSummary, isApiErrorMessage, is_api_error_message;
 			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound;
 		}
 
@@ -652,7 +652,7 @@ class ClaudeCodeAgent : Agent
 
 	version (unittest) package(cydo) static size_t historyRowClassifications;
 
-	package(cydo) static HistoryRow parseHistoryRow(string line)
+	package(cydo) static HistoryRow parseHistoryRow(string line, bool fromStdout = false)
 	{
 		import cydo.domain.tasks.model : isQueueOperationType;
 
@@ -708,6 +708,11 @@ class ClaudeCodeAgent : Agent
 			row.parent_tool_use_id = read!string(wire.parent_tool_use_id);
 			row.isSidechain = read!bool(wire.isSidechain);
 			row.isMeta = read!bool(wire.isMeta);
+			if (fromStdout && row.type == "user")
+			{
+				auto isMetaSnakeCase = read!bool(wire.is_meta);
+				row.isMeta = row.isMeta || isMetaSnakeCase;
+			}
 		}
 		catch (Exception e)
 		{
@@ -2638,7 +2643,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		if (completeMessage_.id.length > 0)
 		{
-			auto row = ClaudeCodeAgent.parseHistoryRow(rawLine);
+			auto row = ClaudeCodeAgent.parseHistoryRow(rawLine, true);
 			auto kind = row.kind;
 			if (ClaudeCodeAgent.endsHistoryMessage(kind)
 				|| (kind == ClaudeCodeAgent.HistoryRowKind.assistant && row.messageId != completeMessage_.id))
@@ -3202,6 +3207,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			@JSONOptional bool isReplay;
 			@JSONOptional bool isSynthetic;
 			@JSONOptional bool isMeta;
+			@JSONOptional bool is_meta;
 			@JSONOptional bool isSteering;
 			@JSONOptional bool pending;
 			@JSONOptional JSONFragment uuid;
@@ -3217,6 +3223,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		catch (Exception e)
 		{ tracef("normalizeUserLive: parse error: %s", e.msg); return; }
 
+		auto isMeta = raw.isMeta || raw.is_meta;
 		auto uuid = ClaudeCodeAgent.transcriptUuid(raw.uuid);
 		auto contentJson = raw.message.content.json;
 		if (contentJson is null || contentJson.length == 0)
@@ -3228,7 +3235,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			string text;
 			try text = jsonParse!string(contentJson);
 			catch (Exception) {}
-			if (raw.isMeta && text.startsWith("<local-command-caveat>"))
+			if (isMeta && text.startsWith("<local-command-caveat>"))
 				return;
 
 			ContentBlock cb;
@@ -3241,7 +3248,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			ev.content   = [cb];
 			ev.is_replay   = raw.isReplay;
 			ev.is_synthetic = raw.isSynthetic;
-			ev.is_meta     = raw.isMeta;
+			ev.is_meta     = isMeta;
 			ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, uuid);
 			ev.pending            = raw.pending;
 			ev.uuid               = uuid;
@@ -3319,7 +3326,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				ev.content   = userBlocks;
 				ev.is_replay   = raw.isReplay;
 				ev.is_synthetic = raw.isSynthetic;
-				ev.is_meta     = raw.isMeta;
+				ev.is_meta     = isMeta;
 				ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, uuid);
 				ev.pending            = raw.pending;
 				ev.uuid               = uuid;
@@ -9282,5 +9289,85 @@ unittest
 		assert(events.length == baseline.length, fields);
 		foreach (i, event; events)
 			assert(event.translated == baseline[i].translated, fields);
+	}
+}
+@("Claude live user recognizes both spellings of the meta flag")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	string[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event.translated; };
+
+	foreach (content; [`"hello"`, `[{"type":"text","text":"hello"}]`])
+	{
+		events = null;
+		enum user = `{"type":"user","uuid":"prompt","message":{"content":`;
+		session.translateLiveLine(user ~ content ~ `},"isMeta":true}`);
+		session.translateLiveLine(user ~ content ~ `},"is_meta":true}`);
+		assert(events.length == 2, content);
+		auto item = jsonParse!ItemStartedEvent(events[0]);
+		assert(item.item_type == "user_message" && item.is_meta && item.uuid == "prompt");
+		assert(item.content.length == 1 && item.content[0].text == "hello");
+		assert(events[1] == events[0], content);
+	}
+}
+
+@("Claude live user hides scalar caveats with either spelling of the meta flag")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	string[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event.translated; };
+
+	enum caveat = `{"type":"user","message":{"content":"<local-command-caveat>local output</local-command-caveat>"}`;
+	session.translateLiveLine(caveat ~ `,"isMeta":true}`);
+	assert(events.length == 0);
+	session.translateLiveLine(caveat ~ `,"is_meta":true}`);
+	assert(events.length == 0);
+	session.translateLiveLine(caveat ~ `,"is_meta":false}`);
+	assert(events.length == 1 && translatedEventHead(events[0]).type == "item/started");
+}
+
+@("Claude history ignores stdout-only user meta metadata")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	enum prefix = `{"type":"user","uuid":"prompt","message":{"content":"hello"}`;
+	foreach (meta; [`,"is_meta":true`, `,"is_meta":"invalid"`])
+	{
+		auto raw = prefix ~ meta ~ "}";
+		auto row = ClaudeCodeAgent.parseHistoryRow(raw);
+		assert(row.kind == ClaudeCodeAgent.HistoryRowKind.prompt && !row.isMeta, raw);
+		assert(row.displayDecodeError.length == 0, raw);
+		auto events = translateClaudeHistoryEvent(raw);
+		assert(events.length == 1, raw);
+		auto item = jsonParse!ItemStartedEvent(events[0].translated);
+		assert(item.item_type == "user_message" && !item.is_meta && item.uuid == "prompt", raw);
+	}
+}
+
+@("Claude stdout meta flag spellings preserve complete-only turn boundaries")
+unittest
+{
+	foreach (flag; ["isMeta", "is_meta"])
+	{
+		auto test = new ClaudeLiveReplyTest;
+		scope(exit) stopAndAwaitExit(test.session);
+
+		test.assistant("same-api-id", `{"type":"text","text":"first block"}`);
+		test.expect("item/started", "item/completed", "turn/delta");
+		auto caveat = `{"type":"user","message":{"content":"<local-command-caveat>local output</local-command-caveat>"},`
+			~ toJson(flag) ~ ":true}";
+		test.session.translateLiveLine(caveat);
+		assert(test.events.length == 0,
+			flag ~ " emitted " ~ toJson(test.events) ~ " while its caveat was hidden");
+		test.assistant("same-api-id", `{"type":"text","text":"next block"}`);
+		auto continuation = test.expect("item/started", "item/completed", "turn/delta");
+		test.expectText(continuation, "cc-block-1", "text", "next block");
 	}
 }
