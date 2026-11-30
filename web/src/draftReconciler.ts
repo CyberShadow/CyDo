@@ -1503,7 +1503,10 @@ function openPersisted(
 
 const fields = ["text", "title", "agent", "entryPoint"] as const;
 
-function equalOverrides(left: TaskOverrides, right: TaskOverrides): boolean {
+export function equalOverrides(
+  left: TaskOverrides,
+  right: TaskOverrides,
+): boolean {
   const keys = Object.keys(left) as (keyof TaskOverrides)[];
   return (
     keys.length === Object.keys(right).length &&

@@ -117,6 +117,82 @@ test("a new task keeps its preset title and custom model across resume", async (
   await expectModel(resumed, resumeStart, false);
 });
 
+// Only Claude and Codex expose the conversation request model in the mock API capture.
+test(
+  "a model edited on a dead task is used after Resume",
+  { tag: "@no-copilot" },
+  async ({ page, agentType }) => {
+    const first = "dead task model initial probe";
+    const resumed = "dead task model resumed probe";
+    const model = agentType === "codex" ? "gpt-5.3-codex" : "claude-opus-4-8";
+    const capturePath =
+      agentType === "codex"
+        ? process.env.MOCK_OPENAI_CAPTURE
+        : process.env.MOCK_ANTHROPIC_CAPTURE;
+    if (!capturePath)
+      throw new Error(`API request capture is unset for ${agentType}`);
+    const timeout = responseTimeout(agentType);
+    const start = captureRecords(capturePath).length;
+
+    let saved = false;
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/ws") return;
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame.type === "task_updated" &&
+          frame.task.overrides?.model_class === model
+        )
+          saved = true;
+      });
+    });
+    await enterSession(page);
+    await sendMessage(page, first);
+    await expect(assistantText(page, first)).toBeVisible({ timeout });
+    const initialRequest = captureRecords(capturePath)
+      .slice(start)
+      .find(
+        ({ userText }) =>
+          userText?.startsWith("[SYSTEM: Session start:") &&
+          userText.includes(first),
+      );
+    expect(initialRequest?.model).toBeTruthy();
+    expect(initialRequest?.model).not.toBe(model);
+
+    const bar = page.locator(".task-bar:visible");
+    const resume = bar.getByRole("button", { name: "Resume", exact: true });
+    await bar.getByRole("button", { name: "Kill", exact: true }).click();
+    await expect(resume).toBeVisible();
+    await detailsToggle(page).click();
+    const panel = detailsPanel(page);
+    await panel
+      .getByRole("combobox", { name: "Model", exact: true })
+      .selectOption("custom");
+    const custom = panel.getByRole("textbox", { name: "Custom model" });
+    await custom.fill(model);
+    await custom.press("Enter");
+    await expect.poll(() => saved).toBe(true);
+    await expect(
+      panel.getByRole("button", { name: "Reset Model" }),
+    ).toBeVisible();
+    await detailsToggle(page).click();
+
+    const resumeStart = captureRecords(capturePath).length;
+    await resume.click();
+    await sendMessage(page, resumed);
+    await expect(assistantText(page, resumed)).toBeVisible({ timeout });
+    await expect
+      .poll(
+        () =>
+          captureRecords(capturePath)
+            .slice(resumeStart)
+            .find(({ userText }) => userText === resumed)?.model,
+        { timeout },
+      )
+      .toBe(model);
+  },
+);
+
 const restrictedTest = test.extend({
   cydoConfig: `default_agent: claude
 agents:
@@ -133,6 +209,83 @@ workspaces:
     root: /tmp/cydo-test-workspace
 `,
 });
+
+// The fixture enables system prompt edits on Claude.
+restrictedTest(
+  "commits existing task text fields only on Enter or blur",
+  { tag: "@claude-only" },
+  async ({ page, agentType }) => {
+    const writes: unknown[] = [];
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/ws") return;
+      socket.on("framesent", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "set_task_overrides") writes.push(frame.overrides);
+      });
+    });
+    await enterSession(page);
+    const prompt = "Probe the existing task settings keyboard";
+    await sendMessage(page, prompt);
+    await expect(assistantText(page, prompt)).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    const bar = page.locator(".task-bar:visible");
+    await bar.getByRole("button", { name: "Kill", exact: true }).click();
+    await expect(
+      bar.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await detailsToggle(page).click();
+    const panel = detailsPanel(page);
+    await panel
+      .getByRole("combobox", { name: "Model", exact: true })
+      .selectOption("custom");
+    const model = panel.getByRole("textbox", { name: "Custom model" });
+    const effort = panel.getByLabel("Effort", { exact: true });
+    const finalModel = "claude-opus-4-8";
+    const finalEffort = "low";
+    const finalTemplate = "Use concise examples.";
+    const type = async (
+      control: ReturnType<typeof panel.getByLabel>,
+      value: string,
+    ) => {
+      await control.focus();
+      await control.press("Control+a");
+      await page.keyboard.type(value);
+      await expect(control).toHaveValue(value);
+      await expect(control).toBeFocused();
+    };
+
+    await type(model, finalModel);
+    expect(writes).toEqual([]);
+    await model.press("Enter");
+    const modelOverride = { model_class: finalModel };
+    await expect.poll(() => writes).toEqual([modelOverride]);
+
+    await type(effort, finalEffort);
+    expect(writes).toEqual([modelOverride]);
+    await effort.press("Tab");
+    const effortOverride = { ...modelOverride, effort: finalEffort };
+    await expect.poll(() => writes).toEqual([modelOverride, effortOverride]);
+
+    await panel
+      .getByRole("button", { name: "Edit template", exact: true })
+      .click();
+    const template = panel.getByRole("textbox", { name: "Prompt template" });
+    await type(template, finalTemplate);
+    expect(writes).toEqual([modelOverride, effortOverride]);
+    await template.press("Shift+Enter");
+    await expect(template).toHaveValue(finalTemplate + "\n");
+    expect(writes).toEqual([modelOverride, effortOverride]);
+    await template.press("Enter");
+    await expect
+      .poll(() => writes)
+      .toEqual([
+        modelOverride,
+        effortOverride,
+        { ...effortOverride, system_prompt_template: finalTemplate + "\n" },
+      ]);
+  },
+);
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(

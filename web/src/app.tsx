@@ -71,6 +71,10 @@ function AppContent() {
     clearInputDraft,
     ordinaryDraftStore,
     pendingTitleSaves,
+    taskSettings,
+    taskPrompts,
+    requestTaskSettings,
+    onExistingOverridesChange,
     setTaskTitle,
     setArchived,
     saveDraft,
@@ -665,6 +669,11 @@ function AppContent() {
                           globalAttention={globalAttention}
                           titleSavePending={pendingTitleSaves.has(task.tid)}
                           onSetTaskTitle={setTaskTitle}
+                          settingsAgent={agent}
+                          settings={taskSettings.get(task.tid)}
+                          settingsPrompts={taskPrompts[task.tid]}
+                          requestTaskSettings={requestTaskSettings}
+                          onExistingOverridesChange={onExistingOverridesChange}
                           onSetArchived={setArchived}
                           onAskUserResponse={sendAskUserResponse}
                           onPermissionPromptResponse={

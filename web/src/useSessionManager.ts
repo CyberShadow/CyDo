@@ -1,4 +1,15 @@
-import type { TaskOverrides, TaskPromptsMessage } from "./protocol";
+import type {
+  TaskOverrides,
+  TaskPromptsMessage,
+  TaskSettingsDefaults,
+} from "./protocol";
+import {
+  change,
+  existingTaskSettings,
+  observe,
+  settle,
+  type ExistingTaskSettings,
+} from "./existingTaskSettings";
 // Custom hook: WebSocket connection, rAF message buffering, task state, and user actions.
 
 // Stateful hook with one-time effects and closure-captured callbacks.
@@ -200,7 +211,17 @@ export interface DraftViewSnapshot extends DraftViewBase {
 
 export type DraftView = UnresolvedDraftView | DraftViewSnapshot;
 
+export interface TaskPanelSettings {
+  defaults?: TaskSettingsDefaults;
+  catalogRevision?: number;
+  edit: ExistingTaskSettings;
+}
+
 export interface TaskManager {
+  taskSettings: ReadonlyMap<number, TaskPanelSettings>;
+  taskPrompts: Readonly<Record<number, TaskPromptsMessage>>;
+  requestTaskSettings: (tid: number) => void;
+  onExistingOverridesChange: (tid: number, overrides: TaskOverrides) => void;
   tasks: Map<string, TaskState>;
   ordinaryDraftStore: OrdinaryDraftStore;
   activeTaskId: string | null;
@@ -1194,11 +1215,32 @@ export function useTaskManager(
   const [pendingTitleSaves, setPendingTitleSaves] = useState<
     ReadonlySet<number>
   >(() => new Set());
+  const [taskSettings, setTaskSettings] = useState<
+    ReadonlyMap<number, TaskPanelSettings>
+  >(() => new Map());
+  const taskSettingsRef = useRef(taskSettings);
+  const publishTaskSettings = useCallback(
+    (next: ReadonlyMap<number, TaskPanelSettings>) => {
+      taskSettingsRef.current = next;
+      setTaskSettings(next);
+    },
+    [],
+  );
+  const updateTaskSettings = useCallback(
+    (tid: number, settings: TaskPanelSettings | undefined) => {
+      const next = new Map(taskSettingsRef.current);
+      if (settings) next.set(tid, settings);
+      else next.delete(tid);
+      publishTaskSettings(next);
+    },
+    [publishTaskSettings],
+  );
   const writeOwnersRef = useRef(
     new Map<
       string,
       | { kind: "recovered-draft"; tid: number; recoveryNonce: string }
       | { kind: "draft"; editorId: EditorId; tid: number }
+      | { kind: "panel-settings"; tid: number; field: "overrides" }
       | {
           kind: "panel-title";
           tid: number;
@@ -1629,6 +1671,44 @@ export function useTaskManager(
     [applyDraftEvent, executeDraftEffects, ordinaryDraftStore, commitTask],
   );
 
+  const [taskPrompts, setTaskPrompts] = useState<
+    Record<number, TaskPromptsMessage>
+  >({});
+
+  const invalidateTaskPrompts = useCallback(
+    (matches: (tid: number) => boolean) => {
+      setTaskPrompts((prompts) => {
+        const entries = Object.entries(prompts);
+        const retained = entries.filter(([tid]) => !matches(Number(tid)));
+        return retained.length === entries.length
+          ? prompts
+          : Object.fromEntries(retained);
+      });
+    },
+    [],
+  );
+
+  const invalidatePanelCatalog = useCallback(
+    (projectPath?: string) => {
+      const matches = (tid: number) =>
+        projectPath === undefined ||
+        projectPath === findByTid(tid)?.projectPath;
+      const updated = new Map<number, TaskPanelSettings>();
+      for (const [tid, settings] of taskSettingsRef.current) {
+        if (!matches(tid)) continue;
+        updated.set(tid, {
+          ...settings,
+          defaults: undefined,
+          catalogRevision: (settings.catalogRevision ?? 0) + 1,
+        });
+      }
+      if (updated.size)
+        publishTaskSettings(new Map([...taskSettingsRef.current, ...updated]));
+      invalidateTaskPrompts(matches);
+    },
+    [invalidateTaskPrompts, publishTaskSettings],
+  );
+
   const applyTaskSnapshotEntry = useCallback(
     (entry: TaskSnapshotEntry) => {
       const existing = findByTid(entry.tid);
@@ -1651,6 +1731,33 @@ export function useTaskManager(
         existing,
         tidToUuid.get(entry.tid),
       );
+      const defaultsChanged =
+        existing?.taskType !== updated.taskType ||
+        existing?.entryPoint !== updated.entryPoint ||
+        existing?.agentName !== updated.agentName ||
+        existing?.workspace !== updated.workspace ||
+        existing?.projectPath !== updated.projectPath ||
+        (existing?.status === "importable") !==
+          (updated.status === "importable");
+      if (
+        defaultsChanged ||
+        existing?.overrides?.prompt_template !==
+          updated.overrides?.prompt_template ||
+        existing?.overrides?.system_prompt_template !==
+          updated.overrides?.system_prompt_template
+      ) {
+        invalidateTaskPrompts((tid) => tid === entry.tid);
+      }
+      const settings = taskSettingsRef.current.get(entry.tid);
+      if (settings) {
+        const edit = observe(settings.edit, updated.overrides ?? {});
+        if (defaultsChanged || edit !== settings.edit)
+          updateTaskSettings(entry.tid, {
+            ...settings,
+            defaults: defaultsChanged ? undefined : settings.defaults,
+            edit,
+          });
+      }
       bindTaskUuid(entry.tid, updated.uuid);
       const owner = controlledOwnerByTidRef.current.get(entry.tid);
       if (owner) {
@@ -1664,7 +1771,13 @@ export function useTaskManager(
       }
       return { updated, effects };
     },
-    [applyDraftEvent, bindTaskUuid, releaseTombstonedActivity],
+    [
+      applyDraftEvent,
+      bindTaskUuid,
+      releaseTombstonedActivity,
+      invalidateTaskPrompts,
+      updateTaskSettings,
+    ],
   );
 
   const recoverSubmission = useCallback(
@@ -1707,10 +1820,6 @@ export function useTaskManager(
     [applyDraftEvent, executeDraftEffects],
   );
 
-  const [draftPrompts, setDraftPrompts] = useState<
-    Record<number, TaskPromptsMessage>
-  >({});
-
   const handleControlMessage = useCallback(
     (msg: Exclude<ControlMessage, DraftUpdatedMessage>) => {
       const controlledTid =
@@ -1749,6 +1858,19 @@ export function useTaskManager(
                   }).effects,
                 );
               break;
+            case "panel-settings": {
+              const settings = taskSettingsRef.current.get(owner.tid)!;
+              updateTaskSettings(owner.tid, {
+                ...settings,
+                edit: settle(
+                  settings.edit,
+                  msg.correlation_id,
+                  msg.error,
+                  msg.error_field,
+                ),
+              });
+              break;
+            }
             case "panel-title":
               setPendingTitleSaves((pending) => {
                 const next = new Set(pending);
@@ -1786,6 +1908,7 @@ export function useTaskManager(
           break;
         }
         case "task_types_list": {
+          invalidatePanelCatalog();
           setEntryPoints(msg.entry_points);
           setTypeInfo(msg.type_info);
           const entryPoint = msg.default_task_type ?? "";
@@ -1797,6 +1920,7 @@ export function useTaskManager(
         }
         case "project_task_types_list": {
           const { project_path, entry_points, type_info } = msg;
+          invalidatePanelCatalog(project_path);
           executeDraftEffects(
             applyDraftEvent({
               type: "project-catalog",
@@ -1812,6 +1936,7 @@ export function useTaskManager(
           break;
         }
         case "agents_list": {
+          invalidatePanelCatalog();
           executeDraftEffects(
             applyDraftEvent({
               type: "agents-list",
@@ -1947,6 +2072,17 @@ export function useTaskManager(
           } else {
             tasksListPhaseRef.current = "receiving";
           }
+          break;
+        }
+        case "task_settings": {
+          const previous = taskSettingsRef.current.get(msg.tid);
+          updateTaskSettings(msg.tid, {
+            ...previous,
+            defaults: msg.defaults,
+            edit: previous
+              ? observe(previous.edit, msg.overrides)
+              : existingTaskSettings(msg.overrides),
+          });
           break;
         }
         case "task_updated": {
@@ -2134,7 +2270,7 @@ export function useTaskManager(
           break;
         }
         case "task_prompts":
-          setDraftPrompts((previous) => ({ ...previous, [msg.tid]: msg }));
+          setTaskPrompts((previous) => ({ ...previous, [msg.tid]: msg }));
           break;
         case "title_update": {
           const { tid, title } = msg;
@@ -2175,6 +2311,8 @@ export function useTaskManager(
             ? applyDraftEvent({ type: "task-deleted", editorId, tid })
             : null;
           outbox.removeForTask(tid);
+          if (taskSettingsRef.current.has(tid))
+            updateTaskSettings(tid, undefined);
           removeTaskIdentity(tid);
           if (result) executeDraftEffects(result.effects);
           if (deletedProject && !wasDeleting) {
@@ -2307,6 +2445,8 @@ export function useTaskManager(
       executeDraftEffects,
       materializeDraftTask,
       removeTaskIdentity,
+      updateTaskSettings,
+      invalidatePanelCatalog,
       applyTaskSnapshotEntry,
       requestTaskHistory,
       recoverSubmission,
@@ -2614,6 +2754,8 @@ export function useTaskManager(
         pendingHistoryBoundaries.clear();
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
+        taskSettingsRef.current = new Map();
+        setTaskSettings(taskSettingsRef.current);
         setWorkspacesReceived(false);
         clearTasks();
         tidToUuid.clear();
@@ -2634,7 +2776,7 @@ export function useTaskManager(
         setWorkspaces([]);
         setEntryPoints([]);
         setTypeInfo([]);
-        setDraftPrompts({});
+        setTaskPrompts({});
         setProjectTypeInfo(new Map());
         setTasksListEpoch(null);
         setAgentUsage({});
@@ -3178,6 +3320,34 @@ export function useTaskManager(
     connRef.current?.promoteTask(tid, readBrowserRoute().workspace ?? "");
   }, []);
 
+  const requestTaskSettings = useCallback((tid: number) => {
+    const task = findByTid(tid);
+    if (!task || task.status === "importable") return;
+    connRef.current?.requestTaskSettings(tid);
+    connRef.current?.requestTaskPrompts(tid, "");
+  }, []);
+
+  const onExistingOverridesChange = useCallback(
+    (tid: number, overrides: TaskOverrides) => {
+      const settings = taskSettingsRef.current.get(tid)!;
+      const { state, write } = change(
+        settings.edit,
+        overrides,
+        crypto.randomUUID(),
+      );
+      if (!write) return;
+      const conn = connRef.current!;
+      writeOwnersRef.current.set(write.id, {
+        kind: "panel-settings",
+        tid,
+        field: "overrides",
+      });
+      updateTaskSettings(tid, { ...settings, edit: state });
+      conn.setTaskOverrides(tid, write.overrides, write.id);
+    },
+    [updateTaskSettings],
+  );
+
   const setTaskTitle = useCallback(
     (tid: number, title: string, onResult: (success: boolean) => void) => {
       for (const owner of writeOwnersRef.current.values()) {
@@ -3328,7 +3498,7 @@ export function useTaskManager(
       {
         prompts:
           editor.remote.kind === "present"
-            ? draftPrompts[editor.remote.tid]
+            ? taskPrompts[editor.remote.tid]
             : undefined,
         requestPrompts: () => {
           if (
@@ -3346,7 +3516,7 @@ export function useTaskManager(
     activeTaskId,
     connected,
     dispatchDraftIntent,
-    draftPrompts,
+    taskPrompts,
     draftRevision,
     editDraftText,
     openPersistedEvent,
@@ -3500,6 +3670,10 @@ export function useTaskManager(
     dismissAttention,
     clearInputDraft,
     pendingTitleSaves,
+    taskSettings,
+    taskPrompts,
+    requestTaskSettings,
+    onExistingOverridesChange,
     setTaskTitle,
     setArchived,
     saveDraft,

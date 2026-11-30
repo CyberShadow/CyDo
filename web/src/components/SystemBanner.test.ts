@@ -2,6 +2,7 @@
 
 import { OverlayProvider } from "../overlay";
 import { h, options } from "preact";
+import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
@@ -39,10 +40,17 @@ describe("task bar", () => {
     theme: "dark",
     onToggleTheme: () => {},
   } as const;
-  const bar = (props: Partial<Parameters<typeof SystemBanner>[0]> = {}) =>
-    h(OverlayProvider, {
-      children: h(SystemBanner, { ...defaults, ...props }),
+  type BarProps = Partial<Parameters<typeof SystemBanner>[0]>;
+  function Bar(props: BarProps) {
+    const [open, onOpenChange] = useState(false);
+    return h(SystemBanner, {
+      ...defaults,
+      panel: props.tid === undefined ? undefined : { open, onOpenChange },
+      ...props,
     });
+  }
+  const bar = (props: BarProps = {}) =>
+    h(OverlayProvider, { children: h(Bar, props) });
 
   it("indicates on the sidebar toggle that a session needs an answer", () => {
     const root = roots.create();
@@ -296,22 +304,36 @@ describe("task bar", () => {
     expect(files?.textContent).not.toContain("⎘");
   });
 
-  it("opens task details and closes them on Escape", async () => {
+  it("requests panel changes and renders the supplied open state and settings", async () => {
     const root = roots.create();
-    roots.render(bar({ tid: 42 }), root);
+    const onOpenChange = vi.fn();
+    const settings = h("p", null, "Inherited task settings");
+    const render = (open: boolean) => {
+      roots.render(
+        bar({ tid: 42, panel: { open, onOpenChange, settings } }),
+        root,
+      );
+    };
+
+    render(false);
     const toggle = root.querySelector<HTMLButtonElement>(
       ".task-bar-panel-toggle",
     )!;
-    expect(root.querySelector(".task-panel")).toBeNull();
-    await act(() => {
-      toggle.click();
-    });
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(root.querySelector(".task-panel")).not.toBeNull();
-    await act(() => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    });
+    await click(toggle);
+    expect(onOpenChange).toHaveBeenLastCalledWith(true);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(root.querySelector(".task-panel")).toBeNull();
+
+    render(true);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".task-panel")?.textContent).toContain(
+      "Inherited task settings",
+    );
+    await pressEscape();
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    render(false);
     expect(root.querySelector(".task-panel")).toBeNull();
   });
 

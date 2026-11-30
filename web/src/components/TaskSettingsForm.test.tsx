@@ -928,3 +928,625 @@ it("clearing a draft effort or custom model restores inheritance immediately", a
   });
   expect(onOverridesChange).toHaveBeenLastCalledWith({ effort: "low" });
 });
+
+it("omits the title and commits only the system template for an existing task", async () => {
+  const { root, label, button, onOverridesChange } = mount({
+    mode: "existing",
+    title: "Existing title",
+    defaults: taskDefaults(true),
+    overrides: { prompt_template: "Saved first message", read_only: true },
+  });
+  expect(label("Title")).toBeUndefined();
+  expect(button("Reset Title")).toBeUndefined();
+  expect(button("First message")).toBeUndefined();
+  await act(() => {
+    button("Edit template")!.click();
+  });
+  const template = root.querySelector<HTMLTextAreaElement>(
+    'textarea[aria-label="Prompt template"]',
+  )!;
+  expect(template.value).toBe("System template");
+
+  await act(() => {
+    template.focus();
+    template.value = "Revised system prompt";
+    template.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(template.value).toBe("Revised system prompt");
+  expect(onOverridesChange).not.toHaveBeenCalled();
+
+  await act(() => {
+    template.blur();
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    prompt_template: "Saved first message",
+    read_only: true,
+    system_prompt_template: "Revised system prompt",
+  });
+});
+
+it("commits a custom model once and resets only the model override", async () => {
+  const props = { mode: "existing", overrides: { read_only: true } } as const;
+  const { root, select, button, render, onOverridesChange } = mount(props);
+  const model = select("Model");
+  await act(() => {
+    model.value = "custom";
+    model.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const custom = root.querySelector<HTMLInputElement>(
+    'input[aria-label="Custom model"]',
+  )!;
+  await act(() => {
+    custom.focus();
+    custom.value = "new-model";
+    custom.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(custom.value).toBe("new-model");
+  expect(onOverridesChange).not.toHaveBeenCalled();
+
+  await act(() => {
+    custom.blur();
+  });
+  const overrides = { ...props.overrides, model_class: "new-model" };
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(overrides);
+
+  render({ ...props, overrides });
+  const reset = button("Reset Model")!;
+  expect(reset.parentElement?.textContent).toContain("Modified");
+  expect(reset.textContent).toBe("↺");
+  await act(() => {
+    reset.click();
+  });
+  expect(onOverridesChange).toHaveBeenLastCalledWith(props.overrides);
+});
+
+it.each([true, false])(
+  "gates restart fields and the system template when alive is %s",
+  (alive) => {
+    const { root, label, button } = mount({
+      mode: "existing",
+      alive,
+      defaults: { ...taskDefaults(true), native_subagents_permitted: true },
+    });
+    for (const name of [
+      "Model",
+      "Effort",
+      "Read-only",
+      "Native subagents",
+      "Unsandboxed commands",
+      ...isolation,
+    ]) {
+      const control = label(name)!.control!;
+      expect(control.matches(":disabled"), name).toBe(alive);
+      const descriptions =
+        control.getAttribute("aria-describedby")?.split(" ") ?? [];
+      expect(
+        descriptions.some(
+          (id) =>
+            root.ownerDocument.getElementById(id)?.textContent ===
+            "End the task to change settings",
+        ),
+        name,
+      ).toBe(alive);
+    }
+    expect(button("Edit template") !== undefined).toBe(!alive);
+  },
+);
+
+it("shows a rejected model edit next to the restored value", async () => {
+  const props = {
+    mode: "existing",
+    overrides: { model_class: "saved-model" },
+  } as const;
+  const { root, render, onOverridesChange } = mount(props);
+  const custom = root.querySelector<HTMLInputElement>(
+    'input[aria-label="Custom model"]',
+  )!;
+  await act(() => {
+    custom.focus();
+    custom.value = "refused-model";
+    custom.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(() => {
+    custom.blur();
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    model_class: "refused-model",
+  });
+  render({ ...props, overrides: { model_class: "refused-model" } });
+  expect(custom.value).toBe("refused-model");
+
+  render({
+    ...props,
+    errors: [{ field: "model_class", message: "Model was refused" }],
+  });
+  expect(custom.value).toBe("saved-model");
+  const alert = custom.parentElement!.querySelector('[role="alert"]');
+  expect(alert?.textContent).toBe(
+    "Change rejected. Model was refused Previous value restored.",
+  );
+});
+
+it("clearing effort or a custom model restores inheritance on blur", async () => {
+  const { root, input, onOverridesChange } = mount({
+    mode: "existing",
+    overrides: { effort: "low", model_class: "custom-model" },
+  });
+  const custom = root.querySelector<HTMLInputElement>(
+    '[aria-label="Custom model"]',
+  )!;
+  const effort = input("Effort");
+  await typeText(effort, "");
+  await act(() => {
+    effort.blur();
+  });
+  expect(onOverridesChange).toHaveBeenLastCalledWith({
+    model_class: "custom-model",
+  });
+
+  await typeText(custom, "");
+  await act(() => {
+    custom.blur();
+  });
+  expect(onOverridesChange).toHaveBeenLastCalledWith({ effort: "low" });
+});
+
+it.each(["draft", "existing"] as const)(
+  "allows an explicit empty system prompt template in %s mode",
+  async (mode) => {
+    const { root, button, onOverridesChange } = mount({
+      mode,
+      defaults: taskDefaults(true),
+    });
+    await act(() => {
+      if (mode === "draft") button("System prompt")!.click();
+      button("Edit template")!.click();
+    });
+    const template = root.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Prompt template"]',
+    )!;
+    await act(() => {
+      template.focus();
+      template.value = "";
+      template.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    if (mode === "existing") {
+      await act(() => {
+        template.blur();
+      });
+    }
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+      system_prompt_template: "",
+    });
+  },
+);
+
+it("preserves a focused correction when the previous text write is rejected", async () => {
+  const props = {
+    mode: "existing",
+    defaults: taskDefaults(true),
+    overrides: { system_prompt_template: "Invalid template" },
+  } as const;
+  const { root, render, button, onOverridesChange } = mount(props);
+  await act(() => {
+    button("Edit template")!.click();
+  });
+  const template = root.querySelector<HTMLTextAreaElement>(
+    'textarea[aria-label="Prompt template"]',
+  )!;
+  await act(() => {
+    template.focus();
+    template.value = "My newer valid correction";
+    template.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(template.value).toBe("My newer valid correction");
+
+  render({
+    ...props,
+    overrides: {},
+    errors: [{ field: "system_prompt_template", message: "Invalid template" }],
+  });
+  expect(template.value).toBe("My newer valid correction");
+  await act(() => {
+    template.blur();
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    system_prompt_template: "My newer valid correction",
+  });
+});
+
+it("keeps a newer custom model edit visible when a rejection restores inheritance", async () => {
+  const props = {
+    mode: "existing",
+    overrides: { model_class: "Rejected custom model" },
+  } as const;
+  const { root, render, onOverridesChange } = mount(props);
+  const custom = root.querySelector<HTMLInputElement>(
+    '[aria-label="Custom model"]',
+  )!;
+  await act(() => {
+    custom.focus();
+    custom.value = "Newer custom model";
+    custom.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  render({
+    ...props,
+    overrides: {},
+    errors: [{ field: "model_class", message: "Model rejected" }],
+  });
+  expect(root.querySelector('[aria-label="Custom model"]')).toBe(custom);
+  expect(custom.value).toBe("Newer custom model");
+  await act(() => {
+    custom.blur();
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    model_class: "Newer custom model",
+  });
+});
+
+it("omits the launch-blocking refusal for an immutable first-message template", () => {
+  const { root, button } = mount({
+    mode: "existing",
+    overrides: { prompt_template: "A template used at first submission" },
+  });
+  expect(button("Reset template")).toBeUndefined();
+  expect(root.textContent).not.toContain("Reset the settings marked Refused");
+});
+
+function typeText(
+  control: HTMLInputElement | HTMLTextAreaElement,
+  text: string,
+) {
+  return act(() => {
+    control.focus();
+    control.value = text;
+    control.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function pressKey(
+  control: HTMLElement,
+  key: string,
+  options?: KeyboardEventInit,
+) {
+  return act(() => {
+    control.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+        ...options,
+      }),
+    );
+  });
+}
+
+it.each(["Model", "Effort", "System prompt"] as const)(
+  "buffers several input events for %s and commits once on blur",
+  async (field) => {
+    const { root, input, button, onOverridesChange } = mount({
+      mode: "existing",
+      defaults: taskDefaults(true),
+      overrides: { model_class: "Old model" },
+    });
+    if (field === "System prompt") {
+      await act(() => {
+        button("Edit template")!.click();
+      });
+    }
+    const control =
+      field === "Effort"
+        ? input("Effort")
+        : root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+            field === "Model" ? '[aria-label="Custom model"]' : "textarea",
+          )!;
+    await typeText(control, "n");
+    await typeText(control, "ne");
+    await typeText(control, "new");
+    expect(control.value).toBe("new");
+    expect(onOverridesChange).not.toHaveBeenCalled();
+    await act(() => {
+      control.blur();
+    });
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(
+      field === "Model"
+        ? { model_class: "new" }
+        : field === "Effort"
+          ? { model_class: "Old model", effort: "new" }
+          : { model_class: "Old model", system_prompt_template: "new" },
+    );
+  },
+);
+
+it("commits a custom model on Enter and keeps focus without a second blur write", async () => {
+  const { root, onOverridesChange } = mount({
+    mode: "existing",
+    overrides: { model_class: "Old model" },
+  });
+  const control = root.querySelector<HTMLInputElement>(
+    '[aria-label="Custom model"]',
+  )!;
+  await typeText(control, "New model");
+  await pressKey(control, "Enter", { shiftKey: true });
+  await pressKey(control, "Enter", { isComposing: true });
+  expect(onOverridesChange).not.toHaveBeenCalled();
+  await pressKey(control, "Enter");
+  expect(document.activeElement).toBe(control);
+  await act(() => {
+    control.blur();
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    model_class: "New model",
+  });
+});
+
+it("keeps template edits buffered on Shift+Enter and commits on Enter", async () => {
+  const { root, button, onOverridesChange } = mount({
+    mode: "existing",
+    defaults: taskDefaults(true),
+  });
+  await act(() => {
+    button("Edit template")!.click();
+  });
+  const template = root.querySelector("textarea")!;
+  const emptyEnter = new KeyboardEvent("keydown", {
+    key: "Enter",
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(() => {
+    template.focus();
+    template.dispatchEvent(emptyEnter);
+  });
+  expect(emptyEnter.defaultPrevented).toBe(true);
+  expect(onOverridesChange).not.toHaveBeenCalled();
+  await typeText(template, "One line");
+  await pressKey(template, "Enter", { shiftKey: true });
+  // jsdom does not insert the native Shift+Enter newline.
+  await typeText(template, "One line\n");
+  expect(onOverridesChange).not.toHaveBeenCalled();
+  await pressKey(template, "Enter");
+  expect(document.activeElement).toBe(template);
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    system_prompt_template: "One line\n",
+  });
+});
+
+it("cancels effort on the first Escape and lets the second Escape propagate", async () => {
+  const { input, onOverridesChange } = mount({
+    mode: "existing",
+    overrides: { effort: "low" },
+  });
+  const effort = input("Effort");
+  const documentKeyDown = vi.fn();
+  document.addEventListener("keydown", documentKeyDown);
+  try {
+    await typeText(effort, "high");
+    await pressKey(effort, "Escape");
+    expect(effort.value).toBe("low");
+    expect(documentKeyDown).not.toHaveBeenCalled();
+    await pressKey(effort, "Escape");
+    expect(documentKeyDown).toHaveBeenCalledOnce();
+    await act(() => {
+      effort.blur();
+      effort.focus();
+      effort.blur();
+    });
+    expect(onOverridesChange).not.toHaveBeenCalled();
+  } finally {
+    document.removeEventListener("keydown", documentKeyDown);
+  }
+});
+
+it("discards an effort buffer on lock and starts with the committed value on unlock", async () => {
+  const props = { mode: "existing", overrides: { effort: "low" } } as const;
+  const { input, render, onOverridesChange } = mount(props);
+  const old = input("Effort");
+  await typeText(old, "high");
+  render({ ...props, alive: true });
+  const disabled = input("Effort");
+  expect(disabled).not.toBe(old);
+  expect(disabled.disabled).toBe(true);
+  expect(disabled.value).toBe("low");
+  await act(() => {
+    old.dispatchEvent(new FocusEvent("blur"));
+  });
+
+  render(props);
+  const enabled = input("Effort");
+  expect(enabled.value).toBe("low");
+  await act(() => {
+    enabled.focus();
+    enabled.blur();
+  });
+  expect(onOverridesChange).not.toHaveBeenCalled();
+});
+
+it.each(["Model", "Effort"] as const)(
+  "discards the %s buffer before disabling the whole form",
+  async (field) => {
+    const props = {
+      mode: "existing",
+      overrides: { effort: "low", model_class: "Saved custom model" },
+    } as const;
+    const { root, input, render, onOverridesChange } = mount(props);
+    const control = () =>
+      field === "Effort"
+        ? input("Effort")
+        : root.querySelector<HTMLInputElement>(
+            'input[aria-label="Custom model"]',
+          )!;
+    const old = control();
+    const fieldset = old.closest("fieldset")!;
+    const committed = old.value;
+    await typeText(old, "high");
+    render({ ...props, disabledReason: "Task settings are unavailable" });
+
+    expect(root.querySelector("fieldset")).not.toBe(fieldset);
+    expect(fieldset.disabled).toBe(false);
+    expect(old.isConnected).toBe(false);
+    expect(control().disabled).toBe(true);
+    await act(() => {
+      old.dispatchEvent(new FocusEvent("blur"));
+    });
+    expect(onOverridesChange).not.toHaveBeenCalled();
+
+    render(props);
+    expect(control().value).toBe(committed);
+    expect(control().disabled).toBe(false);
+  },
+);
+
+it("discards a template buffer when locking removes its textarea", async () => {
+  const props = { mode: "existing", defaults: taskDefaults(true) } as const;
+  const { root, button, render, onOverridesChange } = mount(props);
+  await act(() => {
+    button("Edit template")!.click();
+  });
+  const old = root.querySelector("textarea")!;
+  await typeText(old, "Abandoned template");
+  const newProps = {
+    ...props,
+    overrides: { system_prompt_template: "New server value" },
+  };
+  render({ ...newProps, alive: true });
+  expect(root.querySelector("textarea")).toBeNull();
+  await act(() => {
+    old.dispatchEvent(new FocusEvent("blur"));
+  });
+
+  render(newProps);
+  await act(() => {
+    button("Edit template")!.click();
+  });
+  const restored = root.querySelector("textarea")!;
+  expect(restored.value).toBe("New server value");
+  await act(() => {
+    restored.focus();
+    restored.blur();
+  });
+  expect(onOverridesChange).not.toHaveBeenCalled();
+});
+
+it("keeps the same custom model editor when a rejected Enter restores a known class", async () => {
+  const props = {
+    mode: "existing",
+    agent: {
+      name: "claude",
+      driver: "claude",
+      models: [{ name: "large", model: "inherited-model", effort: "" }],
+    },
+    overrides: { model_class: "Previous custom" },
+  } as const;
+  const { root, render, onOverridesChange } = mount({
+    ...props,
+    agent: { ...props.agent, models: [...props.agent.models] },
+  });
+  const custom = root.querySelector<HTMLInputElement>(
+    '[aria-label="Custom model"]',
+  )!;
+  await typeText(custom, "Rejected custom");
+  await pressKey(custom, "Enter");
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    model_class: "Rejected custom",
+  });
+  await typeText(custom, "Newer custom");
+  render({
+    ...props,
+    agent: { ...props.agent, models: [...props.agent.models] },
+    overrides: { model_class: "large" },
+    errors: [{ field: "model_class", message: "Rejected" }],
+  });
+  expect(root.querySelector('[aria-label="Custom model"]')).toBe(custom);
+  expect(custom.value).toBe("Newer custom");
+  await act(() => {
+    custom.blur();
+  });
+  expect(onOverridesChange).toHaveBeenNthCalledWith(2, {
+    model_class: "Newer custom",
+  });
+});
+
+it.each(["Inherited source", null])(
+  "shows the effective source %j when resetting a preview",
+  async (source) => {
+    const props = {
+      mode: "existing",
+      defaults: { ...taskDefaults(true), system_prompt_template: source },
+      overrides: { system_prompt_template: "Override" },
+      prompts: {
+        type: "task_prompts",
+        tid: 7,
+        first_message: { outcome: "none" },
+        first_message_template: "",
+        system_prompt: { outcome: "rendered", text: "Rendered override" },
+        system_prompt_template: "Override",
+      },
+    } as const;
+    const { root, button, render, onOverridesChange } = mount(props);
+    expect(root.textContent).toContain("Rendered override");
+    await act(() => {
+      button("Reset template")!.click();
+    });
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
+    render({ ...props, overrides: {}, prompts: undefined });
+    expect(root.textContent).not.toContain("Rendered override");
+    expect(root.textContent).not.toContain("Waiting for prompt preview");
+    if (source === null) {
+      expect(root.textContent).toContain(
+        "This task type has no system prompt.",
+      );
+    } else {
+      expect(root.querySelector("pre")?.textContent).toBe(source);
+      expect(root.textContent).toContain(
+        "Template source. The rendered preview is loading.",
+      );
+    }
+  },
+);
+
+it.each([
+  {
+    field: "isolate_filesystem",
+    label: "Filesystem",
+    enabled: {
+      defaults: taskDefaults(true),
+      overrides: { isolate_filesystem: false },
+    },
+    restored: { defaults: taskDefaults(false), overrides: {} },
+  },
+  {
+    field: "effort",
+    label: "Effort",
+    enabled: { overrides: { effort: "high" } },
+    restored: {
+      agent: { name: "claude", driver: "claude", supports_effort: false },
+      overrides: {},
+    },
+  },
+] as const)(
+  "keeps the $field rejection visible when rollback hides the control",
+  ({ field, label, enabled, restored }) => {
+    const error = { field, message: "The setting is no longer available" };
+    const {
+      root,
+      render,
+      label: findLabel,
+    } = mount({
+      mode: "existing",
+      ...enabled,
+      errors: [error],
+    });
+    const form = root.querySelector("fieldset")!;
+    expect(findLabel(label)).toBeDefined();
+    expect(form.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(form.querySelector(':scope > [role="alert"]')).toBeNull();
+
+    render({ mode: "existing", ...restored, errors: [error] });
+    expect(findLabel(label)).toBeUndefined();
+    expect(root.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(
+      form.querySelector(':scope > [role="alert"]')?.textContent,
+    ).toContain(error.message);
+  },
+);

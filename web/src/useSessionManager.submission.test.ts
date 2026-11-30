@@ -5,6 +5,8 @@ import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import type { Connection } from "./connection";
 import { DraftSessionView } from "./components/SessionView";
+import { TaskSettingsForm } from "./components/TaskSettingsForm";
+import renderToString from "preact-render-to-string";
 import { actPoll } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
 import { DRAFT_SAVE_DELAY_MS } from "./draftReconciler";
@@ -94,6 +96,7 @@ const testState = vi.hoisted(() => {
       setTaskTitle: ReturnType<typeof vi.fn>;
       setTaskOverrides: ReturnType<typeof vi.fn>;
       requestTaskPrompts: ReturnType<typeof vi.fn>;
+      requestTaskSettings: ReturnType<typeof vi.fn>;
       setEntryPoint: ReturnType<typeof vi.fn>;
       setAgentName: ReturnType<typeof vi.fn>;
     } | null,
@@ -234,6 +237,7 @@ vi.mock("./connection", () => {
     readonly setTaskTitle = vi.fn();
     readonly setTaskOverrides = vi.fn();
     readonly requestTaskPrompts = vi.fn();
+    readonly requestTaskSettings = vi.fn();
     readonly setEntryPoint = vi.fn();
     readonly setAgentName = vi.fn();
     readonly saveDraft = vi.fn();
@@ -4743,6 +4747,219 @@ describe("submission acknowledgement routing", () => {
     });
     expect(testState.outboxEntries).toEqual([]);
   });
+
+  it("requests panel settings only after an import preview is promoted", async () => {
+    const manager = await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const task = { ...activeSnapshot(tid), alive: false, isProcessing: false };
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...task, status: "importable" },
+      });
+      manager.requestTaskSettings(tid);
+    });
+    expect(connection.requestTaskSettings).not.toHaveBeenCalled();
+    expect(connection.requestTaskPrompts).not.toHaveBeenCalled();
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...task, status: "completed" },
+      });
+      manager.requestTaskSettings(tid);
+    });
+    expect(connection.requestTaskSettings).toHaveBeenCalledExactlyOnceWith(tid);
+    expect(connection.requestTaskPrompts).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+    );
+  });
+
+  const defaults = {
+    model_class: "large",
+    model: "old-model",
+    effort: "medium",
+    supports_effort: true,
+    read_only: false,
+    allow_native_subagents: false,
+    native_subagents_permitted: false,
+    unsandboxed_command_execution: "ask",
+    isolate_filesystem: true,
+    isolate_processes: true,
+    isolate_environment: true,
+    allow_privileged_overrides: false,
+    prompt_template: "",
+    system_prompt_template: null,
+  };
+
+  it.each(["task type", "project catalog"] as const)(
+    "drops a launched draft's cached preview when its %s changes before the existing panel opens",
+    async (input) => {
+      const draft = await prepareEditableDraft();
+      const connection = testState.connection!;
+      const tid = 71;
+      const snapshot = persistedSnapshot(tid, draft.text);
+      const prompts = {
+        type: "task_prompts",
+        tid,
+        first_message: { outcome: "none" },
+        first_message_template: "",
+        system_prompt: { outcome: "rendered", text: "Stale draft preview" },
+        system_prompt_template: "Old source",
+      } as const;
+      await act(() => {
+        connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+        draft.requestPrompts();
+        connection.onControlMessage?.(prompts);
+      });
+      expect(connection.requestTaskPrompts).toHaveBeenCalledWith(
+        tid,
+        draft.text,
+      );
+      expect((await renderManager()).draftView).toMatchObject({ prompts });
+
+      const launched = {
+        ...snapshot,
+        alive: true,
+        isProcessing: true,
+        status: "active",
+      } as const;
+      await act(() => {
+        draft.onSubmit(draft.text, []);
+        connection.onControlMessage?.({ type: "task_updated", task: launched });
+      });
+      const before = await renderManager();
+      expect(before.getByTid(tid)?.status).toBe("active");
+      expect(before.taskSettings.has(tid)).toBe(false);
+      expect(before.taskPrompts[tid]).toEqual(prompts);
+
+      await act(() => {
+        connection.onControlMessage?.(
+          input === "task type"
+            ? {
+                type: "task_updated",
+                task: { ...launched, task_type: "other" },
+              }
+            : {
+                type: "project_task_types_list",
+                project_path: "/source-project",
+                entry_points: [],
+                type_info: [],
+              },
+        );
+      });
+      const freshDefaults = {
+        ...defaults,
+        system_prompt_template: "New source",
+      };
+      await act(() => {
+        before.requestTaskSettings(tid);
+        connection.onControlMessage?.({
+          type: "task_settings",
+          tid,
+          defaults: freshDefaults,
+          overrides: {},
+        });
+      });
+      const opened = await renderManager();
+      expect(connection.requestTaskSettings).toHaveBeenCalledExactlyOnceWith(
+        tid,
+      );
+      expect(opened.taskSettings.get(tid)?.defaults).toEqual(freshDefaults);
+      const html = renderToString(
+        h(TaskSettingsForm, {
+          mode: "existing",
+          alive: true,
+          defaults: opened.taskSettings.get(tid)!.defaults!,
+          agent: { name: "agent", driver: "claude" },
+          prompts: opened.taskPrompts[tid],
+          overrides: opened.taskSettings.get(tid)!.edit.desiredOverrides,
+          errors: [],
+          onOverridesChange: vi.fn(),
+        }),
+      );
+      expect(html).toContain("New source");
+      expect(html).not.toContain("Stale draft preview");
+    },
+  );
+
+  it.each([
+    { task_type: "other" },
+    { entry_point: "other" },
+    { agent_name: "other" },
+    { workspace: "other" },
+    { project_path: "/other" },
+    null,
+  ])(
+    "invalidates cached panel settings and prompts when %j changes",
+    async (change) => {
+      await renderManager();
+      const connection = testState.connection!;
+      const tid = 901;
+      const snapshot = {
+        ...activeSnapshot(tid),
+        task_type: "before",
+        entry_point: "before",
+        agent_name: "before",
+        overrides: { effort: "high" },
+      };
+      const prompts = {
+        type: "task_prompts",
+        tid,
+        first_message: { outcome: "none" },
+        system_prompt: { outcome: "none" },
+        first_message_template: "",
+        system_prompt_template: null,
+      } as const;
+      await act(() => {
+        connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+        connection.onControlMessage?.({
+          type: "task_settings",
+          tid,
+          defaults,
+          overrides: snapshot.overrides,
+        });
+        connection.onControlMessage?.(prompts);
+      });
+      const populated = await renderManager();
+      expect(populated.taskSettings.get(tid)?.defaults).toEqual(defaults);
+      expect(populated.taskPrompts[tid]).toEqual(prompts);
+
+      await act(() => {
+        connection.onControlMessage?.(
+          change === null
+            ? {
+                type: "project_task_types_list",
+                project_path: snapshot.project_path!,
+                entry_points: [],
+                type_info: [],
+              }
+            : { type: "task_updated", task: { ...snapshot, ...change } },
+        );
+      });
+      const invalidated = await renderManager();
+      expect(invalidated.taskSettings.get(tid)?.defaults).toBeUndefined();
+      expect(invalidated.taskSettings.get(tid)?.edit.desiredOverrides).toEqual(
+        snapshot.overrides,
+      );
+      expect(invalidated.taskPrompts[tid]).toBeUndefined();
+
+      const freshDefaults = { ...defaults, model: "new-model" };
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_settings",
+          tid,
+          defaults: freshDefaults,
+          overrides: snapshot.overrides,
+        });
+      });
+      expect((await renderManager()).taskSettings.get(tid)?.defaults).toEqual(
+        freshDefaults,
+      );
+    },
+  );
 
   it("routes panel title results to the global error or the save callback", async () => {
     const manager = await renderManager();

@@ -25,11 +25,14 @@ import type {
   EntryPointInfo,
   AgentInfo,
   DraftView,
+  TaskPanelSettings,
 } from "../useSessionManager";
 import type {
   AskUserQuestionSubmittedAnswer,
   HeicConversionStatus,
   Notice,
+  TaskOverrides,
+  TaskPromptsMessage,
 } from "../protocol";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { NoticeBar } from "./NoticeBar";
@@ -94,6 +97,11 @@ interface Props {
   onToggleSidebar: () => void;
   globalAttention?: GlobalAttention;
   titleSavePending?: boolean;
+  settingsAgent?: AgentInfo;
+  settings?: TaskPanelSettings;
+  settingsPrompts?: TaskPromptsMessage;
+  requestTaskSettings?: (tid: number) => void;
+  onExistingOverridesChange?: (tid: number, overrides: TaskOverrides) => void;
   onSetTaskTitle?: (
     tid: number,
     title: string,
@@ -169,6 +177,11 @@ function SessionViewInner({
   onToggleSidebar,
   globalAttention,
   titleSavePending,
+  settingsAgent,
+  settings,
+  settingsPrompts,
+  requestTaskSettings,
+  onExistingOverridesChange,
   onSetTaskTitle,
   onSetArchived,
   onEditMessage,
@@ -188,6 +201,35 @@ function SessionViewInner({
 
   const tid = task.tid as number;
   const canMutateHistory = task.status !== "importable";
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const orphan =
+    canMutateHistory && requestTaskSettings !== undefined && !settingsAgent;
+  useEffect(() => {
+    if (
+      settingsOpen &&
+      isActive &&
+      canMutateHistory &&
+      settingsAgent &&
+      task.tid !== null
+    )
+      requestTaskSettings?.(task.tid);
+  }, [
+    settingsOpen,
+    isActive,
+    canMutateHistory,
+    requestTaskSettings,
+    settingsAgent,
+    settings?.catalogRevision,
+    task.tid,
+    task.overrides,
+    task.agentName,
+    task.taskType,
+    task.entryPoint,
+    task.workspace,
+    task.projectPath,
+    task.status,
+    task.alive,
+  ]);
   useLayoutEffect(() => {
     if (!isActive) return;
     return () => {
@@ -473,8 +515,45 @@ function SessionViewInner({
         isActive={isActive}
         tid={task.tid ?? undefined}
         title={task.title}
-        createdByTid={createdByTid}
-        modified={Object.keys(task.overrides ?? {}).length > 0}
+        createdByTid={orphan ? undefined : createdByTid}
+        modified={
+          Object.keys(settings?.edit.desiredOverrides ?? task.overrides ?? {})
+            .length > 0
+        }
+        panel={
+          task.tid === null
+            ? undefined
+            : {
+                open: settingsOpen,
+                onOpenChange: setSettingsOpen,
+                settingsUnavailable: orphan
+                  ? "Task settings are unavailable because this agent is no longer configured."
+                  : undefined,
+                settings: canMutateHistory &&
+                  settingsAgent &&
+                  settings?.defaults &&
+                  onExistingOverridesChange && (
+                    <TaskSettingsForm
+                      mode="existing"
+                      alive={task.alive}
+                      defaults={settings.defaults}
+                      agent={settingsAgent}
+                      overrides={settings.edit.desiredOverrides}
+                      prompts={
+                        settings.edit.desiredOverrides
+                          .system_prompt_template ===
+                        settings.edit.observedOverrides.system_prompt_template
+                          ? settingsPrompts
+                          : undefined
+                      }
+                      errors={settings.edit.error ? [settings.edit.error] : []}
+                      onOverridesChange={(overrides) => {
+                        onExistingOverridesChange(tid, overrides);
+                      }}
+                    />
+                  ),
+              }
+        }
         agentName={
           task.agentName ||
           task.sessionInfo?.agent_name ||
@@ -505,7 +584,7 @@ function SessionViewInner({
         }}
         titleSavePending={titleSavePending}
         onSetTitle={
-          onSetTaskTitle && !exportMode && canMutateHistory
+          onSetTaskTitle && !exportMode && canMutateHistory && !orphan
             ? (title, onResult) => {
                 onSetTaskTitle(tid, title, onResult);
               }
@@ -839,6 +918,7 @@ export function DraftSessionView({
   }, [
     settingsOpen,
     settings?.remoteTid,
+    settingsDefaults,
     draftView.text,
     settings?.serverSettings.overrides,
     settings?.serverSettings.title,
@@ -878,7 +958,8 @@ export function DraftSessionView({
           hasDraftTitle(title) ||
           Object.keys(settings?.serverSettings.overrides ?? {}).length > 0
         }
-        draftPanel={{
+        panel={{
+          draft: true,
           open: settingsOpen,
           onOpenChange: setSettingsOpen,
           settings:

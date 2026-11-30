@@ -25,6 +25,7 @@ interface Props {
   tid?: number;
   createdByTid?: number;
   settings?: ComponentChildren;
+  settingsUnavailable?: string;
   panelRef: Ref<HTMLElement>;
   title: string;
   /** The unsaved title while the title is being edited, null otherwise. */
@@ -49,6 +50,7 @@ export function TaskPanel({
   tid,
   createdByTid,
   settings,
+  settingsUnavailable,
   panelRef,
   title,
   titleDraft,
@@ -161,6 +163,9 @@ export function TaskPanel({
                 {agentDisplayName &&
                   agentDisplayName.toLowerCase() !== agentName.toLowerCase() &&
                   ` (${agentDisplayName})`}
+                {settingsUnavailable && (
+                  <p class="task-settings-note">{settingsUnavailable}</p>
+                )}
               </dd>
             </div>
           )}

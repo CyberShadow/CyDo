@@ -170,6 +170,10 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         dismissAttention: vi.fn(),
         clearInputDraft: vi.fn(),
         setArchived: vi.fn(),
+        taskSettings: new Map(),
+        taskPrompts: {},
+        requestTaskSettings: () => {},
+        onExistingOverridesChange: () => {},
         pendingTitleSaves: new Set<number>(),
         setTaskTitle: vi.fn(),
         saveDraft: vi.fn(),
@@ -2585,6 +2589,7 @@ describe("completion-aware task loading", () => {
     beforeEach(() => {
       state.activeWorkspace = "workspace";
       state.activeProject = "project";
+      state.agents = [{ name: "claude", driver: "claude" }];
     });
 
     function mockScrolling(cleanup: (fn: () => void) => void) {
@@ -2601,6 +2606,7 @@ describe("completion-aware task loading", () => {
       const first = {
         ...makeTaskState(41, true, false, "First task", true),
         status: "active" as const,
+        agentName: "claude",
         everLoaded: true,
       };
       if (undo) {
@@ -2622,6 +2628,7 @@ describe("completion-aware task loading", () => {
       const second = {
         ...makeTaskState(42, true, false, "Second task", true),
         status: "active" as const,
+        agentName: "claude",
         everLoaded: true,
       };
       state.activeTaskId = "41";

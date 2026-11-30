@@ -17,10 +17,12 @@ interface Props {
   tid?: number;
   createdByTid?: number;
   modified?: boolean;
-  draftPanel?: {
+  panel?: {
     open: boolean;
     onOpenChange: (open: boolean) => void;
-    settings: ComponentChildren;
+    settings?: ComponentChildren;
+    settingsUnavailable?: string;
+    draft?: boolean;
   };
   title?: string;
   titleSavePending?: boolean;
@@ -72,7 +74,7 @@ export function SystemBanner({
   tid,
   createdByTid,
   modified,
-  draftPanel,
+  panel,
   title,
   titleSavePending = false,
   onSetTitle,
@@ -106,11 +108,7 @@ export function SystemBanner({
   exportMode,
 }: Props) {
   if (onToggleSidebar && globalAttention) ensureIconStyles();
-  const [taskPanelOpen, setTaskPanelOpen] = useState(false);
-  const panelOpen = draftPanel?.open ?? taskPanelOpen;
-  const setPanelOpen = draftPanel?.onOpenChange ?? setTaskPanelOpen;
-  const hasPanel = tid !== undefined || draftPanel !== undefined;
-  const panelVisible = isActive && panelOpen;
+  const panelVisible = isActive && panel?.open;
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const titleEditReceipt = useRef<{ edited: boolean } | null>(null);
   const changeTitleDraft = (draft: string | null) => {
@@ -125,7 +123,7 @@ export function SystemBanner({
     if (editingTitle) titleInputRef.current?.focus();
   }, [editingTitle]);
   const closePanel = () => {
-    setPanelOpen(false);
+    panel?.onOpenChange(false);
     changeTitleDraft(null);
   };
   useLayoutEffect(() => {
@@ -136,6 +134,7 @@ export function SystemBanner({
   useLayoutEffect(() => {
     if (!panelVisible) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      // Inner editors stop Escape propagation while they have an uncommitted edit.
       if (event.key !== "Escape") return;
       if (editingTitle) changeTitleDraft(null);
       else closePanel();
@@ -252,12 +251,12 @@ export function SystemBanner({
       {sessionInfo?.model && (
         <span class="banner-model">{sessionInfo.model}</span>
       )}
-      {tid !== undefined && !draftPanel && (
+      {tid !== undefined && !panel?.draft && (
         <span class="task-bar-desktop">
           <TaskId tid={tid} />
         </span>
       )}
-      {onSetTitle ? (
+      {onSetTitle && panel ? (
         <button
           type="button"
           ref={titleButtonRef}
@@ -265,7 +264,7 @@ export function SystemBanner({
           title={barTitle}
           aria-label={barTitle ? `Edit title: ${barTitle}` : "Edit title"}
           onClick={() => {
-            setPanelOpen(true);
+            panel.onOpenChange(true);
             setTitleDraft((draft) => draft ?? title ?? "");
             titleInputRef.current?.focus();
           }}
@@ -330,7 +329,7 @@ export function SystemBanner({
           )}
         </>
       )}
-      {hasPanel && (
+      {panel && (
         <button
           type="button"
           ref={panelToggleRef}
@@ -339,18 +338,19 @@ export function SystemBanner({
           aria-expanded={panelVisible}
           data-modified={modified ? "" : undefined}
           onClick={() => {
-            if (panelOpen) closePanel();
-            else setPanelOpen(true);
+            if (panel.open) closePanel();
+            else panel.onOpenChange(true);
           }}
         >
           ▾
         </button>
       )}
-      {panelVisible && hasPanel && (
+      {panelVisible && (
         <TaskPanel
           tid={tid}
           createdByTid={createdByTid}
-          settings={draftPanel?.settings}
+          settings={panel.settings}
+          settingsUnavailable={panel.settingsUnavailable}
           panelRef={panelRef}
           title={title ?? ""}
           titleDraft={titleDraft}

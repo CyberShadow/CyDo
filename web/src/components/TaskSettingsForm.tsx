@@ -2,6 +2,11 @@ import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
 import { useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
+  HTMLAttributes,
+  TargetedEvent,
+  TargetedKeyboardEvent,
+} from "preact";
+import type {
   AgentInfo,
   TaskOverrides,
   TaskPromptsMessage,
@@ -12,7 +17,7 @@ interface TaskSettingsFormProps {
   defaults: TaskSettingsDefaults;
   overrides: TaskOverrides;
   agent: AgentInfo;
-  title: string;
+  title?: string;
   createdByTid?: number;
   mode: "draft" | "existing";
   alive: boolean;
@@ -22,7 +27,7 @@ interface TaskSettingsFormProps {
   errors: readonly TaskSettingsError[];
   blockedSendAttempt?: number;
   overridesLocked?: boolean;
-  onTitleChange: (title: string) => void;
+  onTitleChange?: (title: string) => void;
   onOverridesChange: (overrides: TaskOverrides) => void;
 }
 
@@ -57,11 +62,100 @@ function fieldTitle(value: string, reason?: string) {
   return value && reason ? `${value}\n${reason}` : value || reason;
 }
 
+export function existingFieldStatus(
+  _field: keyof TaskOverrides,
+  { alive }: { alive: boolean },
+): "enabled" | { disabled: string } {
+  return alive ? { disabled: "End the task to change settings" } : "enabled";
+}
+
+type TextControl = HTMLInputElement | HTMLTextAreaElement;
+
+interface SettingsTextProps extends Pick<
+  HTMLAttributes<TextControl>,
+  "id" | "class" | "aria-label" | "aria-describedby" | "title" | "onFocus"
+> {
+  mode: TaskSettingsFormProps["mode"];
+  multiline?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+  list?: string;
+  value: string;
+  onCommit: (value: string) => void;
+}
+
+function SettingsText({ mode, disabled, ...props }: SettingsTextProps) {
+  const { multiline, value, onCommit, ...attributes } = props;
+  const Control = multiline ? "textarea" : "input";
+  if (mode === "draft") {
+    return (
+      <Control
+        {...attributes}
+        value={value}
+        disabled={disabled}
+        onInput={(event: TargetedEvent<TextControl>) => {
+          onCommit(event.currentTarget.value);
+        }}
+      />
+    );
+  }
+  if (disabled) return <Control {...attributes} value={value} disabled />;
+  return <TextEditor {...props} />;
+}
+
+// Enter and user blur commit the mounted editor's buffer. Escape cancels it.
+// Preact unmounts layout effects before removing the node (preact/src/diff/index.js
+// unmount), so a blur caused by removal never reaches the native listener.
+function TextEditor({
+  multiline,
+  value,
+  onCommit,
+  ...attributes
+}: Omit<SettingsTextProps, "mode" | "disabled">) {
+  const [draft, setDraft] = useState<string>();
+  const ref = useRef<TextControl>(null);
+  const Control = multiline ? "textarea" : "input";
+  const commit = () => {
+    if (draft === undefined) return;
+    setDraft(undefined);
+    if (draft !== value) onCommit(draft);
+  };
+  useLayoutEffect(() => {
+    if (draft === undefined) return;
+    const element = ref.current!;
+    element.addEventListener("blur", commit);
+    return () => {
+      element.removeEventListener("blur", commit);
+    };
+  });
+  return (
+    <Control
+      {...attributes}
+      ref={(element: TextControl | null) => {
+        ref.current = element;
+      }}
+      value={draft ?? value}
+      onInput={(event: TargetedEvent<TextControl>) => {
+        setDraft(event.currentTarget.value);
+      }}
+      onKeyDown={(event: TargetedKeyboardEvent<TextControl>) => {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          commit();
+        } else if (event.key === "Escape" && draft !== undefined) {
+          event.stopPropagation();
+          setDraft(undefined);
+        }
+      }}
+    />
+  );
+}
+
 export function TaskSettingsForm({
   defaults,
   overrides,
   agent,
-  title,
+  title = "",
   createdByTid,
   mode,
   alive,
@@ -79,7 +173,8 @@ export function TaskSettingsForm({
       field === "prompt_template" || field === "system_prompt_template",
   )?.field;
   const rejectedPrompt =
-    rejectedTemplate === undefined
+    rejectedTemplate === undefined ||
+    (mode === "existing" && rejectedTemplate === "prompt_template")
       ? undefined
       : rejectedTemplate === "prompt_template"
         ? "first"
@@ -91,6 +186,10 @@ export function TaskSettingsForm({
     rejectedPrompt !== undefined,
   );
   const firstError = errors[0]?.message ?? defaults.error;
+  const errorSelector =
+    mode === "existing" && errors.length > 0
+      ? ".task-settings-error"
+      : '[role="alert"]';
   const formRef = useRef<HTMLFieldSetElement>(null);
   useLayoutEffect(() => {
     if (firstError === undefined) return;
@@ -100,25 +199,30 @@ export function TaskSettingsForm({
     }
     const frame = requestAnimationFrame(() => {
       formRef
-        .current!.querySelector('[role="alert"]')
+        .current!.querySelector(errorSelector)
         ?.scrollIntoView({ block: "nearest" });
     });
     return () => {
       cancelAnimationFrame(frame);
     };
-  }, [firstError, rejectedPrompt, blockedSendAttempt]);
+  }, [firstError, rejectedPrompt, blockedSendAttempt, errorSelector]);
   const gate = gateOn(defaults);
   const [choosingCustomModel, setChoosingCustomModel] = useState(false);
   const id = useId();
   const effortList = `${id}-efforts`;
-  const locked = (mode === "existing" && alive) || overridesLocked;
-  const canEditTemplate = gate && !locked && !disabledReason;
+  const fieldLock = (field: keyof TaskOverrides) => {
+    if (overridesLocked)
+      return "Overrides are locked while the draft change is pending";
+    const status = existingFieldStatus(field, {
+      alive: mode === "existing" && alive,
+    });
+    return status === "enabled" ? undefined : status.disabled;
+  };
+  const lockedReason = fieldLock("system_prompt_template");
+  const formDisabled = disabledReason !== undefined;
+  const existingTextDisabled = mode === "existing" && formDisabled;
+  const canEditTemplate = gate && !lockedReason && !formDisabled;
   const editingTemplate = canEditTemplate && templateEditSelected;
-  const lockedReason = locked
-    ? mode === "existing" && alive
-      ? "End the task to change settings"
-      : "Overrides are locked while the draft change is pending"
-    : undefined;
   const lockReasonId =
     lockedReason && !disabledReason ? `${id}-settings-lock` : undefined;
   const fieldsetReasonId = disabledReason ? `${id}-disabled-reason` : undefined;
@@ -130,8 +234,10 @@ export function TaskSettingsForm({
   const blockedNativeSubagents =
     !defaults.native_subagents_permitted &&
     overrides.allow_native_subagents === true;
-  const storedIsolation = isolationFields.some((key) => overrides[key] != null);
-  const blockedIsolation = !gate && storedIsolation;
+  const visibleIsolationFields = isolationFields.filter(
+    (key) => gate || overrides[key] != null,
+  );
+  const blockedIsolation = !gate && visibleIsolationFields.length > 0;
   const defaultModelText = `Default (${defaults.model_class} → ${defaults.model})`;
   const baselineVerdictRank = verdicts.indexOf(
     defaults.unsandboxed_command_execution,
@@ -146,7 +252,8 @@ export function TaskSettingsForm({
     : "Agent default";
   const blockedVerdict =
     savedVerdict != null && !allowedVerdicts.includes(savedVerdict);
-  const blockedFirstTemplate = !gate && overrides.prompt_template != null;
+  const blockedFirstTemplate =
+    mode === "draft" && !gate && overrides.prompt_template != null;
   const blockedSystemTemplate =
     !gate && overrides.system_prompt_template != null;
   const gateReasonId =
@@ -161,16 +268,32 @@ export function TaskSettingsForm({
   const modelClass = overrides.model_class;
   const isCustom =
     modelClass != null && !models.some(({ name }) => name === modelClass);
-  const customModel = choosingCustomModel || isCustom;
   const template =
     prompt === "first" ? "prompt_template" : "system_prompt_template";
   const templateSource =
-    prompt === "first"
-      ? (prompts?.first_message_template ?? defaults.prompt_template)
-      : (prompts?.system_prompt_template ?? defaults.system_prompt_template);
+    mode === "existing"
+      ? defaults.system_prompt_template
+      : prompt === "first"
+        ? (prompts?.first_message_template ?? defaults.prompt_template)
+        : (prompts?.system_prompt_template ?? defaults.system_prompt_template);
+  const effectiveTemplate = overrides[template] ?? templateSource;
   const preview =
     prompt === "first" ? prompts?.first_message : prompts?.system_prompt;
   const promptPreview = () => {
+    if (mode === "existing" && preview === undefined) {
+      if (effectiveTemplate === null)
+        return (
+          <p class="task-settings-note">This task type has no system prompt.</p>
+        );
+      return (
+        <>
+          <p class="task-settings-note">
+            Template source. The rendered preview is loading.
+          </p>
+          <pre class="task-settings-prompt-body">{effectiveTemplate}</pre>
+        </>
+      );
+    }
     if (awaitingDraft || preview === undefined)
       return (
         <p class="task-settings-prompt-body">
@@ -185,7 +308,13 @@ export function TaskSettingsForm({
         return <pre class="task-settings-prompt-body">{preview.text}</pre>;
       case "none":
         return (
-          <p class="task-settings-prompt-body">
+          <p
+            class={
+              mode === "existing"
+                ? "task-settings-note"
+                : "task-settings-prompt-body"
+            }
+          >
             This task type has no system prompt.
           </p>
         );
@@ -221,6 +350,7 @@ export function TaskSettingsForm({
   ) => {
     onOverridesChange({ ...overrides, [key]: value });
   };
+  const customModel = choosingCustomModel || isCustom;
   const marker = (
     label: string,
     onReset: () => void,
@@ -253,7 +383,7 @@ export function TaskSettingsForm({
       () => {
         reset(key);
       },
-      lockedReason,
+      fieldLock(key),
       refused,
     );
   const fieldLabel = (key: keyof TaskOverrides, refused = false) => (
@@ -262,14 +392,28 @@ export function TaskSettingsForm({
       {overrideMarker(key, refused)}
     </div>
   );
-  const showErrors = (field?: keyof TaskOverrides | "title") =>
-    errors
-      .filter((item) => item.field === field)
-      .map(({ message }) => (
-        <p key={message} role="alert">
-          {message}
-        </p>
-      ));
+  const inlineErrorFields = new Set<string>();
+  const renderErrors = (items: readonly TaskSettingsError[]) =>
+    items.map(({ message }) => (
+      <p
+        key={message}
+        role="alert"
+        class={mode === "existing" ? "task-settings-error" : undefined}
+      >
+        {mode === "existing" && <strong>Change rejected. </strong>}
+        {message}
+        {mode === "existing" && (
+          <>
+            <br />
+            {" Previous value restored."}
+          </>
+        )}
+      </p>
+    ));
+  const renderInlineErrors = (field: keyof TaskOverrides | "title") => {
+    inlineErrorFields.add(field);
+    return renderErrors(errors.filter((item) => item.field === field));
+  };
   const checkbox = (
     key: "read_only" | "allow_native_subagents",
     reason?: string,
@@ -303,7 +447,7 @@ export function TaskSettingsForm({
             class="checkbox"
             type="checkbox"
             checked={overrides[key] ?? defaults[key]}
-            disabled={locked || reason !== undefined}
+            disabled={fieldLock(key) !== undefined || reason !== undefined}
             onChange={(event) => {
               change(key, event.currentTarget.checked);
             }}
@@ -315,70 +459,41 @@ export function TaskSettingsForm({
           )}
         </>
       )}
-      {showErrors(key)}
+      {renderInlineErrors(key)}
     </div>
   );
 
-  return (
-    <fieldset
-      ref={formRef}
-      class="task-settings-form"
-      disabled={disabledReason !== undefined}
-      aria-describedby={fieldsetReasonId}
-      aria-label="Task settings"
-    >
-      {disabledReason && (
-        <p
-          id={`${id}-disabled-reason`}
-          class="task-settings-note task-settings-form-reason"
-        >
-          {disabledReason}
-        </p>
-      )}
-      {gateReasonId && (
-        <p
-          id={gateReasonId}
-          class="task-settings-note task-settings-form-reason"
-        >
-          Privileged overrides are disabled. Reset the settings marked Refused
-          to launch.
-        </p>
-      )}
-      {lockReasonId && (
-        <p
-          id={lockReasonId}
-          class="task-settings-note task-settings-form-reason"
-        >
-          {lockedReason}
-        </p>
-      )}
-      {defaults.error && <p role="alert">{defaults.error}</p>}
-      {showErrors()}
-      <section class="task-panel-section">
-        <h3>General</h3>
-        <div class="task-panel-row task-settings-field">
-          <div class="task-settings-label">
-            <label for={`${id}-title`}>Title</label>
-            {hasDraftTitle(title) &&
-              marker("Title", () => {
-                onTitleChange("");
-              })}
+  const sections = (
+    <>
+      {mode === "draft" && (
+        <section class="task-panel-section">
+          <h3>General</h3>
+          <div class="task-panel-row task-settings-field">
+            <div class="task-settings-label">
+              <label for={`${id}-title`}>Title</label>
+              {hasDraftTitle(title) &&
+                marker("Title", () => {
+                  onTitleChange!("");
+                })}
+            </div>
+            <input
+              id={`${id}-title`}
+              aria-describedby={fieldsetReasonId}
+              class="text-input"
+              value={title}
+              placeholder={titlePlaceholder}
+              title={title || titlePlaceholder}
+              onInput={(event) => {
+                onTitleChange!(event.currentTarget.value);
+              }}
+            />
+            {renderInlineErrors("title")}
           </div>
-          <input
-            id={`${id}-title`}
-            aria-describedby={fieldsetReasonId}
-            class="text-input"
-            value={title}
-            placeholder={titlePlaceholder}
-            title={title || titlePlaceholder}
-            onInput={(event) => {
-              onTitleChange(event.currentTarget.value);
-            }}
-          />
-          {showErrors("title")}
-        </div>
-        {createdByTid !== undefined && <TaskOrigin creatorTid={createdByTid} />}
-      </section>
+          {createdByTid !== undefined && (
+            <TaskOrigin creatorTid={createdByTid} />
+          )}
+        </section>
+      )}
       <section class="task-panel-section">
         <h3>Model &amp; effort</h3>
         <div class="task-panel-row task-settings-field">
@@ -391,7 +506,7 @@ export function TaskSettingsForm({
             )}
             class="text-input"
             aria-describedby={describedBy()}
-            disabled={locked}
+            disabled={fieldLock("model_class") !== undefined}
             value={
               customModel
                 ? "custom"
@@ -416,26 +531,36 @@ export function TaskSettingsForm({
             <option value="custom">Custom</option>
           </select>
           {customModel && (
-            <input
+            <SettingsText
+              mode={mode}
               aria-label="Custom model"
               title={fieldTitle(modelClass ?? "", lockedReason)}
               class="text-input"
               aria-describedby={describedBy()}
-              disabled={locked}
+              disabled={
+                existingTextDisabled || fieldLock("model_class") !== undefined
+              }
               value={modelClass ?? ""}
-              onInput={(event) => {
-                const value = event.currentTarget.value;
+              onFocus={
+                mode === "existing"
+                  ? () => {
+                      setChoosingCustomModel(true);
+                    }
+                  : undefined
+              }
+              onCommit={(value) => {
                 if (value === "") reset("model_class", true);
                 else change("model_class", value);
               }}
             />
           )}
-          {showErrors("model_class")}
+          {renderInlineErrors("model_class")}
         </div>
         {(agent.supports_effort || overrides.effort !== undefined) && (
           <div class="task-panel-row task-settings-field">
             {fieldLabel("effort")}
-            <input
+            <SettingsText
+              mode={mode}
               id={`${id}-effort`}
               title={fieldTitle(
                 overrides.effort || effortPlaceholder,
@@ -449,10 +574,13 @@ export function TaskSettingsForm({
               aria-describedby={
                 agent.supports_effort ? describedBy() : undefined
               }
-              disabled={locked || !agent.supports_effort}
+              disabled={
+                existingTextDisabled ||
+                fieldLock("effort") !== undefined ||
+                !agent.supports_effort
+              }
               value={overrides.effort ?? ""}
-              onInput={(event) => {
-                const value = event.currentTarget.value;
+              onCommit={(value) => {
                 if (value === "") reset("effort");
                 else change("effort", value);
               }}
@@ -462,7 +590,7 @@ export function TaskSettingsForm({
                 <option key={effort} value={effort} />
               ))}
             </datalist>
-            {showErrors("effort")}
+            {renderInlineErrors("effort")}
           </div>
         )}
       </section>
@@ -503,7 +631,9 @@ export function TaskSettingsForm({
               )}
               class="text-input"
               aria-describedby={describedBy()}
-              disabled={locked}
+              disabled={
+                fieldLock("unsandboxed_command_execution") !== undefined
+              }
               value={savedVerdict ?? "default"}
               onChange={(event) => {
                 const value = event.currentTarget.value;
@@ -519,10 +649,10 @@ export function TaskSettingsForm({
               ))}
             </select>
           )}
-          {showErrors("unsandboxed_command_execution")}
+          {renderInlineErrors("unsandboxed_command_execution")}
         </div>
       </section>
-      {(gate || storedIsolation) && (
+      {visibleIsolationFields.length > 0 && (
         <section class="task-panel-section">
           <h3>Sandbox isolation</h3>
           <div
@@ -538,29 +668,27 @@ export function TaskSettingsForm({
             <span id={`${id}-isolation-label`}>Isolate</span>
             <div class="task-settings-isolation-controls">
               <div class="task-settings-choices">
-                {isolationFields
-                  .filter((key) => gate || overrides[key] != null)
-                  .map((key) => (
-                    <span class="task-settings-choice" key={key}>
-                      <label>
-                        <input
-                          id={`${id}-${key}`}
-                          class="checkbox"
-                          type="checkbox"
-                          checked={overrides[key] ?? defaults[key]}
-                          aria-describedby={
-                            blockedIsolation ? gateReasonId : describedBy()
-                          }
-                          disabled={locked || !gate}
-                          onChange={(event) => {
-                            change(key, event.currentTarget.checked);
-                          }}
-                        />
-                        <span>{fieldLabels[key]}</span>
-                      </label>
-                      {overrideMarker(key, blockedIsolation)}
-                    </span>
-                  ))}
+                {visibleIsolationFields.map((key) => (
+                  <span class="task-settings-choice" key={key}>
+                    <label>
+                      <input
+                        id={`${id}-${key}`}
+                        class="checkbox"
+                        type="checkbox"
+                        checked={overrides[key] ?? defaults[key]}
+                        aria-describedby={
+                          blockedIsolation ? gateReasonId : describedBy()
+                        }
+                        disabled={fieldLock(key) !== undefined || !gate}
+                        onChange={(event) => {
+                          change(key, event.currentTarget.checked);
+                        }}
+                      />
+                      <span>{fieldLabels[key]}</span>
+                    </label>
+                    {overrideMarker(key, blockedIsolation)}
+                  </span>
+                ))}
               </div>
               <p id={`${id}-isolation-status`} class="task-settings-note">
                 {blockedIsolation
@@ -575,7 +703,7 @@ export function TaskSettingsForm({
                       ? "Environment only (no sandbox)."
                       : "No sandbox."}
               </p>
-              {isolationFields.flatMap(showErrors)}
+              {visibleIsolationFields.flatMap(renderInlineErrors)}
             </div>
           </div>
         </section>
@@ -661,20 +789,71 @@ export function TaskSettingsForm({
             </div>
           </div>
         )}
+        {mode === "existing" && renderInlineErrors(template)}
         {editingTemplate ? (
-          <textarea
+          <SettingsText
+            mode={mode}
+            multiline
             class="text-input task-settings-prompt-body"
             aria-label="Prompt template"
-            value={overrides[template] ?? templateSource ?? ""}
-            onInput={(event) => {
-              change(template, event.currentTarget.value);
+            value={effectiveTemplate ?? ""}
+            onCommit={(value) => {
+              change(template, value);
             }}
           />
         ) : (
           promptPreview()
         )}
-        {showErrors(template)}
+        {mode === "draft" && renderInlineErrors(template)}
       </section>
+    </>
+  );
+
+  return (
+    // Replace the existing fieldset so the browser cannot disable focused
+    // descendants before TextEditor removes its native blur listener.
+    <fieldset
+      key={existingTextDisabled ? "disabled" : "enabled"}
+      ref={formRef}
+      class="task-settings-form"
+      disabled={formDisabled}
+      aria-describedby={fieldsetReasonId}
+      aria-label="Task settings"
+    >
+      {disabledReason && (
+        <p
+          id={`${id}-disabled-reason`}
+          class="task-settings-note task-settings-form-reason"
+        >
+          {disabledReason}
+        </p>
+      )}
+      {gateReasonId && (
+        <p
+          id={gateReasonId}
+          class="task-settings-note task-settings-form-reason"
+        >
+          Privileged overrides are disabled. Reset the settings marked Refused
+          to launch.
+        </p>
+      )}
+      {lockReasonId && (
+        <p
+          id={lockReasonId}
+          class="task-settings-note task-settings-form-reason"
+        >
+          {lockedReason}
+        </p>
+      )}
+      {defaults.error && <p role="alert">{defaults.error}</p>}
+      {renderErrors(
+        errors.filter(
+          ({ field }) =>
+            field === undefined ||
+            (mode === "existing" && !inlineErrorFields.has(field)),
+        ),
+      )}
+      {sections}
     </fieldset>
   );
 }

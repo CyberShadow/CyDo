@@ -3819,6 +3819,7 @@ div.task-panel-title .task-panel-title-control {
 }
 
 .task-panel-section + .task-panel-section,
+.task-panel-section + .task-settings-form,
 .task-settings-form + .task-panel-section {
   border-top: 1px solid var(--border);
 }
@@ -5588,6 +5589,22 @@ a.task-link:hover .task-link-title {
 .task-settings-form > [role="alert"],
 .task-settings-form-reason {
   margin: 12px 16px;
+}
+
+.task-settings-error {
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--error);
+}
+
+.task-settings-form .text-input:disabled {
+  background: var(--bg-secondary);
+  color: var(--text-dim);
+  opacity: 1;
+}
+
+.task-settings-form .text-input:disabled::placeholder {
+  color: currentcolor;
+  opacity: 1;
 }
 
 .task-settings-field > :not(:first-child) {

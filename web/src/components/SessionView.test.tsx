@@ -21,6 +21,7 @@ import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
 import { resetTaskForHistoryReplay } from "../historyReplayReset";
 import { makeTaskState, type TaskState } from "../types";
+import { existingTaskSettings } from "../existingTaskSettings";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 
 vi.hoisted(() => {
@@ -55,6 +56,7 @@ function session(
     typeof SessionView
   >["onBackgroundToolCall"],
   createdByTid?: number,
+  props: Partial<ComponentProps<typeof SessionView>> = {},
 ) {
   return withTaskLinks(
     <OverlayProvider>
@@ -88,6 +90,7 @@ function session(
         theme="dark"
         onToggleTheme={() => {}}
         onToggleSidebar={() => {}}
+        {...props}
       />
     </OverlayProvider>,
   );
@@ -921,6 +924,317 @@ describe("existing task details", () => {
       } else {
         expect(panel.textContent).not.toContain("Created by");
       }
+    },
+  );
+
+  const settingsAgent = {
+    name: "claude",
+    driver: "claude",
+    supports_effort: true,
+  } as const;
+  const settings = {
+    defaults: {
+      model_class: "large",
+      model: "inherited-model",
+      effort: "medium",
+      supports_effort: true,
+      read_only: false,
+      allow_native_subagents: false,
+      native_subagents_permitted: false,
+      unsandboxed_command_execution: "ask",
+      isolate_filesystem: true,
+      isolate_processes: true,
+      isolate_environment: true,
+      allow_privileged_overrides: false,
+      prompt_template: "",
+      system_prompt_template: null,
+    },
+    edit: existingTaskSettings({ effort: "high" }),
+  };
+
+  function clickDetails(root: HTMLElement) {
+    return act(() => {
+      root
+        .querySelector<HTMLButtonElement>('button[aria-label="Task details"]')!
+        .click();
+    });
+  }
+
+  it("keeps the import preview details and opens the editor only after import", async () => {
+    const root = roots.create();
+    const requestTaskSettings = vi.fn();
+    const render = (
+      status: TaskState["status"],
+      defaults = settings.defaults,
+    ) => {
+      roots.render(
+        session({ status }, false, undefined, undefined, undefined, {
+          settingsAgent,
+          settings: { ...settings, defaults },
+          requestTaskSettings,
+          onExistingOverridesChange: vi.fn(),
+        }),
+        root,
+      );
+    };
+    const form = () =>
+      root.querySelector('fieldset[aria-label="Task settings"]');
+    render("importable");
+    await clickDetails(root);
+    expect(root.querySelector(".task-panel")?.textContent).toContain("Info");
+    expect(requestTaskSettings).not.toHaveBeenCalled();
+    expect(form()).toBeNull();
+
+    render("completed");
+    expect(requestTaskSettings).toHaveBeenCalledExactlyOnceWith(7);
+    expect(form()).not.toBeNull();
+
+    roots.render(
+      session(
+        { status: "completed", taskType: "other" },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          settingsAgent,
+          settings: { edit: settings.edit },
+          requestTaskSettings,
+          onExistingOverridesChange: vi.fn(),
+        },
+      ),
+      root,
+    );
+    expect(form()).toBeNull();
+  });
+
+  it("requests settings on open and on task updates while open", async () => {
+    const root = roots.create();
+    const requestTaskSettings = vi.fn();
+    const render = (state: Partial<TaskState>) => {
+      roots.render(
+        session(state, false, undefined, undefined, undefined, {
+          settingsAgent,
+          requestTaskSettings,
+        }),
+        root,
+      );
+    };
+
+    render({});
+    expect(requestTaskSettings).not.toHaveBeenCalled();
+    await clickDetails(root);
+    expect(requestTaskSettings).toHaveBeenCalledExactlyOnceWith(7);
+
+    render({ overrides: { effort: "high" } });
+    expect(requestTaskSettings.mock.calls).toEqual([[7], [7]]);
+
+    await clickDetails(root);
+    render({ overrides: { effort: "low" } });
+    expect(requestTaskSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["defaults", "agent"] as const)(
+    "waits for %s before rendering existing settings with inherited values and overrides",
+    async (missing) => {
+      const root = roots.create();
+      const render = (ready: boolean) => {
+        roots.render(
+          session({}, false, undefined, undefined, undefined, {
+            settingsAgent:
+              ready || missing !== "agent" ? settingsAgent : undefined,
+            settings: ready || missing !== "defaults" ? settings : undefined,
+            onExistingOverridesChange: vi.fn(),
+          }),
+          root,
+        );
+      };
+      const form = () =>
+        root.querySelector('fieldset[aria-label="Task settings"]');
+
+      render(false);
+      await clickDetails(root);
+      expect(form()).toBeNull();
+      render(true);
+      expect(
+        form()?.querySelector("select")?.selectedOptions[0]?.text,
+      ).toContain("inherited-model");
+      expect(
+        form()?.querySelector<HTMLInputElement>(
+          'input[placeholder="Default: medium"]',
+        )?.value,
+      ).toBe("high");
+    },
+  );
+
+  it("allows editing the title while the task is alive and its settings are locked", async () => {
+    const root = roots.create();
+    const onSetTaskTitle = vi.fn();
+    roots.render(
+      session(
+        { alive: true, title: "Running task" },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          settingsAgent,
+          settings,
+          onExistingOverridesChange: vi.fn(),
+          onSetTaskTitle,
+        },
+      ),
+      root,
+    );
+
+    await act(() => {
+      root.querySelector<HTMLButtonElement>("button.task-bar-title")!.click();
+    });
+    const form = root.querySelector('fieldset[aria-label="Task settings"]')!;
+    expect(form.querySelector("select")?.disabled).toBe(true);
+    const title = root.querySelector<HTMLInputElement>(
+      ".task-panel-title input",
+    )!;
+    expect(title.value).toBe("Running task");
+    expect(title.disabled).toBe(false);
+    await act(() => {
+      title.value = "Renamed task";
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(() => {
+      root
+        .querySelector<HTMLButtonElement>(
+          '.task-panel-title button[type="submit"]',
+        )!
+        .click();
+    });
+    expect(onSetTaskTitle).toHaveBeenCalledExactlyOnceWith(
+      7,
+      "Renamed task",
+      expect.any(Function),
+    );
+  });
+
+  it("uses the inherited prompt source and hides the stale preview during reset", async () => {
+    const root = roots.create();
+    const onExistingOverridesChange = vi.fn(
+      (_tid: number, desiredOverrides: typeof edit.desiredOverrides) => {
+        render(desiredOverrides);
+      },
+    );
+    const savedOverride = { system_prompt_template: "Saved template source" };
+    const edit = existingTaskSettings(savedOverride);
+    const render = (desiredOverrides: typeof edit.desiredOverrides) => {
+      roots.render(
+        session({}, false, undefined, undefined, undefined, {
+          settingsAgent,
+          settings: {
+            defaults: {
+              ...settings.defaults,
+              allow_privileged_overrides: true,
+              system_prompt_template: "Inherited template source",
+            },
+            edit: { ...edit, desiredOverrides },
+          },
+          settingsPrompts: {
+            type: "task_prompts",
+            tid: 7,
+            first_message: { outcome: "none" },
+            first_message_template: "",
+            system_prompt: {
+              outcome: "rendered",
+              text: "Saved rendered preview",
+            },
+            system_prompt_template: savedOverride.system_prompt_template,
+          },
+          onExistingOverridesChange,
+        }),
+        root,
+      );
+    };
+    const click = (name: string) =>
+      act(() => {
+        [...root.querySelectorAll("button")]
+          .find(
+            (button) =>
+              button.textContent === name ||
+              button.getAttribute("aria-label") === name,
+          )!
+          .click();
+      });
+    const template = () =>
+      root.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Prompt template"]',
+      );
+    render(savedOverride);
+    await clickDetails(root);
+    expect(root.textContent).toContain("Saved rendered preview");
+    await click("Edit template");
+    expect(template()?.value).toBe("Saved template source");
+    await click("Preview");
+    await click("Reset template");
+    expect(onExistingOverridesChange).toHaveBeenCalledExactlyOnceWith(7, {});
+    expect(root.querySelector(".task-settings-prompt pre")?.textContent).toBe(
+      "Inherited template source",
+    );
+    expect(root.textContent).not.toContain("Saved rendered preview");
+    expect(root.textContent).not.toContain("Waiting for prompt preview");
+    await click("Edit template");
+    expect(template()?.value).toBe("Inherited template source");
+  });
+
+  it.each(["escape", "task switch"] as const)(
+    "discards a dirty effort field on %s without committing",
+    async (action) => {
+      const root = roots.create();
+      const onExistingOverridesChange = vi.fn();
+      const render = (isActive: boolean) => {
+        roots.render(
+          session({}, false, undefined, undefined, undefined, {
+            isActive,
+            settingsAgent,
+            settings,
+            onExistingOverridesChange,
+          }),
+          root,
+        );
+      };
+      const panel = () => root.querySelector(".task-panel");
+      const effort = () =>
+        root.querySelector<HTMLInputElement>(
+          'input[placeholder="Default: medium"]',
+        )!;
+      render(true);
+      await clickDetails(root);
+      const control = effort();
+      await act(() => {
+        control.focus();
+        control.value = "low";
+        control.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      if (action === "escape") {
+        const escape = () =>
+          act(() => {
+            control.dispatchEvent(
+              new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+            );
+          });
+        await escape();
+        expect(panel()).not.toBeNull();
+        expect(control.value).toBe("high");
+        expect(onExistingOverridesChange).not.toHaveBeenCalled();
+        await escape();
+      } else {
+        render(false);
+        await act(() => {
+          control.dispatchEvent(new FocusEvent("blur"));
+        });
+      }
+      expect(panel()).toBeNull();
+      expect(onExistingOverridesChange).not.toHaveBeenCalled();
+      render(true);
+      await clickDetails(root);
+      expect(effort().value).toBe("high");
     },
   );
 
