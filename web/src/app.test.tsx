@@ -427,9 +427,12 @@ function expectPlaceholderFrame(
     {
       connecting: "Connecting…",
       connected: "",
-      loading: "Loading…",
+      loading: "",
       disconnected: "Disconnected",
     }[connection],
+  );
+  expect(bars[0]?.querySelector(".task-bar-loading")?.textContent).toBe(
+    connection === "loading" ? "Loading…" : undefined,
   );
   expect(bars[0]?.lastElementChild?.matches(".theme-toggle")).toBe(true);
   expect(root.querySelectorAll(".session-empty")).toHaveLength(

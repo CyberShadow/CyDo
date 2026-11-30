@@ -2,6 +2,7 @@
 
 import { OverlayProvider } from "../overlay";
 import { h } from "preact";
+import { act } from "preact/test-utils";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { makeTaskState, type TaskState } from "../types";
@@ -163,6 +164,9 @@ describe("WelcomePage", () => {
     );
   };
 
+  const loadingStatus = () =>
+    container.querySelector('.welcome-tasks-loading[role="status"]');
+
   beforeEach(() => {
     container = roots.create();
     workspace = {
@@ -171,12 +175,54 @@ describe("WelcomePage", () => {
     };
   });
 
-  it("labels an empty project as loading while task discovery is partial", () => {
+  it("shows a page loading status when the project has no known tasks", () => {
     mount(new Map(), false);
 
-    expect(container.querySelector(".project-card-empty")?.textContent).toBe(
-      "Loading tasks…",
-    );
+    expect(loadingStatus()?.textContent).toBe("Loading tasks…");
+    expect(container.querySelector(".project-card-empty")).toBeNull();
+  });
+
+  it("keeps the loading status when the filter matches no projects", async () => {
+    const previousState: unknown = window.history.state;
+    try {
+      mount(new Map(), false);
+      expect(container.querySelector(".project-card")).not.toBeNull();
+
+      const input = container.querySelector<HTMLInputElement>(
+        ".welcome-filter-input",
+      )!;
+      await act(() => {
+        input.value = "no matching project";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      expect(container.querySelector(".project-card")).toBeNull();
+      expect(loadingStatus()?.textContent).toBe("Loading tasks…");
+
+      mount(new Map(), true);
+      expect(loadingStatus()).toBeNull();
+    } finally {
+      window.history.replaceState(previousState, "");
+    }
+  });
+
+  it("keeps the loading status when all workspaces are collapsed", async () => {
+    mount(new Map(), false);
+    expect(container.querySelector(".project-card")).not.toBeNull();
+
+    await act(() => {
+      container.querySelector<HTMLElement>(".workspace-group-title")!.click();
+    });
+
+    expect(container.querySelector(".project-card")).toBeNull();
+    expect(loadingStatus()?.textContent).toBe("Loading tasks…");
+  });
+
+  it("shows the loading status when there are no projects", () => {
+    workspace.projects = [];
+    mount(new Map(), false);
+
+    expect(loadingStatus()?.textContent).toBe("Loading tasks…");
   });
 
   it("labels an empty project as empty after task discovery is complete", () => {
@@ -187,7 +233,7 @@ describe("WelcomePage", () => {
     );
   });
 
-  it("shows known tasks immediately while discovery is still partial", () => {
+  it("shows loading alongside known tasks until discovery is complete", () => {
     const knownTask = makeTaskState(
       7,
       false,
@@ -197,14 +243,20 @@ describe("WelcomePage", () => {
       "Workspace",
       "/project",
     );
-    mount(new Map([[knownTask.uuid, knownTask]]), false);
+    const tasks = new Map([[knownTask.uuid, knownTask]]);
+    mount(tasks, false);
     const taskLink = container.querySelector<HTMLAnchorElement>(
       ".project-card-sessions .sidebar-item",
     );
 
     expect(taskLink?.textContent).toContain("Known partial task");
     expect(taskLink?.getAttribute("href")).toBe("/workspace/project/task/7");
+    expect(loadingStatus()?.textContent).toBe("Loading tasks…");
     expect(container.querySelector(".project-card-empty")).toBeNull();
+
+    mount(tasks, true);
+    expect(loadingStatus()).toBeNull();
+    expect(container.textContent).toContain("Known partial task");
   });
 
   it("orders active sessions by question, attention, and recency", () => {

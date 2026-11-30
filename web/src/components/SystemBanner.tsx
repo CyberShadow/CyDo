@@ -176,7 +176,10 @@ export function SystemBanner({
   const barTitle =
     connection === "connecting"
       ? connectionLabel
-      : title || (tid === undefined ? connectionLabel : undefined);
+      : title ||
+        (tid === undefined && connection === "disconnected"
+          ? connectionLabel
+          : undefined);
   const secondaryAction =
     !exportMode &&
     (alive
@@ -272,6 +275,16 @@ export function SystemBanner({
       ) : (
         <span class="task-bar-title" title={barTitle}>
           {barTitle}
+        </span>
+      )}
+      {connection === "loading" && (
+        <span
+          class="task-bar-loading"
+          role="status"
+          aria-label="Loading task list"
+          title="Loading task list"
+        >
+          <span>{connectionLabel}</span>
         </span>
       )}
       {trackedFileCount > 0 && (

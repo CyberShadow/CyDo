@@ -453,6 +453,11 @@ export function WelcomePage({
           label="Refresh project list"
         />
       </div>
+      {!tasksLoaded && (
+        <div class="welcome-tasks-loading" role="status">
+          Loading tasks…
+        </div>
+      )}
       <ActiveSessions
         tasks={tasks}
         filter={filter}
@@ -527,34 +532,31 @@ export function WelcomePage({
                         )}
                       </div>
                       <div class="project-card-sessions">
-                        {projTasks.length === 0 ? (
-                          <div class="project-card-empty">
-                            {tasksLoaded ? "No tasks yet" : "Loading tasks…"}
-                          </div>
-                        ) : (
-                          projTasks.map((t) => (
-                            <a
-                              key={t.uuid}
-                              href={`${getProjectHref(ws.name, proj.name)}/task/${t.tid}`}
-                              class={`sidebar-item${
-                                t.tid !== null && attention.has(t.tid)
-                                  ? " attention"
-                                  : ""
-                              }`}
+                        {projTasks.map((t) => (
+                          <a
+                            key={t.uuid}
+                            href={`${getProjectHref(ws.name, proj.name)}/task/${t.tid}`}
+                            class={`sidebar-item${
+                              t.tid !== null && attention.has(t.tid)
+                                ? " attention"
+                                : ""
+                            }`}
+                          >
+                            {t.tid !== null && attention.has(t.tid) ? (
+                              <span class="task-type-icon task-type-icon-check alive" />
+                            ) : (
+                              renderTaskDot(t)
+                            )}
+                            <span
+                              class="sidebar-label"
+                              title={t.title || `Task ${t.tid}`}
                             >
-                              {t.tid !== null && attention.has(t.tid) ? (
-                                <span class="task-type-icon task-type-icon-check alive" />
-                              ) : (
-                                renderTaskDot(t)
-                              )}
-                              <span
-                                class="sidebar-label"
-                                title={t.title || `Task ${t.tid}`}
-                              >
-                                {t.title || `Task ${t.tid}`}
-                              </span>
-                            </a>
-                          ))
+                              {t.title || `Task ${t.tid}`}
+                            </span>
+                          </a>
+                        ))}
+                        {tasksLoaded && projTasks.length === 0 && (
+                          <div class="project-card-empty">No tasks yet</div>
                         )}
                       </div>
                     </div>

@@ -92,11 +92,70 @@ describe("task bar", () => {
       expect(agent.getAttribute("title")).toBe(tooltip);
       expect(agent.textContent).toBe("claude");
       expect(taskBar.textContent).not.toMatch(
-        /CyDo|disconnected|connected|loading|processing|ending/i,
+        /CyDo|disconnected|connected|processing|ending/i,
       );
       expect(taskBar.lastElementChild?.matches(".theme-toggle")).toBe(true);
     },
   );
+
+  it.each([
+    ["placeholder", {}, ""],
+    ["draft", { title: "New task" }, "New task"],
+    [
+      "titled task",
+      { tid: 42, title: "Review task", onSetTitle: vi.fn() },
+      "Review task",
+    ],
+  ] as const)(
+    "shows loading until tasks load in the %s bar",
+    (_view, props, title) => {
+      const root = roots.create();
+      roots.render(bar({ ...props, tasksLoading: true }), root);
+
+      const taskBar = root.querySelector(".task-bar")!;
+      expect(taskBar.querySelector(".task-bar-title")?.textContent).toBe(title);
+      const loading = taskBar.querySelector(".task-bar-loading[role=status]");
+      expect(loading?.textContent).toBe("Loading…");
+      expect(loading?.getAttribute("aria-label")).toBe("Loading task list");
+      expect(loading?.getAttribute("title")).toBe("Loading task list");
+
+      roots.render(bar({ ...props, tasksLoading: false }), root);
+      expect(taskBar.querySelector(".task-bar-title")?.textContent).toBe(title);
+      expect(taskBar.textContent).not.toContain("Loading…");
+    },
+  );
+
+  it("shares the task-bar pulse and reduced-motion override with the loading badge", () => {
+    const stylesheet = document.createElement("style");
+    stylesheet.textContent = styles;
+    document.head.append(stylesheet);
+    try {
+      const rules = Array.from(stylesheet.sheet!.cssRules);
+      const sharedRule = (rule: CSSRule): rule is CSSStyleRule =>
+        rule instanceof CSSStyleRule &&
+        rule.selectorText.split(/,\s*/).includes(".task-bar-loading") &&
+        rule.selectorText.includes(".task-bar-agent");
+
+      expect(
+        rules.some(
+          (rule) =>
+            sharedRule(rule) && /^task-bar-pulse\b/.test(rule.style.animation),
+        ),
+      ).toBe(true);
+      const reducedMotion = rules.find(
+        (rule): rule is CSSMediaRule =>
+          rule instanceof CSSMediaRule &&
+          rule.conditionText === "(prefers-reduced-motion: reduce)",
+      );
+      expect(
+        Array.from(reducedMotion!.cssRules).some(
+          (rule) => sharedRule(rule) && rule.style.animation === "none",
+        ),
+      ).toBe(true);
+    } finally {
+      stylesheet.remove();
+    }
+  });
 
   it.each([
     ["codex", "Codex", "codex"],
@@ -137,7 +196,7 @@ describe("task bar", () => {
         exportMode: true,
         alive: true,
         canStop: true,
-        connectionStatus: "disconnected",
+        tasksLoading: true,
       }),
       root,
     );
@@ -147,6 +206,7 @@ describe("task bar", () => {
     expect(taskBar.querySelector(".task-bar-exported")?.textContent).toBe(
       "Exported",
     );
+    expect(taskBar.textContent).not.toContain("Loading…");
     expect(
       taskBar.querySelector(
         ".btn-banner-end, .btn-banner-stop, .btn-banner-resume, .btn-banner-archive",
