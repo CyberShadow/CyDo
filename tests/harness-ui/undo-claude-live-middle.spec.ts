@@ -406,3 +406,103 @@ test(
     }
   },
 );
+
+// Codex excluded: the generic JSONL undo coverage excludes native Codex
+// rollback, tested separately (40647c8e).
+test(
+  "non-Codex live idle undo removes selected user or assistant history",
+  { tag: "@no-codex" },
+  async ({ page, agentType }) => {
+    const turns = [
+      "live-one",
+      "live-two",
+      "live-three",
+      "live-four",
+      "live-five",
+    ];
+    const timeout = responseTimeout(agentType);
+    await enterSession(page);
+    for (const turn of turns) {
+      await sendMessage(page, `Please reply with "${turn}"`);
+      await expect(assistantText(page, turn)).toBeVisible({ timeout });
+    }
+
+    const input = page.locator(".input-textarea:visible").first();
+    await expect(input).toBeEnabled();
+    await openUndoMenuForTurn(page, "live-three");
+    await chooseUndo(page, "Undo conversation");
+    await expect(input).toBeEnabled();
+    await expect(async () => {
+      const { userTexts, assistantTexts } = await readVisibleTurnTexts(page);
+      const survivingUserTurns = turns.filter((turn) =>
+        userTexts.some(
+          (text) => text.includes(userPrompt(turn)) || text.includes(turn),
+        ),
+      );
+      const survivingAssistantTurns = turns.filter((turn) =>
+        assistantTexts.includes(turn),
+      );
+      expect(survivingUserTurns).toHaveLength(2);
+      expect(survivingAssistantTurns).toHaveLength(2);
+      await assertTurnPresence(page, ["live-one", "live-two"], true);
+      await assertTurnPresence(
+        page,
+        ["live-three", "live-four", "live-five"],
+        false,
+      );
+    }).toPass();
+
+    await expect(input).toHaveValue(
+      'Please reply with "live-three"\n\nPlease reply with "live-four"\n\nPlease reply with "live-five"',
+    );
+
+    await sendMessage(page, 'Please reply with "live-six"');
+    await expect(assistantText(page, "live-six")).toBeVisible({ timeout });
+
+    await enterSession(page);
+    await sendMessage(page, 'Please reply with "assistant-undo-prefix"');
+    await expect(assistantText(page, "assistant-undo-prefix")).toBeVisible({
+      timeout,
+    });
+    await sendMessage(page, 'Please reply with "assistant-undo-selected"');
+    await expect(assistantText(page, "assistant-undo-selected")).toBeVisible({
+      timeout,
+    });
+    await sendMessage(page, 'Please reply with "assistant-undo-later"');
+    await expect(assistantText(page, "assistant-undo-later")).toBeVisible({
+      timeout,
+    });
+    const selectedAssistant = page
+      .locator(".message-wrapper", {
+        has: page.locator(".assistant-message", {
+          hasText: "assistant-undo-selected",
+        }),
+      })
+      .last();
+    const menu = await openUndoMenu(selectedAssistant);
+    await expect(menu).toContainText(
+      "Remove this response and later history?",
+    );
+    await expect(menu).toContainText(
+      "The preceding prompt will remain.",
+    );
+    await chooseUndo(page, "Undo conversation");
+    await expect(async () => {
+      await assertTurnPresence(page, ["assistant-undo-prefix"], true);
+      await expect(
+        page.locator(
+          ".message.user-message:visible:not(.pending):not(.meta-message)",
+          { hasText: "assistant-undo-selected" },
+        ),
+      ).toBeVisible();
+      await expect(assistantText(page, "assistant-undo-selected")).toHaveCount(
+        0,
+      );
+      await assertTurnPresence(page, ["assistant-undo-later"], false);
+    }).toPass();
+    await sendMessage(page, 'Please reply with "assistant-undo-follow-up"');
+    await expect(assistantText(page, "assistant-undo-follow-up")).toBeVisible({
+      timeout,
+    });
+  },
+);

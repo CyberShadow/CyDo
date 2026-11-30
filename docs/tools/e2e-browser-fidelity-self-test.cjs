@@ -26,17 +26,18 @@ function git(...args) {
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
-function runChecker(baseline = "HEAD") {
+function runChecker(baseline = "HEAD", revision) {
   const env = { ...process.env, NIX_REMOTE: `local?root=${repo}/nix-store` };
-  delete env.CYDO_FIDELITY_REV;
+  if (revision) env.CYDO_FIDELITY_REV = revision;
+  else delete env.CYDO_FIDELITY_REV;
   return run(
     process.execPath,
     [checker, ".", baseline, "amendments.json", "session-lifecycle"],
     env,
   );
 }
-function check(label, pattern, baseline) {
-  const r = runChecker(baseline);
+function check(label, pattern, baseline, revision) {
+  const r = runChecker(baseline, revision);
   assert.equal(r.status, pattern ? 1 : 0, r.stdout + r.stderr);
   if (pattern) assert.match(r.stdout + r.stderr, pattern);
   console.log(`PASS ${label}`);
@@ -101,6 +102,10 @@ const tagged = first
   .replace(title, taggedTitle)
   .replace("unknown question id", "tagged question id")
   .replace('", async', '", { tag: "@claude-only" }, async');
+const codexTitle = "Codex subset control";
+const codexTagged = second
+  .replace("session stop shows resume button", codexTitle)
+  .replace('", async', '", { tag: "@codex-only" }, async');
 function writeInventory(titles, includeTagged = false, moved = false) {
   write(
     "e2e-browser-inventory.json",
@@ -158,7 +163,7 @@ try {
   git("init", "-q");
   write(
     "tests/e2e/session-lifecycle.spec.ts",
-    imports + first + second + tagged,
+    imports + first + second + tagged + codexTagged,
   );
   write("tests/e2e/fixtures.ts", helpers);
   write(relay, relayBody);
@@ -181,6 +186,7 @@ try {
     "Master fixtures",
   );
   write("amendments.json", "[]");
+  write("tests/default-agent.json", '"claude"\n');
   writeInventory([title]);
   fs.mkdirSync(path.join(repo, "web/node_modules"), { recursive: true });
   fs.symlinkSync(tsDir, path.join(repo, "web/node_modules/typescript"), "dir");
@@ -316,6 +322,71 @@ try {
     "equal numeric spelling counts as a subset",
     /SUBSET .*history survives page reload/,
   );
+  write(spec, imports + first);
+  write(taggedSpec, imports + codexTagged);
+  writeInventory([title], true);
+  const scopeInventory = fs.readFileSync(
+    path.join(repo, "e2e-browser-inventory.json"),
+    "utf8",
+  );
+  write(
+    "e2e-browser-inventory.json",
+    scopeInventory
+      .replace(taggedTitle, codexTitle)
+      .replace("@claude-only", "@codex-only"),
+  );
+  check("Claude UI registration is outside the Codex subset");
+  write("tests/default-agent.json", '"codex"\n');
+  check(
+    "Codex UI registration is a subset of a Codex-only browser case",
+    /SUBSET .*history survives page reload/,
+  );
+  const historicalDefault = git("rev-parse", "HEAD");
+  for (const [agent, label] of [
+    [null, "historical default"],
+    ["codex", "Codex default"],
+  ]) {
+    if (agent === null)
+      fs.unlinkSync(path.join(repo, "tests/default-agent.json"));
+    else write("tests/default-agent.json", JSON.stringify(agent) + "\n");
+    git("add", "tests");
+    git(
+      "-c",
+      "user.name=Checker",
+      "-c",
+      "user.email=checker@example.test",
+      "commit",
+      "-qm",
+      label,
+    );
+    if (agent === null) {
+      const result = runChecker(historicalDefault, "HEAD");
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stdout, /Using historical Claude default/);
+      console.log(
+        "PASS pinned revision without a default uses historical Claude",
+      );
+    }
+  }
+  write("tests/default-agent.json", '"claude"\n');
+  check(
+    "pinned Codex registration keeps its scope with a Claude checkout",
+    /SUBSET .*history survives page reload/,
+    historicalDefault,
+    "HEAD",
+  );
+  git("reset", "--mixed", historicalDefault);
+  write(
+    taggedSpec,
+    imports +
+      codexTagged.replace(
+        'tag: "@codex-only"',
+        'tag: "@codex-only", "tag": "@claude-only"',
+      ),
+  );
+  check("duplicate tag properties fail", /Duplicate tag properties/);
+  write("tests/default-agent.json", '"claude"\n');
+  fs.unlinkSync(path.join(repo, taggedSpec));
   writeInventory([title]);
   write(spec, imports);
   check("deleted K registration", /FAIL INVENTORY .*missing/);

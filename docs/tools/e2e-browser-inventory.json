@@ -43,6 +43,12 @@
             "tags": [
               "@claude-only"
             ]
+          },
+          {
+            "title": "non-Codex live idle undo removes selected user or assistant history",
+            "tags": [
+              "@no-codex"
+            ]
           }
         ],
         "moved": [
@@ -55,24 +61,6 @@
             "tags": [
               "@no-codex"
             ]
-          }
-        ]
-      },
-      "ui": {
-        "context": [
-          0,
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7
-        ],
-        "registrations": [
-          {
-            "title": "non-Codex live idle undo removes selected user or assistant history",
-            "tags": []
           }
         ]
       }
@@ -126,6 +114,12 @@
             "tags": [
               "@claude-only"
             ]
+          },
+          {
+            "title": "offline assistant undo retains its prompt",
+            "tags": [
+              "@no-codex"
+            ]
           }
         ],
         "moved": [
@@ -134,17 +128,6 @@
             "tags": [
               "@no-codex"
             ]
-          }
-        ]
-      },
-      "ui": {
-        "context": [
-          0
-        ],
-        "registrations": [
-          {
-            "title": "offline assistant undo retains its prompt",
-            "tags": []
           }
         ]
       }
@@ -154,24 +137,24 @@
         "context": [
           0
         ],
-        "registrations": [],
+        "registrations": [
+          {
+            "title": "undo removes preceding queue-operation lines from steering message",
+            "tags": [
+              "@claude-only"
+            ],
+            "tagChange": {
+              "from": "@no-codex",
+              "reason": "The browser case checks removal of Claude JSONL queue-operation records."
+            }
+          }
+        ],
         "moved": [
           {
             "title": "undo removes preceding queue-operation lines from steering message",
             "tags": [
               "@no-codex"
             ]
-          }
-        ]
-      },
-      "ui": {
-        "context": [
-          0
-        ],
-        "registrations": [
-          {
-            "title": "undo removes preceding queue-operation lines from steering message",
-            "tags": []
           }
         ]
       }

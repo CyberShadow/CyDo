@@ -11,6 +11,7 @@ const ts = require("../../web/node_modules/typescript");
 
 const repo = path.resolve(__dirname, "../..");
 const master = "52f0d388";
+const defaultTestAgent = require("../../tests/default-agent.json");
 const inventory = require("./e2e-browser-inventory.json");
 const ledger = require("./e2e-locator-ledger.json");
 const amendments = require("./e2e-browser-amendments.json");
@@ -284,14 +285,20 @@ function agentSet(title, browserKind, masterTags, nodeRegistration) {
         );
     }
   }
+  const isBackend = nodeRegistration
+    .getSourceFile()
+    .fileName.includes("/backend/");
   const target = from(
-    nodeRegistration.getSourceFile().fileName.includes("/backend/")
-      ? ["claude"]
-      : agents,
+    isBackend ? [defaultTestAgent] : agents,
     (agent) => restrictions.get("only")?.includes(agent),
     (agent) => restrictions.get("except")?.includes(agent),
   );
-  if (original.some((agent) => !target.includes(agent)))
+  // An untagged UI-to-backend port preserves the default-agent lane.
+  const required =
+    browserKind === "ui" && isBackend && masterTags.length === 0
+      ? [defaultTestAgent]
+      : original;
+  if (required.some((agent) => !target.includes(agent)))
     errors.push(
       `Agent coverage narrowed for ${title}: ${original} → ${target}`,
     );
@@ -1070,13 +1077,32 @@ function retainedCoverage(
       !target ||
       !original ||
       line(target) !== Number(targetLine) ||
-      target.getText() !== original.getText() ||
       amendments.some(
         (item) => item.stem === targetSpec && item.title === record.title,
-      ) ||
-      JSON.stringify(record.tags) !== JSON.stringify(originalTags)
+      )
     )
       return false;
+    const { tagChange } = record;
+    let expected = original.getText();
+    if (tagChange) {
+      if (
+        !tagChange.reason?.trim() ||
+        originalTags.length !== 1 ||
+        tagChange.from !== originalTags[0] ||
+        record.tags.length !== 1
+      )
+        return false;
+      const options = original.arguments[1].getText();
+      const retagged = options.replace(
+        JSON.stringify(tagChange.from),
+        JSON.stringify(record.tags[0]),
+      );
+      if (retagged === options) return false;
+      expected = expected.replace(options, retagged);
+    } else if (JSON.stringify(record.tags) !== JSON.stringify(originalTags)) {
+      return false;
+    }
+    if (target.getText() !== expected) return false;
     if (targetSpec === spec && record.title === title) return true;
     if (entry.ruling === "menu" || !site.startsWith("fixtures.ts:"))
       return false;

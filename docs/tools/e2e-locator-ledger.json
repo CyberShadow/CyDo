@@ -939,115 +939,115 @@
     "site": "fixtures.ts:26",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:104",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:105",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:27",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:43",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:44",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:45",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:48",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:49",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:52",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:53",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:54",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:56",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:62",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:64",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "fixtures.ts:74",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "undo.spec.ts:184",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "undo.spec.ts:198",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "undo.spec.ts:201",
     "registration": "offline assistant undo retains its prompt",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo.spec.ts:14"
+    "coveredBy": "tests/harness-ui/undo.spec.ts:160"
   },
   {
     "site": "undo.spec.ts:181",
@@ -1065,103 +1065,103 @@
     "site": "fixtures.ts:26",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:104",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:105",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:27",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:43",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:44",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:45",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:48",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:49",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:52",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:53",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:54",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:56",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "undo-steering.spec.ts:58",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:62",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:64",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "fixtures.ts:74",
     "registration": "undo removes preceding queue-operation lines from steering message",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+    "coveredBy": "tests/harness-ui/undo-steering.spec.ts:13"
   },
   {
     "site": "undo-steering.spec.ts:62",
@@ -1179,115 +1179,115 @@
     "site": "fixtures.ts:26",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "nav",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:27",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:43",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:44",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:45",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:48",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:49",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:52",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:53",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:54",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:56",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "undo-claude-live-middle.spec.ts:386",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "undo-claude-live-middle.spec.ts:389",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "undo-claude-live-middle.spec.ts:410",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "composer",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:62",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:64",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "fixtures.ts:74",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "undo-claude-live-middle.spec.ts:438",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "undo-claude-live-middle.spec.ts:441",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "menu",
-    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+    "coveredBy": "tests/harness-ui/undo-claude-live-middle.spec.ts:412"
   },
   {
     "site": "undo-claude-live-middle.spec.ts:60",

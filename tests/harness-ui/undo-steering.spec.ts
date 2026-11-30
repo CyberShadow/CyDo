@@ -8,9 +8,9 @@ import {
   chooseUndo,
 } from "./fixtures";
 
-// Codex excluded: the assertion targets queue-operation history, while
-// Codex uses a different steering protocol (1e61bd05).
-test("undo removes preceding queue-operation lines from steering message", async ({ page, agentType }) => {
+// Claude only: undo must remove Claude's JSONL queue-operation records
+// from steering history (1e61bd05).
+test("undo removes preceding queue-operation lines from steering message", { tag: "@claude-only" }, async ({ page, agentType }) => {
 
   await enterSession(page);
 

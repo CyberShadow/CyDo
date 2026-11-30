@@ -1245,7 +1245,7 @@ EOF
             report;
 
           allAgents = [ "claude" "codex" "copilot" ];
-          defaultTestAgent = "claude";
+          defaultTestAgent = builtins.fromJSON (builtins.readFile ./tests/default-agent.json);
           kinds = {
             harness    = { runner = "node";       agents = allAgents; };
             backend    = { runner = "node";       agents = [ defaultTestAgent ]; };

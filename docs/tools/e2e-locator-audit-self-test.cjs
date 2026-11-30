@@ -9,6 +9,7 @@ const {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } = require("node:fs");
 const os = require("node:os");
@@ -84,20 +85,25 @@ try {
     path.join(repo, "web/node_modules"),
     path.join(tmp, "web/node_modules"),
   );
+  cpSync(
+    path.join(repo, "tests/default-agent.json"),
+    path.join(tmp, "tests/default-agent.json"),
+  );
   const baseline = run();
   assert.equal(baseline.status, 0, baseline.stderr);
   const ledger = "docs/tools/e2e-locator-ledger.json";
   const entries = JSON.parse(readFileSync(path.join(tmp, ledger), "utf8"));
-  const downgraded = entries.find(
+  const offlineMenu = entries.find(
     ({ ruling, coveredBy, registration }) =>
       ruling === "menu" &&
       registration === "offline assistant undo retains its prompt" &&
-      coveredBy.startsWith("tests/ui/"),
+      coveredBy?.startsWith("tests/harness-ui/undo.spec.ts:"),
   );
-  if (downgraded) {
+  assert.ok(offlineMenu, "Missing current offline undo menu coverage");
+  {
     for (const unrelated of [
       "tests/harness-ui/undo.spec.ts:12",
-      "tests/ui/undo-steering.spec.ts:13",
+      "tests/harness-ui/undo-steering.spec.ts:13",
     ]) {
       change(
         ledger,
@@ -105,8 +111,8 @@ try {
           const entries = JSON.parse(source);
           entries.find(
             ({ registration, site }) =>
-              registration === downgraded.registration &&
-              site === downgraded.site,
+              registration === offlineMenu.registration &&
+              site === offlineMenu.site,
           ).coveredBy = unrelated;
           return JSON.stringify(entries);
         },
@@ -114,7 +120,7 @@ try {
       );
     }
     change(
-      "tests/ui/undo.spec.ts",
+      "tests/harness-ui/undo.spec.ts",
       (source) =>
         source.replace("The preceding prompt will remain.", "Changed."),
       /Browser coverage is not a fidelity-checked registration/,
@@ -127,24 +133,6 @@ try {
           "",
         ),
       /Unpaired undo\.spec\.ts:206 in offline assistant undo/,
-    );
-    change(
-      "tests/harness/undo.test.ts",
-      (source) =>
-        source.replace(
-          "    await expect(assistantText(view, selected)).toHaveCount(0);\n",
-          "",
-        ),
-      /Assertion chain differs for undo\.spec\.ts:206/,
-    );
-    change(
-      "tests/harness/undo.test.ts",
-      (source) =>
-        source.replace(
-          "await expect(assistantText(view, selected)).toHaveCount(0)",
-          "await expect(assistantText(view, later)).toHaveCount(0)",
-        ),
-      /Assertion chain differs for undo\.spec\.ts:206/,
     );
     change(
       "tests/harness/undo.test.ts",
@@ -170,15 +158,6 @@ try {
       /Invalid preview-file-capability substitution at undo\.spec\.ts:195/,
     );
     change(
-      ledger,
-      (source) =>
-        JSON.stringify([
-          ...JSON.parse(source),
-          { ...downgraded, site: "undo.spec.ts:206" },
-        ]),
-      /Browser coverage is not a fidelity-checked registration for undo\.spec\.ts:206/,
-    );
-    change(
       "tests/harness/undo.test.ts",
       (source) =>
         source.replace('except: ["codex"]', 'except: ["codex", "copilot"]'),
@@ -190,14 +169,7 @@ try {
       /Invalid transcript-absence substitution/,
     );
   }
-  if (
-    entries.some(
-      ({ coveredBy, registration }) =>
-        coveredBy === "tests/harness-ui/undo.spec.ts:12" &&
-        registration ===
-          "all agents publish canonical boundary replacements without duplicate transcript messages",
-    )
-  ) {
+  {
     change(
       ledger,
       (source) => {
@@ -208,6 +180,8 @@ try {
               "all agents publish canonical boundary replacements without duplicate transcript messages" &&
             site === "fixtures.ts:104",
         );
+        assert.ok(entry, "Missing cross-spec browser coverage fixture");
+        assert.equal(entry.coveredBy, "tests/harness-ui/undo.spec.ts:12");
         entry.coveredBy =
           "tests/harness-ui/history-fork-boundaries.spec.ts:249";
         return JSON.stringify(entries);
@@ -215,13 +189,7 @@ try {
       /Browser coverage is not a fidelity-checked registration/,
     );
   }
-  if (
-    entries.some(
-      ({ registration }) =>
-        registration ===
-        "all agents publish canonical boundary replacements without duplicate transcript messages",
-    )
-  ) {
+  {
     const file = "tests/harness/undo-claude-live-middle.test.ts";
     change(
       "tests/harness/undo.test.ts",
@@ -343,7 +311,15 @@ const harnessTest: typeof register = (title, options, body) => {
       /Canonical socket source differs/,
     );
   }
-  if (entries.some(({ ruling }) => ruling === "transcript-text")) {
+  {
+    assert.ok(
+      entries.some(
+        ({ site, ruling }) =>
+          site === "undo-claude-live-middle.spec.ts:60" &&
+          ruling === "transcript-text",
+      ),
+      "Missing transcript-text ledger fixture",
+    );
     change(
       ledger,
       (source) => {
@@ -358,6 +334,70 @@ const harnessTest: typeof register = (title, options, body) => {
       },
       /Unaudited transcript text read/,
     );
+  }
+  // Recreate the pre-switch UI placement in the temporary fixture.
+  const uiUndo = "tests/ui/undo.spec.ts";
+  const uiLocation = `${uiUndo}:14`;
+  const inventoryPath = path.join(tmp, "docs/tools/e2e-browser-inventory.json");
+  const inventoryText = readFileSync(inventoryPath, "utf8");
+  const ledgerPath = path.join(tmp, ledger);
+  const ledgerText = readFileSync(ledgerPath, "utf8");
+  const fixtureInventory = JSON.parse(inventoryText);
+  fixtureInventory.stems.undo.ui = {
+    registrations: [{ title: offlineMenu.registration, tags: [] }],
+  };
+  writeFileSync(
+    path.join(tmp, uiUndo),
+    execFileSync("git", ["show", `955f44298:${uiUndo}`], {
+      cwd: repo,
+      encoding: "utf8",
+    }),
+  );
+  writeFileSync(inventoryPath, JSON.stringify(fixtureInventory));
+  writeFileSync(
+    ledgerPath,
+    JSON.stringify(
+      entries.map((entry) =>
+        entry.registration === offlineMenu.registration && entry.coveredBy
+          ? { ...entry, coveredBy: uiLocation }
+          : entry,
+      ),
+    ),
+  );
+  try {
+    const downgrade = run();
+    assert.equal(downgrade.status, 0, downgrade.stderr);
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          "    await expect(assistantText(view, selected)).toHaveCount(0);\n",
+          "",
+        ),
+      /Assertion chain differs for undo\.spec\.ts:206/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          "await expect(assistantText(view, selected)).toHaveCount(0)",
+          "await expect(assistantText(view, later)).toHaveCount(0)",
+        ),
+      /Assertion chain differs for undo\.spec\.ts:206/,
+    );
+    change(
+      ledger,
+      (source) =>
+        JSON.stringify([
+          ...JSON.parse(source),
+          { ...offlineMenu, site: "undo.spec.ts:206", coveredBy: uiLocation },
+        ]),
+      /Browser coverage is not a fidelity-checked registration for undo\.spec\.ts:206/,
+    );
+  } finally {
+    writeFileSync(inventoryPath, inventoryText);
+    writeFileSync(ledgerPath, ledgerText);
+    unlinkSync(path.join(tmp, uiUndo));
   }
   change(memory, alias);
   change(

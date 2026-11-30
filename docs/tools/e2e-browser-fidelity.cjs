@@ -22,7 +22,8 @@
 //   EDITED    anything else with a master title  -> FAIL
 //   NEW       title not in master's spec          -> FAIL
 //   SCOPE     agent tags differ from master's     -> FAIL (harness-ui only;
-//             ui is the default-agent lane)
+//             ui is the default-agent lane). An inventory tag change must
+//             match both versions and give a reason.
 // Then, across all registrations of each stem (both directories), SUBSET flags
 // A when A's literal-sensitive statement list is an ordered subsequence of B's
 // Distinct input literals (including continuation implement vs plan) stay distinct.
@@ -55,7 +56,6 @@ const inventory = JSON.parse(
 // Fixture renames introduced by the restructuring (master name -> branch name).
 const RENAMES = { restartableBackend: "backend" };
 const AGENTS = ["claude", "codex", "copilot"];
-const DEFAULT_AGENT = "claude";
 const LOCATORS = new Set([
   "locator",
   "filter",
@@ -126,10 +126,32 @@ function source(rel, rev) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-  } catch {
+  } catch (error) {
+    const entry = execFileSync(
+      "git",
+      ["-C", repo, "ls-tree", "--full-tree", rev, "--", rel],
+      { encoding: "utf8" },
+    );
+    if (entry) throw error;
     return null;
   }
 }
+
+const defaultAgentPath = "tests/default-agent.json";
+const defaultAgentSource = source(defaultAgentPath);
+const auditedRevision = process.env.CYDO_FIDELITY_REV;
+if (defaultAgentSource === null && !auditedRevision)
+  throw new Error(`Missing ${defaultAgentPath} in the checkout`);
+if (defaultAgentSource === null)
+  console.log(
+    `Using historical Claude default because ${defaultAgentPath} is absent at ${auditedRevision}`,
+  );
+const defaultTestAgent =
+  defaultAgentSource === null ? "claude" : JSON.parse(defaultAgentSource);
+if (!AGENTS.includes(defaultTestAgent))
+  throw new Error(
+    `Invalid default test agent in ${defaultAgentPath}: ${defaultTestAgent}`,
+  );
 
 // Preserve syntactic structure, including the presence of a return expression.
 // SyntaxList separators and optional statement terminators are formatting.
@@ -351,26 +373,23 @@ function optionsShape(node, omitTags) {
   if (!node) return null;
   if (!ts.isObjectLiteralExpression(node) || !omitTags)
     return fingerprint(node);
-  const remaining = node.properties.filter(
-    (p) =>
-      !(
-        ts.isPropertyAssignment(p) &&
-        ts.isIdentifier(p.name) &&
-        p.name.text === "tag"
-      ),
-  );
+  const remaining = node.properties.filter((p) => p.name?.text !== "tag");
   return remaining.length ? JSON.stringify(remaining.map(fingerprint)) : null;
 }
 
 function tagsOf(node) {
   if (!node || !ts.isObjectLiteralExpression(node)) return [];
-  const tag = node.properties.find(
-    (p) =>
-      ts.isPropertyAssignment(p) &&
-      ts.isIdentifier(p.name) &&
-      p.name.text === "tag",
+  const tags = node.properties.filter(
+    (property) => property.name?.text === "tag",
   );
+  if (tags.length > 1)
+    throw new Error(
+      `Duplicate tag properties in ${node.getSourceFile().fileName}: ${node.getText()}`,
+    );
+  const [tag] = tags;
   if (!tag) return [];
+  if (!ts.isPropertyAssignment(tag))
+    throw new Error(`Expected a tag property assignment: ${tag.getText()}`);
   const values = ts.isArrayLiteralExpression(tag.initializer)
     ? tag.initializer.elements
     : [tag.initializer];
@@ -881,7 +900,7 @@ function checkSpecInputs(file, original, currentRev) {
 }
 
 function agentsFor(dir, tags) {
-  if (dir === "ui") return [DEFAULT_AGENT];
+  if (dir === "ui") return [defaultTestAgent];
   let set = AGENTS;
   for (const t of tags) {
     const only = t.match(/^@(\w+)-only$/);
@@ -1003,6 +1022,7 @@ for (const stem of stems) {
     else if (JSON.stringify(r.tags) !== JSON.stringify(expected.tags))
       fail(`INVENTORY ${stem}: scope differs for ${r.dir} "${r.title}"`);
     r.amendmentRequired = expected?.amendment !== false;
+    r.tagChange = expected?.tagChange;
     remaining.delete(key);
   }
   for (const key of additions.keys()) {
@@ -1042,7 +1062,20 @@ for (const stem of stems) {
       fail(
         `EDITED ${where}: registration or callback signature differs from master`,
       );
-    if (optionsShape(r.opts, false) !== optionsShape(m.opts, r.dir === "ui"))
+    if (
+      r.tagChange &&
+      (!r.tagChange.reason?.trim() ||
+        r.tags.length !== 1 ||
+        m.tags.length !== 1 ||
+        m.tags[0] !== r.tagChange.from)
+    )
+      fail(
+        `OPTIONS ${where}: tag change does not match master or lacks a reason`,
+      );
+    if (
+      optionsShape(r.opts, Boolean(r.tagChange)) !==
+      optionsShape(m.opts, r.dir === "ui" || Boolean(r.tagChange))
+    )
       fail(`OPTIONS ${where}: registration options differ from master`);
     if (r.body === m.body) {
       if (r.amendmentRequired && allow.has(`${stem}\0${r.title}`))
