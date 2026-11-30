@@ -552,6 +552,15 @@ struct DeferredToolUse
 	JSONFragment input;
 }
 
+/// Configuration file that prevented an agent from starting.
+struct InvalidConfigFile
+{
+	string path;
+	bool is_global;
+	bool backup_searched;
+	@JSONOptional string backup_path;
+}
+
 struct TurnResultEvent
 {
 	string type = "turn/result";
@@ -577,6 +586,10 @@ struct TurnResultEvent
 	@JSONOptional string api_error_code;
 	/// Tool invocation on which the turn paused.
 	@JSONOptional Nullable!DeferredToolUse deferred_tool_use;
+	/// Category of the failure that prevented the agent from starting.
+	@JSONOptional string startup_failure_reason;
+	/// Invalid configuration file associated with the startup failure.
+	@JSONOptional Nullable!InvalidConfigFile invalid_config_file;
 	/// When the agent's account login ends for good (ISO 8601), where the
 	/// agent reports it.
 	@JSONOptional string credential_expires_at;

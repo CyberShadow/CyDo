@@ -67,6 +67,9 @@ class ClaudeCodeAgent : Agent
 		// Claude Code's KX9() guard requires this env var for checkpointing.
 		env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "1";
 
+		// Ask Claude to report known startup failures as stream-json results.
+		env["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] = "1";
+
 		// The user's claude.ai connectors (mail, calendar, ...) belong to
 		// their account, not to the task. A configured value re-enables them.
 		if ("ENABLE_CLAUDEAI_MCP_SERVERS" !in env)
@@ -1762,6 +1765,7 @@ unittest
 	assert(resolved.env["CLAUDE_CONFIG_DIR"] == profileRoot);
 	assert(resolved.env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] == "1");
 	assert(resolved.env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "0");
+	assert(resolved.env["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] == "1");
 	assert(resolved.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false");
 
 	// With no configured PATH, Claude keeps its existing host-PATH defaulting.
@@ -2308,7 +2312,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	}
 
 	private string startupFailure_;
+	private TranslatedEvent startupFailureResult_;
 	@property string startupFailure() { return startupFailure_; }
+	@property TranslatedEvent startupFailureReport() { return startupFailureResult_; }
 	@property Nullable!ExecFailure execFailure() { return process.execFailure; }
 
 	@property void onStderr(void delegate(string line) dg)
@@ -3017,7 +3023,37 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			liveBackgroundTasks_ = parseLiveBackgroundTasks(rawLine);
 
 		if (probe.type == "result")
+		{
+			import std.array : join;
+
+			@JSONPartial static struct StartupResultProbe
+			{
+				@JSONOptional string startup_failure_reason;
+				@JSONOptional string[] errors;
+			}
+
 			turnProcessing_ = false;
+			auto translated = normalizeTurnResult(rawLine);
+			StartupResultProbe result;
+			try
+				result = jsonParse!StartupResultProbe(rawLine);
+			catch (Exception)
+			{
+				// The full translator already reports malformed results.
+				emitEvent(TranslatedEvent(translated, rawLine));
+				return;
+			}
+			if (result.startup_failure_reason.length > 0)
+			{
+				startupFailure_ = "Claude refused to start (" ~ result.startup_failure_reason
+					~ "): " ~ result.errors.join("\n\n");
+				startupFailureResult_ = TranslatedEvent(translated, rawLine, lineReceiptTs_);
+				beginEnding(EndingCause.startupFailed, startupFailure_);
+				return;
+			}
+			emitEvent(TranslatedEvent(translated, rawLine));
+			return;
+		}
 		else if (probe.type == "assistant")
 			turnProcessing_ = true;
 
@@ -6944,6 +6980,100 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 	}
 }
 
+// Claude Code 2.1.330 capture from task 57743, global-config-on.stdout.
+version (unittest) private enum invalidConfigStartupResult = `{"type":"result","subtype":"error_during_execution","duration_ms":0,"duration_api_ms":0,`
+	~ `"is_error":true,"num_turns":0,"stop_reason":null,"session_id":"48004e41-75b9-4793-982d-a`
+	~ `d41d49ed3e2","total_cost_usd":0,"usage":{"output_tokens_details":{"thinking_tokens":0},"`
+	~ `input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_toke`
+	~ `ns":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":`
+	~ `"standard","cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0`
+	~ `},"inference_geo":"","iterations":[],"speed":"standard","fallback_credit":null},"modelUs`
+	~ `age":{},"permission_denials":[],"uuid":"8ea3d080-f925-48cf-838f-cdf15b7f9ad9","errors":[`
+	~ `"Configuration error in /tmp/cydo-task-57743/claude-spike-s50byfjd/.claude/.claude.json:`
+	~ ` JSON Parse error: Expected '}'\nNo backup of this file was found.\nFix the JSON in /tmp`
+	~ `/cydo-task-57743/claude-spike-s50byfjd/.claude/.claude.json, or move the file aside to s`
+	~ `tart with default settings."],"startup_failure_reason":"config_file_invalid","invalid_co`
+	~ `nfig_file":{"path":"/tmp/cydo-task-57743/claude-spike-s50byfjd/.claude/.claude.json","is`
+	~ `_global":true,"backup_searched":true},"result_index":0}`;
+
+// Claude Code 2.1.330 capture from task 57743, proxy-on.stdout.
+version (unittest) private enum invalidProxyStartupResult = `{"type":"result","subtype":"error_during_execution","duration_ms":0,"duration_api_ms":0,`
+	~ `"is_error":true,"num_turns":0,"stop_reason":null,"session_id":"b23675a7-db56-4bab-adb0-1`
+	~ `1f1e3aaf0d6","total_cost_usd":0,"usage":{"output_tokens_details":{"thinking_tokens":0},"`
+	~ `input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_toke`
+	~ `ns":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":`
+	~ `"standard","cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0`
+	~ `},"inference_geo":"","iterations":[],"speed":"standard","fallback_credit":null},"modelUs`
+	~ `age":{},"permission_denials":[],"uuid":"364193ec-5364-4d79-8e6b-a715c221401e","errors":[`
+	~ `"Invalid proxy URL in HTTPS_PROXY: \"bogus\" cannot be parsed as a URL.\nProxy settings `
+	~ `must be a complete URL including the scheme, e.g. \"http://proxy.example.com:8080\".\nFi`
+	~ `x or unset HTTPS_PROXY and restart Claude Code."],"startup_failure_reason":"proxy_invali`
+	~ `d","result_index":0}`;
+
+@("Claude normalizes startup refusals from captured results")
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	auto config = normalizeTurnResult(invalidConfigStartupResult);
+	auto proxy = normalizeTurnResult(invalidProxyStartupResult);
+	auto configResult = parseJSON(config);
+	auto proxyResult = parseJSON(proxy);
+	assert(configResult["type"].str == "turn/result" && configResult["is_error"].boolean);
+	assert(configResult["startup_failure_reason"].str == "config_file_invalid");
+	auto file = configResult["invalid_config_file"];
+	assert(file["path"].str == "/tmp/cydo-task-57743/claude-spike-s50byfjd/.claude/.claude.json");
+	assert(file["is_global"].boolean && file["backup_searched"].boolean);
+	assert(("backup_path" in file) is null);
+	assert(proxyResult["type"].str == "turn/result" && proxyResult["is_error"].boolean);
+	assert(proxyResult["startup_failure_reason"].str == "proxy_invalid");
+	assert(("invalid_config_file" in proxyResult) is null);
+	assert(!config.canFind(`"extras"`) && !proxy.canFind(`"extras"`));
+}
+
+@("Claude retains a pre-init refusal without emitting a live turn result")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setTimeout;
+	import std.algorithm.searching : canFind;
+
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix:
+		["sh", "-c", `printf '%s\n' "$1"; exit 1`, "startup-refusal", invalidConfigStartupResult]);
+	auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+	int[] exits;
+	EndingCause[] endings;
+	string[] nativeSessions;
+	string[] output;
+	session.onEnding = (EndingCause cause, string reason) {
+		endings ~= cause;
+		assert(reason == session.startupFailure);
+		assert(session.startupFailureReport.raw == invalidConfigStartupResult);
+	};
+	session.onExit = (int status) {
+		if (watchdog.isWaiting)
+			watchdog.cancel();
+		exits ~= status;
+	};
+	session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
+	session.onOutput = (TranslatedEvent event) {
+		output ~= translatedEventHead(event.translated).type;
+	};
+	socketManager.loop();
+
+	assert(exits == [1]);
+	assert(endings == [EndingCause.startupFailed]);
+	assert(nativeSessions.length == 0);
+	assert(!output.canFind("turn/result"));
+	assert(session.startupFailure.canFind("config_file_invalid"));
+	assert(session.startupFailure.canFind("JSON Parse error: Expected '}'"));
+	assert(session.startupFailure.canFind("No backup of this file was found."));
+	auto report = session.startupFailureReport;
+	assert(report.translated == normalizeTurnResult(invalidConfigStartupResult));
+	assert(parseJSON(report.translated)["startup_failure_reason"].str == "config_file_invalid");
+	assert(report.ts.stdTime > 0);
+}
+
 @("Claude keeps the first EOF or reap cause through exit")
 unittest
 {
@@ -7193,6 +7323,8 @@ private struct ClaudeResult
 	@JSONOptional string api_error_type;
 	@JSONOptional string api_error_code;
 	@JSONOptional ClaudeDeferredToolUse deferred_tool_use;
+	@JSONOptional string startup_failure_reason;
+	@JSONOptional Nullable!InvalidConfigFile invalid_config_file;
 	@JSONOptional bool stopped_by_permission_check;
 	@JSONOptional string credential_expires_at;
 	// Sanitized name of the local slash command. CyDo already shows the command and its output.
@@ -7299,10 +7431,6 @@ private struct ClaudeResult
 	@JSONOptional JSONFragment process_start_tuning;
 	@JSONOptional JSONFragment process_start_purge_delay_ms;
 	@JSONOptional JSONFragment process_garbage_collections;
-	// TODO: Categorize a known startup failure.
-	@JSONOptional JSONFragment startup_failure_reason;
-	// TODO: Identify the invalid settings file and its backup.
-	@JSONOptional JSONFragment invalid_config_file;
 	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 	@JSONOptional string type;
 	@JSONOptional JSONFragment uuid;
@@ -7364,6 +7492,8 @@ private string normalizeTurnResult(string rawLine)
 	ev.api_error          = raw.api_error;
 	ev.api_error_type     = raw.api_error_type;
 	ev.api_error_code     = raw.api_error_code;
+	ev.startup_failure_reason = raw.startup_failure_reason;
+	ev.invalid_config_file = raw.invalid_config_file;
 	if (raw.deferred_tool_use.id !is null)
 		ev.deferred_tool_use = DeferredToolUse(raw.deferred_tool_use.id,
 			raw.deferred_tool_use.name, raw.deferred_tool_use.input);

@@ -843,6 +843,8 @@ unittest
 		config.sandbox.isolate_processes = SetInfo!bool(false);
 		config.sandbox.isolate_environment = SetInfo!bool(false);
 		config.sandbox.env = expectedEnv.dup;
+		if (golden.agentName == "claude")
+			expectedEnv["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] = "1";
 		AgentConfig configured;
 		configured.driver = SetInfo!AgentDriver(golden.agent.driver, true);
 		config.agents[golden.agentName] = configured;
@@ -909,6 +911,8 @@ unittest
 		isolatedConfig.sandbox.isolate_processes = SetInfo!bool(false);
 		isolatedConfig.sandbox.isolate_environment = SetInfo!bool(true);
 		isolatedConfig.sandbox.env = isolatedExpectedEnv.dup;
+		if (golden.agentName == "claude")
+			isolatedExpectedEnv["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] = "1";
 		AgentConfig isolatedConfigured;
 		isolatedConfigured.driver = SetInfo!AgentDriver(golden.agent.driver, true);
 		isolatedConfig.agents[golden.agentName] = isolatedConfigured;

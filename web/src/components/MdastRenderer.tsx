@@ -884,12 +884,14 @@ function LinkHost({
   );
 }
 
-function encodeLinkLabelText(value: string): string {
+export function encodeLinkLabelText(value: string): string {
   // Incremark can re-tokenize backslash-escaped brackets inside a link label.
-  return encodeMarkdownText(value).replace(
-    /\\([[\]])/g,
-    (_, bracket: string) => (bracket === "[" ? "&#91;" : "&#93;"),
-  );
+  return encodeMarkdownText(value)
+    .replace(/\\([[\]])/g, (_, bracket: string) =>
+      bracket === "[" ? "&#91;" : "&#93;",
+    )
+    .replaceAll("\r", "&#13;")
+    .replaceAll("\n", "&#10;");
 }
 
 function labelMarkdown(node: PhrasingContent): string {

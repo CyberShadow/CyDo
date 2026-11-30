@@ -2984,6 +2984,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	{
 		return threadStartError_ is null ? null : threadStartError_.msg;
 	}
+	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	package(cydo) void delegate() onSharedKill;

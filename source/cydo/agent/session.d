@@ -187,6 +187,9 @@ interface AgentSession
 	/// Startup failure message, available when the session exits.
 	@property string startupFailure();
 
+	/// Translated startup failure result, when the agent reports one.
+	@property TranslatedEvent startupFailureReport();
+
 	/// Exec failure, available when the session exits.
 	@property Nullable!ExecFailure execFailure();
 

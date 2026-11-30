@@ -29,6 +29,8 @@ import { MessageBadges } from "./MessageBadges";
 import { CopyButton, CodePre } from "./CopyButton";
 import { useDevMode } from "../devMode";
 import { Markdown } from "./Markdown";
+import { encodeLinkLabelText } from "./MdastRenderer";
+import { encodeMarkdownDestination } from "../lib/markdownSerialization";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
 import { ReplacementEventsContext, SourceView } from "./SourceView";
 import { selectSystemUserMessageDisplay } from "../systemUserMessageDisplay";
@@ -114,6 +116,11 @@ function SubtaskEndFooter({ end }: { end: SubtaskEnd }) {
   );
 }
 
+function configFileLink(path: string) {
+  const url = `file://${path.split("/").map(encodeURIComponent).join("/")}`;
+  return `[${encodeLinkLabelText(path)}](${encodeMarkdownDestination(url)})`;
+}
+
 function ResultMessageView({ message }: { message: DisplayMessage }) {
   const d = message.resultData!;
   const durationSec = d.durationMs ? Math.floor(d.durationMs / 1000) : 0;
@@ -168,11 +175,13 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
       }}
     >
       <div class="result-header">
-        {(d.apiError && Object.hasOwn(apiErrorHeadlines, d.apiError)
-          ? apiErrorHeadlines[d.apiError]
-          : undefined) ??
-          (d.endReason && endReasonHeadlines[d.endReason]) ??
-          (d.isError ? "Session Failed" : "Session Complete")}
+        {d.startupFailureReason
+          ? `Refused to start: ${d.startupFailureReason}`
+          : ((d.apiError && Object.hasOwn(apiErrorHeadlines, d.apiError)
+              ? apiErrorHeadlines[d.apiError]
+              : undefined) ??
+            (d.endReason && endReasonHeadlines[d.endReason]) ??
+            (d.isError ? "Session Failed" : "Session Complete"))}
         <span class="result-subtype">[{d.subtype}]</span>
       </div>
       <div class="result-meta">
@@ -192,6 +201,25 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
         {d.apiErrorCode && <span>Code: {d.apiErrorCode}</span>}
         {d.deferredToolUse && <span>Paused on: {d.deferredToolUse.name}</span>}
       </div>
+      {d.invalidConfigFile && (
+        <div
+          class="result-meta"
+          onClick={(e) => {
+            e.stopPropagation();
+          }}
+        >
+          <Markdown
+            text={`Config file: ${configFileLink(d.invalidConfigFile.path)}`}
+          />
+          {d.invalidConfigFile.backup_path && (
+            <Markdown
+              text={`Backup: ${configFileLink(
+                d.invalidConfigFile.backup_path,
+              )}`}
+            />
+          )}
+        </div>
+      )}
       {d.deferredToolUse && (
         <details
           class="result-details"

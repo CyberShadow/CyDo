@@ -45,6 +45,13 @@ export interface DeferredToolUse {
   input: unknown;
 }
 
+export interface InvalidConfigFile {
+  path: string;
+  is_global: boolean;
+  backup_searched: boolean;
+  backup_path?: string;
+}
+
 export interface RateLimitInfo {
   status?: string;
   rateLimitType?: string;
@@ -361,6 +368,8 @@ export interface TurnResultEvent {
   api_error_type?: string;
   api_error_code?: string;
   deferred_tool_use?: DeferredToolUse | null;
+  startup_failure_reason?: string;
+  invalid_config_file?: InvalidConfigFile | null;
   credential_expires_at?: string;
   extras?: Record<string, unknown>;
 }
@@ -605,4 +614,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "73c6e99cb972f38d";
+export const PROTOCOL_FINGERPRINT = "be8f670e5c08cf0e";

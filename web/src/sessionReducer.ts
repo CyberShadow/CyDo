@@ -919,6 +919,8 @@ function reduceResultMessage(
         apiErrorType: msg.api_error_type,
         apiErrorCode: msg.api_error_code,
         deferredToolUse: msg.deferred_tool_use ?? undefined,
+        startupFailureReason: msg.startup_failure_reason,
+        invalidConfigFile: msg.invalid_config_file ?? undefined,
       },
     }),
   );

@@ -1813,7 +1813,7 @@ public:
 						"Failed to resume session", buildExecFailureBody(tid, execFailure.get));
 				else
 					finalizeLaunchFailure(tid, startupFailure,
-						"Agent startup failed", startupFailure);
+						"Agent startup failed", startupFailure, session.startupFailureReport);
 				host_.unsubscribeTaskHistorySubscribers(tid);
 				if (!reloadEmitted)
 					host_.emitTaskReload(tid);
@@ -2332,7 +2332,8 @@ private:
 		return td is null ? "(gone)" : td.status;
 	}
 
-	private void finalizeLaunchFailure(int tid, string message, string subject, string body)
+	private void finalizeLaunchFailure(int tid, string message, string subject, string body,
+		TranslatedEvent report = TranslatedEvent.init)
 	{
 		auto td = requireTask(tid, "Task must exist when launch fails");
 		td.error = failureNote(message, subject);
@@ -2347,7 +2348,10 @@ private:
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
 				TaskNotificationChange.preserve);
-		publishLaunchFailure(tid, subject, body);
+		if (report.translated.length > 0)
+			host_.broadcastTask(tid, report);
+		else
+			publishLaunchFailure(tid, subject, body);
 		host_.recordChildTerminal(tid);
 	}
 
@@ -4724,6 +4728,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
 	@property string startupFailure() { return null; }
+	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 	void delegate(string) stderr;
 	@property void onStderr(void delegate(string) callback) { stderr = callback; }
@@ -6759,6 +6764,7 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 
 	bool running = true;
 	string failureAtExit;
+	TranslatedEvent reportAtExit;
 	void delegate(TranslatedEvent) emit;
 	void delegate(int) exitCallback;
 
@@ -6792,6 +6798,7 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
 	Nullable!ExecFailure execFailureAtExit;
 	@property string startupFailure() { return failureAtExit; }
+	@property TranslatedEvent startupFailureReport() { return reportAtExit; }
 	@property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
 	@property void onStderr(void delegate(string) callback) {}
 	@property void onExit(void delegate(int) callback) { exitCallback = callback; }
@@ -6827,7 +6834,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	bool transportRecovery = false, bool missingCredential = false,
 	Nullable!ExecFailure execFailureAtExit = Nullable!ExecFailure.init,
 	string startupFailure = "The CyDo MCP server failed to connect.",
-	bool stoppedByUser = false, string expectedExecMessage = null)
+	bool stoppedByUser = false, string expectedExecMessage = null,
+	TranslatedEvent startupReport = TranslatedEvent.init)
 {
 	import core.stdc.errno : ENOENT;
 	import core.stdc.string : strerror;
@@ -6838,7 +6846,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope;
-	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
+	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEventHead;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 	auto root = buildPath("/tmp", "cydo-startup-failure-" ~ randomUUID().toString());
@@ -6882,11 +6890,15 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	);
 	TaskStatus[] terminalOutcomes;
 	string[] liveDiagnostics;
+	string[] liveReports;
 	int startupHistoryResets;
 	int historyUnsubscriptions;
 	task.history.reset(Watermark.none());
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: runner.host_.getTask,
+		sendToSubscribed: (tid, data) {
+			liveReports ~= cast(string) data.toGC();
+		},
 		makeTaskDiagnosticEventJson: (string subject, string body) =>
 			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
 				TaskDiagnosticSeverity.error, subject, body)),
@@ -6897,7 +6909,10 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		tryAgentForTask = agentForTask;
 		shuttingDown = () => false;
 		publishTaskSnapshot = lifecycle.publishSnapshot;
-		broadcastTask = (int tid, TranslatedEvent event) {};
+		broadcastTask = (int tid, TranslatedEvent event) {
+			if (translatedEventAs!TranslatedEventHead(event.translated).type == "turn/result")
+				historyPipeline.appendAndBroadcastTaskEvent(tid, event);
+		};
 		hasPendingChildQuestion = (int tid) => false;
 		sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
 		hasLiveBatchOwner = (int tid) => false;
@@ -6996,6 +7011,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		publications.length = 0;
 		auto session = agent.sessions[0];
 		session.failureAtExit = startupFailure;
+		session.reportAtExit = startupReport;
 		session.execFailureAtExit = execFailureAtExit;
 		task.sessionKilled = stoppedByUser;
 		task.history.reset(Watermark.atBytes(42));
@@ -7046,9 +7062,18 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(task.history.length == 0);
 		return;
 	}
-	assert(liveDiagnostics.length == 1);
 	assert(task.history.length == 1);
 	auto replayEvent = parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event;
+	if (startupReport.translated.length)
+	{
+		assert(liveDiagnostics.length == 0);
+		assert(liveReports.length == 1);
+		assert(replayEvent == startupReport.translated);
+		assert(task.history.rawAt(0) == startupReport.raw);
+		return;
+	}
+	assert(liveReports.length == 0);
+	assert(liveDiagnostics.length == 1);
 	assert(replayEvent == liveDiagnostics[0]);
 	static struct Diagnostic
 	{
@@ -7086,6 +7111,17 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	}
 	else
 		assert(diagnostic.subject == "Agent startup failed" && diagnostic.body == failure);
+}
+
+@("Runner retains a startup refusal in the new history generation")
+unittest
+{
+	auto report = TranslatedEvent(
+		`{"type":"turn/result","startup_failure_reason":"proxy_invalid"}`,
+		`{"type":"result","startup_failure_reason":"proxy_invalid"}`);
+	testStartupFailureAtExit(null, TaskStatus.pending,
+		startupFailure: "Claude refused to start (proxy_invalid): Invalid proxy URL",
+		startupReport: report);
 }
 
 @("Runner persists a typed startup failure from a fresh session")

@@ -199,6 +199,31 @@ it("keeps API error details and deferred tool input on the turn result row", () 
   });
 });
 
+it("keeps the startup refusal and config file details on a pre-init result", () => {
+  const invalidConfigFile = {
+    path: "/profile/.claude.json",
+    is_global: true,
+    backup_searched: true,
+    backup_path: "/profile/.claude.json.bak",
+  };
+  const next = reduceMessage(makeState(), {
+    type: "turn/result",
+    subtype: "error_during_execution",
+    is_error: true,
+    num_turns: 0,
+    duration_ms: 0,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    startup_failure_reason: "config_file_invalid",
+    invalid_config_file: invalidConfigFile,
+  });
+
+  expect(next.messages).toHaveLength(1);
+  expect(next.messages[0]?.resultData).toMatchObject({
+    startupFailureReason: "config_file_invalid",
+    invalidConfigFile,
+  });
+});
+
 describe("Codex turn result cost", () => {
   const resultWithoutCost = {
     type: "turn/result",

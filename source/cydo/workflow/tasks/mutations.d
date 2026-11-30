@@ -28,7 +28,7 @@ import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, Er
 	TaskStatus, TaskWakeWrite, UndoPreviewMessage,
 	UndoResultMessage, Watermark, WsMessage, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
 import cydo.workflow.history.operations : NativeSessionState, HistoryOperation,
@@ -2743,6 +2743,7 @@ unittest
 		@property void onNativeSessionStarted(void delegate(string)) {}
 		@property void onOutput(void delegate(TranslatedEvent)) {}
 		@property string startupFailure() { return null; }
+		@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 		@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 		@property void onStderr(void delegate(string)) {}
 		@property void onExit(void delegate(int) callback) { exitCallback = callback; }

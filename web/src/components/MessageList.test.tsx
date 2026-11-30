@@ -8,6 +8,7 @@ import { ownedRoots } from "../test-support/preactAct";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import { MessageList } from "./MessageList";
+import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { DevModeContext } from "../devMode";
 import {
@@ -1409,35 +1410,84 @@ describe("MessageList task diagnostics", () => {
 });
 
 describe("MessageList turn results", () => {
+  function resultMessageList(
+    resultData: Partial<NonNullable<DisplayMessage["resultData"]>>,
+  ) {
+    return (
+      <LocalFileContext.Provider
+        value={{
+          tid: 1,
+          baseDir: "/w",
+          ancestorPaths: [],
+          openInFileViewer: vi.fn(),
+        }}
+      >
+        <MessageListWithTaskLinks
+          taskTid={1}
+          messages={[
+            {
+              id: "result",
+              type: "result",
+              content: [],
+              resultData: {
+                subtype: "error_during_execution",
+                isError: true,
+                numTurns: 1,
+                durationMs: 0,
+                totalCostUsd: 0,
+                usage: { input_tokens: 0, output_tokens: 0 },
+                ...resultData,
+              },
+            },
+          ]}
+          replacementEvents={new Map()}
+          blocks={new Map()}
+          isProcessing={false}
+          bandStatus=""
+        />
+      </LocalFileContext.Provider>
+    );
+  }
+
   function renderResult(
     resultData: Partial<NonNullable<DisplayMessage["resultData"]>>,
   ) {
-    return renderToString(
-      <MessageListWithTaskLinks
-        taskTid={1}
-        messages={[
-          {
-            id: "result",
-            type: "result",
-            content: [],
-            resultData: {
-              subtype: "error_during_execution",
-              isError: true,
-              numTurns: 1,
-              durationMs: 0,
-              totalCostUsd: 0,
-              usage: { input_tokens: 0, output_tokens: 0 },
-              ...resultData,
-            },
-          },
-        ]}
-        replacementEvents={new Map()}
-        blocks={new Map()}
-        isProcessing={false}
-        bandStatus=""
-      />,
-    );
+    return renderToString(resultMessageList(resultData));
   }
+
+  it.each([
+    ["/w/profile #2?100%/.claude.json", undefined],
+    ["/w/profile #2?100%/.claude.json", "/w/profile #2?100%/.claude.json.bak"],
+    ["/w/a\n\nb\rc/.claude.json", "/w/d\r\ne\n\nf/.claude.json.bak"],
+  ])("links invalid config %j and backup %j", async (path, backupPath) => {
+    const result = resultMessageList({
+      startupFailureReason: "config_file_invalid",
+      invalidConfigFile: {
+        path,
+        is_global: true,
+        backup_searched: true,
+        ...(backupPath ? { backup_path: backupPath } : {}),
+      },
+    });
+    const root = roots.create();
+    // Parsing serialized HTML normalizes carriage returns.
+    await act(() => {
+      render(result, root);
+    });
+
+    expect(root.querySelector(".result-header")?.textContent).toContain(
+      "Refused to start: config_file_invalid",
+    );
+    const links = Array.from(
+      root.querySelectorAll<HTMLAnchorElement>(".local-file-link-label"),
+    );
+    const paths = backupPath ? [path, backupPath] : [path];
+    expect(links.map((link) => link.textContent)).toEqual(paths);
+    expect(
+      links.map((link) => new URL(link.href).searchParams.get("path")),
+    ).toEqual(paths);
+    expect(root.textContent.includes("Backup:")).toBe(Boolean(backupPath));
+  });
 
   it("shows a turn the user stopped as a neutral divider, not a failure", () => {
     const html = renderResult({ endReason: "interrupted" });

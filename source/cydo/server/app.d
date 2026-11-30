@@ -6373,6 +6373,7 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	@property void onOutput(void delegate(TranslatedEvent) dg) { outputHandler_ = dg; }
 	string startupFailure_;
 	@property string startupFailure() { return startupFailure_; }
+	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!ExecFailure execFailureForTest;
 	@property Nullable!ExecFailure execFailure() { return execFailureForTest; }
 	void delegate(string) stderrHandler;

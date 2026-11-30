@@ -1516,6 +1516,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property string startupFailure() { return startupFailure_; }
+	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }

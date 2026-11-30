@@ -108,6 +108,8 @@ export interface DisplayMessage {
     apiErrorType?: string;
     apiErrorCode?: string;
     deferredToolUse?: NonNullable<ResultMessage["deferred_tool_use"]>;
+    startupFailureReason?: string;
+    invalidConfigFile?: NonNullable<ResultMessage["invalid_config_file"]>;
   };
   // Rate limit fields
   rateLimitInfo?: {
