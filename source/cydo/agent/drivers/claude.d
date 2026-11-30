@@ -25,7 +25,7 @@ import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseCla
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
-import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource,
+import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -1693,7 +1693,7 @@ struct ToolPermissionRequest
 /// Claude Code session using stream-json protocol.
 class ClaudeCodeSession : AgentSession, UsageSource
 {
-	private ModelSpec current_;
+	private string lastRequestedEffort_;
 	private AgentProcess process;
 	private string nativeSessionId_;
 	private string resumeSessionId_;
@@ -1736,7 +1736,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private HeldMessage[] heldMessages_;
 	/// Control requests we sent and await the CLI's answer to, by request_id.
-	private Promise!JSONFragment[string] pendingControlRequests_;
+	private struct PendingControlRequest
+	{
+		Promise!JSONFragment promise;
+		string refusal;
+	}
+
+	private PendingControlRequest[string] pendingControlRequests_;
 	private Promise!void initialized_;
 	/// Whether this CLI version supports in-process `rewind_conversation`.
 	/// Unknown until the version is known and, for an unseen version, the
@@ -1914,7 +1920,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
 		historyPathRegistrar_ = historyPathRegistrar;
-		current_ = ModelSpec(ModelSpecFields(config.model, config.effort));
+		lastRequestedEffort_ = config.effort;
 		resumeSessionId_ = resumeSessionId;
 
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
@@ -1947,8 +1953,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			});
 			auto unanswered = pendingControlRequests_;
 			pendingControlRequests_ = null;
-			foreach (_, promise; unanswered)
-				promise.reject(new Exception("Claude exited before answering"));
+			foreach (_, request; unanswered)
+				request.promise.reject(new Exception("Claude exited before answering"));
 			if (exitHandler)
 				exitHandler(status);
 		};
@@ -2624,47 +2630,43 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}).ignoreResult();
 	}
 
-	Promise!void setModel(ModelSpec next)
+	Promise!void setModel(ModelChange change)
 	{
 		import cydo.protocol : SessionMetadataEvent;
 
 		assert(modelSwitch_ is null, "A Claude model switch is already pending");
-		if (inputClosed)
+		if (inputClosed || !betweenTurns)
 			return reject!void(new Exception(betweenTurnsRejection));
-		if (next == current_)
-			return resolve();
-		if (next.model.length == 0 && current_.model.length > 0)
-			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
-		if (next.effort.length == 0 && current_.effort.length > 0)
-			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
-		if (!betweenTurns)
-			return reject!void(new Exception(betweenTurnsRejection));
+		if (!change.effort.isNull && change.effort.get.length == 0 && lastRequestedEffort_.length > 0)
+			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
 		auto switched = new Promise!void;
 		updateTurnState(() { modelSwitch_ = switched; });
 
 		Promise!void applyEffort()
 		{
-			if (next.effort == current_.effort)
+			if (change.effort.isNull)
 				return resolve();
-			static struct Settings { string effortLevel; }
+			auto effort = normalizeClaudeEffort(change.effort.get);
+			static struct Settings { JSONFragment effortLevel; }
 			static struct Request { string subtype; Settings settings; }
-			return sendControlRequest(Request("apply_flag_settings", Settings(next.effort)))
-				.then((JSONFragment _) { current_.effort = next.effort; });
+			auto setting = JSONFragment(effort.length ? toJson(effort) : "null");
+			return sendControlRequest(Request("apply_flag_settings", Settings(setting)), "Claude couldn't change effort")
+				.then((JSONFragment _) { lastRequestedEffort_ = effort; });
 		}
 
 		Promise!void applyModel()
 		{
-			if (next.model == current_.model)
+			if (change.model.isNull)
 				return applyEffort();
+			auto model = change.model.get;
 			static struct Request { string subtype; string model; }
 			@JSONPartial static struct Response { string model; }
-			return sendControlRequest(Request("set_model", next.model))
+			return sendControlRequest(Request("set_model", model.length ? model : "default"), "Claude couldn't switch model")
 				.then((JSONFragment response) {
-					current_.model = jsonParse!Response(response.json).model;
 					SessionMetadataEvent metadata;
-					metadata.model = current_.model;
+					metadata.model = jsonParse!Response(response.json).model;
 					emitEvent(TranslatedEvent(toJson(metadata), null));
 					return applyEffort();
 				});
@@ -2695,7 +2697,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		return switched;
 	}
 
-	private Promise!JSONFragment sendControlRequest(Request)(Request request)
+	private Promise!JSONFragment sendControlRequest(Request)(Request request,
+		string refusal = "Claude refused the control request")
 	{
 		if (inputClosed)
 			return reject!JSONFragment(new Exception("agent input is closed"));
@@ -2704,7 +2707,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		static struct Envelope { string type; string request_id; Request request; }
 		auto requestId = randomUUID().toString();
 		auto promise = new Promise!JSONFragment;
-		pendingControlRequests_[requestId] = promise;
+		pendingControlRequests_[requestId] = PendingControlRequest(promise, refusal);
 		try
 			process.sendMessage(toJson(Envelope("control_request", requestId, request)));
 		catch (Exception e)
@@ -2745,10 +2748,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		auto awaiting = *promise;
 		pendingControlRequests_.remove(answer.request_id);
 		if (answer.subtype == "success")
-			awaiting.fulfill(answer.response);
+			awaiting.promise.fulfill(answer.response);
 		else
-			awaiting.reject(new Exception("Claude refused the control request: "
-				~ answer.error));
+			awaiting.promise.reject(new Exception(awaiting.refusal ~ ": " ~ answer.error));
 		return true;
 	}
 
@@ -10278,45 +10280,60 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.testing : drainNextTicks;
-	import cydo.protocol : SessionMetadataEvent;
+	import cydo.protocol : CommandOutputEvent, SessionMetadataEvent;
 	import std.algorithm : canFind;
 	import std.file : mkdir, readText, rmdirRecurse, tempDir;
 	import std.path : buildPath;
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	enum original = "claude-sonnet-4-6";
+	enum original = "claude-haiku-5-5";
 	enum requested = "claude-opus-4-8";
 	enum acked = "claude-opus-4-8-acked";
+	alias Value = Nullable!string;
+	struct Case { ModelChange change; string label; }
 	foreach (case_; [
-		[requested, "high", "model"],
-		[original, "low", "effort"],
-		[requested, "low", "both"],
-		[original, "high", "same"],
-		[requested, "", "clear"],
-		[requested, "low", "error"],
+		Case(ModelChange(model: Value(requested)), "model"),
+		Case(ModelChange(effort: Value(" LOW ")), "effort"),
+		Case(ModelChange(Value(requested), Value("low")), "both"),
+		Case(ModelChange(Value(original), Value("high")), "same"),
+		Case(ModelChange(model: Value(original)), "restore-launch-model"),
+		Case(ModelChange(model: Value("")), "default-model"),
+		Case(ModelChange(Value(requested), Value("")), "clear"),
+		Case(ModelChange(effort: Value("")), "clear-unset"),
+		Case(ModelChange(Value(requested), Value("low")), "error"),
 	])
 	{
+		const label = case_.label;
 		auto root = buildPath(tempDir(), "cydo-claude-model-" ~ randomUUID().toString());
 		mkdir(root);
 		scope(exit) rmdirRecurse(root);
 		auto transcript = buildPath(root, "stdin.jsonl");
 		auto session = new ClaudeCodeSession("cat",
 			wrapperPrefix: ["sh", "-c", "exec cat > \"$1\"", "record-stdin", transcript],
-			config: SessionConfig(model: original, effort: "high"));
+			config: SessionConfig(model: original, effort: label == "clear-unset" ? "" : "high"));
 		scope(exit) endAndAwaitExit(session);
 		answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
 
 		TranslatedEvent[] outputs;
 		session.onOutput = (TranslatedEvent event) { outputs ~= event; };
+		if (label == "restore-launch-model")
+		{
+			// A native slash command reports output without going through setModel.
+			session.translateLiveLine(`{"type":"user","uuid":"native-model-output","isReplay":true,`
+				~ `"message":{"role":"user","content":"<local-command-stdout>Set model to `
+				~ requested ~ `</local-command-stdout>"}}`);
+			assert(outputs.length == 1);
+			assert(jsonParse!CommandOutputEvent(outputs[0].translated).text == "Set model to " ~ requested);
+			outputs = null;
+		}
 		bool fulfilled;
 		string error;
-		session.setModel(ModelSpec(ModelSpecFields(case_[0], case_[1])))
+		session.setModel(case_.change)
 			.then(() { fulfilled = true; }, (Exception e) { error = e.msg; })
 			.ignoreResult();
 		drainNextTicks();
 
-		const label = case_[2];
 		enum heldUuid = "00000000-0000-4000-8000-000000000040";
 		const bool holdPrompt = label == "both" || label == "error";
 		bool received;
@@ -10334,35 +10351,42 @@ unittest
 				&& session.queuedCommands_.length == 0);
 		}
 		string[] expected;
-		if (label == "model" || label == "both" || label == "error")
+		auto sendsModel = !case_.change.model.isNull && label != "clear";
+		auto sendsEffort = !case_.change.effort.isNull && label != "clear" && label != "error";
+		if (sendsModel)
 		{
 			assert(!fulfilled && outputs.length == 0, label);
 			auto id = pendingUsageTestRequestId(session);
+			auto model = label == "default-model" ? "default" : case_.change.model.get;
 			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
-				~ ",\"request\":{\"subtype\":\"set_model\",\"model\":" ~ toJson(requested) ~ "}}";
+				~ ",\"request\":{\"subtype\":\"set_model\",\"model\":" ~ toJson(model) ~ "}}";
 			answerUsageTestRequest(session, label == "error"
 				? "\"subtype\":\"error\",\"error\":\"model denied\""
 				: "\"subtype\":\"success\",\"response\":{\"model\":" ~ toJson(acked) ~ "}");
 		}
-		if (label == "effort" || label == "both")
+		if (sendsEffort)
 		{
 			assert(!fulfilled, label);
 			if (holdPrompt)
 				assert(!received && session.heldMessages_.length == 1
 					&& session.queuedCommands_.length == 0);
 			auto id = pendingUsageTestRequestId(session);
+			auto effort = label == "clear-unset" ? "null" : label == "same" ? `"high"` : `"low"`;
 			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
-				~ ",\"request\":{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":\"low\"}}}";
+				~ ",\"request\":{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":" ~ effort ~ "}}}";
 			answerUsageTestRequest(session, "\"subtype\":\"success\"");
 		}
 		assert(fulfilled == (label != "clear" && label != "error"), label);
 		if (label == "clear")
+		{
 			assert(error.canFind("End the task to clear it."), error);
+			assert(session.lastRequestedEffort_ == "high");
+		}
 		else if (label == "error")
-			assert(error.canFind("model denied"), error);
+			assert(error == "Claude couldn't switch model: model denied", error);
 		else
 			assert(error.length == 0, error);
-		if (label == "model" || label == "both")
+		if (sendsModel && label != "error")
 		{
 			assert(outputs.length == 1, label);
 			auto metadata = jsonParse!SessionMetadataEvent(outputs[0].translated);
@@ -10468,7 +10492,7 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null", "discard-stdin"],
-		config: SessionConfig(model: "initial"));
+		config: SessionConfig(model: "initial", effort: "high"));
 	scope(exit) endAndAwaitExit(session);
 	answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
 	session.rewindSupported_ = true;
@@ -10478,16 +10502,17 @@ unittest
 	enum b = "00000000-0000-4000-8000-000000000042";
 	enum init = `{"type":"system","subtype":"init","session_id":"s","cwd":"/tmp","model":"initial","claude_code_version":"fixture"}`;
 	enum result = `{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s"}`;
-	auto next = ModelSpec(ModelSpecFields("initial", "low"));
+	auto next = ModelChange(effort: Nullable!string("low"));
 	void observe(string uuid, string state)
 	{
 		session.translateLiveLine(`{"type":"command_lifecycle","command_uuid":`
 			~ toJson(uuid) ~ `,"state":` ~ toJson(state) ~ "}");
 	}
-	void expectBusy()
+	auto unchanged = ModelChange(effort: Nullable!string("high"));
+	void expectBusy(ModelChange change)
 	{
 		string error;
-		session.setModel(next).then(() { assert(false, "Busy Claude accepted a switch"); },
+		session.setModel(change).then(() { assert(false, "Busy Claude accepted a switch"); },
 			(Exception e) { error = e.msg; }).ignoreResult();
 		drainNextTicks();
 		assert(error == betweenTurnsRejection && !session.canRewindConversation, error);
@@ -10495,7 +10520,7 @@ unittest
 
 	assert(session.canRewindConversation);
 	session.sendMessage([ContentBlock("text", "A")], nativeSubmissionUuid: a).ignoreResult();
-	expectBusy();
+	expectBusy(next);
 	observe(a, "queued");
 	observe(a, "started");
 	session.translateLiveLine(init);
@@ -10503,16 +10528,17 @@ unittest
 	observe(b, "queued");
 	session.translateLiveLine(result);
 	observe(a, "completed");
-	expectBusy();
+	expectBusy(next);
 	observe(b, "started");
-	expectBusy();
+	expectBusy(next);
 	session.translateLiveLine(init);
 	session.translateLiveLine(result);
 	observe(b, "completed");
 	assert(session.canRewindConversation && availability == [false, true]);
 
 	session.translateLiveLine(init);
-	expectBusy();
+	expectBusy(next);
+	expectBusy(unchanged);
 	session.translateLiveLine(result);
 	assert(session.canRewindConversation && availability == [false, true, false, true]);
 	bool switched;
@@ -10546,7 +10572,7 @@ unittest
 		answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
 		bool switched;
 		Exception switchFailure, receiptFailure;
-		session.setModel(ModelSpec(ModelSpecFields("initial", "low")))
+		session.setModel(ModelChange(effort: Nullable!string("low")))
 			.then(() { switched = true; }, (Exception e) { switchFailure = e; }).ignoreResult();
 		session.sendMessage([ContentBlock("text", "held")])
 			.then((AgentSubmissionReceipt) { assert(false, "A cancelled send reached stdin"); },

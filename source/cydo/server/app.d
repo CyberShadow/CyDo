@@ -97,8 +97,8 @@ import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.agent.drivers.claude : ClaudeCodeSession;
+	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
+import cydo.agent.drivers.claude : ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
@@ -130,11 +130,42 @@ import cydo.workflow.history.jsonl_store : findNextUserUuid,
 	HistoryForkDestination;
 import cydo.workflow.workspace.worktree;
 
+private string[] changedTaskOverrides(const TaskOverrides current, const TaskOverrides replacement)
+{
+	import std.traits : FieldNameTuple;
+
+	string[] changed;
+	foreach (field; FieldNameTuple!TaskOverrides)
+		if (__traits(getMember, current, field) != __traits(getMember, replacement, field))
+			changed ~= field;
+	return changed;
+}
+
+private string validateLiveOverrideChange(string[] changed, bool supportsLive, bool submissionInFlight,
+	string driverDisplayName, string* errorField)
+{
+	import std.algorithm : filter, map;
+	import std.array : array;
+
+	auto restartFields = changed.filter!(field => field != "model_class" && field != "effort").array;
+	if (restartFields.length > 0)
+	{
+		*errorField = restartFields.length == 1 ? restartFields[0] : null;
+		return "End the task to change " ~ restartFields.map!taskOverrideLabel.join(", ");
+	}
+	*errorField = changed.length == 1 ? changed[0] : null;
+	if (!supportsLive)
+		return driverDisplayName ~ " can't switch models in a running session. End the task to change.";
+	if (submissionInFlight)
+		return betweenTurnsRejection;
+	*errorField = null;
+	return null;
+}
+
 private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
-	const TaskTypeDef inherited, const TaskOverrides replacement, bool alive, bool interactive,
+	const TaskTypeDef inherited, const TaskOverrides replacement, bool interactive,
 	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
 {
-	import std.algorithm : canFind, map;
 	import std.traits : FieldNameTuple;
 
 	string reject(string field, string reason)
@@ -144,21 +175,11 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 		return reason;
 	}
 
-	string[] changed;
-	foreach (field; FieldNameTuple!TaskOverrides)
-		if (__traits(getMember, td.overrides, field) != __traits(getMember, replacement, field))
-			changed ~= field;
-	if (changed.length == 0)
-		return null;
-	if (alive)
-		return reject(changed.length == 1 ? changed[0] : null,
-			"End the task to change " ~ changed.map!taskOverrideLabel.join(", "));
-
 	TaskOverrides privilegedChanges;
 	TaskOverrides sandboxChanges;
 	foreach (field; FieldNameTuple!TaskOverrides)
 	{
-		if (!changed.canFind(field))
+		if (__traits(getMember, td.overrides, field) == __traits(getMember, replacement, field))
 			continue;
 		static if (field == "prompt_template" || field == "system_prompt_template")
 		{
@@ -336,6 +357,7 @@ class App
 	private DraftConnection[WebSocketAdapter] draftConnections;
 	private ubyte[32][int] acceptanceClearedDrafts;
 	private bool[int] pendingHistoryOperations;
+	private bool[int] liveModelWrites;
 	private TaskData[int] tasks;
 	private Persistence persistence;
 	private TaskLifecycle taskLifecycle;
@@ -1838,26 +1860,79 @@ class App
 
 	private void handleSetTaskOverridesMsg(WebSocketAdapter ws, WsMessage json)
 	{
-		auto td = json.tid in tasks;
-		string error;
-		string errorField;
+		auto tid = json.tid;
+		auto td = tid in tasks;
 		if (td is null)
-			error = "Task does not exist";
-		else if (td.overrides == json.overrides)
+			return finishTaskWrite(ws, json, "Task does not exist");
+
+		auto changed = changedTaskOverrides(td.overrides, json.overrides);
+		if (tid in liveModelWrites)
+			return finishTaskWrite(ws, json, "A model change is already in progress",
+				changed.length == 1 ? changed[0] : null);
+		if (changed.length == 0)
 			return finishTaskWrite(ws, json);
-		else
+
+		void persist()
 		{
-			try
-				error = validateOverridesForTask(td, json.overrides, taskAlive(json.tid), td.draft, &errorField);
-			catch (Exception e)
-				error = e.msg;
+			tasks[tid].overrides = json.overrides;
+			persistence.setOverrides(tid, toJson(json.overrides));
+			broadcastTaskUpdate(tid);
+			finishTaskWrite(ws, json);
 		}
-		if (error.length > 0)
-			return finishTaskWrite(ws, json, error, errorField);
-		td.overrides = json.overrides;
-		persistence.setOverrides(json.tid, toJson(td.overrides));
-		broadcastTaskUpdate(json.tid);
-		finishTaskWrite(ws, json);
+
+		auto session = sessionForTask(tid);
+		auto alive = session !is null && session.alive;
+		string errorField;
+		ModelChange change;
+		try
+		{
+			if (alive)
+			{
+				auto agent = agentForTask(tid);
+				auto error = validateLiveOverrideChange(changed, agent.supportsLiveModelChange,
+					td.browserSubmissionInFlight,
+					displayNameForDriver(agent.driver), &errorField);
+				if (error.length > 0)
+					return finishTaskWrite(ws, json, error, errorField);
+			}
+
+			ModelSpec next;
+			auto error = validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
+			if (error.length > 0)
+				return finishTaskWrite(ws, json, error, errorField);
+			if (alive)
+			{
+				import std.algorithm : canFind;
+
+				auto modelChanged = changed.canFind("model_class");
+				if (modelChanged)
+					change.model = next.model;
+				if (modelChanged || changed.canFind("effort"))
+					change.effort = next.effort;
+				assert(!change.model.isNull || !change.effort.isNull);
+			}
+		}
+		catch (Exception e)
+			return finishTaskWrite(ws, json, e.msg, errorField);
+
+		if (!alive)
+			return persist();
+
+		liveModelWrites[tid] = true;
+		void rejectSwitch(Exception e)
+		{
+			liveModelWrites.remove(tid);
+			finishTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null);
+		}
+		Promise!void switched;
+		try
+			switched = session.setModel(change);
+		catch (Exception e)
+			return rejectSwitch(e);
+		switched.then(() {
+			liveModelWrites.remove(tid);
+			persist();
+		}, &rejectSwitch).except(&failFast).ignoreResult();
 	}
 
 	private void validateSettingsWorkspace(string workspace)
@@ -1868,8 +1943,10 @@ class App
 	}
 
 	private string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
-		bool alive, string description, string* errorField)
+		string description, string* errorField, ModelSpec* resolvedModel = null)
 	{
+		import std.algorithm : canFind;
+
 		validateSettingsWorkspace(td.workspace);
 		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
 		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
@@ -1878,7 +1955,7 @@ class App
 		auto ep = entryPoints.byName(td.entryPoint);
 		auto dirs = taskTypeCatalog.promptSearchPath(td.projectPath);
 		auto driver = resolveConfiguredAgent(config, td.agentName).driver;
-		return validateTaskOverrides(config, td, def, replacement, alive,
+		auto error = validateTaskOverrides(config, td, def, replacement,
 			types.isInteractive(entryPoints, td.taskType), driver, (string field) {
 				auto output = taskPathResolver.outputPath(td);
 				if (field == "prompt_template")
@@ -1895,6 +1972,26 @@ class App
 						singletons: singletons, sourceOverride: replacement.system_prompt_template);
 				}
 			}, errorField);
+		if (error.length)
+			return error;
+		auto effortChanged = td.overrides.effort != replacement.effort;
+		auto modelChanged = td.overrides.model_class != replacement.model_class;
+		if (!effortChanged && !modelChanged)
+			return null;
+
+		auto agent = tryAgentByName(td.agentName);
+		assert(agent !is null);
+		auto spec = TaskSessionRunner.resolveTaskModel(td, agent, def, replacement);
+		auto levels = agent.effortLevels;
+		auto validationEffort = driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
+		if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
+		{
+			*errorField = effortChanged ? "effort" : "model_class";
+			return "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
+		}
+		if (resolvedModel !is null)
+			*resolvedModel = spec;
+		return null;
 	}
 
 	private TaskSettingsDefaultsScope resolveSnapshotSettings(string[] dirs)
@@ -2196,7 +2293,7 @@ class App
 					proposed.agentName = agentName;
 					proposed.entryPoint = ep.name;
 					proposed.taskType = ep.resolvedType;
-					error = validateOverridesForTask(&proposed, json.overrides, false, extractContentText(blocks), &errorField);
+					error = validateOverridesForTask(&proposed, json.overrides, extractContentText(blocks), &errorField);
 				}
 			}
 			catch (Exception e)
@@ -4051,13 +4148,17 @@ class App
 	/// Returns null if the agent name isn't in config (orphan task).
 	private Agent tryAgentForTask(int tid)
 	{
-		auto td = &tasks[tid];
-		if (auto p = td.agentName in agentsByName)
+		return tryAgentByName(tasks[tid].agentName);
+	}
+
+	private Agent tryAgentByName(string name)
+	{
+		if (auto p = name in agentsByName)
 			return *p;
-		auto a = tryCreateConfiguredAppAgent(td.agentName);
+		auto a = tryCreateConfiguredAppAgent(name);
 		if (!a)
 			return null;
-		agentsByName[td.agentName] = a;
+		agentsByName[name] = a;
 		return a;
 	}
 
@@ -5424,6 +5525,7 @@ class App
 				displayName,
 				execPath.length > 0,
 				driverSupportsEffort(driver),
+				a.supportsLiveModelChange,
 				models,
 			);
 		}
@@ -6067,7 +6169,7 @@ version (unittest) private final class TestCodexPromptAgent : CodexAgent
 
 version (unittest) private class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
 {
-	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	Promise!AgentSubmissionReceipt[] gates;
 	string[] correlations;
@@ -9762,6 +9864,7 @@ unittest
 		assert(configured.length > 0 && configured[0].driver == driver);
 		auto agent = configured[0];
 		assert(agent.supports_effort == (driver != "copilot"));
+		assert(agent.supports_live_model_change == (driver != "copilot"));
 		if (name == "claude")
 		{
 			assert(agent.models.length == 4);
@@ -16466,19 +16569,19 @@ unittest // The sandbox gate rejects each loosening field and accepts tightening
 		auto replacement = jsonParse!TaskOverrides(changes);
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto error = validateTaskOverrides(config, &td, inherited, replacement,
-			false, false, AgentDriver.claude, null);
+			false, AgentDriver.claude, null);
 		assert(error.canFind(taskOverrideLabel(field)) && error.canFind("sandbox.allow_privileged_task_overrides"), error);
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		assert(validateTaskOverrides(config, &td, inherited, replacement,
-			false, false, AgentDriver.claude, null) is null, field);
+			false, AgentDriver.claude, null) is null, field);
 	}
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 	inherited.read_only = false;
 	auto tightening = jsonParse!TaskOverrides(`{"read_only":true,"unsandboxed_command_execution":"no"}`);
 	assert(validateTaskOverrides(config, &td, inherited, tightening,
-		false, false, AgentDriver.claude, null) is null);
+		false, AgentDriver.claude, null) is null);
 }
 
 unittest // Opting into loosening cannot make a shared worktree writable.
@@ -16493,42 +16596,24 @@ unittest // Opting into loosening cannot make a shared worktree writable.
 	auto inherited = TaskTypeDef(name: "worker", read_only: true);
 	auto replacement = jsonParse!TaskOverrides(`{"read_only":false}`);
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null);
+		false, AgentDriver.claude, null);
 	assert(error.canFind("Read-only") && error.canFind("sandbox.allow_privileged_task_overrides"), error);
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	string errorField;
 	error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null, &errorField);
+		false, AgentDriver.claude, null, &errorField);
 	assert(errorField == "read_only" && error == "A shared worktree cannot be made writable. "
 		~ "Reset the override or use a task with its own worktree.", error);
 	replacement.model_class = "large";
 	string compoundErrorField;
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null, &compoundErrorField) == error);
+		false, AgentDriver.claude, null, &compoundErrorField) == error);
 	assert(compoundErrorField == "read_only");
 
 	td.worktreeTid = td.tid;
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null) is null);
-}
-
-unittest // An alive task rejects changes, including clearing an existing override.
-{
-	import configy.attributes : SetInfo;
-	import std.algorithm : canFind;
-
-	CydoConfig config;
-	config.agents = ["claude": AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude))];
-	auto td = TaskData(1, "", "");
-	td.overrides.model_class = "small";
-	auto inherited = TaskTypeDef(name: "worker");
-
-	assert(validateTaskOverrides(config, &td, inherited, td.overrides,
-		true, false, AgentDriver.claude, null) is null);
-	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
-		true, false, AgentDriver.claude, null);
-	assert(error.canFind("Model"), error);
+		false, AgentDriver.claude, null) is null);
 }
 
 unittest // A first message freezes its template. A stopped task can change its role template.
@@ -16547,21 +16632,20 @@ unittest // A first message freezes its template. A stopped task can change its 
 	td.overrides.system_prompt_template = "Role";
 
 	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
-		false, false, AgentDriver.claude, null);
+		false, AgentDriver.claude, null);
 	assert(error == "The first message template cannot change after the first message", error);
 
 	auto replacement = td.overrides;
 	replacement.system_prompt_template.nullify();
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null) is null);
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		true, false, AgentDriver.claude, null).canFind("System prompt template"));
+		false, AgentDriver.claude, null) is null);
+
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	replacement.system_prompt_template = "Updated role";
 	bool validated;
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, (string field) {
+		false, AgentDriver.claude, (string field) {
 			assert(field == "system_prompt_template");
 			validated = true;
 		}) is null && validated);
@@ -16587,11 +16671,11 @@ unittest // A launched, stopped task can change or reset isolation settings.
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		assert(validateTaskOverrides(config, &td, inherited, replacement,
-			false, false, AgentDriver.claude, null) is null);
+			false, AgentDriver.claude, null) is null);
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		assert(validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
-			false, false, AgentDriver.claude, null) is null);
+			false, AgentDriver.claude, null) is null);
 	}}
 }
 
@@ -16606,7 +16690,7 @@ unittest // A disabled gate permits clearing a stored sandbox-loosening override
 	td.overrides.read_only = false;
 	auto inherited = TaskTypeDef(name: "worker", read_only: true);
 	assert(validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
-		false, false, AgentDriver.claude, null) is null);
+		false, AgentDriver.claude, null) is null);
 }
 
 unittest // A template validation error names both the field and the unknown variable.
@@ -16623,7 +16707,7 @@ unittest // A template validation error names both the field and the unknown var
 		`{"prompt_template":"{{ read_only }}"}`);
 	string errorField;
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, (string field) {
+		false, AgentDriver.claude, (string field) {
 			assert(field == "prompt_template");
 			throw new Exception("Unknown variable read_only");
 		}, &errorField);
@@ -16646,12 +16730,12 @@ unittest // Native subagents conflict with a type that can create CyDo tasks.
 	];
 	auto replacement = jsonParse!TaskOverrides(`{"allow_native_subagents":true}`);
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null);
+		false, AgentDriver.claude, null);
 	assert(error.canFind("Native subagents"), error);
 
 	replacement.allow_native_subagents = false;
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null) is null);
+		false, AgentDriver.claude, null) is null);
 }
 
 unittest // Copilot rejects an effort override that a driver with effort support accepts.
@@ -16668,11 +16752,11 @@ unittest // Copilot rejects an effort override that a driver with effort support
 	auto inherited = TaskTypeDef(name: "worker");
 	auto replacement = jsonParse!TaskOverrides(`{"effort":"high"}`);
 	assert(validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null) is null);
+		false, AgentDriver.claude, null) is null);
 
 	td.agentName = "copilot";
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.copilot, null);
+		false, AgentDriver.copilot, null);
 	assert(error.canFind("effort"), error);
 }
 
@@ -16688,7 +16772,7 @@ unittest // The sandbox verdict override accepts literal verdicts only.
 	auto replacement = jsonParse!TaskOverrides(
 		`{"unsandboxed_command_execution":"{{ default }}"}`);
 	auto error = validateTaskOverrides(config, &td, inherited, replacement,
-		false, false, AgentDriver.claude, null);
+		false, AgentDriver.claude, null);
 	assert(error.canFind("unsandboxed commands"), error);
 }
 
@@ -16910,4 +16994,567 @@ unittest
 			drainNextTicks();
 		}
 	}
+}
+
+@("Live model override validation enforces the idle supporting task boundary")
+unittest
+{
+	import std.algorithm : canFind;
+
+	string field;
+	assert(validateLiveOverrideChange(["model_class", "effort"], true, false,
+		"Claude", &field).length == 0);
+	assert(validateLiveOverrideChange(["model_class", "read_only"], true, false,
+		"Claude", &field).canFind("End the task to change"));
+	assert(field == "read_only");
+	field = null;
+	assert(validateLiveOverrideChange(["model_class"], false, false,
+		"Copilot", &field).canFind("Copilot can't switch models"));
+	assert(field == "model_class");
+	field = null;
+	assert(validateLiveOverrideChange(["effort"], true, true,
+		"Claude", &field).canFind("Model can be switched between turns"));
+	assert(field == "effort");
+}
+
+version (unittest) private final class GatedModelChangeSession : GatedSubmissionSession
+{
+	ModelChange[] requests;
+	Promise!void gate;
+
+	override Promise!void setModel(ModelChange change)
+	{
+		requests ~= change;
+		gate = new Promise!void;
+		return gate;
+	}
+}
+
+@("App sends reach the driver during a switch and overrides persist only on acceptance")
+unittest
+{
+	import std.algorithm : canFind;
+
+	foreach (outcome; ["fulfilled", "rejected", "unsupported"])
+	{
+		auto supported = outcome != "unsupported";
+		auto success = outcome == "fulfilled";
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(tempDir());
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = supported ? "claude" : "copilot";
+		if (!supported)
+			app.config.agents["copilot"] = AgentConfig(
+				driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+
+		auto session = new GatedModelChangeSession;
+		app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+			TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+				taskTypeCatalog: app.taskTypeCatalog));
+		auto request = WsMessage(type: "set_task_overrides", tid: tid,
+			correlation_id: "live-model", overrides: TaskOverrides(
+				model_class: Nullable!string("claude-opus-4-8")));
+		auto oldRow = app.persistence.loadTasks()[0].overrides;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(task.overrides == TaskOverrides.init);
+		assert(app.persistence.loadTasks()[0].overrides == oldRow);
+
+		if (!supported)
+		{
+			assert(session.requests.length == 0);
+			assert(fixture.socket.sent.length == 1);
+			auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+			assert(result.error.canFind("Copilot can't switch models"));
+			assert(result.error_field == "model_class");
+			assertTaskWriteResult(fixture.socket.sent[0], request, result.error);
+			continue;
+		}
+		assert(fixture.socket.sent.length == 0);
+		assert(session.requests.length == 1 && session.requests[0].model.get == "claude-opus-4-8");
+
+		auto concurrent = request;
+		concurrent.correlation_id = "concurrent-model";
+		concurrent.overrides.model_class = "claude-sonnet-4-6";
+		app.handleWsMessage(fixture.socket, toJson(concurrent));
+		assert(session.requests.length == 1);
+		assert(fixture.socket.sent.length == 1);
+		auto rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+		assert(rejected.error.canFind("already in progress"));
+		assertTaskWriteResult(fixture.socket.sent[0], concurrent, rejected.error);
+		fixture.socket.sent = null;
+
+		foreach (prompt; ["first", "second"])
+			app.sendPreparedTaskMessage(tid, session, [ContentBlock("text", prompt)],
+				captureUndoSnapshot: false, nonce: prompt).ignoreResult();
+		assert(session.sendCalls == 2 && session.correlations == ["first", "second"]);
+
+		if (success)
+			session.gate.fulfill();
+		else
+			session.gate.reject(new Exception("model denied by CLI"));
+		drainNextTicks();
+
+		assert(tid !in app.liveModelWrites);
+
+		if (success)
+		{
+			assert(task.overrides == request.overrides);
+			assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides)
+				== request.overrides);
+			assert(fixture.socket.sent.length == 2);
+			auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+			assert(update.type == "task_updated" && update.task.tid == tid
+				&& update.task.overrides == request.overrides);
+			assertTaskWriteResult(fixture.socket.sent[1], request);
+		}
+		else
+		{
+			assert(task.overrides == TaskOverrides.init);
+			assert(app.persistence.loadTasks()[0].overrides == oldRow);
+			assert(fixture.socket.sent.length == 1);
+			auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+			assert(result.error_field == "model_class");
+			assertTaskWriteResult(fixture.socket.sent[0], request, "model denied by CLI");
+		}
+		session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		session.accept(1, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+	}
+}
+
+@("An effort-only live write after a keep-context mode switch keeps the running model")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto root = buildPath(tempDir(), "cydo-live-override-mode-switch");
+	mkdirRecurse(root);
+	scope(exit) rmdirRecurse(root);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto definitions = buildPath(root, "task-types.yaml");
+	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
+		~ "  destination-mode:\n    model_class: model-b\n");
+	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog.reloadGlobal();
+	auto session = new GatedModelChangeSession;
+	auto runner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	app.taskSessionRunner = runner;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.taskType = "source-mode";
+	assert(runner.resolveTaskModel(task).model == "model-a");
+
+	// Keep-context commits the new task type while keeping the running session.
+	task.taskType = "destination-mode";
+	app.persistence.setTaskType(tid, task.taskType);
+	assert(runner.resolveTaskModel(task).model == "model-b");
+	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		correlation_id: "effort-after-mode-switch",
+		overrides: TaskOverrides(effort: Nullable!string("low")));
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1);
+	assert(session.requests[0].model.isNull && session.requests[0].effort.get == "low");
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(task.overrides == request.overrides);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+}
+
+@("Live model writes reach the driver even when the new override matches a reloaded default")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto root = buildPath(tempDir(), "cydo-live-override-reloaded-default");
+	mkdirRecurse(root);
+	scope(exit) rmdirRecurse(root);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto definitions = buildPath(root, "task-types.yaml");
+	enum prefix = "task_types:\n  current-mode:\n    model_class: ";
+	write(definitions, prefix ~ "model-a\n");
+	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog.reloadGlobal();
+	auto session = new GatedModelChangeSession;
+	auto runner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	app.taskSessionRunner = runner;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.taskType = "current-mode";
+	assert(runner.resolveTaskModel(task).model == "model-a");
+
+	write(definitions, prefix ~ "model-b\n");
+	app.taskTypeCatalog.reloadGlobal();
+	app.taskTypeCatalog.reloadProjects();
+	assert(runner.resolveTaskModel(task).model == "model-b");
+	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		correlation_id: "explicit-reloaded-default",
+		overrides: TaskOverrides(model_class: Nullable!string("model-b")));
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1 && session.requests[0].model.get == "model-b");
+	assert(!session.requests[0].effort.isNull && session.requests[0].effort.get == "");
+	assert(task.overrides == TaskOverrides.init);
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+
+	write(definitions, prefix ~ "model-c\n");
+	app.taskTypeCatalog.reloadGlobal();
+	app.taskTypeCatalog.reloadProjects();
+	request.correlation_id = "reset-to-current-default";
+	request.overrides = TaskOverrides.init;
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 2 && session.requests[1].model.get == "model-c");
+	assert(!session.requests[1].effort.isNull && session.requests[1].effort.get == "");
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(task.overrides == TaskOverrides.init);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+}
+
+@("Explicit effort matching the current mode default reaches the driver before a later reset")
+unittest
+{
+	import cydo.runtime.config : ModelSpecFields;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto root = buildPath(tempDir(), "cydo-live-override-effort-reset");
+	mkdirRecurse(root);
+	scope(exit) rmdirRecurse(root);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto definitions = buildPath(root, "task-types.yaml");
+	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
+		~ "  destination-mode:\n    model_class: alias-high\n");
+	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog.reloadGlobal();
+	app.agentsByName["claude"].setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
+	auto session = new GatedModelChangeSession;
+	auto runner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	app.taskSessionRunner = runner;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.taskType = "destination-mode";
+	assert(runner.resolveTaskModel(task).effort == "high");
+
+	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		correlation_id: "explicit-mode-effort",
+		overrides: TaskOverrides(effort: Nullable!string("high")));
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1 && session.requests[0].model.isNull);
+	assert(session.requests[0].effort.get == "high");
+	session.gate.fulfill();
+	drainNextTicks();
+	auto accepted = task.overrides;
+
+	task.taskType = "source-mode";
+	app.persistence.setTaskType(tid, task.taskType);
+	request.correlation_id = "reset-effort";
+	request.overrides = TaskOverrides.init;
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 2 && session.requests[1].model.isNull);
+	assert(!session.requests[1].effort.isNull && session.requests[1].effort.get == "");
+	enum error = "Effort can't be cleared on a running task. End the task to clear it.";
+	session.gate.reject(new Exception(error));
+	drainNextTicks();
+	auto reply = fixture.socket.sent[$ - 1];
+	assertTaskWriteResult(reply, request, error);
+	assert(jsonParse!TaskWriteResultMessage(reply).error_field == "effort");
+	assert(task.overrides == accepted && app.persistence.loadTasks()[0].overrides == toJson(accepted));
+}
+
+@("Live override writes supply the model and effort selected by their changed keys")
+unittest
+{
+	import cydo.runtime.config : ModelSpecFields;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto root = buildPath(tempDir(), "cydo-live-override-codex-fallback");
+	mkdirRecurse(root);
+	scope(exit) rmdirRecurse(root);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto defs = environment.get("CYDO_TEST_DEFS", "defs");
+	auto definitions = buildPath(root, "task-types.yaml");
+	write(definitions, "task_types:\n  fallback-mode:\n    model_class: \"\"\n");
+	app.taskTypeCatalog = new TaskTypeCatalog(defs, definitions, (string) => true);
+	app.taskTypeCatalog.reloadGlobal();
+	auto task = &app.tasks[tid];
+	auto session = new GatedModelChangeSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	task.agentName = "test";
+	task.taskType = "fallback-mode";
+	app.agentsByName["test"].setModelAliases(["with-effort": ModelSpec(ModelSpecFields("resolved", "high"))]);
+	assert(app.taskSessionRunner.resolveTaskModel(task).model == "codex-mini-latest");
+
+	void apply(string id, TaskOverrides overrides, ModelChange expected)
+	{
+		auto count = session.requests.length;
+		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: id,
+			overrides: overrides);
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(session.requests.length == count + 1);
+		assert(session.requests[$ - 1] == expected);
+		session.gate.fulfill();
+		drainNextTicks();
+		assert(app.persistence.loadTasks()[0].overrides == toJson(overrides));
+		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	}
+
+	auto empty = TaskOverrides.init;
+	auto highAlias = TaskOverrides(model_class: Nullable!string("with-effort"));
+	auto low = TaskOverrides(effort: Nullable!string("low"));
+	auto explicitModel = TaskOverrides(model_class: Nullable!string("with-effort"), effort: low.effort);
+	apply("model-only-alias", highAlias, ModelChange(Nullable!string("resolved"), Nullable!string("high")));
+	apply("both-keys", low, ModelChange(Nullable!string("codex-mini-latest"), low.effort));
+	apply("model-only-with-effort", explicitModel, ModelChange(Nullable!string("resolved"), low.effort));
+	apply("reset-model", low, ModelChange(Nullable!string("codex-mini-latest"), low.effort));
+	apply("effort-only-with-fallback", empty, ModelChange(effort: Nullable!string("")));
+	auto count = session.requests.length;
+	auto identical = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "identical-live");
+	app.handleWsMessage(fixture.socket, toJson(identical));
+	assert(session.requests.length == count);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], identical);
+}
+
+@("Override validation rejects invalid Claude effort before live and dead writes")
+unittest
+{
+	import cydo.runtime.config : ModelSpecFields;
+
+	foreach (alive; [true, false])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:");
+		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(tempDir());
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = "claude";
+		app.agentsByName["claude"].setModelAliases([
+			"bad-alias": ModelSpec(ModelSpecFields("some-model", "invalid-effort-probe")),
+		]);
+		auto session = new GatedModelChangeSession;
+		app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+			TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+				taskTypeCatalog: app.taskTypeCatalog));
+		if (!alive)
+			session.deliverServerExit(0);
+		auto before = app.persistence.loadTasks()[0].overrides;
+		foreach (field; ["effort", "model_class"])
+		{
+			TaskOverrides overrides;
+			if (field == "effort")
+				overrides.effort = "invalid-effort-probe";
+			else
+				overrides.model_class = "bad-alias";
+			auto request = WsMessage(type: "set_task_overrides", tid: tid,
+				correlation_id: field, overrides: overrides);
+			app.handleWsMessage(fixture.socket, toJson(request));
+			assert(session.requests.length == 0 && task.overrides == TaskOverrides.init);
+			assert(app.persistence.loadTasks()[0].overrides == before);
+			auto reply = fixture.socket.sent[$ - 1];
+			assertTaskWriteResult(reply, request,
+				"Invalid effort 'invalid-effort-probe'. Choose low, medium, high, xhigh, max, med, ultracode.");
+			assert(jsonParse!TaskWriteResultMessage(reply).error_field == field);
+		}
+	}
+}
+
+@("Claude override validation accepts launch-parser spellings and preserves the raw write")
+unittest
+{
+	import cydo.runtime.config : ModelSpecFields;
+
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(tempDir());
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].agentName = "claude";
+	app.agentsByName["claude"].setModelAliases([
+		"padded-effort": ModelSpec(ModelSpecFields("some-model", " low ")),
+	]);
+	auto session = new GatedModelChangeSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "effort-spelling");
+	foreach (raw; ["LOW", " low ", "\ufeffMED\u2028", " UltraCode "])
+	{
+		auto before = session.requests.length;
+		request.overrides.effort = raw;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(session.requests.length == before + 1 && session.requests[$ - 1].effort.get == raw);
+		session.gate.fulfill();
+		drainNextTicks();
+		assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	}
+
+	request.overrides = TaskOverrides(model_class: Nullable!string("padded-effort"));
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 5 && session.requests[$ - 1].effort.get == " low ");
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+}
+
+@("Codex override validation accepts model-defined effort")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(tempDir());
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].agentName = "test";
+	auto session = new GatedModelChangeSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "custom-effort",
+		overrides: TaskOverrides(effort: Nullable!string("model-defined-effort")));
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1 && session.requests[0].model.isNull);
+	assert(session.requests[0].effort.get == "model-defined-effort");
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+}
+
+@("An earlier browser prompt rejects a model write before it reaches the driver")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(tempDir());
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto session = new GatedModelChangeSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		correlation_id: "live-model", overrides: TaskOverrides(
+			model_class: Nullable!string("live-model")));
+
+	app.tasks[tid].agentName = "test";
+	enum nonce = "00000000-0000-4000-8000-000000000020";
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "message", tid: tid,
+		correlation_id: nonce, content: JSONFragment(toJson([ContentBlock("text", "prompt")])))));
+	assert(session.sendCalls == 0 && app.tasks[tid].browserSubmissionInFlight);
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 0 && fixture.socket.sent.length == 1);
+	assertTaskWriteResult(fixture.socket.sent[0], request, betweenTurnsRejection);
+	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]).error_field == "model_class");
+
+	drainNextTicks();
+	assert(session.sendCalls == 1 && app.tasks[tid].overrides == TaskOverrides.init);
+	session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(!app.tasks[tid].browserSubmissionInFlight);
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1);
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(app.tasks[tid].overrides == request.overrides);
+}
+
+@("An unchanged override write cannot bypass a pending switch")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(tempDir());
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto session = new GatedModelChangeSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		correlation_id: "live-model", overrides: TaskOverrides(
+			model_class: Nullable!string("live-model")));
+
+	TaskOverrides original;
+	original.model_class = "original-model";
+	app.tasks[tid].overrides = original;
+	app.persistence.setOverrides(tid, toJson(original));
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1 && fixture.socket.sent.length == 0);
+	auto unchanged = request;
+	unchanged.correlation_id = "same-as-persisted";
+	unchanged.overrides = original;
+	app.handleWsMessage(fixture.socket, toJson(unchanged));
+	assert(session.requests.length == 1 && fixture.socket.sent.length == 1);
+	assertTaskWriteResult(fixture.socket.sent[0], unchanged, "A model change is already in progress");
+	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]).error_field is null);
+	assert(app.persistence.loadTasks()[0].overrides == toJson(original));
+	fixture.socket.sent = null;
+
+	session.gate.fulfill();
+	drainNextTicks();
+	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+	assert(fixture.socket.sent.length == 2);
+	assertTaskWriteResult(fixture.socket.sent[1], request);
+}
+
+@("A dead session releases its rejected model write before the next edit")
+unittest
+{
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(tempDir());
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto session = new GatedModelChangeSession;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app, false,
+		TaskSessionRunnerHost(agentForTask: &app.agentForTask,
+			taskTypeCatalog: app.taskTypeCatalog));
+	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		correlation_id: "live-model", overrides: TaskOverrides(
+			model_class: Nullable!string("live-model")));
+
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(tid in app.liveModelWrites);
+	session.deliverServerExit(1);
+	session.gate.reject(new Exception("Claude exited before answering"));
+	drainNextTicks();
+	assert(tid !in app.liveModelWrites && fixture.socket.sent.length == 1);
+	assertTaskWriteResult(fixture.socket.sent[0], request, "Claude exited before answering");
+	assert(app.tasks[tid].overrides == TaskOverrides.init);
+	request.correlation_id = "dead-model";
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1);
+	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+	request.correlation_id = "dead-effort";
+	request.overrides.effort = "low";
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 1);
+	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 }

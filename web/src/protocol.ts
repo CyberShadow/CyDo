@@ -362,6 +362,7 @@ export interface AgentInfo {
   display_name?: string;
   is_available?: boolean;
   supports_effort?: boolean;
+  supports_live_model_change?: boolean;
   models?: ModelChoice[];
 }
 

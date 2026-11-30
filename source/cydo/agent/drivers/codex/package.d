@@ -42,7 +42,7 @@ public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TranslatedEvent;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, SubmissionHistoryCancelled, betweenTurnsRejection;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -2616,22 +2616,23 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		drainPendingMessages();
 	}
 
-	Promise!void setModel(ModelSpec next)
+	Promise!void setModel(ModelChange change)
 	{
 		import cydo.protocol : SessionMetadataEvent;
-
-		if (next.model.length == 0 && currentModel.length > 0)
-			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
-		if (next.effort.length == 0 && currentEffort.length > 0)
-			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
 		if (inputClosed || !betweenTurns)
 			return reject!void(new Exception(betweenTurnsRejection));
 
-		currentEffort = next.effort;
-		if (next.model != currentModel)
+		assert(change.model.isNull || change.model.get.length > 0,
+			"The resolved Codex model is never empty");
+		auto effort = change.effort.get(currentEffort);
+		if (effort.length == 0 && currentEffort.length > 0)
+			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
+
+		currentEffort = effort;
+		if (!change.model.isNull && change.model.get != currentModel)
 		{
-			currentModel = next.model;
+			currentModel = change.model.get;
 			SessionMetadataEvent metadata;
 			metadata.model = currentModel;
 			output_.publish(TranslatedEvent(toJson(metadata), null));
@@ -7793,7 +7794,9 @@ SCRIPT", "shutdown-codex", release];
 @("Codex turn starts carry the selected model and omit unset effort")
 unittest
 {
+	import core.exception : AssertError;
 	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : assertThrown;
 	import cydo.protocol : SessionMetadataEvent;
 	import std.algorithm : canFind;
 	import std.json : parseJSON;
@@ -7813,28 +7816,40 @@ unittest
 			models ~= jsonParse!SessionMetadataEvent(event.translated).model;
 	};
 	bool fulfilled;
-	test.session.setModel(ModelSpec(ModelSpecFields("model", "high")))
+	test.session.setModel(ModelChange(Nullable!string("model"), Nullable!string("")))
+		.then(() { fulfilled = true; }).ignoreResult();
+	drainNextTicks();
+	assert(fulfilled && models.length == 0 && test.session.currentEffort == "");
+	assertThrown!AssertError(test.session.setModel(ModelChange(model: Nullable!string(""))));
+
+	fulfilled = false;
+	test.session.setModel(ModelChange(effort: Nullable!string("high")))
 		.then(() { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models.length == 0);
 	fulfilled = false;
-	test.session.setModel(ModelSpec(ModelSpecFields("live-model", "low")))
+	test.session.setModel(ModelChange(Nullable!string("live-model"), Nullable!string("low")))
 		.then(() { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models == ["live-model"]);
 
 	string rejection;
-	test.session.setModel(ModelSpec(ModelSpecFields("live-model")))
+	test.session.setModel(ModelChange(effort: Nullable!string("")))
 		.then(() { assert(false, "Clearing effort should have rejected"); },
 			(Exception e) { rejection = e.msg; }).ignoreResult();
 	drainNextTicks();
 	assert(rejection.canFind("End the task to clear it."), rejection);
-	assert(models == ["live-model"]);
+	assert(models == ["live-model"] && test.session.currentEffort == "low");
 
+	fulfilled = false;
+	test.session.setModel(ModelChange(model: Nullable!string("model-only")))
+		.then(() { fulfilled = true; }).ignoreResult();
+	drainNextTicks();
+	assert(fulfilled && models == ["live-model", "model-only"]);
 	test.submit("next");
 	auto request = test.connection.takeRequest!TurnStartParams("turn/start", "next");
 	auto params = jsonParse!TurnStartParams(request.params.toJson());
-	assert(params.model == "live-model" && params.effort == "low");
+	assert(params.model == "model-only" && params.effort == "low");
 }
 
 @("Codex effort-only switches retain the launch fallback")
@@ -7849,8 +7864,7 @@ unittest
 	test.respondThenComplete();
 	drainNextTicks();
 
-	auto next = (new CodexAgent).resolveModelSpec("");
-	next.effort = "low";
+	auto next = ModelChange(effort: Nullable!string("low"));
 	bool accepted;
 	test.session.setModel(next).then(() { accepted = true; }).ignoreResult();
 	drainNextTicks();
@@ -7861,34 +7875,17 @@ unittest
 	assert(params.model == baseline.model && params.effort == "low");
 }
 
-@("Codex rejects an empty replacement for an explicit running model")
-unittest
-{
-	import cydo.foundation.testing : drainNextTicks;
-
-	auto test = new TestCodexEchoOrder;
-	test.echo();
-	test.respondThenComplete();
-	drainNextTicks();
-	string rejection;
-	test.session.setModel(ModelSpec.init)
-		.then(() { assert(false, "Clearing the running model must reject"); },
-			(Exception e) { rejection = e.msg; }).ignoreResult();
-	drainNextTicks();
-	assert(rejection == "Model can't be cleared on a running task. End the task to clear it.");
-}
-
 @("Codex rejects switching with queued, unaccepted, or running turns")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	auto next = ModelSpec(ModelSpecFields("changed", "low"));
-	void expectBusy(CodexSession session)
+	auto next = ModelChange(Nullable!string("changed"), Nullable!string("low"));
+	void expectBusy(CodexSession session, ModelChange change)
 	{
 		auto original = session.currentModel;
 		string error;
-		session.setModel(next).then(() { assert(false, "Busy Codex accepted a switch"); },
+		session.setModel(change).then(() { assert(false, "Busy Codex accepted a switch"); },
 			(Exception e) { error = e.msg; }).ignoreResult();
 		drainNextTicks();
 		assert(error == betweenTurnsRejection && session.currentModel == original, error);
@@ -7898,19 +7895,25 @@ unittest
 		1, SessionConfig.init, "SYSTEM");
 	queued.sendMessage([ContentBlock("text", "queued")]).ignoreResult();
 	assert(queued.pendingMessages_.length == 1);
-	expectBusy(queued);
+	expectBusy(queued, next);
 	queued.invalidatePendingSubmittedMessages();
 	drainNextTicks();
 
 	auto test = new TestCodexEchoOrder;
-	expectBusy(test.session);
+	expectBusy(test.session, next);
 	test.session.handleTurnStarted(TurnRef("turn"), null);
 	test.echo();
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
-	expectBusy(test.session);
+	expectBusy(test.session, next);
+	auto equal = ModelChange(model: Nullable!string(test.session.currentModel));
+	expectBusy(test.session, equal);
 	test.complete();
 	drainNextTicks();
+	bool unchangedAccepted;
+	test.session.setModel(equal).then(() { unchangedAccepted = true; }).ignoreResult();
+	drainNextTicks();
+	assert(unchangedAccepted && test.connection.sentMessages.length == 0);
 	bool accepted;
 	test.session.setModel(next).then(() { accepted = true; }).ignoreResult();
 	drainNextTicks();
@@ -7918,5 +7921,5 @@ unittest
 	test.submit("switched");
 	auto request = test.connection.takeRequest!TurnStartParams("turn/start", "switched");
 	auto params = jsonParse!TurnStartParams(request.params.toJson());
-	assert(params.model == next.model && params.effort == next.effort);
+	assert(params.model == next.model.get && params.effort == next.effort.get);
 }

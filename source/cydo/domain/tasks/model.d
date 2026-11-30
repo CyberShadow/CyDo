@@ -1211,6 +1211,12 @@ struct TaskData
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
 	/// Browser nonce delivery leases held until the matching submission settles.
 	ulong[string] inFlightUiNonceLineage;
+
+	bool browserSubmissionInFlight() const
+	{
+		import std.algorithm : canFind;
+		return inFlightUiNonceLineage.byValue.canFind(history.lineage);
+	}
 	ProcessLaunch launch;
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
 	HistoryStore history;     // unified: JSONL file events + live stdout events
@@ -2002,6 +2008,7 @@ struct AgentInfoEntry
 	string display_name;   // "Claude Code", "Codex", "Copilot"
 	bool is_available;
 	bool supports_effort;
+	bool supports_live_model_change;
 	ModelChoice[] models;
 }
 

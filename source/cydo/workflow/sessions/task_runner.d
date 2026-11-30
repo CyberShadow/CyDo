@@ -21,7 +21,7 @@ import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, SessionSubmissionCancelled, TaskWakeFailed;
+	MessageSource, ModelChange, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -1148,7 +1148,7 @@ public:
 		auto singletonsSummary = formatCompactSingletonToolSummary(singletons);
 		if (typeDef !is null || !td.overrides.model_class.isNull || !td.overrides.effort.isNull)
 		{
-			auto spec = resolveTaskModel(td, taskAgent, patched);
+			auto spec = resolveTaskModel(td, taskAgent, patched, td.overrides);
 			sessionConfig.model = spec.model;
 			sessionConfig.effort = spec.effort;
 		}
@@ -2216,17 +2216,24 @@ public:
 
 	ModelSpec resolveTaskModel(const TaskData* td)
 	{
-		return resolveTaskModel(td, host_.agentForTask(td.tid), currentTaskTypeDef(td));
+		return resolveTaskModel(td, td.overrides);
 	}
 
-	private ModelSpec resolveTaskModel(const TaskData* td, Agent agent, TaskTypeDef def)
+	ModelSpec resolveTaskModel(const TaskData* td, const TaskOverrides overrides)
 	{
-		auto modelClass = td.overrides.model_class.isNull
+		auto inherited = inheritedTaskTypeDef(td);
+		return resolveTaskModel(td, host_.agentForTask(td.tid),
+			inherited is null ? TaskTypeDef.init : *inherited, overrides);
+	}
+
+	package(cydo) static ModelSpec resolveTaskModel(const TaskData* td, Agent agent, TaskTypeDef def, const TaskOverrides overrides)
+	{
+		auto modelClass = overrides.model_class.isNull
 			? resolveModelClass(def.model_class, td.workspace, td.agentName)
-			: td.overrides.model_class.get;
+			: overrides.model_class.get;
 		auto spec = agent.resolveModelSpec(modelClass);
-		if (!td.overrides.effort.isNull)
-			spec.effort = td.overrides.effort.get;
+		if (!overrides.effort.isNull)
+			spec.effort = overrides.effort.get;
 		enforce(spec.effort.length == 0 || driverSupportsEffort(agent.driver),
 			"Agent '" ~ td.agentName ~ "' does not support model effort. Clear the effort setting.");
 		return spec;
@@ -4676,7 +4683,7 @@ unittest
 
 version (unittest) class YieldGateTestSession : AgentSession
 {
-	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	void delegate(TranslatedEvent) outputCallback;
 	void delegate(int) exitCallback;
@@ -6746,7 +6753,7 @@ unittest
 
 version (unittest) private final class DeferredExitTestSession : AgentSession
 {
-	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
 	import cydo.protocol : ContentBlock;
 

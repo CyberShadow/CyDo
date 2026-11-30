@@ -34,7 +34,7 @@ import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, Ite
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
 	TurnStopEvent, UsageInfo;
 import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, SubmissionHistoryCancelled;
+	MessageSource, ModelChange, SubmissionHistoryCancelled;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1101,7 +1101,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 
 class CopilotSession : AgentSession, SdkSessionHandler
 {
-	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	private SdkProcess server;
 	private int tid;
