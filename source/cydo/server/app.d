@@ -635,9 +635,9 @@ class App
 			},
 			upsertSessionMetaCache: (string driverName, string profileRoot,
 				string sessionId, long mtime, string projectPath, string title,
-				bool hasMessages) {
+				bool hasMessages, string ownerSessionId) {
 				persistence.upsertSessionMetaCache(driverName, profileRoot, sessionId,
-					mtime, projectPath, title, hasMessages);
+					mtime, projectPath, title, hasMessages, ownerSessionId);
 			},
 			reportDiscoveryFailures: &reportDiscoveryFailures,
 		));

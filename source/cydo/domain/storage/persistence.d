@@ -281,6 +281,10 @@ struct Persistence
 			"ALTER TABLE tasks ADD COLUMN resource_id TEXT NOT NULL DEFAULT '';" ~
 			"ALTER TABLE tasks ADD COLUMN resource_tool_use_id TEXT NOT NULL DEFAULT '';" ~
 			"CREATE UNIQUE INDEX tasks_resource ON tasks(parent_tid, resource_kind, resource_id) WHERE resource_kind != '';",
+
+			// Migration 42: recognize child sessions when rebuilding the Codex cache.
+			"ALTER TABLE session_meta_cache ADD COLUMN owner_session_id TEXT NOT NULL DEFAULT '';" ~
+			"DELETE FROM session_meta_cache WHERE driver = 'codex';",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -761,27 +765,28 @@ struct Persistence
 		string projectPath;
 		string title;
 		bool hasMessages;
+		string ownerSessionId;
 	}
 
 	CacheRow[] loadSessionMetaCache()
 	{
 		CacheRow[] result;
-		foreach (string driverName, string profileRoot, string sessionId, long mtime, string projectPath, string title, int hasMessages;
-			db.stmt!"SELECT driver, profile_root, session_id, mtime, project_path, title, has_messages FROM session_meta_cache".iterate())
+		foreach (string driverName, string profileRoot, string sessionId, long mtime, string projectPath, string title, int hasMessages, string ownerSessionId;
+			db.stmt!"SELECT driver, profile_root, session_id, mtime, project_path, title, has_messages, owner_session_id FROM session_meta_cache".iterate())
 		{
 			result ~= CacheRow(driverName, profileRoot, sessionId, mtime, projectPath,
-				title, hasMessages != 0);
+				title, hasMessages != 0, ownerSessionId);
 		}
 		return result;
 	}
 
 	void upsertSessionMetaCache(string driverName, string profileRoot,
 		string sessionId, long mtime, string projectPath, string title,
-		bool hasMessages)
+		bool hasMessages, string ownerSessionId = "")
 	{
-		db.stmt!"INSERT OR REPLACE INTO session_meta_cache (driver, profile_root, session_id, mtime, project_path, title, has_messages) VALUES (?, ?, ?, ?, ?, ?, ?)"
+		db.stmt!"INSERT OR REPLACE INTO session_meta_cache (driver, profile_root, session_id, mtime, project_path, title, has_messages, owner_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 			.exec(driverName, profileRoot, sessionId, mtime, projectPath, title,
-				hasMessages ? 1 : 0);
+				hasMessages ? 1 : 0, ownerSessionId);
 	}
 
 	void deleteSessionMetaCacheEntry(string driverName, string profileRoot,
@@ -799,13 +804,13 @@ struct Persistence
 }
 
 version (unittest)
-version (unittest)
-private void removeResourceSchema(ref Persistence persistence)
+private void removeVirtualTaskSchema(ref Persistence persistence)
 {
 	persistence.db.db.exec("DROP INDEX tasks_resource;" ~
 		"ALTER TABLE tasks DROP COLUMN resource_kind;" ~
 		"ALTER TABLE tasks DROP COLUMN resource_id;" ~
-		"ALTER TABLE tasks DROP COLUMN resource_tool_use_id;");
+		"ALTER TABLE tasks DROP COLUMN resource_tool_use_id;" ~
+		"ALTER TABLE session_meta_cache DROP COLUMN owner_session_id;");
 }
 
 unittest
@@ -996,7 +1001,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 42);
+	assert(userVersion == 43);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1109,7 +1114,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 42);
+	assert(userVersion == 43);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1129,12 +1134,12 @@ unittest
 			remove(dbPath);
 	{
 		auto legacy = Persistence(dbPath, Durability.fast);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("INSERT INTO session_meta_cache VALUES " ~
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Stale Codex title', 0), " ~
 			"('copilot', '/profiles/one', 'same-id', 2, '/workspace', 'Stale Copilot title', 0), " ~
 			"('other', '/profiles/one', 'same-id', 3, '/workspace', 'Other session', 1);"
 		);
-		removeResourceSchema(legacy);
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
 		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
@@ -1150,12 +1155,12 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 42);
+	assert(userVersion == 43);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
 
-@("Upgrading from schema 37 invalidates Claude and Copilot metadata")
+@("Upgrading from schema 37 invalidates Claude, Copilot, and Codex metadata")
 unittest
 {
 	import std.path : buildPath;
@@ -1170,8 +1175,10 @@ unittest
 			"/workspace", "Copilot title", true);
 		legacy.upsertSessionMetaCache("codex", "/profiles/one", "same-id", 3,
 			"/workspace", "Codex title", true);
+		legacy.upsertSessionMetaCache("other", "/profiles/one", "same-id", 4,
+			"/workspace", "Other title", true);
 		dropDraftImageSchema(legacy);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 37;");
 	}
 
@@ -1179,12 +1186,12 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 42);
+	assert(userVersion == 43);
 	assert(persistence.loadSessionMetaCache() ==
-		[Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true)]);
+		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
 
-@("Migration 38 invalidates only Copilot metadata")
+@("Upgrading from schema 38 invalidates Copilot and Codex metadata")
 unittest
 {
 	import std.algorithm : sort;
@@ -1200,8 +1207,10 @@ unittest
 			"/workspace", "Stale Copilot title", true);
 		legacy.upsertSessionMetaCache("codex", "/profiles/one", "same-id", 3,
 			"/workspace", "Codex title", true);
+		legacy.upsertSessionMetaCache("other", "/profiles/one", "same-id", 4,
+			"/workspace", "Other title", true);
 		dropDraftImageSchema(legacy);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 38;");
 	}
 
@@ -1209,12 +1218,12 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 42);
+	assert(userVersion == 43);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
 		Persistence.CacheRow("claude", "/profiles/one", "same-id", 1, "/workspace", "Claude title", true),
-		Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true),
+		Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true),
 	]);
 }
 
@@ -1234,7 +1243,7 @@ unittest
 		auto old = Persistence(path, Durability.fast);
 		old.createTask("workspace", "project");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yield_gates_nagged;");
-		removeResourceSchema(old);
+		removeVirtualTaskSchema(old);
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
@@ -1306,7 +1315,7 @@ unittest
 	{
 		auto legacy = Persistence(dbPath, Durability.fast);
 		tid = legacy.createTask("workspace", "project");
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
 		legacy.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
@@ -1322,7 +1331,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 42);
+	assert(userVersion == 43);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1681,7 +1690,7 @@ unittest
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		dropImportableIdentitySchema(legacy);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 31;");
 	}
 	auto row = Persistence(path, Durability.fast).loadTasks()[0];
@@ -1726,7 +1735,7 @@ unittest
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		dropImportableIdentitySchema(legacy);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 33;");
 	}
 
@@ -1736,7 +1745,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 42);
+		assert(userVersion == 43);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1774,7 +1783,7 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 		legacy.setAgentSessionId(draft, "opened-before-acceptance");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		dropImportableIdentitySchema(legacy);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 34;");
 	}
 	{
@@ -1838,7 +1847,7 @@ unittest
 			if (row.tid == completedTid)
 				completed = row;
 		dropImportableIdentitySchema(legacy);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 36;");
 	}
 
@@ -1850,7 +1859,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [42]);
+	assert(versions == [43]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2001,7 +2010,7 @@ unittest
 	int tid;
 	{
 		auto legacy = Persistence(path, Durability.fast);
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		dropDraftImageSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 39;");
 		tid = legacy.createTask("workspace", "/project");
@@ -2009,7 +2018,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 42);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 43);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2029,7 +2038,7 @@ unittest
 	auto path = buildPath(scratch.path, "fixture.sqlite");
 	{
 		auto fixture = Persistence(path, Durability.fast);
-		removeResourceSchema(fixture);
+		removeVirtualTaskSchema(fixture);
 		fixture.db.db.exec("PRAGMA writable_schema = ON;" ~
 			"UPDATE sqlite_master SET sql = replace(sql, " ~
 			"'task_type TEXT NOT NULL DEFAULT ''blank''', 'task_type TEXT NOT NULL DEFAULT ''conversation''') " ~
@@ -2051,7 +2060,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 42);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 43);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2101,7 +2110,7 @@ unittest // Resource identities leave existing sibling tasks unkeyed.
 			legacy.setTitle(child, title);
 			legacy.db.stmt!"UPDATE tasks SET parent_tid = ? WHERE tid = ?".exec(parent, child);
 		}
-		removeResourceSchema(legacy);
+		removeVirtualTaskSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 41;");
 	}
 
@@ -2152,4 +2161,38 @@ unittest // SQLite rejects duplicate resource identities even outside the alloca
 	insert.exec(parent);
 	auto failure = collectException!SQLiteException(insert.exec(parent));
 	assert(failure !is null && failure.code == SQLITE_CONSTRAINT);
+}
+
+unittest
+{
+	import std.algorithm.sorting : sort;
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto scratch = TestDir("a");
+	auto dbPath = buildPath(scratch.path, "cydo-codex-owner-migration.sqlite");
+	{
+		auto legacy = Database(dbPath);
+		legacy.db.exec(sessionMetaCacheSchema);
+		legacy.db.exec("INSERT INTO session_meta_cache VALUES " ~
+			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Codex session', 1), " ~
+			"('claude', '/profiles/one', 'same-id', 2, '/workspace', 'Claude session', 1), " ~
+			"('copilot', '/profiles/one', 'same-id', 3, '/workspace', 'Copilot session', 0);");
+		legacy.db.exec("PRAGMA user_version = 42;");
+	}
+	scope (exit) remove(dbPath);
+
+	auto persistence = Persistence(dbPath, Durability.fast);
+	int userVersion;
+	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
+		userVersion = value;
+	assert(userVersion == 43);
+
+	auto rows = persistence.loadSessionMetaCache();
+	rows.sort!((a, b) => a.driverName < b.driverName);
+	assert(rows == [
+		Persistence.CacheRow("claude", "/profiles/one", "same-id", 2, "/workspace", "Claude session", true, ""),
+		Persistence.CacheRow("copilot", "/profiles/one", "same-id", 3, "/workspace", "Copilot session", false, ""),
+	]);
 }

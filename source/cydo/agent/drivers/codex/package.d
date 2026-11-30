@@ -1094,8 +1094,25 @@ class CodexAgent : DriverServedHistoryAgent
 		static struct SessionMetaProbe
 		{
 			@JSONPartial
-			static struct Payload { string cwd; }
+			static struct Payload
+			{
+				string cwd;
+				@JSONOptional JSONFragment source;
+			}
 			Payload payload;
+		}
+
+		@JSONPartial
+		static struct ChildSourceProbe
+		{
+			@JSONPartial
+			static struct Subagent
+			{
+				@JSONPartial
+				static struct ThreadSpawn { @JSONOptional string parent_thread_id; }
+				@JSONOptional ThreadSpawn thread_spawn;
+			}
+			@JSONOptional Subagent subagent;
 		}
 
 		SessionMeta meta;
@@ -1110,7 +1127,13 @@ class CodexAgent : DriverServedHistoryAgent
 				if (meta.projectPath.length == 0 && evidence.probe.isSessionMeta)
 				{
 					try
-						meta.projectPath = jsonParse!SessionMetaProbe(lineStr).payload.cwd;
+						{
+						auto payload = jsonParse!SessionMetaProbe(lineStr).payload;
+						meta.projectPath = payload.cwd;
+						if (payload.source && payload.source.json[0] == '{')
+							meta.ownerSessionId = jsonParse!ChildSourceProbe(payload.source.json)
+								.subagent.thread_spawn.parent_thread_id;
+					}
 					catch (Exception) {}
 				}
 				if (!meta.hasMessages && evidence.user.isTurnBoundary)
@@ -1211,6 +1234,34 @@ class CodexAgent : DriverServedHistoryAgent
 `;
 		write(path, header ~ outputOnly ~ prompt);
 		assert(agent.readSessionMeta(session).title == "Add a regression test.");
+	}
+
+	unittest
+	{
+		import std.file : remove, tempDir, write;
+		import std.path : buildPath;
+		import std.uuid : randomUUID;
+		import cydo.agent.drivers.codex.history_fixtures : codexV1ChildHeader, codexV2ChildHeader;
+
+		auto scratch = TestDir("a");
+		auto path = buildPath(scratch.path, "cydo-codex-owner-meta.jsonl");
+		enum rootHeader = `{"type":"session_meta","payload":{"cwd":"/workspace","source":"vscode"}}`;
+		write(path, rootHeader ~ "\n");
+		scope (exit) remove(path);
+
+		auto agent = new CodexAgent();
+		auto session = DiscoveredSession("01a226c8-d971-7153-a970-15754f74eb07", 0, path);
+		auto rootMeta = agent.readSessionMeta(session);
+		assert(rootMeta.projectPath == "/workspace");
+		assert(rootMeta.ownerSessionId == "");
+
+		session.sessionId = "01a226c8-db15-79d1-8435-e3edb1a1e409";
+		write(path, codexV1ChildHeader);
+		assert(agent.readSessionMeta(session).ownerSessionId == "01a226c8-d971-7153-a970-15754f74eb07");
+
+		session.sessionId = "01a22d90-2ed2-7dc2-bc9b-79149dde99b8";
+		write(path, codexV2ChildHeader);
+		assert(agent.readSessionMeta(session).ownerSessionId == "01a22d90-2e6d-7ea2-9ee1-b3c5847cf777");
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass,

@@ -77,6 +77,7 @@ struct SessionMeta
 	string title;       /// Driver-resolved display title: native rename, auto title, or first user message.
 	string projectPath; /// Starting working directory as recorded in the session content
 	bool hasMessages;   /// A user message was found. Implies a non-empty title.
+	string ownerSessionId; /// Native parent session ID, empty for a root session.
 }
 
 enum PersistedHistoryBoundaryKind

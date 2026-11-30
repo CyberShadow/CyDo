@@ -23,7 +23,7 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.resolver : checkedAgentExecutable, isConfiguredAgentName, resolveConfiguredAgent;
 import cydo.agent.contract : Agent, DiscoveredSession, NativeSessionMetadataAgent, SessionMeta;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
-import cydo.domain.storage.persistence : Persistence;
+import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
@@ -100,7 +100,7 @@ struct DiscoveryServiceHost
 		deleteSessionMetaCacheEntry;
 	void delegate(string driverName, string profileRoot) deleteSessionMetaCacheGroup;
 	void delegate(string driverName, string profileRoot, string sessionId,
-		long mtime, string projectPath, string title, bool hasMessages)
+		long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId)
 		upsertSessionMetaCache;
 	void delegate(string[string] errorsByWorkspace) reportDiscoveryFailures;
 }
@@ -138,6 +138,7 @@ struct ScannedSessionRecord
 	bool hasMessages = true;
 	bool metaReadFailed;
 	string nativeTitle;
+	string ownerSessionId;
 }
 
 struct DiscoveryScanOutput
@@ -458,10 +459,10 @@ class DiscoveryService
 
 					if (!r.hasMessages)
 					{
-						if (!r.fromCache)
+						if (!r.fromCache && !r.metaReadFailed)
 							host_.upsertSessionMetaCache(to!string(r.scanRecord.key.driver),
 								r.scanRecord.key.profileRoot, r.scanRecord.key.sessionId,
-								r.mtime, finalProjectPath, r.title, false);
+								r.mtime, finalProjectPath, r.title, false, r.ownerSessionId);
 						continue;
 					}
 
@@ -470,7 +471,9 @@ class DiscoveryService
 					if (!r.fromCache && !r.metaReadFailed)
 						host_.upsertSessionMetaCache(to!string(r.scanRecord.key.driver),
 							r.scanRecord.key.profileRoot, r.scanRecord.key.sessionId,
-							r.mtime, finalProjectPath, r.title, true);
+							r.mtime, finalProjectPath, r.title, true, r.ownerSessionId);
+					if (r.ownerSessionId.length)
+						continue;
 
 					desired ~= ImportableTaskSpec(
 						finalProjectPath,
@@ -813,6 +816,7 @@ private:
 							record.title = cachedp.title;
 							record.projectPath = cachedp.projectPath;
 							record.hasMessages = cachedp.hasMessages;
+							record.ownerSessionId = cachedp.ownerSessionId;
 							record.fromCache = true;
 						}
 						else
@@ -823,6 +827,7 @@ private:
 								record.title = meta.title;
 								record.projectPath = meta.projectPath;
 								record.hasMessages = meta.hasMessages;
+								record.ownerSessionId = meta.ownerSessionId;
 							}
 							catch (Exception e)
 							{
@@ -1521,7 +1526,7 @@ unittest
 				deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
 				upsertSessionMetaCache: (string driverName, string profileRoot,
 					string sessionId, long mtime, string projectPath, string title,
-					bool hasMessages) {
+					bool hasMessages, string ownerSessionId) {
 					upsertCount++;
 				},
 			),
@@ -1593,7 +1598,7 @@ unittest
 			deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
 			upsertSessionMetaCache: (string driverName, string profileRoot,
 				string sessionId, long mtime, string projectPath, string title,
-				bool hasMessages) { cachedPaths ~= projectPath; },
+				bool hasMessages, string ownerSessionId) { cachedPaths ~= projectPath; },
 		),
 		(DiscoveryScanInput input) => resolve(testScanOutput([
 			testScannedSession(sessionRoot, agent, "claude", "existing", 1, "Existing", projectLink),
@@ -1684,7 +1689,7 @@ unittest
 			deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
 			upsertSessionMetaCache: (string driverName, string profileRoot,
 				string sessionId, long mtime, string projectPath, string title,
-				bool hasMessages) {},
+				bool hasMessages, string ownerSessionId) {},
 		),
 		(DiscoveryScanInput input) {
 			return resolve(testScanOutput([
@@ -1828,9 +1833,9 @@ unittest
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		broadcastScanStatus: (bool active) {},
 		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
-			long mtime, string projectPath, string title, bool hasMessages) {
+			long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) {
 			cache ~= Persistence.CacheRow(driverName, profileRoot, id, mtime,
-				projectPath, title, hasMessages);
+				projectPath, title, hasMessages, ownerSessionId);
 		},
 	), (DiscoveryScanInput input) {
 		return DiscoveryService.runScanAsync(input).then((DiscoveryScanOutput result) {
@@ -1980,7 +1985,7 @@ unittest
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		broadcastScanStatus: (bool active) {},
 		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
-			long mtime, string projectPath, string title, bool hasMessages) { upsertCount++; },
+			long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) { upsertCount++; },
 	));
 
 	service.enumerateSessions();
@@ -2030,7 +2035,7 @@ unittest
 				assert(false, "a currently configured conflicted group must not be pruned");
 			},
 			upsertSessionMetaCache: (string driverName, string root, string sessionId,
-				long mtime, string projectPath, string title, bool hasMessages) {
+				long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) {
 				assert(false, "a conflicted group must not write cache metadata");
 			},
 		),
@@ -2074,4 +2079,95 @@ unittest
 	assert(service.workspacesInfo[0].name == "root");
 	auto projects = service.workspacesInfo[0].projects;
 	assert(projects.length == 1 && projects[0].path == project && projects[0].virtual_);
+}
+
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.agent.drivers.codex.history_fixtures : codexV1ChildHeader, codexV2ChildHeader;
+	import cydo.runtime.launch.types : ResolvedSandbox;
+
+	auto scratch = TestDir("a");
+	auto profileRoot = scratch.path;
+	auto sessions = buildPath(profileRoot, "sessions");
+	mkdirRecurse(sessions);
+
+	enum rootId = "01a226c8-d971-7153-a970-15754f74eb07";
+	enum v1Id = "01a226c8-db15-79d1-8435-e3edb1a1e409";
+	enum v2Id = "01a22d90-2ed2-7dc2-bc9b-79149dde99b8";
+	enum v2Owner = "01a22d90-2e6d-7ea2-9ee1-b3c5847cf777";
+	enum rootHeader = `{"type":"session_meta","payload":{"cwd":"/workspace","source":"vscode"}}`;
+	enum prompt = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the rollout."}]}}`;
+
+	void writeRollout(string id, string header)
+	{
+		write(buildPath(sessions, "rollout-2026-11-29T10-10-27-" ~ id ~ ".jsonl"),
+			header ~ prompt ~ "\n");
+	}
+
+	writeRollout(rootId, rootHeader ~ "\n");
+	writeRollout(v1Id, codexV1ChildHeader);
+	writeRollout(v2Id, codexV2ChildHeader);
+
+	auto persistence = Persistence(buildPath(profileRoot, "cache.sqlite"), Durability.fast);
+	Agent agent = new CodexAgent();
+	auto context = ConfiguredNativeHistoryContext("codex", "", "", false);
+	ImportableTaskSpec[] desired;
+	int reconciliations;
+	int cacheWrites;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
+		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
+		snapshotNativeHistoryContexts: () => [context],
+		tryConfiguredAgent: (string name) => name == "codex" ? agent : null,
+		resolveCurrentNativeHistoryContext: (Agent actual,
+			const ref ConfiguredNativeHistoryContext current) =>
+			ResolvedNativeHistoryContext(actual, ResolvedSandbox.init,
+				actual.nativeHistoryRule, NativeHistoryProfile(actual.driver, profileRoot)),
+		loadSessionMetaCache: () => persistence.loadSessionMetaCache(),
+		withMutationTransaction: (scope void delegate() work) => work(),
+		reconcileImportableTasks: (ulong generation, ImportableTaskSpec[] specs) {
+			desired = specs;
+			reconciliations++;
+			return ImportableReconciliationCommit.init;
+		},
+		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
+		broadcastScanStatus: (bool active) {},
+		deleteSessionMetaCacheEntry: (string driver, string root, string sessionId) {
+			persistence.deleteSessionMetaCacheEntry(driver, root, sessionId);
+		},
+		deleteSessionMetaCacheGroup: (string driver, string root) {
+			persistence.deleteSessionMetaCacheGroup(driver, root);
+		},
+		upsertSessionMetaCache: (string driver, string root, string sessionId,
+			long mtime, string projectPath, string title, bool hasMessages, string ownerSessionId) {
+			cacheWrites++;
+			persistence.upsertSessionMetaCache(driver, root, sessionId, mtime, projectPath,
+				title, hasMessages, ownerSessionId);
+		},
+	));
+
+	service.enumerateSessions();
+	socketManager.loop();
+	assert(reconciliations == 1);
+	assert(desired.length == 1 && desired[0].scanRecord.key.sessionId == rootId);
+	assert(cacheWrites == 3);
+
+	string[string] owners;
+	foreach (row; persistence.loadSessionMetaCache())
+	{
+		assert(row.hasMessages, "Every rollout must have messages to exercise owner filtering");
+		owners[row.sessionId] = row.ownerSessionId;
+	}
+	assert(owners == [rootId: "", v1Id: rootId, v2Id: v2Owner]);
+
+	service.enumerateSessions();
+	socketManager.loop();
+	assert(reconciliations == 2);
+	assert(desired.length == 1 && desired[0].scanRecord.key.sessionId == rootId);
+	assert(cacheWrites == 3, "The second scan must reuse all three cached rows");
 }
