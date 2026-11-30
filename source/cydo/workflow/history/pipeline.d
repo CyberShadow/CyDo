@@ -3790,6 +3790,8 @@ unittest
 						where ~ ": compaction metadata differs");
 					raw = `{"tid":1,"ts":639312740117540000,"event":{"type":"session/compacted"}}`;
 				}
+				if (name == "manual-compaction" && type == "item/started" && line == 39)
+					assert(event["isCompactSummary"].boolean, where ~ ": compact summary badge missing");
 				digest.put(format("%s %s\n", line, raw).representation);
 			}
 			else
@@ -3803,12 +3805,16 @@ unittest
 		assert(contextIndex == context.length, name ~ ": missing context events");
 		assert(displayIndex == display.length, name ~ ": missing display events");
 		if (expectedDisplayDigest.length)
-			assert(toHexString(digest.finish()) == expectedDisplayDigest,
-				name ~ ": ordered display replay differs from master");
+		{
+			auto actualDigest = toHexString(digest.finish());
+			assert(actualDigest == expectedDisplayDigest,
+				name ~ ": ordered display replay digest differs: " ~ actualDigest);
+		}
 	}
 
 	// Display digests hash the ordered physical line and envelope bytes from
-	// expanded-master.log (413fa4d90). Context expectations are indexed
+	// expanded-master.log (413fa4d90), with the compact summary badge added
+	// to the manual-compaction digest. Context expectations are indexed
 	// [event index, physical line, envelope] from replay-c3.log (9a41282fd).
 	checkReplay("native-rewind", nativeRewind, q"JSON
 	[
@@ -3886,7 +3892,7 @@ JSON", "[]",
 		[48,65,{"tid":1,"ts":639312740119100000,"event":{"type":"agent/context","uuid":"5e703d3a-f482-473d-91c4-b018a91d0ff4","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"msg_mock_00004"}}}]
 	]
 JSON", "[]",
-		"4504F39E7F6DA77795F5D7F97A1C32408DD88F33FE735ACF1E6E19F50610CA9D");
+		"10A7C6B67D5AD19767459AB8BBE954CA66C5EBA838C2FA1E98B6AE53B36104A6");
 
 	enum prompt = `{"type":"user","uuid":"p","message":{"content":"prompt"}}`;
 	enum attachment = `{"type":"attachment","uuid":"at","parentUuid":"p","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;

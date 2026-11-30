@@ -613,6 +613,7 @@ class ClaudeCodeAgent : Agent
 		string parent_tool_use_id;
 		bool isSidechain;
 		bool isMeta;
+		Nullable!bool compactSummary;
 		Wire wire;
 		string classificationError;
 
@@ -678,6 +679,8 @@ class ClaudeCodeAgent : Agent
 		}
 
 		auto wire = &row.wire;
+		try row.compactSummary = ClaudeContextChains.strictBool(wire.isCompactSummary, "isCompactSummary");
+		catch (Exception) {} // Invalid summary metadata only excludes the row from context ownership.
 		ClaudeHistoryUser.Decoded user;
 		try
 		{
@@ -3204,6 +3207,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		@JSONOptional bool isSynthetic;
 		@JSONOptional bool isMeta;
 		@JSONOptional bool is_meta;
+		@JSONOptional bool is_compact_summary;
 		@JSONOptional string[] retracted_message_uuids;
 		mixin ClaudeUserUnhandledFields;
 		@JSONOptional bool isSteering;
@@ -3261,6 +3265,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			ev.is_replay   = raw.isReplay;
 			ev.is_synthetic = raw.isSynthetic;
 			ev.is_meta     = isMeta;
+			ev.isCompactSummary = raw.is_compact_summary;
 			ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, uuid);
 			ev.pending            = raw.pending;
 			ev.uuid               = uuid;
@@ -3339,6 +3344,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				ev.is_replay   = raw.isReplay;
 				ev.is_synthetic = raw.isSynthetic;
 				ev.is_meta     = isMeta;
+				ev.isCompactSummary = raw.is_compact_summary;
 				ev.is_steering        = raw.isSteering || isAbsorbedReplay(raw.isReplay, uuid);
 				ev.pending            = raw.pending;
 				ev.uuid               = uuid;
@@ -5422,7 +5428,6 @@ private mixin template ClaudeUserUnhandledFields()
 	// mostly accompanies compact summaries, which CyDo shows with a badge.
 	@JSONOptional JSONFragment is_visible_in_transcript_only;
 	@JSONOptional JSONFragment is_virtual;
-	@JSONOptional JSONFragment is_compact_summary;
 	@JSONOptional JSONFragment summarize_metadata;
 	@JSONOptional JSONFragment mcp_meta;
 	@JSONOptional JSONFragment tool_result_meta;
@@ -5769,6 +5774,7 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 		ev.is_replay   = row.user.isReplay;
 		ev.is_synthetic = row.user.isSynthetic;
 		ev.is_meta     = row.user.isMeta;
+		ev.isCompactSummary = row.compactSummary.get(false);
 		ev.is_steering        = row.user.isSteering;
 		ev.pending            = row.user.pending;
 		ev.uuid               = row.uuid;
@@ -9505,4 +9511,31 @@ unittest
 	assert(retry.item_type == "user_message" && retry.is_synthetic);
 	assert(retry.content.length == 1 && retry.content[0].text
 		== "The previous response failed to produce a valid tool call. Please retry the tool call now.");
+}
+
+@("Claude preserves the compact-summary badge in live and historical user messages")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+
+	foreach (content; [`"Summary"`, `[{"type":"text","text":"Summary"}]`])
+	{
+		enum user = `{"type":"user","message":{"role":"user","content":`;
+		auto prefix = user ~ content ~ "}";
+		events = null;
+		session.translateLiveLine(prefix ~ `,"is_compact_summary":true}`);
+		auto history = translateClaudeHistoryEvent(prefix ~ `,"isCompactSummary":true}`);
+		foreach (translated; [events, history])
+		{
+			assert(translated.length == 1, content);
+			auto item = jsonParse!ItemStartedEvent(translated[0].translated);
+			assert(item.item_type == "user_message" && item.isCompactSummary, content);
+			assert(item.content.length == 1 && item.content[0].text == "Summary", content);
+		}
+	}
 }

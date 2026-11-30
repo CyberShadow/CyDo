@@ -215,7 +215,8 @@ struct ClaudeContextChains
 			fields.ts = parseIso8601Timestamp(timestamp);
 		strictString(wire.parent_tool_use_id, "parent_tool_use_id", true);
 		strictBool(wire.isMeta, "isMeta");
-		fields.compactSummary = strictBool(wire.isCompactSummary, "isCompactSummary");
+		enforce(!row.compactSummary.isNull, "isCompactSummary must be a boolean");
+		fields.compactSummary = row.compactSummary.get;
 		strictBool(wire.isApiErrorMessage, "isApiErrorMessage");
 		strictBool(wire.is_api_error_message, "is_api_error_message");
 		strictBool(wire.joinedApiReply, "joinedApiReply");
@@ -326,7 +327,7 @@ struct ClaudeContextChains
 		return jsonParse!string(field.json);
 	}
 
-	private static bool strictBool(JSONFragment field, string name)
+	package(cydo) static bool strictBool(JSONFragment field, string name)
 	{
 		requireToken(field, "tf", name ~ " must be a boolean");
 		return field.json.length && field.json[0] == 't';

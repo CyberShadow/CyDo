@@ -832,6 +832,13 @@ unittest
 				if (type == "session/compacted" || type == "agent/command_output" ||
 					(type == "agent/notice" && subject[0] == "informational"))
 					body.object.remove("uuid");
+				// The compact-summary badge is the only new display field.
+				if (type == "item/started" && subject[0] == "summary")
+					if (auto badge = "isCompactSummary" in body.object)
+					{
+						assert(badge.boolean);
+						body.object.remove("isCompactSummary");
+					}
 				hash.put(cast(const(ubyte)[]) body.toString());
 			}
 			if (spec[1].length)
