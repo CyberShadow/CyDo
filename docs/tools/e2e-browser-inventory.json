@@ -1,5 +1,94 @@
 {
+  "classifiedSources": {
+    "undo-claude-live-middle": "5762894099aa6c73849106e900d1f8c285768991",
+    "undo-steering": "5762894099aa6c73849106e900d1f8c285768991"
+  },
   "stems": {
+    "undo-claude-live-middle": {
+      "harness-ui": {
+        "context": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "registrations": [
+          {
+            "title": "claude live idle undo latest turn avoids UUID truncation alert",
+            "tags": [
+              "@claude-only"
+            ]
+          },
+          {
+            "title": "claude live idle undo restores user message text into the textarea",
+            "tags": [
+              "@claude-only"
+            ]
+          },
+          {
+            "title": "claude undo preview targets the same turn before and after reload",
+            "tags": [
+              "@claude-only"
+            ]
+          },
+          {
+            "title": "claude undo protocol keeps reload barrier and stable seq assignments",
+            "tags": [
+              "@claude-only"
+            ]
+          }
+        ],
+        "moved": [
+          {
+            "title": "all agents publish canonical boundary replacements without duplicate transcript messages",
+            "tags": []
+          },
+          {
+            "title": "non-Codex live idle undo removes selected user or assistant history",
+            "tags": [
+              "@no-codex"
+            ]
+          }
+        ]
+      },
+      "ui": {
+        "context": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "registrations": [
+          {
+            "title": "non-Codex live idle undo removes selected user or assistant history",
+            "tags": []
+          }
+        ]
+      }
+    },
+    "undo-steering": {
+      "harness-ui": {
+        "context": [
+          0
+        ],
+        "registrations": [
+          {
+            "title": "undo removes preceding queue-operation lines from steering message",
+            "tags": [
+              "@no-codex"
+            ]
+          }
+        ]
+      }
+    },
     "ask-answer": {
       "harness-ui": {
         "moved": [

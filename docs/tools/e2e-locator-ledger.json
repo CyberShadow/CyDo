@@ -856,5 +856,209 @@
     "site": "subtask-result.spec.ts:9",
     "ruling": "composer",
     "coveredBy": "tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
+  },
+  {
+    "site": "fixtures.ts:26",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "nav",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:27",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:43",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:44",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:45",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:48",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:49",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:52",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:53",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:54",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:56",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:104",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:105",
+    "registration": "all agents publish canonical boundary replacements without duplicate transcript messages",
+    "ruling": "composer",
+    "coveredBy": "tests/harness-ui/undo.spec.ts:12"
+  },
+  {
+    "site": "fixtures.ts:26",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:27",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:43",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:44",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:45",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:48",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:49",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:52",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:53",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:54",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:56",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:386",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:389",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:410",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:62",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:64",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "fixtures.ts:74",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:438",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:441",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:60",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "transcript-text",
+    "reason": "Ordered MessageList text read keeps the master selector and checks every row for markup and desktop stylesheet visibility."
+  },
+  {
+    "site": "undo-claude-live-middle.spec.ts:65",
+    "registration": "non-Codex live idle undo removes selected user or assistant history",
+    "ruling": "transcript-text",
+    "reason": "Ordered MessageList text read keeps the master selector and checks every row for markup and desktop stylesheet visibility."
   }
 ]
