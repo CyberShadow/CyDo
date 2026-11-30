@@ -14,48 +14,98 @@ const range = previousTag ? `${previousTag}..HEAD` : "HEAD";
 
 const fragmentPath = /^changelog\.d\/[0-9]{8}-[0-9]{4}-[^/:]+\.md$/;
 
-function addedPaths(range) {
+function fragmentCommits(range) {
   // Follow individual commits in the range. Merge commits contribute no changes.
   const entries = git(
-    "log", "--no-merges", "--topo-order", "--reverse", "--format=",
+    "log", "--no-merges", "--topo-order", "--reverse", "--format=%x00%H",
     "--name-status", "-z", "--find-renames", "-l0", "--diff-filter=ARD", range,
   ).split("\0");
   entries.pop();
 
-  const added = new Set();
+  const added = new Map();
+  let commit;
   for (let i = 0; i < entries.length;) {
-    const status = entries[i++];
+    const status = entries[i++].replace(/^\n/, "");
+    if (!status) {
+      commit = entries[i++];
+      continue;
+    }
     const path = entries[i++];
-    if (status === "A") added.add(path);
+    if (status === "A") added.set(path, commit);
     if (status === "D") added.delete(path);
     if (status.startsWith("R")) {
       const destination = entries[i++];
-      if (added.delete(path)) added.add(destination);
+      if (added.has(path)) {
+        added.set(destination, added.get(path));
+        added.delete(path);
+      }
     }
   }
   return added;
 }
 
-const added = previousTag ? addedPaths(range) : null;
+const added = fragmentCommits(range);
 const fragments = git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "changelog.d")
   .split("\0")
-  .filter((path) => fragmentPath.test(path) && (!added || added.has(path)))
+  .filter((path) => fragmentPath.test(path) && (!previousTag || added.has(path)))
   .sort();
 
 function indent(markdown) {
   return markdown.replace(/^(?=.)/gm, "  ");
 }
 
+const hash = "[0-9a-fA-F]{4,64}";
+const trailerPattern = new RegExp(`^Commits:[ \t]+(${hash}(?:\\.\\.${hash})?)(?:[ \t]+${hash}(?:\\.\\.${hash})?)*$`);
+
+function resolveCommit(ref, path) {
+  const [sha, other] = git("rev-parse", `--disambiguate=${ref}`).trimEnd().split("\n");
+  const invalid = new Error(`${path}: invalid commit ref ${ref}`);
+  if (!sha || other || git("cat-file", "-t", sha).trimEnd() !== "commit") {
+    throw invalid;
+  }
+  try {
+    git("merge-base", "--is-ancestor", sha, "HEAD");
+  } catch {
+    throw invalid;
+  }
+  return sha;
+}
+
+// GitHub autolinks full commit hashes and `A...B` ranges in release notes.
+function referenceLink(ref, path) {
+  return ref.split("..").map((hash) => resolveCommit(hash, path)).join("...");
+}
+
+function automaticLinks(path) {
+  const sha = added.get(path);
+  if (!sha) return [];
+  const paths = git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha)
+    .split("\0");
+  return paths.some((path) => path && !path.startsWith("changelog.d/")) ? [sha] : [];
+}
+
 const breaking = [];
 const changes = [];
 for (const path of fragments) {
   const content = git("show", `HEAD:${path}`).replaceAll("\r\n", "\n");
-  const [firstLine, ...body] = content.split("\n");
+  const [firstLine, ...body] = content.trimEnd().split("\n");
   const isBreaking = firstLine.startsWith("BREAKING:");
   const summary = (isBreaking ? firstLine.slice("BREAKING:".length) : firstLine).trim();
   if (!summary) {
     throw new Error(`${path} requires a summary`);
   }
+  let links;
+  const trailer = body.at(-1);
+  if (trailer?.startsWith("Commits:")) {
+    if (!trailerPattern.test(trailer)) {
+      throw new Error(`${path}: malformed Commits: trailer`);
+    }
+    body.pop();
+    links = trailer.slice("Commits:".length).trim().split(/\s+/).map((ref) => referenceLink(ref, path));
+  } else {
+    links = automaticLinks(path);
+  }
+  const bullet = `- ${summary}${links.length ? ` (${links.join(", ")})` : ""}`;
   const description = body.join("\n").trimEnd();
   if (description && !/^\s*\n/.test(description)) {
     throw new Error(`${path} requires a blank line before its description`);
@@ -65,10 +115,10 @@ for (const path of fragments) {
     throw new Error(`${path}: BREAKING fragments require a description explaining what users must do`);
   }
   if (isBreaking) {
-    breaking.push(`- ${summary}\n\n${indent(markdown)}`);
+    breaking.push(`${bullet}\n\n${indent(markdown)}`);
   } else {
     const details = markdown ? `\n\n${indent(`<details>\n<summary>Details</summary>\n\n${markdown}\n\n</details>`)}` : "";
-    changes.push(`- ${summary}${details}`);
+    changes.push(`${bullet}${details}`);
   }
 }
 
@@ -95,7 +145,7 @@ if (!fragments.length) {
       const sha = line.slice(0, separator);
       // Escape all ASCII punctuation so Markdown renders the subject literally.
       const label = subject.replace(/[!-/:-@\[-`{-~]/g, "\\$&");
-      commits[type[1]].push(`- [${label}](${repositoryUrl()}/commit/${sha})`);
+      commits[type[1]].push(`- ${label} (${sha})`);
     }
   }
   if (commits.feat.length) sections.push(`## Features\n\n${commits.feat.join("\n")}`);

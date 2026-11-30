@@ -81,25 +81,130 @@ test("release notes expand breaking guidance and nest optional Markdown details"
   const { git, commit, fragment, notes } = fixture(t);
   commit("chore: previous release");
   git("tag", "v0.0.9");
+  const configSha = commit("feat: rename the configuration key");
   fragment(
     "20261128-1200-export.md",
     "Add report export.\n\nExport a **report**.\n\n- Choose CSV.\n- Choose JSON.",
   );
   fragment(
     "20261128-1300-config.md",
-    "BREAKING: Rename the configuration key.\n\nReplace `old_key` with `new_key`.",
+    `BREAKING: Rename the configuration key.\n\nReplace \`old_key\` with \`new_key\`.\n\nCommits: ${configSha}`,
   );
   commit("feat: prepare release");
 
   const markdown = notes();
   const sections = markdown.split("\n## Changes\n");
-  assert.match(sections[0], /^## ⚠ Breaking changes\n\n- Rename the configuration key\./);
+  assert.equal(
+    sections[0].split("\n")[2],
+    `- Rename the configuration key. (${configSha})`,
+  );
+  assert.match(sections[0], /^## ⚠ Breaking changes\n/);
   assert.match(sections[0], /Replace `old_key` with `new_key`\./);
-  assert.doesNotMatch(sections[0], /BREAKING:|<details>/);
+  assert.doesNotMatch(sections[0], /BREAKING:|<details>|Commits:/);
   assert.match(
     sections[1] ?? "",
     /^\n- Add report export\.\n(?:[ \t]*\n)?( {2,})<details>\n(?:[ \t]*\n)?\1<summary>Details<\/summary>\n[ \t]*\n\1Export a \*\*report\*\*\.\n[ \t]*\n\1- Choose CSV\.\n\1- Choose JSON\.\n[ \t]*\n\1<\/details>/,
   );
+});
+
+test("explicit commit hashes and ranges resolve to full hashes that GitHub autolinks", (t) => {
+  const { cwd, commit, fragment, notes } = fixture(t);
+  const first = commit("feat: add report export");
+  const last = commit("fix: preserve report headers");
+  fragment(
+    "20261129-1200-export.md",
+    `Add report export.\n\nCommits: ${first.slice(0, 8)} ${first}..${last.slice(0, 8)}`,
+  );
+  writeFileSync(join(cwd, "README.md"), "Report export\n");
+  commit("docs: document report export");
+
+  assert.equal(
+    notes(),
+    "Initial release.\n\n## Changes\n\n" +
+      `- Add report export. (${first}, ${first}...${last})`,
+  );
+});
+
+test("a fragment links to its adding commit when it also changes a path outside changelog.d", (t) => {
+  const { cwd, commit, fragment, notes } = fixture(t);
+  fragment("20261129-1200-export.md", "Add report export.");
+  writeFileSync(join(cwd, "export.txt"), "Report export\n");
+  const sha = commit("feat: add report export");
+  fragment("20261129-1200-export.md", "Add CSV report export.");
+  commit("docs: clarify report export");
+
+  assert.equal(
+    notes(),
+    "Initial release.\n\n## Changes\n\n" +
+      `- Add CSV report export. (${sha})`,
+  );
+});
+
+test("adding a fragment in a changelog-only commit produces no commit link", (t) => {
+  const { cwd, commit, fragment, notes } = fixture(t);
+  writeFileSync(join(cwd, "export.txt"), "Report export\n");
+  commit("feat: add report export");
+  fragment("20261129-1200-export.md", "Add report export.");
+  commit("docs: record report export");
+
+  assert.equal(notes(), "Initial release.\n\n## Changes\n\n- Add report export.");
+});
+
+function assertInvalidCommitRef({ commit, fragment, generate }, ref) {
+  const filename = "20261129-1200-export.md";
+  fragment(filename, `Add report export.\n\nCommits: ${ref}`);
+  commit("docs: record report export");
+
+  const result = generate();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /invalid commit ref/i);
+  assert.ok(result.stderr.includes(filename), result.stderr);
+}
+
+test("an explicit unknown commit hash fails generation", (t) => {
+  assertInvalidCommitRef(fixture(t), "f".repeat(40));
+});
+
+test("a hex-named branch without a matching object ID fails generation", (t) => {
+  const repo = fixture(t);
+  const branch = "0000000000000000";
+  repo.commit("feat: add report export");
+  repo.git("branch", branch);
+  assert.equal(repo.git("rev-parse", `--disambiguate=${branch}`), "");
+
+  assertInvalidCommitRef(repo, branch);
+});
+
+test("an annotated tag object ID fails generation", (t) => {
+  const repo = fixture(t);
+  const commit = repo.commit("feat: add report export");
+  repo.git("tag", "-a", "-m", "Export milestone", "export-milestone");
+  const tag = repo.git("rev-parse", "export-milestone");
+
+  assertInvalidCommitRef(repo, `${commit}..${tag}`);
+});
+
+test("an explicit unreachable commit hash fails generation", (t) => {
+  const repo = fixture(t);
+  const { git, commit } = repo;
+  commit("chore: common history");
+  git("switch", "--quiet", "-c", "other");
+  const other = commit("feat: add report export elsewhere");
+  git("switch", "--quiet", "main");
+
+  assertInvalidCommitRef(repo, other);
+});
+
+test("a malformed Commits trailer fails generation", (t) => {
+  const { commit, fragment, generate } = fixture(t);
+  const filename = "20261129-1200-export.md";
+  fragment(filename, "Add report export.\n\nCommits:");
+  commit("docs: record report export");
+
+  const result = generate();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /malformed Commits: trailer/i);
+  assert.ok(result.stderr.includes(filename), result.stderr);
 });
 
 test("a breaking fragment requires migration guidance", (t) => {
@@ -111,7 +216,7 @@ test("a breaking fragment requires migration guidance", (t) => {
   assert.match(result.stderr, /breaking|20261128-1300-config\.md/i);
 });
 
-test("fallback groups and links full feat and fix subjects, excluding test scope", (t) => {
+test("fallback groups full feat and fix subjects with their commit hashes, excluding test scope", (t) => {
   const { git, commit, notes } = fixture(t);
   commit("feat: feature from an earlier release");
   git("tag", "v0.0.9");
@@ -128,10 +233,10 @@ test("fallback groups and links full feat and fix subjects, excluding test scope
   const compare = `**Full Changelog**: [v0.0.9...${targetTag}](${webUrl}/compare/v0.0.9...${targetTag})`;
   assert.deepEqual(lines, [
     "## Features",
-    String.raw`- [feat\(export\)\: add CSV reports](${webUrl}/commit/${featureSha})`,
+    String.raw`- feat\(export\)\: add CSV reports (${featureSha})`,
     "## Fixes",
-    "- [fix\\: update \\<https\\:\\/\\/example\\.com\\> with \\`items\\[0\\]\\`" +
-      `\\, \\*stars\\*\\, \\_underscores\\_ \\& \\[brackets\\]](${webUrl}/commit/${fixSha})`,
+    "- fix\\: update \\<https\\:\\/\\/example\\.com\\> with \\`items\\[0\\]\\`" +
+      `\\, \\*stars\\*\\, \\_underscores\\_ \\& \\[brackets\\] (${fixSha})`,
     compare,
   ]);
 });
@@ -150,7 +255,7 @@ test("renaming or deleting existing fragments does not suppress fallback", (t) =
   const sha = commit(subject);
 
   const markdown = notes();
-  assert.ok(markdown.includes(String.raw`- [fix\: correct report output](${webUrl}/commit/${sha})`), markdown);
+  assert.ok(markdown.includes(String.raw`- fix\: correct report output (${sha})`), markdown);
   assert.doesNotMatch(markdown, /^## Changes$|already released change/m);
 });
 
@@ -190,7 +295,7 @@ test("a released fragment stays excluded after a rename followed by a rewrite", 
   const sha = commit(subject);
 
   const markdown = notes();
-  assert.ok(markdown.includes(String.raw`- [fix\: preserve report headers](${webUrl}/commit/${sha})`));
+  assert.ok(markdown.includes(String.raw`- fix\: preserve report headers (${sha})`));
   assert.doesNotMatch(markdown, /Rewrite the old summary/);
 });
 
@@ -261,7 +366,7 @@ test("a draft present at the previous tag stays excluded when renamed to a fragm
 
   const markdown = notes();
   assert.match(markdown, /^## Fixes\n/);
-  assert.ok(markdown.includes(String.raw`- [fix\: preserve report headers](${webUrl}/commit/${sha})`));
+  assert.ok(markdown.includes(String.raw`- fix\: preserve report headers (${sha})`));
   assert.doesNotMatch(markdown, /An existing draft/);
 });
 

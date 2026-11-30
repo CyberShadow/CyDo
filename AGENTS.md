@@ -87,6 +87,8 @@ user-visible change. Skip internal-only changes. Write a one-line user-facing
 summary, followed by an optional blank line and Markdown description.
 Do not hard-wrap the description: GitHub release pages render each line
 break, so write each paragraph on one line.
+Use an optional final `Commits:` line with commit hashes or ranges to override
+the automatic link to the commit that added the fragment.
 
 Start the summary with `BREAKING:` for breaking changes and include a
 description explaining what users must do. Breaking changes include renamed
