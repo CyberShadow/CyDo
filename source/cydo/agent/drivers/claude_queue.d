@@ -94,7 +94,7 @@ import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
 import cydo.agent.drivers.claude_history_user : claudeQueueBoolean, claudeQueueObject, claudeQueueProbe, claudeQueueString, requireClaudeQueueUuid;
 import cydo.foundation.text.jsonl : jsonlRows;
 
-public import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
+public import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
@@ -183,7 +183,7 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 		QueueMatching matching = QueueMatching(enqueues, claims);
 		foreach (i, claim; claims)
 			if (!matching.extend(i))
-				throw new ClaudeQueueHistoryError("no complete Claude queue attribution",
+				throw new ClaudeHistoryError("no complete Claude queue attribution",
 					claim.outcomeLine, claim.isEvidenceConstrained ? "content" : "operation");
 
 		foreach (enqueue; enqueues)
@@ -196,7 +196,7 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 				matching.commit(i, result.outcomes);
 		return result;
 	}
-	catch (ClaudeQueueHistoryError error)
+	catch (ClaudeHistoryError error)
 	{
 		if (!path.length || error.sessionPath.length || error.physicalLine.isNull)
 			throw error;
@@ -363,7 +363,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			if (run.dequeues.length == 0)
 			{
 				if (row.hasMergeMembers)
-					throw new ClaudeQueueHistoryError("one dequeue is required per consumed send",
+					throw new ClaudeHistoryError("one dequeue is required per consumed send",
 						lineNum, "mergedSendUuids");
 				continue;
 			}
@@ -391,7 +391,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			}
 			const count = 1 + members.length;
 			if (run.dequeues.length - run.consumed < count)
-				throw new ClaudeQueueHistoryError("one dequeue is required per consumed send", lineNum, "mergedSendUuids");
+				throw new ClaudeHistoryError("one dequeue is required per consumed send", lineNum, "mergedSendUuids");
 
 			if (!merge)
 				validateClaudeQueuePrompt(user.promptContent, lineNum, true);
@@ -489,7 +489,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			if (index == 0)
 				firstKind = kind;
 			else if (kind != firstKind)
-				throw new ClaudeQueueHistoryError("Conflicting Claude queue prompt kinds", prompt.line, field);
+				throw new ClaudeHistoryError("Conflicting Claude queue prompt kinds", prompt.line, field);
 		}
 		claim.acceptsOmittedContent = firstKind == PromptKind.blocks;
 	}
@@ -791,7 +791,7 @@ struct Row
 			{
 				try parseIso8601Timestamp(timestamp);
 				catch (Exception error)
-					throw new ClaudeQueueHistoryError(error.msg, lineNum, "timestamp");
+					throw new ClaudeHistoryError(error.msg, lineNum, "timestamp");
 			}
 		}
 		user.origin = data.origin;
@@ -838,7 +838,7 @@ struct Row
 		{
 			validateClaudeQueuePrompt(content, lineNum);
 			if (!eligible || user.isMeta || row.turnCompanion)
-				throw new ClaudeQueueHistoryError("Claude merge must name a canonical user prompt", lineNum, "mergedSendUuids");
+				throw new ClaudeHistoryError("Claude merge must name a canonical user prompt", lineNum, "mergedSendUuids");
 		}
 		if (!eligible)
 			return row;
@@ -854,11 +854,11 @@ struct Row
 			import std.ascii : isDigit;
 			auto digits = index[0] == '-' ? index[1 .. $] : index;
 			if (!digits.length || !digits.all!isDigit)
-				throw new ClaudeQueueHistoryError("Invalid Claude queue echo candidate: expected a block index",
+				throw new ClaudeHistoryError("Invalid Claude queue echo candidate: expected a block index",
 					lineNum, "apiBlockIndex");
 			auto blockIndex = claudeQueueProbe!int(index, lineNum, "apiBlockIndex");
 			if (row.canonicalUser && blockIndex >= 0 && content.length && content[0] == '"')
-				throw new ClaudeQueueHistoryError("Claude queue echo cannot carry an assistant block index with string content",
+				throw new ClaudeHistoryError("Claude queue echo cannot carry an assistant block index with string content",
 					lineNum, "apiBlockIndex");
 		}
 		return row;
@@ -875,7 +875,7 @@ private PromptKind validateClaudeQueuePrompt(string content, int line, bool allo
 	{
 		auto text = claudeQueueString(value, line, field, false);
 		if (!value.json.length || (!allowEmpty && !text.length))
-			throw new ClaudeQueueHistoryError("Claude queue prompt field must be non-empty", line, field);
+			throw new ClaudeHistoryError("Claude queue prompt field must be non-empty", line, field);
 	}
 	if (content.length && content[0] == '"')
 	{
@@ -883,12 +883,12 @@ private PromptKind validateClaudeQueuePrompt(string content, int line, bool allo
 		return PromptKind.text;
 	}
 	if (!content.length || content[0] != '[')
-		throw new ClaudeQueueHistoryError("Claude queue prompt requires content", line, field);
+		throw new ClaudeHistoryError("Claude queue prompt requires content", line, field);
 	@JSONPartial static struct Block { @JSONOptional JSONFragment type, text, source; }
 	@JSONPartial static struct Source { @JSONOptional JSONFragment data, media_type; }
 	auto blocks = claudeQueueProbe!(JSONFragment[])(content, line, field);
 	if (!blocks.length)
-		throw new ClaudeQueueHistoryError("Claude queue prompt requires a block", line, field);
+		throw new ClaudeHistoryError("Claude queue prompt requires a block", line, field);
 	foreach (index, value; blocks)
 	{
 		auto path = format!"%s[%d]"(field, index);
@@ -904,7 +904,7 @@ private PromptKind validateClaudeQueuePrompt(string content, int line, bool allo
 				requireText(source.media_type, path ~ ".source.media_type");
 				break;
 			default:
-				throw new ClaudeQueueHistoryError("Unsupported Claude queue prompt block", line, path ~ ".type");
+				throw new ClaudeHistoryError("Unsupported Claude queue prompt block", line, path ~ ".type");
 		}
 	}
 	return PromptKind.blocks;
@@ -923,13 +923,13 @@ package(cydo) bool versionBefore(string ver, int major, int minor, int patch, in
 	auto suffix = ver.find!(c => c == '-' || c == '+');
 	auto parts = ver[0 .. ver.length - suffix.length].split(".");
 	if (parts.length != 3 || !parts.all!(part => part.length && part.all!isDigit))
-		throw new ClaudeQueueHistoryError("Invalid Claude queue version", lineNum, "version");
+		throw new ClaudeHistoryError("Invalid Claude queue version", lineNum, "version");
 	int[3] have;
 	try
 		foreach (i; 0 .. 3)
 			have[i] = parts[i].to!int;
 	catch (Exception error)
-		throw new ClaudeQueueHistoryError(error.msg, lineNum, "version");
+		throw new ClaudeHistoryError(error.msg, lineNum, "version");
 	int[3] want = [major, minor, patch];
 	// The legacy parser only recognized an unsuffixed numeric version.
 	return !suffix.length && have < want;
@@ -1378,7 +1378,7 @@ unittest
 	enum pop = `{"type":"queue-operation","operation":"popAll","content":"B"}`;
 	foreach (rows; [[enqueue, pop], [enqueue, dequeue, dequeue, assistant, merge], [enqueue, absorbB], [enqueue, dequeue, dequeue, merge],
 		[enqueue, dequeue, absorbA], [enqueue, enqueue, dequeue, dequeue, unidentifiedMerge]])
-		assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+		assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
 }
 
 @("Claude queue replays a direct prompt with whitespace-only merge membership")
@@ -1422,7 +1422,7 @@ unittest
 		bool[int] duplicates;
 		try
 			claims = extractClaims(history, enqueues, merged, duplicates);
-		catch (ClaudeQueueHistoryError)
+		catch (ClaudeHistoryError)
 			return false;
 		auto ordered = claims.filter!(claim => claim.kind != ClaimKind.withdrawal).array
 			~ claims.filter!(claim => claim.kind == ClaimKind.withdrawal).array;
@@ -1484,7 +1484,7 @@ unittest
 		auto content = history.join("\n");
 		try
 			actual = classifyClaudeQueueRecords(content, null).outcomes;
-		catch (ClaudeQueueHistoryError)
+		catch (ClaudeHistoryError)
 			classified = false;
 		assert(classified == complete, content);
 		if (complete)
@@ -1773,7 +1773,7 @@ unittest
 	import std.array : join;
 	import std.exception : assertThrown;
 
-	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+	assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords([
 		`{"type":"queue-operation","operation":"enqueue","content":""}`,
 		`{"type":"queue-operation","operation":"dequeue"}`,
 		`{"type":"user","uuid":"00000000-0000-4000-8000-000000000001","message":{"role":"user","content":[{"type":"text"}]}}`,
@@ -1874,7 +1874,7 @@ unittest
 	import std.string : endsWith;
 
 	alias History = ClaudeContentlessSteeringHistory;
-	auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+	auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
 		History.start,
 		History.remove(History.blockUuid, History.promptText),
 		History.omittedEnqueue,
@@ -1918,9 +1918,9 @@ unittest
 		History.omittedEnqueue,
 		History.remove(History.blockUuid, History.promptText),
 	];
-	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+	assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
 	rows ~= History.attachment(History.textUuid, History.blockPrompt);
-	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+	assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
 }
 
 @("Claude queue distinguishes recorded empty text from omitted enqueue content")
@@ -1942,12 +1942,12 @@ unittest
 		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued),
 		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.textUuid),
 	]);
-	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+	assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords([
 		History.start,
 		History.omittedEnqueue,
 		emptyRemove,
 	].join("\n"), null));
-	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+	assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords([
 		History.start,
 		History.enqueue(empty),
 		History.remove(History.blockUuid, History.promptText),
@@ -1999,7 +1999,7 @@ unittest
 		missing,
 	])
 	{
-		auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+		auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
 			History.start,
 			History.enqueue(History.promptText),
 			attachment,
@@ -2020,7 +2020,7 @@ unittest
 	alias History = ClaudeContentlessSteeringHistory;
 	foreach (prompts; [[History.blockPrompt, History.promptText], [History.promptText, History.blockPrompt]])
 	{
-		auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+		auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
 			History.start,
 			History.omittedEnqueue,
 			History.attachment(History.blockUuid, prompts[0]),
@@ -2057,7 +2057,7 @@ unittest
 			[History.omittedEnqueue, pop ~ `,"content":null}`],
 		])
 		{
-			auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+			auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
 				History.start, mismatch[0], mismatch[1],
 			].join("\n"), null));
 			assert(error !is null && error.physicalLine.get == 3);
@@ -2123,5 +2123,5 @@ unittest
 		assert(classifyClaudeQueueRecords(row, null).outcomes[1].kind == ClaudeQueueOutcomeKind.queued);
 	foreach (row; [`"queue-operation"`, `{"type":"user"} garbage`, enqueue ~ " garbage",
 		escapedEnqueue ~ " []", `{"type":123} []`])
-		assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(row, null));
+		assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords(row, null));
 }

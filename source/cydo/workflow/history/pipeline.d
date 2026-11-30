@@ -18,7 +18,7 @@ import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
-import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeQueueHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
+import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
@@ -60,6 +60,7 @@ struct HistoryEventPipelineHost
 	string delegate(string translated, int tid) normalizeKnownSystemMessageMeta;
 	string[] delegate() configuredAgentNames;
 	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
+	bool delegate(int tid) latchClaudeHistoryRejection;
 	void delegate(int tid, Data data) sendToSubscribed;
 	void delegate(WebSocketAdapter ws, int tid, Nullable!HistoryOperations operations) subscribe;
 	HistoryOperations delegate(int tid, Agent agent) historyOperations;
@@ -313,7 +314,7 @@ class HistoryEventPipeline
 	}
 
 	private void loadFileHistory(int tid, TaskData* td,
-		TaskHistoryResolution resolution, bool reportUnavailable)
+		TaskHistoryResolution resolution, bool reportUnavailable, bool propagateHistoryError = false)
 	{
 		bool orphan = resolution.kind == TaskHistoryResolutionKind.orphanAgent;
 		string jsonlPath;
@@ -366,7 +367,10 @@ class HistoryEventPipeline
 		import std.datetime.stopwatch : StopWatch;
 		StopWatch sw;
 		sw.start();
+		Nullable!PersistedHistoryBoundary[] persistedBoundaries;
 		auto loadContent = (ulong maxBytes) {
+			import std.algorithm.mutation : move;
+
 			if (orphan || ta is null)
 				return LoadedHistory.init;
 
@@ -385,7 +389,7 @@ class HistoryEventPipeline
 			}
 
 			auto replay = ta.createHistoryReplay();
-			return loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
+			auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
 				if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
 					(lineNum in queueClassification.duplicateRows) !is null))
 					return [];
@@ -397,7 +401,7 @@ class HistoryEventPipeline
 					TranslatedEvent[] closed;
 					try closed = replay.translateHistoryLine(line, lineNum);
 					catch (Exception error)
-						throw new ClaudeQueueHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
+						throw new ClaudeHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
 							lineNum, "timestamp");
 					if (op.operation == "enqueue")
 					{
@@ -422,7 +426,7 @@ class HistoryEventPipeline
 					try
 						events = replay.translateHistoryLine(line, lineNum);
 					catch (Exception error)
-						throw new ClaudeQueueHistoryError("Failed to translate Claude queue echo: " ~ error.msg, lineNum, "timestamp");
+						throw new ClaudeHistoryError("Failed to translate Claude queue echo: " ~ error.msg, lineNum, "timestamp");
 					auto merged = lineNum in queueClassification.mergedSendUuids;
 					assert(confirmations.length == 1 + (merged is null ? 0 : (*merged).length),
 						"one confirmation is required per consumed send");
@@ -468,20 +472,74 @@ class HistoryEventPipeline
 						}
 						return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
 					}
-					throw new ClaudeQueueHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
+					throw new ClaudeHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
 				}
 				if (ta.isHistoryPrompt(line))
 					userMsgFromJsonl++;
 				return stripTransientStatus(replay.translateHistoryLine(line, lineNum));
 			}, replay.finishHistoryReplay);
+			persistedBoundaries.length = loaded.rawSource.length;
+			bool[string] claudeAnchors;
+			foreach (i, raw; loaded.rawSource)
+			{
+				auto line = loaded.sourceLine[i];
+				if (raw.length == 0 || line == 0)
+					continue;
+				auto boundaries = ta.extractPersistedHistoryBoundaries(raw, line - 1);
+				if (boundaries.length != 1)
+					continue;
+				auto boundary = boundaries[0];
+				TaskEnvelope!HistoryBoundaryEvent view;
+				loaded.history[i].enter((scope const(ubyte)[] bytes) {
+					view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+				});
+				if (view.isUnconfirmed)
+					continue;
+				auto probe = view.event;
+				// A turn opener's boundary belongs to its canonical echo; a
+				// withdrawn message has left the conversation.
+				if (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
+					&& boundary.sourceLine in queueClassification.outcomes
+					&& (queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
+						|| queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
+				{
+					tracef("queue replay: suppressing boundary %s", boundary.anchor);
+					continue;
+				}
+				auto isProvisionalUser = probe.type == "item/started"
+					&& probe.item_type == "user_message" && probe.pending
+					&& !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
+					&& probe.parent_tool_use_id.length == 0
+					&& boundary.anchor.startsWith("enqueue-");
+				auto isTurn = probe.type == "turn/stop" && !probe.is_sidechain
+					&& probe.parent_tool_use_id.length == 0;
+				if ((boundary.kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
+					|| (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
+						&& !isProvisionalUser)
+					|| (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
+					continue;
+				validateReplayNativeIdentity(ta.driver,
+					probe.uuid.length > 0 ? probe.uuid : probe.item_id, boundary);
+				if (ta.driver == AgentDriver.claude)
+				{
+					if (boundary.anchor in claudeAnchors)
+						throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
+							line, claudeBoundaryField(boundary.kind));
+					claudeAnchors[boundary.anchor] = true;
+				}
+				persistedBoundaries[i] = boundary;
+			}
+			return move(loaded);
 		};
-		string queueLoadError;
+		string historyLoadError;
 		td.history.load((ulong maxBytes) {
 			try
 				return loadContent(maxBytes);
-			catch (ClaudeQueueHistoryError error)
+			catch (ClaudeHistoryError error)
 			{
-				queueLoadError = error.msg;
+				if (propagateHistoryError)
+					throw error;
+				historyLoadError = error.msg;
 				return LoadedHistory.init;
 			}
 		});
@@ -490,9 +548,10 @@ class HistoryEventPipeline
 			infof("Loaded history for task %d (%d events, %d ms)",
 				tid, td.history.length, sw.peek.total!"msecs");
 
-		if (queueLoadError.length > 0)
+		if (historyLoadError.length > 0)
 		{
-			appendTaskDiagnostic(tid, "Failed to load session history", queueLoadError);
+			if (host_.latchClaudeHistoryRejection is null || host_.latchClaudeHistoryRejection(tid))
+				appendTaskDiagnostic(tid, "Failed to load session history", historyLoadError);
 			rebuildVisibleTurnAnchors(tid);
 			return;
 		}
@@ -529,57 +588,23 @@ class HistoryEventPipeline
 			}
 		}
 		rebuildVisibleTurnAnchors(tid);
-		foreach (i, ref entry; td.history)
-		{
-			auto raw = td.history.rawAt(i);
-			auto line = td.history.sourceLineAt(i);
-			if (raw.length == 0 || line == 0)
-				continue;
-			auto boundaries = ta.extractPersistedHistoryBoundaries(raw, line - 1);
-			if (boundaries.length != 1)
-				continue;
-			replayHistoryBoundary(td, i, boundaries[0], ta.driver, queueClassification.outcomes);
-		}
+		foreach (i, persisted; persistedBoundaries)
+			if (!persisted.isNull)
+				replayHistoryBoundary(td, i, persisted.get, ta.driver);
 		if (ta !is null)
 			host_.broadcastHistoryOperations(tid);
 	}
 
 	private void replayHistoryBoundary(TaskData* td, size_t seq,
-		const ref PersistedHistoryBoundary candidate, AgentDriver driver,
-		const ClaudeQueueOutcome[int] queueOutcomes)
+		const ref PersistedHistoryBoundary candidate, AgentDriver driver)
 	{
 		JSONFragment event;
 		long ts;
 		td.history[seq].enter((scope const(ubyte)[] bytes) {
-			auto envelope = bytes.as!(const(char)[]);
-			auto view = parseRawTaskEnvelope(envelope);
+			auto view = parseRawTaskEnvelope(bytes.as!(const(char)[]));
 			if (view.isUnconfirmed)
 				return;
 			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
-			// A turn opener's boundary belongs to its canonical echo; a
-			// withdrawn message has left the conversation.
-			if (candidate.kind == PersistedHistoryBoundaryKind.provisional_user
-				&& candidate.sourceLine in queueOutcomes
-				&& (queueOutcomes[candidate.sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
-					|| queueOutcomes[candidate.sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
-			{
-				tracef("queue replay: suppressing boundary %s", candidate.anchor);
-				return;
-			}
-			auto isProvisionalUser = probe.type == "item/started"
-				&& probe.item_type == "user_message" && probe.pending
-				&& !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
-				&& probe.parent_tool_use_id.length == 0
-				&& candidate.anchor.startsWith("enqueue-");
-			auto isTurn = probe.type == "turn/stop" && !probe.is_sidechain
-				&& probe.parent_tool_use_id.length == 0;
-			if ((candidate.kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
-				|| (candidate.kind == PersistedHistoryBoundaryKind.provisional_user
-					&& !isProvisionalUser)
-				|| (candidate.kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
-				return;
-			assertReplayNativeIdentity(driver,
-				probe.uuid.length > 0 ? probe.uuid : probe.item_id, candidate.anchor);
 			string checkpointUuid = candidate.checkpointUuid;
 			if (driver == AgentDriver.claude
 				&& candidate.kind == PersistedHistoryBoundaryKind.user)
@@ -601,13 +626,14 @@ class HistoryEventPipeline
 	bool resolveFreshPersistedBoundary(int tid, const ref HistoryAccess access,
 		string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation)
 	{
+		import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
 		assert(!access.isDriverServed, "Fresh boundary resolution requires file-backed history");
 		if (requestedAnchor.length == 0)
 			return false;
 		auto source = host_.getTask(tid);
 		if (source is null)
 			return false;
-		auto agent = access.agent;
 		auto path = access.path;
 
 		auto snapshot = TaskData(tid, source.workspace, source.projectPath);
@@ -621,13 +647,17 @@ class HistoryEventPipeline
 		snapshotHost.sendToSubscribed = (int, Data) {};
 		snapshotHost.broadcastHistoryOperations = (int) {};
 		auto pipeline = new HistoryEventPipeline(snapshotHost);
-		pipeline.ensureHistoryLoaded(tid);
+		if (!snapshot.history.isLoaded)
+			pipeline.loadFileHistory(tid, &snapshot, snapshotHost.resolveTaskHistory(tid),
+				false, true);
 
-		return lookupPersistedBoundary(snapshot.history, requestedAnchor, boundary, opensConversation);
+		return lookupPersistedBoundary(snapshot.history, requestedAnchor, boundary, opensConversation,
+			(cast(const ClaudeCodeAgent) access.agent) !is null);
 	}
 
 	private static bool lookupPersistedBoundary(ref HistoryStore history,
-		string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation)
+		string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation,
+		bool anchorsValidated = false)
 	{
 		bool found, userBefore;
 		foreach (ref entry; history)
@@ -648,18 +678,30 @@ class HistoryEventPipeline
 			assert(!found, "persisted history boundary anchor must be unique");
 			boundary = candidate;
 			opensConversation = !userBefore;
+			if (anchorsValidated)
+				return true; // Claude anchors were validated before the snapshot was installed.
 			found = true;
 		}
 		return found;
 	}
 
-	private static void assertReplayNativeIdentity(AgentDriver driver, string identity,
-		string anchor)
+	private static string claudeBoundaryField(PersistedHistoryBoundaryKind kind)
+	{
+		return kind == PersistedHistoryBoundaryKind.agent_turn ? "message.id"
+			: kind == PersistedHistoryBoundaryKind.provisional_user ? "operation" : "uuid";
+	}
+
+	private static void validateReplayNativeIdentity(AgentDriver driver, string identity,
+		PersistedHistoryBoundary boundary)
 	{
 		import std.algorithm : startsWith;
+		auto anchor = boundary.anchor;
 		if (identity.length == 0 || anchor.startsWith("line:") || anchor.startsWith("enqueue-"))
 			return;
-		if (driver == AgentDriver.claude || driver == AgentDriver.copilot)
+		if (driver == AgentDriver.claude && identity != anchor)
+			throw new ClaudeHistoryError("Replayed native history identity does not match its persisted boundary",
+				boundary.sourceLine, claudeBoundaryField(boundary.kind));
+		if (driver == AgentDriver.copilot)
 			assert(identity == anchor,
 				"replayed native history identity does not match its persisted boundary");
 	}
@@ -1877,15 +1919,14 @@ unittest
 unittest
 {
 	import std.exception : assertThrown;
-	import core.exception : AssertError;
 	import cydo.runtime.config : AgentDriver;
 
-	assertThrown!AssertError(HistoryEventPipeline.assertReplayNativeIdentity(
-		AgentDriver.claude, "canonical-uuid", "persisted-uuid"));
-	HistoryEventPipeline.assertReplayNativeIdentity(
-		AgentDriver.claude, "same-uuid", "same-uuid");
-	HistoryEventPipeline.assertReplayNativeIdentity(
-		AgentDriver.claude, "", "line:2");
+	assertThrown!ClaudeHistoryError(HistoryEventPipeline.validateReplayNativeIdentity(
+		AgentDriver.claude, "canonical-uuid", PersistedHistoryBoundary("persisted-uuid")));
+	HistoryEventPipeline.validateReplayNativeIdentity(
+		AgentDriver.claude, "same-uuid", PersistedHistoryBoundary("same-uuid"));
+	HistoryEventPipeline.validateReplayNativeIdentity(
+		AgentDriver.claude, "", PersistedHistoryBoundary("line:2"));
 }
 
 // The enqueue record is the authoritative user-message fact: it emits the
@@ -3196,6 +3237,201 @@ JSONL");
 		~ ": no complete Claude queue attribution [line 2, field content]");
 }
 
+@("Claude sibling branches without a rewind marker report a task history diagnostic")
+unittest
+{
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	import cydo.workflow.history.native_history : LiveHistoryContext, LiveHistoryWatchResolution,
+		LiveHistoryWatchTarget;
+
+	enum tid = 1;
+	enum sessionId = "markerless-sibling-branches";
+	auto dir = buildPath(tempDir(), "cydo-history-markerless-sibling-branches-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, sessionId ~ ".jsonl");
+	write(path, q"JSONL
+{"type":"system","subtype":"turn_duration","uuid":"T","durationMs":8}
+{"type":"user","uuid":"P1","parentUuid":"T","origin":{"kind":"human"},"message":{"role":"user","content":"first prompt"}}
+{"type":"assistant","uuid":"A1","parentUuid":"P1","message":{"id":"M","role":"assistant","content":[{"type":"tool_use","id":"U","name":"Read","input":{"file_path":"/tmp/example"}}]}}
+{"type":"user","uuid":"R1","parentUuid":"A1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"U","content":"ok"}]}}
+{"type":"user","uuid":"P2","parentUuid":"T","origin":{"kind":"human"},"message":{"role":"user","content":"sibling prompt"}}
+{"type":"last-prompt","leafUuid":"00000000-0000-0000-0000-000000000000","explicit":true}
+{"type":"file-history-snapshot","messageId":"P2"}
+{"type":"assistant","uuid":"A2","parentUuid":"P2","message":{"id":"M","role":"assistant","content":[{"type":"tool_use","id":"U","name":"Read","input":{"file_path":"/tmp/example"}}]}}
+{"type":"user","uuid":"R2","parentUuid":"A2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"U","content":"ok"}]}}
+JSONL");
+	auto task = TaskData(tid, "local", dir);
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	task.history.reset(Watermark.atBytes(getSize(path)));
+
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	auto live = LiveHistoryContext(agent, profile, sessionId, true);
+	tracker.resolveLiveHistoryWatch = (int) =>
+		LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(live, path));
+	HistoryEventPipelineHost host;
+	host.latchClaudeHistoryRejection = &tracker.latchClaudeHistoryRejection;
+	host.getTask = (int t) => t == tid ? &task : null;
+	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+		HistoryAccess(agent, profile, sessionId, path));
+	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+	@JSONPartial static struct Diagnostic { string type, subject, body; }
+	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
+		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
+
+	auto pipeline = new HistoryEventPipeline(host);
+	tracker.onHistoryError = (int t, string body) {
+		pipeline.appendTaskDiagnostic(t, "Failed to load session history", body);
+	};
+	bool loaded;
+	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
+	assert(loaded && task.history.isLoaded && task.history.length == 1);
+	auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
+	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body == "Claude API message records must be contiguous among boundaries [line 8, field message.id]");
+
+	size_t admissions, contexts, boundaries;
+	tracker.admitClaudeQueueRow = (int t, string row, int line, bool identityOnly, string uuid) {
+		admissions++;
+		return true;
+	};
+	tracker.onClaudeTranscriptRow = (int t, string row, TranslatedEvent[] events) {
+		contexts += events.length;
+	};
+	tracker.onBoundaryResolved = (int t, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) {
+		if (publish)
+			boundaries++;
+	};
+	enum prompt = `{"type":"user","uuid":"new","message":{"content":"next prompt"}}`;
+	enum contextRow = `{"type":"attachment","uuid":"hook","parentUuid":"new","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	enum reply = `{"type":"assistant","uuid":"reply","parentUuid":"new","apiBlockIndex":0,"message":{"id":"Next","content":[{"type":"text","text":"reply"}]}}`;
+	enum stop = `{"type":"turn/stop","uuid":"Next","api_block_count":1}`;
+	void mirrorTurn()
+	{
+		tracker.startJsonlWatch(tid);
+		tracker.noteLiveBoundaryCandidate(tid, 1, stop);
+		tracker.ingestMirrorRows(tid, [prompt, contextRow, reply]);
+	}
+	mirrorTurn();
+	tracker.rejectClaudeHistory(tid, "a second failure");
+	assert(admissions == 0 && contexts == 0 && boundaries == 0 && task.history.length == 1);
+
+	tracker.invalidateLineage(tid);
+	task.history.reset(Watermark.none());
+	write(path, "");
+	mirrorTurn();
+	assert(admissions == 3 && contexts == 1 && boundaries == 1);
+	assert(task.history.length == 0);
+}
+
+@("Claude rejects a repeated message ID that straddles the replay watermark")
+unittest
+{
+	import std.file : remove, write;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	import cydo.workflow.history.native_history : LiveHistoryContext, LiveHistoryWatchResolution,
+		LiveHistoryWatchTarget;
+
+	enum tid = 1;
+	enum sessionId = "straddles-watermark";
+	enum path = "/tmp/cydo-history-straddles-watermark.jsonl";
+	enum first = `{"type":"user","uuid":"P1","message":{"content":"first prompt"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"A1","parentUuid":"P1","message":{"id":"M","content":[{"type":"text","text":"first"}]}}` ~ "\n";
+	enum sibling = `{"type":"user","uuid":"P2","message":{"content":"sibling prompt"}}`;
+	enum repeated = `{"type":"assistant","uuid":"A2","parentUuid":"P2","message":{"id":"M","content":[{"type":"text","text":"second"}]}}`;
+	enum next = `{"type":"user","uuid":"P3","message":{"content":"next prompt"}}`;
+
+	enum Delivery { mirror, disk, reattach, exitAttach }
+	scope(exit) remove(path);
+	foreach (delivery; [Delivery.mirror, Delivery.disk, Delivery.reattach, Delivery.exitAttach])
+	{
+		write(path, first);
+		auto task = TaskData(tid, "local", "/tmp");
+		task.agentName = "claude";
+		task.agentSessionId = sessionId;
+		task.history.reset(Watermark.atBytes(first.length));
+		auto agent = new ClaudeCodeAgent;
+		auto profile = NativeHistoryProfile(agent.driver, "/tmp");
+		auto access = HistoryAccess(agent, profile, sessionId, path);
+		auto live = LiveHistoryContext(agent, profile, sessionId, true);
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		tracker.resolveLiveHistoryWatch = (int) =>
+			LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(live, path));
+		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
+		@JSONPartial static struct Diagnostic { string type, subject, body; }
+		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			getTask: tracker.getTask,
+			resolveTaskHistory: tracker.resolveTaskHistory,
+			injectAgentNameIntoSessionInit: (string translated, string) => translated,
+			latchClaudeHistoryRejection: &tracker.latchClaudeHistoryRejection,
+			broadcastHistoryOperations: (int) {},
+			makeTaskDiagnosticEventJson: (string subject, string body) =>
+				toJson(Diagnostic("cydo/task_diagnostic", subject, body)),
+		));
+		tracker.onHistoryError = (int t, string body) {
+			pipeline.appendTaskDiagnostic(t, "Failed to load session history", body);
+		};
+		pipeline.whenHistoryLoaded(tid, () {});
+		assert(task.history.isLoaded && task.history.length > 0);
+		auto replayed = task.history.length;
+		if (delivery != Delivery.exitAttach)
+			tracker.startJsonlWatch(tid);
+		write(path, first ~ sibling ~ "\n" ~ repeated ~ "\n");
+		final switch (delivery)
+		{
+			case Delivery.mirror:
+				tracker.ingestMirrorRows(tid, [sibling, repeated]);
+				break;
+			case Delivery.reattach:
+				tracker.invalidateLineage(tid);
+				goto case Delivery.disk;
+			case Delivery.exitAttach:
+			case Delivery.disk:
+				tracker.finalReconcileJsonlIfPresent(tid);
+				break;
+		}
+		assert(task.history.length == replayed + 1);
+		auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[replayed].toGC());
+		auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+		assert(envelope.tid == tid && diagnostic.subject == "Failed to load session history");
+		assert(diagnostic.body == (delivery == Delivery.mirror
+			? "Claude API message records must be contiguous among boundaries [field message.id]"
+			: "Claude API message records must be contiguous among boundaries [line 4, field message.id]"),
+			diagnostic.body);
+
+		tracker.admitClaudeQueueRow = (int taskId, string row, int line, bool identityOnly, string uuid) {
+			assert(false, "rejected generation admitted a transcript row");
+		};
+		tracker.onClaudeTranscriptRow = (int, string, TranslatedEvent[]) {
+			assert(false, "rejected generation published a transcript row");
+		};
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, bool, ulong) {
+			assert(false, "rejected generation resolved a boundary");
+		};
+		write(path, first ~ sibling ~ "\n" ~ repeated ~ "\n" ~ next ~ "\n");
+		tracker.ingestMirrorRows(tid, [next]);
+		tracker.finalReconcileJsonlIfPresent(tid);
+		tracker.startJsonlWatch(tid);
+		assert(task.history.length == replayed + 1);
+	}
+}
+
 // A meta delivery settles the enqueue and retains its own presentation.
 unittest
 {
@@ -4146,7 +4382,7 @@ unittest
 	auto candidate = PersistedHistoryBoundary("before:t1", PersistedHistoryBoundaryKind.user);
 
 	assertThrown!AssertError(fixture.pipeline.replayHistoryBoundary(
-		&fixture.task, 0, candidate, AgentDriver.codex, null));
+		&fixture.task, 0, candidate, AgentDriver.codex));
 	assertThrown!AssertError(fixture.pipeline.backfillHistoryBoundary(fixture.tid, 0,
 		HistoryBoundary("before:t1", HistoryBoundaryKind.user)));
 }
@@ -4162,7 +4398,7 @@ unittest
 	auto envelope = fixture.task.history.lastEventContents().idup;
 	auto candidate = PersistedHistoryBoundary("before:t1", PersistedHistoryBoundaryKind.user);
 
-	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.codex, null);
+	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.codex);
 
 	assert(fixture.task.history.length == 1);
 	assert(fixture.task.history.lastEventContents() == envelope);
@@ -4259,7 +4495,7 @@ unittest
 	fixture.task.history.appendLive(Data(event), null);
 	auto candidate = PersistedHistoryBoundary("turn", PersistedHistoryBoundaryKind.agent_turn);
 	auto before = taskEnvelopeParses;
-	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.claude, null);
+	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.claude);
 	assert(taskEnvelopeParses == before + 1);
 	assert(historyEvent(fixture.task.history[0]).canFind(`"history_boundary"`));
 }
@@ -4296,4 +4532,47 @@ unittest
 		else
 			assert(historyEvent(fixture.task.history[0]).canFind(`"history_boundary"`));
 	}
+}
+@("Claude replay reports an unrecorded rewind leaf on its physical line")
+unittest
+{
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum sessionId = "unrecorded-rewind-leaf";
+	auto dir = buildPath(tempDir(), "cydo-history-unrecorded-rewind-leaf-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+
+	auto path = buildPath(dir, sessionId ~ ".jsonl");
+	write(path, `{"type":"user","uuid":"prompt","message":{"content":"hello"}}` ~ "\n"
+		~ `{"type":"last-prompt","leafUuid":"missing","rewound":true}` ~ "\n");
+	auto task = TaskData(tid, "local", dir);
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	task.history.reset(Watermark.atBytes(getSize(path)));
+
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+	HistoryEventPipelineHost host;
+	host.getTask = (int t) => t == tid ? &task : null;
+	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
+		HistoryAccess(agent, profile, sessionId, path));
+	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+	@JSONPartial static struct Diagnostic { string type, subject, body; }
+	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
+		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
+
+	auto pipeline = new HistoryEventPipeline(host);
+	bool loaded;
+	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
+	assert(loaded && task.history.isLoaded && task.history.length == 1);
+	auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
+	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body == "Claude rewind marker names a leaf not recorded before it: missing [line 2, field leafUuid]");
 }

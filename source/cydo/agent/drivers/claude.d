@@ -17,6 +17,7 @@ import ae.utils.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPar
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta;
@@ -756,7 +757,7 @@ class ClaudeCodeAgent : Agent
 
 		if (!fromStdout && !row.structuralError.length)
 		{
-			import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError, claudeMergeMembers,
+			import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, claudeMergeMembers,
 				claudeQueueString, requireClaudeQueueUuid;
 			import cydo.agent.drivers.claude_queue : versionBefore;
 			import cydo.domain.tasks.model : isQueueOperationType;
@@ -765,7 +766,7 @@ class ClaudeCodeAgent : Agent
 			{
 				if (rewind.type == "last-prompt" && rewind.rewound
 					&& rewind.leafUuid is ClaudeRewindRow.absent)
-					throw new ClaudeQueueHistoryError("missing required field", 0, "leafUuid");
+					throw new ClaudeHistoryError("missing required field", 0, "leafUuid");
 
 				auto queue = &row.queue;
 				auto version_ = claudeQueueString(wire.version_, 0, "version");
@@ -785,7 +786,7 @@ class ClaudeCodeAgent : Agent
 				else if (row.type == "user")
 					queue.mergeMembers = claudeMergeMembers(wire.mergedSendUuids, 0, row.uuid);
 			}
-			catch (ClaudeQueueHistoryError error)
+			catch (ClaudeHistoryError error)
 			{
 				row.structuralError = error.detail;
 				row.structuralErrorField = error.field;
@@ -903,16 +904,69 @@ class ClaudeCodeAgent : Agent
 
 	import cydo.agent.drivers.claude_context : ClaudeContextChains;
 
+	package(cydo) static struct HistoryMessageSequence
+	{
+		private string openId;
+		private bool[string] seen;
+
+		bool continues(string id) const
+		{
+			return openId.length > 0 && id == openId;
+		}
+
+		bool observe(string id, int line)
+		{
+			if (continues(id))
+				return true;
+			if (id in seen)
+				throw new ClaudeHistoryError("Claude API message records must be contiguous among boundaries",
+					line, "message.id");
+			seen[id] = true;
+			openId = id;
+			return false;
+		}
+
+		void close()
+		{
+			openId = null;
+		}
+	}
+
+	private static bool emitsHistoryMessage(const ref HistoryRow row, const ref ClaudeHistoryProjection projection,
+		int lineNum)
+	{
+		if (projection.kind != ClaudeHistoryProjectionKind.events || !projection.events.length)
+			return false;
+		if (!row.messageId.length)
+			throw new ClaudeHistoryError("Claude assistant message ID is required", lineNum, "message.id");
+		return true;
+	}
+
+	package(cydo) static bool observeHistoryMessageRow(ref HistoryMessageSequence messages,
+		string line, const ref HistoryRow row, int lineNum)
+	{
+		if (row.kind == HistoryRowKind.assistant)
+		{
+			auto projection = projectClaudeHistoryEvent(line, row, 0);
+			if (!emitsHistoryMessage(row, projection, lineNum))
+				return false;
+			messages.observe(row.messageId, lineNum);
+			return true;
+		}
+		if (endsHistoryMessage(row.kind))
+			messages.close();
+		return false;
+	}
+
 	private static final class ClaudeHistoryReplay
 	{
 		private struct HistoryMessage
 		{
-			string id;
 			size_t blockCount;
 			TranslatedEvent stop;
 		}
 		private HistoryMessage pendingHistoryMessage_;
-		private bool[string] seenMessageIds_;
+		HistoryMessageSequence messages;
 		private ClaudeContextChains context_;
 
 		TranslatedEvent[] translateHistoryLine(string line, int lineNum)
@@ -924,8 +978,7 @@ class ClaudeCodeAgent : Agent
 				|| (row.type == "attachment" && row.structuralError.length))
 				return context_.translate(line, row, lineNum);
 			bool continuation = kind == HistoryRowKind.assistant
-				&& pendingHistoryMessage_.stop.translated !is null
-				&& row.messageId == pendingHistoryMessage_.id;
+				&& messages.continues(row.messageId);
 			auto base = continuation ? pendingHistoryMessage_.blockCount : 0;
 			auto projection = projectClaudeHistoryEvent(line, row, base);
 			auto context = context_.translate(line, row, lineNum, &projection);
@@ -936,35 +989,25 @@ class ClaudeCodeAgent : Agent
 					event.sourceLine = lineNum;
 			if (kind == HistoryRowKind.assistant)
 			{
-				final switch (projection.kind)
-				{
-					case ClaudeHistoryProjectionKind.diagnostic:
-						return events ~ context;
-					case ClaudeHistoryProjectionKind.events:
-						if (!events.length)
-							return context;
-						assert(row.messageId.length, "Claude assistant message ID is required");
-						break;
-				}
+				if (!emitsHistoryMessage(row, projection, lineNum))
+					return events ~ context;
 				assert(translatedEventAs!EventType(events[$ - 1].translated).type == "turn/stop");
 				auto items = events[0 .. $ - 1];
 				assert(items.length % 2 == 0);
 				TranslatedEvent[] previous;
-				if (!continuation)
-				{
-					assert(row.messageId !in seenMessageIds_,
-						"Claude API message records must be contiguous among boundaries");
+				if (!messages.observe(row.messageId, lineNum))
 					previous = finishPendingHistoryMessage();
-					seenMessageIds_[row.messageId] = true;
-				}
 				auto stop = events[$ - 1];
 				stop.sourceLine = lineNum;
-				pendingHistoryMessage_ = HistoryMessage(row.messageId, base + items.length / 2, stop);
+				pendingHistoryMessage_ = HistoryMessage(base + items.length / 2, stop);
 				return previous ~ items ~ context;
 			}
 
 			if (endsHistoryMessage(kind))
+			{
+				messages.close();
 				return finishPendingHistoryMessage() ~ events ~ context;
+			}
 			return events ~ context;
 		}
 
@@ -977,6 +1020,7 @@ class ClaudeCodeAgent : Agent
 
 		TranslatedEvent[] finishHistoryReplay()
 		{
+			messages.close();
 			return finishPendingHistoryMessage();
 		}
 	}
@@ -1094,7 +1138,7 @@ class ClaudeCodeAgent : Agent
 			visitPersistedHistoryRow(row.probe, row.line, visitBoundary, endMessage);
 	}
 
-	private static void visitPersistedHistoryRow(const ref HistoryRow row, int lineNum,
+	package(cydo) static void visitPersistedHistoryRow(const ref HistoryRow row, int lineNum,
 		scope void delegate(PersistedHistoryBoundary, int firstBlockIndex, int lastBlockIndex, bool joinedApiReply) visitBoundary,
 		scope void delegate() endMessage)
 	{
@@ -1107,8 +1151,12 @@ class ClaudeCodeAgent : Agent
 			int last = row.apiBlockIndex;
 			if (row.apiBlockIndex >= 0)
 			{
-				auto blocks = jsonParse!(JSONFragment[])(row.message.content.json);
-				assert(blocks.length > 0, "Claude indexed assistant row requires content");
+				auto content = row.message.content.json;
+				if (content.length == 0 || content[0] != '[')
+					throw new ClaudeHistoryError("Claude indexed assistant row requires array content", lineNum, "message.content");
+				auto blocks = jsonParse!(JSONFragment[])(content);
+				if (blocks.length == 0)
+					throw new ClaudeHistoryError("Claude indexed assistant row requires content", lineNum, "message.content");
 				last += cast(int) blocks.length - 1;
 			}
 			visitBoundary(boundary.get, row.apiBlockIndex, last, row.joinedApiReply);
@@ -1123,11 +1171,13 @@ class ClaudeCodeAgent : Agent
 		switch (kind)
 		{
 			case HistoryRowKind.assistant:
-				assert(row.messageId.length > 0, "Claude assistant record without message.id");
+				if (row.messageId.length == 0)
+					throw new ClaudeHistoryError("Claude assistant record without message.id", lineNum, "message.id");
 				return Nullable!PersistedHistoryBoundary(PersistedHistoryBoundary(
 					row.messageId, PersistedHistoryBoundaryKind.agent_turn, null, lineNum));
 			case HistoryRowKind.prompt:
-				enforce(lineNum != 0 || row.uuid.length > 0, "Claude mirrored prompt without uuid");
+				if (lineNum == 0 && row.uuid.length == 0)
+					throw new ClaudeHistoryError("Claude mirrored prompt without uuid", lineNum, "uuid");
 				auto anchor = row.uuid.length > 0 ? row.uuid : format!"line:%d"(lineNum);
 				return Nullable!PersistedHistoryBoundary(PersistedHistoryBoundary(
 					anchor, PersistedHistoryBoundaryKind.user, null, lineNum));
@@ -1156,6 +1206,8 @@ class ClaudeCodeAgent : Agent
 	bool forkIdMatchesLine(string line, int lineNum, string forkId)
 	{
 		auto row = parseHistoryRow(line);
+		if (row.kind == HistoryRowKind.assistant && row.messageId != forkId)
+			return false;
 		auto boundary = historyBoundary(row, row.kind, lineNum);
 		return !boundary.isNull && boundary.get.anchor == forkId;
 	}
@@ -3224,98 +3276,123 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		catch (Exception e)
 		{ tracef("translateStreamEventLive: inner probe error: %s", e.msg); return; }
 
+		if (currentMessageId_.length == 0 && (inner.type == "content_block_start"
+			|| inner.type == "content_block_delta" || inner.type == "content_block_stop"))
+			throw new ClaudeHistoryError("Claude " ~ inner.type ~ " without message_start", 0, "event.type");
+
 		switch (inner.type)
 		{
 			case "content_block_start":
 			{
 				@JSONPartial static struct Block { string type; @JSONOptional string id, name; }
+				int idx;
+				Block block;
 				try
 				{
-					auto idx = decodeField!int(inner.index);
-					auto block = decodeField!Block(inner.content_block);
-					auto blockType = block.type;
-
-					// Assign item_id: use block.id for tool_use, generate for text/thinking.
-					string itemId = blockType == "tool_use" && block.id.length > 0
-						? block.id
-						: "cc-block-" ~ to!string(idx);
-
-					// Grow tracking arrays.
-					while (activeItemIds_.length <= idx) activeItemIds_ ~= null;
-					while (activeItemTypes_.length <= idx) activeItemTypes_ ~= null;
-					activeItemIds_[idx] = itemId;
-					activeItemTypes_[idx] = blockType;
-
-					import cydo.protocol : ItemStartedEvent, decomposeToolName;
-					ItemStartedEvent ev;
-					ev.item_id = itemId;
-					ev.item_type = blockType;
-					if (blockType == "tool_use")
-						decomposeToolName(block.name, ev.name, ev.tool_server, ev.tool_source);
-					emitEvent(TranslatedEvent(toJson(ev), rawLine));
+					idx = decodeField!int(inner.index);
+					block = decodeField!Block(inner.content_block);
 				}
 				catch (Exception e)
-				{ tracef("translateStreamEventLive: block_start error: %s", e.msg); }
+				{
+					tracef("translateStreamEventLive: block_start error: %s", e.msg);
+					return;
+				}
+				if (idx < 0 || idx > activeItemIds_.length)
+					throw new ClaudeHistoryError("Claude content_block_start index is out of range", 0, "event.index");
+				auto blockType = block.type;
+
+				// Assign item_id: use block.id for tool_use, generate for text/thinking.
+				string itemId = blockType == "tool_use" && block.id.length > 0
+					? block.id
+					: "cc-block-" ~ to!string(idx);
+
+				// Grow tracking arrays.
+				if (idx == activeItemIds_.length)
+				{
+					activeItemIds_ ~= null;
+					activeItemTypes_ ~= null;
+				}
+				activeItemIds_[idx] = itemId;
+				activeItemTypes_[idx] = blockType;
+
+				import cydo.protocol : ItemStartedEvent, decomposeToolName;
+				ItemStartedEvent ev;
+				ev.item_id = itemId;
+				ev.item_type = blockType;
+				if (blockType == "tool_use")
+					decomposeToolName(block.name, ev.name, ev.tool_server, ev.tool_source);
+				emitEvent(TranslatedEvent(toJson(ev), rawLine));
 				return;
 			}
 
 			case "content_block_delta":
 			{
 				@JSONPartial static struct Delta { string type; @JSONOptional string text, partial_json, thinking; }
+				int idx;
+				Delta delta;
 				try
 				{
-					auto idx = decodeField!int(inner.index);
-					auto delta = decodeField!Delta(inner.delta);
-					if (delta.type == "signature_delta")
-						return; // drop
-					if (idx >= activeItemIds_.length || activeItemIds_[idx] is null)
-						return;
-
-					import cydo.protocol : ItemDeltaEvent;
-					ItemDeltaEvent ev;
-					ev.item_id = activeItemIds_[idx];
-					if (delta.type == "thinking_delta")
-					{
-						ev.delta_type = "thinking_delta";
-						ev.content = delta.thinking;
-					}
-					else if (delta.type == "input_json_delta")
-					{
-						ev.delta_type = "input_json_delta";
-						ev.content = delta.partial_json;
-					}
-					else
-					{
-						ev.delta_type = "text_delta";
-						ev.content = delta.text;
-					}
-					emitEvent(TranslatedEvent(toJson(ev), null));
+					idx = decodeField!int(inner.index);
+					delta = decodeField!Delta(inner.delta);
 				}
 				catch (Exception e)
-				{ tracef("translateStreamEventLive: block_delta error: %s", e.msg); }
+				{
+					tracef("translateStreamEventLive: block_delta error: %s", e.msg);
+					return;
+				}
+				if (idx < 0 || idx >= activeItemIds_.length)
+					throw new ClaudeHistoryError("Claude content_block_delta index is out of range", 0, "event.index");
+				if (delta.type == "signature_delta")
+					return; // drop
+
+				import cydo.protocol : ItemDeltaEvent;
+				ItemDeltaEvent ev;
+				ev.item_id = activeItemIds_[idx];
+				if (delta.type == "thinking_delta")
+				{
+					ev.delta_type = "thinking_delta";
+					ev.content = delta.thinking;
+				}
+				else if (delta.type == "input_json_delta")
+				{
+					ev.delta_type = "input_json_delta";
+					ev.content = delta.partial_json;
+				}
+				else
+				{
+					ev.delta_type = "text_delta";
+					ev.content = delta.text;
+				}
+				emitEvent(TranslatedEvent(toJson(ev), null));
 				return;
 			}
 
 			case "content_block_stop":
 			{
+				int idx;
 				try
 				{
-					auto idx = decodeField!int(inner.index);
-					if (idx < activeItemIds_.length && activeItemIds_[idx] !is null)
-					{
-						import cydo.protocol : ItemCompletedEvent;
-						ItemCompletedEvent ev;
-						ev.item_id = activeItemIds_[idx];
-						if (auto completion = activeItemIds_[idx] in blockCompletions_)
-						{
-							ev.extras = completion.extras;
-							ev.is_narration = completion.isNarration;
-						}
-						emitEvent(TranslatedEvent(toJson(ev), rawLine));
-					}
+					idx = decodeField!int(inner.index);
 				}
 				catch (Exception e)
-				{ tracef("translateStreamEventLive: block_stop error: %s", e.msg); }
+				{
+					tracef("translateStreamEventLive: block_stop error: %s", e.msg);
+					return;
+				}
+				if (idx < 0 || idx >= activeItemIds_.length)
+					throw new ClaudeHistoryError("Claude content_block_stop index is out of range", 0, "event.index");
+				if (activeItemIds_[idx] !is null)
+				{
+					import cydo.protocol : ItemCompletedEvent;
+					ItemCompletedEvent ev;
+					ev.item_id = activeItemIds_[idx];
+					if (auto completion = activeItemIds_[idx] in blockCompletions_)
+					{
+						ev.extras = completion.extras;
+						ev.is_narration = completion.isNarration;
+					}
+					emitEvent(TranslatedEvent(toJson(ev), rawLine));
+				}
 				return;
 			}
 
@@ -3329,23 +3406,35 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					string api_message_id;
 					int from_block_index;
 				}
-				assert(currentMessageId_.length > 0, "Claude message_stop without message_start");
-				auto abandoned = decodeField!(Nullable!Abandoned)(abandonedBlocks);
+				if (currentMessageId_.length == 0)
+					throw new ClaudeHistoryError("Claude message_stop without message_start", 0, "event.type");
+				Nullable!Abandoned abandoned;
+				try abandoned = decodeField!(Nullable!Abandoned)(abandonedBlocks);
+				catch (Exception error)
+					throw new ClaudeHistoryError(error.msg, 0, "abandoned_blocks");
 				TurnStopEvent tsev;
 				tsev.uuid = currentMessageId_;
 				tsev.api_block_count = cast(int) activeItemIds_.length;
 				if (!abandoned.isNull)
 				{
 					auto blocks = abandoned.get;
-					assert(blocks.api_message_id == currentMessageId_,
-						"Claude abandoned_blocks names a different API message");
+					if (blocks.api_message_id != currentMessageId_)
+						throw new ClaudeHistoryError("Claude abandoned_blocks names a different API message",
+							0, "abandoned_blocks.api_message_id");
+					if (blocks.from_block_index < 0)
+						throw new ClaudeHistoryError("Claude abandoned block index is negative",
+							0, "abandoned_blocks.from_block_index");
 					import cydo.protocol : ItemAbandonedEvent;
 					tsev.api_block_count = min(tsev.api_block_count, blocks.from_block_index);
-					foreach (itemId; activeItemIds_[tsev.api_block_count .. $])
+					auto abandonedItems = activeItemIds_[tsev.api_block_count .. $];
+					foreach (itemId; abandonedItems)
+						if (itemId in blockCompletions_)
+							throw new ClaudeHistoryError("Claude abandoned a block with an assistant frame",
+								0, "abandoned_blocks.from_block_index");
+					foreach (itemId; abandonedItems)
 					{
 						if (itemId is null)
 							continue;
-						assert(itemId !in blockCompletions_, "Claude abandoned a block with an assistant frame");
 						ItemAbandonedEvent ev;
 						ev.item_id = itemId;
 						emitEvent(TranslatedEvent(toJson(ev), null));
@@ -3360,13 +3449,14 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}
 			case "message_start":
 			{
-				@JSONPartial static struct Message { string id; }
+				@JSONPartial static struct Message { @JSONOptional string id; }
+				if (currentMessageId_.length > 0 || activeItemIds_.length > 0)
+					throw new ClaudeHistoryError("Claude message_start while another message is open", 0, "event.type");
 				auto message = decodeField!Message(inner.message);
+				if (message.id.length == 0)
+					throw new ClaudeHistoryError("Claude message_start without message.id", 0, "event.message.id");
 				if (completeMessage_.id.length > 0)
 					stopCompleteMessage();
-				assert(currentMessageId_.length == 0 && activeItemIds_.length == 0,
-					"Claude message_start while another message is open");
-				assert(message.id.length > 0, "Claude message_start without message.id");
 				turnProcessing_ = true;
 				currentMessageId_ = message.id;
 				return;
@@ -3566,7 +3656,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		if (currentMessageId_.length > 0)
 		{
-			assert(raw.message.id == currentMessageId_, "Claude assistant frame names a different API message");
+			if (raw.message.id != currentMessageId_)
+				throw new ClaudeHistoryError("Claude assistant frame names a different API message", 0, "message.id");
 			// Frame indexes are relative to the most recently started blocks.
 			// The CLI can also append plugin blocks that were never streamed.
 			if (raw.message.content.length <= activeItemIds_.length)
@@ -3585,7 +3676,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		}
 		else
 		{
-			assert(raw.message.id.length > 0, "Claude complete-only message requires an ID");
+			if (raw.message.id.length == 0)
+				throw new ClaudeHistoryError("Claude complete-only message requires an ID", 0, "message.id");
 			completeMessage_.id = raw.message.id;
 			completeMessage_.synthetic = raw.message.model == "<synthetic>";
 			emitCompleteItems("cc-block-", completeMessage_.blockCount);
@@ -4511,14 +4603,13 @@ unittest
 
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
 	auto test = new ClaudeLiveReplyTest;
 	scope(exit) killAndAwaitExit(test.session);
 
 	test.startStream("streamed");
-	assertThrown!AssertError(test.assistant("different", `{"type":"text","text":"wrong reply"}`));
+	assertThrown!ClaudeHistoryError(test.assistant("different", `{"type":"text","text":"wrong reply"}`));
 	test.expect();
 }
 
@@ -4966,7 +5057,7 @@ unittest
 {
 	import std.array : join;
 	import std.exception : assertThrown;
-	import cydo.agent.drivers.claude_queue : ClaudeQueueHistoryError;
+	import cydo.agent.drivers.claude_queue : ClaudeHistoryError;
 
 	auto agent = new ClaudeCodeAgent();
 	bool[int] inactiveWithQueueRow(string queueRow)
@@ -4982,9 +5073,9 @@ unittest
 	auto inactive = inactiveWithQueueRow(
 		`{"type":"queue-operation","operation":"dequeue","content":""}`);
 	assert(inactive == [3: true, 4: true]);
-	assertThrown!ClaudeQueueHistoryError(inactiveWithQueueRow(
+	assertThrown!ClaudeHistoryError(inactiveWithQueueRow(
 		`{"type":"queue-operation","operation":"dequeue","content":[]}`));
-	assertThrown!ClaudeQueueHistoryError(inactiveWithQueueRow(
+	assertThrown!ClaudeHistoryError(inactiveWithQueueRow(
 		`{"type":"queue-operation","operation":[],"content":""}`));
 }
 
@@ -5716,7 +5807,6 @@ package(cydo) ContextOwner historyContextOwner(string raw, const ref ClaudeCodeA
 
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : assertThrown;
 	import std.algorithm : canFind;
 
@@ -5764,11 +5854,11 @@ unittest
 	replay = agent.createHistoryReplay();
 	replay.translateHistoryLine(a1, 1);
 	replay.translateHistoryLine(prompt, 2);
-	assertThrown!AssertError(replay.translateHistoryLine(a2, 3));
+	assertThrown!ClaudeHistoryError(replay.translateHistoryLine(a2, 3));
 	replay = agent.createHistoryReplay();
 	replay.translateHistoryLine(a1, 1);
 	replay.translateHistoryLine(a3, 2);
-	assertThrown!AssertError(replay.translateHistoryLine(a2, 3));
+	assertThrown!ClaudeHistoryError(replay.translateHistoryLine(a2, 3));
 
 	replay = agent.createHistoryReplay();
 	replay.translateHistoryLine(a1, 1);
@@ -9892,7 +9982,6 @@ unittest
 @("Claude live stop counts stream blocks, including trailing empty text")
 unittest
 {
-	import core.exception : AssertError;
 	import std.algorithm : canFind;
 
 	auto session = new ClaudeCodeSession("true");
@@ -9925,13 +10014,12 @@ unittest
 	scope(exit) killAndAwaitExit(orphan);
 	bool rejected;
 	try orphan.translateLiveLine(`{"type":"stream_event","event":{"type":"message_stop"}}`);
-	catch (AssertError) rejected = true;
+	catch (ClaudeHistoryError) rejected = true;
 	assert(rejected);
 }
 
 unittest
 {
-	import core.exception : AssertError;
 	auto agent = new ClaudeCodeAgent();
 	auto content =
 		`{"type":"assistant","uuid":"a1","message":{"id":"X"}}` ~ "\n" ~
@@ -9950,7 +10038,7 @@ unittest
 	assert(synthetic.length == 1 && synthetic[0].anchor == "synthetic-id");
 	bool rejected;
 	try agent.extractPersistedHistoryBoundaries(`{"type":"assistant","uuid":"missing","message":{}}`);
-	catch (AssertError) rejected = true;
+	catch (ClaudeHistoryError) rejected = true;
 	assert(rejected);
 }
 
@@ -10107,12 +10195,11 @@ unittest
 		}
 		assert(stopLines == [boundaries[$ - 1].sourceLine]);
 		assert(replayedMembers == [rows[3], rows[10]]);
-		import core.exception : AssertError;
 		import std.exception : assertThrown;
 		replaySession = agent.createHistoryReplay();
 		replaySession.translateHistoryLine(rows[3], 1);
 		replaySession.translateHistoryLine(rows[13], 2); // root API error ends the attempt
-		assertThrown!AssertError(replaySession.translateHistoryLine(rows[10], 3));
+		assertThrown!ClaudeHistoryError(replaySession.translateHistoryLine(rows[10], 3));
 	}
 }
 
@@ -10233,14 +10320,13 @@ unittest
 @("Claude replay rejects a message that reappears after a queue operation")
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
 	auto replay = (new ClaudeCodeAgent()).createHistoryReplay();
 	auto rows = claudeHistoryAgreementFixture("ordinary");
 	replay.translateHistoryLine(rows[3], 1);
 	replay.translateHistoryLine(`{"type":"queue-operation","operation":"enqueue","content":"queued"}`, 2);
-	assertThrown!AssertError(replay.translateHistoryLine(rows[10], 3));
+	assertThrown!ClaudeHistoryError(replay.translateHistoryLine(rows[10], 3));
 }
 
 @("Claude interrupted replies agree live and on replay")
@@ -10412,7 +10498,6 @@ unittest
 @("Claude rejects discarding a block with an assistant frame")
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
 	auto test = new ClaudeLiveReplyTest;
@@ -10421,7 +10506,7 @@ unittest
 	test.stream(test.textStart);
 	test.assistant("framed", `{"type":"text","text":"persisted"}`);
 	test.stream(test.blockStop);
-	assertThrown!AssertError(test.stopWithAbandonedBlocks("framed", 0));
+	assertThrown!ClaudeHistoryError(test.stopWithAbandonedBlocks("framed", 0));
 }
 
 @("Claude translates the top-level stream event after other fields")
@@ -10431,6 +10516,7 @@ unittest
 
 	auto test = new ClaudeLiveReplyTest();
 	scope(exit) endAndAwaitExit(test.session);
+	test.startStream("M");
 	test.session.translateLiveLine(
 		`{"type":"stream_event","note":"decoy \"event\":{}","metadata":{"event":null},"event":`
 		~ "\t " ~ `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`);
@@ -10455,27 +10541,63 @@ unittest
 @("Claude rejects abandoned blocks naming a different open message")
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"A"}}}`);
-	assertThrown!AssertError(session.translateLiveLine(
+	assertThrown!ClaudeHistoryError(session.translateLiveLine(
 		`{"type":"stream_event","event":{"type":"message_stop"},"abandoned_blocks":{"api_message_id":"B","from_block_index":0}}`));
+}
+
+@("Claude stdout reports typed errors for orphan blocks and invalid indexes")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto session = new ClaudeCodeSession("true", wrapperPrefix: ["sh", "-c", q"SCRIPT
+printf '%s\n' \
+	'{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}' \
+	'{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta"}}}' \
+	'{"type":"stream_event","event":{"type":"content_block_stop","index":0}}' \
+	'{"type":"stream_event","event":{"type":"message_start","message":{"id":"M"}}}' \
+	'{"type":"stream_event","event":{"type":"content_block_start","index":-1,"content_block":{"type":"text"}}}' \
+	'{"type":"stream_event","event":{"type":"content_block_start","index":100,"content_block":{"type":"text"}}}' \
+	'{"type":"stream_event","event":{"type":"content_block_delta","index":-1,"delta":{"type":"text_delta"}}}' \
+	'{"type":"stream_event","event":{"type":"content_block_stop","index":1}}'
+SCRIPT", "claude-block-index-test"]);
+	string[] diagnostics;
+	auto report = session.process.onLineHandlerError;
+	session.process.onLineHandlerError = (string source, Exception failure) {
+		auto error = cast(ClaudeHistoryError) failure;
+		assert(source == "stdout" && error !is null);
+		assert(error.field == (diagnostics.length < 3 ? "event.type" : "event.index")
+			&& error.physicalLine.isNull);
+		diagnostics ~= error.msg;
+		report(source, error);
+	};
+	socketManager.loop();
+
+	enum prefix = "Claude ";
+	enum suffix = " index is out of range [field event.index]";
+	enum orphan = " without message_start [field event.type]";
+	assert(diagnostics == [prefix ~ "content_block_start" ~ orphan,
+		prefix ~ "content_block_delta" ~ orphan, prefix ~ "content_block_stop" ~ orphan,
+		prefix ~ "content_block_start" ~ suffix,
+		prefix ~ "content_block_start" ~ suffix, prefix ~ "content_block_delta" ~ suffix,
+		prefix ~ "content_block_stop" ~ suffix]);
 }
 
 @("Claude rejects message_start while a message is open")
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"A"}}}`);
 	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}`);
-	assertThrown!AssertError(session.translateLiveLine(
+	assertThrown!ClaudeHistoryError(session.translateLiveLine(
 		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"B"}}}`));
 }
 
@@ -10596,6 +10718,7 @@ version (linux) unittest
 unittest
 {
 	import std.algorithm : canFind;
+	import std.exception : assertThrown;
 
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) endAndAwaitExit(session);
@@ -10607,7 +10730,8 @@ unittest
 	session.translateLiveLine(`{"type":"assistant","message":{"id":"first","content":[{"type":"text","text":"First"}]}}`);
 	auto before = ClaudeCodeAgent.historyRowClassifications;
 	types = null;
-	session.translateLiveLine(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"decoy"}}}`);
+	assertThrown!ClaudeHistoryError(session.translateLiveLine(
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"decoy"}}}`));
 	assert(ClaudeCodeAgent.historyRowClassifications == before && !types.canFind("turn/stop"));
 	session.translateLiveLine(`{"type":"assistant","message":{"id":"second","content":[{"type":"text","text":"Second"}]}}`);
 	assert(ClaudeCodeAgent.historyRowClassifications == before + 1 && types.canFind("turn/stop"));
@@ -10647,7 +10771,6 @@ unittest
 @("Claude stream variants use default values for omitted fields")
 unittest
 {
-	import core.exception : AssertError;
 	import std.exception : collectException;
 
 	auto session = new ClaudeCodeSession("true");
@@ -10660,8 +10783,8 @@ unittest
 		session.translateLiveLine(`{"type":"stream_event","event":` ~ event ~ "}");
 	}
 
-	auto failure = collectException!AssertError(feed(`{"type":"message_start"}`));
-	assert(failure && failure.msg == "Claude message_start without message.id");
+	auto failure = collectException!ClaudeHistoryError(feed(`{"type":"message_start"}`));
+	assert(failure && failure.msg == "Claude message_start without message.id [field event.message.id]");
 	assert(events.length == 0);
 
 	feed(`{"type":"message_start","message":{"id":"omitted"}}`);
@@ -11276,4 +11399,19 @@ unittest
 			assert(parseJSON(line)["type"].str == "control_request", line);
 		assert(session.heldMessages_.length == 0 && session.modelSwitch_ is null);
 	}
+}
+
+@("Claude rejects orphan message_stop and malformed abandonment metadata")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) endAndAwaitExit(session);
+	enum stop = `{"type":"stream_event","event":{"type":"message_stop"}`;
+	assertThrown!ClaudeHistoryError(session.translateLiveLine(stop ~ "}"));
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"A"}}}`);
+	assertThrown!ClaudeHistoryError(session.translateLiveLine(
+		stop ~ `,"abandoned_blocks":{"api_message_id":"A","from_block_index":-1}}`));
+	assertThrown!ClaudeHistoryError(session.translateLiveLine(stop ~ `,"abandoned_blocks":{}}`));
 }

@@ -808,6 +808,7 @@ class App
 				return config.agents.byKey.array;
 			},
 			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
+			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
 			sendToSubscribed: (int tid, Data data) {
 				clientHub.sendToSubscribed(tid, data);
 			},
@@ -1054,6 +1055,10 @@ class App
 		};
 		jsonlTracker.sendToSubscribed = (int tid, string msg) =>
 			clientHub.sendToSubscribed(tid, Data(msg.representation));
+		jsonlTracker.onHistoryError = (int tid, string body) {
+			auto translated = historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
+			broadcastAppendedTaskEvent(tid, translated);
+		};
 		jsonlTracker.onBoundaryResolved = (int tid, size_t seq, HistoryBoundary boundary,
 			bool publish, ulong generation) {
 			auto td = tid in tasks;
@@ -4364,6 +4369,7 @@ class App
 	/// depend on their delivery.
 	/// This runs synchronously within td.history.generation. The generation
 	/// ends at invalidateLineage and td.clearSubmissionCorrelationState().
+	/// An invalid row rejects boundary publication for that generation.
 	private bool admitClaudeQueueRow(int tid, string row, int physicalLine, bool identityOnly, string promptUuid)
 	{
 		auto td = tid in tasks;
@@ -4371,7 +4377,7 @@ class App
 			return true;
 
 		import cydo.agent.drivers.claude_history_user :
-			ClaudeQueueHistoryError, claudeQueueObject, claudeQueueString, partialClaudeQueueString,
+			ClaudeHistoryError, claudeQueueObject, claudeQueueString, partialClaudeQueueString,
 			requireClaudeQueueUuid, isClaudeRootUser;
 		import cydo.agent.drivers.claude_queue : decodeClaudeQueueUser;
 
@@ -4384,10 +4390,6 @@ class App
 		string[] members;
 		auto generation = td.history.generation;
 		auto identities = &jsonlTracker.claudeSendIdentities(tid);
-		void diagnostic(string body)
-		{
-			appendClaudeMirrorEvent(tid, makeTaskDiagnosticEventJson("Invalid Claude transcript merge", body));
-		}
 		try
 		{
 			try jsonParse(row, header);
@@ -4401,7 +4403,7 @@ class App
 					return true; // Structural errors outside the mirror queue path belong to generic replay.
 				if (registered)
 					rowUuid = uuid;
-				throw new ClaudeQueueHistoryError(error.msg, physicalLine, "record");
+				throw new ClaudeHistoryError(error.msg, physicalLine, "record");
 			}
 
 			auto rowType = header.type.json.length && header.type.json[0] == '"'
@@ -4434,7 +4436,7 @@ class App
 						return true;
 					if (!td.canObserveNativeTail(uuid, SubmissionTailState.absorbed, generation)
 						|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, uuid, SubmissionTailState.absorbed))
-						throw new ClaudeQueueHistoryError("Conflicting absorbed Claude submission " ~ uuid,
+						throw new ClaudeHistoryError("Conflicting absorbed Claude submission " ~ uuid,
 							physicalLine, "attachment.source_uuid");
 					td.observeNativeTail(uuid, SubmissionTailState.absorbed, generation);
 					jsonlTracker.noteNonCanonicalLocalUser(tid, uuid, generation);
@@ -4462,7 +4464,7 @@ class App
 			canonical = rowUuid;
 			if (!td.canObserveNativeTail(canonical, SubmissionTailState.canonical, generation)
 				|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, canonical, SubmissionTailState.canonical))
-				throw new ClaudeQueueHistoryError("Conflicting canonical Claude submission " ~ canonical,
+				throw new ClaudeHistoryError("Conflicting canonical Claude submission " ~ canonical,
 					physicalLine, "uuid");
 			foreach (member; members)
 			{
@@ -4470,15 +4472,15 @@ class App
 				if ((previous.found && previous.tailState != SubmissionTailState.pending)
 					|| !td.canObserveNativeTail(member, SubmissionTailState.merged, generation)
 					|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, member, SubmissionTailState.merged))
-					throw new ClaudeQueueHistoryError("Conflicting Claude merge member " ~ member,
+					throw new ClaudeHistoryError("Conflicting Claude merge member " ~ member,
 						physicalLine, "mergedSendUuids");
 			}
 		}
-		catch (ClaudeQueueHistoryError error)
+		catch (ClaudeHistoryError error)
 		{
 			auto location = rowUuid.length ? "Live mirror row " ~ rowUuid
 				: isAttachment ? "UUID-less attachment row" : "Live mirror row";
-			diagnostic(location ~ ": " ~ error.msg);
+			jsonlTracker.rejectClaudeHistory(tid, location ~ ": " ~ error.msg);
 			return false;
 		}
 		identities.record(canonical, members);
@@ -6793,6 +6795,10 @@ version (unittest) private final class GatedSubmissionFixture
 				"history generation requested for missing task");
 			return task.history.generation;
 		};
+		app.jsonlTracker.onHistoryError = (int tid, string body) {
+			auto event = app.historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
+			app.broadcastAppendedTaskEvent(tid, event);
+		};
 		app.jsonlTracker.onBoundaryResolved = (int resolvedTid, size_t seq,
 			HistoryBoundary boundary, bool publish, ulong generation) {
 			auto task = resolvedTid in app.tasks;
@@ -6825,6 +6831,7 @@ version (unittest) private final class GatedSubmissionFixture
 				event.body = body;
 				return toJson(event);
 			},
+			latchClaudeHistoryRejection: &app.jsonlTracker.latchClaudeHistoryRejection,
 			sendToSubscribed: (int broadcastTid, Data data) {
 				if (submissionPublicationFailure !is null)
 					throw submissionPublicationFailure;
@@ -11988,13 +11995,62 @@ version (unittest) private string[] collectClaudeContext(GatedSubmissionFixture 
 	return context.sort.array;
 }
 
-@("Claude live malformed attachments retain queue diagnostics alongside context diagnostics")
+@("Claude admission rejection freezes the current mirror batch")
+unittest
+{
+	import cydo.domain.tasks.model : parseTaskEnvelope;
+	import std.algorithm : startsWith;
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+	fixture.attachClaudeMirror(tid);
+	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+	enum canonical = "00000000-0000-4000-8000-000000000001";
+	td.reserveNativeSubmission(canonical, true, td.history.generation);
+	enum later = "00000000-0000-4000-8000-000000000002";
+	td.reserveNativeSubmission(later, true, td.history.generation);
+
+	string[] resolved;
+	app.jsonlTracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		resolved ~= boundary.anchor;
+	};
+	app.jsonlTracker.noteLiveBoundaryCandidate(tid, 0, `{"type":"item/started","item_type":"user_message","uuid":"` ~ later ~ `"}`);
+	app.jsonlTracker.noteLiveBoundaryCandidate(tid, 1, `{"type":"turn/stop","uuid":"M","api_block_count":1}`);
+	auto start = fixture.socket.sent.length;
+	app.jsonlTracker.ingestMirrorRows(tid, [
+		`{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["` ~ canonical ~ `"],"message":{"content":"invalid merge"}}`,
+		`{"type":"user","uuid":"` ~ later ~ `","message":{"content":"next prompt"}}`,
+		`{"type":"assistant","uuid":"reply","parentUuid":"` ~ later ~ `","apiBlockIndex":0,"message":{"id":"M","content":[{"type":"text","text":"reply"}]}}`,
+		`{"type":"attachment","uuid":"context","parentUuid":"` ~ later ~ `","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`,
+	]);
+
+	@JSONPartial static struct Diagnostic { string type, subject, body; }
+	Diagnostic[] diagnostics;
+	foreach (payload; fixture.socket.sent[start .. $])
+	{
+		auto view = parseTaskEnvelope!Diagnostic(payload);
+		if (!view.isUnconfirmed && view.event.type == "cydo/task_diagnostic")
+			diagnostics ~= view.event;
+	}
+	assert(td.nativeSubmission(canonical).tailState == SubmissionTailState.pending);
+	assert(td.nativeSubmission(later).tailState == SubmissionTailState.pending);
+	assert(collectClaudeContext(fixture).length == 0);
+	assert(resolved.length == 0 && diagnostics.length == 1
+		&& diagnostics[0].subject == "Failed to load session history"
+		&& diagnostics[0].body.startsWith("Live mirror row " ~ canonical ~ ": "),
+		toJson(resolved) ~ " " ~ toJson(diagnostics));
+}
+
+@("Claude live malformed attachments stop the mirror")
 unittest
 {
 	verifyClaudeAttachmentDiagnostics(true);
 }
 
-@("Claude disk catch-up retains queue diagnostics alongside context diagnostics")
+@("Claude malformed attachments stop disk catch-up")
 unittest
 {
 	verifyClaudeAttachmentDiagnostics(false);
@@ -12003,10 +12059,6 @@ unittest
 version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 {
 	import std.array : join;
-	import std.string : startsWith;
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-	import cydo.agent.drivers.claude_context : ClaudeContextChains, contextDiagnosticPrefix;
-
 	enum fields = ["attachment", "attachment.type", "attachment.source_uuid"];
 	enum payloads = ["[]", `{"type":{}}`, `{"type":"queued_command","source_uuid":88}`];
 	string[] rows;
@@ -12023,32 +12075,6 @@ version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
-	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
-	ClaudeContextChains chains;
-	string[] replayReasons;
-	foreach (i, row; rows)
-	{
-		// Replay rejects the two malformed attachment shapes before it reaches
-		// the context classifier. Use that classifier directly for those rows.
-		auto line = cast(int) i + 1;
-		string translated;
-		if (fields[i] == "attachment.source_uuid")
-		{
-			auto events = replay.translateHistoryLine(row, line);
-			assert(events.length == 1);
-			translated = events[0].translated;
-		}
-		else
-		{
-			auto probe = ClaudeCodeAgent.parseHistoryRow(row);
-			auto result = chains.translate(row, probe, line);
-			assert(result.length == 1);
-			translated = result[0].translated;
-		}
-		auto event = parseJSON(translated);
-		assert(event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix));
-		replayReasons ~= event["reason"].str;
-	}
 
 	fixture.app.historyPipeline.ensureHistoryLoaded(tid);
 	assert(td.history.isLoaded);
@@ -12066,29 +12092,12 @@ version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 	foreach (envelope; fixture.socket.sent[firstBroadcast .. $])
 	{
 		auto event = parseJSON(extractEventFromEnvelope(envelope));
-		if (event["type"].str == "cydo/task_diagnostic" && event["subject"].str == "Invalid Claude transcript merge")
+		if (event["type"].str == "cydo/task_diagnostic" && event["subject"].str == "Failed to load session history")
 			queueBodies ~= event["body"].str;
 	}
-	assert(queueBodies.length == rows.length, format("queue diagnostic count with mirror=%s", mirror));
-	foreach (i, field; fields)
-		assert(queueBodies[i].canFind("field " ~ field ~ "]"), queueBodies[i]);
-	string[] contextReasons;
-	foreach (payload; fixture.submissionMessages)
-	{
-		auto event = parseJSON(extractEventFromEnvelope(payload));
-		if (event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix))
-			contextReasons ~= event["reason"].str;
-	}
-	assert(contextReasons == replayReasons, format("broadcast context diagnostics with mirror=%s: %s", mirror, contextReasons));
-
-	contextReasons.length = 0;
-	foreach (ref entry; td.history)
-	{
-		auto event = parseJSON(extractEventFromEnvelope(cast(string) entry.toGC()));
-		if (event["type"].str == "agent/unrecognized" && event["reason"].str.startsWith(contextDiagnosticPrefix))
-			contextReasons ~= event["reason"].str;
-	}
-	assert(contextReasons == replayReasons, format("stored context diagnostics with mirror=%s: %s", mirror, contextReasons));
+	assert(queueBodies.length == 1, format("queue diagnostic count with mirror=%s", mirror));
+	assert(queueBodies[0].canFind("field " ~ fields[0] ~ "]"), queueBodies[0]);
+	assert(td.history.length == 1);
 }
 
 @("Claude exit reattaches the context chain across a lineage change")
@@ -14164,6 +14173,7 @@ unittest
 @("Malformed Claude mirror rows use a partially parsed UUID only for diagnostics")
 unittest
 {
+	import cydo.domain.tasks.model : parseTaskEnvelope;
 	enum uuid = "00000000-0000-4000-8000-000000000001";
 	auto fixture = new GatedSubmissionFixture(":memory:");
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
@@ -14176,17 +14186,27 @@ unittest
 	assert(app.admitClaudeQueueRow(tid, `{"type":"user"} trailing`, 1, false, null));
 	assert(td.history.length == 0);
 	@JSONPartial static struct Diagnostic { string subject, body; }
-	foreach (i, spelling; [uuid, `\u0030` ~ uuid[1 .. $]])
+	foreach (spelling; [uuid, `\u0030` ~ uuid[1 .. $]])
 	{
 		assert(!app.admitClaudeQueueRow(tid,
 			`{"type":"user","uuid":"` ~ spelling ~ `"} []`, 2, false, null));
 		assert(td.nativeSubmission(uuid).tailState == SubmissionTailState.pending);
-		assert(td.history.length == i + 1);
-		auto envelope = jsonParse!TaskEventEnvelope(cast(string) td.history[i].toGC());
+		assert(td.history.length == 1, "same-generation rejection appended a second diagnostic");
+		auto envelope = jsonParse!TaskEventEnvelope(cast(string) td.history[0].toGC());
 		auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
-		assert(diagnostic.subject == "Invalid Claude transcript merge");
 		assert(diagnostic.body.canFind("Live mirror row " ~ uuid ~ ": "));
 	}
+	app.jsonlTracker.invalidateLineage(tid);
+	td.history.reset(Watermark.none());
+	td.clearSubmissionCorrelationState();
+	fixture.attachClaudeMirror(tid);
+	td.reserveNativeSubmission(uuid, true, td.history.generation, "new-nonce");
+	assert(!app.admitClaudeQueueRow(tid,
+		`{"type":"user","uuid":"\u0030` ~ uuid[1 .. $] ~ `"} []`, 2, false, null));
+	assert(td.history.length == 1);
+	auto diagnostic = parseTaskEnvelope!Diagnostic(cast(string) td.history[0].toGC()).event;
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body.canFind("Live mirror row " ~ uuid ~ ": "));
 }
 
 @("Claude mirror recognizes the canonical echo after nested user-shaped tool input")
@@ -15446,7 +15466,7 @@ unittest
 		auto rejected = jsonParse!TaskEventEnvelope(payloads[1]);
 		auto diagnostic = jsonParse!DiagnosticProbe(rejected.event.json);
 		assert(rejected.tid == tid && diagnostic.type == "cydo/task_diagnostic");
-		assert(diagnostic.severity == "error" && diagnostic.subject == "Invalid Claude transcript merge");
+		assert(diagnostic.severity == "error" && diagnostic.subject == "Failed to load session history");
 		assert(diagnostic.body.canFind("Live mirror row " ~ second ~ ": "), diagnostic.body);
 		assert(diagnostic.body.canFind(member) && diagnostic.body.canFind("[field mergedSendUuids[0]]"),
 			diagnostic.body);
@@ -15555,7 +15575,7 @@ unittest
 			auto envelope = jsonParse!TaskEventEnvelope(payload);
 			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
 			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
-			assert(diagnostic.severity == "error" && diagnostic.subject == "Invalid Claude transcript merge",
+			assert(diagnostic.severity == "error" && diagnostic.subject == "Failed to load session history",
 				scenario.name);
 			assert(diagnostic.body.canFind(member) && diagnostic.body.canFind("[field " ~ scenario.field ~ "]"),
 				scenario.name ~ ": " ~ diagnostic.body);
@@ -15687,7 +15707,7 @@ unittest
 			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
 			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
 			assert(diagnostic.severity == "error", scenario.name);
-			assert(diagnostic.subject == "Invalid Claude transcript merge", scenario.name);
+			assert(diagnostic.subject == "Failed to load session history", scenario.name);
 			assert(diagnostic.body.canFind("[field " ~ scenario.field ~ "]"), diagnostic.body);
 			assert(diagnostic.body.canFind("Live mirror row " ~ canonical ~ ": "), diagnostic.body);
 			assert(!diagnostic.body.canFind("line 0"), diagnostic.body);
@@ -15731,18 +15751,12 @@ unittest
 
 	@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
 	auto payloads = fixture.socket.sent[firstBroadcast .. $];
-	assert(payloads.length == 3);
-	foreach (i, suffix; ["[line 2, field message.content[0].text]",
-		"[line 4, field attachment.source_uuid]", "[line 5, field attachment.source_uuid]"])
-	{
-		auto envelope = jsonParse!TaskEventEnvelope(payloads[i]);
-		auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
-		assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
-		assert(diagnostic.subject == "Invalid Claude transcript merge");
-		assert(diagnostic.body.canFind(suffix), diagnostic.body);
-		if (i > 0)
-			assert(diagnostic.body.canFind("UUID-less attachment row: "), diagnostic.body);
-	}
+	assert(payloads.length == 1);
+	auto envelope = jsonParse!TaskEventEnvelope(payloads[0]);
+	auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
+	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body.canFind("[line 2, field message.content[0].text]"), diagnostic.body);
 }
 
 unittest

@@ -250,8 +250,8 @@ private bool isScalarCommandOutput(string text)
 
 }
 
-/// The persisted queue records cannot be attributed to a complete history.
-class ClaudeQueueHistoryError : Exception
+/// Claude session data violates a history invariant.
+class ClaudeHistoryError : Exception
 {
 	Nullable!int physicalLine;
 	string detail, field, sessionPath, kind;
@@ -272,13 +272,13 @@ class ClaudeQueueHistoryError : Exception
 	}
 }
 
-package(cydo) ClaudeQueueHistoryError claudeHistoryError(string path, string row, int line, string field, string kind)
+package(cydo) ClaudeHistoryError claudeHistoryError(string path, string row, int line, string field, string kind)
 {
 	@JSONPartial static struct Identity { JSONFragment uuid; }
 	Identity identity;
 	try jsonParse(row, identity);
 	catch (Exception) {} // A complete UUID read before a syntax error still identifies the row.
-	return new ClaudeQueueHistoryError(kind, line, field,
+	return new ClaudeHistoryError(kind, line, field,
 		path.length ? path : "<unknown session file>", partialClaudeQueueString(identity.uuid));
 }
 
@@ -297,10 +297,10 @@ package(cydo) string claudeHistoryValueKind(JSONFragment fragment)
 	}
 }
 
-private ClaudeQueueHistoryError queueTypeError(string message, int line, string field,
+private ClaudeHistoryError queueTypeError(string message, int line, string field,
 	string expected, JSONFragment value)
 {
-	auto error = new ClaudeQueueHistoryError(message, line, field);
+	auto error = new ClaudeHistoryError(message, line, field);
 	error.kind = "expected " ~ expected ~ ", got " ~ claudeHistoryValueKind(value);
 	return error;
 }
@@ -310,7 +310,7 @@ T claudeQueueProbe(T)(string json, int line, string field)
 {
 	try return jsonParse!T(json);
 	catch (Exception error)
-		throw new ClaudeQueueHistoryError(error.msg, line, field);
+		throw new ClaudeHistoryError(error.msg, line, field);
 }
 
 T claudeQueueObject(T)(JSONFragment value, int line, string field)
@@ -373,7 +373,7 @@ package(cydo) bool isCanonicalClaudeQueueUuid(string text)
 package(cydo) void requireClaudeQueueUuid(string text, int line, string field)
 {
 	if (!isCanonicalClaudeQueueUuid(text))
-		throw new ClaudeQueueHistoryError("Claude queue identity must be a canonical UUID", line, field);
+		throw new ClaudeHistoryError("Claude queue identity must be a canonical UUID", line, field);
 }
 
 /// Decode merge metadata only at the queue or registered mirror boundary.
@@ -394,7 +394,7 @@ string[] claudeMergeMembers(JSONFragment value, int line, string canonicalUuid)
 		auto text = claudeQueueString(value_, line, field, false);
 		requireClaudeQueueUuid(text, line, field);
 		if (text == canonicalUuid || text in seen)
-			throw new ClaudeQueueHistoryError("Claude merge member repeats an identity", line, field);
+			throw new ClaudeHistoryError("Claude merge member repeats an identity", line, field);
 		seen[text] = true;
 		members ~= text;
 	}
@@ -422,10 +422,10 @@ package(cydo) struct ClaudeIdentityReservations
 
 		if (auto priorMerge = uuid in used)
 			if (*priorMerge || members.length)
-				throw new ClaudeQueueHistoryError("Claude send UUID was already used: " ~ uuid, line, field);
+				throw new ClaudeHistoryError("Claude send UUID was already used: " ~ uuid, line, field);
 		foreach (index, member; members)
 			if (member in used)
-				throw new ClaudeQueueHistoryError("Claude merge member was already used: " ~ member,
+				throw new ClaudeHistoryError("Claude merge member was already used: " ~ member,
 					line, format!"mergedSendUuids[%d]"(index));
 	}
 

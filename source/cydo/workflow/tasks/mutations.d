@@ -16,9 +16,10 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, resolve;
 import ae.utils.statequeue : StateQueue;
 
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, FileRevertPreview, PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	SessionConfig;
-import cydo.agent.drivers.claude : ClaudeCodeSession;
+import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.storage.persistence : Persistence, createForkTask, logDraftWrite;
@@ -240,11 +241,19 @@ public:
 		}
 		HistoryBoundary boundary;
 		bool opensConversation;
-		if (!host_.resolveFreshPersistedBoundary(tid, source, json.anchor, boundary,
-			opensConversation))
+		try
 		{
-			ws.send(Data(toJson(ErrorMessage("error",
-				"Fork failed: message UUID not found in task history", tid)).representation));
+			if (!host_.resolveFreshPersistedBoundary(tid, source, json.anchor, boundary,
+				opensConversation))
+			{
+				ws.send(Data(toJson(ErrorMessage("error",
+					"Fork failed: message UUID not found in task history", tid)).representation));
+				return;
+			}
+		}
+		catch (ClaudeHistoryError error)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ error.msg, tid)).representation));
 			return;
 		}
 		auto operations = selectHistoryOperations(ta.driver,
@@ -360,10 +369,18 @@ public:
 		}
 		HistoryBoundary boundary;
 		bool opensConversation;
-		if (!host_.resolveFreshPersistedBoundary(tid, access, json.anchor, boundary,
-			opensConversation))
+		try
 		{
-			ws.sendError(tid, "UUID not found in task history");
+			if (!host_.resolveFreshPersistedBoundary(tid, access, json.anchor, boundary,
+				opensConversation))
+			{
+				ws.sendError(tid, "UUID not found in task history");
+				return;
+			}
+		}
+		catch (ClaudeHistoryError error)
+		{
+			ws.sendError(tid, "Undo failed: " ~ error.msg);
 			return;
 		}
 		auto nativeSourceState = host_.nativeSessionState(tid);
@@ -510,14 +527,13 @@ public:
 			{
 				string tail;
 				auto prefix = readCompleteJsonl(jsonlPath, tail);
-				import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
 				string rewritten;
 				try
 				{
 					rewritten = replaceClaudeQueueMessageContent(prefix, targetUuid, newContent,
 						ta.inactiveHistoryLines(prefix, access.path), access.path);
 				}
-				catch (ClaudeQueueHistoryError error)
+				catch (ClaudeHistoryError error)
 				{
 					ws.send(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
 					return;
@@ -1384,15 +1400,11 @@ private:
 			host_.requestTaskDead(tid, {
 			try
 			{
-				if (jsonlSnap.length > 0 && jsonlPathSnap.length > 0 &&
-					snapshotContainsUndoAnchor(jsonlSnap, boundary.anchor))
-				{
-					import std.file : write;
-
-					write(jsonlPathSnap, jsonlSnap);
-				}
+				auto restoreSnapshot = jsonlPathSnap.length > 0
+					&& snapshotContainsUndoAnchor(jsonlSnap, boundary.anchor);
 				performUndoExecution(ws, tid, json, boundary, mechanism, access,
-					liveLaunch, failUndo, () { transaction.finalize(); });
+					liveLaunch, failUndo, () { transaction.finalize(); },
+					restoreSnapshot ? jsonlSnap : null);
 			}
 			catch (Exception e)
 			{
@@ -1433,6 +1445,21 @@ private:
 			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
 		}
 
+		string lastForkId, lastUserId;
+		if (json.revert_conversation)
+		{
+			try
+			{
+				auto boundaries = undoHistoryBoundaries(access, boundary.anchor);
+				lastUserId = lastUserBoundaryAnchor(boundaries);
+				lastForkId = boundaries[$ - 1].anchor;
+			}
+			catch (Exception error)
+			{
+				fail(error.msg);
+				return;
+			}
+		}
 		host_.getTask(tid).beginConfirmedNativeUndo();
 		auto files = json.revert_files
 			? session.rewindFiles(boundary.checkpoint_uuid).then(
@@ -1459,10 +1486,7 @@ private:
 				fail("Session ended before the conversation rewind was sent");
 				return;
 			}
-			// Read before the rewind: afterwards the conversation no longer
-			// holds the undone turns.
-			auto lastForkId = lastHistoryBoundaryAnchor(access);
-			session.rewindConversation(boundary.anchor, lastUserBoundaryAnchor(access))
+			session.rewindConversation(boundary.anchor, lastUserId)
 				.then((string rewoundTo) {
 				auto current = host_.getTask(tid);
 				if (rewoundTo != boundary.anchor)
@@ -1539,30 +1563,66 @@ private:
 	/// turns it rolled back or rewound in place.
 	PersistedHistoryBoundary[] activeHistoryBoundaries(HistoryAccess access)
 	{
+		auto content = access.agent.driver == AgentDriver.claude
+			? readCompleteJsonl(access.path) : readText(access.path);
+		return activeHistoryBoundaries(access.agent, content, access.agent.inactiveHistoryLines(content, access.path));
+	}
+
+	private static PersistedHistoryBoundary[] activeHistoryBoundaries(Agent agent, string content,
+		const bool[int] inactive)
+	{
 		import std.algorithm : filter;
 		import std.array : array;
 
-		auto content = access.agent.driver == AgentDriver.claude
-			? readCompleteJsonl(access.path) : readText(access.path);
-		auto inactive = access.agent.inactiveHistoryLines(content, access.path);
-		return access.agent.extractPersistedHistoryBoundaries(content)
+		if (auto claude = cast(ClaudeCodeAgent) agent)
+		{
+			import cydo.foundation.text.jsonl : jsonlRows;
+			import std.range : enumerate;
+
+			string[] activeRows;
+			int[] physicalLines;
+			foreach (i, row; content.jsonlRows.enumerate(1))
+				if (cast(int) i !in inactive)
+				{
+					activeRows ~= row;
+					physicalLines ~= cast(int) i;
+				}
+			PersistedHistoryBoundary[] boundaries;
+			claude.visitPersistedHistoryRows(activeRows, 1,
+				(boundary, first, last, joined) { boundaries ~= boundary; }, null, physicalLines);
+			return boundaries;
+		}
+		return agent.extractPersistedHistoryBoundaries(content)
 			.filter!(boundary => boundary.sourceLine !in inactive).array;
 	}
 
-	/// Anchor of the conversation's last user message boundary.
-	string lastUserBoundaryAnchor(HistoryAccess access)
+	private PersistedHistoryBoundary[] undoHistoryBoundaries(HistoryAccess access, string anchor)
 	{
-		foreach_reverse (boundary; activeHistoryBoundaries(access))
-			if (boundary.kind == PersistedHistoryBoundaryKind.user)
-				return boundary.anchor;
-		assert(false, "Undoing a user message requires a user boundary in the history");
+		return undoHistoryBoundaries(access.agent, readText(access.path), anchor);
 	}
 
-	/// Anchor of the conversation's last boundary, or null when it has none.
-	string lastHistoryBoundaryAnchor(HistoryAccess access)
+	private static PersistedHistoryBoundary[] undoHistoryBoundaries(Agent agent, string content, string anchor)
 	{
-		auto boundaries = exists(access.path) ? activeHistoryBoundaries(access) : null;
-		return boundaries.length > 0 ? boundaries[$ - 1].anchor : null;
+		import std.algorithm : canFind;
+
+		auto inactive = agent.inactiveHistoryLines(content);
+		auto boundaries = activeHistoryBoundaries(agent, content, inactive);
+		enforce(boundaries.canFind!(boundary => boundary.anchor == anchor),
+			"UUID not found for truncation");
+		// Forking the backup and truncating the source both classify the
+		// original queue records. A rewind verdict already did that work.
+		if (agent.driver == AgentDriver.claude && inactive is null)
+			agent.historyLinesDependentOn(content, (int) => false);
+		return boundaries;
+	}
+
+	/// Anchor of the conversation's last user message boundary.
+	string lastUserBoundaryAnchor(PersistedHistoryBoundary[] boundaries)
+	{
+		foreach_reverse (boundary; boundaries)
+			if (boundary.kind == PersistedHistoryBoundaryKind.user)
+				return boundary.anchor;
+		throw new ClaudeHistoryError("Undoing a user message requires a user boundary in the history", 0, "uuid");
 	}
 
 	/// Cut the history file at `anchor`, dropping it and everything after.
@@ -1652,7 +1712,8 @@ private:
 	void performUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
 		HistoryBoundary boundary, HistoryOperationMechanism mechanism,
 		HistoryAccess access, ProcessLaunch capturedLiveLaunch,
-		void delegate(string) onFailure = null, void delegate() onSuccess = null)
+		void delegate(string) onFailure = null, void delegate() onSuccess = null,
+		string snapshot = null)
 	{
 		import std.algorithm : canFind, startsWith;
 
@@ -1663,6 +1724,31 @@ private:
 		auto ta = access.agent;
 		assert(mechanism == HistoryOperationMechanism.jsonl,
 			"JSONL undo execution requires the JSONL mechanism");
+		string lastForkId;
+		if (json.revert_conversation || snapshot !is null)
+		{
+			try
+			{
+				auto boundaries = snapshot is null ? undoHistoryBoundaries(access, boundary.anchor)
+					: undoHistoryBoundaries(ta, snapshot, boundary.anchor);
+				lastForkId = boundaries[$ - 1].anchor;
+			}
+			catch (Exception error)
+			{
+				if (onFailure !is null)
+					onFailure(error.msg);
+				else
+					ws.sendError(tid, "Undo failed: " ~ error.msg);
+				return;
+			}
+		}
+		if (snapshot !is null)
+		{
+			import std.file : write;
+
+			write(access.path, snapshot);
+		}
+
 		auto rewindLaunch = capturedLiveLaunch;
 		bool ownsFreshLaunch;
 		if (json.revert_files && rewindLaunch.nativeHistoryProfile.root.length == 0)
@@ -1693,12 +1779,8 @@ private:
 			}
 		}
 
-		if (json.revert_conversation)
-		{
-			auto lastForkId = lastHistoryBoundaryAnchor(access);
-			if (lastForkId.length > 0)
-				createUndoBackup(tid, access, lastForkId);
-		}
+		if (json.revert_conversation && lastForkId.length > 0)
+			createUndoBackup(tid, access, lastForkId);
 
 		finishUndoExecution(ws, tid, json, boundary, access, rewindOutput, onFailure,
 			onSuccess);
@@ -1801,6 +1883,128 @@ unittest
 	catch (Exception)
 		rejectedLegacyField = true;
 	assert(rejectedLegacyField);
+}
+
+@("Claude undo preview returns a client error when scratch history replay fails")
+unittest
+{
+	import std.file : remove, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	enum tid = 71;
+	enum sessionId = "session";
+	enum malformed = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"broken","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
+	enum collision = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"reply","message":{"id":"prompt","role":"assistant","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
+	enum missingLeaf = `{"type":"user","uuid":"prompt","message":{"content":"hello"}}` ~ "\n"
+		~ `{"type":"last-prompt","leafUuid":"missing","rewound":true}` ~ "\n";
+	auto path = buildPath(tempDir(), "cydo-mutations-undo-malformed-history-"
+		~ randomUUID().toString() ~ ".jsonl");
+	scope(exit) remove(path);
+
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), sessionId, path);
+	auto task = TaskData(tid, "local", "/tmp");
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+
+	HistoryEventPipelineHost pipelineHost;
+	pipelineHost.getTask = (int value) => value == tid ? &task : null;
+	pipelineHost.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
+	pipelineHost.injectAgentNameIntoSessionInit = (string translated, string) => translated;
+	auto pipeline = new HistoryEventPipeline(pipelineHost);
+
+	TaskMutationServiceHost host;
+	host.getTask = pipelineHost.getTask;
+	host.resolveTaskHistory = pipelineHost.resolveTaskHistory;
+	host.resolveFreshPersistedBoundary = &pipeline.resolveFreshPersistedBoundary;
+	auto service = new TaskMutationService(host);
+
+	foreach (i, history; [malformed, collision, missingLeaf])
+	{
+		write(path, history);
+		string[] replies;
+		service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
+			WsMessage(type: "undo_task", tid: tid, anchor: "prompt", dry_run: true,
+				revert_conversation: true, correlation_id: "malformed-history"));
+		assert(replies.length == 1);
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.type == "error" && error.tid == tid);
+		assert(error.operation == "undo_preview" && error.correlation_id == "malformed-history");
+		auto reason = [
+			"Claude assistant message ID is required [line 2, field message.id]",
+			"Claude persisted history boundary anchor must be unique [line 2, field message.id]",
+			"Claude rewind marker names a leaf not recorded before it: missing [line 2, field leafUuid]",
+		][i];
+		assert(error.message == "Undo failed: " ~ reason);
+		assert(readText(path) == history);
+	}
+}
+
+@("Claude undo validates active history before rewinding files")
+unittest
+{
+	import cydo.agent.contract : RewindResult;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.algorithm : endsWith;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	class RewindAgent : ClaudeCodeAgent
+	{
+		string file;
+		override RewindResult rewindFiles(string, string, ProcessLaunch)
+		{
+			write(file, "rewound");
+			return RewindResult(true);
+		}
+	}
+
+	auto dir = buildPath(tempDir(), "cydo-undo-validation-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+	auto path = buildPath(dir, "history.jsonl");
+	auto agent = new RewindAgent;
+	agent.file = buildPath(dir, "working-file");
+	write(agent.file, "original");
+	enum prompt = `{"type":"user","uuid":"u","message":{"content":"first"}}` ~ "\n";
+	enum assistant = `{"type":"assistant","uuid":"a","parentUuid":"u","message":{"id":"M","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
+	enum invalid = `{"type":"assistant","uuid":"bad","parentUuid":"dead","message":{}}` ~ "\n";
+	enum child = `{"type":"user","uuid":"dead","parentUuid":"a","message":{"content":"second"}}` ~ "\n";
+	enum rewind = `{"type":"last-prompt","leafUuid":"a","rewound":true,"cutUuid":"dead"}` ~ "\n";
+	auto profile = NativeHistoryProfile(agent.driver, dir);
+	auto access = HistoryAccess(agent, profile, "session", path);
+	auto task = TaskData(1, "local", dir);
+	TaskMutationServiceHost host;
+	host.getTask = (int) => &task;
+	auto service = new TaskMutationService(host);
+
+	write(path, prompt ~ assistant ~ child ~ invalid ~ rewind);
+	auto active = service.activeHistoryBoundaries(access);
+	assert(active.length == 2 && active[1].anchor == "M" && active[1].sourceLine == 2);
+
+	enum malformedHistory = prompt ~ assistant ~ child ~ invalid;
+	write(path, malformedHistory);
+	string[] replies;
+	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
+	auto request = WsMessage(type: "undo_task", tid: 1, anchor: "u", revert_conversation: true, revert_files: true);
+	auto boundary = HistoryBoundary("u", HistoryBoundaryKind.user, "u");
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = profile;
+	service.performUndoExecution(ws, 1, request, boundary, HistoryOperationMechanism.jsonl, access, launch);
+	service.executeClaudeNativeUndo(ws, 1, request, boundary, access, null);
+	assert(replies.length == 2);
+	foreach (reply; replies)
+		assert(jsonParse!ErrorMessage(reply).message.endsWith(
+			"Claude assistant record without message.id [line 4, field message.id]"));
+	assert(readText(agent.file) == "original" && readText(path) == malformedHistory);
+	assert(task.nativeUndoState == NativeUndoState.idle);
 }
 
 unittest
@@ -3037,4 +3241,49 @@ unittest
 	size_t matchedSeq;
 	assertThrown!AssertError(TaskMutationService.resolveLoadedBoundary(history, "before:t1",
 		boundary, opensConversation, userBoundariesFrom, matchedSeq));
+}
+
+@("Fallback undo validates the captured transcript before restoring it")
+unittest
+{
+	import ae.utils.promise : resolve;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.algorithm : canFind;
+	import std.file : remove, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	enum tid = 57;
+	enum first = `{"type":"user","uuid":"first","message":{"content":"hello"}}` ~ "\n";
+	enum anchor = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
+	enum bad = `{"type":"assistant","uuid":"broken","message":{"content":[{"type":"text","text":"reply"}]}}` ~ "\n";
+	enum current = first ~ anchor;
+	auto path = buildPath(tempDir(), "cydo-undo-snapshot-" ~ randomUUID().toString());
+	write(path, current);
+	scope(exit) remove(path);
+
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, tempDir());
+	auto access = HistoryAccess(agent, profile, "session", path);
+	auto task = TaskData(tid, "local", tempDir());
+	task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+	TaskMutationServiceHost host;
+	host.getTask = (int) => &task;
+	host.getUndoJsonl = (int) => current ~ bad;
+	host.clearUndoJsonl = (int) {};
+	host.sessionForTask = (int) => null;
+	host.invalidateJsonlLineage = (int) {};
+	host.unsubscribeTaskHistorySubscribers = (int) {};
+	host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
+	host.emitTaskReload = (int, string) {};
+	string[] replies;
+	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
+	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true);
+	auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user);
+	(new TaskMutationService(host)).fallbackUndoKillAndTruncate(ws, tid, request, boundary,
+		HistoryOperationMechanism.jsonl, access, ProcessLaunch.init);
+	drainNextTicks();
+	assert(replies.length == 1 && replies[0].canFind("[line 3, field message.id]"));
+	assert(readText(path) == current, "Undo rejected the snapshot but installed it on disk");
 }

@@ -625,7 +625,7 @@ unittest
 @("Claude display failures propagate on replay and leave context ownership unset")
 unittest
 {
-	import core.exception : AssertError;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import std.exception : assertThrown;
 
 	enum invalidTimestamp = `{"type":"user","uuid":"hidden","parentUuid":"first","timestamp":"now","message":{"content":"visible"}}`;
@@ -635,7 +635,7 @@ unittest
 	assertThrown(replay([invalidLevel]));
 	enum boundary = `{"type":"system","subtype":"compact_boundary","uuid":"boundary"}`;
 	foreach (prefix; [[], [boundary]])
-		assertThrown!AssertError(replay(prefix ~ [attachment("startup", "", `{"type":"date"}`), missingId]));
+		assertThrown!ClaudeHistoryError(replay(prefix ~ [attachment("startup", "", `{"type":"date"}`), missingId]));
 
 	foreach (raw; [invalidTimestamp, invalidLevel, missingId])
 	{
@@ -658,7 +658,7 @@ unittest
 @("Claude context classifies transcript field types atomically at every split")
 unittest
 {
-	import core.exception : AssertError;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import std.datetime.stopwatch : StopWatch, AutoStart;
 	import std.exception : assertThrown, enforce;
 	import std.digest.sha : SHA256;
@@ -809,7 +809,7 @@ unittest
 		if ((subject[0] == "assistant" || subject[0] == "tool-use")
 			&& spec[0] == "message.id" && token == "null")
 		{
-			assertThrown!AssertError(replay(rows), rows[2]);
+			assertThrown!ClaudeHistoryError(replay(rows), rows[2]);
 			continue;
 		}
 		string[] errors;

@@ -11,10 +11,9 @@
 /// to show the conversation the CLI continues.
 module cydo.agent.drivers.claude_branches;
 
-import std.exception : enforce;
-
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse;
 
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.foundation.text.jsonl : jsonlRows;
 
 @JSONPartial
@@ -158,16 +157,18 @@ bool[int] claudeRewoundLines(string content, string path = null)
 		if (marker.hasCut)
 		{
 			auto cutIndex = marker.cut in lineOfUuid;
-			enforce(cutIndex !is null && *cutIndex < markerIndex,
-				"Claude rewind marker names a cut not recorded before it: " ~ marker.cut);
+			if (cutIndex is null || *cutIndex >= markerIndex)
+				throw new ClaudeHistoryError("Claude rewind marker names a cut not recorded before it: " ~ marker.cut,
+					cast(int) markerIndex + 1, "cutUuid");
 			cutAncestors = ancestorChain(rows[*cutIndex].parent);
 		}
 		size_t start = 0;
 		if (marker.leaf.length > 0)
 		{
 			auto leafIndex = marker.leaf in lineOfUuid;
-			enforce(leafIndex !is null && *leafIndex < markerIndex,
-				"Claude rewind marker names a leaf not recorded before it: " ~ marker.leaf);
+			if (leafIndex is null || *leafIndex >= markerIndex)
+				throw new ClaudeHistoryError("Claude rewind marker names a leaf not recorded before it: " ~ marker.leaf,
+					cast(int) markerIndex + 1, "leafUuid");
 			start = *leafIndex + 1;
 		}
 		// Walk backwards so each row without a UUID can follow the next
@@ -292,11 +293,11 @@ unittest
 {
 	import std.exception : assertThrown;
 
-	assertThrown(claudeRewoundLines(
+	assertThrown!ClaudeHistoryError(claudeRewoundLines(
 		`{"type":"last-prompt","leafUuid":"missing","rewound":true}`));
-	assertThrown(claudeRewoundLines(
+	assertThrown!ClaudeHistoryError(claudeRewoundLines(
 		`{"type":"last-prompt","leafUuid":null,"rewound":true,"cutUuid":"missing"}`));
-	assertThrown(claudeRewoundLines(
+	assertThrown!ClaudeHistoryError(claudeRewoundLines(
 		`{"type":"last-prompt","leafUuid":null,"rewound":true,"cutUuid":"later"}` ~ "\n" ~
 		`{"type":"user","uuid":"later","parentUuid":null}`));
 }
