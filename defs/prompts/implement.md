@@ -1,4 +1,4 @@
-The plan follows, provided by your parent.
+Read the plan from the file path below.
 
 --------------------------------------------------------------------------------
 

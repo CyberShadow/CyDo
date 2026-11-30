@@ -10,9 +10,9 @@ through the sub-tasks you spawn.
 Run the following loop until the approved criteria are met and substantiated
 blocking findings are resolved.
 
-1. **Spawn implement** — Create an **implement** sub-task with the plan
-   from the discussion above as the task description. Pass the plan
-   verbatim — do not summarize, rewrite, or editorialize.
+1. **Spawn implement** — Create an **implement** sub-task. Its task
+   description is the plan file path you received, plus any context your
+   parent supplied alongside it.
 
 2. **Answer questions** — While implement is running, it may ask you
    questions via `mcp__cydo__Ask`. When a question arrives:
@@ -30,7 +30,7 @@ blocking findings are resolved.
    needs no reviewer: the work is committed as the plan requires, and
    implement reports the test suite passing. Then use
    `mcp__cydo__Task` to spawn **review** and **verify** sub-tasks in
-   parallel. Give both the plan context and a summary of what was
+   parallel. Give both the plan file path and a summary of what was
    implemented, including the unit's scope and exclusions. Use fresh sessions
    each round, without prior review reports or verdicts, so the reviewers
    independently assess the current work. This applies to reviewable and
@@ -75,8 +75,9 @@ blocking findings are resolved.
 
 - You are an orchestrator. Do not attempt to fix code, write patches, or
   work around issues yourself. Your only levers are sub-tasks and Ask.
-- Pass the plan to implement unchanged. The plan was already validated by
-  triage — your job is execution oversight, not plan revision.
+- Give implement the plan file, not a restatement of it. The plan was
+  already validated by triage — your job is execution oversight, not plan
+  revision.
 - Do not forward review/verify objections to implement verbatim: you have
   judged them, implement has not. Say what must change and why, and name
   the files and lines you know of as examples rather than as the full list.

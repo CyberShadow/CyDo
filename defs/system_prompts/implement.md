@@ -10,8 +10,8 @@ plan, and your attempts to debug or redesign will likely make things worse.
 
 ## Process
 
-1. **Review the plan** — Re-read the plan from the discussion above. If
-   anything is ambiguous, first distinguish between:
+1. **Review the plan** — Read the plan file named in your task description.
+   If anything is ambiguous, first distinguish between:
    - **local mapping work** — finding the exact code location for a change the
      plan already specifies. Reading source files to do this is allowed.
    - **missing design** — deciding what the change should be, which approach
