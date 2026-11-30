@@ -66,12 +66,25 @@ it("marks removed and added rendered blocks", async () => {
   ).toContain("Added quotation");
 });
 
-it("shows raw script HTML as literal text", async () => {
+it("drops raw script HTML and its contents", async () => {
   const script = "<script>alert(1)</script>";
   const diff = await renderDiff("", script);
 
-  expect(diff.textContent).toContain(script);
+  expect(diff.textContent).toBe("");
   expect(diff.querySelector("script")).toBeNull();
+});
+
+it("keeps a disclosure around changed Markdown in the rendered diff", async () => {
+  const disclosure = (body: string) =>
+    `<details>\n<summary>Details</summary>\n\n${body}\n\n</details>`;
+  const diff = await renderDiff(
+    disclosure("Old text."),
+    disclosure("New text."),
+  );
+
+  expect(diff.querySelector("details > summary")?.textContent).toBe("Details");
+  expect(diff.querySelector("details p del")?.textContent.trim()).toBe("Old");
+  expect(diff.querySelector("details p ins")?.textContent.trim()).toBe("New");
 });
 
 it("opens external links safely in a new tab", async () => {
@@ -218,14 +231,26 @@ it.each(["full", "collapsed", "shortcut"] as const)(
       ],
     };
     const chat = roots.create();
-    const rendered = <MdastRenderer ast={ast} blockSource={new Map()} />;
+    const rendered = (
+      <MdastRenderer
+        ast={ast}
+        blockRanges={new Map()}
+        source=""
+        rawHtml={false}
+      />
+    );
     await act(() => {
       roots.render(rendered, chat);
     });
     const staticOutput = document.createElement("div");
     staticOutput.innerHTML = renderToString(
       <StaticMarkdownContext.Provider value={true}>
-        <MdastRenderer ast={ast} blockSource={new Map()} />
+        <MdastRenderer
+          ast={ast}
+          blockRanges={new Map()}
+          source=""
+          rawHtml={false}
+        />
       </StaticMarkdownContext.Provider>,
     );
     for (const preview of [chat, staticOutput]) {

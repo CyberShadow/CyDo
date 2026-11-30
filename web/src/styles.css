@@ -1905,7 +1905,8 @@ button.task-bar-title {
   white-space: pre-wrap;
 }
 
-.markdown p {
+.markdown p,
+.markdown details {
   margin: 0.5em 0;
 }
 
@@ -1913,12 +1914,24 @@ button.task-bar-title {
   white-space: pre-wrap;
 }
 
-.markdown p:first-child {
+.markdown p:first-child,
+.markdown details:first-child {
   margin-top: 0;
 }
 
-.markdown p:last-child {
+.markdown p:last-child,
+.markdown details:last-child {
   margin-bottom: 0;
+}
+
+.markdown kbd {
+  font-family: var(--font-mono);
+  border: 1px solid var(--border);
+  padding: 0 0.2em;
+}
+
+.markdown summary {
+  cursor: pointer;
 }
 
 .markdown > :first-child {

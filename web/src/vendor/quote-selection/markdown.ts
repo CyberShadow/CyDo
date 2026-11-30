@@ -1,7 +1,10 @@
 // Vendored from https://github.com/github/quote-selection (MIT license)
-// CyDo extensions: preserve annotated source and escape entities in fallback quotes.
+// CyDo extensions: preserve annotated source and serialize inline HTML in fallback quotes.
 
 import {
+  encodeHtmlElement,
+  encodeImageMarkdown,
+  imageQuoteExtraAttributes,
   encodeMarkdownDestination,
   encodeMarkdownText,
   encodeMarkdownTitle,
@@ -84,15 +87,6 @@ function nestedListExclusive(li: Element): boolean {
   return false;
 }
 
-function escapeAttribute(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/'/g, "&apos;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 type Filters = {
   [key: string]: (el: HTMLElement) => string | HTMLElement;
 };
@@ -148,25 +142,17 @@ const filters: Filters = {
     return `[${text}](${encodeMarkdownDestination(href)}${encodeMarkdownTitle(title)})`;
   },
   IMG(el) {
-    const alt = el.getAttribute("alt") || "";
     const src = quoteDestination(el);
-    const title = el.getAttribute("title");
     if (!src) throw new Error();
 
-    const widthAttr = el.hasAttribute("width")
-      ? ` width="${escapeAttribute(el.getAttribute("width") || "")}"`
-      : "";
-    const heightAttr = el.hasAttribute("height")
-      ? ` height="${escapeAttribute(el.getAttribute("height") || "")}"`
-      : "";
-
-    if (widthAttr || heightAttr) {
-      return `<img alt="${escapeAttribute(
-        alt,
-      )}"${widthAttr}${heightAttr} src="${escapeAttribute(src)}"${title === null ? "" : ` title="${escapeAttribute(title)}"`}>`;
-    } else {
-      return `![${encodeMarkdownText(alt)}](${encodeMarkdownDestination(src)}${encodeMarkdownTitle(title)})`;
-    }
+    return encodeImageMarkdown(
+      src,
+      el.getAttribute("alt"),
+      el.getAttribute("title"),
+      Object.fromEntries(
+        imageQuoteExtraAttributes.map((name) => [name, el.getAttribute(name)]),
+      ),
+    );
   },
   LI(el) {
     const list = el.parentNode;
@@ -212,6 +198,7 @@ for (let level = 2; level <= 6; ++level) {
   filters[`H${level}`] = filters.H1!;
 }
 
+const htmlAttribute = "data-markdown-html";
 const sourceAttribute = "data-markdown";
 const definitionAttribute = "data-markdown-definition";
 const partAttribute = "data-markdown-part";
@@ -424,9 +411,9 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
       acceptNode(node: Node) {
         if (
           node instanceof HTMLElement &&
-          node.nodeName in filters &&
-          !skipNode(node) &&
-          (hasContent(node) || isCheckbox(node))
+          (node.nodeName in filters
+            ? !skipNode(node) && (hasContent(node) || isCheckbox(node))
+            : node.hasAttribute(htmlAttribute))
         ) {
           return NodeFilter.FILTER_ACCEPT;
         }
@@ -449,7 +436,18 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
   results.reverse();
 
   for (const el of results) {
-    el.replaceWith(filters[el.nodeName]!(el));
+    const filter = filters[el.nodeName];
+    el.replaceWith(
+      filter
+        ? filter(el)
+        : encodeHtmlElement(
+            el.localName,
+            Array.from(el.attributes)
+              .filter(({ name }) => !name.startsWith("data-"))
+              .map(({ name, value }) => [name, value] as const),
+            el.textContent,
+          ),
+    );
   }
 
   restoreMarkdownSource(root, sources);

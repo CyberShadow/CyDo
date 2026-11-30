@@ -43,7 +43,12 @@ async function renderUrl(url: string) {
     ],
   };
   return renderWithLocalAccess(
-    <MdastRenderer ast={ast} blockSource={new Map()} />,
+    <MdastRenderer
+      ast={ast}
+      blockRanges={new Map()}
+      source=""
+      rawHtml={false}
+    />,
   );
 }
 

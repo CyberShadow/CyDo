@@ -34,3 +34,61 @@ export function encodeMarkdownTitle(value: string | null | undefined): string {
   );
   return ` "${encoded}"`;
 }
+
+export function encodeHtmlAttribute(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+export function encodeHtmlElement(
+  tagName: string,
+  attrs: Iterable<readonly [string, string]>,
+  inner: string,
+): string {
+  let start = `<${tagName}`;
+  for (const [name, value] of attrs) {
+    start +=
+      name === "open" || name === "reversed"
+        ? ` ${name}`
+        : ` ${name}="${encodeHtmlAttribute(value)}"`;
+  }
+  start += ">";
+  return tagName === "br" || tagName === "wbr" || tagName === "img"
+    ? start
+    : `${start}${inner}</${tagName}>`;
+}
+
+export const imageQuoteExtraAttributes = [
+  "align",
+  "dir",
+  "lang",
+  "width",
+  "height",
+] as const;
+
+export function encodeImageMarkdown(
+  src: string,
+  alt: string | null | undefined,
+  title: string | null | undefined,
+  attributes: Partial<
+    Record<(typeof imageQuoteExtraAttributes)[number], string | null>
+  > = {},
+): string {
+  const extra: [string, string][] = imageQuoteExtraAttributes.flatMap(
+    (name) => {
+      const value = attributes[name];
+      return value == null ? [] : [[name, value]];
+    },
+  );
+  if (!extra.length) {
+    return `![${encodeMarkdownText(alt ?? "")}](${encodeMarkdownDestination(src)}${encodeMarkdownTitle(title)})`;
+  }
+
+  const attrs: [string, string][] = [["src", src]];
+  if (alt != null) attrs.push(["alt", alt]);
+  if (title != null) attrs.push(["title", title]);
+  return encodeHtmlElement("img", [...attrs, ...extra], "");
+}

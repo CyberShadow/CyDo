@@ -69,7 +69,9 @@ describe("MdastRenderer export fallback boundaries", () => {
       await act(() => {
         render(
           h(MdastRenderer, {
-            blockSource: new Map(),
+            blockRanges: new Map(),
+            rawHtml: false,
+            source: "",
             ast: ast("rust", "fn main() {}"),
           }),
           root,
@@ -109,7 +111,9 @@ describe("MdastRenderer export fallback boundaries", () => {
       void act(() => {
         render(
           h(MdastRenderer, {
-            blockSource: new Map(),
+            blockRanges: new Map(),
+            rawHtml: false,
+            source: "",
             ast: ast("mermaid", "graph TD; A-->B"),
           }),
           root,
@@ -155,7 +159,9 @@ describe("MdastRenderer export fallback boundaries", () => {
       void act(() => {
         render(
           h(MdastRenderer, {
-            blockSource: new Map(),
+            blockRanges: new Map(),
+            rawHtml: false,
+            source: "",
             ast: ast("mermaid", "graph TD; A-->B"),
           }),
           root,
@@ -206,7 +212,9 @@ describe("MdastRenderer export fallback boundaries", () => {
             ThemeContext.Provider,
             { value: "dark" },
             h(MdastRenderer, {
-              blockSource: new Map(),
+              blockRanges: new Map(),
+              rawHtml: false,
+              source: "",
               ast: ast("mermaid", "graph TD; A-->B"),
             }),
           ),
@@ -232,7 +240,9 @@ describe("MdastRenderer export fallback boundaries", () => {
             ThemeContext.Provider,
             { value: "light" },
             h(MdastRenderer, {
-              blockSource: new Map(),
+              blockRanges: new Map(),
+              rawHtml: false,
+              source: "",
               ast: ast("mermaid", "graph TD; A-->B"),
             }),
           ),

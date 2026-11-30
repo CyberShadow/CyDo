@@ -1,16 +1,25 @@
 import {
+  encodeHtmlElement,
+  encodeImageMarkdown,
   encodeMarkdownDefinitionDestination,
   encodeMarkdownDestination,
   encodeMarkdownText,
   encodeMarkdownTitle,
 } from "../lib/markdownSerialization";
 import { decodeString } from "micromark-util-decode-string";
+import {
+  assembleRawHtml,
+  isPhrasingNode,
+  rootProvenance,
+  type BlockRange,
+} from "../lib/rawHtml";
 import viewFileIcon from "../icons/view-file.svg?raw";
 import {
   h,
   Fragment,
   createContext,
   type ComponentChildren,
+  type HTMLAttributes,
   type VNode,
 } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
@@ -42,6 +51,7 @@ import type {
   TableRow,
   TableCell,
   Parent,
+  Paragraph,
 } from "mdast";
 
 export const StaticMarkdownContext = createContext(false);
@@ -55,28 +65,125 @@ const ReferenceQuoteContext = createContext<
   ReadonlyMap<FileLinkNode, ReferenceQuote>
 >(new Map());
 
-// Render the full AST root
+const FlowMetadataContext = createContext<{
+  markdown: ReadonlyMap<RootContent, string>;
+  suppressed: ReadonlySet<RootContent>;
+  keys?: ReadonlyMap<RootContent, string | number>;
+}>({ markdown: new Map(), suppressed: new Set() });
+
+const ProvenanceContext = createContext(true);
+
+function useAnnotation(value: string | undefined): string | undefined {
+  const enabled = useContext(ProvenanceContext);
+  const staticRendering = useContext(StaticMarkdownContext);
+  return enabled && !staticRendering ? value : undefined;
+}
+
 export function MdastRenderer({
   ast,
-  blockSource,
+  blockRanges,
+  source,
+  rawHtml,
 }: {
   ast: Root;
-  blockSource: ReadonlyMap<RootContent, string>;
+  blockRanges: ReadonlyMap<RootContent, BlockRange>;
+  source: string;
+  rawHtml: boolean;
 }): VNode {
   const definitions = new Map<string, Definition>();
   for (const node of ast.children) collectDefinitions(node, definitions);
   const quotes = new Map<FileLinkNode, ReferenceQuote>();
+  const resolved = ast.children.map((node) =>
+    resolveDestinations(node, definitions, quotes),
+  );
+  const assembled = rawHtml ? assembleRawHtml(resolved) : undefined;
+  const children = assembled?.children ?? resolved;
+
+  if (assembled) {
+    for (const [copy, original] of assembled.copies) {
+      if (copy.type !== "link" || original.type !== "link") continue;
+      const quote = quotes.get(original);
+      if (quote) quotes.set(copy, quote);
+    }
+  }
+  const { sources, suppressed } = rootProvenance({
+    originals: ast.children,
+    ranges: blockRanges,
+    source,
+    assembly: assembled ?? { children: resolved },
+  });
+
   return (
     <ReferenceQuoteContext.Provider value={quotes}>
-      {ast.children.map((node, i) => (
-        <BlockNode
-          key={i}
-          node={resolveDestinations(node, definitions, quotes)}
-          markdown={blockSource.get(node)}
-        />
-      ))}
+      <FlowMetadataContext.Provider
+        value={{ markdown: sources, suppressed, keys: assembled?.keys }}
+      >
+        <FlowChildren items={children} />
+      </FlowMetadataContext.Provider>
     </ReferenceQuoteContext.Provider>
   );
+}
+
+type FlowParagraph = (
+  node: Paragraph,
+  index: number,
+  key: string | number,
+) => VNode;
+
+function FlowChildren({
+  items,
+  paragraph,
+}: {
+  items: RootContent[];
+  paragraph?: FlowParagraph;
+}): VNode {
+  const { keys, suppressed } = useContext(FlowMetadataContext);
+  const rendered: VNode[] = [];
+  for (let i = 0; i < items.length; ) {
+    const node = items[i]!;
+    const key = keys?.get(node) ?? i;
+    if (isPhrasingNode(node)) {
+      const run: PhrasingContent[] = [node];
+      while (i + 1 < items.length) {
+        const next = items[i + 1]!;
+        if (!isPhrasingNode(next)) break;
+        run.push(next);
+        i++;
+      }
+      rendered.push(
+        <LinkHost key={key} nodes={run}>
+          <InlineChildren nodes={run} />
+        </LinkHost>,
+      );
+    } else {
+      rendered.push(
+        paragraph && node.type === "paragraph" ? (
+          paragraph(node, i, key)
+        ) : suppressed.has(node) ? (
+          <ProvenanceContext.Provider key={key} value={false}>
+            <BlockNode node={node} />
+          </ProvenanceContext.Provider>
+        ) : (
+          <BlockNode key={key} node={node} />
+        ),
+      );
+    }
+    i++;
+  }
+  return <>{rendered}</>;
+}
+
+function htmlAttributes(
+  node: Extract<RootContent, { type: "htmlElement" }>,
+  markdown: string | undefined,
+) {
+  const { open, reversed, ...attrs } = node.attrs;
+  return {
+    ...attrs,
+    "data-markdown": markdown,
+    open: open === undefined ? undefined : true,
+    reversed: reversed === undefined ? undefined : true,
+  };
 }
 
 // Type guard for nodes that have children
@@ -135,8 +242,29 @@ function decodeCharacterReferences(value: string): string {
 // A20: Incremark can split a loose list at fenced code or a thematic break inside an item.
 // A21: Incremark can split a list at a Setext heading inside an item.
 // A22: Quoted relative destinations resolve from the session directory, as on master.
-// A23: Raw HTML blocks, including standalone <hr> and <br>, display as escaped source.
+// A23: Chat displays raw HTML literally, including entity spelling and block line breaks.
 // A24: Heredocs targeting multiple Markdown files stay in chat mode, as on master.
+// A25: HTML tags close at their Markdown container boundary. Block tags within
+//      Markdown paragraphs can stay nested until HTML is reparsed by the diff.
+// A26: Raw link labels flatten Markdown blocks, and paragraphs inside HTML
+//      wrappers in tight lists keep their paragraph tags.
+// A27: Subtrees with overlapping top-level HTML extents, including foster
+//      parenting, carry no provenance and quote from rendered content.
+// A28: HTML regions are annotated only at the root and only when their HTML
+//      segments match the Incremark ranges. Directives can unanchor later blocks.
+//      Root placeholders can retain their annotations when nested.
+// A29: Source annotations use LF-normalized Markdown.
+// A30: A selection within one inline HTML text node quotes plain text, as for
+//      emphasis and code, because cloneContents copies only the selected text.
+// A31: Browsers can separate adjacent HTML regions with paragraph breaks and
+//      omit hidden comments when quoting them together. Each region on its
+//      own still quotes its exact source.
+// A32: The D1 drop set applies to the parsed tree. As in browsers, HTML
+//      tree construction can move content out of a dropped element. CyDo
+//      renders that content through the ordinary sanitizer. Examples include
+//      <svg><span>x</span></svg>, <math><b>x</b></math>, a <select> closed
+//      implicitly by <input> or another <select>, and a Markdown block after
+//      an unclosed block-level <svg>.
 function resolveDestinations(
   node: RootContent,
   definitions: ReadonlyMap<string, Definition>,
@@ -244,17 +372,15 @@ function FootnoteMarker({
   node: FootnoteDefinition | FootnoteReference;
 }) {
   const marker = `[^${node.label ?? node.identifier}]${node.type === "footnoteDefinition" ? ":" : ""}`;
-  return <span data-markdown={marker}>{marker}</span>;
+  const markdown = useAnnotation(marker);
+  return <span data-markdown={markdown}>{marker}</span>;
 }
 
 // Render a block-level node
-function BlockNode({
-  node,
-  markdown,
-}: {
-  node: RootContent;
-  markdown?: string;
-}): VNode | null {
+function BlockNode({ node }: { node: RootContent }): VNode | null {
+  const markdown = useAnnotation(
+    useContext(FlowMetadataContext).markdown.get(node),
+  );
   const staticRendering = useContext(StaticMarkdownContext);
   switch (node.type) {
     case "paragraph":
@@ -292,9 +418,7 @@ function BlockNode({
     case "blockquote":
       return (
         <blockquote data-markdown={markdown}>
-          {node.children.map((child, i) => (
-            <BlockNode key={i} node={child} />
-          ))}
+          <FlowChildren items={node.children} />
         </blockquote>
       );
     case "list": {
@@ -323,6 +447,12 @@ function BlockNode({
           {node.value.replace(/\n+$/, "")}
         </p>
       );
+    case "htmlElement":
+      return h<object>(
+        node.tagName,
+        htmlAttributes(node, markdown),
+        <FlowChildren items={node.children} />,
+      );
     case "footnoteDefinition": {
       const marker = (
         <>
@@ -332,13 +462,16 @@ function BlockNode({
       return (
         <div data-markdown={markdown}>
           {node.children[0]?.type !== "paragraph" && <p>{marker}</p>}
-          {node.children.map((child, i) =>
-            i === 0 && child.type === "paragraph" ? (
-              <ParagraphNode key={i} nodes={child.children} prefix={marker} />
-            ) : (
-              <BlockNode key={i} node={child} />
-            ),
-          )}
+          <FlowChildren
+            items={node.children}
+            paragraph={(child, i, key) => (
+              <ParagraphNode
+                key={key}
+                nodes={child.children}
+                prefix={i === 0 ? marker : undefined}
+              />
+            )}
+          />
         </div>
       );
     }
@@ -346,15 +479,7 @@ function BlockNode({
       return null; // metadata, not rendered
     default:
       // Fallback: render children if present, otherwise skip
-      if (isParent(node)) {
-        return h(
-          Fragment,
-          null,
-          (node.children as RootContent[]).map((child, i) => (
-            <BlockNode key={i} node={child} />
-          )),
-        );
-      }
+      if (isParent(node)) return <FlowChildren items={node.children} />;
       return null;
   }
 }
@@ -451,18 +576,17 @@ function ListItemNode({
   return (
     <li class={checkbox ? "task-list-item" : undefined}>
       {node.children[0]?.type !== "paragraph" && checkbox}
-      {node.children.map((child, i) =>
-        child.type === "paragraph" ? (
+      <FlowChildren
+        items={node.children}
+        paragraph={(child, i, key) => (
           <ParagraphNode
-            key={i}
+            key={key}
             nodes={child.children}
             tight={!loose}
             prefix={i === 0 ? checkbox : undefined}
           />
-        ) : (
-          <BlockNode key={i} node={child} />
-        ),
-      )}
+        )}
+      />
     </li>
   );
 }
@@ -519,11 +643,19 @@ function TableNode({
 
 // Render inline/phrasing content children
 function InlineChildren({ nodes }: { nodes: PhrasingContent[] }): VNode {
-  if (nodes.length === 0) return h(Fragment, null);
-  return h(
-    Fragment,
-    null,
-    nodes.map((node, i) => <InlineNode key={i} node={node} />),
+  const { suppressed } = useContext(FlowMetadataContext);
+  return (
+    <>
+      {nodes.map((node, i) =>
+        suppressed.has(node) ? (
+          <ProvenanceContext.Provider key={i} value={false}>
+            <InlineNode node={node} />
+          </ProvenanceContext.Provider>
+        ) : (
+          <InlineNode key={i} node={node} />
+        ),
+      )}
+    </>
   );
 }
 
@@ -540,6 +672,9 @@ function referenceSuffix(node: LinkReference | ImageReference): string {
 
 // Render a single inline/phrasing node
 function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
+  const markdown = useAnnotation(
+    useContext(FlowMetadataContext).markdown.get(node),
+  );
   switch (node.type) {
     case "text":
       return h(Fragment, null, node.value);
@@ -580,12 +715,24 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
       return <br />;
     case "html":
       return h(Fragment, null, node.value);
+    case "htmlElement": {
+      const attrs = {
+        ...htmlAttributes(node, markdown),
+        "data-markdown-html": true,
+      };
+      return h<object>(
+        node.tagName,
+        attrs,
+        <InlineChildren nodes={node.children as PhrasingContent[]} />,
+      );
+    }
     default: {
       // Fallback for unknown inline types
-      if (isParent(node)) {
-        return <InlineChildren nodes={node.children as PhrasingContent[]} />;
+      const content: RootContent = node as RootContent;
+      if (isParent(content)) {
+        return <InlineChildren nodes={content.children as PhrasingContent[]} />;
       }
-      const value = (node as { value?: unknown }).value;
+      const value = (content as { value?: unknown }).value;
       if (typeof value === "string") {
         return h(Fragment, null, value);
       }
@@ -709,8 +856,15 @@ function encodeLinkLabelText(value: string): string {
 function labelMarkdown(node: PhrasingContent): string {
   switch (node.type) {
     case "text":
-    case "html":
       return encodeLinkLabelText(node.value);
+    case "html":
+      return node.value;
+    case "htmlElement":
+      return encodeHtmlElement(
+        node.tagName,
+        Object.entries(node.attrs),
+        (node.children as PhrasingContent[]).map(labelMarkdown).join(""),
+      );
     case "strong":
     case "emphasis":
     case "delete": {
@@ -750,10 +904,13 @@ function labelMarkdown(node: PhrasingContent): string {
     case "break":
       return "\\\n";
     default: {
-      if (isParent(node)) {
-        return (node.children as PhrasingContent[]).map(labelMarkdown).join("");
+      const content = node as RootContent;
+      if (isParent(content)) {
+        return (content.children as PhrasingContent[])
+          .map(labelMarkdown)
+          .join("");
       }
-      const value = (node as { value?: unknown }).value;
+      const value = (content as { value?: unknown }).value;
       if (typeof value === "string") {
         return encodeLinkLabelText(value);
       }
@@ -763,22 +920,26 @@ function labelMarkdown(node: PhrasingContent): string {
 }
 
 function linkMarkdown(node: FileLinkNode): string {
-  const label =
-    node.type === "image"
-      ? "!" + "[" + encodeMarkdownText(node.alt ?? "") + "]"
-      : "[" + node.children.map(labelMarkdown).join("") + "]";
-  return `${label}(${encodeMarkdownDestination(node.url)}${encodeMarkdownTitle(node.title)})`;
+  if (node.type === "image") {
+    const properties = node.data?.hProperties;
+    return encodeImageMarkdown(
+      node.url,
+      properties?.alt ?? node.alt,
+      properties?.title ?? node.title,
+      properties,
+    );
+  }
+  const label = node.children.map(labelMarkdown).join("");
+  return `[${label}](${encodeMarkdownDestination(node.url)}${encodeMarkdownTitle(node.title)})`;
 }
 
 function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
   const quote = useContext(ReferenceQuoteContext).get(node);
-  const staticRendering = useContext(StaticMarkdownContext);
+  const markdown = useAnnotation(quote?.markdown);
+  const definition = useAnnotation(quote && JSON.stringify(quote.definition));
   const link = <InlineLink node={node} />;
-  return quote && !staticRendering ? (
-    <span
-      data-markdown={quote.markdown}
-      data-markdown-definition={JSON.stringify(quote.definition)}
-    >
+  return markdown !== undefined ? (
+    <span data-markdown={markdown} data-markdown-definition={definition}>
       {link}
     </span>
   ) : (
@@ -787,6 +948,8 @@ function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
 }
 
 function InlineLink({ node }: { node: FileLinkNode }) {
+  const source = useContext(FlowMetadataContext).markdown.get(node);
+  const markdown = useAnnotation(source);
   const access = useLocalFileAccess();
   const base = useContext(LocalFileContext);
   const host = useContext(LinkHostContext);
@@ -795,20 +958,44 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   const staticRendering = useContext(StaticMarkdownContext);
   const link = host.links.get(node);
   if (!link) throw new Error("Markdown link was not classified by its host");
+  const properties = node.data?.hProperties;
+  const globalAttrs = {
+    align: properties?.align,
+    // Preact types only the standard lowercase dir keywords. Preserve the
+    // authored attribute, including valid case-insensitive spellings.
+    dir: properties?.dir as HTMLAttributes<HTMLElement>["dir"],
+    lang: properties?.lang,
+    title: properties?.title,
+  };
+  const dimensions = node.type === "image" ? node.data?.hProperties : undefined;
+  const fallbackMarkdown = useAnnotation(source ?? linkMarkdown(node));
   if (link.kind === "task") {
     if (node.type === "image") {
       return (
         <img
+          {...globalAttrs}
+          width={dimensions?.width}
+          height={dimensions?.height}
+          data-markdown={markdown}
           src={node.url}
           data-markdown-destination={node.url}
-          alt={node.alt ?? ""}
-          title={node.title ?? undefined}
+          alt={dimensions?.alt ?? node.alt ?? ""}
+          title={properties?.title ?? node.title ?? undefined}
         />
       );
     }
-    if (insideAnchor || staticRendering)
-      return <InlineChildren nodes={node.children} />;
-    return <TaskReference node={node} tid={link.tid} />;
+    if (insideAnchor || staticRendering) {
+      const label = <InlineChildren nodes={node.children} />;
+      return properties ? <span {...globalAttrs}>{label}</span> : label;
+    }
+    return (
+      <TaskReference
+        node={node}
+        tid={link.tid}
+        markdown={fallbackMarkdown}
+        attrs={globalAttrs}
+      />
+    );
   }
   const label =
     node.type === "link" ? (
@@ -822,20 +1009,28 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     if (node.type === "image") {
       return (
         <img
+          {...globalAttrs}
+          width={dimensions?.width}
+          height={dimensions?.height}
+          data-markdown={markdown}
           src={url}
           data-markdown-destination={quoteDestination}
-          alt={node.alt ?? ""}
-          title={node.title ?? undefined}
+          alt={dimensions?.alt ?? node.alt ?? ""}
+          title={properties?.title ?? node.title ?? undefined}
         />
       );
     }
-    if (insideAnchor) return <>{label}</>;
+    if (insideAnchor) {
+      return properties ? <span {...globalAttrs}>{label}</span> : <>{label}</>;
+    }
     return (
       <>
         <a
+          {...globalAttrs}
           href={url}
+          data-markdown={markdown}
           data-markdown-destination={quoteDestination}
-          title={node.title ?? undefined}
+          title={properties?.title ?? node.title ?? undefined}
           target="_blank"
           rel="noopener noreferrer"
         >
@@ -854,16 +1049,17 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         : `${link.path} (not available here)`;
     return (
       <span
+        {...globalAttrs}
         class="local-file-link local-file-link-inert"
-        title={title}
-        data-markdown={staticRendering ? undefined : linkMarkdown(node)}
+        title={properties?.title ?? title}
+        data-markdown={fallbackMarkdown}
       >
         {label}
       </span>
     );
   }
   const { path, expanded, toggle } = link;
-  const title = node.title ?? path;
+  const title = properties?.title ?? node.title ?? path;
   const nestedControls =
     !insideAnchor && node.type === "link"
       ? collectHostedLinks(node.children, access.baseDir).map(
@@ -882,13 +1078,14 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         )
       : null;
   return (
-    <span class="local-file-link" data-markdown={linkMarkdown(node)}>
+    <span class="local-file-link" data-markdown={fallbackMarkdown}>
       {insideAnchor ? (
-        <span class="local-file-link-label" title={title}>
+        <span {...globalAttrs} class="local-file-link-label" title={title}>
           {label}
         </span>
       ) : (
         <a
+          {...globalAttrs}
           class="local-file-link-label"
           href={fileTabUrl(access.tid, path)}
           data-markdown-destination={node.url}
@@ -921,14 +1118,26 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   );
 }
 
-function TaskReference({ node, tid }: { node: Link; tid: number }) {
+function TaskReference({
+  node,
+  tid,
+  markdown,
+  attrs,
+}: {
+  node: Link;
+  attrs: Pick<HTMLAttributes<HTMLElement>, "dir" | "lang" | "title"> & {
+    align?: string;
+  };
+  tid: number;
+  markdown?: string;
+}) {
   const [child] = node.children;
   const bare =
     node.children.length === 1 &&
     child?.type === "text" &&
     child.value === String(tid);
   return (
-    <span class="markdown-task-reference" data-markdown={linkMarkdown(node)}>
+    <span {...attrs} class="markdown-task-reference" data-markdown={markdown}>
       {!bare && (
         <>
           <span class="markdown-task-reference-label">

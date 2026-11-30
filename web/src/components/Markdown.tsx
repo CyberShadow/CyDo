@@ -3,6 +3,7 @@ import type { FunctionComponent } from "preact";
 import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { createIncremarkParser } from "@incremark/core";
+import type { BlockRange } from "../lib/rawHtml";
 import { CydoMarkedAstBuilder } from "../lib/markdownParser";
 import { useHighlight, renderHighlightedSource } from "../highlight";
 import { MdastRenderer, StaticMarkdownContext } from "./MdastRenderer";
@@ -19,11 +20,6 @@ interface Props {
   documentMode?: boolean;
   "data-testid"?: string;
   "data-block-type"?: string;
-}
-
-function blockMarkdown(source: string): string {
-  // Treat trailing blank lines as separators, including in an unclosed fence.
-  return source.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
 }
 
 export const Markdown: FunctionComponent<Props> = memo(
@@ -52,7 +48,7 @@ export const Markdown: FunctionComponent<Props> = memo(
     // Incremark slices its input using offsets that Marked computes after
     // normalizing carriage returns.
     const source = text.replace(/\r\n?/g, "\n");
-    const { ast, blockSource } = useMemo(() => {
+    const { ast, blockRanges } = useMemo(() => {
       if (!source.startsWith(prevTextRef.current)) {
         parser.reset();
         prevTextRef.current = "";
@@ -60,19 +56,19 @@ export const Markdown: FunctionComponent<Props> = memo(
       }
       const update = parser.append(source.slice(prevTextRef.current.length));
       prevTextRef.current = source;
-      const blockSource = new Map<RootContent, string>();
+      const blockRanges = new Map<RootContent, BlockRange>();
       if (!staticRendering) {
         for (const block of [
           ...parser.getCompletedBlocks(),
           ...update.pending,
         ]) {
-          blockSource.set(
-            block.node,
-            blockMarkdown(source.slice(block.startOffset, block.endOffset)),
-          );
+          blockRanges.set(block.node, {
+            start: block.startOffset,
+            end: block.endOffset,
+          });
         }
       }
-      return { ast: update.ast, blockSource };
+      return { ast: update.ast, blockRanges };
     }, [parser, source, staticRendering]);
     const tokens = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
@@ -80,7 +76,12 @@ export const Markdown: FunctionComponent<Props> = memo(
     if (staticRendering) {
       return (
         <StaticMarkdownContext.Provider value={true}>
-          <MdastRenderer ast={ast} blockSource={blockSource} />
+          <MdastRenderer
+            ast={ast}
+            blockRanges={blockRanges}
+            source={source}
+            rawHtml={documentMode}
+          />
         </StaticMarkdownContext.Provider>
       );
     }
@@ -93,7 +94,9 @@ export const Markdown: FunctionComponent<Props> = memo(
           <MdastRenderer
             key={revision.current}
             ast={ast}
-            blockSource={blockSource}
+            blockRanges={blockRanges}
+            source={source}
+            rawHtml={documentMode}
           />
         </div>
       );
@@ -124,7 +127,9 @@ export const Markdown: FunctionComponent<Props> = memo(
             <MdastRenderer
               key={revision.current}
               ast={ast}
-              blockSource={blockSource}
+              blockRanges={blockRanges}
+              source={source}
+              rawHtml={documentMode}
             />
           </div>
         )}

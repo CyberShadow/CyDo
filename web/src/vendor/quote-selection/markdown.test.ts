@@ -384,3 +384,22 @@ it("omits collapsed Firefox ranges from selection markdown and quotes", () => {
     multi.restore();
   }
 });
+
+it("quotes marked inline HTML before converting its enclosing link", () => {
+  const root = mount(
+    '<a href="https://x"><kbd data-markdown-html title="a&quot;b">K</kbd></a>',
+  );
+  expect(convert(contents(root)).textContent).toBe(
+    '[<kbd title="a&quot;b">K</kbd>](https://x)',
+  );
+});
+
+it("flattens unmarked inline HTML", () => {
+  const root = mount("<kbd>K</kbd>");
+  expect(convert(contents(root)).textContent).toBe("K");
+});
+
+it("uses the code filter for marked inline code", () => {
+  const root = mount("<code data-markdown-html>K</code>");
+  expect(convert(contents(root)).textContent).toBe("`K`");
+});
