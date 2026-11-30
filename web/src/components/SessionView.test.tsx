@@ -2659,3 +2659,26 @@ it("shows the read-only resource notice and links to the whole-session owner", (
   expect(link?.parentElement?.textContent).toContain("read-only");
   expect(root.querySelector("textarea")).toBeNull();
 });
+
+it.each([false, true])(
+  "sets the read-only subagent Interrupt control from the capability (%s)",
+  (interrupt) => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      session({
+        historyLoaded: true,
+        parentTid: 1,
+        resourceKind: "claude_subagent",
+        capabilities: {
+          ...testTaskCapabilities,
+          send: false,
+          draft: false,
+          interrupt,
+        },
+      }),
+    );
+    const button = root.querySelector(".resume-bar button");
+    expect(button?.textContent).toBe(interrupt ? "Interrupt" : undefined);
+    expect(root.querySelector("textarea")).toBeNull();
+  },
+);

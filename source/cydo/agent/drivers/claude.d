@@ -106,7 +106,7 @@ class ClaudeCodeAgent : Agent
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.claude_subagent)
-			return TaskCapabilities(manage: true);
+			return TaskCapabilities(manage: true, interrupt: state.ownerAlive && state.resourceRunning);
 		if (kind == TaskResourceKind.claude_pre_undo)
 			return TaskCapabilities(manage: true, fork: true);
 		assert(kind == TaskResourceKind.whole_session);
@@ -3013,6 +3013,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			.then((JSONFragment r) => jsonParse!Response(r.json).backgrounded);
 	}
 
+	Promise!void stopSubagent(string agentId)
+	{
+		static struct Request { string subtype; string task_id; }
+		return sendControlRequest(Request("stop_task", agentId)).then((JSONFragment) {});
+	}
+
 	/// Callback: `idle` or `canRewindConversation` changed.
 	@property void onIdleOperationsChanged(void delegate() dg)
 	{
@@ -4795,6 +4801,31 @@ unittest
 		CaptureResource("aa16c6e389830d865", import("claude-virtual/nested-parent.jsonl"), 1),
 		CaptureResource("af7d5bd0d343db74f", import("claude-virtual/nested-child.jsonl"), 1),
 	]);
+}
+
+@("Claude stop_task propagates the native refusal")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new ClaudeCodeSession("true");
+	scope (exit) killAndAwaitExit(session);
+	auto initId = session.pendingControlRequests_.keys[0];
+	session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
+		~ initId ~ `","subtype":"success","response":{}}}`);
+	drainNextTicks();
+	string error;
+	session.stopSubagent("a2").then(() {
+		assert(false, "Claude refused stop_task");
+	}, (Exception e) {
+		error = e.msg;
+	}).ignoreResult();
+	assert(session.pendingControlRequests_.length == 1);
+	auto id = session.pendingControlRequests_.keys[0];
+	session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
+		~ id ~ `","subtype":"error","error":"Task a2 cannot be stopped"}}`);
+	drainNextTicks();
+	assert(error == "Claude refused the control request: Task a2 cannot be stopped");
 }
 
 @("Claude nested mirror frames route after their subagents are discovered")

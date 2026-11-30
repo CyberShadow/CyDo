@@ -1451,7 +1451,14 @@ const ComposerArea = memo(function ComposerArea({
         <div class="resume-bar">{browseOnlyReason}</div>
       )}
       {!exportMode && !task.canCompose && task.resourceKind && (
-        <ResourceTaskNotice task={{ tid, resourceKind: task.resourceKind, parentTid: task.parentTid }} />
+        <ResourceTaskNotice
+          task={{ tid, resourceKind: task.resourceKind, parentTid: task.parentTid }}
+          onInterrupt={
+            task.canInterrupt && connectionStatus === "connected"
+              ? () => { onInterrupt(task.uuid); }
+              : undefined
+          }
+        />
       )}
       {content}
     </>

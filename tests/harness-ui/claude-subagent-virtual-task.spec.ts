@@ -163,3 +163,89 @@ test(
     }
   },
 );
+
+// Claude-only: stops a native Claude subagent through the CLI's stop_task
+// control request.
+test(
+  "interrupting a Claude subagent ends its run and lets its owner finish",
+  { tag: "@claude-only" },
+  async ({ page, agentType, backend }) => {
+    const observed: Array<{
+      tid: number;
+      event: {
+        type: string;
+        task_id?: string;
+        status?: string;
+        subtype?: string;
+      };
+    }> = [];
+    page.on("websocket", (socket) => {
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.event) observed.push(frame);
+      });
+    });
+    const gate = subagentGate(backend.wsDir);
+    try {
+      await enterSession(page);
+      await page.locator("button.task-type-row", { hasText: "blank" }).click();
+      await sendMessage(page, `spawn task ${gate.prompt}`);
+      const owner = currentTaskTid(page);
+      const timeout = responseTimeout(agentType);
+      const childRow = page.locator(".sidebar-item", {
+        hasText: "test subtask",
+      });
+      await expect(childRow.locator(".processing")).toBeVisible({ timeout });
+      await childRow.click();
+      const child = taskPane(page, currentTaskTid(page));
+      await expect(child.getByText(gate.prompt, { exact: true })).toBeVisible({
+        timeout,
+      });
+      await expect(
+        child.locator(".tool-name", { hasText: "Bash" }),
+      ).toBeVisible({ timeout });
+      const agentId = observed.find(
+        (frame) => frame.tid === owner && frame.event.type === "task/started",
+      )?.event.task_id;
+      expect(agentId).toBeDefined();
+
+      const first = observed.length;
+      const interrupt = child.getByRole("button", {
+        name: "Interrupt",
+        exact: true,
+      });
+      await interrupt.click();
+      await expect
+        .poll(
+          () =>
+            observed
+              .slice(first)
+              .find(
+                (frame) =>
+                  frame.tid === owner &&
+                  frame.event.type === "task/notification" &&
+                  frame.event.task_id === agentId,
+              )?.event.status,
+          { timeout },
+        )
+        .toMatch(/^(stopped|killed|failed)$/);
+      await expect(interrupt).toHaveCount(0);
+      await expect
+        .poll(
+          () =>
+            observed
+              .slice(first)
+              .some(
+                (frame) =>
+                  frame.tid === owner &&
+                  frame.event.type === "turn/result" &&
+                  frame.event.subtype === "success",
+              ),
+          { timeout },
+        )
+        .toBe(true);
+    } finally {
+      writeFileSync(gate.path, "");
+    }
+  },
+);

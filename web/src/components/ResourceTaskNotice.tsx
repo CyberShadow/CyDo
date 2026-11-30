@@ -13,9 +13,11 @@ const resourceLabels = {
 export function ResourceTaskNotice({
   task,
   missing = false,
+  onInterrupt,
 }: {
   task: Pick<TaskState, "tid" | "resourceKind" | "parentTid">;
   missing?: boolean;
+  onInterrupt?: () => void;
 }) {
   const { byTid } = lineageLookup(useTaskIndex("lineage"));
   if (!task.resourceKind)
@@ -38,6 +40,11 @@ export function ResourceTaskNotice({
         <TaskLink tid={owner} layout="chip" testId="resource-owner-link" />
       )}
       {!missing && <span>{owner !== undefined ? ", " : " · "}read-only</span>}
+      {onInterrupt && (
+        <button class="btn btn-stop" onClick={onInterrupt}>
+          Interrupt
+        </button>
+      )}
     </div>
   );
 }

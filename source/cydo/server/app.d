@@ -1949,7 +1949,7 @@ class App
 			case "request_history":   handleRequestHistory(ws, historyRequest); break;
 			case "message":           handleUserMessage(ws, json); break;
 			case "resume":            handleResumeMsg(ws, json); break;
-			case "interrupt":         handleInterruptMsg(json); break;
+			case "interrupt":         handleInterruptMsg(ws, json); break;
 			case "unsend_message":    handleUnsendMessage(ws, json); break;
 			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
 			case "compact_task":      handleCompactTaskMsg(ws, json); break;
@@ -4026,12 +4026,24 @@ class App
 		}).ignoreResult();
 	}
 
-	private void handleInterruptMsg(WsMessage json)
+	private void handleInterruptMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
-		if (tid < 0 || tid !in tasks)
+		auto task = tid in tasks;
+		if (tid < 0 || task is null)
 			return;
-		taskSessionRunner.interruptTask(tid);
+		if (task.resource.isVirtual)
+		{
+			assert(task.resource.kind == TaskResourceKind.claude_subagent);
+			auto owner = ownerTid(*task, &lookupTask);
+			auto claude = cast(ClaudeCodeSession) sessionForTask(owner);
+			assert(claude !is null, "Subagent interrupt requires the live Claude owner");
+			claude.stopSubagent(task.resource.id).then(() {}, (Exception e) {
+				ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
+			}).ignoreResult();
+		}
+		else
+			taskSessionRunner.interruptTask(tid);
 	}
 
 	/// Withdraw a user message the agent has queued but not yet consumed.
@@ -26369,9 +26381,16 @@ unittest
 			request(1);
 			auto start = fixture.socket.sent.length;
 			assert(app.tasks[tid].resourceRunState == ResourceRunState.running);
+			assert(app.currentTaskCapabilities(app.tasks[tid]).interrupt);
 			fixture.session.deliverServerExit(0);
 			drainNextTicks();
 			assert(app.tasks[tid].resourceRunState == ResourceRunState.unknown);
+			assert(fixture.socket.sent[start .. $].any!((frame) {
+				if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
+					return false;
+				auto entry = jsonParse!TaskUpdatedMessage(frame).task;
+				return entry.tid == tid && !entry.isProcessing && !entry.capabilities.interrupt;
+			}));
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
 			assert(app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
