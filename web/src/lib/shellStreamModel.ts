@@ -896,10 +896,22 @@ export function literalOutput(
     return parts;
   }
 
-  const operands = words[0]?.value === "--" ? words.slice(1) : words;
-  const [format] = operands;
-  if (operands.length !== 1 || format!.value.startsWith("-")) return null;
-  const part = printfFormat(format!);
+  const [format, ...operands] =
+    words[0]?.value === "--" ? words.slice(1) : words;
+  if (format === undefined || format.value.startsWith("-")) return null;
+  if (operands.length > 0) {
+    if (format.value !== "%s" && format.value !== "%s\\n") return null;
+    return operands.flatMap((word) => {
+      const part: LiteralOutputPart = {
+        kind: "authored",
+        text: word.value,
+        construct: "printf-argument",
+        projection: word.projection,
+      };
+      return format.value === "%s" ? [part] : [part, newline];
+    });
+  }
+  const part = printfFormat(format);
   return part === null ? null : [part];
 }
 

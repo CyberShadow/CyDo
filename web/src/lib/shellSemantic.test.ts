@@ -3911,6 +3911,13 @@ describe("batch 1 rg/sed/structured output plans", () => {
     });
   });
 
+  it("plans a printf literal before the cat file rows", async () => {
+    const r = await parseShellSemantic("printf '%s\\n' a b && cat a.md");
+    assert(r.ok);
+    expect(r.value.kind).toBe("output");
+    expect(segmentsOf(r.value)).toEqual([literal("a\nb\n"), fileRows("a.md")]);
+  });
+
   it("printf conversion forms are not accepted in structured sed/printf lists", async () => {
     const cmd = [
       "sed -n '1,20p' /tmp/a.md",

@@ -169,6 +169,56 @@ it.each([
   },
 );
 
+it("projects every offset of each quoted and unquoted printf %s argument", async () => {
+  const [first, firstNewline, second, secondNewline] =
+    (await recipe("printf '%s\\n' 'x y' z")) ?? [];
+  assert(first?.kind === "authored" && first.projection);
+  assert(second?.kind === "authored" && second.projection);
+  expect(first.text).toBe("x y");
+  expect(projectOffsets(first.text, first.projection)).toEqual([
+    15, 16, 17, 18,
+  ]);
+  expect(second.text).toBe("z");
+  expect(projectOffsets(second.text, second.projection)).toEqual([20, 21]);
+  expect([firstNewline, secondNewline]).toEqual([
+    generatedNewline,
+    generatedNewline,
+  ]);
+});
+
+function printfArgument(text: string, start: number) {
+  return {
+    kind: "authored",
+    text,
+    construct: "printf-argument",
+    projection: {
+      span: { start, end: start + text.length },
+      points: [
+        { child: 0, parent: 0 },
+        { child: text.length, parent: text.length },
+      ],
+    },
+  };
+}
+
+it.each([
+  [
+    "printf '%s\\n' a b",
+    [
+      printfArgument("a", 14),
+      generatedNewline,
+      printfArgument("b", 16),
+      generatedNewline,
+    ],
+  ],
+  ["printf '%s' a", [printfArgument("a", 12)]],
+])(
+  "models the authored arguments and newlines of %s",
+  async (source, parts) => {
+    expect(await recipe(source)).toEqual(parts);
+  },
+);
+
 it.each([
   "echo -e a",
   "echo -ne a",
@@ -181,6 +231,7 @@ it.each([
   "/usr/bin/printf x",
   "printf -v v x",
   "printf '%d' 1",
+  "printf '%s %s' a",
 ])("has no literal recipe for %s", async (source) => {
   expect(await recipe(source)).toBeNull();
 });
