@@ -102,7 +102,7 @@ jobs:
           fi
           # GitHub can reject tag creation for superseded commits that change workflows because this token lacks workflow write access.
           gh release create "$tag" cydo-linux-x64.tar.gz cydo-linux-x64.tar.gz.sha256 \
-            --target "$GITHUB_SHA" --latest=false --notes-file notes.md
+            --target "$GITHUB_SHA" --latest=false --title "$tag" --notes-file notes.md
 
   promote:
     needs: release
