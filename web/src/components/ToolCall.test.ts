@@ -2002,6 +2002,27 @@ describe("ToolCall semantic shell output", () => {
     ).toBe("int value;\n");
   });
 
+  it("leaves output visible by default for a heredoc write with an unquoted expansion", async () => {
+    const command = "cat > b.txt <<B\n$X\nB";
+    const stdout = "heredoc output\n";
+    const root = await mountDefaultResult(
+      command,
+      makeResult({ toolResult: { stdout } }, stdout),
+    );
+
+    await waitFor(() => {
+      expect(
+        root.querySelector('[data-testid="source-tree-input"]'),
+      ).not.toBeNull();
+    });
+    expect(
+      root.querySelector('[data-testid="semantic-shell-write"]'),
+    ).toBeNull();
+    expect(
+      root.querySelector(".tool-result-container")?.textContent ?? "",
+    ).toContain(stdout.trim());
+  });
+
   it("renders a literal banner before Markdown file rows", async () => {
     const root = await mountResult(
       'echo "--- a.md ---" && cat a.md',

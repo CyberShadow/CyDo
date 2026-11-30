@@ -1187,6 +1187,44 @@ function classifyHeredocWrite(
     }
   }
 
+  const hasSubstitution = (word: ParsedShellCommand["name"] | null) =>
+    word?.kind === "nonliteral" &&
+    (word.nodeTypes.includes("command_substitution") ||
+      word.nodeTypes.includes("process_substitution"));
+  for (const { ownerId } of heredocs) {
+    const writer = commandForId(document, ownerId);
+    if (
+      writer.arguments.some(({ word }) => hasSubstitution(word)) ||
+      writer.redirectIds.some((id) => {
+        const redirect = redirectForId(document, id);
+        switch (redirect.kind) {
+          case "file":
+            return hasSubstitution(redirect.destination);
+          case "herestring":
+            return hasSubstitution(redirect.value);
+          case "heredoc":
+            return redirect.header.arguments.some(({ word }) =>
+              hasSubstitution(word),
+            );
+        }
+      })
+    )
+      return reject(
+        "unsupported_command",
+        "command substitution in a heredoc writer",
+      );
+  }
+  if (
+    heredocs.some(
+      ({ delimiter }, index) =>
+        !delimiter.quoted && /[$`\\]/.test(sources[index]!.value.text),
+    )
+  )
+    return reject(
+      "unsupported_command",
+      "unquoted heredoc body is not literal",
+    );
+
   const output = echoes
     ? []
     : trailingHeredocWriteOutput(document, context.trailing, filePaths, cdPath);

@@ -2934,6 +2934,71 @@ describe("source tree parsing and invariants", () => {
   });
 });
 
+describe("heredoc writer literal content", () => {
+  const firstWrite = "cat >a <<A\nx\nA";
+
+  it("rejects command substitution in a redirect overridden by the heredoc", async () => {
+    const command = `${firstWrite}\ncat <"$(echo x)" >b <<B\ny\nB`;
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+      code: "unsupported_command",
+      reason: "command substitution in a heredoc writer",
+    });
+  });
+
+  it("rejects command substitution in an unquoted body of a later write", async () => {
+    const command = `${firstWrite}\ncat >b <<B\n$(echo x)\nB`;
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+      code: "unsupported_command",
+      reason: "unquoted heredoc body is not literal",
+    });
+  });
+
+  it.each(["$X", "`echo x`", "a\\b"])(
+    "rejects an unquoted heredoc body containing %j",
+    async (body) => {
+      await expect(
+        parseShellSemantic(`cat >b <<B\n${body}\nB`),
+      ).resolves.toMatchObject({
+        ok: false,
+        code: "unsupported_command",
+        reason: "unquoted heredoc body is not literal",
+      });
+    },
+  );
+
+  it.each(["'B'", '"B"'])(
+    "accepts the same substitution syntax as literal text with delimiter %s",
+    async (delimiter) => {
+      const command = `${firstWrite}\ncat >b <<${delimiter}\n$(echo x)\nB`;
+      await expect(parseShellSemantic(command)).resolves.toMatchObject({
+        ok: true,
+        value: { kind: "write" },
+      });
+    },
+  );
+
+  it.each([
+    ["a plain unquoted body", "cat >b <<B\nplain\nB"],
+    ["an overridden parameter-only redirect", `cat <"$X" >b <<'B'\ny\nB`],
+  ])("accepts %s as a write", async (_label, command) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: true,
+      value: { kind: "write" },
+    });
+  });
+
+  it("preserves the rejection reason for a substituted output path", async () => {
+    const command = `cat > "$(mktemp)" <<'B'\ny\nB`;
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+      code: "unsupported_command",
+      reason: "unsupported heredoc command",
+    });
+  });
+});
+
 describe("sequential heredoc writes", () => {
   const first = "cat > a.md <<'A'\n# a\nA";
   const second = "cat > b.py <<'B'\nprint(1)\nB";
