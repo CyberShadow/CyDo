@@ -24,9 +24,10 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
+import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMarkers;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
-import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskEventEnvelope,
+import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, UserMessageOriginEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs;
@@ -34,9 +35,9 @@ import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, ResourceDiscovery, ResourceRunState, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, RawHistorySource, ResourceDiscovery, ResourceRunState, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
-	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, watermarkFromPath;
+	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind, unavailableHistoryBody;
@@ -227,6 +228,7 @@ class HistoryEventPipeline
 		auto td = host_.getTask(tid);
 		while (td !is null && td.resource.isVirtual)
 		{
+			prepareRewindView(tid);
 			auto resolution = resolveResource(tid);
 			assert(!td.history.isDriverServed, "Synchronous load requires file-backed history");
 			if (!td.history.isLoaded)
@@ -296,6 +298,20 @@ class HistoryEventPipeline
 		resourceLoads_.remove(task.tid);
 		task.history.resetResource(resolution);
 		return loaded;
+	}
+
+	void prepareRewindView(int tid)
+	{
+		auto task = host_.getTask(tid);
+		if (task is null || task.resource.kind != TaskResourceKind.claude_pre_undo)
+			return;
+		auto owner = ownerTid(*task, host_.getTask);
+		if (!task.needsRewindDiscovery() && host_.getTask(owner).history.isLoaded)
+			return;
+		auto resolution = host_.resolveTaskHistory(owner);
+		if (resolution.kind == TaskHistoryResolutionKind.access
+			&& resolution.requireAccess().agent.driver == AgentDriver.claude)
+			ensureHistoryLoaded(owner);
 	}
 
 	private void enqueueHistory(int tid, HistoryLoaded dg, ResolveHistoryPreview resolvePreview = null,
@@ -394,6 +410,7 @@ class HistoryEventPipeline
 						break;
 					if (td.resource.isVirtual && next.resolvedGeneration != td.history.generation)
 					{
+						prepareRewindView(tid);
 						auto resolution = resolveResource(tid);
 						queue.pending[0].resolvedGeneration = td.history.generation;
 						if (!td.history.isLoaded)
@@ -776,6 +793,59 @@ class HistoryEventPipeline
 		queue.bufferedOrigins = null;
 	}
 
+	private void retainRewindMarker(int tid, ref LoadedHistory loaded, const ref ClaudeRewindMarker marker,
+		ref Nullable!PersistedHistoryBoundary[] boundaries)
+	{
+		import std.datetime : Clock;
+
+		size_t host = size_t.max;
+		size_t insertion = loaded.history.length;
+		int latestLine;
+		foreach (i, line; loaded.sourceLine)
+		{
+			if (line > marker.line)
+			{
+				insertion = i;
+				break;
+			}
+			if (line <= latestLine || line > marker.retainedLine || !loaded.rawSource[i].length)
+				continue;
+			HistoryBoundaryEvent event;
+			loaded.history[i].enter((scope const(ubyte)[] data) {
+				event = parseTaskEnvelope!HistoryBoundaryEvent(data.as!(const(char)[])).event;
+			});
+			if (event.isConversationUser || (event.type == "turn/stop"
+				&& !event.is_sidechain && !event.parent_tool_use_id.length))
+			{
+				host = i;
+				latestLine = line;
+			}
+		}
+		if (host != size_t.max)
+		{
+			auto raw = loaded.rawSource[host];
+			auto source = jsonParse!RawHistorySource(raw);
+			if (!source.cydo_primary.json.length)
+				source.cydo_primary = JSONFragment(raw);
+			source.cydo_attached ~= JSONFragment(marker.source);
+			loaded.rawSource[host] = toJson(source);
+			return;
+		}
+
+		auto notice = TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.info,
+			subject: "Conversation rewound", body: marker.title);
+		auto envelope = toJson(TaskEventEnvelope(tid, Clock.currStdTime, JSONFragment(toJson(notice))));
+		typeof(loaded.history) events;
+		events ~= loaded.history[][0 .. insertion];
+		events ~= Data(envelope.representation);
+		events ~= loaded.history[][insertion .. $];
+		loaded.history = move(events);
+		boundaries = boundaries[0 .. insertion] ~ Nullable!PersistedHistoryBoundary.init ~ boundaries[insertion .. $];
+		auto source = toJson(RawHistorySource(cydo_attached: [JSONFragment(marker.source)]));
+		loaded.rawSource = loaded.rawSource[0 .. insertion] ~ source ~ loaded.rawSource[insertion .. $];
+		loaded.sourceLine = loaded.sourceLine[0 .. insertion] ~ marker.line ~ loaded.sourceLine[insertion .. $];
+	}
+
 	private bool loadFileHistory(int tid, TaskData* td,
 		TaskHistoryResolution resolution, bool reportUnavailable, ResourceLoad resourceLoad = null,
 		HistorySnapshot* scratch = null, HistoryAccess scratchAccess = HistoryAccess.init)
@@ -787,6 +857,7 @@ class HistoryEventPipeline
 		HistoryTarget target;
 		Nullable!ulong byteLimit;
 		ResourceDiscovery[] discoveries;
+		bool discoveredResources;
 		if (scratch !is null)
 		{
 			ta = scratchAccess.agent;
@@ -844,7 +915,7 @@ class HistoryEventPipeline
 		ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
 		string[] ambiguousClaudePrompts;
 		bool readClaudeFile;
-		auto translate = (string content, string claudeVerdictContent) {
+		auto replayContent = (string content, string claudeVerdictContent) {
 			auto claude = cast(ClaudeCodeAgent) ta;
 			auto replay = scratch !is null && claude !is null
 				? claude.createHistoryReplay((int first, int last) {
@@ -862,8 +933,6 @@ class HistoryEventPipeline
 					return stripTransientStatus(feed.replay.translateHistoryLine(row, lineNum));
 				});
 			}
-			if (scratch is null && target.isSession && td.status != TaskStatus.importable)
-				discoveries = ta.discoverResources(access, content);
 			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath, target);
 			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
@@ -1053,6 +1122,22 @@ class HistoryEventPipeline
 			}
 			return move(loaded);
 		};
+		auto translate = (string content, string claudeVerdictContent) {
+			// Only session transcripts, and their prefixes, record rewinds.
+			auto markers = ta.driver == AgentDriver.claude && target.kind != TaskResourceKind.claude_subagent
+				? claudeRewindMarkers(content, jsonlPath) : null;
+			if (scratch is null && target.isSession && td.status != TaskStatus.importable && host_.discoverResources !is null)
+			{
+				auto claude = cast(ClaudeCodeAgent) ta;
+				discoveries = claude is null ? ta.discoverResources(access, content)
+					: claude.discoverResourcesFromMarkers(access, markers);
+				discoveredResources = true;
+			}
+			auto loaded = replayContent(content, claudeVerdictContent);
+			foreach (ref marker; markers)
+				retainRewindMarker(tid, loaded, marker, persistedBoundaries);
+			return move(loaded);
+		};
 		string historyLoadError;
 		auto readPrefix = (ulong maxBytes) {
 			if (orphan || ta is null)
@@ -1199,7 +1284,9 @@ class HistoryEventPipeline
 								if (view.isUnconfirmed)
 									return;
 								auto probe = view.event;
-								registerVisibleTurnAnchor(&anchors, i, probe, staged.rawSource[i]);
+								registerVisibleTurnAnchor(&anchors, i, probe,
+									access.target.kind == TaskResourceKind.claude_pre_undo
+										? RawHistorySource.primary(staged.rawSource[i]) : staged.rawSource[i]);
 							});
 						outcome.anchors = anchors.visibleTurnAnchors;
 						finishBoundaries(&anchors, i => &staged.history[i],
@@ -1221,7 +1308,7 @@ class HistoryEventPipeline
 
 		if (!td.history.load(readPrefix))
 			return false;
-		if (discoveries.length)
+		if (discoveredResources)
 			host_.discoverResources(tid, discoveries);
 		finishReplay();
 		return true;
@@ -1267,7 +1354,8 @@ class HistoryEventPipeline
 	HistorySnapshot readHistorySnapshot(int tid, HistoryAccess access)
 	{
 		assert(!access.isDriverServed, "History snapshots require file-backed history");
-		return validateHistorySnapshot(tid, access, cast(string) read(access.path));
+		return validateHistorySnapshot(tid, access, cast(string) (access.byteLimit.isNull
+			? read(access.path) : read(access.path, cast(size_t) access.byteLimit.get)));
 	}
 
 	HistorySnapshot validateHistorySnapshot(int tid, HistoryAccess access, string bytes)
@@ -2086,7 +2174,7 @@ private:
 				if (view.isUnconfirmed)
 					return;
 				auto probe = view.event;
-				registerVisibleTurnAnchor(td, i, probe, td.history.rawAt(i));
+				registerVisibleTurnAnchor(td, i, probe, RawHistorySource.primary(td.history.rawAt(i)));
 				if (probe.type == "agent/context")
 					td.history.contextOrder.notePublished(probe.uuid);
 				else

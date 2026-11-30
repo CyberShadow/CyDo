@@ -245,7 +245,8 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 	string workspace, string title, const ref HistoryForkDestination destination,
 	string delegate(string line, string oldId, string newId) rewriteSessionIdFn,
 	bool[int] delegate(string content, scope bool delegate(int line) dropped, string path) dependentFn,
-	string description = "", string taskType = "", string agentName = "claude")
+	string description = "", string taskType = "", string agentName = "claude",
+	int settingsTid = -1)
 {
 	import std.algorithm : splitter;
 	import std.file : mkdirRecurse, write;
@@ -278,7 +279,7 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 
 	// Create DB entry with the new agent session ID
 	return ForkResult(createForkTask(persistence, sourceTid, destination.sessionId,
-		projectPath, workspace, title, description, taskType, agentName),
+		projectPath, workspace, title, description, taskType, agentName, settingsTid),
 		destination.sessionId, destination.path);
 }
 
@@ -1110,4 +1111,118 @@ unittest
 	auto edited = jsonParse!EditedPrompt(rows[1]);
 	assert(edited.type == "user" && edited.uuid == "shared");
 	assert(edited.message.role == "user" && edited.message.content == "after");
+}
+
+@("Three generations of Claude pre-undo forks retain only ordered source rows")
+unittest
+{
+	import std.array : array;
+	import std.file : append, exists, mkdirRecurse, readText, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+	import cydo.domain.tasks.model : TaskResource;
+	import cydo.protocol : TaskResourceKind;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.agent.contract : HistoryTarget;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	enum sessionId = "c52ee7be-ca44-4591-927e-25814c861168";
+	enum fourth = "7994d3bf-4ede-40ad-8a8f-af9f62ffa330";
+	string anchor = "msg_mock_00009";
+	string leaf = "c1dafc36-aa3b-4760-b67d-b126504e0751";
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto persistence = Persistence(buildPath(root, "cydo.db"), Durability.fast);
+	auto tid = persistence.createTask("", root, "claude");
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, root);
+	auto source = HistoryAccess(agent, profile, sessionId, buildPath(root, "source.jsonl"));
+	string content = capture;
+	write(source.path, content);
+	auto physicalMarkers = claudeRewindMarkers(content);
+	assert(physicalMarkers.length == 2);
+
+	foreach (depth; 0 .. 3)
+	{
+		auto discoveries = agent.discoverResources(source, content);
+		assert(discoveries.length == physicalMarkers.length);
+		foreach (i, marker; physicalMarkers)
+			assert(discoveries[i].resource == TaskResource(TaskResourceKind.claude_pre_undo, marker.cutUuid));
+
+		auto view = discoveries[$ - 1];
+		auto bounded = source;
+		bounded.target = HistoryTarget(view.resource.kind, view.resource.id);
+		bounded.byteLimit = view.historyByteLimit;
+		ForkResult forkAt(string boundary, HistoryForkDestination destination)
+		{
+			auto prefix = content[0 .. cast(size_t) bounded.byteLimit.get];
+			int line, lastKeptLine;
+			foreach (row; prefix.jsonlRows)
+				if (agent.forkIdMatchesLine(row, ++line, boundary))
+					lastKeptLine = line;
+			if (lastKeptLine == 0)
+				return ForkResult(-1);
+			return forkTask(persistence, tid, bounded, prefix, lastKeptLine, root,
+				"", "fork", destination, &agent.rewriteSessionId, &agent.historyLinesDependentOn);
+		}
+
+		if (depth == 0)
+		{
+			// The fourth prompt exists in the owner, after the selected rewind marker.
+			auto rejected = HistoryForkDestination(randomUUID().toString(), buildPath(root, "rejected.jsonl"));
+			assert(forkAt(fourth, rejected).tid < 0);
+			assert(!exists(rejected.path));
+		}
+
+		auto childId = randomUUID().toString();
+		auto destination = HistoryForkDestination(childId, buildPath(root, childId ~ ".jsonl"));
+		auto fork = forkAt(anchor, destination);
+		assert(fork.tid > 0);
+		auto child = readText(destination.path);
+		auto prefix = content[0 .. cast(size_t) physicalMarkers[$ - 1].offset];
+		assert(child.length <= prefix.length);
+		assert(readText(source.path) == content);
+
+		// The copied rows must be an ordered subset through the requested boundary.
+		auto rows = prefix.jsonlRows.array;
+		size_t boundaryIndex;
+		foreach (i, row; rows)
+			if (agent.forkIdMatchesLine(row, cast(int) i + 1, anchor))
+				boundaryIndex = i + 1;
+		assert(boundaryIndex > 0);
+		auto remaining = rows[0 .. boundaryIndex];
+		auto childRows = child.jsonlRows.array;
+		assert(childRows.length > 0);
+		assert(agent.forkIdMatchesLine(childRows[$ - 1], cast(int) childRows.length, anchor));
+		foreach (line; childRows)
+		{
+			while (remaining.length && agent.rewriteSessionId(remaining[0], source.sessionId, childId) != line)
+				remaining = remaining[1 .. $];
+			assert(remaining.length > 0);
+			remaining = remaining[1 .. $];
+		}
+		assert(claudeRewindMarkers(child).length == physicalMarkers.length - 1);
+
+		// Append one completed turn and rewind it before forking its pre-undo view.
+		auto prompt = randomUUID().toString();
+		auto reply = randomUUID().toString();
+		auto appended = `{"type":"user","uuid":"` ~ prompt ~ `","parentUuid":"` ~ leaf
+			~ `","sessionId":"` ~ childId ~ `","message":{"role":"user","content":"New turn"}}` ~ "\n"
+			~ `{"type":"assistant","uuid":"` ~ reply ~ `","parentUuid":"` ~ prompt
+			~ `","sessionId":"` ~ childId ~ `","message":{"id":"` ~ reply
+			~ `","role":"assistant","content":[{"type":"text","text":"New reply"}]}}` ~ "\n"
+			~ `{"type":"last-prompt","rewound":true,"cutUuid":"` ~ prompt
+			~ `","leafUuid":"` ~ leaf ~ `","lastPrompt":"New turn"}` ~ "\n";
+		append(destination.path, appended);
+		content = readText(destination.path);
+		assert(content == child ~ appended);
+		source = HistoryAccess(agent, profile, childId, destination.path);
+		physicalMarkers = claudeRewindMarkers(content);
+		assert(physicalMarkers.length == 2 && physicalMarkers[$ - 1].cutUuid == prompt);
+		assert(agent.discoverResources(source, content).length == physicalMarkers.length);
+		anchor = leaf = reply;
+		tid = fork.tid;
+	}
 }

@@ -11,7 +11,9 @@
 /// to show the conversation the CLI continues.
 module cydo.agent.drivers.claude_branches;
 
-import ae.utils.json : JSONFragment, JSONPartial, jsonParse;
+import std.exception : enforce;
+
+import ae.utils.json : JSONFragment, JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.foundation.text.jsonl : jsonlRows;
@@ -68,6 +70,69 @@ package struct ClaudeRewindFailure
 			}}
 		}
 	}
+}
+
+/// One rewind recorded in a session file. `offset` bounds the bytes that
+/// preceded it.
+struct ClaudeRewindMarker
+{
+	string cutUuid;
+	string prompt;
+	string source;
+	ulong offset;
+	int line;
+	int retainedLine;
+
+	string title() const
+	{
+		return prompt.length ? "Before undo: " ~ prompt : "Before undo";
+	}
+}
+
+ClaudeRewindMarker[] claudeRewindMarkers(string content, string path = null)
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
+
+	@JSONPartial static struct MarkerPrompt
+	{
+		@JSONOptional string lastPrompt;
+	}
+
+	ClaudeRewindMarker[] markers;
+	string[string] prompts;
+	int[string] physicalLines;
+	int lineNum;
+	foreach (line; content.jsonlRows)
+	{
+		lineNum++;
+		if (!line.length)
+			continue;
+		ClaudeRewindRow probe;
+		ClaudeHistoryUser.Decoded user;
+		auto history = ClaudeCodeAgent.parseHistoryStructure(line, probe, user);
+		ClaudeCodeAgent.requireHistoryStructure(history, path, line, lineNum);
+
+		if (history.uuid.length)
+		{
+			physicalLines[history.uuid] = lineNum;
+			if (history.type == "user")
+				foreach (item; user.items)
+					if (item.type == "text" && item.text.length)
+					{
+						prompts[history.uuid] = item.text;
+						break;
+					}
+		}
+		if (probe.type == "last-prompt" && probe.rewound)
+		{
+			auto cut = probe.cutUuid is ClaudeRewindRow.absent ? null : probe.cutUuid;
+			markers ~= ClaudeRewindMarker(cut,
+				prompts.get(cut, jsonParse!MarkerPrompt(line).lastPrompt), line,
+				line.ptr - content.ptr, lineNum, physicalLines.get(probe.leafUuid, 0));
+		}
+	}
+	return markers;
 }
 
 /// The 1-based lines of a Claude session file that belong to rewound

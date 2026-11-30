@@ -210,10 +210,13 @@ function EventItem({
 
   const hasRaw = rawData !== undefined && rawData !== null;
 
-  const rawText = useMemo(
-    () => (hasRaw ? JSON.stringify(rawData, jsonReplacer, 2) : null),
-    [rawData, hasRaw],
-  );
+  const source =
+    rawData != null && typeof rawData === "object" && "cydo_attached" in rawData
+      ? (rawData as { cydo_primary?: unknown; cydo_attached: unknown[] })
+      : null;
+  const primary = source ? source.cydo_primary : rawData;
+  const rawText =
+    primary == null ? null : JSON.stringify(primary, jsonReplacer, 2);
 
   return (
     <div class="source-event">
@@ -259,6 +262,13 @@ function EventItem({
           {tab === "raw" && rawText && (
             <EditableRawJson text={rawText} seq={seq} onEditRaw={onEditRaw} />
           )}
+          {tab === "raw" &&
+            source?.cydo_attached.map((row, i) => (
+              <HighlightedJson
+                key={i}
+                text={JSON.stringify(row, jsonReplacer, 2)}
+              />
+            ))}
         </div>
       )}
     </div>

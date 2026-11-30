@@ -70,7 +70,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, Pr
 	UnavailableHistoryKind, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
-import cydo.workflow.history.operations : compactionMechanism, selectHistoryOperations;
+import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
@@ -856,9 +856,7 @@ class App
 		historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			liveToolStarted: &liveToolCalls.toolStarted,
 			liveTurnEnded: &liveToolCalls.turnEnded,
-			discoverResources: (int owner, ResourceDiscovery[] discoveries) {
-				discoverResourceTasks(owner, discoveries);
-			},
+			discoverResources: &discoverFileResources,
 			resourceFeedActivity: &recordResourceFeedActivity,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			resolveTaskHistory: &resolveTaskHistory,
@@ -4495,6 +4493,7 @@ class App
 
 	private void handleForkTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
+		historyPipeline.prepareRewindView(json.tid);
 		taskMutationService.handleForkTaskMsg((Data data) => clientHub.sendTo(ws, data), json);
 	}
 
@@ -5316,7 +5315,8 @@ class App
 		indexLoadedResources();
 		foreach (resources; resourceTasks)
 			foreach (tid; resources)
-				historyPipeline.resolveResource(tid);
+				if (!tasks[tid].needsRewindDiscovery())
+					historyPipeline.resolveResource(tid);
 	}
 
 	private void indexLoadedResources()
@@ -5338,6 +5338,24 @@ class App
 			(*resources)[task.resource] = tid;
 			task.agentName = tasks[owner].agentName;
 		}
+	}
+
+	private void discoverFileResources(int owner, ResourceDiscovery[] discoveries)
+	{
+		auto accepted = discoverResourceTasks(owner, discoveries);
+		auto resources = owner in resourceTasks;
+		if (resources is null)
+			return;
+		auto agent = taskSessionRunner.taskAgent(owner);
+		if (agent is null || agent.driver != AgentDriver.claude)
+			return;
+		foreach (resource, tid; *resources)
+			if (resource.kind == TaskResourceKind.claude_pre_undo && resource !in accepted)
+			{
+				tasks[tid].resourceHistoryByteLimit.nullify();
+				tasks[tid].resourceMarkerAbsent = true;
+				historyPipeline.resolveResource(tid);
+			}
 	}
 
 	private bool discoverLiveResourceTask(int owner, ref ResourceDiscovery discovery)
@@ -5629,6 +5647,8 @@ class App
 			auto task = &tasks[tid];
 			task.status = row.status;
 			task.resourceDirectInput = discovery.directInput;
+			task.resourceHistoryByteLimit = discovery.historyByteLimit;
+			task.resourceMarkerAbsent = false;
 			historyPipeline.applyResourceRun(tid, row.run);
 
 			updates ~= tid;
@@ -6768,6 +6788,10 @@ class App
 		derivedTextJobs.invalidateSuggestions(tid);
 		clientHub.broadcast(toJson(TaskReloadMessage("task_reload", tid, reason,
 			undoAnchor)));
+		if (auto resources = tid in resourceTasks)
+			foreach (resource, child; *resources)
+				if (resource.kind == TaskResourceKind.claude_pre_undo)
+					historyPipeline.resolveResource(child, invalidate: true);
 	}
 
 	private string makeTaskDiagnosticEventJson(string subject, string body)
@@ -26419,6 +26443,473 @@ unittest
 	}
 }
 
+version (unittest) private GatedSubmissionFixture rewindCaptureFixture(string root)
+{
+	import std.path : dirName;
+
+	enum sessionId = "c52ee7be-ca44-4591-927e-25814c861168";
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto agent = new ClaudeCodeAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+	auto path = buildPath(root, "projects", sessionId ~ ".jsonl");
+	mkdirRecurse(dirName(path));
+	write(path, import("claude-virtual/rewind-repeat.jsonl"));
+	agent.registerHistoryPath(sessionId, path, profile);
+	app.tasks[owner].projectPath = root;
+	app.agentsByName["claude"] = agent;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.config,
+		currentAgentScopeHost: () => app.agentScopeHost_,
+		taskTypeCatalog: app.taskTypeCatalog,
+	));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: &app.clientHub.subscribers,
+		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		discoverResources: &app.discoverFileResources,
+		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
+		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		historyOperations: (int, Agent) => HistoryOperations.init,
+		sendReplaySupplementalState: (WebSocketAdapter, int) {},
+		subscribe: &app.clientHub.subscribe,
+		onHistorySubscribed: (int) {},
+		broadcastHistoryOperations: (int) {},
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
+
+	return fixture;
+}
+
+version (unittest) private size_t rewindSourceHost(const ref HistoryStore history, string marker)
+{
+	import std.algorithm : canFind;
+
+	foreach (i; 0 .. history.length)
+	{
+		auto raw = history.rawAt(i);
+		if (raw.length && jsonParse!RawHistorySource(raw).cydo_attached.canFind!(row => row.json == marker))
+			return i;
+	}
+	return size_t.max;
+}
+
+@("Claude rewind capture allocates one stable view per cut and replays its physical prefix")
+unittest
+{
+	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage;
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+	import std.uuid : randomUUID;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	enum cuts = ["dbe1a8b4-f5de-4c24-ad08-78364db5cf3b", "41e69a34-8dd9-498e-9765-e6a4c4910f8c"];
+	enum titles = [`Before undo: reply with "second"`, `Before undo: reply with "third"`];
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+
+	auto ownerAccess = app.resolveTaskHistory(owner).requireAccess();
+	auto markers = claudeRewindMarkers(capture);
+	assert(markers.length == cuts.length);
+	app.tasks[owner].history.reset(Watermark.atBytes(capture.length));
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	auto resources = app.resourceTasks[owner];
+	assert(resources.length == cuts.length);
+	int[] views;
+	foreach (cut; cuts)
+		views ~= resources[TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	assert(views[0] != views[1]);
+	app.tasks[owner].history.reset(Watermark.atBytes(capture.length));
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	foreach (i, cut; cuts)
+		assert(app.resourceTasks[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)] == views[i]);
+
+	foreach (i, tid; views)
+	{
+		auto view = &app.tasks[tid];
+		assert(view.parentTid == owner);
+		assert(view.resource == TaskResource(TaskResourceKind.claude_pre_undo, cuts[i]));
+		assert(view.title == titles[i]);
+		auto access = app.resolveTaskHistory(tid).requireAccess();
+		assert(access.path == ownerAccess.path && access.byteLimit.get == markers[i].offset);
+		fixture.socket.sent.length = 0;
+		app.handleWsMessage(fixture.socket, format!`{"type":"request_history","tid":%d,"max_events":1}`(tid));
+		auto header = jsonParse!TaskHistoryStartMessage(fixture.socket.sent[0]);
+		assert(header.type == "task_history_start" && header.tid == tid);
+		assert(header.window_start > 0 && header.total < header.history_length);
+		assert(fixture.socket.sent.length == header.total + 3); // Start, operations, end.
+		assert(fixture.socket.sent[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
+
+		assert(rewindSourceHost(view.history, markers[i].source) == size_t.max);
+		if (i == 1)
+		{
+			assert(markers[0].line == 28);
+			auto host = rewindSourceHost(view.history, markers[0].source);
+			assert(host != size_t.max);
+			auto source = jsonParse!RawHistorySource(view.history.rawAt(host));
+			assert(source.cydo_primary.json.length && source.cydo_attached.length == 1);
+			auto event = jsonParse!HistoryBoundaryEvent(
+				extractEventFromEnvelope(cast(string) view.history[host].toGC()));
+			assert(event.isConversationUser || event.type == "turn/stop");
+		}
+
+		// Byte offsets of the two physical marker rows in the pinned capture.
+		enum offsets = [147067, 150713];
+		auto prefix = capture[0 .. offsets[i]];
+		auto prefixPath = buildPath(root, "prefix.jsonl");
+		write(prefixPath, prefix);
+		auto reference = TaskData(tid, "local", root);
+		reference.agentName = view.agentName;
+		reference.history.reset(Watermark.atBytes(prefix.length));
+		auto referenceAccess = HistoryAccess(ownerAccess.agent, ownerAccess.profile, ownerAccess.sessionId, prefixPath);
+		// Replay independently from a file containing exactly the prefix.
+		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			getTask: (int) => &reference,
+			resolveTaskHistory: (int) => TaskHistoryResolution.access(referenceAccess),
+			injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
+			normalizeKnownSystemMessageMeta: (string event, int) => event,
+			broadcastHistoryOperations: (int) {},
+		));
+		pipeline.ensureHistoryLoaded(tid);
+		assert(reference.history.length > 0 && view.history.length == reference.history.length);
+		assert(header.history_length == reference.history.length);
+		size_t next = header.window_start;
+		foreach (payload; fixture.socket.sent[1 .. 1 + header.total])
+		{
+			auto frame = jsonParse!TaskEventSeqEnvelope(payload);
+			assert(frame.tid == tid && frame.seq >= 0 && frame.seq < reference.history.length);
+			auto event = extractEventFromEnvelope(cast(string) reference.history[frame.seq].toGC());
+			assert(frame.event.json == event);
+			if (frame.seq >= header.window_start)
+			{
+				assert(frame.seq == next);
+				++next;
+			}
+			else
+			{
+				auto context = jsonParse!HistoryBoundaryEvent(frame.event.json);
+				assert(context.type == "session/init" || context.type == "session/metadata");
+			}
+		}
+		assert(next == reference.history.length);
+		foreach (n; 0 .. reference.history.length)
+		{
+			assert(view.history.rawAt(n) == reference.history.rawAt(n));
+			assert(extractEventFromEnvelope(cast(string) view.history[n].toGC())
+				== extractEventFromEnvelope(cast(string) reference.history[n].toGC()));
+		}
+	}
+}
+
+@("Importable Claude preview retains rewind sources without discovering resource tasks")
+unittest
+{
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+	import std.uuid : randomUUID;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	auto access = app.resolveTaskHistory(tid).requireAccess();
+	task.status = TaskStatus.importable;
+	task.history.reset(watermarkFromPath(access.path));
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		discoverResources: (int, ResourceDiscovery[]) {
+			assert(false, "Importable previews must not discover resources");
+		},
+		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		broadcastHistoryOperations: (int) {},
+		historyOperations: (int, Agent) => HistoryOperations.init,
+		sendReplaySupplementalState: (WebSocketAdapter, int) {},
+		subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations) {},
+		onHistorySubscribed: (int) {},
+	));
+	pipeline.handleRequestHistory(fixture.socket, tid,
+		resolvePreview: (ref TaskData) => Nullable!HistoryAccess(access));
+	auto markers = claudeRewindMarkers(capture);
+	assert(markers.length == 2);
+	foreach (marker; markers)
+		assert(rewindSourceHost(task.history, marker.source) != size_t.max);
+	assert(tid !in app.resourceTasks && app.persistence.loadTasks().length == 1);
+}
+
+@("A persisted Claude pre-undo view loads directly before its owner is opened")
+unittest
+{
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	enum boundarylessRow = `{"type":"last-prompt","lastPrompt":"second"}` ~ "\n";
+	enum partialTail = `{"type":"last-prompt","lastPrompt":`;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto access = app.resolveTaskHistory(owner).requireAccess();
+	auto marker = claudeRewindMarkers(capture)[0];
+	auto frozenPrefix = capture[0 .. marker.offset] ~ boundarylessRow;
+	write(access.path, frozenPrefix ~ capture[marker.offset .. $] ~ partialTail);
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	auto resource = TaskResource(TaskResourceKind.claude_pre_undo, marker.cutUuid);
+	auto tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
+		"undo-backup", "Before undo", "completed");
+	auto task = TaskData(tid, "local", root);
+	task.parentTid = owner;
+	task.resource = resource;
+	task.status = TaskStatus.completed;
+	app.tasks[tid] = move(task);
+	app.initializeLoadedResources();
+	assert(app.tasks[tid].needsRewindDiscovery() && !app.tasks[tid].resourceMissing);
+	assert(!app.tasks[owner].history.isLoaded);
+	app.historyPipeline.ensureHistoryLoaded(tid);
+	auto viewAccess = app.resolveTaskHistory(tid).requireAccess();
+	assert(app.historyPipeline.readHistorySnapshot(tid, viewAccess).content == frozenPrefix);
+	assert(app.tasks[tid].history.length > 0 && !app.tasks[tid].resourceMissing);
+}
+
+@("Claude pre-undo task without a discoverable marker resolves as missing")
+unittest
+{
+	import std.uuid : randomUUID;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+
+	// A previously allocated view can exist before discovery provides its offset.
+	auto access = app.resolveTaskHistory(owner).requireAccess();
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	auto tids = app.allocateResourceTasks(owner, [
+		ResourceDiscovery(TaskResource(TaskResourceKind.claude_pre_undo,
+			"7994d3bf-4ede-40ad-8a8f-af9f62ffa330"), title: "Before undo",
+			runState: ResourceRunState.finished),
+	]);
+	app.historyPipeline.ensureHistoryLoaded(tids[0]);
+	assert(app.resolveTaskHistory(tids[0]).kind == TaskHistoryResolutionKind.missingResource);
+}
+
+@("Claude rewind marker raw source belongs to a retained message or an empty-history notice")
+unittest
+{
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+	import std.algorithm : canFind;
+	import std.uuid : randomUUID;
+	import cydo.domain.tasks.model : RawHistorySource;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto access = app.resolveTaskHistory(owner).requireAccess();
+	auto retained = claudeRewindMarkers(capture)[0];
+	enum emptyMarker = `{"type":"last-prompt","lastPrompt":"first","leafUuid":null,"explicit":true,"rewound":true,"cutUuid":"d4431ee6-6265-4f3b-9c76-29cb8fadba57"}`;
+	foreach (empty; [false, true])
+	{
+		auto marker = empty ? emptyMarker : retained.source;
+		write(access.path, capture[0 .. retained.offset] ~ marker ~ "\n");
+		auto task = &app.tasks[owner];
+		task.history.reset(watermarkFromPath(access.path));
+		app.historyPipeline.ensureHistoryLoaded(owner);
+		bool found;
+		foreach (i, ref event; task.history)
+		{
+			auto raw = task.history.rawAt(i);
+			if (!raw.length)
+				continue;
+			auto source = jsonParse!RawHistorySource(raw);
+			if (!source.cydo_attached.canFind!(row => row.json == marker))
+				continue;
+			auto probe = jsonParse!HistoryBoundaryEvent(extractEventFromEnvelope(cast(string) event.toGC()));
+			if (empty)
+				assert(!source.cydo_primary.json.length && probe.type == "cydo/task_diagnostic");
+			else
+				assert(source.cydo_primary.json.length && (probe.isConversationUser || probe.type == "turn/stop"));
+			found = true;
+		}
+		assert(found);
+	}
+}
+
+@("Claude pre-undo forks inherit the owner's launch metadata")
+unittest
+{
+	import std.conv : to;
+	import std.uuid : randomUUID;
+
+	enum cut = "dbe1a8b4-f5de-4c24-ad08-78364db5cf3b";
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	fixture.configureInitialSubmission(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = &app.tasks[fixture.tid];
+	owner.workspace = "local";
+	owner.description = "Owner description";
+	owner.taskType = "owner-task-type";
+	owner.agentName = "owner-agent";
+	owner.worktreeTid = owner.tid;
+	app.agentsByName[owner.agentName] = app.agentsByName["claude"];
+	app.config.sandbox = SandboxConfig(
+		isolate_filesystem: SetInfo!bool(false),
+		isolate_processes: SetInfo!bool(false),
+		isolate_environment: SetInfo!bool(false),
+	);
+	app.config.sandbox.env["HOME"] = root;
+	app.config.agents[owner.agentName] = app.config.agents["claude"];
+	app.config.agents[owner.agentName].sandbox.env["CLAUDE_CONFIG_DIR"] = root;
+	owner.overrides.effort = "high";
+	app.persistence.setOverrides(owner.tid, toJson(owner.overrides));
+	auto access = app.resolveTaskHistory(owner.tid).requireAccess();
+	owner.history.reset(watermarkFromPath(access.path));
+	app.historyPipeline.ensureHistoryLoaded(owner.tid);
+	auto view = app.resourceTasks[owner.tid][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	assert(app.tasks[view].worktreeTid == 0);
+
+	// A later UPDATE must not be needed to make the new row usable.
+	app.persistence.db.db.exec("CREATE TEMP TRIGGER require_pre_undo_fork_overrides BEFORE INSERT ON tasks "
+		~ "WHEN NEW.parent_tid = " ~ to!string(view) ~ " AND NEW.relation_type = 'fork' "
+		~ "AND NEW.overrides IS NOT (SELECT overrides FROM tasks WHERE tid = " ~ to!string(owner.tid) ~ ") "
+		~ "BEGIN SELECT RAISE(ABORT, 'pre-undo fork inserted without owner overrides'); END;");
+
+	int child;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		taskCreationRefusal: (const TaskData*) => cast(string) null,
+		getTask: &app.lookupTask,
+		putTask: (int tid, TaskData task) {
+			child = tid;
+			app.tasks[tid] = move(task);
+		},
+		makeProcessQueueSF: &app.makeProcessQueueSF,
+		persistence: () => &app.persistence,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		nativeSessionState: (int) => NativeSessionState.dead,
+		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
+		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
+
+		admitTaskAction: &app.admitTaskAction,
+		prepareHistoryForkDestination: (int tid, const ref HistoryAccess access, const ref HistoryOperationLaunchContext captured) {
+			assert(tid == owner.tid);
+			return app.prepareHistoryForkDestination(tid, access, captured);
+		},
+		broadcastTaskCreated: (TaskCreatedMessage) {},
+		broadcastTaskUpdate: (int) {},
+		broadcastFocusHint: (int, int) {},
+	));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: view, anchor: cut));
+
+	assert(child != 0, toJson(fixture.socket.sent));
+	auto fork = &app.tasks[child];
+	assert(fork.parentTid == view && fork.relationType == "fork");
+	assert(fork.workspace == owner.workspace && fork.projectPath == owner.projectPath);
+	assert(fork.description == owner.description && fork.taskType == owner.taskType);
+	assert(fork.agentName == owner.agentName && fork.worktreeTid == owner.worktreeTid);
+	assert(toJson(fork.overrides) == toJson(owner.overrides));
+	foreach (row; app.persistence.loadTasks())
+		if (row.tid == child)
+		{
+			assert(row.parentTid == view && row.relationType == "fork");
+			assert(row.workspace == owner.workspace && row.projectPath == owner.projectPath);
+			assert(row.description == owner.description && row.taskType == owner.taskType);
+			assert(row.agentName == owner.agentName && row.worktreeTid == owner.worktreeTid);
+			assert(row.overrides == toJson(owner.overrides));
+			return;
+		}
+	assert(false, "Expected a persisted fork");
+}
+
+@("An already-open Claude pre-undo view reflects a same-length edit in its physical prefix")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.string : replace;
+	import std.uuid : randomUUID;
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	enum cut = "dbe1a8b4-f5de-4c24-ad08-78364db5cf3b";
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto access = app.resolveTaskHistory(owner).requireAccess();
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	auto view = app.resourceTasks[owner][TaskResource(TaskResourceKind.claude_pre_undo, cut)];
+	app.historyPipeline.ensureHistoryLoaded(view);
+	bool contains(int tid, string text)
+	{
+		foreach (ref event; app.tasks[tid].history)
+			if ((cast(string) event.toGC()).canFind(text))
+				return true;
+		return false;
+	}
+	assert(contains(view, "first"));
+	auto changed = capture.replace(`"text":"first"`, `"text":"FRESH"`);
+	assert(changed != capture && changed.length == capture.length);
+	app.clientHub.subscribe(fixture.socket, view);
+	assert(app.clientHub.hasSubscribers(view));
+	auto first = fixture.socket.sent.length;
+	write(access.path, changed);
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	app.emitTaskReload(owner, TaskReloadReason.edit);
+	assert(!app.clientHub.hasSubscribers(view));
+	assert(fixture.socket.sent[first .. $].canFind!((frame) {
+		auto notice = jsonParse!TestPublicationProbe(frame);
+		return notice.type == "task_reload" && jsonParse!TaskReloadMessage(frame).tid == view;
+	}));
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	assert(contains(owner, "FRESH"), "Owner control must see the edit");
+	app.historyPipeline.ensureHistoryLoaded(view);
+	assert(contains(view, "FRESH"), "Pre-undo view replay stayed stale after a same-length owner edit");
+
+	write(access.path, capture);
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	app.historyPipeline.ensureHistoryLoaded(view);
+	assert(!contains(view, "FRESH"), "A direct owner reset must also invalidate the view replay");
+
+	first = fixture.socket.sent.length;
+	app.emitTaskReload(owner, TaskReloadReason.undo, "u2");
+	TaskReloadMessage[int] reloads;
+	foreach (frame; fixture.socket.sent[first .. $])
+		if (jsonParse!TestPublicationProbe(frame).type == "task_reload")
+		{
+			auto reload = jsonParse!TaskReloadMessage(frame);
+			reloads[reload.tid] = reload;
+		}
+	assert(reloads[owner].reason == TaskReloadReason.undo && reloads[owner].undo_anchor == "u2");
+	assert(reloads[view].reason == TaskReloadReason.history_lineage && reloads[view].undo_anchor is null);
+}
+
+
 @("Stopped task type writes preserve the entry point and carry compatible overrides")
 unittest
 {
@@ -30166,6 +30657,71 @@ unittest
 		permissions.backend.failPendingPermissionPromptOnExit(task.tid);
 		drainNextTicks();
 	}
+}
+
+@("unmapped Claude history admission uses its configured workspace and profile")
+unittest
+{
+	import cydo.domain.tasks.history_operations : HistoryOperation;
+	import cydo.workflow.history.operations : allowsOperation;
+
+	auto scratch = TestDir("unmapped-history-admission");
+	auto fixture = rewindCaptureFixture(scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	auto runner = app.taskSessionRunner;
+	runner.sessions_.remove(tid);
+	app.config.workspaces = [WorkspaceConfig("local", scratch.path)];
+	app.config.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = scratch.path;
+	app.config.sandbox = SandboxConfig(
+		isolate_filesystem: SetInfo!bool(false),
+		isolate_processes: SetInfo!bool(false),
+		isolate_environment: SetInfo!bool(false));
+	app.config.sandbox.env["HOME"] = scratch.path;
+	auto access = app.resolveTaskHistory(tid).requireAccess();
+	assert(access.profile.root == scratch.path);
+	auto cap = app.currentTaskCapabilities(*task);
+	assert(cap.fork && cap.undo);
+
+	int child;
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: &app.lookupTask,
+		admitTaskAction: &app.admitTaskAction,
+		putTask: (int id, TaskData data) { child = id; app.tasks[id] = move(data); },
+		persistence: () => &app.persistence,
+		nativeSessionState: (int) => NativeSessionState.dead,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
+		prepareHistoryForkDestination: &app.prepareHistoryForkDestination,
+		makeProcessQueueSF: &app.makeProcessQueueSF,
+		broadcastTaskCreated: (TaskCreatedMessage) {},
+		broadcastTaskUpdate: (int) {},
+		broadcastFocusHint: (int, int) {},
+	));
+	string anchor;
+	auto operations = selectHistoryOperations(AgentDriver.claude, NativeSessionState.dead, 0);
+	foreach (ref entry; app.historyPipeline.readHistorySnapshot(tid, access).boundaries)
+		if (allowsOperation(entry.boundary, entry.opensConversation, operations, HistoryOperation.fork))
+			anchor = entry.boundary.anchor;
+	assert(anchor.length > 0);
+	auto workspaces = app.config.workspaces;
+	app.config.workspaces = [];
+	cap = app.currentTaskCapabilities(*task);
+	assert(!cap.fork && !cap.undo);
+	foreach (command; ["fork_task", "undo_task"])
+	{
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: command, tid: tid,
+			anchor: anchor, dry_run: command == "undo_task")));
+		auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+		auto prefix = command == "fork_task" ? "Fork failed: " : "Undo failed: ";
+		assert(error.message == prefix ~ "Configured native history workspace was deleted or is unknown: local");
+	}
+	assert(child == 0);
+	app.config.workspaces = workspaces;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "fork_task", tid: tid, anchor: anchor)));
+	assert(child != 0 && app.tasks[child].parentTid == tid, toJson(fixture.socket.sent));
 }
 
 @("task admission: projection, gate and handler inputs agree for every action")

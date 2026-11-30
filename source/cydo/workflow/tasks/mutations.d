@@ -33,7 +33,7 @@ import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, ErrorMessage,
 	TaskEnvelope, parseTaskEnvelope, ProcessState, TaskCreatedMessage, TaskData, TaskProcessQueue,
 	TaskStatus, TaskWakeWrite, UndoPreviewMessage,
-	UndoResultMessage, Watermark, WsMessage, watermarkFromPath;
+	UndoResultMessage, Watermark, WsMessage, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : TaskReloadReason;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
@@ -343,7 +343,7 @@ public:
 			result = forkTask(*host_.persistence(), tid, source, snapshot.content, entry.lastLine,
 				launchTask.projectPath, launchTask.workspace, td.title, destination,
 				&ta.rewriteSessionId, &ta.historyLinesDependentOn, launchTask.description, launchTask.taskType,
-				sourceAgentName);
+				sourceAgentName, launchTid);
 		}
 		catch (TaskAgentUnavailable error)
 		{
@@ -723,7 +723,8 @@ public:
 		string[] compactLines;
 		try
 		{
-			compactLines = compactRawEventObjectSequence(newContent);
+			compactLines = compactEditableRawEvent(newContent,
+				ta.driver == AgentDriver.claude ? td.history.rawAt(seq) : null);
 		}
 		catch (Exception e)
 		{
@@ -1572,6 +1573,56 @@ private:
 		}).except((Exception error) {
 			onNextTick(socketManager, { throw error; });
 		}).ignoreResult();
+	}
+
+	static string[] compactEditableRawEvent(string proposed, string original)
+	{
+		import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+		import cydo.domain.tasks.model : RawHistorySource;
+
+		auto rows = compactRawEventObjectSequence(proposed);
+		if (!original.length)
+			return rows;
+		auto source = jsonParse!RawHistorySource(original);
+		enforce(!claudeRewindMarkers(original).length
+			&& (!source.cydo_attached.length || source.cydo_primary.json.length),
+			"Claude rewind markers are read-only");
+		if (source.cydo_attached.length)
+			foreach (row; rows)
+			{
+				auto proposedSource = jsonParse!RawHistorySource(row);
+				enforce(!proposedSource.cydo_primary.json.length && !proposedSource.cydo_attached.length
+					&& !claudeRewindMarkers(row).length, "Attached rewind markers are read-only");
+			}
+		return rows;
+	}
+
+	unittest
+	{
+		import std.exception : assertThrown;
+		import std.file : remove, tempDir, write;
+		import std.json : parseJSON;
+		import std.path : buildPath;
+		import std.uuid : randomUUID;
+
+		enum primary = `{"type":"user","message":{"content":"old"}}`;
+		enum marker = `{"type":"last-prompt","leafUuid":null,"rewound":true,"cutUuid":"cut"}`;
+		enum source = `{"cydo_primary":` ~ primary ~ `,"cydo_attached":[` ~ marker ~ `]}`;
+		enum edited = `{"type":"user","message":{"content":"new"}}`;
+		auto rows = compactEditableRawEvent(edited, source);
+		assert(rows.length == 1 && parseJSON(rows[0]) == parseJSON(edited));
+		assertThrown(compactEditableRawEvent(edited ~ "\n" ~ marker, source));
+		assertThrown(compactEditableRawEvent(source, source));
+		assertThrown(compactEditableRawEvent(edited, marker));
+		enum standalone = `{"cydo_attached":[` ~ marker ~ `]}`;
+		assertThrown(compactEditableRawEvent(edited, standalone));
+
+		auto scratch = TestDir("a");
+		auto path = buildPath(scratch.path, "cydo-edit-marker-source.jsonl");
+		write(path, primary ~ "\n" ~ marker ~ "\n");
+		scope (exit) remove(path);
+		assert(spliceJsonlByLine(path, 1, rows));
+		assert(readText(path) == rows[0] ~ "\n" ~ marker ~ "\n");
 	}
 
 	static string[] compactRawEventObjectSequence(string input)

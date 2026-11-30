@@ -144,13 +144,15 @@ struct TaskHistoryResolution
 	import cydo.agent.session : AgentSession;
 	AgentSession resourceOwnerSession;
 	Agent resourceOwnerAgent;
+	ulong resourceOwnerHistoryGeneration;
 	NativeHistoryProfile missingResourceProfile;
 	string missingResourceSessionId;
 
 	bool matchesResourceHistory(const ref TaskHistoryResolution other) const
 	{
 		if (kind_ != other.kind_ || resourceOwnerSession !is other.resourceOwnerSession
-			|| resourceOwnerAgent !is other.resourceOwnerAgent)
+			|| resourceOwnerAgent !is other.resourceOwnerAgent
+			|| resourceOwnerHistoryGeneration != other.resourceOwnerHistoryGeneration)
 			return false;
 		final switch (kind_)
 		{

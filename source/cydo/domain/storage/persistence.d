@@ -875,16 +875,18 @@ struct LoadedHistory
 	int[] sourceLine;
 }
 
+/// A virtual parent uses its owner as the source of inherited overrides.
 int createForkTask(ref Persistence persistence, int sourceTid, string agentSessionId,
 	string projectPath, string workspace, string title,
-	string description = "", string taskType = "", string agentName = "claude")
+	string description = "", string taskType = "", string agentName = "claude",
+	int settingsTid = -1)
 {
 	import std.datetime : Clock;
 	auto forkTitle = title.length > 0 ? title ~ " (fork)" : "(fork)";
 	persistence.db.stmt!"INSERT INTO tasks (agent_session_id, title, workspace, project_path, parent_tid, relation_type, status, description, task_type, agent_type, created_at, last_active, overrides, first_submission_accepted) VALUES (?, ?, COALESCE(?, ''), COALESCE(?, ''), ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, (SELECT overrides FROM tasks WHERE tid = ?), 1)"
 		.exec(agentSessionId, forkTitle, workspace, projectPath, sourceTid, "fork", "completed",
 			description, taskType.length > 0 ? taskType : "blank", agentName,
-			Clock.currStdTime, Clock.currStdTime, sourceTid);
+			Clock.currStdTime, Clock.currStdTime, settingsTid == -1 ? sourceTid : settingsTid);
 	return cast(int) persistence.db.db.lastInsertRowID;
 }
 

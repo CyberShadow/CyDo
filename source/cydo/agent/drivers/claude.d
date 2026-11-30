@@ -22,6 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
+import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
@@ -418,7 +419,7 @@ class ClaudeCodeAgent : Agent
 			auto ownerPath = historyPath(sessionId, profile);
 			return ownerPath.length ? buildPath(ownerPath.stripExtension, "subagents", "agent-" ~ target.id ~ ".jsonl") : null;
 		}
-		assert(target.isSession, "Driver supports only whole-session history");
+		assert(target.isSession || target.kind == TaskResourceKind.claude_pre_undo);
 		enforce(profile.driver == driver,
 			"Claude history profile driver does not match Claude");
 		enforce(sessionId.length > 0,
@@ -1059,14 +1060,29 @@ class ClaudeCodeAgent : Agent
 
 	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
 	{
+		import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+
+		return discoverResourcesFromMarkers(owner, claudeRewindMarkers(content));
+	}
+
+	package(cydo) ResourceDiscovery[] discoverResourcesFromMarkers(const ref HistoryAccess owner,
+		const(ClaudeRewindMarker)[] markers)
+	{
 		import std.file : dirEntries, exists, readText, SpanMode;
 		import std.path : baseName, buildPath, stripExtension;
 
+		ResourceDiscovery[] discoveries;
+		foreach (marker; markers)
+			if (marker.cutUuid.length)
+				discoveries ~= ResourceDiscovery(
+					TaskResource(TaskResourceKind.claude_pre_undo, marker.cutUuid),
+					title: marker.title, runState: ResourceRunState.finished,
+					discoverySource: marker.source, historyByteLimit: Nullable!ulong(marker.offset));
+
 		auto subagents = buildPath(owner.path.stripExtension, "subagents");
 		if (!exists(subagents))
-			return null;
+			return discoveries;
 
-		ResourceDiscovery[] discoveries;
 		foreach (entry; dirEntries(subagents, "agent-*.meta.json", SpanMode.shallow))
 		{
 			auto source = readText(entry.name);
@@ -1115,10 +1131,11 @@ class ClaudeCodeAgent : Agent
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession || target.kind == TaskResourceKind.claude_subagent);
-		auto replay = new ClaudeHistoryReplay(target.kind == TaskResourceKind.claude_subagent);
+		bool subagent = target.kind == TaskResourceKind.claude_subagent;
+		assert(target.isSession || subagent || target.kind == TaskResourceKind.claude_pre_undo);
+		auto replay = new ClaudeHistoryReplay(subagent);
 		return HistoryReplay(&replay.translateHistoryLine, &replay.finishHistoryReplay,
-			target.isSession ? null : &replay.finishHistoryReplay);
+			subagent ? &replay.finishHistoryReplay : null);
 	}
 
 	package(cydo) HistoryReplay createHistoryReplay(void delegate(int, int) onMessageSpan)
@@ -1306,7 +1323,7 @@ class ClaudeCodeAgent : Agent
 	{
 		if (target.kind == TaskResourceKind.claude_subagent)
 			return null;
-		assert(target.isSession);
+		assert(target.isSession || target.kind == TaskResourceKind.claude_pre_undo);
 		import cydo.foundation.text.jsonl : jsonlRows;
 		import cydo.agent.drivers.claude_branches : claudeRewoundLines;
 		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;

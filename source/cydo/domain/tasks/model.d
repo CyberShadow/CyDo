@@ -2048,6 +2048,25 @@ enum ResourceRunState
 	missing,
 }
 
+@JSONPartial struct RawHistorySource
+{
+	@JSONOptional JSONFragment cydo_primary;
+	@JSONOptional JSONFragment[] cydo_attached;
+
+	static string primary(string raw)
+	{
+		if (!raw.length)
+			return raw;
+		try
+		{
+			auto source = jsonParse!RawHistorySource(raw);
+			return source.cydo_primary.json.length ? source.cydo_primary.json : raw;
+		}
+		catch (Exception)
+			return raw;
+	}
+}
+
 struct ResourceDiscovery
 {
 	TaskResource resource;
@@ -2058,6 +2077,7 @@ struct ResourceDiscovery
 	string toolUseId;
 	string runId;
 	string discoverySource;
+	Nullable!ulong historyByteLimit;
 }
 
 int ownerTid(scope const ref TaskData task, scope TaskData* delegate(int) lookup)
@@ -2109,6 +2129,14 @@ struct TaskData
 	@property ResourceRunState resourceRunState() const pure { return history.resourceRunState; }
 	Nullable!bool resourceDirectInput;
 	bool resourceMissing;
+	Nullable!ulong resourceHistoryByteLimit;
+	bool resourceMarkerAbsent;
+
+	bool needsRewindDiscovery() const
+	{
+		return resource.kind == TaskResourceKind.claude_pre_undo
+			&& resourceHistoryByteLimit.isNull && !resourceMarkerAbsent;
+	}
 	string relationType;
 	int creatorTid;
 	string workspace;

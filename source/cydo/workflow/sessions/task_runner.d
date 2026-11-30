@@ -1552,13 +1552,19 @@ class TaskSessionRunner
 		TaskHistoryResolution resolution;
 		try
 			resolution = td.resourceRunState == ResourceRunState.missing
-			|| ownerAgent is null || ownerAgent.driver != resourceDriver(target.kind)
+			|| td.resourceMarkerAbsent
+			|| (target.kind != TaskResourceKind.claude_pre_undo
+				&& (ownerAgent is null || ownerAgent.driver != resourceDriver(target.kind)))
 			? TaskHistoryResolution.missingResource(sessionId: nativeSessionIdForOwnership(*host_.getTask(owner)))
-			: resolveHistoryTarget(owner, target);
+			: td.needsRewindDiscovery() || ownerAgent is null || ownerAgent.driver != resourceDriver(target.kind)
+				? TaskHistoryResolution.unavailableResourceLookup("Claude rewind history is unavailable")
+				: resolveHistoryTarget(owner, target, td.resourceHistoryByteLimit);
 		catch (Exception error)
 			resolution = TaskHistoryResolution.unavailableResourceLookup(error.msg);
 		resolution.resourceOwnerAgent = ownerAgent;
 		resolution.resourceOwnerSession = sessionForTask(owner);
+		if (target.kind == TaskResourceKind.claude_pre_undo)
+			resolution.resourceOwnerHistoryGeneration = host_.getTask(owner).history.generation;
 		return resolution;
 	}
 
@@ -1659,7 +1665,7 @@ class TaskSessionRunner
 			: Nullable!OwnedNativeSession(location.get.ownership);
 	}
 
-	private TaskHistoryResolution resolveHistoryTarget(int tid, HistoryTarget target)
+	private TaskHistoryResolution resolveHistoryTarget(int tid, HistoryTarget target, Nullable!ulong byteLimit = Nullable!ulong.init)
 	{
 		TaskHistoryResolution unresolved;
 		auto location = locateNativeSession(tid, unresolved, target.isSession ? null
@@ -1669,7 +1675,7 @@ class TaskSessionRunner
 				? TaskHistoryResolution.missingResource() : unresolved;
 		auto found = location.get;
 		return resolveHistoryAccess(found.agent, found.ownership.profile,
-			found.ownership.sessionId, found.agentName, found.rule, target);
+			found.ownership.sessionId, found.agentName, found.rule, target, byteLimit);
 	}
 
 	LiveHistoryWatchResolution resolveLiveHistoryWatch(int tid)
@@ -1712,13 +1718,14 @@ class TaskSessionRunner
 private:
 	TaskHistoryResolution resolveHistoryAccess(Agent agent,
 		const ref NativeHistoryProfile profile, string sessionId,
-		string agentName, NativeHistoryRule rule, HistoryTarget target = HistoryTarget.init)
+		string agentName, NativeHistoryRule rule, HistoryTarget target = HistoryTarget.init,
+		Nullable!ulong byteLimit = Nullable!ulong.init)
 	{
 		if (auto driver = HistoryAccess.driverServingHistory(agent))
 			return TaskHistoryResolution.access(HistoryAccess.driverServed(driver,
 				profile, sessionId, target));
 		import core.stdc.errno : ENOENT, ENOTDIR;
-		import std.file : FileException, attrIsFile, getAttributes;
+		import std.file : FileException, attrIsFile, getAttributes, getSize;
 		import std.stdio : StdioException;
 
 		TaskHistoryResolution unavailablePath(string detail)
@@ -1736,13 +1743,15 @@ private:
 		}
 
 		auto path = agent.historyPath(sessionId, profile, target);
-		if (!target.isSession && path.length == 0)
+		if (!target.isSession && target.kind != TaskResourceKind.claude_pre_undo && path.length == 0)
 			return TaskHistoryResolution.missingResource(profile, sessionId);
 		if (!isAbsolute(path))
 			return unavailablePath("The derived history path is unavailable");
 		try
 		{
-			if (!attrIsFile(getAttributes(path)))
+			if (!byteLimit.isNull && getSize(path) <= byteLimit.get)
+				return unavailablePath("The transcript no longer reaches the discovered rewind marker");
+			if (byteLimit.isNull && !attrIsFile(getAttributes(path)))
 				return unavailablePath("The derived history path is not a regular file");
 			if (target.isSession)
 				auto file = File(path, "r");
@@ -1751,8 +1760,9 @@ private:
 			return probeFailure(error.errno, error.msg);
 		catch (StdioException error)
 			return probeFailure(error.errno, error.msg);
-		return TaskHistoryResolution.access(HistoryAccess(agent, profile, sessionId,
-			path, target));
+		auto access = HistoryAccess(agent, profile, sessionId, path, target);
+		access.byteLimit = byteLimit;
+		return TaskHistoryResolution.access(access);
 	}
 
 public:
