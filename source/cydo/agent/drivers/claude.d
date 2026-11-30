@@ -3198,7 +3198,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private void normalizeUserLive(string rawLine)
 	{
-		import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent;
+		import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent,
+			TaskDiagnosticEvent, TaskDiagnosticSeverity, TurnRetractedEvent;
 
 		@JSONPartial static struct ClaudeUserMsg { JSONFragment content; }
 		@JSONPartial static struct ClaudeUser
@@ -3208,6 +3209,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			@JSONOptional bool isSynthetic;
 			@JSONOptional bool isMeta;
 			@JSONOptional bool is_meta;
+			@JSONOptional string[] retracted_message_uuids;
 			@JSONOptional bool isSteering;
 			@JSONOptional bool pending;
 			@JSONOptional JSONFragment uuid;
@@ -3222,6 +3224,15 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			raw = jsonParse!ClaudeUser(rawLine);
 		catch (Exception e)
 		{ tracef("normalizeUserLive: parse error: %s", e.msg); return; }
+
+		if (raw.retracted_message_uuids.length)
+		{
+			auto notice = TaskDiagnosticEvent("cydo/task_diagnostic",
+				TaskDiagnosticSeverity.warning, "Response withdrawn",
+				"Claude retried after it could not parse a tool call.");
+			emitEvent(TranslatedEvent(toJson(TurnRetractedEvent(
+				"turn/retracted", raw.retracted_message_uuids, notice)), rawLine));
+		}
 
 		auto isMeta = raw.isMeta || raw.is_meta;
 		auto uuid = ClaudeCodeAgent.transcriptUuid(raw.uuid);
@@ -9370,4 +9381,45 @@ unittest
 		auto continuation = test.expect("item/started", "item/completed", "turn/delta");
 		test.expectText(continuation, "cc-block-1", "text", "next block");
 	}
+}
+
+@("Claude live malformed tool retry retracts every withdrawn message before rendering")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	@JSONPartial static struct Retraction
+	{
+		string type;
+		string[] uuids;
+		Notice notice;
+		static struct Notice { string type, severity, subject, body; }
+	}
+
+	enum line = `{"type":"user","parent_tool_use_id":null,"session_id":"fixture",`
+		~ `"uuid":"00000000-0000-4000-8000-000000000001","timestamp":"2026-11-30T00:00:00.000Z","isSynthetic":true,`
+		~ `"retracted_message_uuids":["00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003"],`
+		~ `"message":{"role":"user","content":"The previous response failed to produce a valid tool call. Please retry the tool call now."}}`;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) stopAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+	session.translateLiveLine(line);
+
+	assert(events.length == 2);
+	auto retraction = jsonParse!Retraction(events[0].translated);
+	assert(retraction.type == "turn/retracted");
+	assert(retraction.uuids == ["00000000-0000-4000-8000-000000000002",
+		"00000000-0000-4000-8000-000000000003"]);
+	assert(retraction.notice.type == "cydo/task_diagnostic");
+	assert(retraction.notice.severity == "warning");
+	assert(retraction.notice.subject == "Response withdrawn");
+	assert(retraction.notice.body == "Claude retried after it could not parse a tool call.");
+	assert(events[0].raw == line);
+
+	auto retry = jsonParse!ItemStartedEvent(events[1].translated);
+	assert(retry.item_type == "user_message" && retry.is_synthetic);
+	assert(retry.content.length == 1 && retry.content[0].text
+		== "The previous response failed to produce a valid tool call. Please retry the tool call now.");
 }

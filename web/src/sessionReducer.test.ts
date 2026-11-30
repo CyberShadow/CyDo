@@ -2583,6 +2583,10 @@ describe("turn retraction reducer", () => {
       type: "diagnostic",
       diagnostic: { severity: "warning", subject: "Model refused; switched" },
     });
+    const owners = s.messages.filter(({ seq }) =>
+      Array.isArray(seq) ? seq.includes(4) : seq === 4,
+    );
+    expect(owners).toEqual([s.messages[1]]);
   });
 
   it("leaves responses it does not name alone", () => {
