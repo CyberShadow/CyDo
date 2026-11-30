@@ -4,6 +4,7 @@ import {
   type BundledLanguage,
 } from "shiki";
 import type { Highlighter } from "shiki";
+import { getTokenStyleObject } from "@shikijs/core";
 import { h, Fragment } from "preact";
 import { useState, useEffect } from "preact/hooks";
 import { langFromPath } from "./highlightLanguages.mjs";
@@ -91,12 +92,19 @@ export function useHighlight(
     : null;
 }
 
+export function tokenStyle({
+  color,
+  fontStyle,
+}: Pick<ThemedToken, "color" | "fontStyle">) {
+  return getTokenStyleObject({ color, fontStyle });
+}
+
 export function renderTokens(tokens: ThemedToken[]): h.JSX.Element {
   return h(
     Fragment,
     null,
     tokens.map((t, i) =>
-      h("span", { key: i, style: { color: t.color } }, t.content),
+      h("span", { key: i, style: tokenStyle(t) }, t.content),
     ),
   );
 }

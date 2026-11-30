@@ -10,6 +10,7 @@ import {
   tokenize,
   useHighlight,
   renderHighlightedSource,
+  tokenStyle,
   type ThemedToken,
 } from "../highlight";
 import { useCurrentTheme } from "../useTheme";
@@ -98,10 +99,7 @@ function renderInlineTokens(piece: InlinePiece, tokens: ThemedToken[]) {
     if (raw.start > cursor) parts.push(piece.text.slice(cursor, raw.start));
     if (raw.end > raw.start) {
       parts.push(
-        <span
-          key={index}
-          style={token.color ? { color: token.color } : undefined}
-        >
+        <span key={index} style={tokenStyle(token)}>
           {piece.text.slice(raw.start, raw.end)}
         </span>,
       );

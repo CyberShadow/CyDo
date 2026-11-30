@@ -6,13 +6,13 @@ import {
   langFromPath,
   renderHighlightedRow,
   highlightRowAt,
+  tokenStyle,
 } from "../../highlight";
 import { splitOutputRows } from "../../lib/outputPlan";
 import type { PatchHunk } from "../../lib/patches";
 
-interface AnnotatedSpan {
+interface AnnotatedSpan extends Pick<ThemedToken, "color" | "fontStyle"> {
   content: string;
-  color?: string;
   emphasized: boolean;
 }
 
@@ -58,6 +58,7 @@ function overlayDiff(
       result.push({
         content: token.content.slice(tokenOffset, tokenOffset + take),
         color: token.color,
+        fontStyle: token.fontStyle,
         emphasized,
       });
 
@@ -89,7 +90,7 @@ function renderAnnotatedSpans(
                 : "diff-word-added"
               : undefined
           }
-          style={span.color ? { color: span.color } : undefined}
+          style={tokenStyle(span)}
         >
           {span.content}
         </span>

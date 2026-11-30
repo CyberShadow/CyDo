@@ -1,7 +1,7 @@
 import { shikiLanguages, shikiRoots } from "virtual:cydo-export-cdn";
 import { importModuleWithFallback } from "./cdnLoader";
 
-export type ThemedToken = { content: string; color?: string };
+export type { ThemedToken } from "shiki";
 export type BundledLanguage = string;
 export type Highlighter = never;
 
