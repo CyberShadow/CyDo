@@ -65,6 +65,65 @@ afterEach(() => {
   sockets.length = 0;
 });
 
+it("sends undo requests with the browser's protocol fields", () => {
+  const client = new HarnessClient();
+  completeHandshake(sockets[0]!);
+
+  client.undoTask(7, "line:4", true, true, false, undefined, "preview");
+  client.undoTask(7, "line:4", false);
+  client.undoTask(7, "line:4", false, true, false);
+  client.undoTask(7, "line:4", false, true, true);
+  client.undoTask(7, "line:4", false, false, true, 3);
+
+  expect(client.sentFrames).toEqual(sockets[0]!.sentFrames());
+
+  expect(sockets[0]!.sentFrames()).toEqual([
+    {
+      type: "undo_task",
+      tid: 7,
+      anchor: "line:4",
+      dry_run: true,
+      correlation_id: "preview",
+      revert_conversation: true,
+      revert_files: false,
+    },
+    {
+      type: "undo_task",
+      tid: 7,
+      anchor: "line:4",
+      dry_run: false,
+      revert_conversation: true,
+      revert_files: true,
+    },
+    {
+      type: "undo_task",
+      tid: 7,
+      anchor: "line:4",
+      dry_run: false,
+      revert_conversation: true,
+      revert_files: false,
+    },
+    {
+      type: "undo_task",
+      tid: 7,
+      anchor: "line:4",
+      dry_run: false,
+      revert_conversation: true,
+      revert_files: true,
+    },
+    {
+      type: "undo_task",
+      tid: 7,
+      anchor: "line:4",
+      dry_run: false,
+      revert_conversation: false,
+      revert_files: true,
+      expected_num_turns: 3,
+    },
+  ]);
+  client.close();
+});
+
 it("waits for a complete task list on the new socket", async () => {
   const client = new HarnessClient();
   const oldSocket = completeHandshake(sockets[0]!);

@@ -37,6 +37,8 @@ export class HarnessClient {
   }
   private readonly received: ReceivedFrame[] = [];
   readonly frames: readonly ReceivedFrame[] = this.received;
+  private readonly sent: Readonly<Record<string, unknown>>[] = [];
+  readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
   private readonly createdTasks = new Map<string, number>();
   private failure?: Error;
@@ -216,7 +218,9 @@ export class HarnessClient {
   private send(frame: Record<string, unknown>) {
     if (!this.socket || !this.connected)
       throw new Error("WebSocket handshake is incomplete");
-    this.socket.send(JSON.stringify(frame));
+    const wire = JSON.stringify(frame);
+    this.socket.send(wire);
+    this.sent.push(JSON.parse(wire) as Readonly<Record<string, unknown>>);
   }
 
   async waitForTaskList() {
@@ -283,6 +287,27 @@ export class HarnessClient {
 
   resumeTask(tid: number) {
     this.send({ type: "resume", tid });
+  }
+
+  undoTask(
+    tid: number,
+    anchor: string,
+    dryRun: boolean,
+    revertConversation = true,
+    revertFiles = true,
+    expectedNumTurns?: number,
+    correlationId?: string,
+  ) {
+    this.send({
+      type: "undo_task",
+      tid,
+      anchor,
+      dry_run: dryRun,
+      correlation_id: correlationId,
+      revert_conversation: revertConversation,
+      revert_files: revertFiles,
+      expected_num_turns: expectedNumTurns,
+    });
   }
 
   childTids(parentTid: number, relationType: string) {
