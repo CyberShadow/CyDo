@@ -2002,6 +2002,22 @@ describe("ToolCall semantic shell output", () => {
     ).toBe("int value;\n");
   });
 
+  it("renders a literal banner before Markdown file rows", async () => {
+    const root = await mountResult(
+      'echo "--- a.md ---" && cat a.md',
+      makeResult({ toolResult: { stdout: "--- a.md ---\n# T\n" } }),
+    );
+
+    const banner = root.querySelector(
+      '[data-testid="semantic-shell-block-0"] pre',
+    );
+    const heading = root.querySelector(
+      '[data-testid="semantic-shell-block-1"] h1',
+    );
+    expect(banner?.textContent).toBe("--- a.md ---\n");
+    expect(heading?.textContent).toBe("T");
+  });
+
   it("highlights concatenated D files in one shell output block", async () => {
     const stdout = "module a;\nvoid f() {}\nmodule b;\n";
     const root = await mountResult(

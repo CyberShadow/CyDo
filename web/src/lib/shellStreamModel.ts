@@ -1,9 +1,19 @@
 import type { OutputSegment, ReadRange, RowsSegment } from "./shellOutput";
-import type { ParsedShellCommand, ParsedShellRedirect } from "./shellParser";
+import type {
+  ParsedShellCommand,
+  ParsedShellCommandId,
+  ParsedShellDocument,
+  ParsedShellRedirect,
+} from "./shellParser";
+import {
+  createProjectionAccumulator,
+  prepareEmbedProjection,
+  simplifyProjectionPoints,
+} from "./sourceTree";
 import {
   redirectEffect,
   resolveOutputPath,
-  type shellArgumentWords,
+  shellArgumentWords,
 } from "./shellFdTable";
 
 export type RejectCode =
@@ -20,6 +30,7 @@ export type RejectCode =
   | "invalid_heredoc";
 
 export type SimpleCommand = {
+  commandId: ParsedShellCommandId;
   name: string | null;
   literalName: string;
   args: CommandArg[];
@@ -751,34 +762,145 @@ export function parseStage(
       );
 }
 
-function decodePrintfEscapes(raw: string): string | null {
-  if (raw.includes("%")) return null;
-  let decoded = "";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (ch !== "\\") {
-      decoded += ch;
-      continue;
+type LiteralWord = Extract<ParsedShellCommand["name"], { kind: "literal" }>;
+
+export type LiteralOutputPart =
+  | {
+      kind: "authored";
+      text: string;
+      construct: "echo-arguments" | "printf-format" | "printf-argument";
+      /** Null when the text cannot be projected onto contiguous raw source for flow. */
+      projection: LiteralWord["projection"] | null;
     }
-    const next = raw[i + 1];
-    if (!next) return null;
-    if (next === "n") decoded += "\n";
-    else if (next === "t") decoded += "\t";
-    else if (next === "r") decoded += "\r";
-    else if (next === "\\") decoded += "\\";
-    else return null;
-    i++;
+  | { kind: "generated"; text: string };
+
+const newline: LiteralOutputPart = { kind: "generated", text: "\n" };
+
+function echoProjection(
+  words: readonly LiteralWord[],
+  source: string,
+): LiteralWord["projection"] | null {
+  const first = words[0]!;
+  const last = words.at(-1)!;
+  const span = {
+    start: first.projection.span.start,
+    end: last.projection.span.end,
+  };
+  const points = [{ child: 0, parent: 0 }];
+  let offset = 0;
+  for (const [index, word] of words.entries()) {
+    const previous = words[index - 1];
+    const wordStart = word.projection.span.start;
+    if (previous !== undefined) {
+      if (
+        !/^[ \t]+$/.test(source.slice(previous.rawSpan.end, word.rawSpan.start))
+      )
+        return null;
+      // The separator owns the raw interval between word projections,
+      // including any closing or opening quotes at their boundaries.
+      points.push({ child: ++offset, parent: wordStart - span.start });
+    }
+    for (const point of word.projection.points.slice(1)) {
+      points.push({
+        child: offset + point.child,
+        parent: wordStart - span.start + point.parent,
+      });
+    }
+    offset += word.value.length;
   }
-  return decoded;
+  return { span, points: [...simplifyProjectionPoints(points)] };
 }
 
-function classifyPrintfListMember(cmd: SimpleCommand): OutputSegment[] | null {
-  const valueArgs = cmd.args.filter((a) => a.kind === "value");
-  if (valueArgs.length !== 1) return null;
-  const raw = valueArgs[0]!.text;
-  const decoded = decodePrintfEscapes(raw);
-  if (decoded === null) return null;
-  return [{ kind: "literal", text: decoded }];
+const printfEscapes = new Map([
+  ["n", "\n"],
+  ["t", "\t"],
+  ["r", "\r"],
+  ["\\", "\\"],
+]);
+
+function printfFormat(word: LiteralWord): LiteralOutputPart | null {
+  const { value, projection } = word;
+  if (value.includes("%")) return null;
+  const part = {
+    kind: "authored",
+    text: value,
+    construct: "printf-format",
+    projection,
+  } as const;
+  if (!value.includes("\\")) return part;
+
+  const { span } = projection;
+  const project = prepareEmbedProjection({
+    kind: "embed",
+    span,
+    projection,
+    content: { language: "text", text: value, segments: [] },
+  })!();
+  const decoded = createProjectionAccumulator();
+  for (let i = 0; i < value.length; ) {
+    const ch = value[i++]!;
+    const unit = ch === "\\" ? printfEscapes.get(value[i++]!) : ch;
+    if (unit === undefined) return null;
+    decoded.append(unit, project(i)! - span.start);
+  }
+  const result = decoded.finish(span.end - span.start);
+  return {
+    ...part,
+    text: result.text,
+    projection: { span, ...result.projection },
+  };
+}
+
+export function literalOutput(
+  document: ParsedShellDocument,
+  commandId: ParsedShellCommandId,
+): LiteralOutputPart[] | null {
+  const command = document.commands[commandId]!;
+  if (command.name.kind !== "literal") return null;
+  const name = command.name.value;
+  if (name !== "echo" && name !== "printf") return null;
+  const words = shellArgumentWords(
+    command.arguments,
+    command.redirectIds.map((id) => document.redirects[id]!),
+  );
+  if (
+    !words.every(
+      (word): word is LiteralWord =>
+        word.kind === "literal" && "projection" in word,
+    )
+  )
+    return null;
+
+  if (name === "echo") {
+    if (words.some((word) => word.value.includes("\\"))) return null;
+    let endOptions = 0;
+    let trailingNewline = true;
+    for (const { value } of words) {
+      if (value === "-") return null;
+      if (!/^-[neE]+$/.test(value)) break;
+      if (value.includes("e")) return null;
+      if (value.includes("n")) trailingNewline = false;
+      endOptions++;
+    }
+    const operands = words.slice(endOptions);
+    const parts: LiteralOutputPart[] = [];
+    if (operands.length > 0) {
+      parts.push({
+        kind: "authored",
+        text: operands.map((word) => word.value).join(" "),
+        construct: "echo-arguments",
+        projection: echoProjection(operands, document.source),
+      });
+    }
+    if (trailingNewline) parts.push(newline);
+    return parts;
+  }
+
+  const operands = words[0]?.value === "--" ? words.slice(1) : words;
+  const [format] = operands;
+  if (operands.length !== 1 || format!.value.startsWith("-")) return null;
+  const part = printfFormat(format!);
+  return part === null ? null : [part];
 }
 
 function classifyWcSummary(cmd: SimpleCommand): OutputSegment[] | null {
@@ -789,16 +911,8 @@ function classifyWcSummary(cmd: SimpleCommand): OutputSegment[] | null {
   return [{ kind: "summary-line" }];
 }
 
-function classifyEchoListMember(cmd: SimpleCommand): OutputSegment[] | null {
-  // Reject flags: -n (no trailing newline) and -e (interpret escapes) change output.
-  if (cmd.args.some((a) => a.kind === "flag")) return null;
-  const valueArgs = cmd.args.filter((a) => a.kind === "value");
-  // POSIX: echo joins args with single spaces and appends a newline.
-  const text = valueArgs.map((v) => v.text).join(" ") + "\n";
-  return [{ kind: "literal", text }];
-}
-
 export function classifyStepListMember(
+  document: ParsedShellDocument,
   cmd: SimpleCommand,
   cwd: string,
 ): ParseResult<OutputSegment[]> {
@@ -806,26 +920,22 @@ export function classifyStepListMember(
     const redirectRejection = rejectRedirectEffect(cmd, cwd);
     if (redirectRejection) return redirectRejection;
   }
-  const output = stepListOutput(cmd);
+  let output: OutputSegment[] | null = null;
+  if (cmd.name === "wc") {
+    output = classifyWcSummary(cmd);
+  } else {
+    const recipe = literalOutput(document, cmd.commandId);
+    if (recipe !== null)
+      output = [
+        { kind: "literal", text: recipe.map((part) => part.text).join("") },
+      ];
+  }
   return output === null
     ? reject(
         "unsupported_command",
         `unsupported command in list: ${cmd.name ?? "(unnamed)"}`,
       )
     : { ok: true, value: output };
-}
-
-function stepListOutput(cmd: SimpleCommand): OutputSegment[] | null {
-  switch (cmd.name) {
-    case "printf":
-      return classifyPrintfListMember(cmd);
-    case "wc":
-      return classifyWcSummary(cmd);
-    case "echo":
-      return classifyEchoListMember(cmd);
-    default:
-      return null;
-  }
 }
 
 type ParsedShellEnvironmentAssignment = Readonly<{

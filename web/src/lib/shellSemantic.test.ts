@@ -1714,9 +1714,27 @@ describe("echo in lists (R6: unified classifier)", () => {
     ]);
   });
 
-  it("echo -n x\\ncat file.md → reject (flag echo)", async () => {
-    const r = await parseShellSemantic("echo -n x\ncat file.md");
-    expect(r.ok).toBe(false);
+  it.each([
+    ['echo "--- a.md ---" && cat a.md', "--- a.md ---\n", "a.md"],
+    ["echo -n x && cat a.md", "x", "a.md"],
+    ["echo -n x\ncat file.md", "x", "file.md"],
+  ])("plans literal and file rows for %s", async (command, text, file) => {
+    const r = await parseShellSemantic(command);
+    assert(r.ok);
+    expect(r.value.kind).toBe("output");
+    expect(segmentsOf(r.value)).toEqual([literal(text), fileRows(file)]);
+  });
+
+  it("rejects escape-enabled echo in a list", async () => {
+    await expect(parseShellSemantic("echo -e x && cat a.md")).resolves.toEqual(
+      unsupportedScript("unsupported command in list: echo"),
+    );
+  });
+
+  it("rejects path-qualified echo in a list", async () => {
+    await expect(
+      parseShellSemantic("/bin/echo --help && cat a.md"),
+    ).resolves.toEqual(unsupportedScript("unsupported command in list: echo"));
   });
 
   it("echo $VAR\\ncat file.md → reject (dynamic value)", async () => {

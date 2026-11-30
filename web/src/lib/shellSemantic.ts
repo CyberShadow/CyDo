@@ -512,6 +512,7 @@ function isGitObjectRead(segment: OutputSegment): boolean {
 }
 
 function classifyGenericList(
+  document: ParsedShellDocument,
   ast: ShellAST,
   originalCommand: string,
 ): ShellSemanticResult {
@@ -562,7 +563,7 @@ function classifyGenericList(
 
     let memberOutput: OutputSegment[];
     if (member.length === 1 && !isStreamCommand(cmd.name)) {
-      const result = classifyStepListMember(cmd, cdPath);
+      const result = classifyStepListMember(document, cmd, cdPath);
       if (!result.ok) return result;
       memberOutput = result.value;
     } else {
@@ -746,6 +747,7 @@ function adaptCommand(
     });
   }
   return {
+    commandId,
     name: basename(command.name.value),
     literalName: command.name.value,
     args,
@@ -1229,6 +1231,7 @@ async function classifyInlineInvocation(
 }
 
 function classifyNormalizedAST(
+  document: ParsedShellDocument,
   ast: ShellAST,
   originalCommand: string,
   wrapperRejection: ReturnType<typeof rejectRedirectEffect>,
@@ -1252,7 +1255,7 @@ function classifyNormalizedAST(
   return (
     classifyLsReadbackAST(ast, originalCommand) ??
     wrapperRejection ??
-    classifyGenericList(ast, originalCommand)
+    classifyGenericList(document, ast, originalCommand)
   );
 }
 
@@ -1279,6 +1282,7 @@ async function classifyNormalizedDocument(
     return classifyInlineInvocation(document, invocation, originalCommand);
   }
   return classifyNormalizedAST(
+    document,
     adaptUnit(document, document.program),
     originalCommand,
     wrapperRejection,
