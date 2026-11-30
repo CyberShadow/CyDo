@@ -82,18 +82,36 @@ cd web && npm run fmt   # Run prettier on frontend sources
 
 ## Changelog
 
-Add one `changelog.d/YYYYMMDD-HHMM-<slug>.md` fragment in UTC for each
-user-visible change. Skip internal-only changes. Write a one-line user-facing
-summary, followed by an optional blank line and Markdown description.
-Do not hard-wrap the description: GitHub release pages render each line
-break, so write each paragraph on one line.
+Add one `changelog.d/YYYYMMDD-HHMM-<slug>.<category>.md` fragment in UTC
+for each user-visible change. Keep only valid fragments in `changelog.d/`.
+Skip internal-only changes.
+
+- `breaking` for changes that require users to adapt.
+- `highlight` for the handful of major features in a release.
+- `new` for minor features.
+- `improved` for changes to existing behavior, including non-breaking removals.
+- `fixed` for bug fixes, including security fixes.
+
+Write a one-line headline about what users notice. Use only single-backtick
+code spans as markup. Outside code spans, avoid backticks, asterisks,
+underscores, square brackets, backslashes, tildes, autolinks, raw HTML,
+character references, and leading Markdown block markers. Follow the headline
+with a blank line and a required Markdown body explaining what changed and
+how to use it. Write each paragraph on one line.
+Keep the body self-contained: close every code fence, HTML block, and comment,
+and use inline links because reference definitions apply to the whole document.
+Check the rendered preview with `node packaging/release/notes.mjs . v0.0.99999`.
 Use an optional final `Commits:` line with commit hashes or ranges to override
 the automatic link to the commit that added the fragment.
 
-Start the summary with `BREAKING:` for breaking changes and include a
-description explaining what users must do. Breaking changes include renamed
-or removed config keys or task-type fields, changed CLI commands or flags,
-persisted data or state unreadable by older or newer versions, a newly
+When changing something with an unreleased fragment, edit that fragment.
+Omit entries for bugs introduced and fixed before release. A fragment is
+released once it is in `master@{upstream}`. Check with
+`git log master@{upstream} -- changelog.d/<file>`.
+
+For `breaking` changes, explain what users must do. Breaking changes include
+renamed or removed config keys or task-type fields, changed CLI commands or
+flags, persisted data or state unreadable by older or newer versions, a newly
 required runtime tool, or a raised minimum agent CLI version.
 
 ## Commit Messages
