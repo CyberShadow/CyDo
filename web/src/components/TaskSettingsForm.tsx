@@ -21,6 +21,8 @@ interface TaskSettingsFormProps {
   createdByTid?: number;
   mode: "draft" | "existing";
   alive: boolean;
+  processing?: boolean;
+  switchPending?: boolean;
   disabledReason?: string;
   awaitingDraft?: boolean;
   prompts?: TaskPromptsMessage;
@@ -63,10 +65,38 @@ function fieldTitle(value: string, reason?: string) {
 }
 
 export function existingFieldStatus(
-  _field: keyof TaskOverrides,
-  { alive }: { alive: boolean },
+  field: keyof TaskOverrides,
+  {
+    alive,
+    processing,
+    supportsLive,
+    switchPending,
+    driverDisplayName,
+  }: {
+    alive: boolean;
+    processing: boolean;
+    supportsLive: boolean;
+    switchPending: boolean;
+    driverDisplayName: string;
+  },
 ): "enabled" | { disabled: string } {
-  return alive ? { disabled: "End the task to change settings" } : "enabled";
+  if (!alive) return "enabled";
+  if (field !== "model_class" && field !== "effort")
+    return { disabled: "End the task to change settings" };
+  if (!supportsLive)
+    return {
+      disabled: `${driverDisplayName} can't switch models in a running session. End the task to change.`,
+    };
+  if (switchPending)
+    return {
+      disabled:
+        field === "model_class"
+          ? "Switching model…"
+          : "Effort can be changed after the pending switch",
+    };
+  if (processing)
+    return { disabled: `${fieldLabels[field]} can be switched between turns` };
+  return "enabled";
 }
 
 type TextControl = HTMLInputElement | HTMLTextAreaElement;
@@ -82,10 +112,11 @@ interface SettingsTextProps extends Pick<
   list?: string;
   value: string;
   onCommit: (value: string) => void;
+  onDraftChange?: (active: boolean) => void;
 }
 
 function SettingsText({ mode, disabled, ...props }: SettingsTextProps) {
-  const { multiline, value, onCommit, ...attributes } = props;
+  const { multiline, value, onCommit, onDraftChange, ...attributes } = props;
   const Control = multiline ? "textarea" : "input";
   if (mode === "draft") {
     return (
@@ -100,7 +131,7 @@ function SettingsText({ mode, disabled, ...props }: SettingsTextProps) {
     );
   }
   if (disabled) return <Control {...attributes} value={value} disabled />;
-  return <TextEditor {...props} />;
+  return <TextEditor {...props} onDraftChange={onDraftChange} />;
 }
 
 // Enter and user blur commit the mounted editor's buffer. Escape cancels it.
@@ -110,6 +141,7 @@ function TextEditor({
   multiline,
   value,
   onCommit,
+  onDraftChange,
   ...attributes
 }: Omit<SettingsTextProps, "mode" | "disabled">) {
   const [draft, setDraft] = useState<string>();
@@ -123,9 +155,11 @@ function TextEditor({
   useLayoutEffect(() => {
     if (draft === undefined) return;
     const element = ref.current!;
+    onDraftChange?.(true);
     element.addEventListener("blur", commit);
     return () => {
       element.removeEventListener("blur", commit);
+      onDraftChange?.(false);
     };
   });
   return (
@@ -159,6 +193,8 @@ export function TaskSettingsForm({
   createdByTid,
   mode,
   alive,
+  processing = false,
+  switchPending = false,
   disabledReason,
   awaitingDraft,
   prompts,
@@ -208,6 +244,15 @@ export function TaskSettingsForm({
   }, [firstError, rejectedPrompt, blockedSendAttempt, errorSelector]);
   const gate = gateOn(defaults);
   const [choosingCustomModel, setChoosingCustomModel] = useState(false);
+  const editingCustomModel = useRef(false);
+  const modelWriteError =
+    mode === "existing"
+      ? errors.find(({ field }) => field === "model_class")
+      : undefined;
+  useLayoutEffect(() => {
+    if (modelWriteError && !editingCustomModel.current)
+      setChoosingCustomModel(false);
+  }, [modelWriteError]);
   const id = useId();
   const effortList = `${id}-efforts`;
   const fieldLock = (field: keyof TaskOverrides) => {
@@ -215,16 +260,45 @@ export function TaskSettingsForm({
       return "Overrides are locked while the draft change is pending";
     const status = existingFieldStatus(field, {
       alive: mode === "existing" && alive,
+      processing,
+      supportsLive: agent.supports_live_model_change === true,
+      switchPending,
+      driverDisplayName: agent.display_name ?? agent.driver,
     });
     return status === "enabled" ? undefined : status.disabled;
   };
   const lockedReason = fieldLock("system_prompt_template");
+  const modelLock = fieldLock("model_class");
+  const effortLock = fieldLock("effort");
+  const modelReasonId =
+    mode === "existing" && modelLock ? `${id}-model-lock` : undefined;
+  const effortReasonId =
+    mode === "existing" && effortLock ? `${id}-effort-lock` : undefined;
+  const restartLock = mode === "existing" ? lockedReason : undefined;
+  const permissionsReasonId = restartLock
+    ? `${id}-permissions-lock`
+    : undefined;
+  const isolationReasonId = restartLock ? `${id}-isolation-lock` : undefined;
+  const promptReasonId = restartLock && gate ? `${id}-prompt-lock` : undefined;
   const formDisabled = disabledReason !== undefined;
   const existingTextDisabled = mode === "existing" && formDisabled;
   const canEditTemplate = gate && !lockedReason && !formDisabled;
   const editingTemplate = canEditTemplate && templateEditSelected;
   const lockReasonId =
-    lockedReason && !disabledReason ? `${id}-settings-lock` : undefined;
+    mode === "draft" && lockedReason && !disabledReason
+      ? `${id}-settings-lock`
+      : undefined;
+  const reasonIds: Partial<Record<keyof TaskOverrides, string>> = {
+    model_class: modelReasonId,
+    effort: effortReasonId,
+    read_only: permissionsReasonId,
+    allow_native_subagents: permissionsReasonId,
+    unsandboxed_command_execution: permissionsReasonId,
+    isolate_filesystem: isolationReasonId,
+    isolate_processes: isolationReasonId,
+    isolate_environment: isolationReasonId,
+    system_prompt_template: promptReasonId,
+  };
   const fieldsetReasonId = disabledReason ? `${id}-disabled-reason` : undefined;
   const describedBy = (...ids: (string | undefined)[]) =>
     [lockReasonId ?? fieldsetReasonId, ...ids].filter(Boolean).join(" ") ||
@@ -247,9 +321,6 @@ export function TaskSettingsForm({
     : verdicts.slice(0, baselineVerdictRank + 1);
   const savedVerdict = overrides.unsandboxed_command_execution;
   const defaultVerdictText = `Default (${defaults.unsandboxed_command_execution})`;
-  const effortPlaceholder = defaults.effort
-    ? `Default: ${defaults.effort}`
-    : "Agent default";
   const blockedVerdict =
     savedVerdict != null && !allowedVerdicts.includes(savedVerdict);
   const blockedFirstTemplate =
@@ -266,8 +337,15 @@ export function TaskSettingsForm({
       : undefined;
   const models = agent.models ?? [];
   const modelClass = overrides.model_class;
-  const isCustom =
-    modelClass != null && !models.some(({ name }) => name === modelClass);
+  const selectedModel = models.find(({ name }) => name === modelClass);
+  const isCustom = modelClass != null && selectedModel === undefined;
+  const inheritedEffort =
+    modelClass == null ? defaults.effort : selectedModel?.effort;
+  const displayedEffort =
+    mode === "existing" ? inheritedEffort : defaults.effort;
+  const effortPlaceholder = displayedEffort
+    ? `Default: ${displayedEffort}`
+    : "Agent default";
   const template =
     prompt === "first" ? "prompt_template" : "system_prompt_template";
   const templateSource =
@@ -356,6 +434,7 @@ export function TaskSettingsForm({
     onReset: () => void,
     reason?: string,
     refused = false,
+    reasonId?: string,
   ) => (
     <span class="task-settings-modified">
       {refused ? "Refused" : "Modified"}
@@ -364,7 +443,9 @@ export function TaskSettingsForm({
         class="msg-action-btn"
         aria-label={`Reset ${label}`}
         title={reason ?? disabledReason ?? `Reset ${label}`}
-        aria-describedby={reason || disabledReason ? describedBy() : undefined}
+        aria-describedby={
+          reason || disabledReason ? describedBy(reasonId) : undefined
+        }
         disabled={reason !== undefined}
         onClick={onReset}
       >
@@ -385,6 +466,7 @@ export function TaskSettingsForm({
       },
       fieldLock(key),
       refused,
+      reasonIds[key],
     );
   const fieldLabel = (key: keyof TaskOverrides, refused = false) => (
     <div class="task-settings-label">
@@ -443,7 +525,9 @@ export function TaskSettingsForm({
         <>
           <input
             id={`${id}-${key}`}
-            aria-describedby={reason ? `${id}-${key}-reason` : describedBy()}
+            aria-describedby={
+              reason ? `${id}-${key}-reason` : describedBy(permissionsReasonId)
+            }
             class="checkbox"
             type="checkbox"
             checked={overrides[key] ?? defaults[key]}
@@ -502,11 +586,11 @@ export function TaskSettingsForm({
             id={`${id}-model_class`}
             title={fieldTitle(
               modelClass ?? (customModel ? "Custom" : defaultModelText),
-              lockedReason,
+              modelLock,
             )}
             class="text-input"
-            aria-describedby={describedBy()}
-            disabled={fieldLock("model_class") !== undefined}
+            aria-describedby={describedBy(modelReasonId)}
+            disabled={modelLock !== undefined}
             value={
               customModel
                 ? "custom"
@@ -534,13 +618,14 @@ export function TaskSettingsForm({
             <SettingsText
               mode={mode}
               aria-label="Custom model"
-              title={fieldTitle(modelClass ?? "", lockedReason)}
+              title={fieldTitle(modelClass ?? "", modelLock)}
               class="text-input"
-              aria-describedby={describedBy()}
-              disabled={
-                existingTextDisabled || fieldLock("model_class") !== undefined
-              }
+              aria-describedby={describedBy(modelReasonId)}
+              disabled={existingTextDisabled || modelLock !== undefined}
               value={modelClass ?? ""}
+              onDraftChange={(active) => {
+                editingCustomModel.current = active;
+              }}
               onFocus={
                 mode === "existing"
                   ? () => {
@@ -554,6 +639,11 @@ export function TaskSettingsForm({
               }}
             />
           )}
+          {modelReasonId && (
+            <p id={modelReasonId} class="task-settings-note">
+              {modelLock}
+            </p>
+          )}
           {renderInlineErrors("model_class")}
         </div>
         {(agent.supports_effort || overrides.effort !== undefined) && (
@@ -565,18 +655,20 @@ export function TaskSettingsForm({
               title={fieldTitle(
                 overrides.effort || effortPlaceholder,
                 agent.supports_effort
-                  ? lockedReason
+                  ? effortLock
                   : "This agent does not support effort",
               )}
               placeholder={effortPlaceholder}
               class="text-input"
               list={effortList}
               aria-describedby={
-                agent.supports_effort ? describedBy() : undefined
+                agent.supports_effort
+                  ? describedBy(effortReasonId)
+                  : effortReasonId
               }
               disabled={
                 existingTextDisabled ||
-                fieldLock("effort") !== undefined ||
+                effortLock !== undefined ||
                 !agent.supports_effort
               }
               value={overrides.effort ?? ""}
@@ -590,12 +682,22 @@ export function TaskSettingsForm({
                 <option key={effort} value={effort} />
               ))}
             </datalist>
+            {effortReasonId && (
+              <p id={effortReasonId} class="task-settings-note">
+                {effortLock}
+              </p>
+            )}
             {renderInlineErrors("effort")}
           </div>
         )}
       </section>
       <section class="task-panel-section">
         <h3>Permissions</h3>
+        {permissionsReasonId && (
+          <p id={permissionsReasonId} class="task-settings-note">
+            {restartLock}
+          </p>
+        )}
         {checkbox(
           "read_only",
           !gate && defaults.read_only
@@ -630,7 +732,7 @@ export function TaskSettingsForm({
                 lockedReason,
               )}
               class="text-input"
-              aria-describedby={describedBy()}
+              aria-describedby={describedBy(permissionsReasonId)}
               disabled={
                 fieldLock("unsandboxed_command_execution") !== undefined
               }
@@ -655,6 +757,11 @@ export function TaskSettingsForm({
       {visibleIsolationFields.length > 0 && (
         <section class="task-panel-section">
           <h3>Sandbox isolation</h3>
+          {isolationReasonId && (
+            <p id={isolationReasonId} class="task-settings-note">
+              {restartLock}
+            </p>
+          )}
           <div
             class="task-panel-row task-settings-field task-settings-isolation-row"
             role="group"
@@ -677,7 +784,9 @@ export function TaskSettingsForm({
                         type="checkbox"
                         checked={overrides[key] ?? defaults[key]}
                         aria-describedby={
-                          blockedIsolation ? gateReasonId : describedBy()
+                          blockedIsolation
+                            ? gateReasonId
+                            : describedBy(isolationReasonId)
                         }
                         disabled={fieldLock(key) !== undefined || !gate}
                         onChange={(event) => {
@@ -710,6 +819,11 @@ export function TaskSettingsForm({
       )}
       <section class="task-panel-section task-settings-prompt">
         <h3>Prompt</h3>
+        {promptReasonId && (
+          <p id={promptReasonId} class="task-settings-note">
+            End the task to edit the template
+          </p>
+        )}
         <div class="task-panel-row">
           <div class="task-settings-label">
             <span>Template</span>

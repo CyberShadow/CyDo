@@ -699,11 +699,12 @@ it.each([
       ...props,
       overrides: { effort: "high", isolate_filesystem: false },
     });
-    for (const name of ["Reset Effort", "Reset Filesystem"]) {
-      const reset = button(name)!;
-      expect(reset.disabled).toBe(true);
-      expect(reset.title).toBe(reason);
-    }
+    const resetIsolation = button("Reset Filesystem")!;
+    expect(resetIsolation.disabled).toBe(true);
+    expect(resetIsolation.title).toBe(reason);
+    const resetEffort = button("Reset Effort")!;
+    expect(resetEffort.disabled).toBe(true);
+    if ("overridesLocked" in props) expect(resetEffort.title).toBe(reason);
   },
 );
 
@@ -762,20 +763,6 @@ it("associates the shared disabled reason with the settings fieldset", () => {
   );
   expect(form.contains(reason)).toBe(true);
   expect(reason?.textContent).toBe(disabledReason);
-});
-
-it("keeps the Custom model control disabled with its reason on an active task", () => {
-  const { root } = mount({
-    mode: "existing",
-    alive: true,
-    defaults: taskDefaults(true),
-    overrides: { model_class: "custom-model" },
-  });
-  const control = root.querySelector<HTMLInputElement>(
-    'input[aria-label="Custom model"]',
-  )!;
-  expect(control.disabled).toBe(true);
-  expect(control.title).toBe("custom-model\nEnd the task to change settings");
 });
 
 it("links every lock-disabled control to the shared description", async () => {
@@ -1009,8 +996,6 @@ it.each([true, false])(
       defaults: { ...taskDefaults(true), native_subagents_permitted: true },
     });
     for (const name of [
-      "Model",
-      "Effort",
       "Read-only",
       "Native subagents",
       "Unsandboxed commands",
@@ -1254,6 +1239,52 @@ it.each(["Model", "Effort", "System prompt"] as const)(
         : field === "Effort"
           ? { model_class: "Old model", effort: "new" }
           : { model_class: "Old model", system_prompt_template: "new" },
+    );
+  },
+);
+
+it.each([{}, { model_class: "saved" }])(
+  "restores the saved model selection after rejecting a custom edit (%j)",
+  async (overrides) => {
+    const props = {
+      mode: "existing" as const,
+      alive: true,
+      agent: {
+        ...liveModelAgent,
+        models: [{ name: "saved", model: "saved", effort: "" }],
+      },
+      overrides,
+    };
+    const { root, render, select, onOverridesChange } = mount(props);
+    const savedValue = overrides.model_class ? "model:saved" : "default";
+    expect(select("Model").value).toBe(savedValue);
+    await act(() => {
+      const model = select("Model");
+      model.value = "custom";
+      model.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const field = 'input[aria-label="Custom model"]';
+    const custom = root.querySelector<HTMLInputElement>(field)!;
+    await typeText(custom, "rejected-model");
+    await pressKey(custom, "Enter");
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+      model_class: "rejected-model",
+    });
+    render({
+      ...props,
+      overrides: { model_class: "rejected-model" },
+      switchPending: true,
+    });
+    render({
+      ...props,
+      errors: [
+        { field: "model_class", message: "Claude couldn't switch model" },
+      ],
+    });
+    expect(select("Model").value).toBe(savedValue);
+    expect(root.querySelector(field)).toBeNull();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain(
+      "Claude couldn't switch model",
     );
   },
 );
@@ -1550,3 +1581,153 @@ it.each([
     ).toContain(error.message);
   },
 );
+
+const liveModelAgent = {
+  name: "claude",
+  driver: "claude",
+  display_name: "Claude Code",
+  supports_effort: true,
+  supports_live_model_change: true,
+};
+
+it("allows only model and effort edits on an idle live task", () => {
+  const { root, button, input, select } = mount({
+    mode: "existing",
+    alive: true,
+    agent: liveModelAgent,
+    defaults: { ...taskDefaults(true), native_subagents_permitted: true },
+  });
+
+  expect(select("Model").disabled).toBe(false);
+  expect(input("Effort").disabled).toBe(false);
+  expect(input("Read-only").disabled).toBe(true);
+  expect(input("Native subagents").disabled).toBe(true);
+  expect(select("Unsandboxed commands").disabled).toBe(true);
+  for (const name of isolation) expect(input(name).disabled).toBe(true);
+  expect(button("Edit template")).toBeUndefined();
+  expect(
+    root.querySelector("fieldset > .task-settings-form-reason"),
+  ).toBeNull();
+  const modelSection = select("Model").closest("section");
+  expect(modelSection?.textContent).not.toContain("End the task to change");
+  expect(select("Model").getAttribute("aria-describedby")).toBeNull();
+  expect(input("Effort").getAttribute("aria-describedby")).toBeNull();
+  for (const control of [input("Read-only"), input("Filesystem")]) {
+    const reason = root.ownerDocument.getElementById(
+      control.getAttribute("aria-describedby")!,
+    );
+    expect(reason?.textContent).toBe("End the task to change settings");
+    expect(reason?.closest("section")).toBe(control.closest("section"));
+  }
+});
+
+it.each([
+  [
+    { processing: true },
+    "Model can be switched between turns",
+    "Effort can be switched between turns",
+  ],
+  [
+    { switchPending: true },
+    "Switching model…",
+    "Effort can be changed after the pending switch",
+  ],
+] as const)(
+  "locks both live controls while %j",
+  (props, modelReason, effortReason) => {
+    const { root, select, input, button } = mount({
+      mode: "existing",
+      alive: true,
+      agent: liveModelAgent,
+      overrides: { model_class: "custom-model", effort: "low" },
+      errors: [{ field: "effort", message: "Previous effort rejected" }],
+      ...props,
+    });
+    const custom = root.querySelector<HTMLInputElement>(
+      'input[aria-label="Custom model"]',
+    )!;
+    for (const [control, reason] of [
+      [select("Model"), modelReason],
+      [custom, modelReason],
+      [input("Effort"), effortReason],
+      [button("Reset Model")!, modelReason],
+      [button("Reset Effort")!, effortReason],
+    ] as const) {
+      expect(control.disabled).toBe(true);
+      expect(control.title).toContain(reason);
+      const note = root.ownerDocument.getElementById(
+        control.getAttribute("aria-describedby")!,
+      );
+      expect(note?.textContent).toBe(reason);
+      expect(note?.closest(".task-settings-field")).toBe(
+        control.closest(".task-settings-field"),
+      );
+    }
+    expect(input("Effort").parentElement?.textContent).toContain(
+      "Previous effort rejected",
+    );
+  },
+);
+
+it("explains why Copilot cannot change the model on an alive task", () => {
+  const { select } = mount({
+    mode: "existing",
+    alive: true,
+    agent: {
+      name: "work-copilot",
+      driver: "copilot",
+      display_name: "Copilot",
+      supports_live_model_change: false,
+    },
+  });
+  const control = select("Model");
+  expect(control.disabled).toBe(true);
+  expect(control.title).toContain(
+    "Copilot can't switch models in a running session. End the task to change.",
+  );
+});
+
+it("offers an effort reset on a live idle task with no configured default", () => {
+  const { button, onOverridesChange } = mount({
+    mode: "existing",
+    alive: true,
+    agent: liveModelAgent,
+    defaults: { ...taskDefaults(true), effort: "" },
+    overrides: { effort: "low" },
+  });
+  const reset = button("Reset Effort")!;
+  expect(reset.disabled).toBe(false);
+  reset.click();
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
+});
+
+it("offers Default and Reset Model on a live idle task with no configured default", () => {
+  const { button, select } = mount({
+    mode: "existing",
+    alive: true,
+    agent: liveModelAgent,
+    defaults: { ...taskDefaults(true), model: "" },
+    overrides: { model_class: "custom-model" },
+  });
+  expect(button("Reset Model")?.disabled).toBe(false);
+  expect(
+    select("Model").querySelector<HTMLOptionElement>('option[value="default"]')
+      ?.disabled,
+  ).toBe(false);
+});
+
+it("shows a live effort reset refusal under Effort", () => {
+  const message =
+    "Effort can't be cleared on a running task. End the task to clear it.";
+  const { button, input } = mount({
+    mode: "existing",
+    alive: true,
+    agent: liveModelAgent,
+    overrides: { effort: "high" },
+    errors: [{ field: "effort", message }],
+  });
+  expect(
+    input("Effort").parentElement?.querySelector('[role="alert"]')?.textContent,
+  ).toContain(message);
+  expect(button("Reset Effort")?.disabled).toBe(false);
+});

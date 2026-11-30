@@ -311,6 +311,16 @@ function sweep(config: Configuration) {
                   const note = document.getElementById(id);
                   if (!note?.getClientRects().length) return [label];
                   if (id.endsWith("-settings-lock")) return [];
+                  if (id.endsWith("-permissions-lock")) {
+                    const section = checkbox.closest("section");
+                    return checkbox.disabled &&
+                      section === note.closest("section") &&
+                      !section!.querySelector(
+                        ":is(button, input, select, textarea):enabled",
+                      )
+                      ? []
+                      : [label];
+                  }
                   const ownGap = Math.abs(
                     rect(note).top - rect(checkbox).bottom,
                   );

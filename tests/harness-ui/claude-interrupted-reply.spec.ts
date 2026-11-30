@@ -5,26 +5,61 @@ import {
   sendMessage,
   assistantText,
   endSession,
+  responseTimeout,
 } from "./fixtures";
 
 // Claude-only: interrupts Claude's Anthropic response stream and reloads its transcript.
 test(
   "Claude shows replies recovered after a mid-stream disconnect",
   { tag: "@claude-only" },
-  async ({ page }) => {
+  async ({ page, agentType }) => {
+    const timeout = responseTimeout(agentType);
     for (const scenario of ["text", "thinking", "tool"]) {
       await test.step(scenario, async () => {
         await enterSession(page);
         await page.locator("button.task-type-row", { hasText: "blank" }).click();
+        const result = page.locator(
+          ".result-divider.result-success, .result-divider.result-error, .result-message",
+        );
+        const switchModel = scenario === "thinking";
+        if (switchModel) {
+          await sendMessage(page, 'Please reply with "BEFORE-SWITCH"');
+          await expect(assistantText(page, "BEFORE-SWITCH")).toHaveCount(1, {
+            timeout,
+          });
+          await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+            timeout,
+          });
+          const bar = page.locator(".task-bar:visible");
+          const toggle = bar.getByRole("button", {
+            name: "Task details",
+            exact: true,
+          });
+          const panel = page.getByRole("region", {
+            name: "Task details",
+            exact: true,
+          });
+          await toggle.click();
+          await panel
+            .getByRole("combobox", { name: "Model", exact: true })
+            .selectOption("custom");
+          const custom = panel.getByRole("textbox", { name: "Custom model" });
+          const model = "claude-opus-4-8";
+          await custom.fill(model);
+          await custom.press("Enter");
+          await expect(bar.locator(".banner-model")).toHaveText(model, {
+            timeout,
+          });
+          await toggle.click();
+        }
+
         await sendMessage(page, `interrupted Claude reply ${scenario}`);
         const answer =
           scenario === "tool"
             ? "streamed-after-tool"
             : `fallback-${scenario}-answer`;
-        const result = page.locator(
-          ".result-divider.result-success, .result-divider.result-error, .result-message",
-        );
-        await expect(result).toHaveCount(1);
+        const resultsBeforeFollowUp = switchModel ? 2 : 1;
+        await expect(result).toHaveCount(resultsBeforeFollowUp);
         await expect(
           assistantText(page, answer),
           `${scenario} reply live`,
@@ -60,7 +95,7 @@ test(
 
         await sendMessage(page, "interrupted Claude reply follow-up");
         await expect(assistantText(page, "streamed-follow-up")).toHaveCount(1);
-        await expect(result).toHaveCount(2);
+        await expect(result).toHaveCount(resultsBeforeFollowUp + 1);
         await endSession(page);
         await page.reload();
         await expect(assistantText(page, "streamed-follow-up")).toHaveCount(1);

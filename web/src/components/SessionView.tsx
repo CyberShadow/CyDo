@@ -536,6 +536,8 @@ function SessionViewInner({
                     <TaskSettingsForm
                       mode="existing"
                       alive={task.alive}
+                      processing={task.isProcessing}
+                      switchPending={settings.edit.overrides.pending.length > 0}
                       defaults={settings.defaults}
                       agent={settingsAgent}
                       overrides={settings.edit.desiredOverrides}

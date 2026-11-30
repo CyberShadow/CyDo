@@ -1314,27 +1314,57 @@ function handleResponses(req, res) {
 // Anthropic Messages API helpers (Claude Code)
 // ---------------------------------------------------------------------------
 
-// Extract the last user text from the messages array.
-// Skips <system-reminder> blocks injected by Claude Code.
+// Claude prepends local-command context and can append a recovery instruction.
+function userPromptText(content) {
+  if (typeof content === "string") return content;
+  const texts = (content ?? [])
+    .filter(
+      (block) =>
+        block.type === "text" &&
+        !block.text.trimStart().startsWith("<system-reminder>"),
+    )
+    .map((block) => block.text);
+  let index = 0;
+  while (
+    /^<local-command-caveat>[\s\S]*<\/local-command-caveat>$/.test(
+      texts[index]?.trim() ?? "",
+    ) &&
+    /^<command-name>[^<]+<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>[\s\S]*<\/command-args>$/.test(
+      texts[index + 1]?.trim() ?? "",
+    ) &&
+    /^<local-command-(stdout|stderr)>[\s\S]*<\/local-command-\1>$/.test(
+      texts[index + 2]?.trim() ?? "",
+    )
+  ) {
+    index += 3;
+  }
+  return texts[index];
+}
+
+// Extract the prompt from the most recent user message that has one.
 function extractLastUserText(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== "user") continue;
-    if (typeof msg.content === "string") return msg.content;
-    if (Array.isArray(msg.content)) {
-      // Find user text first — steering messages may appear alongside tool_results
-      for (const block of msg.content) {
-        if (
-          block.type === "text" &&
-          !block.text.trimStart().startsWith("<system-reminder>")
-        )
-          return block.text;
-      }
-      // No user text found; signal tool_result if present
-      if (msg.content.some((b) => b.type === "tool_result")) return null;
+    const prompt = userPromptText(msg.content);
+    if (prompt !== undefined) return prompt;
+    // No user text found; signal tool_result if present
+    if (
+      Array.isArray(msg.content) &&
+      msg.content.some((b) => b.type === "tool_result")
+    ) {
+      return null;
     }
   }
   return null;
+}
+
+function lastUserTextBlocks(messages) {
+  const content = messages.findLast((message) => message.role === "user")?.content;
+  if (typeof content === "string") return [content];
+  return (content ?? [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text);
 }
 
 function lastUserImages(messages) {
@@ -1350,12 +1380,7 @@ function hasToolResult(messages) {
     if (msg.role !== "user") continue;
     if (Array.isArray(msg.content)) {
       // Don't signal tool_result if there's also user text (e.g. a steering message)
-      const hasUserText = msg.content.some(
-        (b) =>
-          b.type === "text" &&
-          !b.text.trimStart().startsWith("<system-reminder>"),
-      );
-      if (hasUserText) return false;
+      if (userPromptText(msg.content) !== undefined) return false;
       return msg.content.some((b) => b.type === "tool_result");
     }
     return false;
@@ -1368,16 +1393,8 @@ function hasToolResult(messages) {
 function findOriginalUserText(messages) {
   for (const msg of messages) {
     if (msg.role !== "user") continue;
-    if (typeof msg.content === "string") return msg.content;
-    if (Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (
-          block.type === "text" &&
-          !block.text.trimStart().startsWith("<system-reminder>")
-        )
-          return block.text;
-      }
-    }
+    const prompt = userPromptText(msg.content);
+    if (prompt !== undefined) return prompt;
   }
   return null;
 }
@@ -1479,6 +1496,7 @@ function handleMessages(req, res) {
           messageCount: messages.length,
           stream: parsed.stream ?? null,
           userText: extractLastUserText(messages),
+          lastUserTextBlocks: lastUserTextBlocks(messages),
           isToolResult: hasToolResult(messages),
           effort: parsed.output_config?.effort ?? null,
           tools: Array.isArray(parsed.tools)
@@ -1530,6 +1548,20 @@ function handleMessages(req, res) {
       console.log(`[mock-api] ${answer} stream=${parsed.stream}`);
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       streamTextResponse(res, answer, model);
+      return;
+    }
+    if (!parsed.stream) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        id: nextMsgId(),
+        type: "message",
+        role: "assistant",
+        model,
+        content: [{ type: "text", text: "Hello" }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 1 },
+      }));
       return;
     }
     const usageTestHeaders = usageTestHeadersForText(userText);
