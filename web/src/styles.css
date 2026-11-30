@@ -1688,7 +1688,6 @@ button.task-bar-title {
   color: var(--text-dim);
   background: var(--overlay-light-more);
   padding: 1px 5px;
-  border-radius: 3px;
   flex-shrink: 0;
 }
 
