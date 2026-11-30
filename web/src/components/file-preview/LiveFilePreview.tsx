@@ -1,24 +1,20 @@
-import { useEffect, useRef, useState } from "preact/hooks";
 import type { DirectoryListing as DirectoryListingData } from "../../generated/protocol";
 import {
   isContentDocumentPath,
   isPatchPath,
   isSvgPath,
 } from "../../lib/fileFormats";
+import { useVisibleFetch } from "../../useVisibleFetch";
 import { type LocalFileAccess, useLiveFileAccess } from "../LocalFileContext";
 import { DiffResult } from "../diff/DiffResult";
 import { ResultImages } from "../ResultImages";
 import { DirectoryListing } from "./DirectoryListing";
 import { FileContentPreview } from "./FileContentPreview";
 
-type LiveFileState =
-  | { kind: "loading" }
+type LiveFileValue =
   | { kind: "image"; dataUrl: string }
   | { kind: "directory"; listing: DirectoryListingData }
-  | { kind: "text"; text: string }
-  | { kind: "unavailable"; reason: string };
-
-const loading: LiveFileState = { kind: "loading" };
+  | { kind: "text"; text: string };
 
 export function liveFileUrl(tid: number, path: string): string {
   return `/api/live-file?tid=${tid}&path=${encodeURIComponent(path)}`;
@@ -34,70 +30,29 @@ export function fileTabUrl(tid: number, path: string): string {
     : liveFileUrl(tid, path);
 }
 
-function useLiveFile(tid: number, path: string) {
-  const placeholder = useRef<HTMLDivElement>(null);
-  const [state, setState] = useState<LiveFileState>(loading);
-
-  useEffect(() => {
-    setState(loading);
-    const controller = new AbortController();
-    let started = false;
-
-    async function load(): Promise<LiveFileState> {
-      const response = await fetch(liveFileUrl(tid, path), {
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        return { kind: "unavailable", reason: await response.text() };
-      }
-      const mediaType = response.headers.get("Content-Type");
-      if (mediaType === "application/json") {
-        return {
-          kind: "directory",
-          listing: (await response.json()) as DirectoryListingData,
-        };
-      }
-      if (mediaType?.startsWith("image/")) {
-        const blob = await response.blob();
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            resolve(reader.result as string);
-          };
-          reader.onerror = () => {
-            reject(new Error(reader.error!.message));
-          };
-          reader.readAsDataURL(blob);
-        });
-        return { kind: "image", dataUrl };
-      }
-      return { kind: "text", text: await response.text() };
-    }
-
-    function finish(value: LiveFileState) {
-      if (!controller.signal.aborted) setState(value);
-    }
-
-    const observer = new IntersectionObserver((entries) => {
-      if (started || !entries.some((entry) => entry.isIntersecting)) return;
-      started = true;
-      observer.disconnect();
-      void load().then(finish, (error: unknown) => {
-        finish({
-          kind: "unavailable",
-          reason: error instanceof Error ? error.message : String(error),
-        });
-      });
-    });
-    observer.observe(placeholder.current!);
-    return () => {
-      observer.disconnect();
-      controller.abort();
+async function parseLiveFile(response: Response): Promise<LiveFileValue> {
+  const mediaType = response.headers.get("Content-Type");
+  if (mediaType === "application/json") {
+    return {
+      kind: "directory",
+      listing: (await response.json()) as DirectoryListingData,
     };
-  }, [tid, path]);
-
-  return { placeholder, state };
+  }
+  if (mediaType?.startsWith("image/")) {
+    const blob = await response.blob();
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve(reader.result as string);
+      };
+      reader.onerror = () => {
+        reject(new Error(reader.error!.message));
+      };
+      reader.readAsDataURL(blob);
+    });
+    return { kind: "image", dataUrl };
+  }
+  return { kind: "text", text: await response.text() };
 }
 
 export function LiveFilePreview({
@@ -123,22 +78,20 @@ function LiveFileContent({
   linkImage: boolean;
 }) {
   const { tid } = access;
-  const { placeholder, state } = useLiveFile(tid, path);
+  const { placeholder, state } = useVisibleFetch(
+    liveFileUrl(tid, path),
+    parseLiveFile,
+  );
+
+  const value = state.kind === "ready" ? state.value : undefined;
 
   return (
-    <div
-      ref={placeholder}
-      style={
-        state.kind === "loading" || state.kind === "unavailable"
-          ? { minHeight: "4rem" }
-          : undefined
-      }
-    >
+    <div ref={placeholder} style={value ? undefined : { minHeight: "4rem" }}>
       {state.kind === "loading" && <div class="source-loading">Loading…</div>}
       {state.kind === "unavailable" && (
         <div class="source-loading">Unavailable: {state.reason}</div>
       )}
-      {state.kind === "image" &&
+      {value?.kind === "image" &&
         (linkImage ? (
           <a
             class="live-file-image-link"
@@ -146,21 +99,21 @@ function LiveFileContent({
             target="_blank"
             rel="noopener noreferrer"
           >
-            <ResultImages srcs={[state.dataUrl]} />
+            <ResultImages srcs={[value.dataUrl]} />
           </a>
         ) : (
-          <ResultImages srcs={[state.dataUrl]} />
+          <ResultImages srcs={[value.dataUrl]} />
         ))}
-      {state.kind === "directory" && (
-        <DirectoryListing path={path} listing={state.listing} access={access} />
+      {value?.kind === "directory" && (
+        <DirectoryListing path={path} listing={value.listing} access={access} />
       )}
-      {state.kind === "text" &&
+      {value?.kind === "text" &&
         (isPatchPath(path) ? (
-          <DiffResult content={state.text} />
+          <DiffResult content={value.text} />
         ) : (
           <FileContentPreview
             filePath={path}
-            content={state.text}
+            content={value.text}
             renderedView={
               isContentDocumentPath(path) && !isSvgPath(path) ? (
                 <div class="live-file-frame">
