@@ -291,6 +291,7 @@ function replayRedirects(
 
 export function redirectEffect(
   redirect: ParsedShellRedirect,
+  cwd: string,
 ): "stdin" | "stdout" | "stderr-into-stdout" | null {
   const { descriptor, fd, path, duplicates, duplicateFd, combined } =
     describeRedirect(redirect);
@@ -299,12 +300,18 @@ export function redirectEffect(
   const readFd = descriptor ?? String(fd);
   if (readFd === "0") return "stdin";
   if (readFd === "1") return "stdout";
-  if (
-    duplicateFd === 1 ||
-    (!duplicates &&
-      (path === null ||
-        (path !== undefined && path.startsWith("/") && path !== "/dev/null")))
-  )
-    return readFd === "2" ? "stderr-into-stdout" : "stdout";
-  return null;
+  const outputEffect = readFd === "2" ? "stderr-into-stdout" : "stdout";
+  if (duplicateFd === 1) return outputEffect;
+  if (duplicates || path === undefined) return null;
+  if (path === null) return outputEffect;
+  switch (resolveOutputPath(path, "overwrite", cwd).kind) {
+    case "descriptor":
+    case "unsupported-device":
+    case "unsupported-directory":
+      return outputEffect;
+    case "file":
+      return path.startsWith("/") ? outputEffect : null;
+    default:
+      return null;
+  }
 }

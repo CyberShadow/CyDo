@@ -5050,3 +5050,49 @@ it.each(["/dev/null", "//dev//null"])(
     });
   },
 );
+
+it.each([
+  "cd / && echo ok 2>dev/stdout && cat f.md",
+  "cat f.md 2>../../../../../../dev/stdout | cat",
+  "cat f.md 2>dev/null | cat",
+  "cd /dev && echo ok 2>stdout && cat f.md",
+  "bash -c 'cat f.md' 2>dev/stdout",
+])(
+  "rejects read output mixed with a device redirect in %s",
+  async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: false,
+      code: "redirection_on_read",
+    });
+  },
+);
+
+it.each(["cd /dev && echo ok 2>null && cat f.md", "cat f.md 2>err.log | cat"])(
+  "preserves rows with a separate stderr target in %s",
+  async (command) => {
+    await expect(parseShellSemantic(command)).resolves.toMatchObject({
+      ok: true,
+      value: { kind: "output" },
+    });
+  },
+);
+
+it.each(["/dev/null/", "/dev/null/."])(
+  "rejects a file read with stderr redirected to %s",
+  async (target) => {
+    await expect(
+      parseShellSemantic(`cat f.md 2>${target} | cat`),
+    ).resolves.toMatchObject({ ok: false, code: "redirection_on_read" });
+  },
+);
+
+it.each(["//dev/null", "/./dev/null", "/dev//null"])(
+  "preserves file rows with stderr discarded through %s",
+  async (target) => {
+    const command = `cat f.md 2>${target} | cat`;
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: { kind: "output", command, output: [fileRows("f.md")] },
+    });
+  },
+);

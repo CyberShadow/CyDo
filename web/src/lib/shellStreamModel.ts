@@ -575,9 +575,10 @@ function parseRgArgs(
 
 export function rejectRedirectEffect(
   cmd: Pick<SimpleCommand, "name" | "redirects">,
+  cwd: string,
 ): ReturnType<typeof reject> | null {
   for (const redirect of cmd.redirects) {
-    switch (redirectEffect(redirect)) {
+    switch (redirectEffect(redirect, cwd)) {
       case "stdin":
         return reject(
           "redirection_on_read",
@@ -608,7 +609,7 @@ export function parseStage(
   if (!name) return reject("empty", "empty command");
 
   const first = position === "first";
-  const redirectRejection = rejectRedirectEffect(cmd);
+  const redirectRejection = rejectRedirectEffect(cmd, cwd);
   if (redirectRejection) return redirectRejection;
 
   function validateFilter(stage: FilterStage): ParseResult<ParsedStage> {
@@ -799,9 +800,10 @@ function classifyEchoListMember(cmd: SimpleCommand): OutputSegment[] | null {
 
 export function classifyStepListMember(
   cmd: SimpleCommand,
+  cwd: string,
 ): ParseResult<OutputSegment[]> {
   if (cmd.name === "printf" || cmd.name === "wc" || cmd.name === "echo") {
-    const redirectRejection = rejectRedirectEffect(cmd);
+    const redirectRejection = rejectRedirectEffect(cmd, cwd);
     if (redirectRejection) return redirectRejection;
   }
   const output = stepListOutput(cmd);

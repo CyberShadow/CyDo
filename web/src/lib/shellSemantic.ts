@@ -562,7 +562,7 @@ function classifyGenericList(
 
     let memberOutput: OutputSegment[];
     if (member.length === 1 && !isStreamCommand(cmd.name)) {
-      const result = classifyStepListMember(cmd);
+      const result = classifyStepListMember(cmd, cdPath);
       if (!result.ok) return result;
       memberOutput = result.value;
     } else {
@@ -1204,13 +1204,16 @@ async function classifyInlineInvocation(
   originalCommand: string,
 ): Promise<ShellSemanticResult> {
   const command = commandForId(document, invocation.commandId);
-  const wrapperRejection = rejectRedirectEffect({
-    name:
-      invocation.prefix.kind === "env"
-        ? "env"
-        : invocation.interpreter.basename,
-    redirects: command.redirectIds.map((id) => redirectForId(document, id)),
-  });
+  const wrapperRejection = rejectRedirectEffect(
+    {
+      name:
+        invocation.prefix.kind === "env"
+          ? "env"
+          : invocation.interpreter.basename,
+      redirects: command.redirectIds.map((id) => redirectForId(document, id)),
+    },
+    "",
+  );
   const child = await loadParsedShellDocument(invocation.payload.text);
   if (!child.ok)
     return reject(
