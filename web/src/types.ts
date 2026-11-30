@@ -451,6 +451,7 @@ export interface TaskState {
   parentTid?: number;
   resourceKind?: Exclude<TaskResourceKind, "whole_session">;
   resourceId?: string;
+  resourceToolUseId?: string;
   resourceMissing?: boolean;
   /** Number of direct children in the current full task snapshot. */
   childCount: number;

@@ -508,7 +508,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(string sessionId) nativeSessionOwnershipChanged;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
-	void delegate(int owner, ResourceDiscovery[] discoveries) discoverResources;
+	bool delegate(int owner, ref ResourceDiscovery discovery) discoverResource;
 	void delegate(int owner, TaskResource resource, string[] rows) appendResourceRows;
 	void delegate(int owner) flushResourceRows;
 	void delegate(int tid, TranslatedEvent event) appendResourceEvent;
@@ -2393,10 +2393,9 @@ public:
 					host_.resourceOwnerBindingChanged(tid);
 			}
 		};
-		session.onResourceDiscovered = (ResourceDiscovery[] discoveries) {
-			if (sessionForTask(tid) is session && !host_.shuttingDown())
-				host_.discoverResources(tid, discoveries);
-		};
+		session.onResourceDiscovered = (ref ResourceDiscovery discovery) =>
+			sessionForTask(tid) is session && !host_.shuttingDown()
+				&& host_.discoverResource(tid, discovery);
 		session.onResourceRows = (TaskResource resource, string[] rows) {
 			if (sessionForTask(tid) is session && !host_.shuttingDown())
 				host_.appendResourceRows(tid, resource, rows);

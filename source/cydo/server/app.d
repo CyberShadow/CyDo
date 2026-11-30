@@ -857,7 +857,7 @@ class App
 			liveToolStarted: &liveToolCalls.toolStarted,
 			liveTurnEnded: &liveToolCalls.turnEnded,
 			discoverResources: (int owner, ResourceDiscovery[] discoveries) {
-				allocateResourceTasks(owner, discoveries);
+				discoverResourceTasks(owner, discoveries);
 			},
 			resourceOwnerAlive: (int tid) => taskAlive(ownerTid(tasks[tid], &lookupTask)),
 			resourceFeedActivity: &recordResourceFeedActivity,
@@ -971,14 +971,12 @@ class App
 			broadcastTask: (int tid, TranslatedEvent ev) {
 				historyPipeline.broadcastTask(tid, ev);
 			},
-			discoverResources: (int owner, ResourceDiscovery[] discoveries) {
-				allocateResourceTasks(owner, discoveries);
-			},
+			discoverResource: &discoverLiveResourceTask,
 			appendResourceRows: (int owner, TaskResource resource, string[] rows) {
 				auto resources = owner in resourceTasks;
 				auto tid = resources is null ? null : resource in *resources;
-				assert(tid !is null, "Resource rows require a preceding discovery");
-				historyPipeline.appendResourceRows(*tid, rows);
+				if (tid !is null)
+					historyPipeline.appendResourceRows(*tid, rows);
 			},
 			flushResourceRows: (int owner) {
 				if (auto resources = owner in resourceTasks)
@@ -1397,6 +1395,7 @@ class App
 			{
 				import std.conv : to;
 				td.resource = TaskResource(row.resourceKind.to!TaskResourceKind, row.resourceId);
+				td.resourceToolUseId = row.resourceToolUseId;
 			}
 			td.relationType = row.relationType;
 			td.creatorTid = row.creatorTid;
@@ -5328,12 +5327,151 @@ class App
 			enforce(task.status == TaskStatus.completed || task.status == TaskStatus.failed,
 				"Virtual task requires a terminal persisted status");
 			enforce(task.resource.id.length != 0, "Virtual task requires a native resource id");
+			enforce(task.resource.kind != TaskResourceKind.claude_subagent || task.resourceToolUseId.length > 0,
+				"Claude subagent requires its launch tool-use ID");
 			auto owner = ownerTid(task, &lookupTask);
 			auto resources = &resourceTasks.require(owner);
 			enforce(task.resource !in *resources, "Duplicate virtual task resource");
 			(*resources)[task.resource] = tid;
 			task.agentName = tasks[owner].agentName;
 		}
+	}
+
+	private bool discoverLiveResourceTask(int owner, ref ResourceDiscovery discovery)
+	{
+		auto accepted = discoverResourceTasks(owner, [discovery], scanAncestors: true);
+		auto resolved = discovery.resource in accepted;
+		if (resolved is null)
+			return false;
+		discovery = *resolved;
+		return true;
+	}
+
+	private ResourceDiscovery[TaskResource] discoverResourceTasks(int owner, ResourceDiscovery[] discoveries, bool scanAncestors = false)
+	{
+		import std.algorithm : canFind;
+		import std.traits : EnumMembers;
+
+		auto indexed = owner in resourceTasks;
+		ResourceDiscovery[TaskResource] candidates;
+		foreach (discovery; discoveries)
+			candidates[discovery.resource] = discovery;
+
+		string checkIdentity(ResourceDiscovery discovery)
+		{
+			auto resource = discovery.resource;
+			if (!resource.isVirtual || !resource.id.length || ![EnumMembers!TaskResourceKind].canFind(resource.kind)
+				|| !discovery.title.length || (resource.kind == TaskResourceKind.claude_subagent && !discovery.toolUseId.length))
+				return "Invalid launch identity.";
+			if (indexed !is null)
+				if (auto tid = resource in *indexed)
+				{
+					auto task = &tasks[*tid];
+					auto expectedParent = task.parentTid == owner ? null : tasks[task.parentTid].resource.id;
+					if (discovery.parentId != expectedParent || discovery.toolUseId != task.resourceToolUseId)
+						return "Launch identity changed.";
+				}
+			return null;
+		}
+
+		bool scanned = !scanAncestors;
+		string scanError;
+		void scanSidecars()
+		{
+			scanned = true;
+			try
+			{
+				auto resolution = resolveTaskHistory(owner);
+				if (resolution.kind == TaskHistoryResolutionKind.access)
+				{
+					auto access = resolution.requireAccess();
+					foreach (ancestor; access.agent.discoverResources(access, null))
+						if (ancestor.resource !in candidates || !candidates[ancestor.resource].toolUseId.length)
+							candidates[ancestor.resource] = ancestor;
+				}
+			}
+			catch (Exception failure)
+				scanError = failure.msg;
+		}
+
+		ResourceDiscovery[] batch;
+		ResourceDiscovery[TaskResource] accepted;
+		foreach (discovery; discoveries)
+		{
+			if (discovery.resource in accepted)
+				continue;
+			auto current = discovery;
+			if (scanAncestors && !current.toolUseId.length)
+			{
+				if (!scanned)
+					scanSidecars();
+				auto identity = candidates[current.resource];
+				if (!identity.toolUseId.length)
+				{
+					reportResourceDiscoveryFailure(owner, discovery,
+						scanError is null ? "Could not resolve launch metadata." : scanError);
+					continue;
+				}
+				current.title = identity.title;
+				current.parentId = identity.parentId;
+				current.toolUseId = identity.toolUseId;
+				candidates[current.resource] = current;
+			}
+			ResourceDiscovery[] chain;
+			bool[TaskResource] seen;
+			string error;
+			while (true)
+			{
+				if ((error = checkIdentity(current)) !is null)
+					break;
+				chain ~= current;
+				if (current.parentId is null)
+					break;
+				seen[current.resource] = true;
+				auto parent = TaskResource(current.resource.kind, current.parentId);
+				if ((indexed !is null && parent in *indexed) || parent in accepted)
+					break;
+				if (parent in seen)
+				{
+					error = "Cycle in resource discoveries.";
+					break;
+				}
+				if (parent !in candidates && !scanned)
+					scanSidecars();
+				auto ancestor = parent in candidates;
+				if (ancestor is null)
+				{
+					error = scanError is null ? "Could not resolve ancestor " ~ parent.id ~ "." : scanError;
+					break;
+				}
+				current = *ancestor;
+			}
+			if (error !is null)
+			{
+				reportResourceDiscoveryFailure(owner, discovery, error);
+				continue;
+			}
+			foreach (entry; chain)
+			{
+				accepted[entry.resource] = entry;
+				batch ~= entry;
+			}
+		}
+		if (batch.length)
+			allocateResourceTasks(owner, batch);
+		return accepted;
+	}
+
+	private void reportResourceDiscoveryFailure(int owner, ResourceDiscovery discovery, string detail)
+	{
+		auto message = makeTaskDiagnosticEventJson("Claude subagent discovery failed",
+			"Subagent " ~ discovery.resource.id ~ ": " ~ detail);
+		reportResourceDiagnostic(owner, discovery.resource, TranslatedEvent(message, discovery.discoverySource));
+	}
+
+	private void reportResourceDiagnostic(int owner, TaskResource resource, TranslatedEvent event)
+	{
+		historyPipeline.appendAndBroadcastTaskEvent(owner, event);
 	}
 
 	private int[] allocateResourceTasks(int owner, ResourceDiscovery[] batch)
@@ -5354,6 +5492,8 @@ class App
 				&& [EnumMembers!TaskResourceKind].canFind(discovery.resource.kind),
 				"Discovery requires a kind and durable native id");
 			enforce(discovery.title.length > 0, "Resource discovery requires a title");
+			enforce(discovery.resource.kind != TaskResourceKind.claude_subagent || discovery.toolUseId.length > 0,
+				"Claude subagent requires its launch tool-use ID");
 			enforce(discovery.resource !in discoveries, "Duplicate resource discovery in batch");
 			discoveries[discovery.resource] = discovery;
 		}
@@ -5388,7 +5528,11 @@ class App
 				}
 			}
 			if (auto resourceTid = indexed(resource))
-				enforce(parent != 0 && tasks[*resourceTid].parentTid == parent, "Virtual task parent changed");
+			{
+				auto existing = &tasks[*resourceTid];
+				enforce(parent != 0 && existing.parentTid == parent, "Virtual task parent changed");
+				enforce(existing.resourceToolUseId == discovery.toolUseId, "Virtual task launch tool-use ID changed");
+			}
 			visiting.remove(resource);
 			validated[resource] = true;
 			ordered ~= resource;
@@ -5438,7 +5582,7 @@ class App
 					auto relation = resource.kind == TaskResourceKind.claude_pre_undo
 						? "undo-backup" : "native-subagent";
 					auto tid = persistence.allocateResourceTask(owner, parent, resource.kind, resource.id,
-						relation, discovery.title, status);
+						relation, discovery.title, status, discovery.toolUseId);
 					applied[resource] = AppliedResource(tid, parent, status, relation, true);
 				}
 			}
@@ -5457,6 +5601,7 @@ class App
 				task.agentName = ownerTask.agentName;
 				task.parentTid = row.parent;
 				task.resource = resource;
+				task.resourceToolUseId = discovery.toolUseId;
 				task.relationType = row.relation;
 				task.title = discovery.title;
 				task.titleGenDone = true;
@@ -5468,7 +5613,8 @@ class App
 
 			auto task = &tasks[tid];
 			task.status = row.status;
-			task.resourceRunState = discovery.runState;
+			if (discovery.runState != ResourceRunState.unknown)
+				task.resourceRunState = discovery.runState;
 			task.resourceDirectInput = discovery.directInput;
 
 			updates ~= tid;
@@ -5488,8 +5634,13 @@ class App
 		if (auto resources = owner in resourceTasks)
 		{
 			auto tids = (*resources).values;
+			bool ownerRemoved = sessionForTask(owner) is null;
 			foreach (tid; tids)
+			{
+				if (ownerRemoved && tasks[tid].resourceRunState == ResourceRunState.running)
+					tasks[tid].resourceRunState = ResourceRunState.unknown;
 				historyPipeline.resolveResource(tid);
+			}
 			broadcastTaskUpdates(tids);
 		}
 	}
@@ -24735,6 +24886,13 @@ unittest { testUnexpectedFirstPromptFailure(false); }
 unittest { testUnexpectedFirstPromptFailure(true); }
 
 
+version (unittest) private ResourceDiscovery claudeResourceDiscovery(string id,
+	string parent = null, string title = null, ResourceRunState runState = ResourceRunState.unknown)
+{
+	return ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id),
+		parent, title, runState, toolUseId: "tool-" ~ id);
+}
+
 version (unittest) private App makeResourceTestApp(string configDir)
 {
 	auto app = new App(configDir);
@@ -24847,9 +25005,9 @@ unittest
 	auto configScratch = TestDir("a");
 	auto app = makeResourceTestApp(configScratch.path);
 	auto owner = createResourceTestOwner(app, "local", "/repo");
-	auto child = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+	auto child = claudeResourceDiscovery("child",
 		"parent", "Child");
-	auto parent = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "parent"),
+	auto parent = claudeResourceDiscovery("parent",
 		title: "Parent");
 	auto tids = app.allocateResourceTasks(owner, [child, parent]);
 	assert(tids.length == 2 && tids[0] != tids[1]);
@@ -24859,7 +25017,18 @@ unittest
 	auto parentRow = rows.find!(row => row.tid == tids[1])[0];
 	assert(childRow.resourceId == "child" && childRow.parentTid == parentRow.tid);
 	assert(parentRow.resourceId == "parent" && parentRow.parentTid == owner);
+	assert(childRow.resourceToolUseId == "tool-child" && parentRow.resourceToolUseId == "tool-parent");
 	assert(app.tasks[tids[0]].parentTid == tids[1] && app.tasks[tids[1]].parentTid == owner);
+	assert(buildTaskEntry(app.tasks[tids[0]], 0, false, false, app.tasks[tids[0]].projectPath, null, null, false, 0, TaskCapabilities.init)
+		.tool_use_id == childRow.resourceToolUseId);
+
+	import std.exception : collectException;
+	child.toolUseId = "another-call";
+	auto error = collectException(app.allocateResourceTasks(owner, [child]));
+	assert(error !is null && error.msg == "Virtual task launch tool-use ID changed");
+	child.toolUseId = null;
+	error = collectException(app.allocateResourceTasks(owner, [child]));
+	assert(error !is null && error.msg == "Claude subagent requires its launch tool-use ID");
 }
 
 @("Resource allocation rejects a parent absent from storage and the batch")
@@ -24870,7 +25039,7 @@ unittest
 	auto configScratch = TestDir("a");
 	auto app = makeResourceTestApp(configScratch.path);
 	auto owner = createResourceTestOwner(app);
-	auto child = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+	auto child = claudeResourceDiscovery("child",
 		"missing", "Child");
 	auto error = collectException(app.allocateResourceTasks(owner, [child]));
 	assert(error !is null && error.msg == "Missing parent resource discovery");
@@ -24892,7 +25061,7 @@ unittest
 	ResourceDiscovery discovery(string id, string title = null, string parent = null,
 		ResourceRunState state = ResourceRunState.unknown)
 	{
-		return ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id), parent, title, state);
+		return claudeResourceDiscovery(id, parent, title, state);
 	}
 	auto existing = app.allocateResourceTasks(owner, [discovery("parent", "Parent"), discovery("existing", "Existing")])[1];
 	auto before = socket.sent.length;
@@ -24931,9 +25100,9 @@ unittest
 	auto configScratch = TestDir("a");
 	auto app = makeResourceTestApp(configScratch.path);
 	auto owner = createResourceTestOwner(app);
-	auto parent = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "parent"),
+	auto parent = claudeResourceDiscovery("parent",
 		title: "Parent");
-	auto child = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+	auto child = claudeResourceDiscovery("child",
 		title: "Child");
 	auto tids = app.allocateResourceTasks(owner, [parent, child]);
 	child.parentId = parent.resource.id;
@@ -24948,6 +25117,7 @@ version (unittest) private TaskData loadedResource(int tid, int parent, string i
 	auto task = TaskData(tid, "local", "/repo");
 	task.parentTid = parent;
 	task.resource = TaskResource(TaskResourceKind.claude_subagent, id);
+	task.resourceToolUseId = "tool-" ~ id;
 	task.status = TaskStatus.completed;
 	return task;
 }
@@ -24964,7 +25134,7 @@ unittest
 		shuttingDown: () => false,
 	));
 	auto owner = app.createTask("local", "/repo");
-	auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"), title: "Child");
+	auto discovery = claudeResourceDiscovery("child", title: "Child");
 	auto error = collectException(app.allocateResourceTasks(owner, [discovery]));
 	assert(error !is null && error.msg == "Resource owner must have a native session ID");
 	assert(app.persistence.loadTasks().length == 1);
@@ -24973,7 +25143,8 @@ unittest
 	foreach (kind; [TaskResourceKind.claude_subagent, TaskResourceKind.claude_pre_undo])
 	{
 		auto tid = app.persistence.allocateResourceTask(owner, owner, kind, "child",
-			"native-subagent", "Child", "completed");
+			"native-subagent", "Child", "completed",
+			kind == TaskResourceKind.claude_subagent ? "tool-child" : null);
 		auto task = loadedResource(tid, owner, "child");
 		task.resource.kind = kind;
 		app.tasks[tid] = move(task);
@@ -25062,7 +25233,7 @@ unittest
 	auto configScratch = TestDir("a");
 	auto app = makeResourceTestApp(configScratch.path);
 	auto owner = createResourceTestOwner(app);
-	auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+	auto discovery = claudeResourceDiscovery("child",
 		title: "Child", runState: ResourceRunState.running);
 	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
@@ -25111,6 +25282,8 @@ unittest
 		auto owner = createResourceTestOwner(app);
 		auto discovery = ResourceDiscovery(TaskResource(kind, "child"),
 			title: "Child", runState: ResourceRunState.running);
+		discovery.toolUseId = "tool-child";
+		discovery.runId = "child-run";
 		auto tid = app.allocateResourceTasks(owner, [discovery])[0];
 		auto error = format!"Cannot archive: task %d is still running"(tid);
 		assert(!app.taskAlive(owner));
@@ -25190,7 +25363,7 @@ unittest
 	errors = null;
 	assert(!app.tasks[owner].archived && !app.tasks[owner].archiving);
 	assert(plans.length == 0);
-	auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+	auto discovery = claudeResourceDiscovery("child",
 		title: "Child", runState: ResourceRunState.missing);
 	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
@@ -25251,6 +25424,199 @@ version (unittest) private class ResourceSnapshotAgentChangeTestAgent : Resource
 		if (target.isSession)
 			return buildPath(profile.root, "projects", sessionId ~ ".jsonl");
 		return super.historyPath(sessionId, profile, target);
+	}
+}
+
+@("First observed nested revival discovers its ancestors before any owner history load")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.array : array;
+	import std.uuid : randomUUID;
+
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	enum sessionId = "a2da1062-38b2-432a-8b54-f39ce9259971";
+	enum parentId = "a1d9b13e52d65fce9";
+	enum childId = "a3663792fbd53334f";
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.agentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	auto session = new ClaudeCodeSession(SessionConfig.init, sessionId);
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+	));
+	bool discover(ref ResourceDiscovery discovery) { return app.discoverLiveResourceTask(owner, discovery); }
+	session.onResourceDiscovered = &discover;
+
+	auto ownerPath = buildPath(root, sessionId ~ "-.jsonl");
+	write(ownerPath, "");
+	auto sidecarPath = buildPath(root, sessionId ~ "-", "subagents");
+	mkdirRecurse(sidecarPath);
+	write(buildPath(sidecarPath, "agent-" ~ childId ~ ".meta.json"),
+		`{"parentAgentId":"a1d9b13e52d65fce9","description":"test subtask","agentType":"general-purpose","toolUseId":"toolu_mock_00002","finished":true}`);
+	enum capture = import("claude-virtual/nested-revival-lifecycle.jsonl");
+	auto frames = capture.jsonlRows.array;
+	auto originalLength = app.tasks[owner].history.length;
+	assert(owner !in app.resourceTasks);
+	session.translateTestLine(frames[3]);
+	session.translateTestLine(frames[$ - 1]);
+	assert(owner !in app.resourceTasks);
+	assert(app.tasks[owner].history.length == originalLength + 1);
+	@JSONPartial static struct MirrorProbe { JSONFragment[] entries; }
+	assert(app.tasks[owner].history.rawAt(originalLength)
+		== jsonParse!MirrorProbe(frames[$ - 1]).entries[0].json);
+
+	write(buildPath(sidecarPath, "agent-" ~ parentId ~ ".meta.json"),
+		`{"description":"Parent","agentType":"general-purpose","toolUseId":"parent-launch","finished":true}`);
+	session = new ClaudeCodeSession(SessionConfig.init, sessionId);
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	session.onResourceDiscovered = &discover;
+	foreach (line; frames[3 .. $])
+		session.translateTestLine(line);
+	auto resources = app.resourceTasks[owner];
+	assert(resources.length == 2);
+	auto parent = resources[TaskResource(TaskResourceKind.claude_subagent, parentId)];
+	auto child = resources[TaskResource(TaskResourceKind.claude_subagent, childId)];
+	assert(app.tasks[parent].parentTid == owner && app.tasks[child].parentTid == parent);
+	assert(app.tasks[child].resourceRunState == ResourceRunState.finished);
+
+	enum orphan = `{"parentAgentId":"missing","description":"Orphan","agentType":"general-purpose","toolUseId":"orphan-launch"}`;
+	write(buildPath(sidecarPath, "agent-orphan.meta.json"), orphan);
+	write(buildPath(sidecarPath, "agent-sibling.meta.json"),
+		`{"description":"Sibling","agentType":"general-purpose","toolUseId":"sibling-launch"}`);
+	auto access = app.resolveTaskHistory(owner).requireAccess();
+	app.discoverResourceTasks(owner, access.agent.discoverResources(access, null));
+	resources = app.resourceTasks[owner];
+	assert(resources.length == 3);
+	auto sibling = resources[TaskResource(TaskResourceKind.claude_subagent, "sibling")];
+	assert(app.tasks[sibling].parentTid == owner);
+	assert(app.tasks[owner].history.length == originalLength + 2);
+	assert(app.tasks[owner].history.rawAt(originalLength + 1) == orphan);
+}
+
+@("Nested Claude transcript rows wait for allocation and preserve native order")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.algorithm : map;
+	import std.array : array;
+	import std.json : JSONValue, parseJSON;
+
+	enum capture = import("claude-virtual/nested-premetadata-capture.jsonl");
+	auto frames = capture.jsonlRows.array;
+	@JSONPartial static struct StartProbe
+	{
+		string session_id;
+		string parent_task_id;
+		string task_id;
+		string run_id;
+	}
+	@JSONPartial static struct MirrorProbe { JSONFragment[] entries; }
+	auto start = jsonParse!StartProbe(frames[0]);
+	auto beforeMetadata = jsonParse!MirrorProbe(frames[1]).entries.map!(row => parseJSON(row.json)).array;
+	auto metadata = jsonParse!MirrorProbe(frames[2]).entries[0].json;
+	auto resource = TaskResource(TaskResourceKind.claude_subagent, start.task_id);
+	auto ancestor = TaskResource(TaskResourceKind.claude_subagent, start.parent_task_id);
+	auto terminal = `{"type":"system","subtype":"task_notification","status":"completed","task_id":`
+		~ toJson(start.task_id) ~ `,"run_id":` ~ toJson(start.run_id) ~ "}";
+
+	foreach (mode; ["metadata", "sidecar", "owner exit", "missing sidecar"])
+	{
+		auto scratch = TestDir("a");
+		auto root = scratch.path;
+		auto fixture = new GatedSubmissionFixture(":memory:", root);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto owner = fixture.tid;
+		auto sidecars = buildPath(root, start.session_id ~ "-", "subagents");
+		mkdirRecurse(sidecars);
+		fixture.configureInitialSubmission(root);
+		app.tasks[owner].projectPath = root;
+		app.tasks[owner].agentName = "claude";
+		app.tasks[owner].agentSessionId = start.session_id;
+		auto agent = new ResourceSnapshotPathTestAgent;
+		app.agentsByName["claude"] = agent;
+		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: &app.lookupTask,
+			taskAgent: &app.taskAgent,
+		));
+		app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+			NativeHistoryProfile(AgentDriver.claude, root));
+		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			subscribers: (int) => cast(WebSocketAdapter[]) null,
+			getTask: &app.lookupTask,
+			resolveTaskHistory: &app.resolveTaskHistory,
+			publishTaskSnapshot: &app.broadcastTaskUpdate,
+			sendToSubscribed: &app.clientHub.sendToSubscribed,
+		));
+		write(buildPath(root, start.session_id ~ "-.jsonl"), "");
+		write(buildPath(sidecars, "agent-" ~ start.parent_task_id ~ ".meta.json"),
+			`{"description":"Parent","agentType":"general-purpose","toolUseId":"parent-launch"}`);
+		if (mode == "sidecar" || mode == "owner exit")
+			write(buildPath(sidecars, "agent-" ~ start.task_id ~ ".meta.json"), metadata);
+
+		auto session = new ClaudeCodeSession(SessionConfig.init, start.session_id);
+		session.onResourceDiscovered = (ref ResourceDiscovery discovery) =>
+			app.discoverLiveResourceTask(owner, discovery);
+		JSONValue[] routed;
+		session.onResourceRows = (TaskResource target, string[] rows) {
+			assert(target == resource && owner in app.resourceTasks);
+			auto resources = app.resourceTasks[owner];
+			auto child = resources[resource];
+			assert(app.tasks[child].parentTid == resources[ancestor]);
+			assert(app.tasks[child].resourceToolUseId == "toolu_mock_00002");
+			assert(app.tasks[child].resourceRunState == ResourceRunState.running);
+			routed ~= rows.map!(row => parseJSON(row)).array;
+		};
+
+		auto originalLength = app.tasks[owner].history.length;
+		session.translateTestLine(frames[0]);
+		session.translateTestLine(frames[1]);
+		assert(owner !in app.resourceTasks && !routed.length);
+		if (mode == "metadata")
+		{
+			session.translateTestLine(frames[2]);
+			assert(routed == beforeMetadata ~ parseJSON(metadata));
+		}
+		else if (mode == "owner exit")
+		{
+			session.finishTestResourceRows();
+			assert(routed == beforeMetadata);
+		}
+		else
+		{
+			session.translateTestLine(terminal);
+			if (mode == "sidecar")
+			{
+				assert(routed == beforeMetadata);
+				assert(app.tasks[app.resourceTasks[owner][resource]].resourceRunState == ResourceRunState.finished);
+			}
+			else
+			{
+				assert(!routed.length && owner !in app.resourceTasks);
+				assert(app.tasks[owner].history.length == originalLength + 1);
+				assert(parseJSON(app.tasks[owner].history.rawAt(originalLength)) == beforeMetadata[0]);
+			}
+		}
 	}
 }
 
@@ -25489,7 +25855,7 @@ unittest
 			},
 			resourceFeedActivity: &app.recordResourceFeedActivity,
 		));
-		auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "child"),
+		auto discovery = claudeResourceDiscovery("child",
 			title: "Child");
 		auto path = buildPath(root, "owner-session-child.jsonl");
 		enum prefix = `{"type":"turn/stop","uuid":"disk"}`;
@@ -25501,7 +25867,7 @@ unittest
 		}
 		if (scenario == "unopened")
 			discovery.runState = ResourceRunState.finished;
-		if (scenario == "run-state recovery")
+		if (scenario == "run-state recovery" || scenario == "exit")
 			discovery.runState = ResourceRunState.running;
 		auto tid = app.allocateResourceTasks(owner, [discovery])[0];
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing
@@ -25804,8 +26170,10 @@ unittest
 			write(path, prefix ~ "\n");
 			request(1);
 			auto start = fixture.socket.sent.length;
+			assert(app.tasks[tid].resourceRunState == ResourceRunState.running);
 			fixture.session.deliverServerExit(0);
 			drainNextTicks();
+			assert(app.tasks[tid].resourceRunState == ResourceRunState.unknown);
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
 			assert(app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);

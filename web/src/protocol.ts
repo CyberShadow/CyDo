@@ -339,6 +339,7 @@ export interface TaskListEntry {
   resource_kind?: Exclude<TaskResourceKind, "whole_session"> | null;
   resource_id?: string | null;
   resource_missing?: boolean;
+  tool_use_id?: string | null;
 }
 export interface TasksListMessage {
   type: "tasks_list";

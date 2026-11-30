@@ -429,19 +429,28 @@ struct Persistence
 	}
 
 	int allocateResourceTask(int ownerTid, int parentTid, string kind, string id,
-		string relationType, string title, string status)
+		string relationType, string title, string status, string toolUseId = null)
 	{
 		import std.datetime : Clock;
+		import cydo.protocol : TaskResourceKind;
+		import std.exception : enforce;
+
+		enforce(kind != TaskResourceKind.claude_subagent || toolUseId.length > 0,
+			"Claude subagent requires its launch tool-use ID");
 
 		auto createdAt = Clock.currStdTime;
-		db.stmt!("INSERT INTO tasks (parent_tid, resource_kind, resource_id, relation_type, title, status, "
+		db.stmt!("INSERT INTO tasks (parent_tid, resource_kind, resource_id, resource_tool_use_id, relation_type, title, status, "
 			~ "workspace, project_path, agent_type, created_at, last_active) "
-			~ "SELECT ?, ?, ?, ?, ?, ?, workspace, project_path, agent_type, ?, ? FROM tasks WHERE tid = ? "
+			~ "SELECT ?, ?, ?, ?, ?, ?, ?, workspace, project_path, agent_type, ?, ? FROM tasks WHERE tid = ? "
 			~ "ON CONFLICT(parent_tid, resource_kind, resource_id) WHERE resource_kind != '' DO NOTHING")
-			.exec(parentTid, kind, id, relationType, title, status, createdAt, createdAt, ownerTid);
-		foreach (int tid; db.stmt!"SELECT tid FROM tasks WHERE parent_tid = ? AND resource_kind = ? AND resource_id = ?"
-			.iterate(parentTid, kind, id))
+			.exec(parentTid, kind, id, toolUseId.length ? toolUseId : "", relationType, title, status, createdAt, createdAt, ownerTid);
+		foreach (int tid, string storedToolUseId;
+			db.stmt!"SELECT tid, resource_tool_use_id FROM tasks WHERE parent_tid = ? AND resource_kind = ? AND resource_id = ?"
+				.iterate(parentTid, kind, id))
+		{
+			enforce(storedToolUseId == toolUseId, "Virtual task launch tool-use ID changed");
 			return tid;
+		}
 		assert(0, "Resource allocation did not produce a task row");
 	}
 
@@ -589,6 +598,7 @@ struct Persistence
 		bool firstSubmissionAccepted;
 		string resourceKind;
 		string resourceId;
+		string resourceToolUseId;
 	}
 
 	TaskRow[] loadTasks()
@@ -597,11 +607,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId);
 		}
 		return result;
 	}

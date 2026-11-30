@@ -150,6 +150,7 @@ export function taskStateFromEntry(
   const resource = {
     resourceKind: entry.resource_kind || undefined,
     resourceId: entry.resource_id || undefined,
+    resourceToolUseId: entry.tool_use_id || undefined,
     resourceMissing: entry.resource_missing || false,
   };
   if (!existing || !existingUuid) {

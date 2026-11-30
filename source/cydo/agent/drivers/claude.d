@@ -22,7 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
-import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
@@ -55,6 +55,23 @@ package(cydo) string normalizeClaudeEffort(string effort)
 }
 
 /// Agent descriptor for Claude Code CLI.
+@JSONPartial private struct ClaudeSubagentMetadata
+{
+	@JSONOptional string parentAgentId;
+	@JSONOptional string description;
+	string agentType;
+	string toolUseId;
+	@JSONOptional bool finished;
+
+	void identify(ref ResourceDiscovery discovery) const
+	{
+		enforce(toolUseId.length > 0, "Claude subagent metadata requires a launch tool-use ID");
+		discovery.parentId = parentAgentId;
+		discovery.title = description.length ? description : agentType;
+		discovery.toolUseId = toolUseId;
+	}
+}
+
 class ClaudeCodeAgent : Agent
 {
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
@@ -89,7 +106,7 @@ class ClaudeCodeAgent : Agent
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.claude_subagent)
-			return TaskCapabilities(manage: true, interrupt: state.ownerAlive && state.resourceRunning);
+			return TaskCapabilities(manage: true);
 		if (kind == TaskResourceKind.claude_pre_undo)
 			return TaskCapabilities(manage: true, fork: true);
 		assert(kind == TaskResourceKind.whole_session);
@@ -1042,7 +1059,58 @@ class ClaudeCodeAgent : Agent
 
 	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
 	{
-		return null;
+		import std.file : dirEntries, exists, readText, SpanMode;
+		import std.path : baseName, buildPath, stripExtension;
+
+		auto subagents = buildPath(owner.path.stripExtension, "subagents");
+		if (!exists(subagents))
+			return null;
+
+		ResourceDiscovery[] discoveries;
+		foreach (entry; dirEntries(subagents, "agent-*.meta.json", SpanMode.shallow))
+		{
+			auto source = readText(entry.name);
+			auto metadata = jsonParse!ClaudeSubagentMetadata(source);
+			auto filename = baseName(entry.name);
+			auto id = filename["agent-".length .. $ - ".meta.json".length];
+			auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id),
+				runState: metadata.finished ? ResourceRunState.finished : ResourceRunState.unknown,
+				discoverySource: source);
+			metadata.identify(discovery);
+			discoveries ~= discovery;
+		}
+		return discoveries;
+	}
+
+	@("Claude subagent history discovery uses sidecar parent IDs")
+	unittest
+	{
+		import std.file : mkdirRecurse, write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("cl");
+		auto root = scratch.path;
+		auto directory = buildPath(root, "session", "subagents");
+		mkdirRecurse(directory);
+		write(buildPath(directory, "agent-a1.meta.json"),
+			`{"description":"Parent","agentType":"general-purpose","toolUseId":"launch-parent"}`);
+		write(buildPath(directory, "agent-a2.meta.json"),
+			`{"parentAgentId":"a1","agentType":"Explore","finished":true,"toolUseId":"launch-child"}`);
+
+		auto agent = new ClaudeCodeAgent;
+		auto owner = HistoryAccess(agent, NativeHistoryProfile.init, "session", buildPath(root, "session.jsonl"));
+		ResourceDiscovery[string] discoveries;
+		foreach (discovery; agent.discoverResources(owner, null))
+			discoveries[discovery.resource.id] = discovery;
+		assert(discoveries.length == 2);
+		assert(discoveries["a1"].parentId is null);
+		assert(discoveries["a1"].title == "Parent");
+		assert(discoveries["a1"].toolUseId == "launch-parent");
+		assert(discoveries["a1"].runState == ResourceRunState.unknown);
+		assert(discoveries["a2"].parentId == "a1");
+		assert(discoveries["a2"].title == "Explore");
+		assert(discoveries["a2"].toolUseId == "launch-child");
+		assert(discoveries["a2"].runState == ResourceRunState.finished);
 	}
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
@@ -2114,6 +2182,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private Promise!bool rewindProbe_;
 	private void delegate() idleOperationsChangedHandler_;
 	private void delegate(const(string)[]) transcriptRowsHandler_;
+	private struct SubagentRuns
+	{
+		ResourceDiscovery current;
+		bool[string] seenRunIds;
+		string[] pendingRows;
+	}
+	private SubagentRuns[string] subagentRuns_;
 	/// Probe outcomes by CLI version, shared by all sessions of this process.
 	private static bool[string] rewindSupportByVersion_;
 
@@ -2276,6 +2351,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			.canFind("--add-dir"));
 	}
 
+	version (unittest)
+	this(SessionConfig config, string resumeSessionId)
+	{
+		agentName_ = config.agentName;
+		resumeSessionId_ = resumeSessionId;
+	}
+
 	this(string executablePath, string resumeSessionId = null, string[] wrapperPrefix = null,
 		string mcpConfigPath = null, SessionConfig config = SessionConfig.init,
 		void delegate(string sessionId, string cwd) historyPathRegistrar = null,
@@ -2327,6 +2409,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			pendingControlRequests_ = null;
 			foreach (_, request; unanswered)
 				request.promise.reject(new ClaudeControlClosed);
+			resolvePendingSubagentRows();
 			if (exitHandler)
 				exitHandler(status);
 		};
@@ -3329,6 +3412,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		JSONFragment event, operation, content, abandoned_blocks, origin;
 	}
 
+	version (unittest)
+	void translateTestLine(string rawLine)
+	{
+		translateLiveLine(rawLine);
+	}
+
 	package(cydo) void translateLiveLine(string rawLine)
 	{
 		import std.datetime : Clock;
@@ -3507,6 +3596,9 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		else if (probe.type == "assistant")
 			turnProcessing_ = true;
 
+		if (probe.type == "system" && resourceDiscovered !is null)
+			observeSubagentLifecycle(probe.subtype, rawLine);
+
 		switch (probe.type)
 		{
 			case "assistant":
@@ -3569,9 +3661,98 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		emitEvent(TranslatedEvent(toJson(notice), rawLine));
 	}
 
+	version (unittest)
+	void finishTestResourceRows()
+	{
+		resolvePendingSubagentRows();
+	}
+
+	private void resolvePendingSubagentRows()
+	{
+		foreach (ref agent; subagentRuns_)
+			if (!agent.current.toolUseId.length)
+				resolveUnallocatedSubagent(agent, agent.current.discoverySource);
+	}
+
+	private void resolveUnallocatedSubagent(ref SubagentRuns agent, string source)
+	{
+		auto discovery = agent.current;
+		discovery.discoverySource = agent.pendingRows.length ? agent.pendingRows[0] : source;
+		publishPendingSubagentRows(agent, discovery);
+	}
+
+	private void publishPendingSubagentRows(ref SubagentRuns agent, ResourceDiscovery discovery)
+	{
+		auto rows = agent.pendingRows;
+		agent.pendingRows = null;
+		if (!resourceDiscovered(discovery))
+			return;
+		agent.current = discovery;
+		if (rows.length && resourceRows !is null)
+			resourceRows(discovery.resource, rows);
+	}
+
+	private void observeSubagentLifecycle(string subtype, string rawLine)
+	{
+		if (subtype == "task_started")
+		{
+			@JSONPartial static struct Started
+			{
+				string task_id;
+				@JSONOptional string task_type;
+				@JSONOptional string run_id;
+			}
+			auto started = jsonParse!Started(rawLine);
+			if (started.task_type != "local_agent")
+				return;
+			enforce(started.run_id.length > 0, "Claude subagent start requires a run ID");
+			auto agent = &subagentRuns_.require(started.task_id,
+				SubagentRuns(ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, started.task_id))));
+			if (started.run_id in agent.seenRunIds)
+				return;
+			agent.seenRunIds[started.run_id] = true;
+			auto run = &agent.current;
+			run.runId = started.run_id;
+			run.runState = ResourceRunState.running;
+			if (run.toolUseId.length)
+				resourceDiscovered(*run);
+			else
+				run.discoverySource = rawLine;
+		}
+		else if (subtype == "task_notification")
+		{
+			@JSONPartial static struct Notification
+			{
+				string task_id;
+				string status;
+				@JSONOptional string run_id;
+			}
+			auto notification = jsonParse!Notification(rawLine);
+			auto agent = notification.task_id in subagentRuns_;
+			if (agent !is null && agent.current.runId == notification.run_id
+				&& agent.current.runState == ResourceRunState.running)
+			{
+				auto run = &agent.current;
+				ResourceRunState state;
+				switch (notification.status)
+				{
+					case "running": state = ResourceRunState.running; break;
+					case "completed": state = ResourceRunState.finished; break;
+					case "failed", "killed", "stopped": state = ResourceRunState.failed; break;
+					default: assert(false, "Unknown Claude subagent outcome: " ~ notification.status);
+				}
+				if (state != ResourceRunState.running && !run.toolUseId.length)
+					resolveUnallocatedSubagent(*agent, rawLine);
+				run.runState = state;
+				if (run.toolUseId.length)
+					resourceDiscovered(*run);
+			}
+		}
+	}
+
 	private void handleTranscriptMirror(string rawLine)
 	{
-		import std.algorithm.searching : startsWith;
+		import std.algorithm.searching : endsWith, startsWith;
 		import std.path : baseName, extension, isAbsolute, stripExtension;
 		import std.uuid : UUID;
 		import ae.utils.serialization.serialization : isProtocolArray;
@@ -3643,6 +3824,39 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				"Claude transcript mirror path belongs to another session: " ~ filePath);
 			foreach (row; rows)
 				enforce(row.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
+			auto filename = baseName(filePath);
+			if (!filename.endsWith(".jsonl"))
+				return;
+			enforce(filename.startsWith("agent-") && filename.length > "agent-.jsonl".length,
+				"Invalid Claude subagent transcript filename: " ~ filename);
+			auto id = filename["agent-".length .. $ - ".jsonl".length];
+			auto resource = TaskResource(TaskResourceKind.claude_subagent, id);
+			if (auto agent = id in subagentRuns_)
+			{
+				auto discovery = agent.current;
+				foreach (entry; rows)
+				{
+					if (jsonParse!RowProbe(entry).type != "agent_metadata")
+						continue;
+					auto metadata = jsonParse!ClaudeSubagentMetadata(entry);
+					if (discovery.toolUseId.length)
+						enforce(discovery.toolUseId == metadata.toolUseId, "Claude subagent launch tool-use ID changed");
+					else
+					{
+						metadata.identify(discovery);
+						discovery.discoverySource = entry;
+					}
+				}
+				if (!agent.current.toolUseId.length)
+				{
+					agent.pendingRows ~= rows;
+					if (discovery.toolUseId.length)
+						publishPendingSubagentRows(*agent, discovery);
+					return;
+				}
+			}
+			if (id in subagentRuns_ && resourceRows !is null)
+				resourceRows(resource, rows);
 			return;
 		}
 
@@ -4362,6 +4576,115 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				emitEvent(TranslatedEvent(toJson(ev), rawLine));
 			}
 		}
+	}
+}
+
+@("Claude live discovery tracks local-agent starts and outcomes")
+unittest
+{
+	auto session = new ClaudeCodeSession("true", "owner");
+	scope (exit) killAndAwaitExit(session);
+	ResourceDiscovery[] discoveries;
+	session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+		if (!discovery.toolUseId.length)
+			return false;
+		discoveries ~= discovery;
+		return true;
+	};
+	session.translateLiveLine(`{"type":"system","subtype":"task_started","task_id":"a2",`
+		~ `"task_type":"local_agent","parent_task_id":"a1","description":"Nested","run_id":"r1"}`);
+	assert(discoveries.length == 0);
+	enum metadata = `{"type":"agent_metadata","toolUseId":"launch-child","parentAgentId":"a1",`
+		~ `"agentType":"general-purpose","description":"Nested"}`;
+	session.translateLiveLine(`{"type":"transcript_mirror","filePath":"/p/owner/subagents/agent-a2.jsonl",`
+		~ `"entries":[` ~ metadata ~ `]}`);
+	assert(discoveries == [ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "a2"),
+		"a1", "Nested", ResourceRunState.running, toolUseId: "launch-child", runId: "r1",
+		discoverySource: metadata)]);
+	session.translateLiveLine(`{"type":"system","subtype":"task_started","task_id":"b1",`
+		~ `"task_type":"local_bash","parent_task_id":"a2","description":"Bash"}`);
+	session.translateLiveLine(`{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}`);
+	assert(discoveries.length == 1);
+	session.translateLiveLine(`{"type":"system","subtype":"task_notification","task_id":"a2","status":"completed","run_id":"r1"}`);
+	assert(discoveries.length == 2);
+	auto expected = discoveries[0];
+	expected.runState = ResourceRunState.finished;
+	assert(discoveries[1] == expected);
+}
+
+@("Claude revival discovery preserves the original launch tool-use ID")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	enum capture = import("claude-virtual/revived-live-routing.jsonl");
+	auto session = new ClaudeCodeSession("true", "bf744ec4-a162-47c2-9674-9af17b75f05e");
+	scope (exit) killAndAwaitExit(session);
+	ResourceDiscovery[] discoveries;
+	session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+		if (!discovery.toolUseId.length)
+			return false;
+		discoveries ~= discovery;
+		return true;
+	};
+	foreach (line; capture.jsonlRows)
+		session.translateLiveLine(line);
+	assert(discoveries.length == 2);
+	foreach (discovery; discoveries)
+	{
+		assert(discovery.resource.id == "aed2b82bd39699839");
+		assert(discovery.toolUseId == "toolu_mock_00001");
+	}
+}
+
+@("Native nested revival preserves launch identity across both runs")
+unittest
+{
+	import std.array : array;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	enum capture = import("claude-virtual/nested-revival-lifecycle.jsonl");
+	auto frames = capture.jsonlRows.array;
+	foreach (first; [0, 3])
+	{
+		auto session = new ClaudeCodeSession(SessionConfig.init, "a2da1062-38b2-432a-8b54-f39ce9259971");
+		ResourceDiscovery[] discoveries;
+		TranslatedEvent[] output;
+		session.onOutput = (TranslatedEvent event) { output ~= event; };
+		session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+			if (!discovery.toolUseId.length)
+				return false;
+			discoveries ~= discovery;
+			return true;
+		};
+		foreach (i, line; frames[first .. $])
+		{
+			if (first == 0 && i == 4)
+			{
+				auto previous = output.length;
+				session.translateLiveLine(frames[0]);
+				assert(output.length == previous + 1 && output[$ - 1].raw == frames[0]);
+			}
+			session.translateLiveLine(line);
+		}
+		assert(discoveries.length == (first == 0 ? 4 : 1));
+		foreach (discovery; discoveries)
+		{
+			assert(discovery.resource.id == "a3663792fbd53334f");
+			assert(discovery.parentId == "a1d9b13e52d65fce9");
+			assert(discovery.title == "test subtask");
+			assert(discovery.toolUseId == "toolu_mock_00002");
+		}
+		if (first == 0)
+		{
+			assert(discoveries[0].runId == "0mx31t9vs-4190e74d");
+			assert(discoveries[1].runId == discoveries[0].runId);
+			assert(discoveries[1].runState == ResourceRunState.finished);
+			assert(discoveries[2].runId == "0mx31tbpt-d83e6e55");
+			assert(discoveries[2].runState == ResourceRunState.running);
+		}
+		assert(discoveries[$ - 1].runId == "0mx31tbpt-d83e6e55");
+		assert(discoveries[$ - 1].runState == ResourceRunState.finished);
 	}
 }
 

@@ -43,7 +43,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.taskType, td.entryPoint, td.agentName, driver, runtimeAgent is null ? null : to!string(runtimeAgent.driver), usageProfile, usageModel,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, DraftImageList(td.draftImages, draftImagesSeq), td.error,
 		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides,
-		importWorkspaces, importUnavailableReason, capabilities, cast(string) td.resource.kind, td.resource.id, td.resourceMissing);
+		importWorkspaces, importUnavailableReason, capabilities, cast(string) td.resource.kind, td.resource.id, td.resourceMissing, td.resourceToolUseId);
 }
 
 unittest
@@ -526,7 +526,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, "completed", 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_kind":null,"resource_id":null,"resource_missing":false}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_kind":null,"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

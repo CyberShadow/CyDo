@@ -195,10 +195,10 @@ import cydo.domain.tasks.model : ResourceDiscovery, TaskResource;
 mixin template ResourceSessionCallbacks()
 {
 	import cydo.domain.tasks.model : ResourceDiscovery, TaskResource;
-	private void delegate(ResourceDiscovery[]) resourceDiscovered;
+	private bool delegate(ref ResourceDiscovery) resourceDiscovered;
 	private void delegate(TaskResource, string[]) resourceRows;
 
-	@property void onResourceDiscovered(void delegate(ResourceDiscovery[]) callback)
+	@property void onResourceDiscovered(bool delegate(ref ResourceDiscovery) callback)
 	{
 		resourceDiscovered = callback;
 	}
@@ -277,7 +277,8 @@ interface AgentSession
 	/// Callback: called for each translated event from the agent.
 	@property void onOutput(void delegate(TranslatedEvent) dg);
 
-	@property void onResourceDiscovered(void delegate(ResourceDiscovery[]) callback);
+	/// Accept a live discovery, completing deferred launch identity before rows are delivered.
+	@property void onResourceDiscovered(bool delegate(ref ResourceDiscovery) callback);
 	@property void onResourceRows(void delegate(TaskResource, string[]) callback);
 
 	/// Callback: called for each line of stderr from the agent.

@@ -1916,6 +1916,9 @@ struct ResourceDiscovery
 	string title;
 	ResourceRunState runState;
 	Nullable!bool directInput;
+	string toolUseId;
+	string runId;
+	string discoverySource;
 }
 
 int ownerTid(scope const ref TaskData task, scope TaskData* delegate(int) lookup)
@@ -1963,6 +1966,7 @@ struct TaskData
 	string agentName = "claude";
 	int parentTid;
 	TaskResource resource;
+	string resourceToolUseId;
 	ResourceRunState resourceRunState;
 	Nullable!bool resourceDirectInput;
 	bool resourceMissing;
@@ -2711,6 +2715,7 @@ struct TaskListEntry
 	string resource_kind;
 	string resource_id;
 	bool resource_missing;
+	string tool_use_id;
 }
 
 struct EntryPointEntry
