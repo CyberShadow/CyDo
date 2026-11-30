@@ -15,8 +15,9 @@ import ae.utils.time.types : AbsTime;
 import cydo.agent.drivers.codex.app_server : extractCodexErrorMessage;
 import cydo.agent.drivers.codex.rollout : extractCommandInput;
 import cydo.agent.drivers.codex.user_message : isCodexContextualFragment, isCodexPermissionsInstructionsText;
-import cydo.agent.drivers.codex.rpc : SO, ThreadItem, ThreadItemEntry, ThreadMetadata, Turn;
+import cydo.agent.drivers.codex.rpc : ItemCompletedParams, ItemStartedParams, SO, ThreadItem, ThreadItemEntry, ThreadMetadata, Turn;
 import cydo.foundation.system.framing : isSystemFramed;
+import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol : ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemResultEvent, ItemStartedEvent, SessionCompactedEvent,
 	SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent,
@@ -30,6 +31,24 @@ void attachUserBoundary(ref ItemStartedEvent event, string turnId, bool isContex
 	seenUserMessage = true;
 	if (!isContext && turnId.length > 0)
 		event.history_boundary = HistoryBoundary("before:" ~ turnId, HistoryBoundaryKind.user);
+}
+
+/// V1 collaboration items are tool calls. V2 also reports child lifecycle
+/// changes; only a known action issued in the current turn represents work.
+TranslatedEvent.TurnActivity itemStartActivity(ThreadItem item, bool inCurrentTurn)
+{
+	alias Activity = TranslatedEvent.TurnActivity;
+	if (item.type != "subAgentActivity")
+		return Activity.inferred;
+	if (inCurrentTurn)
+		switch (item.kind)
+		{
+			case "started", "interacted", "interrupted":
+				return Activity.inferred;
+			default:
+				break;
+		}
+	return Activity.notification;
 }
 
 /// The item_type CyDo displays a Codex item as. Item types CyDo does not
@@ -46,6 +65,75 @@ string threadItemEventType(string type)
 		default:
 			return "text";
 	}
+}
+
+private struct CollabAgentInput
+{
+	string prompt;
+	string[] receiverThreadIds;
+	string model;
+	string reasoningEffort;
+}
+
+private JSONFragment collabAgentInput(ThreadItem item)
+{
+	return JSONFragment(toJson(CollabAgentInput(
+		item.prompt, item.receiverThreadIds, item.model, item.reasoningEffort)));
+}
+
+private struct SubAgentActivityInput
+{
+	string kind;
+	string agentThreadId;
+	string agentPath;
+}
+
+private JSONFragment subAgentActivityInput(ThreadItem item)
+{
+	return JSONFragment(toJson(SubAgentActivityInput(item.kind, item.agentThreadId, item.agentPath)));
+}
+
+struct ChildSpawn
+{
+	string threadId;
+	string spawnerThreadId;
+	string title;
+}
+
+string codexChildTitle(string agentPath, string prompt, string agentNickname)
+{
+	import std.string : indexOf, lastIndexOf;
+
+	if (agentPath.length)
+		return agentPath[agentPath.lastIndexOf('/') + 1 .. $];
+	if (prompt.length)
+	{
+		auto newline = prompt.indexOf('\n');
+		return truncateTitle(newline < 0 ? prompt : prompt[0 .. newline], 80);
+	}
+	return agentNickname.length ? agentNickname : "Codex child thread";
+}
+
+ChildSpawn[] childSpawn(ItemStartedParams params)
+{
+	auto item = params.item;
+	if (item.type != "subAgentActivity" || item.kind != "started")
+		return [];
+	return [ChildSpawn(item.agentThreadId, params.threadId,
+		codexChildTitle(item.agentPath, null, null))];
+}
+
+ChildSpawn[] childSpawn(ItemCompletedParams params)
+{
+	auto item = params.item;
+	if (item.type != "collabAgentToolCall" || item.tool != "spawnAgent")
+		return [];
+
+	auto title = codexChildTitle(null, item.prompt, null);
+	ChildSpawn[] children;
+	foreach (threadId; item.receiverThreadIds)
+		children ~= ChildSpawn(threadId, params.threadId, title);
+	return children;
 }
 
 /// The item/started event of any item except a user message or a context
@@ -100,9 +188,11 @@ ItemStartedEvent itemStartedEvent(ThreadItem item)
 			break;
 		case "collabAgentToolCall":
 			ev.name = item.tool;
+			ev.input = collabAgentInput(item);
 			break;
 		case "subAgentActivity":
 			ev.name = item.type;
+			ev.input = subAgentActivityInput(item);
 			break;
 		default:
 			break;
@@ -130,6 +220,7 @@ unittest
 		"startedAtMs":1795947027221,"completedAtMs":1795947027236
 	}`);
 	assert(spawn.extras.length == 0);
+	assert(itemStartActivity(spawn, true) == TranslatedEvent.TurnActivity.inferred);
 	assert(spawn.agentsStates[spawn.receiverThreadIds[0]].status == "pendingInit");
 	auto started = itemStartedEvent(spawn);
 	assert(started.item_type == "tool_use" && started.name == "spawnAgent");
@@ -143,6 +234,14 @@ unittest
 	assert(activity.extras.length == 0);
 	started = itemStartedEvent(activity);
 	assert(started.item_type == "tool_use" && started.name == "subAgentActivity");
+	foreach (kind; ["started", "interacted", "interrupted", "completed", "forked"])
+	{
+		activity.kind = kind;
+		bool action = kind == "started" || kind == "interacted" || kind == "interrupted";
+		assert(itemStartActivity(activity, true) == (action
+			? TranslatedEvent.TurnActivity.inferred : TranslatedEvent.TurnActivity.notification));
+		assert(itemStartActivity(activity, false) == TranslatedEvent.TurnActivity.notification);
+	}
 }
 
 /// The text of a completed reasoning item: its raw content when Codex has it,
@@ -195,6 +294,11 @@ string[] itemCompletedEvents(ThreadItem item)
 	// so the frontend subtitle updates from the empty started-query to the real query.
 	if (item.type == "webSearch" && item.query)
 		ev.input = JSONFragment(`{"query":` ~ toJson(item.query) ~ `}`);
+
+	if (item.type == "collabAgentToolCall")
+		ev.input = collabAgentInput(item);
+	if (item.type == "subAgentActivity")
+		ev.input = subAgentActivityInput(item);
 
 	auto events = [toJson(ev)];
 	if (!isTool)
@@ -320,6 +424,9 @@ string[] itemCompletedEvents(ThreadItem item)
 			resEv.tool_result = JSONFragment(`{` ~ fields.join(",") ~ `}`);
 		}
 	}
+
+	if (item.type == "collabAgentToolCall")
+		resEv.tool_result = JSONFragment(`{"agentsStates":` ~ toJson(item.agentsStates) ~ `}`);
 
 	return events ~ toJson(resEv);
 }
@@ -1305,4 +1412,57 @@ unittest
 	assert(collectExceptionMsg(translateThreadHistory(thread, turns[0 .. 2], items, "SYSTEM"))
 		== "Codex item " ~ items[6].item.id ~ " belongs to turn " ~ turns[2].id
 			~ ", which the thread does not list");
+}
+
+// Collaboration signals only announce child threads at the spawn boundary.
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	@JSONPartial static struct Notification { JSONFragment params; }
+
+	enum childV2 = "01a22d90-2ed2-7dc2-bc9b-79149dde99b8";
+	enum ownerV2 = "01a22d90-2e6d-7ea2-9ee1-b3c5847cf777";
+	string[] v2;
+	foreach (line; collaborationV2.jsonlRows)
+		v2 ~= jsonParse!Notification(line).params.json;
+
+	assert(childSpawn(jsonParse!ItemStartedParams(v2[0]))
+		== [ChildSpawn(childV2, ownerV2, "spike_child")]);
+	foreach (index; [2, 4, 6, 8])
+		assert(childSpawn(jsonParse!ItemStartedParams(v2[index])).length == 0);
+	foreach (index; [1, 3, 5, 7, 9])
+		assert(childSpawn(jsonParse!ItemCompletedParams(v2[index])).length == 0);
+
+	enum childV1 = "01a22d90-2ec9-7bf0-802f-a2e4aae6e4bd";
+	enum ownerV1 = "01a22d90-2e4f-7621-a32f-6eb1365cec20";
+	string[] v1;
+	foreach (line; collaborationV1.jsonlRows)
+		v1 ~= jsonParse!Notification(line).params.json;
+
+	auto started = jsonParse!ItemStartedParams(v1[0]);
+	// A V1 start is ignored even if it already names a receiver.
+	started.item.receiverThreadIds = [childV1];
+	assert(childSpawn(started).length == 0);
+
+	auto completed = jsonParse!ItemCompletedParams(v1[1]);
+	assert(childSpawn(completed) == [ChildSpawn(childV1, ownerV1, "SPIKE_CHILD")]);
+	completed.item.receiverThreadIds = [childV1, "second-child"];
+	assert(childSpawn(completed) == [
+		ChildSpawn(childV1, ownerV1, "SPIKE_CHILD"),
+		ChildSpawn("second-child", ownerV1, "SPIKE_CHILD"),
+	]);
+	foreach (tool; ["sendInput", "wait", "closeAgent"])
+	{
+		completed.item.tool = tool;
+		assert(childSpawn(completed).length == 0, tool);
+	}
+}
+
+unittest
+{
+	assert(codexChildTitle("/root/spike_child", "prompt", "nickname") == "spike_child");
+	assert(codexChildTitle(null, "first line\nsecond line", "nickname") == "first line");
+	assert(codexChildTitle(null, null, "nickname") == "nickname");
+	assert(codexChildTitle(null, null, null) == "Codex child thread");
 }

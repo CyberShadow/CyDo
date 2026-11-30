@@ -3090,14 +3090,20 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		}
 
 		auto ev = itemStartedEvent(item);
+		auto translated = TranslatedEvent(toJson(ev), rawNotification);
+		auto inCurrentTurn = turnInProgress && activeTurnId_ == params.turnId;
+		translated.turnActivity = itemStartActivity(item, inCurrentTurn);
 		activeItemTypes_[item.id] = ev.item_type;
-		// Reset + capture text for result extraction. Text may arrive
-		// fully formed here (no deltas) or be empty with deltas following.
-		if (item.type == "agentMessage")
-			lastResultText_ = item.text;
-		hadItemsSinceLastStop_ = true;
+		if (translated.turnActivity != TranslatedEvent.TurnActivity.notification)
+		{
+			// Reset + capture text for result extraction. Text may arrive
+			// fully formed here (no deltas) or be empty with deltas following.
+			if (item.type == "agentMessage")
+				lastResultText_ = item.text;
+			hadItemsSinceLastStop_ = true;
+		}
 
-		output_.publish(TranslatedEvent(toJson(ev), rawNotification));
+		output_.publish(translated);
 	}
 
 	/// Handle any delta notification (text, thinking, or command output).
@@ -9102,4 +9108,154 @@ unittest // An operation reservation keeps the server alive after the task close
 		assert(cast(PlanUsageSourceClosed) failure);
 		assert(connection.sentMessages.length == 0);
 	}
+}
+
+// Collaboration notifications expose typed tool input and retain their View source.
+unittest
+{
+	import std.json : parseJSON;
+	import cydo.agent.drivers.codex.thread_items_fixtures : collaborationV1, collaborationV2;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	@JSONPartial static struct Notification { string method; JSONFragment params; }
+
+	void checkPair(string startLine, string completionLine, string name,
+		string startedInput, string completedInput, string result = null)
+	{
+		auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+		session.onLiveTurn = (string id) {};
+		TranslatedEvent[] events;
+		session.onOutput((TranslatedEvent event) { events ~= event; });
+
+		auto started = jsonParse!Notification(startLine);
+		assert(started.method == "item/started");
+		auto start = jsonParse!ItemStartedParams(started.params.json);
+		session.handleItemStarted(start, startLine);
+
+		auto completed = jsonParse!Notification(completionLine);
+		assert(completed.method == "item/completed");
+		session.handleItemCompleted(jsonParse!ItemCompletedParams(completed.params.json), completionLine);
+
+		assert(events.length == 3);
+		auto begin = parseJSON(events[0].translated);
+		auto end = parseJSON(events[1].translated);
+		auto toolResult = parseJSON(events[2].translated);
+		assert(begin["type"].str == "item/started" && begin["item_type"].str == "tool_use");
+		assert(begin["name"].str == name && begin["item_id"].str == start.item.id);
+		assert(begin["input"] == parseJSON(startedInput), begin["input"].toString());
+		assert(end["type"].str == "item/completed" && end["item_id"].str == start.item.id);
+		assert(end["input"] == parseJSON(completedInput), end["input"].toString());
+		assert(toolResult["type"].str == "item/result" && toolResult["item_id"].str == start.item.id);
+		if (result !is null)
+			assert(toolResult["tool_result"] == parseJSON(result));
+		assert(events[0].raw == startLine);
+		assert(events[1].raw == completionLine && events[2].raw == completionLine);
+	}
+
+	string[] v1;
+	foreach (line; collaborationV1.jsonlRows)
+		v1 ~= line;
+	assert(v1.length == 2);
+	checkPair(v1[0], v1[1], "spawnAgent",
+		`{"prompt":"SPIKE_CHILD","receiverThreadIds":[],"model":"","reasoningEffort":"medium"}`,
+		`{"prompt":"SPIKE_CHILD","receiverThreadIds":["01a22d90-2ec9-7bf0-802f-a2e4aae6e4bd"],"model":"codex-mini-latest","reasoningEffort":"medium"}`,
+		`{"agentsStates":{"01a22d90-2ec9-7bf0-802f-a2e4aae6e4bd":{"status":"pendingInit"}}}`);
+
+	string[] v2;
+	foreach (line; collaborationV2.jsonlRows)
+		v2 ~= line;
+	auto kinds = ["started", "completed", "interacted", "interacted", "interrupted"];
+	assert(v2.length == kinds.length * 2);
+	foreach (i, kind; kinds)
+	{
+		auto input = `{"kind":"` ~ kind
+			~ `","agentThreadId":"01a22d90-2ed2-7dc2-bc9b-79149dde99b8","agentPath":"/root/spike_child"}`;
+		checkPair(v2[i * 2], v2[i * 2 + 1], "subAgentActivity", input, input);
+	}
+}
+
+// A V2 child can report completion after the owner turn already ended.
+unittest
+{
+	import std.json : parseJSON;
+	import cydo.agent.drivers.codex.thread_items_fixtures : collaborationOwnerTurnsV2;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	@JSONPartial static struct Notification { string method; JSONFragment params; }
+
+	auto session = new CodexSession(cast(AppServerProcess) null, 1, SessionConfig.init, "SYSTEM");
+	session.onLiveTurn = (string id) {};
+	string[] turnEvents;
+	session.onOutput((TranslatedEvent event) {
+		auto payload = parseJSON(event.translated);
+		switch (payload["type"].str)
+		{
+			case "turn/stop":
+				turnEvents ~= "stop " ~ parseJSON(event.raw)["params"]["turnId"].str;
+				break;
+			case "turn/result":
+				assert(!payload["is_error"].boolean);
+				turnEvents ~= event.turnBoundary.anchor ~ " " ~ payload["result"].str;
+				break;
+			case "item/started":
+			case "item/completed":
+				auto item = parseJSON(event.raw)["params"]["item"];
+				if (item["type"].str == "subAgentActivity")
+				{
+					if (payload["type"].str == "item/started")
+						assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+					turnEvents ~= payload["type"].str ~ " " ~ item["kind"].str;
+				}
+				break;
+			default:
+				break;
+		}
+	});
+
+	string endedTurn;
+	foreach (line; collaborationOwnerTurnsV2.jsonlRows)
+	{
+		auto notification = jsonParse!Notification(line);
+		auto params = notification.params.json;
+		switch (notification.method)
+		{
+			case "turn/started":
+				// As accepting the turn/start response does.
+				session.turnInProgress = true;
+				session.handleTurnStarted(jsonParse!TurnStartedParams(params).turn, line);
+				break;
+			case "item/started":
+				auto started = jsonParse!ItemStartedParams(params);
+				session.handleItemStarted(started, line);
+				if (started.item.type == "subAgentActivity")
+					assert(endedTurn.length > 0 && started.turnId == endedTurn);
+				break;
+			case "item/agentMessage/delta":
+				session.handleDelta(jsonParse!DeltaParams(params), "text_delta", line);
+				break;
+			case "item/completed":
+				auto completed = jsonParse!ItemCompletedParams(params);
+				session.handleItemCompleted(completed, line);
+				if (completed.item.type == "subAgentActivity")
+					assert(endedTurn.length > 0 && parseJSON(params)["turnId"].str == endedTurn);
+				break;
+			case "thread/tokenUsage/updated":
+				session.handleTokenUsageUpdated(jsonParse!TokenUsageUpdatedParams(params), line);
+				break;
+			case "turn/completed":
+				auto turn = jsonParse!TurnCompletedParams(params);
+				session.handleTurnCompleted(turn, line);
+				endedTurn = turn.turn.id;
+				break;
+			default:
+				assert(false, notification.method);
+		}
+	}
+	enum firstTurn = "01a22d90-2e7f-7cf0-94ae-342972025f2a";
+	enum nextTurn = "01a22d90-2f51-7070-87c7-62203a487821";
+	assert(turnEvents == [
+		"stop " ~ firstTurn, "through:" ~ firstTurn ~ " SPIKE_PARENT reply",
+		"item/started completed", "item/completed completed",
+		"stop " ~ nextTurn, "through:" ~ nextTurn ~ " SPIKE_FOLLOW released",
+	], to!string(turnEvents));
 }

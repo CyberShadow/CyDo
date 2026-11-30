@@ -216,6 +216,9 @@ private PathAccess pathAccessFor(PathMode mode)
 
 private bool isAssistantTurnWork(TranslatedEvent ev)
 {
+	if (ev.turnActivity == TranslatedEvent.TurnActivity.notification)
+		return false;
+
 	@JSONPartial struct EventType
 	{
 		string type;
@@ -253,6 +256,11 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 
 unittest
 {
+	auto notification = TranslatedEvent(
+		`{"type":"item/started","item_id":"child","item_type":"tool_use"}`, null);
+	notification.turnActivity = TranslatedEvent.TurnActivity.notification;
+	assert(!isAssistantTurnWork(notification));
+
 	foreach (eventJson; [
 		`{"type":"turn/working"}`,
 		`{"type":"item/started","item_id":"text","item_type":"text"}`,

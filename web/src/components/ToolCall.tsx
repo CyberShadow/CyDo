@@ -2,6 +2,8 @@ import { useLayoutExternalStore } from "../useLayoutExternalStore";
 import { useTaskStore } from "../useTaskStore";
 import { lineageLookup } from "../taskProjections";
 import {
+  findResourceTask,
+  resourceOwnerTid,
   TaskIdentity,
   TaskLink,
   TaskLinkCaption,
@@ -1098,6 +1100,27 @@ function formatToolUseResult(
   );
 }
 
+function isCodexCollaboration(
+  name: string,
+  driver: string | undefined,
+  toolServer: string | undefined,
+  input: Record<string, unknown>,
+): boolean {
+  return (
+    toolIs(
+      name,
+      driver,
+      toolServer,
+      "codex/spawnAgent",
+      "codex/sendInput",
+      "codex/resumeAgent",
+      "codex/closeAgent",
+    ) ||
+    (toolIs(name, driver, toolServer, "codex/wait") &&
+      Array.isArray(input.receiverThreadIds))
+  );
+}
+
 type ToolInputContext = {
   streaming: boolean;
   result?: ToolResult;
@@ -1228,6 +1251,53 @@ const waitView: ToolInputView = (fields) => {
     ? null
     : { subtitle: subtitleTag(`cell ${cellId}`) };
 };
+
+/** Show the recognized fields of a Codex child thread item under readable
+ * labels. */
+function codexChildBody(rows: Array<[string, string | string[] | undefined]>) {
+  return formatGenericInput(
+    Object.fromEntries(rows.filter(([, value]) => value !== undefined)),
+  );
+}
+
+const codexSubAgentActivityView: ToolInputView = (fields) => {
+  const kind = fields.take("kind", text);
+  const agentPath = fields.take("agentPath", text);
+  const agentThreadId = fields.take("agentThreadId", text);
+  return {
+    subtitle: kind && agentPath && subtitleText(`${kind} ${agentPath}`),
+    body: codexChildBody([
+      ["Activity", kind],
+      ["Agent", agentPath],
+      ["Thread ID", agentThreadId],
+    ]),
+  };
+};
+
+const codexCollaborationView: ToolInputView = (fields) => {
+  const prompt = fields.take("prompt", text);
+  const receivers = fields.take(
+    "receiverThreadIds",
+    arrayOf(text, { nonEmpty: true }),
+  );
+  const model = fields.take("model", text);
+  const reasoningEffort = fields.take("reasoningEffort", text);
+  return {
+    subtitle: prompt && subtitleText(prompt.split("\n", 1)[0]),
+    body: codexChildBody([
+      ["Prompt", prompt],
+      ["Receivers", receivers],
+      ["Model", model],
+      ["Reasoning effort", reasoningEffort],
+    ]),
+  };
+};
+
+/** `wait` is both the code-mode cell wait and the collaboration wait. */
+const codexWaitView: ToolInputView = (fields, ctx, input) =>
+  Array.isArray(input.receiverThreadIds)
+    ? codexCollaborationView(fields, ctx, input)
+    : waitView(fields, ctx, input);
 
 const editView: ToolInputView = (fields, { result }) => {
   const oldString = fields.take("old_string", string);
@@ -1817,7 +1887,12 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "codex/fileChange": fileChangeView,
   "codex/apply_patch": applyPatchView,
   "codex/exec": execView,
-  "codex/wait": waitView,
+  "codex/wait": codexWaitView,
+  "codex/subAgentActivity": codexSubAgentActivityView,
+  "codex/spawnAgent": codexCollaborationView,
+  "codex/sendInput": codexCollaborationView,
+  "codex/resumeAgent": codexCollaborationView,
+  "codex/closeAgent": codexCollaborationView,
   "codex/webSearch": textSubtitle("query"),
   "codex/commandExecution": shellView(),
   "codex/local_shell_call": shellView(),
@@ -2535,6 +2610,30 @@ function ClaudeSubagentLink({
   );
 }
 
+function CodexChildLink({
+  taskTid,
+  threadId,
+}: {
+  taskTid: number;
+  threadId: string;
+}) {
+  const store = useTaskStore();
+  const childTid = useLayoutExternalStore(store.subscribeIndex("lineage"), () => {
+    const tasks = store.index("lineage");
+    const { byTid } = lineageLookup(tasks);
+    const viewedTask = byTid.get(taskTid);
+    if (!viewedTask) return undefined;
+    const getTask = (tid: number) => byTid.get(tid);
+    const ownerTid = resourceOwnerTid(viewedTask, getTask);
+    return ownerTid === undefined
+      ? undefined
+      : findResourceTask({ tasks, getTask }, ownerTid, "codex_thread", threadId)?.tid;
+  });
+  return childTid == null ? null : (
+    <TaskLink layout="chip" tid={childTid} testId="codex-child-open" />
+  );
+}
+
 export const ToolCall = memo(
   function ToolCall({
     name,
@@ -2583,6 +2682,21 @@ export const ToolCall = memo(
       spawnedTids: enrichment?.spawnedTids,
       streaming: streaming ?? false,
     });
+    const childThreadIds = toolIs(
+      name,
+      driver,
+      toolServer,
+      "codex/subAgentActivity",
+    )
+      ? typeof input.agentThreadId === "string"
+        ? [input.agentThreadId]
+        : []
+      : isCodexCollaboration(name, driver, toolServer, input) &&
+          Array.isArray(input.receiverThreadIds)
+        ? input.receiverThreadIds.filter(
+            (id): id is string => typeof id === "string",
+          )
+        : [];
     const viewPaths = onViewFile
       ? (inputView.filePaths ??
         getToolCallFilePaths(name, driver, toolServer, input))
@@ -2926,6 +3040,14 @@ export const ToolCall = memo(
             toolIs(name, driver, toolServer, "claude/Task", "claude/Agent") && (
               <ClaudeSubagentLink taskTid={taskTid} toolUseId={toolUseId} />
             )}
+          {taskTid !== undefined &&
+            childThreadIds.map((threadId) => (
+              <CodexChildLink
+                key={threadId}
+                taskTid={taskTid}
+                threadId={threadId}
+              />
+            ))}
           {targetTid !== undefined && (
             <TaskLink
               layout="chip"

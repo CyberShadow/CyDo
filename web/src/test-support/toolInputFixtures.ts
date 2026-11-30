@@ -86,6 +86,12 @@ const questionMarkdown =
         : { selector: section, absent: `${selector} p` }
       : undefined;
 
+const collaboration = {
+  prompt: "Sample collaboration prompt",
+  receiverThreadIds: ["sample-receiver"],
+  model: "sample-model",
+  reasoningEffort: "sample-effort",
+};
 const question = {
   sample: {
     questions: [
@@ -166,6 +172,35 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "wait",
     driver: "codex",
     sample: { cell_id: "sample-cell" },
+  },
+  "codex/subAgentActivity": {
+    name: "subAgentActivity",
+    driver: "codex",
+    sample: {
+      kind: "sample-kind",
+      agentPath: "/sample/agent",
+      agentThreadId: "sample-thread",
+    },
+  },
+  "codex/spawnAgent": {
+    name: "spawnAgent",
+    driver: "codex",
+    sample: collaboration,
+  },
+  "codex/sendInput": {
+    name: "sendInput",
+    driver: "codex",
+    sample: collaboration,
+  },
+  "codex/resumeAgent": {
+    name: "resumeAgent",
+    driver: "codex",
+    sample: collaboration,
+  },
+  "codex/closeAgent": {
+    name: "closeAgent",
+    driver: "codex",
+    sample: collaboration,
   },
   "codex/webSearch": {
     name: "webSearch",
