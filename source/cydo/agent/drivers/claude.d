@@ -5322,6 +5322,7 @@ private mixin template ClaudeAssistantUnhandledFields()
 	@JSONOptional string task_description;
 	@JSONOptional string request_id;
 	@JSONOptional JSONFragment wire_tool_inputs;
+	@JSONOptional JSONFragment wire_ingest_context;
 	// Session file only
 	@JSONOptional string requestedModel;
 	@JSONOptional string madeBy;
@@ -5339,6 +5340,7 @@ private mixin template ClaudeAssistantUnhandledFields()
 	@JSONOptional JSONFragment thinkingDurationMs;
 	@JSONOptional JSONFragment wireToolInputs;
 	@JSONOptional JSONFragment wireIngestContext;
+	@JSONOptional bool dataFlowOn;
 	@JSONOptional JSONFragment serverClassifierRequest;
 	@JSONOptional string sessionKind;
 	@JSONOptional JSONFragment apiErrorCode;
@@ -9246,4 +9248,39 @@ unittest
 	}
 	foreach (input; ["[null]", "{}"])
 		assert(translatedEventHead(translateStopHookSummary(prefix ~ input ~ "}")).type == "agent/unrecognized");
+}
+
+@("Claude live assistant ignores wire ingest context")
+unittest
+{
+	enum assistant = `{"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"answer"}]}`;
+	string[] translate(string fields)
+	{
+		auto session = new ClaudeCodeSession("true");
+		scope(exit) stopAndAwaitExit(session);
+		string[] events;
+		session.onOutput = (TranslatedEvent event) { events ~= event.translated; };
+		session.translateLiveLine(assistant ~ fields ~ "}");
+		return events;
+	}
+
+	auto baseline = translate("");
+	assert(baseline.length > 0 && translatedEventHead(baseline[$ - 1]).type == "turn/delta");
+	assert(translate(`,"wire_ingest_context":{"source":"test"}`) == baseline);
+}
+
+@("Claude history assistant ignores wire ingest context and data flow metadata")
+unittest
+{
+	enum assistant = `{"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"answer"}]}`;
+	auto baseline = translateClaudeHistoryEvent(assistant ~ "}");
+	assert(baseline.length == 3 && translatedEventHead(baseline[$ - 1].translated).type == "turn/stop");
+
+	foreach (fields; [`,"wireIngestContext":{"source":"test"}`, `,"dataFlowOn":true`])
+	{
+		auto events = translateClaudeHistoryEvent(assistant ~ fields ~ "}");
+		assert(events.length == baseline.length, fields);
+		foreach (i, event; events)
+			assert(event.translated == baseline[i].translated, fields);
+	}
 }

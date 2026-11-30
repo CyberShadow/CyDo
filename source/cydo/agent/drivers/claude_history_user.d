@@ -36,6 +36,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 	@JSONOptional bool isReplay;
 	@JSONOptional bool isSynthetic;
 	@JSONOptional bool isMeta;
+	@JSONOptional bool dataFlowOn;
 	@JSONOptional bool isSteering;
 	@JSONOptional bool pending;
 	@JSONOptional string parent_tool_use_id;
