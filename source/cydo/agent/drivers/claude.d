@@ -6472,6 +6472,8 @@ private string normalizeTurnResult(string rawLine)
 		@JSONOptional string terminal_reason;
 		@JSONOptional bool stopped_by_permission_check;
 		@JSONOptional string credential_expires_at;
+		// Sanitized name of the local slash command. CyDo already shows the command and its output.
+		@JSONOptional string local_command;
 		// TODO: Claude Code result fields not used yet
 		@JSONOptional JSONFragment origin;
 		@JSONOptional JSONFragment subagent_stats;
@@ -6590,6 +6592,16 @@ unittest
 		assert(translated.canFind(`"result":"first-undo-kept"`), translated);
 		assert(!translated.canFind(`"extras"`), translated);
 	}
+}
+
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	auto translated = normalizeTurnResult(`{"type":"result","subtype":"success",`
+		~ `"is_error":false,"local_command":"effort"}`);
+	assert(translated.canFind(`"type":"turn/result"`), translated);
+	assert(!translated.canFind(`"extras"`), translated);
 }
 
 /// Map Claude's `terminal_reason` (why its query loop ended).
