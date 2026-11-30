@@ -5106,7 +5106,7 @@ unittest
 	}
 }
 
-@("Claude replay ignores empty membership and unrelated metadata on ordinary rows")
+@("Claude whole-session replay ignores detached rows and irrelevant merge metadata")
 unittest
 {
 	import std.array : join;
@@ -5189,6 +5189,11 @@ unittest
 	auto assistantWithMembers = rows.dup;
 	assistantWithMembers[1] = `{"mergedSendUuids":["member"],` ~ rows[1][1 .. $];
 	assert(replay(assistantWithMembers) == ordinary);
+
+	// Whole-session replay still discards detached rows and joins assistant fragments.
+	enum detached = `{"type":"user","uuid":"detached","isSidechain":true,"isMeta":true,`
+		~ `"origin":{"kind":"coordinator"},"message":{"role":"user","content":"continue subagent"}}`;
+	assert(replay(rows[0 .. 1] ~ [detached] ~ rows[1 .. $]) == ordinary);
 
 	string[] mismatches;
 	foreach (fields; [

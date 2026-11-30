@@ -1945,6 +1945,7 @@ EOF
                 backendFiles
                 ./defs
                 ./tests/data/claude-repeated-user-uuid.ldjson
+                ./tests/data/claude-virtual
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/user-reference-streams.json

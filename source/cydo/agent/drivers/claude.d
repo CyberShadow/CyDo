@@ -392,6 +392,15 @@ class ClaudeCodeAgent : Agent
 
 	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 	{
+		if (target.kind == TaskResourceKind.claude_subagent)
+		{
+			import std.algorithm : all;
+			import std.path : buildPath, stripExtension;
+			enforce(target.id.length > 0 && target.id.all!(c => c >= '0' && c <= '9' || c >= 'a' && c <= 'f'),
+				"Invalid Claude subagent ID");
+			auto ownerPath = historyPath(sessionId, profile);
+			return ownerPath.length ? buildPath(ownerPath.stripExtension, "subagents", "agent-" ~ target.id ~ ".jsonl") : null;
+		}
 		assert(target.isSession, "Driver supports only whole-session history");
 		enforce(profile.driver == driver,
 			"Claude history profile driver does not match Claude");
@@ -936,7 +945,8 @@ class ClaudeCodeAgent : Agent
 				row.structuralErrorKind.length ? row.structuralErrorKind : row.structuralError);
 	}
 
-	package(cydo) static HistoryRow parseHistoryRow(string line, bool fromStdout = false)
+	package(cydo) static HistoryRow parseHistoryRow(string line, bool fromStdout = false,
+		bool subagentRoot = false)
 	{
 		import cydo.agent.queue_operation : isQueueOperationType;
 
@@ -994,7 +1004,8 @@ class ClaudeCodeAgent : Agent
 			row.boundaryDecoded = true;
 			if (isQueueOperationType(row.type))
 				row.kind = operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.end;
-			else if (row.isSidechain && row.parent_tool_use_id.length == 0)
+			// A subagent's own transcript is a sidechain that replays as a root.
+			else if (!subagentRoot && row.isSidechain && row.parent_tool_use_id.length == 0)
 				row.kind = HistoryRowKind.detachedSidechain;
 			else if (row.type == "attachment")
 				row.kind = HistoryRowKind.attachment;
@@ -1003,7 +1014,9 @@ class ClaudeCodeAgent : Agent
 				switch (row.type)
 				{
 					case "user":
-						if (!row.isMeta && row.promptContent)
+						// The coordinator's prompts to a subagent are meta rows.
+						if ((!row.isMeta || (subagentRoot && row.originKind == "coordinator"))
+							&& row.promptContent)
 							row.kind = HistoryRowKind.prompt;
 						break;
 					case "assistant":
@@ -1034,13 +1047,15 @@ class ClaudeCodeAgent : Agent
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
-		return createHistoryReplay(null);
+		assert(target.isSession || target.kind == TaskResourceKind.claude_subagent);
+		auto replay = new ClaudeHistoryReplay(target.kind == TaskResourceKind.claude_subagent);
+		return HistoryReplay(&replay.translateHistoryLine, &replay.finishHistoryReplay,
+			target.isSession ? null : &replay.finishHistoryReplay);
 	}
 
 	package(cydo) HistoryReplay createHistoryReplay(void delegate(int, int) onMessageSpan)
 	{
-		auto replay = new ClaudeHistoryReplay;
+		auto replay = new ClaudeHistoryReplay(false);
 		replay.onMessageSpan = onMessageSpan;
 		return HistoryReplay(&replay.translateHistoryLine, &replay.finishHistoryReplay);
 	}
@@ -1113,10 +1128,16 @@ class ClaudeCodeAgent : Agent
 		HistoryMessageSequence messages;
 		private void delegate(int, int) onMessageSpan;
 		private ClaudeContextChains context_;
+		private immutable bool subagentRoot_;
+
+		this(bool subagentRoot)
+		{
+			subagentRoot_ = subagentRoot;
+		}
 
 		TranslatedEvent[] translateHistoryLine(string line, int lineNum)
 		{
-			auto row = parseHistoryRow(line);
+			auto row = parseHistoryRow(line, false, subagentRoot_);
 			ClaudeContextChains.validateToolResultCardinality(row);
 			auto kind = row.kind;
 			if (kind == HistoryRowKind.detachedSidechain
@@ -1125,7 +1146,8 @@ class ClaudeCodeAgent : Agent
 			bool continuation = kind == HistoryRowKind.assistant
 				&& messages.continues(row.messageId);
 			auto base = continuation ? pendingHistoryMessage_.blockCount : 0;
-			auto projection = projectClaudeHistoryEvent(line, row, base);
+			auto projection = projectClaudeHistoryEvent(line, row, base,
+				subagentRoot_ && row.parent_tool_use_id.length == 0);
 			auto context = context_.translate(line, row, lineNum, &projection);
 			auto events = projection.events;
 			@JSONPartial static struct EventType { string type; }
@@ -1214,7 +1236,9 @@ class ClaudeCodeAgent : Agent
 
 	bool[int] inactiveHistoryLines(string content, string path = null, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
+		if (target.kind == TaskResourceKind.claude_subagent)
+			return null;
+		assert(target.isSession);
 		import cydo.foundation.text.jsonl : jsonlRows;
 		import cydo.agent.drivers.claude_branches : claudeRewoundLines;
 		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;
@@ -6626,7 +6650,8 @@ private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine)
 }
 
 private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine,
-	const ref ClaudeCodeAgent.HistoryRow row, size_t blockIndexBase, string* displayError = null)
+	const ref ClaudeCodeAgent.HistoryRow row, size_t blockIndexBase, string* displayError = null,
+	bool subagentRoot = false)
 {
 	if (row.structuralError.length)
 		return [TranslatedEvent(makeUnrecognizedEvent("history parse error: " ~ row.structuralError), rawLine)];
@@ -6656,10 +6681,10 @@ private TranslatedEvent[] translateClaudeHistoryEvent(string rawLine,
 	switch (row.type)
 	{
 		case "assistant":
-			result = translateAssistantHistory(rawLine, blockIndexBase, displayError);
+			result = translateAssistantHistory(rawLine, blockIndexBase, displayError, subagentRoot);
 			break;
 		case "user":
-			result = normalizeUserHistory(rawLine, row);
+			result = normalizeUserHistory(rawLine, row, subagentRoot);
 			break;
 		case "stream_event":
 			return []; // not stored in JSONL history
@@ -6684,10 +6709,11 @@ package(cydo) struct ClaudeHistoryProjection
 }
 
 private ClaudeHistoryProjection projectClaudeHistoryEvent(string raw, const ref ClaudeCodeAgent.HistoryRow row,
-	size_t blockIndexBase)
+	size_t blockIndexBase, bool subagentRoot = false)
 {
 	ClaudeHistoryProjection projection;
-	projection.events = translateClaudeHistoryEvent(raw, row, blockIndexBase, &projection.error);
+	projection.events = translateClaudeHistoryEvent(raw, row, blockIndexBase, &projection.error,
+		subagentRoot);
 	@JSONPartial static struct EventType { string type; }
 	if (projection.events.length == 1 &&
 		translatedEventAs!EventType(projection.events[0].translated).type == "agent/unrecognized")
@@ -7022,7 +7048,7 @@ private mixin template ClaudeUserUnhandledFields()
 
 /// Translate a Claude history assistant message to item/started+completed per block + turn/stop.
 private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t blockIndexBase = 0,
-	string* displayError = null)
+	string* displayError = null, bool subagentRoot = false)
 {
 	import cydo.protocol : ItemStartedEvent, ItemCompletedEvent, TurnStopEvent,
 		UsageInfo, decomposeToolName;
@@ -7119,7 +7145,7 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 		startEv.item_id              = itemId;
 		startEv.item_type            = b.type;
 		startEv.parent_tool_use_id   = raw.parent_tool_use_id;
-		startEv.is_sidechain         = raw.isSidechain;
+		startEv.is_sidechain         = raw.isSidechain && !subagentRoot;
 		if (b.type == "tool_use")
 		{
 			decomposeToolName(b.name, startEv.name, startEv.tool_server, startEv.tool_source);
@@ -7163,7 +7189,7 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 	tsev.model             = raw.message.model;
 	tsev.usage             = usage;
 	tsev.parent_tool_use_id = raw.parent_tool_use_id;
-	tsev.is_sidechain      = raw.isSidechain;
+	tsev.is_sidechain      = raw.isSidechain && !subagentRoot;
 	tsev.uuid              = raw.message.id;
 	tsev.extras = extrasToFragment(collectAllExtras(raw));
 	events ~= TranslatedEvent(toJson(tsev), rawLine);
@@ -7307,7 +7333,8 @@ unittest
 }
 
 /// Translate a Claude history user message to item/result + item/started events.
-private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeCodeAgent.HistoryRow row)
+private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeCodeAgent.HistoryRow row,
+	bool subagentRoot = false)
 {
 	import cydo.agent.drivers.claude_history_user : classifyClaudeScalarUser, ClaudeScalarUserKind;
 	import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent;
@@ -7384,7 +7411,7 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 		ev.pending            = row.user.pending;
 		ev.uuid               = row.uuid;
 		ev.parent_tool_use_id = row.user.parent_tool_use_id;
-		ev.is_sidechain       = row.user.isSidechain;
+		ev.is_sidechain       = row.user.isSidechain && !subagentRoot;
 		ev.native_origin = ClaudeHistoryUser.nativeOrigin(row.originKind);
 		ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, !row.originKind.isNull,
 			ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
@@ -7463,6 +7490,7 @@ private string translateClaudeEventInner(string rawLine, string agentName, strin
 		case "transcript_mirror":
 			return null;
 		// Ignored session-file rows.
+		case "agent_metadata":
 		case "agent-color":
 		case "agent-name":
 		case "agent-setting":
