@@ -3,7 +3,7 @@ module cydo.agent.session_output;
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.protocol : TranslatedEvent;
 
-/// Publish in native order, holding the stream at a user echo until acceptance.
+/// Publish in native order, holding the stream until submission acceptance.
 /// The App attaches its acceptance continuation directly to the driver promise
 /// (see server/app.d). FIFO callSoon puts it ahead of the barrier commit, and
 /// ae drains all next ticks before polling I/O, so later echoes pass through.
@@ -47,6 +47,11 @@ package(cydo.agent) final class SessionOutput
 			held ~= Entry(diagnostic, null);
 		held ~= Entry(event, barrier);
 		flush();
+	}
+
+	void hold(Barrier barrier)
+	{
+		held ~= Entry(TranslatedEvent.init, barrier, () {});
 	}
 
 	void afterHeld(void delegate() action)

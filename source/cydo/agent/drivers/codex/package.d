@@ -2108,6 +2108,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		Promise!AgentSubmissionReceipt promise;
 		bool settled;
 		bool nativeEchoSeen;
+		string startedTurnId;
 		SessionOutput.Barrier echoBarrier;
 
 		this(const(ContentBlock)[] content, string text, string correlationId,
@@ -2599,6 +2600,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		notifyRevertAvailability(wasAvailable);
 	}
 
+	private void acceptStart(PendingMessage submission, string turnId)
+	{
+		removeInFlightMessage(submission);
+		noteLiveTurn(turnId);
+		startInFlight_ = false;
+		fulfillSubmission(submission);
+		drainPendingMessages();
+	}
+
 	private void submitStart(PendingMessage submission)
 	{
 		auto wasAvailable = canRevertThread;
@@ -2620,9 +2630,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			startParams.sandboxPolicy = SandboxPolicy("externalSandbox", "enabled");
 			sendCodexRequest("turn/start", toJson(startParams))
 				.then((JsonRpcResponse response) {
-					if (response.isError && submission.nativeEchoSeen)
-						assert(false, "Codex rejected a submission it already echoed");
-					if (submission.settled && !submission.nativeEchoSeen)
+					auto alreadyStarted = submission.startedTurnId.length > 0;
+					if (response.isError && (alreadyStarted || submission.nativeEchoSeen))
+						assert(false, "Codex rejected a submission it already started or echoed");
+					if (submission.settled && !alreadyStarted && !submission.nativeEchoSeen)
 						return;
 
 					TurnStartResult result;
@@ -2634,8 +2645,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 					}
 					catch (Exception e)
 					{
-						if (submission.nativeEchoSeen)
-							assert(false, "Codex returned an unusable turn/start reply for a submission it already echoed: " ~ e.msg);
+						if (alreadyStarted || submission.nativeEchoSeen)
+							assert(false, "Codex returned an unusable turn/start reply for a submission it already started or echoed: " ~ e.msg);
 						removeInFlightMessage(submission);
 						removeExpectedEchoMessage(submission);
 						resetRejectedStart();
@@ -2643,15 +2654,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 						drainPendingMessages();
 						return;
 					}
+					if (alreadyStarted)
+					{
+						if (result.turn.id != submission.startedTurnId)
+							assert(false, "Codex turn/start reply disagrees with turn/started");
+						return;
+					}
 					if (submission.settled)
 						return;
-					removeInFlightMessage(submission);
-					noteLiveTurn(result.turn.id);
-					startInFlight_ = false;
-					// Fulfillment commits the barrier. Drain only after the
-					// released output has been delivered.
-					fulfillSubmission(submission);
-					drainPendingMessages();
+					acceptStart(submission, result.turn.id);
 				}, (Exception e) {
 					if (submission.settled)
 						return;
@@ -2700,9 +2711,18 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	{
 		if (turn.id.length == 0)
 			return;
+		if (startInFlight_)
+		{
+			if (inFlightMessages_.length == 0
+				|| inFlightMessages_[$ - 1].operation != SubmissionOperation.starting)
+				assert(false, "Codex turn/started has no in-flight start submission");
+			auto submission = inFlightMessages_[$ - 1];
+			submission.startedTurnId = turn.id;
+			output_.hold(submission.echoBarrier);
+			return acceptStart(submission, turn.id);
+		}
 		noteLiveTurn(turn.id);
-		if (!startInFlight_)
-			drainPendingMessages();
+		drainPendingMessages();
 	}
 
 	private void clearThreadRequest()
@@ -4306,6 +4326,61 @@ unittest
 	assert(test.rejections == ["submission rejected"], toJson(test.rejections));
 	test.tool();
 	assert(test.order == ["Answer"], toJson(test.order));
+}
+
+unittest // A turn that starts and completes before its start reply reports acceptance first.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.observeTurn();
+	test.session.handleTurnStarted(TurnRef("turn"));
+	test.complete();
+	drainNextTicks();
+	assert(test.order == ["accepted", "result"], toJson(test.order));
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "result"], toJson(test.order));
+	assert(test.rejections.length == 0, toJson(test.rejections));
+}
+
+unittest // A start reply must agree with the earlier turn/started notification.
+{
+	import core.exception : AssertError;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : assertThrown;
+
+	auto test = new TestCodexEchoOrder;
+	test.session.handleTurnStarted(TurnRef("turn"));
+	drainNextTicks();
+	assert(test.order == ["accepted"], toJson(test.order));
+
+	test.connection.respond(test.request, test.success("different-turn"));
+	assertThrown!AssertError(drainNextTicks());
+	drainNextTicks();
+	assert(test.order == ["accepted"], toJson(test.order));
+}
+
+unittest // A steer echo with the client message ID holds the completed turn until the steer reply.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder("turn/steer");
+	test.observeTurn();
+	auto params = jsonParse!TurnSteerParams(test.request.params.toJson());
+	assert(params.clientUserMessageId == "nonce");
+	test.echo(params.clientUserMessageId);
+	test.complete();
+	drainNextTicks();
+	assert(test.order.length == 0, toJson(test.order));
+
+	JsonRpcResponse response;
+	response.result = jsonParse!SO(`{"turnId":"turn"}`);
+	test.connection.respond(test.request, response);
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
+	assert(test.rejections.length == 0, toJson(test.rejections));
 }
 
 version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)

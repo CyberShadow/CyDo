@@ -67,9 +67,11 @@ interface AgentSession
 	/// Send a user message to the agent.
 	///
 	/// Fulfills at the driver's earliest definitive submission boundary:
-	/// Claude after input serialization and enqueue to a live local stdin
-	/// connection; Codex after the matching non-error turn/start or turn/steer
-	/// response; Copilot after the matching non-error session.send response.
+	/// Claude fulfills after input serialization and enqueue to a live local
+	/// stdin connection. Codex fulfills a start at turn/started or at the
+	/// matching successful turn/start response, whichever is handled first.
+	/// Codex steers and Copilot sends fulfill at their matching successful RPC
+	/// response.
 	/// Codex and Copilot also fulfill if the session is lost after a native echo.
 	/// This does not promise a flush, model-context entry, user echo, or turn
 	/// completion. Rejects when the session lifecycle is lost before that boundary.
