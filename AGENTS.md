@@ -42,7 +42,7 @@ Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
 `typecheck`, `lint`, `lint-css`, `format`, `protocol-types-fresh`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
-`release-smoke`, `release-build` and `vm-memory-limits`. Run the VM check with
+`release-notes`, `release-smoke`, `release-build` and `vm-memory-limits`. Run the VM check with
 `nix build -L .#checks.x86_64-linux.vm-memory-limits`.
 Each e2e test is its own check, named
 `e2e-<kind>-<agent>-<spec>-L<line>` (for example,
@@ -79,6 +79,20 @@ from the git-tracked tree: `git add` new files before running them.
 ```bash
 cd web && npm run fmt   # Run prettier on frontend sources
 ```
+
+## Changelog
+
+Add one `changelog.d/YYYYMMDD-HHMM-<slug>.md` fragment in UTC for each
+user-visible change. Skip internal-only changes. Write a one-line user-facing
+summary, followed by an optional blank line and Markdown description.
+Do not hard-wrap the description: GitHub release pages render each line
+break, so write each paragraph on one line.
+
+Start the summary with `BREAKING:` for breaking changes and include a
+description explaining what users must do. Breaking changes include renamed
+or removed config keys or task-type fields, changed CLI commands or flags,
+persisted data or state unreadable by older or newer versions, a newly
+required runtime tool, or a raised minimum agent CLI version.
 
 ## Commit Messages
 

@@ -39,14 +39,20 @@ jobs:
             exit 1
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Generate release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node packaging/release/notes.mjs . "v$VERSION" > "$RUNNER_TEMP/notes.md"
       - name: Build and smoke-test release tarball
         run: nix build .#releaseTarball .#checks.x86_64-linux.release-smoke
+      - name: Stage release assets
+        run: |
+          mkdir release-assets
+          cp result/cydo-linux-x64.tar.gz result/cydo-linux-x64.tar.gz.sha256 "$RUNNER_TEMP/notes.md" release-assets/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-assets
-          path: |
-            result/cydo-linux-x64.tar.gz
-            result/cydo-linux-x64.tar.gz.sha256
+          path: release-assets/
           if-no-files-found: error
 
   release:
@@ -96,7 +102,7 @@ jobs:
           fi
           # GitHub can reject tag creation for superseded commits that change workflows because this token lacks workflow write access.
           gh release create "$tag" cydo-linux-x64.tar.gz cydo-linux-x64.tar.gz.sha256 \
-            --target "$GITHUB_SHA" --latest=false --generate-notes
+            --target "$GITHUB_SHA" --latest=false --notes-file notes.md
 
   promote:
     needs: release

@@ -1479,6 +1479,20 @@ EOF
             touch "$out"
           '';
 
+          release-notes = pkgs.runCommand "cydo-release-notes" {
+            nativeBuildInputs = [ pkgs.nodejs_22 pkgs.git ];
+            src = lib.fileset.toSource {
+              root = ./packaging/release;
+              fileset = lib.fileset.unions [
+                ./packaging/release/notes.mjs
+                ./packaging/release/notes.test.mjs
+              ];
+            };
+          } ''
+            node --test "$src/notes.test.mjs"
+            touch "$out"
+          '';
+
           unittests = pkgs.buildDubPackage {
             pname = "cydo-unittests";
             inherit version;
