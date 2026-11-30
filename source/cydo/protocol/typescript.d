@@ -136,6 +136,8 @@ template referencesType(FT, T)
 		enum referencesType = referencesType!(V, T) || referencesType!(K, T);
 	else static if (isArray!FT && !is(FT == string))
 		enum referencesType = referencesType!(ForeachType!FT, T);
+	else static if (is(FT == Nullable!U, U))
+		enum referencesType = referencesType!(U, T);
 	else
 		enum referencesType = false;
 }

@@ -915,6 +915,10 @@ function reduceResultMessage(
         stopReason: msg.stop_reason,
         errors: msg.errors,
         endReason: msg.end_reason,
+        apiError: msg.api_error,
+        apiErrorType: msg.api_error_type,
+        apiErrorCode: msg.api_error_code,
+        deferredToolUse: msg.deferred_tool_use ?? undefined,
       },
     }),
   );

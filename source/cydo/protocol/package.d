@@ -541,6 +541,17 @@ enum TurnEndReason : string
 	auto_mode_stopped = "auto_mode_stopped", /// auto mode could not judge a tool call
 }
 
+/// Tool invocation that remains pending when a turn ends.
+struct DeferredToolUse
+{
+	/// Identifier for the pending invocation.
+	string id;
+	/// Name of the tool.
+	string name;
+	/// Arguments supplied for the invocation.
+	JSONFragment input;
+}
+
 struct TurnResultEvent
 {
 	string type = "turn/result";
@@ -558,6 +569,14 @@ struct TurnResultEvent
 	@JSONOptional string stop_reason;
 	@JSONOptional string[] errors;
 	@JSONOptional TurnEndReason end_reason;
+	/// Typed category of the API error that ended the turn.
+	@JSONOptional string api_error;
+	/// Error type reported by the API response.
+	@JSONOptional string api_error_type;
+	/// Detail code reported by the API response.
+	@JSONOptional string api_error_code;
+	/// Tool invocation on which the turn paused.
+	@JSONOptional Nullable!DeferredToolUse deferred_tool_use;
 	/// When the agent's account login ends for good (ISO 8601), where the
 	/// agent reports it.
 	@JSONOptional string credential_expires_at;

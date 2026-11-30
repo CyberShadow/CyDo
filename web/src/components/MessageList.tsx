@@ -82,6 +82,13 @@ const endReasonHeadlines: Partial<Record<TurnEndReason, string>> = {
   auto_mode_stopped: "Stopped by auto mode",
 };
 
+const apiErrorHeadlines: Record<string, string> = {
+  claude_code_version_too_old: "Claude Code update required",
+  dlp_request_denied: "Request denied by data loss prevention policy",
+  safety_monitor_blocked: "Response blocked by safety monitor",
+  max_output_tokens: "Output token limit reached",
+};
+
 function SubtaskEndFooter({ end }: { end: SubtaskEnd }) {
   return (
     <div
@@ -119,7 +126,9 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
     : d.isError
       ? "result-error"
       : "result-success";
-  const [expanded, setExpanded] = useState(d.isError && !interrupted);
+  const [expanded, setExpanded] = useState(
+    Boolean(d.deferredToolUse) || (d.isError && !interrupted),
+  );
 
   if (!expanded) {
     return (
@@ -159,7 +168,10 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
       }}
     >
       <div class="result-header">
-        {(d.endReason && endReasonHeadlines[d.endReason]) ??
+        {(d.apiError && Object.hasOwn(apiErrorHeadlines, d.apiError)
+          ? apiErrorHeadlines[d.apiError]
+          : undefined) ??
+          (d.endReason && endReasonHeadlines[d.endReason]) ??
           (d.isError ? "Session Failed" : "Session Complete")}
         <span class="result-subtype">[{d.subtype}]</span>
       </div>
@@ -175,7 +187,22 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
         )}
 
         {d.stopReason && <span>Stop: {d.stopReason}</span>}
+        {d.apiError && <span>API error: {d.apiError}</span>}
+        {d.apiErrorType && <span>Type: {d.apiErrorType}</span>}
+        {d.apiErrorCode && <span>Code: {d.apiErrorCode}</span>}
+        {d.deferredToolUse && <span>Paused on: {d.deferredToolUse.name}</span>}
       </div>
+      {d.deferredToolUse && (
+        <details
+          class="result-details"
+          onClick={(e) => {
+            e.stopPropagation();
+          }}
+        >
+          <summary>Deferred tool input</summary>
+          <pre>{JSON.stringify(d.deferredToolUse.input, null, 2)}</pre>
+        </details>
+      )}
       {d.modelUsage && Object.keys(d.modelUsage).length > 0 && (
         <details
           class="result-details"

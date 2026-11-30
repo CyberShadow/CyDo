@@ -13,6 +13,7 @@ import type {
   AgentNoticeEvent,
   AgentContextEvent,
   TurnEndReason,
+  ResultMessage,
   TaskOverrides,
   UndoCountUnit,
 } from "./protocol";
@@ -103,6 +104,10 @@ export interface DisplayMessage {
     stopReason?: string | null;
     errors?: string[];
     endReason?: TurnEndReason;
+    apiError?: string;
+    apiErrorType?: string;
+    apiErrorCode?: string;
+    deferredToolUse?: NonNullable<ResultMessage["deferred_tool_use"]>;
   };
   // Rate limit fields
   rateLimitInfo?: {

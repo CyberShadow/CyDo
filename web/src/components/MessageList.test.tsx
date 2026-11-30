@@ -1455,6 +1455,85 @@ describe("MessageList turn results", () => {
   it("keeps the generic headline for unnamed failures", () => {
     expect(renderResult({})).toContain("Session Failed");
   });
+
+  it("uses a known API error headline ahead of the turn end reason", () => {
+    const html = renderResult({
+      endReason: "context_limit",
+      apiError: "claude_code_version_too_old",
+      apiErrorType: "invalid_request_error",
+      apiErrorCode: "claude_code_version_too_old",
+    });
+
+    expect(html).toContain("Claude Code update required");
+    expect(html).not.toContain("Context limit reached");
+    expect(html).toContain("API error: claude_code_version_too_old");
+    expect(html).toContain("Type: invalid_request_error");
+    expect(html).toContain("Code: claude_code_version_too_old");
+  });
+
+  it("keeps the generic headline and shows an unknown API error kind", () => {
+    const html = renderResult({ apiError: "future_api_error" });
+
+    expect(html).toContain("Session Failed");
+    expect(html).toContain("API error: future_api_error");
+  });
+
+  it("shows API error type and code without a kind", () => {
+    const html = renderResult({
+      apiErrorType: "invalid_request_error",
+      apiErrorCode: "fixture_rejected",
+    });
+
+    expect(html).toContain("Type: invalid_request_error");
+    expect(html).toContain("Code: fixture_rejected");
+    expect(html).not.toContain("API error:");
+  });
+
+  it("discloses the deferred tool input on the paused result", () => {
+    const input = { command: "pwd" };
+    const root = document.createElement("div");
+    root.innerHTML = renderResult({
+      endReason: "auto_mode_stopped",
+      deferredToolUse: { id: "toolu_deferred", name: "Bash", input },
+    });
+
+    expect(root.textContent).toContain("Paused on: Bash");
+    const details = root.querySelector("details");
+    expect(details?.querySelector("summary")?.textContent).toBe(
+      "Deferred tool input",
+    );
+    expect(details?.querySelector("pre")?.textContent).toBe(
+      JSON.stringify(input, null, 2),
+    );
+  });
+
+  it("shows the paused tool on a successful deferred-tool result", () => {
+    const html = renderResult({
+      subtype: "success",
+      isError: false,
+      stopReason: "tool_deferred",
+      deferredToolUse: {
+        id: "toolu_deferred",
+        name: "Bash",
+        input: { command: "pwd" },
+      },
+    });
+    expect(html).toContain("Paused on: Bash");
+  });
+
+  it("keeps the errors disclosure alongside an API error headline", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderResult({
+      apiError: "max_output_tokens",
+      errors: ["The response exceeded the output token limit."],
+    });
+
+    const details = root.querySelector("details");
+    expect(details?.querySelector("summary")?.textContent).toBe("Errors (1)");
+    expect(details?.querySelector("pre")?.textContent).toBe(
+      "The response exceeded the output token limit.",
+    );
+  });
 });
 
 describe("MessageList approval reconciliation", () => {

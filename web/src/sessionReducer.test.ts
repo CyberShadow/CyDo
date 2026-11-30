@@ -171,6 +171,34 @@ describe("turn activity band", () => {
   });
 });
 
+it("keeps API error details and deferred tool input on the turn result row", () => {
+  const deferredToolUse = {
+    id: "toolu_deferred",
+    name: "Bash",
+    input: { command: "pwd" },
+  };
+  const next = reduceMessage(makeState(), {
+    type: "turn/result",
+    subtype: "error_during_execution",
+    is_error: true,
+    num_turns: 1,
+    duration_ms: 1,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    api_error: "claude_code_version_too_old",
+    api_error_type: "invalid_request_error",
+    api_error_code: "upgrade_required",
+    deferred_tool_use: deferredToolUse,
+  });
+
+  expect(next.messages).toHaveLength(1);
+  expect(next.messages[0]?.resultData).toMatchObject({
+    apiError: "claude_code_version_too_old",
+    apiErrorType: "invalid_request_error",
+    apiErrorCode: "upgrade_required",
+    deferredToolUse,
+  });
+});
+
 describe("Codex turn result cost", () => {
   const resultWithoutCost = {
     type: "turn/result",

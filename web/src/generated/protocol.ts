@@ -39,6 +39,12 @@ export interface CompactMetadata {
   pre_tokens?: number;
 }
 
+export interface DeferredToolUse {
+  id: string;
+  name: string;
+  input: unknown;
+}
+
 export interface RateLimitInfo {
   status?: string;
   rateLimitType?: string;
@@ -351,6 +357,10 @@ export interface TurnResultEvent {
   stop_reason?: string;
   errors?: string[];
   end_reason?: TurnEndReason;
+  api_error?: string;
+  api_error_type?: string;
+  api_error_code?: string;
+  deferred_tool_use?: DeferredToolUse | null;
   credential_expires_at?: string;
   extras?: Record<string, unknown>;
 }
@@ -595,4 +605,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "38e4e4162f41e5b5";
+export const PROTOCOL_FINGERPRINT = "73c6e99cb972f38d";

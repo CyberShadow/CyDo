@@ -7165,6 +7165,14 @@ private struct ClaudeUsage
 	JSONExtras _extras;
 }
 
+private struct ClaudeDeferredToolUse
+{
+	string id;
+	string name;
+	JSONFragment input;
+	JSONExtras _extras;
+}
+
 private struct ClaudeResult
 {
 	string subtype;
@@ -7181,6 +7189,10 @@ private struct ClaudeResult
 	@JSONOptional string stop_reason;
 	@JSONOptional string[] errors;
 	@JSONOptional string terminal_reason;
+	@JSONOptional string api_error;
+	@JSONOptional string api_error_type;
+	@JSONOptional string api_error_code;
+	@JSONOptional ClaudeDeferredToolUse deferred_tool_use;
 	@JSONOptional bool stopped_by_permission_check;
 	@JSONOptional string credential_expires_at;
 	// Sanitized name of the local slash command. CyDo already shows the command and its output.
@@ -7207,6 +7219,24 @@ private struct ClaudeResult
 	@JSONOptional JSONFragment request_sent_wall_ms;
 	@JSONOptional JSONFragment fallback_credit;
 	// Known CLI metadata that CyDo does not use.
+	// CyDo does not restart Claude workers.
+	@JSONOptional JSONFragment resume_reason;
+	// Identifies Anthropic as the source, which does not change result handling.
+	@JSONOptional JSONFragment api_error_origin;
+	// CyDo does not request schema-constrained output.
+	@JSONOptional JSONFragment structured_output;
+	// CyDo tracks shutdown through its own process lifecycle.
+	@JSONOptional JSONFragment interrupted_by_shutdown;
+	// CyDo does not request automatic rewind restoration.
+	@JSONOptional JSONFragment restored_rewind;
+	// Only synthesized by the self-hosted runner, which CyDo does not use.
+	@JSONOptional JSONFragment runner_exit;
+	// Only emitted by the cloud client, which CyDo does not use.
+	@JSONOptional JSONFragment message_undelivered;
+	// The refusal is already surfaced in the result errors.
+	@JSONOptional JSONFragment policy_answer;
+	// The refusal explanation is already surfaced in the result errors.
+	@JSONOptional JSONFragment policy_answer_reason;
 	@JSONOptional JSONFragment time_to_request_phases_ms;
 	@JSONOptional JSONFragment turn_start_resume_kind;
 	@JSONOptional JSONFragment handoff_intake_phases_ms;
@@ -7269,36 +7299,10 @@ private struct ClaudeResult
 	@JSONOptional JSONFragment process_start_tuning;
 	@JSONOptional JSONFragment process_start_purge_delay_ms;
 	@JSONOptional JSONFragment process_garbage_collections;
-	// TODO: Explain why this turn resumed after a worker restart.
-	@JSONOptional JSONFragment resume_reason;
-	// TODO: Use the server's detail code to categorize API failures.
-	@JSONOptional JSONFragment api_error_code;
-	// TODO: Use the response error type to categorize API failures.
-	@JSONOptional JSONFragment api_error_type;
-	// TODO: Identify which provider or layer returned an API failure.
-	@JSONOptional JSONFragment api_error_origin;
-	// TODO: Include Claude's API error category in diagnostics.
-	@JSONOptional JSONFragment api_error;
-	// TODO: Expose the structured result from a schema-constrained turn.
-	@JSONOptional JSONFragment structured_output;
-	// TODO: Show that the turn paused for a deferred tool call.
-	@JSONOptional JSONFragment deferred_tool_use;
-	// TODO: Distinguish shutdown interruptions from other failures.
-	@JSONOptional JSONFragment interrupted_by_shutdown;
-	// TODO: Reconcile the visible conversation when a rewind is restored.
-	@JSONOptional JSONFragment restored_rewind;
-	// TODO: Explain why the self-hosted runner exited.
-	@JSONOptional JSONFragment runner_exit;
 	// TODO: Categorize a known startup failure.
 	@JSONOptional JSONFragment startup_failure_reason;
-	// TODO: Explain why a submitted message never reached the session.
-	@JSONOptional JSONFragment message_undelivered;
 	// TODO: Identify the invalid settings file and its backup.
 	@JSONOptional JSONFragment invalid_config_file;
-	// TODO: Reflect the organization's policy state in capability reporting.
-	@JSONOptional JSONFragment policy_answer;
-	// TODO: Explain the organization's policy state.
-	@JSONOptional JSONFragment policy_answer_reason;
 	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 	@JSONOptional string type;
 	@JSONOptional JSONFragment uuid;
@@ -7357,6 +7361,12 @@ private string normalizeTurnResult(string rawLine)
 	ev.permission_denials = raw.permission_denials;
 	ev.stop_reason        = raw.stop_reason;
 	ev.errors             = raw.errors;
+	ev.api_error          = raw.api_error;
+	ev.api_error_type     = raw.api_error_type;
+	ev.api_error_code     = raw.api_error_code;
+	if (raw.deferred_tool_use.id !is null)
+		ev.deferred_tool_use = DeferredToolUse(raw.deferred_tool_use.id,
+			raw.deferred_tool_use.name, raw.deferred_tool_use.input);
 	ev.end_reason         = raw.stopped_by_permission_check
 		? TurnEndReason.auto_mode_stopped
 		: claudeTurnEndReason(raw.terminal_reason);
@@ -7415,6 +7425,90 @@ unittest
 	assert(!translated.canFind(`"extras"`), translated);
 }
 
+unittest
+{
+	// Verbatim Claude Code 2.1.330 result lines captured in task 57743.
+	// spike-400.stdout
+	enum capture1 = `{"duration_api_ms":0,"stop_reason":"stop_sequence","session_id":"086e8fc2-a06c-40f1-afe5`
+		~ `-759619e570cc","total_cost_usd":0,"usage":{"output_tokens_details":{"thinking_tokens":0}`
+		~ `,"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_to`
+		~ `kens":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier`
+		~ `":"standard","cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens"`
+		~ `:0},"inference_geo":"","iterations":[],"speed":"standard","fallback_credit":null},"model`
+		~ `Usage":{},"permission_denials":[],"terminal_reason":"api_error","fast_mode_state":"off",`
+		~ `"fast_mode_disabled_reason":"sdk_opt_in_required","subagent_stats":{"spawned":0,"request`
+		~ `ed":{"background":0,"foreground":0,"unset":0},"started_in_background":0,"max_depth":0,"s`
+		~ `pawned_by_subagents":0,"completed":0,"failed":0,"killed":{"parent":0,"user":0,"system":0`
+		~ `},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{}},"safety_sto`
+		~ `ps":0,"is_error":true,"num_turns":1,"subtype":"success","api_error_status":400,"api_erro`
+		~ `r_code":"fixture_rejected","api_error_type":"invalid_request_error","result":"API Error:`
+		~ ` 400 Fixture rejected","type":"result","duration_ms":149,"uuid":"4e1cba26-f0ef-4239-8469`
+		~ `-50fc3a5808a0","begun_message_ids":[],"queued_turn_count":0,"result_index":0,"model_usag`
+		~ `e_since_last_result":{}}`;
+	// spike-version.stdout
+	enum capture2 = `{"duration_api_ms":0,"stop_reason":"stop_sequence","session_id":"b7cbd783-653e-4cca-9116`
+		~ `-2d68e623e3e1","total_cost_usd":0,"usage":{"output_tokens_details":{"thinking_tokens":0}`
+		~ `,"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_to`
+		~ `kens":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier`
+		~ `":"standard","cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens"`
+		~ `:0},"inference_geo":"","iterations":[],"speed":"standard","fallback_credit":null},"model`
+		~ `Usage":{},"permission_denials":[],"terminal_reason":"api_error","fast_mode_state":"off",`
+		~ `"fast_mode_disabled_reason":"sdk_opt_in_required","subagent_stats":{"spawned":0,"request`
+		~ `ed":{"background":0,"foreground":0,"unset":0},"started_in_background":0,"max_depth":0,"s`
+		~ `pawned_by_subagents":0,"completed":0,"failed":0,"killed":{"parent":0,"user":0,"system":0`
+		~ `},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{}},"safety_sto`
+		~ `ps":0,"is_error":true,"num_turns":1,"subtype":"success","api_error_status":400,"api_erro`
+		~ `r_code":"claude_code_version_too_old","api_error_type":"invalid_request_error","api_erro`
+		~ `r":"claude_code_version_too_old","result":"API Error: 400 Claude Code 2.1.330 does not s`
+		~ `upport this model; version 2.1.999 or newer is required","type":"result","duration_ms":1`
+		~ `48,"uuid":"ac8547d8-7a1c-42f3-b202-077bb84bf343","begun_message_ids":[],"queued_turn_cou`
+		~ `nt":0,"result_index":0,"model_usage_since_last_result":{}}`;
+	// spike-max-output-repeat.stdout
+	enum capture3 = `{"duration_api_ms":50,"stop_reason":"stop_sequence","session_id":"7aad0823-bfb9-4872-b8d`
+		~ `f-64af1f060a6d","total_cost_usd":0.00096,"usage":{"input_tokens":40,"cache_creation_inpu`
+		~ `t_tokens":0,"cache_read_input_tokens":0,"output_tokens":40,"output_tokens_details":{"thi`
+		~ `nking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"ser`
+		~ `vice_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_inpu`
+		~ `t_tokens":0},"inference_geo":"","iterations":[],"speed":"standard","fallback_credit":nul`
+		~ `l},"modelUsage":{"claude-opus-5-5":{"inputTokens":40,"outputTokens":40,"cacheReadInputTo`
+		~ `kens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0.00096,"contextWin`
+		~ `dow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputT`
+		~ `okens":0,"cacheCreationEphemeral1hInputTokens":0,"canonicalModel":"claude-opus-5-5","pro`
+		~ `vider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"api_`
+		~ `error","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","subage`
+		~ `nt_stats":{"spawned":0,"requested":{"background":0,"foreground":0,"unset":0},"started_in`
+		~ `_background":0,"max_depth":0,"spawned_by_subagents":0,"completed":0,"failed":0,"killed":`
+		~ `{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budge`
+		~ `t":0},"by_type":{}},"safety_stops":0,"is_error":true,"num_turns":4,"subtype":"success","`
+		~ `api_error_status":null,"api_error":"max_output_tokens","result":"API Error: Claude's res`
+		~ `ponse exceeded the 128000 output token maximum. To configure this behavior, set the CLAU`
+		~ `DE_CODE_MAX_OUTPUT_TOKENS environment variable.","type":"result","duration_ms":130,"uuid`
+		~ `":"e106e33c-8f3e-4840-b4b4-304620767a06","begun_message_ids":["msg_mock_00001","msg_mock`
+		~ `_00006","msg_mock_00007","msg_mock_00008"],"queued_turn_count":0,"result_index":0,"model`
+		~ `_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":40,"outputTokens":40,"cacheR`
+		~ `eadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0.00096,"`
+		~ `contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemer`
+		~ `al5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":0,"canonicalModel":"claude-opus`
+		~ `-5-5","provider":"firstParty","costBasis":"list"}}}`;
+
+	static void check(string line, string kind, string errorType, string code)
+	{
+		auto translated = normalizeTurnResult(line);
+		auto event = parseJSON(translated);
+		assert(event["type"].str == "turn/result", translated);
+		assert("extras" !in event.object, translated);
+		foreach (field, expected; ["api_error": kind, "api_error_type": errorType, "api_error_code": code])
+		{
+			auto actual = field in event.object;
+			assert(expected is null ? actual is null : actual !is null && actual.str == expected, translated);
+		}
+	}
+
+	check(capture1, null, "invalid_request_error", "fixture_rejected");
+	check(capture2, "claude_code_version_too_old", "invalid_request_error", "claude_code_version_too_old");
+	check(capture3, "max_output_tokens", null, null);
+}
+
 /// Map Claude's `terminal_reason` (why its query loop ended).
 private TurnEndReason claudeTurnEndReason(string terminalReason)
 {
@@ -7446,10 +7540,19 @@ unittest
 		~ `"is_error":true,"num_turns":1,"duration_ms":5,"total_cost_usd":0,`
 		~ `"terminal_reason":"aborted_tools"}`);
 	assert(translated.canFind(`"end_reason":"interrupted"`), translated);
-	translated = normalizeTurnResult(`{"type":"result","subtype":"error_during_execution",`
+}
+
+unittest
+{
+	enum deferredTool = `{"id":"toolu_deferred","name":"Bash","input":{"command":"pwd"}}`;
+	auto translated = normalizeTurnResult(`{"type":"result","subtype":"error_during_execution",`
 		~ `"is_error":true,"num_turns":1,"duration_ms":5,"total_cost_usd":0,`
-		~ `"terminal_reason":"tool_deferred","stopped_by_permission_check":true}`);
-	assert(translated.canFind(`"end_reason":"auto_mode_stopped"`), translated);
+		~ `"terminal_reason":"tool_deferred","stopped_by_permission_check":true,`
+		~ `"deferred_tool_use":` ~ deferredTool ~ "}");
+	auto event = parseJSON(translated);
+	assert(event["type"].str == "turn/result", translated);
+	assert(event["end_reason"].str == "auto_mode_stopped", translated);
+	assert(event["deferred_tool_use"] == parseJSON(deferredTool), translated);
 }
 
 unittest
