@@ -1,5 +1,9 @@
 import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
-import type { AgnosticEvent, ControlMessage } from "../protocol";
+import type {
+  AgnosticEvent,
+  AskUserQuestionSubmittedAnswer,
+  ControlMessage,
+} from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
@@ -251,6 +255,17 @@ export class HarnessClient {
       tid,
       content: [{ type: "text", text }],
       correlation_id: crypto.randomUUID(),
+    });
+  }
+
+  answerAskUserQuestion(
+    tid: number,
+    answers: AskUserQuestionSubmittedAnswer[],
+  ) {
+    this.send({
+      type: "ask_user_response",
+      tid,
+      content: JSON.stringify({ answers }),
     });
   }
 

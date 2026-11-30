@@ -1022,6 +1022,27 @@ export function matchPattern(userText) {
       input: { continuation: match[1].trim(), prompt: match[2].trim() },
     };
 
+  match = userText.match(/call askuserquestion-multi (.*)/is);
+  if (match)
+    return {
+      type: "tool_call",
+      name: "mcp__cydo__AskUserQuestion",
+      input: {
+        questions: [
+          {
+            header: "Regions",
+            question: match[1].trim(),
+            options: [
+              { label: "East, Central", description: "Combined region" },
+              { label: "East", description: "East only" },
+              { label: 'Quote "this". Done', description: "Quoted label" },
+            ],
+            multiSelect: true,
+          },
+        ],
+      },
+    };
+
   // "call askuserquestion <question>" → MCP AskUserQuestion tool call
   match = userText.match(/call askuserquestion (.*)/is);
   if (match)
