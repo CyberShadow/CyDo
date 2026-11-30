@@ -904,3 +904,27 @@ it.each([
     );
   },
 );
+
+it("clearing a draft effort or custom model restores inheritance immediately", async () => {
+  const { root, input, onOverridesChange } = mount({
+    overrides: { effort: "low", model_class: "custom-model" },
+  });
+  const effort = input("Effort");
+  const custom = root.querySelector<HTMLInputElement>(
+    '[aria-label="Custom model"]',
+  )!;
+
+  await act(() => {
+    effort.value = "";
+    effort.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(onOverridesChange).toHaveBeenLastCalledWith({
+    model_class: "custom-model",
+  });
+
+  await act(() => {
+    custom.value = "";
+    custom.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(onOverridesChange).toHaveBeenLastCalledWith({ effort: "low" });
+});

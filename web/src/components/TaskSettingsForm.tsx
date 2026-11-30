@@ -207,8 +207,8 @@ export function TaskSettingsForm({
       }
     }
   };
-  const reset = (key: keyof TaskOverrides) => {
-    if (key === "model_class") setChoosingCustomModel(false);
+  const reset = (key: keyof TaskOverrides, keepCustomModel = false) => {
+    if (key === "model_class") setChoosingCustomModel(keepCustomModel);
     onOverridesChange(
       Object.fromEntries(
         Object.entries(overrides).filter(([name]) => name !== key),
@@ -424,7 +424,9 @@ export function TaskSettingsForm({
               disabled={locked}
               value={modelClass ?? ""}
               onInput={(event) => {
-                change("model_class", event.currentTarget.value);
+                const value = event.currentTarget.value;
+                if (value === "") reset("model_class", true);
+                else change("model_class", value);
               }}
             />
           )}
@@ -450,7 +452,9 @@ export function TaskSettingsForm({
               disabled={locked || !agent.supports_effort}
               value={overrides.effort ?? ""}
               onInput={(event) => {
-                change("effort", event.currentTarget.value);
+                const value = event.currentTarget.value;
+                if (value === "") reset("effort");
+                else change("effort", value);
               }}
             />
             <datalist id={effortList}>
