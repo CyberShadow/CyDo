@@ -1482,14 +1482,16 @@ EOF
           release-notes = pkgs.runCommand "cydo-release-notes" {
             nativeBuildInputs = [ pkgs.nodejs_22 pkgs.git ];
             src = lib.fileset.toSource {
-              root = ./packaging/release;
+              root = ./.;
               fileset = lib.fileset.unions [
+                ./changelog.d
                 ./packaging/release/notes.mjs
                 ./packaging/release/notes.test.mjs
               ];
             };
           } ''
-            node --test "$src/notes.test.mjs"
+            node "$src/packaging/release/notes.mjs" --check "$src/changelog.d"
+            node --test "$src/packaging/release/notes.test.mjs"
             touch "$out"
           '';
 
