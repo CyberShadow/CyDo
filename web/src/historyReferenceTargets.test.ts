@@ -200,10 +200,9 @@ it("rejects the old origin of an abandoned and restarted block", () => {
 it.each([
   ["standalone", standalone],
   ["launcher-backed", launch],
-] as const)("rejects a null update for a visible %s run", (_, setup) => {
-  expect(() => apply(setup(initial()), update, 8, { base: null })).toThrow(
-    /Null history base for known run/,
-  );
+] as const)("ignores a null update for a visible %s run", (_, setup) => {
+  const state = setup(initial());
+  expect(apply(state, update, 8, { base: null })).toBe(state);
 });
 
 it("keeps an immutable standalone origin and validates a backgrounding-only update", () => {

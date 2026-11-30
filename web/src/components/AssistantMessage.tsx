@@ -272,11 +272,8 @@ export const AssistantMessage = memo(
                     input={toolInput(block)}
                     result={block.completed ? block.result : undefined}
                     contextRecords={block.contextRecords}
-                    nativeTask={
-                      block.nativeTask?.foreground
-                        ? undefined
-                        : block.nativeTask
-                    }
+                    nativeTask={block.nativeTask}
+                    taskTid={sessionId ?? undefined}
                     onBackground={
                       block.nativeTask?.foreground === true &&
                       block.nativeTask.status === "running" &&

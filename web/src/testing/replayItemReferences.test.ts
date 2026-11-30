@@ -97,8 +97,8 @@ it("selects the earliest launcher and advances when it is reassigned or abandone
   expect(emit({ ...launch("first"), task_id: "new" }, 5)).toEqual({ base: 0 });
   expect(emit(update, 6)).toEqual({ base: 1 });
   expect(emit({ ...update, task_id: "new" }, 7)).toEqual({ base: 0 });
-  expect(() => reduceMessage(state, update, 8, undefined, { base: 0 })).toThrow(
-    /launcher for run run/,
+  expect(() => reduceMessage(state, update, 8, undefined, { base: 7 })).toThrow(
+    /Missing standalone start for run run/,
   );
   emit({ type: "item/abandoned", item_id: "second" }, 8);
   expect(emit(update, 9)).toEqual({ base: null });

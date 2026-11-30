@@ -563,26 +563,13 @@ function SystemInitView({ message }: { message: DisplayMessage }) {
 }
 
 function TaskLifecycleView({ message }: { message: DisplayMessage }) {
-  const raw = message.rawSource as Record<string, unknown>;
-  const isStarted = raw.type === "task/started";
-  const taskType = raw.task_type;
-  const taskId = raw.task_id;
-
-  let label: string;
-  let description: string;
-  if (isStarted) {
-    label = "Task started";
-    description =
-      (raw.description as string | undefined) ||
-      (taskId as string | undefined) ||
-      "";
-  } else {
-    label = `Task ${typeof raw.status === "string" ? raw.status : "updated"}`;
-    description =
-      (raw.summary as string | undefined) ||
-      (taskId as string | undefined) ||
-      "";
-  }
+  const lifecycle = message.taskLifecycle!;
+  const isStarted = lifecycle.type === "task/started";
+  const label = isStarted ? "Task started" : `Task ${lifecycle.status}`;
+  const taskType = isStarted ? lifecycle.task_type : undefined;
+  const description =
+    (isStarted ? lifecycle.description : lifecycle.summary) ||
+    lifecycle.task_id;
 
   return (
     <div

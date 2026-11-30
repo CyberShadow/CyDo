@@ -2348,7 +2348,185 @@ it("shows a text delta published before its newly mounted row runs passive effec
   });
 });
 
+
+it("keeps standalone lifecycle display fields after appending an update to source", () => {
+  const started = {
+    type: "task/started",
+    task_id: "bash-1",
+    task_type: "local_bash",
+    description: "Check the build",
+  } as const;
+  const updated = {
+    type: "task/updated",
+    task_id: started.task_id,
+    status: "killed",
+  } as const;
+  const state = reduceMessage(
+    reduceMessage(makeTaskState(1), started, 1, undefined, { base: null }),
+    updated,
+    2,
+    undefined,
+    { base: 1 },
+  );
+  expect(state.messages[0]?.rawSource).toEqual([started, updated]);
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(
+    <MessageListWithTaskLinks
+      taskTid={1}
+      messages={state.messages}
+      replacementEvents={new Map()}
+      blocks={state.blocks}
+      isProcessing={false}
+      bandStatus=""
+    />,
+  );
+  const row = root.querySelector(".task-lifecycle-message.task-started");
+  expect(row?.querySelector(".task-lifecycle-label")?.textContent).toBe(
+    "Task started",
+  );
+  expect(row?.querySelector(".task-lifecycle-type")?.textContent).toBe(
+    "local_bash",
+  );
+  expect(row?.querySelector(".task-lifecycle-desc")?.textContent).toBe(
+    "Check the build",
+  );
+  expect(row?.querySelector(".task-lifecycle-state")?.textContent).toBe(
+    "killed",
+  );
+});
+
 describe("native task status in tool headers", () => {
+  it.each([true, false])(
+    "retains the first completion display and late source with a matching tool: %s",
+    (matched) => {
+      const start = {
+        type: "task/started",
+        task_id: "nested-agent",
+        run_id: "nested-run",
+        tool_use_id: "nested-call",
+        is_backgrounded: true,
+      } as const;
+      const patch = {
+        type: "task/updated",
+        task_id: start.task_id,
+        run_id: start.run_id,
+        status: "completed",
+        ...(!matched && { error: "Initial error" }),
+      } as const;
+      const completion = {
+        type: "task/notification",
+        task_id: start.task_id,
+        run_id: start.run_id,
+        status: "completed",
+        summary: "nested-done",
+      } as const;
+      const duplicate = { ...completion, summary: "Changed summary" };
+      const lateError = {
+        type: "task/updated",
+        task_id: start.task_id,
+        run_id: start.run_id,
+        error: "Late error",
+      } as const;
+      const lateBackground = {
+        type: "task/updated",
+        task_id: start.task_id,
+        run_id: start.run_id,
+        is_backgrounded: true,
+      } as const;
+      let state = makeTaskState(1);
+      if (matched) {
+        state = reduceMessage(
+          state,
+          {
+            type: "item/started",
+            item_type: "tool_use",
+            item_id: start.tool_use_id,
+            name: "Agent",
+          },
+          0,
+        );
+        state = reduceMessage(
+          state,
+          {
+            type: "item/result",
+            item_id: start.tool_use_id,
+            content: "Agent launched",
+          },
+          1,
+          undefined,
+          { base: 0 },
+        );
+      }
+      const events = [
+        start,
+        patch,
+        completion,
+        duplicate,
+        lateError,
+        lateBackground,
+      ];
+      events.forEach((event, i) => {
+        const refs =
+          event.type === "task/notification"
+            ? { base: matched ? null : 1, launcherBase: matched ? 0 : null }
+            : { base: matched ? 0 : i === 0 ? null : 1 };
+        state = reduceMessage(
+          state,
+          event,
+          i + (matched ? 2 : 1),
+          undefined,
+          refs,
+        );
+      });
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(
+        <MessageListWithTaskLinks
+          taskTid={1}
+          messages={state.messages}
+          replacementEvents={new Map()}
+          blocks={state.blocks}
+          isProcessing={false}
+          bandStatus=""
+        />,
+      );
+      expect(root.innerHTML).not.toContain("Changed summary");
+      expect(root.innerHTML).not.toContain("Late error");
+      if (matched) {
+        expect(
+          root
+            .querySelector(".tool-header .action-icon")
+            ?.getAttribute("title"),
+        ).toBe("nested-done");
+        expect(state.messages).toHaveLength(1);
+        expect(state.messages[0]?.rawSource).toEqual(
+          expect.arrayContaining(events),
+        );
+        expect(state.messages[0]?.seq).toEqual(
+          expect.arrayContaining([2, 3, 4, 5, 6, 7]),
+        );
+      } else {
+        const badge = root.querySelector(
+          ".task-lifecycle-state.task-state-completed",
+        );
+        expect(badge?.textContent).toBe("completed: Initial error");
+        expect(badge?.getAttribute("title")).toBe("Initial error");
+        expect(
+          root.querySelector(".task-notification .task-lifecycle-desc")
+            ?.textContent,
+        ).toBe("nested-done");
+        expect(state.messages).toHaveLength(2);
+        expect(state.messages[0]).toMatchObject({
+          rawSource: [start, patch, duplicate, lateError, lateBackground],
+          seq: [1, 2, 4, 5, 6],
+        });
+        expect(state.messages[1]).toMatchObject({
+          rawSource: completion,
+          seq: 3,
+        });
+      }
+    },
+  );
+
   it("shows the background state and completion on the nested launching call", async () => {
     const root = document.createElement("div");
     let s = makeTaskState(1);

@@ -481,14 +481,30 @@ function assertOrigin(
 }
 
 type RunEvent = SystemTaskNotificationMessage | TaskUpdatedEvent;
-type LauncherTarget = { key: string; block: Block; task: NativeTaskRun };
+type LauncherTarget = {
+  key: string;
+  block: Block;
+  task: NativeTaskRun;
+  current: boolean;
+};
 type RunTarget = { launcher: LauncherTarget } | { standalone: number };
 
-function findStandaloneTask(s: SessionState, event: RunEvent): number {
+function findStandaloneTask(
+  s: SessionState,
+  event: RunEvent,
+  base?: number,
+): number {
   return s.messages.findIndex((message) => {
-    if (message.taskState === undefined) return false;
-    const start = message.rawSource as SystemTaskStartedMessage;
-    return sameHistoryRun(start.task_id, start.run_id, event);
+    if (
+      message.taskState === undefined ||
+      (base !== undefined && message.originSeq !== base)
+    )
+      return false;
+    const start = message.taskLifecycle;
+    return (
+      start?.type === "task/started" &&
+      sameHistoryRun(start.task_id, start.run_id, event)
+    );
   });
 }
 
@@ -512,15 +528,35 @@ function resolveStandaloneTask(
 function findLauncherRun(
   s: SessionState,
   event: RunEvent,
+  base?: number,
 ): LauncherTarget | undefined {
   for (const [key, block] of s.blocks) {
     const task = block.nativeTask;
     if (
       block.type === "tool_use" &&
+      (base === undefined || block.originSeq === base) &&
       task !== undefined &&
       sameHistoryRun(task.taskId, task.runId, event)
     )
-      return { key, block, task };
+      return { key, block, task, current: true };
+  }
+  return undefined;
+}
+
+function findPriorLauncherRun(
+  s: SessionState,
+  event: RunEvent,
+  base: number,
+): LauncherTarget | undefined {
+  for (const [key, block] of s.blocks) {
+    if (
+      block.originSeq === base &&
+      block.nativeTask &&
+      block.priorNativeTasks?.some((task) =>
+        sameHistoryRun(task.taskId, task.runId, event),
+      )
+    )
+      return { key, block, task: block.nativeTask, current: false };
   }
   return undefined;
 }
@@ -532,6 +568,7 @@ function resolveLauncherRun(
   launcher = findLauncherRun(s, event),
 ): LauncherTarget | undefined {
   if (classifyBase(s, base) !== "inside") return undefined;
+  launcher ??= findPriorLauncherRun(s, event, base!);
   if (!launcher) throw new Error(`Missing launcher for run ${event.task_id}`);
   assertOrigin(
     launcher.block.originSeq,
@@ -546,17 +583,19 @@ function resolveRunOwner(
   event: TaskUpdatedEvent,
   base: number | null,
 ): RunTarget | undefined {
-  if (classifyBase(s, base) === "outside") return undefined;
-  const launcher = findLauncherRun(s, event);
-  const standalone = launcher ? -1 : findStandaloneTask(s, event);
-  if (base === null) {
-    if (launcher || standalone >= 0)
-      throw new Error(`Null history base for known run ${event.task_id}`);
-    return undefined;
-  }
+  if (base === null || classifyBase(s, base) === "outside") return undefined;
+  const launcher =
+    findLauncherRun(s, event, base) ?? findPriorLauncherRun(s, event, base);
   return launcher
-    ? { launcher: resolveLauncherRun(s, event, base, launcher)! }
-    : { standalone: resolveStandaloneTask(s, event, base, standalone)! };
+    ? { launcher }
+    : {
+        standalone: resolveStandaloneTask(
+          s,
+          event,
+          base,
+          findStandaloneTask(s, event, base),
+        )!,
+      };
 }
 
 function resolveItemBase(
@@ -689,17 +728,52 @@ function resolveMarkedMember(
   );
 }
 
+type TaskLifecycleEvent =
+  | SystemTaskStartedMessage
+  | SystemTaskNotificationMessage
+  | TaskUpdatedEvent;
+
+function isTerminalNotification(event: TaskLifecycleEvent): boolean {
+  return event.type === "task/notification" && event.status !== "running";
+}
+
+function canApplyTaskChange(
+  current: { status: string; terminalNotified?: true },
+  event: TaskLifecycleEvent,
+  status?: string,
+): boolean {
+  return (
+    !current.terminalNotified &&
+    (isTerminalNotification(event) ||
+      current.status === "running" ||
+      status === undefined ||
+      current.status === status)
+  );
+}
+
 function withNativeTaskState(
   b: WriteBatch,
   s: SessionState,
-  { key, block, task }: LauncherTarget,
+  { key, block, task, current }: LauncherTarget,
+  event: TaskLifecycleEvent,
   change: Partial<NativeTaskRun>,
+  seq?: number,
 ): SessionState {
   const t = b.object(s);
-  t.blocks = b.map(t.blocks);
-  const updated = b.object(block);
-  updated.nativeTask = { ...task, ...change };
-  t.blocks.set(key, updated);
+  if (current && canApplyTaskChange(task, event, change.status)) {
+    t.blocks = b.map(t.blocks);
+    const updated = b.object(block);
+    const { foreground, ...details } = change;
+    updated.nativeTask = {
+      ...task,
+      ...details,
+      ...(isTerminalNotification(event) && { terminalNotified: true }),
+      foreground:
+        (task.status === "running" ? foreground : undefined) ?? task.foreground,
+    };
+    t.blocks.set(key, updated);
+  }
+  appendItemRawSource(b, t, key, event, seq);
   return t;
 }
 
@@ -711,9 +785,9 @@ function reduceTaskLifecycle(
   refs: HistoryReferences,
 ): SessionState {
   const base = refs.base as number | null;
-  const classification = classifyBase(s, base);
-  let state = s;
+  let standalone: number | undefined;
   if (msg.type === "task/started") {
+    const classification = classifyBase(s, base);
     if (classification === "outside") return s;
     if (classification === "inside") {
       const { blockKey: key, block } = resolveItemBase(
@@ -723,8 +797,25 @@ function reduceTaskLifecycle(
         "tool",
       )!;
       const t = b.object(s);
+      if (
+        block.nativeTask &&
+        (sameHistoryRun(block.nativeTask.taskId, block.nativeTask.runId, msg) ||
+          block.priorNativeTasks?.some((run) =>
+            sameHistoryRun(run.taskId, run.runId, msg),
+          ))
+      ) {
+        appendItemRawSource(b, t, key, msg, seq);
+        return t;
+      }
       t.blocks = b.map(t.blocks);
       const updated = b.object(block);
+      if (block.nativeTask) {
+        const { taskId, runId } = block.nativeTask;
+        updated.priorNativeTasks = [
+          ...(block.priorNativeTasks ?? []),
+          { taskId, runId },
+        ];
+      }
       updated.nativeTask = {
         taskId: msg.task_id,
         runId: msg.run_id,
@@ -732,22 +823,38 @@ function reduceTaskLifecycle(
         foreground: !msg.is_backgrounded,
       };
       t.blocks.set(key, updated);
+      appendItemRawSource(b, t, key, msg, seq);
       return t;
     }
   } else {
-    const standaloneIndex = resolveStandaloneTask(s, msg, base);
+    standalone = resolveStandaloneTask(s, msg, base);
     const launcher = refs.launcherBase as number | null;
     if (classifyBase(s, launcher) === "outside") return s;
     const target = resolveLauncherRun(s, msg, launcher);
     if (target)
-      return withNativeTaskState(b, s, target, {
-        status: msg.status,
-        summary: msg.summary,
-      });
-    if (standaloneIndex !== undefined)
-      state = withTaskState(b, s, msg, { status: msg.status }, standaloneIndex);
+      return withNativeTaskState(
+        b,
+        s,
+        target,
+        msg,
+        {
+          status: msg.status,
+          summary: msg.summary,
+        },
+        seq,
+      );
   }
-  const t = b.object(state);
+
+  const standaloneState =
+    standalone === undefined ? undefined : s.messages[standalone]!.taskState;
+  if (
+    standaloneState &&
+    msg.type === "task/notification" &&
+    !canApplyTaskChange(standaloneState, msg, msg.status)
+  )
+    return updateStandaloneTask(b, s, standalone!, msg, undefined, seq);
+
+  const t = b.object(s);
   const id = `task-${++t.msgIdCounter}`;
   let text: string;
   if (msg.type === "task/started") {
@@ -758,6 +865,15 @@ function reduceTaskLifecycle(
     text = `Task ${msg.status}: ${msg.summary || msg.task_id}`;
   }
   t.messages = b.array(t.messages);
+  if (msg.type === "task/notification" && standaloneState) {
+    const started = b.object(t.messages[standalone!]!);
+    t.messages[standalone!] = started;
+    started.taskState = {
+      ...standaloneState,
+      status: msg.status,
+      ...(isTerminalNotification(msg) && { terminalNotified: true }),
+    };
+  }
   t.messages.push(
     b.adopt<DisplayMessage>({
       id,
@@ -767,6 +883,7 @@ function reduceTaskLifecycle(
       content: [{ type: "text" as const, text }],
       rawSource: msg,
       seq,
+      taskLifecycle: msg,
       ...(msg.type === "task/started" && {
         originSeq: seq,
         taskState: { status: "running" },
@@ -781,6 +898,7 @@ function reduceTaskUpdated(
   s: SessionState,
   msg: TaskUpdatedEvent,
   base: number | null,
+  seq?: number,
 ): SessionState {
   const target = resolveRunOwner(s, msg, base);
   if (!target) return s;
@@ -789,31 +907,49 @@ function reduceTaskUpdated(
     ...(msg.error !== undefined && { error: msg.error }),
   };
   if ("launcher" in target)
-    return withNativeTaskState(b, s, target.launcher, {
-      ...change,
-      ...(msg.is_backgrounded && { foreground: false }),
-    });
-  if (msg.status === undefined && msg.error === undefined && !getExtras(msg))
+    return withNativeTaskState(
+      b,
+      s,
+      target.launcher,
+      msg,
+      {
+        ...change,
+        ...(msg.is_backgrounded && { foreground: false }),
+      },
+      seq,
+    );
+  if (
+    msg.status === undefined &&
+    msg.error === undefined &&
+    !getExtras(msg) &&
+    !s.messages[target.standalone]?.taskState?.terminalNotified
+  )
     return s;
-  return withTaskState(b, s, msg, change, target.standalone);
+  return updateStandaloneTask(b, s, target.standalone, msg, change, seq);
 }
 
-function withTaskState(
+function updateStandaloneTask(
   b: WriteBatch,
   s: SessionState,
-  event: SystemTaskNotificationMessage | TaskUpdatedEvent,
-  change: { status?: string; error?: string },
   index: number,
+  event: TaskLifecycleEvent,
+  change: { status?: string; error?: string } | undefined,
+  seq?: number,
 ): SessionState {
-  const started = s.messages[index]!;
   const t = b.object(s);
   t.messages = b.array(t.messages);
-  const updated = b.object(started);
+  const updated = b.object(t.messages[index]!);
   t.messages[index] = updated;
-  updated.taskState = b.object(updated.taskState!);
-  Object.assign(updated.taskState, change);
+  if (
+    updated.taskState &&
+    change &&
+    canApplyTaskChange(updated.taskState, event, change.status)
+  ) {
+    updated.taskState = { ...updated.taskState, ...change };
+  }
   if (event.type === "task/updated")
     updated.extraFields = mergeExtras(updated.extraFields, getExtras(event));
+  appendRawSource(b, updated, event, seq);
   return t;
 }
 
@@ -2048,13 +2184,7 @@ function reduceItemResult(
     toolResult: event.tool_result,
   };
 
-  const i = findBlockMessageIndex(t.messages, blockKey);
-  if (i >= 0) {
-    t.messages = b.array(t.messages);
-    const updatedMsg = b.object(t.messages[i]!);
-    t.messages[i] = updatedMsg;
-    appendRawSource(b, updatedMsg, event, seq);
-  }
+  appendItemRawSource(b, t, blockKey, event, seq);
 
   trackResultFileEdits(b, t, [
     {
@@ -2414,7 +2544,7 @@ function reduceEvent(
       return reduceTaskLifecycle(b, s, msg, seq, refs!);
 
     case "task/updated":
-      return reduceTaskUpdated(b, s, msg, refs!.base as number | null);
+      return reduceTaskUpdated(b, s, msg, refs!.base as number | null, seq);
 
     case "system":
       return reduceStopHookSummary(b, s, msg, seq);

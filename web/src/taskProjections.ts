@@ -249,6 +249,7 @@ export const taskIndexKeys = {
     relationType: task.relationType,
     resourceKind: task.resourceKind,
     resourceId: task.resourceId,
+    resourceToolUseId: task.resourceToolUseId,
     status: task.status,
   }),
   attention: (task: TaskState) => ({
@@ -263,7 +264,11 @@ type LineageKey = ReturnType<typeof taskIndexKeys.lineage>;
 type LineageSnapshot = ReadonlyMap<string, LineageKey>;
 const lineageLookups = new WeakMap<
   LineageSnapshot,
-  { byTid: ReadonlyMap<number, LineageKey>; predecessors: ReadonlySet<number> }
+  {
+    byTid: ReadonlyMap<number, LineageKey>;
+    predecessors: ReadonlySet<number>;
+    claudeSubagents: ReadonlyMap<number, ReadonlyMap<string, number>>;
+  }
 >();
 
 export function lineageLookup(snapshot: LineageSnapshot) {
@@ -272,13 +277,23 @@ export function lineageLookup(snapshot: LineageSnapshot) {
 
   const byTid = new Map<number, LineageKey>();
   const predecessors = new Set<number>();
+  const claudeSubagents = new Map<number, Map<string, number>>();
   for (const entry of snapshot.values()) {
     if (entry.tid !== null) byTid.set(entry.tid, entry);
+    if (entry.tid !== null && entry.parentTid &&
+        entry.resourceKind === "claude_subagent" && entry.resourceToolUseId) {
+      let children = claudeSubagents.get(entry.parentTid);
+      if (!children) {
+        children = new Map();
+        claudeSubagents.set(entry.parentTid, children);
+      }
+      children.set(entry.resourceToolUseId, entry.tid);
+    }
     if (entry.relationType === "continuation" && entry.parentTid) {
       predecessors.add(entry.parentTid);
     }
   }
-  const lookup = { byTid, predecessors };
+  const lookup = { byTid, predecessors, claudeSubagents };
   lineageLookups.set(snapshot, lookup);
   return lookup;
 }

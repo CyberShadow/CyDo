@@ -686,3 +686,73 @@ describe("backgrounding a foreground tool call", () => {
     ).toHaveLength(1);
   });
 });
+
+it.each([
+  { history: "owner", tid: 7, childTid: 8 },
+  { history: "nested", tid: 8, childTid: 9 },
+])(
+  "links a replayed $history Task frame by its parent and tool-use ID",
+  ({ tid, childTid }) => {
+    const itemId = "claude-task-call";
+    const state = reduceMessage(
+      reduceMessage(
+        { ...makeTaskState(tid), driver: "claude" },
+        {
+          type: "item/started",
+          item_type: "tool_use",
+          name: "Task",
+          item_id: itemId,
+        },
+        0,
+      ),
+      { type: "item/completed", item_id: itemId },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    const referenced = {
+      ...makeTaskState(childTid, true, false, "Inspect the files"),
+      parentTid: tid,
+      resourceKind: "claude_subagent" as const,
+      resourceId: "agent-id",
+      resourceToolUseId: itemId,
+    };
+    const differentParent = {
+      ...referenced,
+      tid: 10,
+      parentTid: 11,
+    };
+    const differentCall = {
+      ...referenced,
+      tid: 12,
+      resourceToolUseId: "other-call",
+    };
+    const html = renderToString(
+      withTaskLinks(
+        <DevModeContext.Provider value={false}>
+          <AssistantMessage
+            message={state.messages[0]!}
+            resolvedBlocks={[...state.blocks.values()]}
+            sessionId={tid}
+            onViewFile={() => {}}
+            semanticSelectors={false}
+          />
+        </DevModeContext.Provider>,
+        {
+          tasks: new Map([
+            ["10", differentParent],
+            ["12", differentCall],
+            [String(childTid), referenced],
+          ]),
+        },
+      ),
+    );
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    const link = container.querySelector(
+      '.tool-header a[data-testid="claude-subagent-open"]',
+    );
+    expect(link?.getAttribute("href")).toBe(`/task/${childTid}`);
+    expect(link?.textContent).toContain("Inspect the files");
+  },
+);

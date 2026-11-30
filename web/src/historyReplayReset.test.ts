@@ -967,7 +967,7 @@ describe("history replay reset", () => {
     ).toHaveLength(2);
     expect(
       duplicateWithoutReset.messages.filter((m) => m.type === "system"),
-    ).toHaveLength(2);
+    ).toMatchObject([{ rawSource: systemEvent }, { rawSource: systemEvent }]);
 
     const reset = resetTaskForHistoryReplay(firstBundle, 2);
     const secondBundle = reduceMessage(

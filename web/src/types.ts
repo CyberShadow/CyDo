@@ -22,6 +22,8 @@ import type {
   TaskOverrides,
   TaskCapabilities,
   TaskResourceKind,
+  SystemTaskStartedMessage,
+  SystemTaskNotificationMessage,
   UndoCountUnit,
   ImportUnavailableReason,
 } from "./protocol";
@@ -90,7 +92,8 @@ export interface DisplayMessage {
   /** True while the assistant turn is still streaming; false after turn/stop. */
   streaming?: boolean;
   /** On a "Task started" row: the task's latest state. */
-  taskState?: { status: string; error?: string };
+  taskState?: { status: string; error?: string; terminalNotified?: true };
+  taskLifecycle?: SystemTaskStartedMessage | SystemTaskNotificationMessage;
   // Additional metadata for richer display
   isSidechain?: boolean;
   /** The agent withdrew this response (turn/retracted); kept on display. */
@@ -200,6 +203,7 @@ export interface NativeTaskRun {
   status: string;
   summary?: string;
   error?: string;
+  terminalNotified?: true;
 }
 
 export type FileEditOp = "add" | "update" | "delete" | "edit" | "write";
@@ -276,6 +280,7 @@ interface BlockBase {
   creationOrder: number; // monotonic counter for stable ordering
   result?: ToolResult; // tool result (tool_use only, set by item/result)
   nativeTask?: NativeTaskRun;
+  priorNativeTasks?: Pick<NativeTaskRun, "taskId" | "runId">[];
   denial?: { by: ItemDenier; reason?: string }; // the agent refused this call unasked (item/denied)
   narration?: boolean; // thinking only: prose written for the user, not reasoning (live only)
   permission?: ItemPermissionStage; // where the permission decision for this call stands (item/permission)

@@ -1,3 +1,6 @@
+import { useLayoutExternalStore } from "../useLayoutExternalStore";
+import { useTaskStore } from "../useTaskStore";
+import { lineageLookup } from "../taskProjections";
 import {
   TaskIdentity,
   TaskLink,
@@ -260,6 +263,7 @@ interface Props {
   result?: ToolResult;
   contextRecords?: readonly AgentContextEvent[];
   nativeTask?: NativeTaskRun;
+  taskTid?: number;
   onBackground?: (toolUseId: string) => void;
   /** Where the permission decision for this call stands, if reported. */
   permission?: ItemPermissionStage;
@@ -2515,6 +2519,22 @@ function CarrierWaitSection({
   );
 }
 
+function ClaudeSubagentLink({
+  taskTid,
+  toolUseId,
+}: {
+  taskTid: number;
+  toolUseId: string;
+}) {
+  const store = useTaskStore();
+  const tid = useLayoutExternalStore(store.subscribeIndex("lineage"), () =>
+    lineageLookup(store.index("lineage")).claudeSubagents.get(taskTid)?.get(toolUseId),
+  );
+  return tid === undefined ? null : (
+    <TaskLink layout="chip" tid={tid} testId="claude-subagent-open" />
+  );
+}
+
 export const ToolCall = memo(
   function ToolCall({
     name,
@@ -2525,7 +2545,8 @@ export const ToolCall = memo(
     input,
     result,
     contextRecords,
-    nativeTask,
+    nativeTask: taskRun,
+    taskTid,
     onBackground,
     permission,
     streaming,
@@ -2534,6 +2555,7 @@ export const ToolCall = memo(
     enrichment,
   }: Props) {
     const localFileAccess = useLocalFileAccess();
+    const nativeTask = taskRun?.foreground ? undefined : taskRun;
     // Collapse pending AskUserQuestion input — the interactive form shows the same content
     const qKey = qualifiedToolKey(name, toolServer, driver);
     const targetTid = callTargetTid(
@@ -2899,6 +2921,11 @@ export const ToolCall = memo(
           </span>
           <ToolCallLabel name={name} toolServer={toolServer} />
           {inputView.subtitle}
+          {toolUseId !== undefined &&
+            taskTid !== undefined &&
+            toolIs(name, driver, toolServer, "claude/Task", "claude/Agent") && (
+              <ClaudeSubagentLink taskTid={taskTid} toolUseId={toolUseId} />
+            )}
           {targetTid !== undefined && (
             <TaskLink
               layout="chip"
@@ -3186,6 +3213,7 @@ export const ToolCall = memo(
     prev.contextRecords === next.contextRecords &&
     prev.enrichment === next.enrichment &&
     prev.nativeTask === next.nativeTask &&
+    prev.taskTid === next.taskTid &&
     prev.onBackground === next.onBackground &&
     prev.permission === next.permission &&
     prev.streaming === next.streaming &&

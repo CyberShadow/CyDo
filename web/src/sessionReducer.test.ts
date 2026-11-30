@@ -3,6 +3,7 @@ import {
   type HistoryOperation,
 } from "./historyWindowTestHelpers";
 import {
+  fixtureEventStream,
   reduceFixtureMessage as reduceMessage,
   reduceFixtureTaskEvent as reduceTaskEvent,
 } from "./testing/isolatedEventFixtures";
@@ -2979,6 +2980,164 @@ describe("task state reducer", () => {
     return [...s.blocks.values()].find((b) => b.itemId === start.tool_use_id);
   }
 
+  it.each([true, false])(
+    "keeps terminal state and source with a matched tool: %s",
+    (matched) => {
+      const began = { ...start, is_backgrounded: false };
+      const runningUpdate = { ...backgrounded, status: "running" };
+      const runningNotification = { ...completed, status: "running" };
+      const events = [
+        began,
+        completed,
+        began,
+        runningUpdate,
+        runningNotification,
+      ];
+      const s = events.reduce(
+        (state, event, i) => {
+          if (!matched && i === 2) return state;
+          const refs =
+            event.type === "task/notification"
+              ? { base: matched ? null : 10, launcherBase: matched ? 0 : null }
+              : { base: matched ? 0 : i === 0 ? null : 10 };
+          return reduceMessage(state, event, i + 10, undefined, refs);
+        },
+        matched ? issueTool() : makeState(),
+      );
+      if (matched) {
+        expect(toolBlock(s)?.nativeTask).toMatchObject({
+          status: "completed",
+          foreground: true,
+        });
+        expect(s.messages).toHaveLength(1);
+        expect(s.messages[0]?.rawSource).toEqual(
+          expect.arrayContaining(events),
+        );
+        expect(s.messages[0]?.seq).toEqual(
+          expect.arrayContaining([10, 11, 12, 13, 14]),
+        );
+      } else {
+        expect(s.messages).toHaveLength(2);
+        expect(startedRow(s)).toMatchObject({
+          taskState: { status: "completed" },
+          rawSource: [began, runningUpdate, runningNotification],
+          seq: [10, 13, 14],
+        });
+        expect(s.messages[1]?.rawSource).toEqual(completed);
+      }
+    },
+  );
+
+  it("retains a delayed earlier run on its launcher when the wire stamps it", () => {
+    const restarted = { ...start, run_id: "run-2" };
+    const late = { ...backgrounded, status: "running" };
+    const terminal = { ...completed, run_id: "run-2" };
+    const launcherEvents = [start, completed, restarted, start, late];
+    const stamp = fixtureEventStream("claude");
+    stamp(
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: start.tool_use_id,
+        name: "Agent",
+      },
+      0,
+    );
+    const s = launcherEvents.reduce(
+      (state, event, i) => reduceMessage(state, ...stamp(event, i + 10)),
+      issueTool(),
+    );
+    expect(toolBlock(s)?.nativeTask).toMatchObject({
+      status: "running",
+      runId: "run-2",
+    });
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0]?.rawSource).toEqual(
+      expect.arrayContaining(launcherEvents),
+    );
+    expect(s.messages[0]?.seq).toEqual(
+      expect.arrayContaining([10, 11, 12, 13, 14]),
+    );
+
+    // ReferenceIndex follows the delayed start's owner stamp, so the
+    // current run's terminal arrives without a launcher base.
+    const notification = stamp(terminal, 15);
+    expect(notification[3]).toMatchObject({ base: null, launcherBase: null });
+    const final = reduceMessage(s, ...notification);
+    expect(toolBlock(final)?.nativeTask).toEqual(toolBlock(s)?.nativeTask);
+    expect(final.messages).toHaveLength(2);
+    expect(final.messages[1]?.rawSource).toEqual(terminal);
+  });
+
+  const resumed = { ...start, run_id: "run-2" };
+  const standaloneResume = { ...resumed, tool_use_id: "unmatched-tool" };
+  const resumedUpdate = {
+    type: "task/updated",
+    task_id: resumed.task_id,
+    run_id: resumed.run_id,
+    status: "completed",
+  } as const;
+
+  function delayedLauncherStart(earlierStarts: (typeof standaloneResume)[]) {
+    const stamp = fixtureEventStream("claude");
+    const state = [
+      ...earlierStarts,
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: start.tool_use_id,
+        name: "Agent",
+      } as const,
+      start,
+      completed,
+      resumed,
+      start,
+    ].reduce<TaskState>(
+      (state, event) => reduceMessage(state, ...stamp(event)),
+      makeState(),
+    );
+    expect(toolBlock(state)?.nativeTask).toMatchObject({
+      runId: resumed.run_id,
+      status: "running",
+    });
+    return { state, update: stamp(resumedUpdate) };
+  }
+
+  it("ignores an update stamped with a null base after a delayed launcher start", () => {
+    const { state, update } = delayedLauncherStart([]);
+    expect(update[3]).toMatchObject({ base: null });
+
+    const final = reduceMessage(state, ...update);
+    expect(final.messages).toEqual(state.messages);
+    expect(toolBlock(final)?.nativeTask).toEqual(toolBlock(state)?.nativeTask);
+  });
+
+  it("routes an update to its earlier standalone start after a delayed launcher start", () => {
+    const { state, update } = delayedLauncherStart([standaloneResume]);
+    expect(update[3]).toMatchObject({ base: 0 });
+
+    const final = reduceMessage(state, ...update);
+    expect(final.messages).toHaveLength(2);
+    expect(startedRow(final)).toMatchObject({
+      taskState: { status: "completed" },
+      rawSource: [standaloneResume, resumedUpdate],
+      seq: [0, update[1]],
+    });
+    expect(final.messages[1]).toEqual(state.messages[1]);
+    expect(toolBlock(final)?.nativeTask).toEqual(toolBlock(state)?.nativeTask);
+  });
+
+  it("keeps a terminal notification and later start without a shared base", () => {
+    let s = reduceMessage(makeState(), completed, 1, undefined, {
+      base: null,
+      launcherBase: null,
+    });
+    s = reduceMessage(s, start, 2, undefined, { base: null });
+    expect(s.messages).toHaveLength(2);
+    expect(s.messages[0]).toMatchObject({ rawSource: completed, seq: 1 });
+    expect(s.messages[1]).toMatchObject({ rawSource: start, seq: 2 });
+  });
+
   it("tracks a background launch and completion on its tool call", () => {
     let s = reduceMessage(
       issueTool(),
@@ -3016,6 +3175,10 @@ describe("task state reducer", () => {
       summary: "Agent finished",
     });
     expect(s.messages.map((m) => m.type)).toEqual(["assistant"]);
+    expect(s.messages[0]?.rawSource).toEqual(
+      expect.arrayContaining([start, completed]),
+    );
+    expect(s.messages[0]?.seq).toEqual(expect.arrayContaining([2, 4]));
   });
 
   it("tracks a foreground tool call through backgrounding and completion", () => {
@@ -3116,42 +3279,49 @@ describe("task state reducer", () => {
     expect(s.messages.map((m) => m.type)).toEqual(["assistant"]);
   });
 
-  it("tracks a task's state on the row that announced its start", () => {
-    let s: TaskState = reduceMessage(
-      makeState(),
-      asEvent({
-        type: "task/started",
-        task_id: "t1",
-        description: "watch logs",
-        task_type: "local_bash",
-      }),
-      1,
-      undefined,
-      { base: null },
-    );
-    expect(startedRow(s)?.taskState).toEqual({ status: "running" });
-
-    s = reduceMessage(
-      s,
-      asEvent({ type: "task/updated", task_id: "t1", status: "killed" }),
-      2,
-      undefined,
-      { base: 1 },
-    );
-    expect(startedRow(s)?.taskState).toEqual({ status: "killed" });
-    expect(s.messages).toHaveLength(1);
-
-    s = reduceMessage(
-      s,
-      asEvent({ type: "task/updated", task_id: "t1", error: "exit 137" }),
-      3,
-      undefined,
-      { base: 1 },
-    );
-    expect(startedRow(s)?.taskState).toEqual({
+  it("retains successive standalone task updates and their source", () => {
+    const began = { ...start, task_type: "local_bash" };
+    const killed = {
+      type: "task/updated",
+      task_id: start.task_id,
+      run_id: start.run_id,
       status: "killed",
+    } as const;
+    const errored = {
+      type: "task/updated",
+      task_id: start.task_id,
+      run_id: start.run_id,
       error: "exit 137",
+    } as const;
+
+    let s = reduceMessage(makeState(), began, 1, undefined, { base: null });
+    expect(startedRow(s)?.taskState).toEqual({ status: "running" });
+    s = reduceMessage(s, killed, 2, undefined, { base: 1 });
+    expect(startedRow(s)?.taskState).toEqual({ status: "killed" });
+    expect(
+      reduceMessage(s, { ...errored, run_id: "another-run" }, 3, undefined, {
+        base: null,
+      }),
+    ).toBe(s);
+    s = reduceMessage(s, errored, 4, undefined, { base: 1 });
+    expect(s.messages).toHaveLength(1);
+    expect(startedRow(s)).toMatchObject({
+      taskState: { status: "killed", error: "exit 137" },
+      rawSource: [began, killed, errored],
+      seq: [1, 2, 4],
     });
+
+    s = reduceMessage(s, completed, 5, undefined, {
+      base: 1,
+      launcherBase: null,
+    });
+    expect(s.messages).toHaveLength(2);
+    expect(startedRow(s)).toMatchObject({
+      taskState: { status: "completed", error: "exit 137" },
+      rawSource: [began, killed, errored],
+      seq: [1, 2, 4],
+    });
+    expect(s.messages[1]).toMatchObject({ rawSource: completed, seq: 5 });
   });
 
   it.each([0, 1])(
@@ -3195,11 +3365,11 @@ describe("task state reducer", () => {
       undefined,
       { base: 1, launcherBase: null },
     );
-    expect(startedRow(s)?.taskState).toEqual({ status: "failed" });
+    expect(startedRow(s)?.taskState).toMatchObject({ status: "failed" });
     expect(s.messages).toMatchObject([
       {
         subtype: "task_lifecycle",
-        rawSource: start,
+        rawSource: [start, { type: "task/updated", extras: updatedExtras }],
         extraFields: updatedExtras,
       },
       {
