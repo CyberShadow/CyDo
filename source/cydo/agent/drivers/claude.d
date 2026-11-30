@@ -2973,63 +2973,63 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		}
 	}
 
+	@JSONPartial private static struct ClaudeBlock
+	{
+		string type;
+		@JSONOptional string id;
+		@JSONOptional string name;
+		@JSONOptional JSONFragment input;
+		@JSONOptional string text;
+		@JSONOptional string thinking;
+		@JSONOptional string signature;
+		JSONExtras _extras;
+	}
+	@JSONPartial private static struct ClaudeMessage
+	{
+		@JSONOptional string id;
+		@JSONOptional string model;
+		@JSONOptional JSONFragment usage;
+		@JSONOptional ClaudeBlock[] content;
+	}
+	// Full struct with JSONExtras to capture unknown top-level fields.
+	// All known Claude Code fields are listed so they are not captured as extras.
+	private static struct ClaudeAssistant
+	{
+		@JSONOptional string parent_tool_use_id;
+		@JSONOptional bool isSidechain;
+		@JSONOptional bool is_api_error_message;
+		@JSONOptional JSONFragment uuid;
+		@JSONOptional string local_command_source;
+		ClaudeMessage message;
+		/// Indexes into message.content of the thinking blocks the server
+		/// tagged as narration. Claude Code decodes the tag from the block
+		/// signature and reports it on live frames only; it is not
+		/// persisted to the session file.
+		@JSONOptional size_t[] narration_block_indexes;
+		@JSONOptional string type;
+		@JSONOptional string session_id;
+		@JSONOptional string sessionId;
+		@JSONOptional string agentId;
+		@JSONOptional string parentUuid;
+		@JSONOptional string requestId;
+		@JSONOptional string cwd;
+		@JSONOptional string gitBranch;
+		@JSONName("version") @JSONOptional string version_;
+		@JSONOptional string userType;
+		@JSONOptional string timestamp;
+		@JSONOptional string slug;
+		@JSONOptional string permissionMode;
+		@JSONOptional string entrypoint;
+		@JSONOptional JSONFragment diagnostics;
+		mixin ClaudeAssistantUnhandledFields;
+		JSONExtras _extras;
+	}
+
 	/// Attach metadata to streamed blocks or materialize complete assistant
 	/// frames (subagent replies and non-streaming API retries).
 	private void translateAssistantLive(string rawLine)
 	{
 		import cydo.protocol : TurnDeltaEvent, UsageInfo;
-
-		@JSONPartial static struct ClaudeBlock
-		{
-			string type;
-			@JSONOptional string id;
-			@JSONOptional string name;
-			@JSONOptional JSONFragment input;
-			@JSONOptional string text;
-			@JSONOptional string thinking;
-			@JSONOptional string signature;
-			JSONExtras _extras;
-		}
-		@JSONPartial static struct ClaudeMessage
-		{
-			@JSONOptional string id;
-			@JSONOptional string model;
-			@JSONOptional JSONFragment usage;
-			@JSONOptional ClaudeBlock[] content;
-		}
-		// Full struct with JSONExtras to capture unknown top-level fields.
-		// All known Claude Code fields are listed so they are not captured as extras.
-		static struct ClaudeAssistant
-		{
-			@JSONOptional string parent_tool_use_id;
-			@JSONOptional bool isSidechain;
-			@JSONOptional bool is_api_error_message;
-			@JSONOptional JSONFragment uuid;
-			@JSONOptional string local_command_source;
-			ClaudeMessage message;
-			/// Indexes into message.content of the thinking blocks the server
-			/// tagged as narration. Claude Code decodes the tag from the block
-			/// signature and reports it on live frames only; it is not
-			/// persisted to the session file.
-			@JSONOptional size_t[] narration_block_indexes;
-			@JSONOptional string type;
-			@JSONOptional string session_id;
-			@JSONOptional string sessionId;
-			@JSONOptional string agentId;
-			@JSONOptional string parentUuid;
-			@JSONOptional string requestId;
-			@JSONOptional string cwd;
-			@JSONOptional string gitBranch;
-			@JSONName("version") @JSONOptional string version_;
-			@JSONOptional string userType;
-			@JSONOptional string timestamp;
-			@JSONOptional string slug;
-			@JSONOptional string permissionMode;
-			@JSONOptional string entrypoint;
-			@JSONOptional JSONFragment diagnostics;
-			mixin ClaudeAssistantUnhandledFields;
-			JSONExtras _extras;
-		}
 
 		ClaudeAssistant raw;
 		try
@@ -3196,28 +3196,29 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		emitEvent(TranslatedEvent(toJson(ev), rawLine));
 	}
 
+	@JSONPartial private static struct ClaudeUserMsg { JSONFragment content; }
+	@JSONPartial private static struct ClaudeUser
+	{
+		ClaudeUserMsg message;
+		@JSONOptional bool isReplay;
+		@JSONOptional bool isSynthetic;
+		@JSONOptional bool isMeta;
+		@JSONOptional bool is_meta;
+		@JSONOptional string[] retracted_message_uuids;
+		mixin ClaudeUserUnhandledFields;
+		@JSONOptional bool isSteering;
+		@JSONOptional bool pending;
+		@JSONOptional JSONFragment uuid;
+		@JSONOptional string parent_tool_use_id;
+		@JSONOptional bool isSidechain;
+		@JSONOptional JSONFragment toolUseResult;
+		@JSONOptional JSONFragment tool_use_result;
+	}
+
 	private void normalizeUserLive(string rawLine)
 	{
 		import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent,
 			TaskDiagnosticEvent, TaskDiagnosticSeverity, TurnRetractedEvent;
-
-		@JSONPartial static struct ClaudeUserMsg { JSONFragment content; }
-		@JSONPartial static struct ClaudeUser
-		{
-			ClaudeUserMsg message;
-			@JSONOptional bool isReplay;
-			@JSONOptional bool isSynthetic;
-			@JSONOptional bool isMeta;
-			@JSONOptional bool is_meta;
-			@JSONOptional string[] retracted_message_uuids;
-			@JSONOptional bool isSteering;
-			@JSONOptional bool pending;
-			@JSONOptional JSONFragment uuid;
-			@JSONOptional string parent_tool_use_id;
-			@JSONOptional bool isSidechain;
-			@JSONOptional JSONFragment toolUseResult;
-			@JSONOptional JSONFragment tool_use_result;
-		}
 
 		ClaudeUser raw;
 		try
@@ -5341,6 +5342,32 @@ private mixin template ClaudeAssistantUnhandledFields()
 	@JSONOptional string request_id;
 	@JSONOptional JSONFragment wire_tool_inputs;
 	@JSONOptional JSONFragment wire_ingest_context;
+	@JSONOptional JSONFragment historical;
+	@JSONOptional JSONFragment refused_message_id;
+	@JSONOptional JSONFragment resume_reason;
+	@JSONOptional JSONFragment resumed_from_incomplete_thinking;
+	@JSONOptional JSONFragment aborted;
+	@JSONOptional JSONFragment narration_hint;
+	@JSONOptional JSONFragment is_meta;
+	@JSONOptional JSONFragment context_usage;
+	@JSONOptional JSONFragment usage_report;
+	@JSONOptional JSONFragment local_command_run;
+	@JSONOptional JSONFragment local_command_outcome;
+	@JSONOptional JSONFragment is_virtual;
+	@JSONOptional JSONFragment batch_tool_uses;
+	@JSONOptional JSONFragment api_error_status;
+	@JSONOptional JSONFragment api_error;
+	@JSONOptional JSONFragment api_error_params;
+	@JSONOptional JSONFragment api_error_code;
+	@JSONOptional JSONFragment api_error_origin;
+	@JSONOptional JSONFragment api_error_type;
+	@JSONOptional JSONFragment error_details;
+	@JSONOptional JSONFragment advisor_model;
+	@JSONOptional JSONFragment attribution_agent;
+	@JSONOptional JSONFragment attribution_skill;
+	@JSONOptional JSONFragment attribution_plugin;
+	@JSONOptional JSONFragment attribution_mcp_server;
+	@JSONOptional JSONFragment attribution_mcp_tool;
 	// Session file only
 	@JSONOptional string requestedModel;
 	@JSONOptional string madeBy;
@@ -5370,6 +5397,54 @@ private mixin template ClaudeAssistantUnhandledFields()
 	// precedes it, lists the same messages (turn/retracted).
 	@JSONOptional string[] supersedes;       // live stream
 	@JSONOptional string[] supersedesUuids;  // session file
+}
+
+/// Known stdout user-message metadata that CyDo does not use.
+private mixin template ClaudeUserUnhandledFields()
+{
+	@JSONOptional JSONFragment type;
+	@JSONOptional JSONFragment priority;
+	@JSONOptional JSONFragment requeue_if_interrupted_within_ms;
+	@JSONOptional JSONFragment origin;
+	@JSONOptional JSONFragment client_platform;
+	@JSONOptional JSONFragment client_content_width;
+	@JSONOptional JSONFragment keeps_request_id;
+	@JSONOptional JSONFragment inbound_origin;
+	@JSONOptional JSONFragment server_received_wall_ms;
+	@JSONOptional JSONFragment historical;
+	@JSONOptional JSONFragment shouldQuery;
+	@JSONOptional JSONFragment timestamp;
+	@JSONOptional JSONFragment seeded_summon;
+	@JSONOptional JSONFragment client_composed;
+	@JSONOptional JSONFragment text_not_typed;
+	@JSONOptional JSONFragment initiator;
+	// CyDo shows a transcript, so this content remains visible. The CLI flag
+	// mostly accompanies compact summaries, which CyDo shows with a badge.
+	@JSONOptional JSONFragment is_visible_in_transcript_only;
+	@JSONOptional JSONFragment is_virtual;
+	@JSONOptional JSONFragment is_compact_summary;
+	@JSONOptional JSONFragment summarize_metadata;
+	@JSONOptional JSONFragment mcp_meta;
+	@JSONOptional JSONFragment tool_result_meta;
+	@JSONOptional JSONFragment source_tool_use_id;
+	@JSONOptional JSONFragment source_tool_assistant_uuid;
+	@JSONOptional JSONFragment image_paste_ids;
+	@JSONOptional JSONFragment plan_content;
+	@JSONOptional JSONFragment permission_mode;
+	@JSONOptional JSONFragment interrupted_message_id;
+	@JSONOptional JSONFragment refused_message_id;
+	@JSONOptional JSONFragment plugin_prompt;
+	@JSONOptional JSONFragment pasted_content;
+	@JSONOptional JSONFragment inline_pastes;
+	@JSONOptional JSONFragment ultrathink_typed;
+	@JSONOptional JSONFragment session_id;
+	@JSONOptional JSONFragment agent_id;
+	@JSONOptional JSONFragment subagent_type;
+	@JSONOptional JSONFragment task_description;
+	// Files a remote client attaches to an inbound prompt. CyDo never sends these.
+	@JSONOptional JSONFragment file_attachments;
+	// Remote MCP App widget state. The CLI uses it only on headless cloud workers.
+	@JSONOptional JSONFragment tool_states;
 }
 
 /// Translate a Claude history assistant message to item/started+completed per block + turn/stop.
@@ -7369,6 +7444,7 @@ unittest
 	assert(nativeSubagents.canFind("TaskCreate") && nativeSubagents.canFind("ExitWorktree"));
 }
 
+@("Every field in the Claude stdout assistant and user schemas is classified")
 unittest
 {
 	import std.algorithm.searching : countUntil, startsWith;
@@ -7466,13 +7542,8 @@ unittest
 	assert(stdoutRoot !is null, "unrecognized Claude StdoutMessage union");
 
 	bool[string] stdoutTypes, stdoutSystem;
-	struct Discriminators
-	{
-		string type;
-		string subtype;
-	}
-
-	Discriminators readObject(string member, string body, size_t depth)
+	bool[string][string] stdoutMessageFields;
+	string[string] readObject(string member, string body, size_t depth)
 	{
 		assert(depth < 10, "cyclic Claude stdout object schema: " ~ member);
 		auto object = body.matchFirst(objectSchema);
@@ -7480,22 +7551,14 @@ unittest
 		// Walk all top-level fields, including extension overrides. The
 		// schema values use calls, arrays, object literals and quoted strings.
 		auto fields = object.post;
-		string type, subtype;
+		string[string] properties;
 		void readField(string field)
 		{
 			auto parsed = field.matchFirst(property);
 			assert(!parsed.empty, "unrecognized Claude stdout schema field in " ~ member ~ ": " ~ field);
 			auto key = parsed[1].length ? parsed[1] : parsed[2];
-			if (key == "type")
-			{
-				assert(type is null, "duplicate type in Claude stdout schema: " ~ member);
-				type = parsed[3];
-			}
-			if (key == "subtype")
-			{
-				assert(subtype is null, "duplicate subtype in Claude stdout schema: " ~ member);
-				subtype = parsed[3];
-			}
+			assert(key !in properties, "duplicate Claude stdout schema field: " ~ member ~ "." ~ key);
+			properties[key] = parsed[3];
 		}
 		char[] closers = ['}'];
 		size_t start, cursor;
@@ -7534,19 +7597,16 @@ unittest
 		if (cursor || start)
 			readField(fields[start .. cursor]);
 
-		Discriminators result;
 		auto base = object[1];
-		if (base.length && (type is null || subtype is null))
-		{
-			auto bodies = definitions.get(base, null);
-			assert(bodies.length == 1, "missing or ambiguous Claude stdout base schema: " ~ base);
-			result = readObject(base, bodies[0], depth + 1);
-		}
-		if (type !is null)
-			result.type = type;
-		if (subtype !is null)
-			result.subtype = subtype;
-		return result;
+		if (!base.length)
+			return properties;
+
+		auto bodies = definitions.get(base, null);
+		assert(bodies.length == 1, "missing or ambiguous Claude stdout base schema: " ~ base);
+		auto inherited = readObject(base, bodies[0], depth + 1);
+		foreach (key, value; properties)
+			inherited[key] = value;
+		return inherited;
 	}
 
 	void resolve(string member, size_t depth = 0)
@@ -7565,18 +7625,22 @@ unittest
 				resolve(call[1], depth + 1);
 			return;
 		}
-		auto discriminators = readObject(member, body, 0);
-		auto type = discriminators.type.matchFirst(literal);
+		auto object = readObject(member, body, 0);
+		auto type = object.get("type", null).matchFirst(literal);
 		assert(!type.empty, "Claude stdout schema has no literal type: " ~ member);
 		stdoutTypes[type[1]] = true;
+		if (type[1] == "assistant" || type[1] == "user")
+			foreach (key; object.keys)
+				stdoutMessageFields[type[1]][key] = true;
 		if (type[1] == "system")
 		{
-			auto subtype = discriminators.subtype.matchFirst(literal);
+			auto subtypeSchema = object.get("subtype", null);
+			auto subtype = subtypeSchema.matchFirst(literal);
 			if (!subtype.empty)
 				stdoutSystem[subtype[1]] = true;
 			else
 			{
-				auto alternatives = discriminators.subtype.matchFirst(stringEnum);
+				auto alternatives = subtypeSchema.matchFirst(stringEnum);
 				assert(!alternatives.empty, "Claude stdout system schema has no literal subtype: " ~ member);
 				foreach (name; alternatives[1].matchAll(quotedName))
 					stdoutSystem[name[1]] = true;
@@ -7586,6 +7650,25 @@ unittest
 	resolve(stdoutRoot);
 	assert(stdoutTypes.length >= 19 && stdoutSystem.length >= 54,
 		"too few distinct entries in the Claude StdoutMessage union");
+
+	string[] missingFields;
+	void checkFields(T)(string type, size_t minimum)
+	{
+		import ae.utils.serialization.serialization : getSerializedName;
+
+		auto fields = stdoutMessageFields.get(type, null);
+		assert(fields.length >= minimum, "too few fields in Claude stdout " ~ type ~ " schemas");
+		static foreach (field; T.tupleof)
+			static if (!is(typeof(field) == JSONExtras))
+				fields.remove(getSerializedName!(T, __traits(identifier, field)));
+		foreach (key; fields.keys)
+			missingFields ~= type ~ "." ~ key;
+	}
+	checkFields!(ClaudeCodeSession.ClaudeAssistant)("assistant", 38);
+	checkFields!(ClaudeCodeSession.ClaudeUser)("user", 47);
+	assert(missingFields.length == 0,
+		"unclassified Claude stdout message fields in " ~ binary ~ ":\n"
+		~ missingFields.sort().release.join("\n"));
 
 	// Constructors outside the stdout schema can have intervening JS fields
 	// or be written as serialized JSON.
