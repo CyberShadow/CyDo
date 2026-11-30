@@ -42,6 +42,42 @@ test("tool result with Bash output renders correctly", async ({
     await expect(
       page.locator(".tool-subtitle", { hasText: "Running command" }),
     ).toBeVisible();
+
+    const tool = page.locator(".tool-call").filter({
+      has: page.locator(".tool-name", { hasText: toolName }),
+    });
+    const output = tool.locator("pre.tool-result", {
+      hasText: /^tool-result-test$/,
+    });
+    const command = tool.locator("pre.write-content", {
+      hasText: /echo\s+tool-result-test/,
+    });
+    await expect(output).toBeVisible({ timeout: responseTimeout(agentType) });
+    await expect(command).toBeVisible();
+
+    const commandFontFamily = await command.evaluate((pre) => {
+      const style = getComputedStyle(pre);
+      const themeFont = document.createElement("span").style;
+      themeFont.fontFamily = style.getPropertyValue("--font-mono");
+      return { actual: style.fontFamily, theme: themeFont.fontFamily };
+    });
+    const { fontFamily, narrowWidth, wideWidth } = await output.evaluate(
+      async (pre) => {
+        await document.fonts.ready;
+        const { fontFamily, fontSize, fontStyle, fontWeight } =
+          getComputedStyle(pre);
+        const context = document.createElement("canvas").getContext("2d")!;
+        context.font = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`;
+        return {
+          fontFamily,
+          narrowWidth: context.measureText("iiii").width,
+          wideWidth: context.measureText("MMMM").width,
+        };
+      },
+    );
+    expect(commandFontFamily.actual).toBe(commandFontFamily.theme);
+    expect(fontFamily).toBe(commandFontFamily.actual);
+    expect(narrowWidth).toBeCloseTo(wideWidth);
   }
 });
 

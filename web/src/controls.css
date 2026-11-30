@@ -15,6 +15,14 @@ body,
   overscroll-behavior: none;
 }
 
+:where(pre, code, kbd, samp) {
+  font-family: var(--font-mono);
+}
+
+:where(button, input, select, textarea) {
+  font-family: inherit;
+}
+
 .markdown code,
 .inline-code {
   background: var(--overlay-dark);

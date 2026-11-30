@@ -1212,7 +1212,6 @@ button.task-bar-title {
 }
 
 .source-view pre {
-  font-family: var(--font-mono);
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1526,7 +1525,7 @@ button.task-bar-title {
   margin: 2px 0 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 12px monospace;
+  font: 12px var(--font-mono);
 }
 
 /* Tool calls */
@@ -2241,7 +2240,7 @@ button.task-bar-title {
   border: 1px solid var(--border);
   padding: 2px 10px;
   font-size: 0.85em;
-  font-family: sans-serif;
+  font-family: inherit;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -3206,7 +3205,6 @@ button.task-bar-title {
 }
 
 .init-meta code {
-  font-family: var(--font-mono);
   font-size: 0.95em;
 }
 
@@ -3932,29 +3930,8 @@ div.task-panel-title .task-panel-title-control {
   color: var(--info);
 }
 
-.extra-field-value {
-  color: var(--text-dim);
-}
-
-pre.extra-field-value {
-  margin: 2px 0 2px 16px;
-  padding: 4px 8px;
-  background: var(--overlay-faint);
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 12px;
-}
-
 .extra-fields-group + .extra-fields-group {
   margin-top: 6px;
-}
-
-.extra-fields-path {
-  color: var(--warn);
-  opacity: 0.7;
-  font-family: monospace;
-  font-size: 10px;
-  margin-bottom: 2px;
 }
 
 .unknown-result-fields {
@@ -3965,7 +3942,7 @@ pre.extra-field-value {
   border-left: 3px solid var(--color-warning, #c8a000);
   padding: 4px 8px;
   margin-top: 4px;
-  font-family: monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
 }
 
@@ -4438,6 +4415,10 @@ pre.extra-field-value {
   padding: 32px;
   text-align: center;
   color: var(--text-dim);
+}
+
+.session-empty-inner details > pre {
+  font-family: inherit;
 }
 
 .session-empty-inner .input-box {
@@ -5017,6 +4998,7 @@ a.task-link:hover .task-link-title {
 }
 
 .error-boundary-message {
+  font-family: inherit;
   padding: 12px;
   background: var(--overlay-dark);
   border: 1px solid var(--error);
@@ -5139,6 +5121,7 @@ a.task-link:hover .task-link-title {
 }
 
 .toast-message {
+  font-family: inherit;
   flex: 1;
   margin: 0;
   color: var(--text);
