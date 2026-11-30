@@ -6323,66 +6323,90 @@ private bool claudeMcpStartupFailed(JSONFragment[] servers)
 	return false;
 }
 
+private struct ClaudeInit
+{
+	string session_id;
+	string model;
+	string cwd;
+	@JSONOptional string[] tools;
+	@JSONOptional string claude_code_version;
+	@JSONOptional string permissionMode;
+	@JSONOptional string apiKeySource;
+	@JSONOptional string fast_mode_state;
+	@JSONOptional string[] skills;
+	@JSONOptional JSONFragment[] mcp_servers;
+	@JSONOptional JSONFragment[] agents;
+	@JSONOptional JSONFragment[] plugins;
+	@JSONOptional string agent;
+	// Known CLI init metadata that CyDo does not use.
+	@JSONOptional string[] slash_commands;
+	@JSONOptional string[] terminal_slash_commands;
+	@JSONOptional string[] additional_directories;
+	@JSONOptional string[] capabilities;
+	@JSONOptional string[] user_message_uuids;
+	@JSONOptional string fast_mode_disabled_reason;
+	@JSONOptional string output_style;
+	@JSONOptional string messaging_socket_path;
+	@JSONOptional string original_cwd;
+	@JSONOptional string view_mode;
+	static struct MemoryPaths
+	{
+		@JSONName("auto") @JSONOptional string autoPath;
+		JSONExtras _extras;
+	}
+	@JSONOptional MemoryPaths memory_paths;
+	@JSONOptional bool analytics_disabled;
+	@JSONOptional bool product_feedback_disabled;
+	@JSONOptional bool served_by_anthropic;
+	@JSONOptional bool per_turn_effort_active;
+	@JSONOptional bool ultrathink_available;
+	@JSONOptional bool ultrathink_typed_raises;
+	// Known CLI metadata that CyDo does not use.
+	@JSONOptional JSONFragment startup_timing;
+	@JSONOptional JSONFragment betas;
+	@JSONOptional JSONFragment scratchpad_path;
+	@JSONOptional JSONFragment synced_skills_path;
+	@JSONOptional JSONFragment worker_epoch;
+	@JSONOptional JSONFragment powershell_path;
+	@JSONOptional JSONFragment flag_restate_noop;
+	// TODO: Report plugins or components that failed to load.
+	@JSONOptional JSONFragment plugin_errors;
+	// TODO: Surface warnings about plugin content that was suppressed.
+	@JSONOptional JSONFragment plugin_warnings;
+	// TODO: Report MCP entries skipped due to invalid configuration.
+	@JSONOptional JSONFragment mcp_server_errors;
+	// TODO: Show the configured session indicator.
+	@JSONOptional JSONFragment footer_indicator;
+	// TODO: Show the effective effort for the next prompt.
+	@JSONOptional JSONFragment effort;
+	// TODO: Warn when desktop startup drops managed provider settings.
+	@JSONOptional JSONFragment host_dropped_env;
+	// TODO: Reflect the thinking settings applied to the turn.
+	@JSONOptional JSONFragment client_thinking;
+	// TODO: Reflect cloud connectivity and tool-serving state.
+	@JSONOptional JSONFragment cloud_session;
+	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
+	@JSONOptional string type;
+	@JSONOptional string subtype;
+	@JSONOptional JSONFragment uuid;
+	@JSONOptional string sessionId;
+	@JSONOptional string agentId;
+	@JSONOptional string parentUuid;
+	@JSONOptional string requestId;
+	@JSONOptional string gitBranch;
+	@JSONName("version") @JSONOptional string version_;
+	@JSONOptional string userType;
+	@JSONOptional string timestamp;
+	@JSONOptional string slug;
+	@JSONOptional string entrypoint;
+	@JSONOptional JSONFragment diagnostics;
+	JSONExtras _extras;
+}
+
 /// Normalize a Claude session/init event to the agnostic SessionInitEvent format.
 /// Renames fields and drops Claude-specific fields.
 private string translateSessionInit(string rawLine, string agentName)
 {
-	static struct ClaudeInit
-	{
-		string session_id;
-		string model;
-		string cwd;
-		@JSONOptional string[] tools;
-		@JSONOptional string claude_code_version;
-		@JSONOptional string permissionMode;
-		@JSONOptional string apiKeySource;
-		@JSONOptional string fast_mode_state;
-		@JSONOptional string[] skills;
-		@JSONOptional JSONFragment[] mcp_servers;
-		@JSONOptional JSONFragment[] agents;
-		@JSONOptional JSONFragment[] plugins;
-		@JSONOptional string agent;
-		// Known CLI init metadata that CyDo does not use.
-		@JSONOptional string[] slash_commands;
-		@JSONOptional string[] terminal_slash_commands;
-		@JSONOptional string[] additional_directories;
-		@JSONOptional string[] capabilities;
-		@JSONOptional string[] user_message_uuids;
-		@JSONOptional string fast_mode_disabled_reason;
-		@JSONOptional string output_style;
-		@JSONOptional string messaging_socket_path;
-		@JSONOptional string original_cwd;
-		@JSONOptional string view_mode;
-		static struct MemoryPaths
-		{
-			@JSONName("auto") @JSONOptional string autoPath;
-			JSONExtras _extras;
-		}
-		@JSONOptional MemoryPaths memory_paths;
-		@JSONOptional bool analytics_disabled;
-		@JSONOptional bool product_feedback_disabled;
-		@JSONOptional bool served_by_anthropic;
-		@JSONOptional bool per_turn_effort_active;
-		@JSONOptional bool ultrathink_available;
-		@JSONOptional bool ultrathink_typed_raises;
-		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
-		@JSONOptional string type;
-		@JSONOptional string subtype;
-		@JSONOptional JSONFragment uuid;
-		@JSONOptional string sessionId;
-		@JSONOptional string agentId;
-		@JSONOptional string parentUuid;
-		@JSONOptional string requestId;
-		@JSONOptional string gitBranch;
-		@JSONName("version") @JSONOptional string version_;
-		@JSONOptional string userType;
-		@JSONOptional string timestamp;
-		@JSONOptional string slug;
-		@JSONOptional string entrypoint;
-		@JSONOptional JSONFragment diagnostics;
-		JSONExtras _extras;
-	}
-
 	ClaudeInit raw;
 	try
 		raw = jsonParse!ClaudeInit(rawLine);
@@ -6429,91 +6453,184 @@ unittest
 	assert(event.extras.json == `{"vendor_memory_path":"/project/vendor"}`);
 }
 
+private struct ClaudeUsage
+{
+	@JSONOptional int input_tokens;
+	@JSONOptional int output_tokens;
+	// Known Claude usage fields — listed so they are not captured as extras.
+	@JSONOptional int cache_creation_input_tokens;
+	@JSONOptional int cache_read_input_tokens;
+	@JSONOptional JSONFragment server_tool_use;
+	@JSONOptional string service_tier;
+	@JSONOptional JSONFragment cache_creation;
+	@JSONOptional string inference_geo;
+	@JSONOptional JSONFragment iterations;
+	@JSONOptional string speed;
+	@JSONOptional JSONFragment output_tokens_details;
+	@JSONOptional JSONFragment fallback_credit;
+	JSONExtras _extras;
+}
+
+private struct ClaudeResult
+{
+	string subtype;
+	bool is_error;
+	@JSONOptional string result;
+	@JSONOptional Nullable!int num_turns;
+	@JSONOptional Nullable!int duration_ms;
+	@JSONOptional Nullable!int duration_api_ms;
+	@JSONOptional double total_cost_usd;
+	@JSONOptional ClaudeUsage usage;
+	@JSONOptional ModelUsageInfo[string] modelUsage;
+	@JSONOptional ModelUsageInfo[string] model_usage;
+	@JSONOptional JSONFragment[] permission_denials;
+	@JSONOptional string stop_reason;
+	@JSONOptional string[] errors;
+	@JSONOptional string terminal_reason;
+	@JSONOptional bool stopped_by_permission_check;
+	@JSONOptional string credential_expires_at;
+	// Sanitized name of the local slash command. CyDo already shows the command and its output.
+	@JSONOptional string local_command;
+	// TODO: Claude Code result fields not used yet
+	@JSONOptional JSONFragment origin;
+	@JSONOptional JSONFragment subagent_stats;
+	@JSONOptional string user_message_uuid;
+	@JSONOptional string[] user_message_uuids;
+	@JSONOptional JSONFragment result_index;
+	@JSONOptional JSONFragment queued_turn_count;
+	@JSONOptional string fast_mode_state;
+	@JSONOptional string fast_mode_disabled_reason;
+	@JSONOptional JSONFragment model_usage_since_last_result;
+	@JSONOptional JSONFragment safety_stops;
+	@JSONOptional JSONFragment api_error_status;
+	@JSONOptional JSONFragment ttft_ms;
+	@JSONOptional JSONFragment ttft_stream_ms;
+	@JSONOptional JSONFragment time_to_request_ms;
+	@JSONOptional JSONFragment first_content_frame_ms;
+	@JSONOptional JSONFragment first_request_input_tokens;
+	@JSONOptional int first_request_cache_read_input_tokens;
+	@JSONOptional string[] begun_message_ids;
+	@JSONOptional JSONFragment request_sent_wall_ms;
+	@JSONOptional JSONFragment fallback_credit;
+	// Known CLI metadata that CyDo does not use.
+	@JSONOptional JSONFragment time_to_request_phases_ms;
+	@JSONOptional JSONFragment turn_start_resume_kind;
+	@JSONOptional JSONFragment handoff_intake_phases_ms;
+	@JSONOptional JSONFragment process_turn_index;
+	@JSONOptional JSONFragment time_to_request_cpu_ms;
+	@JSONOptional JSONFragment time_to_request_loop_lag_ms;
+	@JSONOptional JSONFragment time_to_request_major_faults;
+	@JSONOptional JSONFragment process_rss_mib_turn_start;
+	@JSONOptional JSONFragment process_anon_mib_turn_start;
+	@JSONOptional JSONFragment process_rss_mib_result;
+	@JSONOptional JSONFragment process_anon_mib_result;
+	@JSONOptional JSONFragment process_peak_rss_mib;
+	@JSONOptional JSONFragment process_cpu_ms_between_turns;
+	@JSONOptional JSONFragment process_wall_ms_between_turns;
+	@JSONOptional JSONFragment process_cpu_ms_turn;
+	@JSONOptional JSONFragment process_wall_ms_turn;
+	@JSONOptional JSONFragment shell_cpu_ms_turn;
+	@JSONOptional JSONFragment shell_cpu_ms_since_last_result;
+	@JSONOptional JSONFragment shell_wall_ms_since_last_result;
+	@JSONOptional JSONFragment process_cpu_ms_streaming;
+	@JSONOptional JSONFragment process_wall_ms_streaming;
+	@JSONOptional JSONFragment main_stream_count;
+	@JSONOptional JSONFragment main_stream_event_count;
+	@JSONOptional JSONFragment main_stream_chunk_count;
+	@JSONOptional JSONFragment tool_pool_build_count;
+	@JSONOptional JSONFragment tool_pool_build_lapsed_count;
+	@JSONOptional JSONFragment tool_pool_moved_at_lapse_count;
+	@JSONOptional JSONFragment tool_pool_limit_ms;
+	@JSONOptional JSONFragment process_turn_states;
+	@JSONOptional JSONFragment process_turn_threads;
+	@JSONOptional JSONFragment input_attachments_detail;
+	@JSONOptional JSONFragment memory_check_detail;
+	@JSONOptional JSONFragment resume_store_confirm_detail;
+	@JSONOptional JSONFragment tool_schema_build_detail;
+	@JSONOptional JSONFragment message_normalization_detail;
+	@JSONOptional JSONFragment request_build_detail;
+	@JSONOptional JSONFragment user_message_server_received_wall_ms;
+	@JSONOptional JSONFragment first_stream_post_ms;
+	@JSONOptional JSONFragment first_stream_post_ack_ms;
+	@JSONOptional JSONFragment first_stream_post_queue_wait_ms;
+	@JSONOptional JSONFragment first_stream_post_queued_behind;
+	@JSONOptional JSONFragment first_stream_post_wall_ms;
+	@JSONOptional JSONFragment frame_received_wall_ms;
+	@JSONOptional JSONFragment frame_enqueued_wall_ms;
+	@JSONOptional JSONFragment turn_started_wall_ms;
+	@JSONOptional JSONFragment frame_intake_phases_ms;
+	@JSONOptional JSONFragment turn_start_phases_ms;
+	@JSONOptional JSONFragment turn_start_control_requests_ms;
+	@JSONOptional JSONFragment first_text_post_ms;
+	@JSONOptional JSONFragment first_text_post_queue_wait_ms;
+	@JSONOptional JSONFragment first_text_post_queued_behind;
+	@JSONOptional JSONFragment first_text_post_wall_ms;
+	@JSONOptional JSONFragment text_post_count;
+	@JSONOptional JSONFragment text_post_gap_over_500ms_count;
+	@JSONOptional JSONFragment text_post_flush_timer_max_late_ms;
+	@JSONOptional JSONFragment time_to_request_from_spawn_ms;
+	@JSONOptional JSONFragment warm_spare_claimed;
+	@JSONOptional JSONFragment flag_fetch_kick;
+	@JSONOptional JSONFragment time_origin_ms;
+	@JSONOptional JSONFragment process_start_tuning;
+	@JSONOptional JSONFragment process_start_purge_delay_ms;
+	@JSONOptional JSONFragment process_garbage_collections;
+	// TODO: Explain why this turn resumed after a worker restart.
+	@JSONOptional JSONFragment resume_reason;
+	// TODO: Use the server's detail code to categorize API failures.
+	@JSONOptional JSONFragment api_error_code;
+	// TODO: Use the response error type to categorize API failures.
+	@JSONOptional JSONFragment api_error_type;
+	// TODO: Identify which provider or layer returned an API failure.
+	@JSONOptional JSONFragment api_error_origin;
+	// TODO: Include Claude's API error category in diagnostics.
+	@JSONOptional JSONFragment api_error;
+	// TODO: Expose the structured result from a schema-constrained turn.
+	@JSONOptional JSONFragment structured_output;
+	// TODO: Show that the turn paused for a deferred tool call.
+	@JSONOptional JSONFragment deferred_tool_use;
+	// TODO: Distinguish shutdown interruptions from other failures.
+	@JSONOptional JSONFragment interrupted_by_shutdown;
+	// TODO: Reconcile the visible conversation when a rewind is restored.
+	@JSONOptional JSONFragment restored_rewind;
+	// TODO: Explain why the self-hosted runner exited.
+	@JSONOptional JSONFragment runner_exit;
+	// TODO: Categorize a known startup failure.
+	@JSONOptional JSONFragment startup_failure_reason;
+	// TODO: Explain why a submitted message never reached the session.
+	@JSONOptional JSONFragment message_undelivered;
+	// TODO: Identify the invalid settings file and its backup.
+	@JSONOptional JSONFragment invalid_config_file;
+	// TODO: Reflect the organization's policy state in capability reporting.
+	@JSONOptional JSONFragment policy_answer;
+	// TODO: Explain the organization's policy state.
+	@JSONOptional JSONFragment policy_answer_reason;
+	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
+	@JSONOptional string type;
+	@JSONOptional JSONFragment uuid;
+	@JSONOptional string session_id;
+	@JSONOptional string sessionId;
+	@JSONOptional string agentId;
+	@JSONOptional string parentUuid;
+	@JSONOptional string requestId;
+	@JSONOptional string cwd;
+	@JSONOptional string gitBranch;
+	@JSONName("version") @JSONOptional string version_;
+	@JSONOptional string userType;
+	@JSONOptional string timestamp;
+	@JSONOptional string slug;
+	@JSONOptional string permissionMode;
+	@JSONOptional string entrypoint;
+	@JSONOptional JSONFragment diagnostics;
+	JSONExtras _extras;
+}
+
 /// Normalize a Claude result event to the agnostic TurnResultEvent format.
 /// Renames modelUsage → model_usage, normalizes usage to input/output only,
 /// drops uuid and session_id.
 private string normalizeTurnResult(string rawLine)
 {
 	import std.math.traits : isFinite;
-
-	static struct ClaudeUsage
-	{
-		@JSONOptional int input_tokens;
-		@JSONOptional int output_tokens;
-		// Known Claude usage fields — listed so they are not captured as extras.
-		@JSONOptional int cache_creation_input_tokens;
-		@JSONOptional int cache_read_input_tokens;
-		@JSONOptional JSONFragment server_tool_use;
-		@JSONOptional string service_tier;
-		@JSONOptional JSONFragment cache_creation;
-		@JSONOptional string inference_geo;
-		@JSONOptional JSONFragment iterations;
-		@JSONOptional string speed;
-		@JSONOptional JSONFragment output_tokens_details;
-		@JSONOptional JSONFragment fallback_credit;
-		JSONExtras _extras;
-	}
-
-	static struct ClaudeResult
-	{
-		string subtype;
-		bool is_error;
-		@JSONOptional string result;
-		@JSONOptional Nullable!int num_turns;
-		@JSONOptional Nullable!int duration_ms;
-		@JSONOptional Nullable!int duration_api_ms;
-		@JSONOptional double total_cost_usd;
-		@JSONOptional ClaudeUsage usage;
-		@JSONOptional ModelUsageInfo[string] modelUsage;
-		@JSONOptional ModelUsageInfo[string] model_usage;
-		@JSONOptional JSONFragment[] permission_denials;
-		@JSONOptional string stop_reason;
-		@JSONOptional string[] errors;
-		@JSONOptional string terminal_reason;
-		@JSONOptional bool stopped_by_permission_check;
-		@JSONOptional string credential_expires_at;
-		// Sanitized name of the local slash command. CyDo already shows the command and its output.
-		@JSONOptional string local_command;
-		// TODO: Claude Code result fields not used yet
-		@JSONOptional JSONFragment origin;
-		@JSONOptional JSONFragment subagent_stats;
-		@JSONOptional string user_message_uuid;
-		@JSONOptional string[] user_message_uuids;
-		@JSONOptional JSONFragment result_index;
-		@JSONOptional JSONFragment queued_turn_count;
-		@JSONOptional string fast_mode_state;
-		@JSONOptional string fast_mode_disabled_reason;
-		@JSONOptional JSONFragment model_usage_since_last_result;
-		@JSONOptional JSONFragment safety_stops;
-		@JSONOptional JSONFragment api_error_status;
-		@JSONOptional JSONFragment ttft_ms;
-		@JSONOptional JSONFragment ttft_stream_ms;
-		@JSONOptional JSONFragment time_to_request_ms;
-		@JSONOptional JSONFragment first_content_frame_ms;
-		@JSONOptional JSONFragment first_request_input_tokens;
-		@JSONOptional int first_request_cache_read_input_tokens;
-		@JSONOptional string[] begun_message_ids;
-		@JSONOptional JSONFragment request_sent_wall_ms;
-		@JSONOptional JSONFragment fallback_credit;
-		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
-		@JSONOptional string type;
-		@JSONOptional JSONFragment uuid;
-		@JSONOptional string session_id;
-		@JSONOptional string sessionId;
-		@JSONOptional string agentId;
-		@JSONOptional string parentUuid;
-		@JSONOptional string requestId;
-		@JSONOptional string cwd;
-		@JSONOptional string gitBranch;
-		@JSONName("version") @JSONOptional string version_;
-		@JSONOptional string userType;
-		@JSONOptional string timestamp;
-		@JSONOptional string slug;
-		@JSONOptional string permissionMode;
-		@JSONOptional string entrypoint;
-		@JSONOptional JSONFragment diagnostics;
-		JSONExtras _extras;
-	}
 
 	ClaudeResult raw;
 	try
@@ -6846,20 +6963,29 @@ private string translateExit(string rawLine)
 	{ tracef("translateExit: parse error: %s", e.msg); return makeUnrecognizedEvent("exit parse error: " ~ e.msg); }
 }
 
+private struct RawStatus
+{
+	@JSONOptional string status;
+	@JSONOptional string permissionMode;
+	@JSONOptional string type;
+	@JSONOptional string subtype;
+	@JSONOptional string uuid;
+	@JSONOptional string session_id;
+	@JSONOptional string[] user_message_uuids;
+	// TODO: Report whether compaction succeeded or failed.
+	@JSONOptional JSONFragment compact_result;
+	// TODO: Surface the compaction failure message.
+	@JSONOptional JSONFragment compact_error;
+	// TODO: Show activity while automatic compaction writes its summary.
+	@JSONOptional JSONFragment compact_output_chars;
+	// TODO: Explain why the interrupted plan turn was held.
+	@JSONOptional JSONFragment resume_held_for_plan;
+	JSONExtras _extras;
+}
+
 /// Translate a Claude status notification into transient events.
 private string translateSystemStatus(string rawLine)
 {
-	static struct RawStatus
-	{
-		@JSONOptional string status;
-		@JSONOptional string permissionMode;
-		@JSONOptional string type;
-		@JSONOptional string subtype;
-		@JSONOptional string uuid;
-		@JSONOptional string session_id;
-		@JSONOptional string[] user_message_uuids;
-		JSONExtras _extras;
-	}
 	try
 	{
 		auto raw = jsonParse!RawStatus(rawLine);
@@ -7192,42 +7318,52 @@ private JSONExtras collectAllExtras(S)(ref const S s)
 	return result;
 }
 
+private struct ClaudeTaskStarted
+{
+	string task_id;
+	@JSONOptional string run_id;
+	@JSONOptional string tool_use_id;
+	@JSONOptional bool is_backgrounded;
+	@JSONOptional string description;
+	@JSONOptional string task_type;
+	@JSONOptional string prompt;
+	@JSONOptional string subagent_type;
+	@JSONOptional int spawn_depth;
+	// TODO: Distinguish tasks that another task is waiting for.
+	@JSONOptional JSONFragment awaited;
+	// TODO: Show the parent-child task relationship.
+	@JSONOptional JSONFragment parent_task_id;
+	// TODO: Label local workflows by their declared name.
+	@JSONOptional JSONFragment workflow_name;
+	// TODO: Suppress inline rows for housekeeping tasks.
+	@JSONOptional JSONFragment skip_transcript;
+	// TODO: Distinguish ambient tasks from user work.
+	@JSONOptional JSONFragment ambient;
+	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
+	@JSONOptional string type;
+	@JSONOptional string subtype;
+	@JSONOptional JSONFragment uuid;
+	@JSONOptional string session_id;
+	@JSONOptional string sessionId;
+	@JSONOptional string agentId;
+	@JSONOptional string parentUuid;
+	@JSONOptional string requestId;
+	@JSONOptional string cwd;
+	@JSONOptional string gitBranch;
+	@JSONName("version") @JSONOptional string version_;
+	@JSONOptional string userType;
+	@JSONOptional string timestamp;
+	@JSONOptional string slug;
+	@JSONOptional string permissionMode;
+	@JSONOptional string entrypoint;
+	@JSONOptional JSONFragment diagnostics;
+	JSONExtras _extras;
+}
+
 /// Normalize a Claude task_started system event to the agnostic TaskStartedEvent format.
 /// Drops uuid and session_id fields.
 private string normalizeTaskStarted(string rawLine)
 {
-	static struct ClaudeTaskStarted
-	{
-		string task_id;
-		@JSONOptional string run_id;
-		@JSONOptional string tool_use_id;
-		@JSONOptional bool is_backgrounded;
-		@JSONOptional string description;
-		@JSONOptional string task_type;
-		@JSONOptional string prompt;
-		@JSONOptional string subagent_type;
-		@JSONOptional int spawn_depth;
-		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
-		@JSONOptional string type;
-		@JSONOptional string subtype;
-		@JSONOptional JSONFragment uuid;
-		@JSONOptional string session_id;
-		@JSONOptional string sessionId;
-		@JSONOptional string agentId;
-		@JSONOptional string parentUuid;
-		@JSONOptional string requestId;
-		@JSONOptional string cwd;
-		@JSONOptional string gitBranch;
-		@JSONName("version") @JSONOptional string version_;
-		@JSONOptional string userType;
-		@JSONOptional string timestamp;
-		@JSONOptional string slug;
-		@JSONOptional string permissionMode;
-		@JSONOptional string entrypoint;
-		@JSONOptional JSONFragment diagnostics;
-		JSONExtras _extras;
-	}
-
 	ClaudeTaskStarted raw;
 	try
 		raw = jsonParse!ClaudeTaskStarted(rawLine);
@@ -7289,8 +7425,7 @@ unittest
 		`{"type":"system","subtype":"background_tasks_changed","tasks":[]}`) == []);
 }
 
-/// Normalize a Claude task_updated event (a patch to one task's state).
-private string normalizeTaskUpdated(string rawLine)
+private struct ClaudeTaskUpdated
 {
 	static struct Patch
 	{
@@ -7303,18 +7438,20 @@ private string normalizeTaskUpdated(string rawLine)
 		@JSONOptional JSONFragment total_paused_ms;
 		JSONExtras _extras;
 	}
-	static struct ClaudeTaskUpdated
-	{
-		string task_id;
-		Patch patch;
-		@JSONOptional string run_id;
-		@JSONOptional string type;
-		@JSONOptional string subtype;
-		@JSONOptional JSONFragment uuid;
-		@JSONOptional string session_id;
-		JSONExtras _extras;
-	}
 
+	string task_id;
+	Patch patch;
+	@JSONOptional string run_id;
+	@JSONOptional string type;
+	@JSONOptional string subtype;
+	@JSONOptional JSONFragment uuid;
+	@JSONOptional string session_id;
+	JSONExtras _extras;
+}
+
+/// Normalize a Claude task_updated event (a patch to one task's state).
+private string normalizeTaskUpdated(string rawLine)
+{
 	ClaudeTaskUpdated raw;
 	try
 		raw = jsonParse!ClaudeTaskUpdated(rawLine);
@@ -7345,47 +7482,61 @@ unittest
 		== `{"type":"task/updated","task_id":"bk78f0ami","run_id":"0mx0fwvjv-91590736","is_backgrounded":true}`);
 }
 
+private struct ClaudeTaskNotification
+{
+	string task_id;
+	@JSONOptional string run_id;
+	@JSONOptional string tool_use_id;
+	string status;
+	@JSONOptional string output_file;
+	@JSONOptional string summary;
+	static struct Usage
+	{
+		@JSONOptional long total_tokens;
+		@JSONOptional long tool_uses;
+		@JSONOptional long duration_ms;
+		JSONExtras _extras;
+	}
+	@JSONOptional Usage usage;
+	// TODO: Explain abnormal task stops such as a worker restart.
+	@JSONOptional JSONFragment reason;
+	// TODO: Distinguish a final subagent report from interim text.
+	@JSONOptional JSONFragment summary_is_report;
+	// TODO: Expose files returned by background MCP tasks.
+	@JSONOptional JSONFragment resource_links;
+	// TODO: Interpret how a subagent delivered its report.
+	@JSONOptional JSONFragment handback;
+	// TODO: Show the delivered report and its warning.
+	@JSONOptional JSONFragment handback_report;
+	// TODO: Suppress inline rows for housekeeping tasks.
+	@JSONOptional JSONFragment skip_transcript;
+	// TODO: Distinguish ambient tasks from user work.
+	@JSONOptional JSONFragment ambient;
+	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
+	@JSONOptional string type;
+	@JSONOptional string subtype;
+	@JSONOptional JSONFragment uuid;
+	@JSONOptional string session_id;
+	@JSONOptional string sessionId;
+	@JSONOptional string agentId;
+	@JSONOptional string parentUuid;
+	@JSONOptional string requestId;
+	@JSONOptional string cwd;
+	@JSONOptional string gitBranch;
+	@JSONName("version") @JSONOptional string version_;
+	@JSONOptional string userType;
+	@JSONOptional string timestamp;
+	@JSONOptional string slug;
+	@JSONOptional string permissionMode;
+	@JSONOptional string entrypoint;
+	@JSONOptional JSONFragment diagnostics;
+	JSONExtras _extras;
+}
+
 /// Normalize a Claude task_notification system event to the agnostic TaskNotificationEvent format.
 /// Drops uuid and session_id fields.
 private string normalizeTaskNotification(string rawLine)
 {
-	static struct ClaudeTaskNotification
-	{
-		string task_id;
-		@JSONOptional string run_id;
-		@JSONOptional string tool_use_id;
-		string status;
-		@JSONOptional string output_file;
-		@JSONOptional string summary;
-		static struct Usage
-		{
-			@JSONOptional long total_tokens;
-			@JSONOptional long tool_uses;
-			@JSONOptional long duration_ms;
-			JSONExtras _extras;
-		}
-		@JSONOptional Usage usage;
-		// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
-		@JSONOptional string type;
-		@JSONOptional string subtype;
-		@JSONOptional JSONFragment uuid;
-		@JSONOptional string session_id;
-		@JSONOptional string sessionId;
-		@JSONOptional string agentId;
-		@JSONOptional string parentUuid;
-		@JSONOptional string requestId;
-		@JSONOptional string cwd;
-		@JSONOptional string gitBranch;
-		@JSONName("version") @JSONOptional string version_;
-		@JSONOptional string userType;
-		@JSONOptional string timestamp;
-		@JSONOptional string slug;
-		@JSONOptional string permissionMode;
-		@JSONOptional string entrypoint;
-		@JSONOptional JSONFragment diagnostics;
-		JSONExtras _extras;
-	}
-
 	ClaudeTaskNotification raw;
 	try
 		raw = jsonParse!ClaudeTaskNotification(rawLine);
@@ -7462,7 +7613,7 @@ unittest
 	assert(nativeSubagents.canFind("TaskCreate") && nativeSubagents.canFind("ExitWorktree"));
 }
 
-@("Every field in the Claude stdout assistant and user schemas is classified")
+@("Every top-level Claude stdout field parsed by a full translator is classified")
 unittest
 {
 	import std.algorithm.searching : countUntil, startsWith;
@@ -7647,23 +7798,32 @@ unittest
 		auto type = object.get("type", null).matchFirst(literal);
 		assert(!type.empty, "Claude stdout schema has no literal type: " ~ member);
 		stdoutTypes[type[1]] = true;
-		if (type[1] == "assistant" || type[1] == "user")
+		void collectFields(string kind)
+		{
 			foreach (key; object.keys)
-				stdoutMessageFields[type[1]][key] = true;
+				stdoutMessageFields[kind][key] = true;
+		}
+		void collectSystemFields(string subtype)
+		{
+			stdoutSystem[subtype] = true;
+			collectFields("system." ~ subtype);
+		}
 		if (type[1] == "system")
 		{
 			auto subtypeSchema = object.get("subtype", null);
 			auto subtype = subtypeSchema.matchFirst(literal);
 			if (!subtype.empty)
-				stdoutSystem[subtype[1]] = true;
+				collectSystemFields(subtype[1]);
 			else
 			{
 				auto alternatives = subtypeSchema.matchFirst(stringEnum);
 				assert(!alternatives.empty, "Claude stdout system schema has no literal subtype: " ~ member);
 				foreach (name; alternatives[1].matchAll(quotedName))
-					stdoutSystem[name[1]] = true;
+					collectSystemFields(name[1]);
 			}
 		}
+		else
+			collectFields(type[1]);
 	}
 	resolve(stdoutRoot);
 	assert(stdoutTypes.length >= 19 && stdoutSystem.length >= 54,
@@ -7684,6 +7844,12 @@ unittest
 	}
 	checkFields!(ClaudeCodeSession.ClaudeAssistant)("assistant", 38);
 	checkFields!(ClaudeCodeSession.ClaudeUser)("user", 47);
+	checkFields!ClaudeResult("result", 110);
+	checkFields!ClaudeInit("system.init", 42);
+	checkFields!RawStatus("system.status", 9);
+	checkFields!ClaudeTaskStarted("system.task_started", 16);
+	checkFields!ClaudeTaskUpdated("system.task_updated", 6);
+	checkFields!ClaudeTaskNotification("system.task_notification", 16);
 	assert(missingFields.length == 0,
 		"unclassified Claude stdout message fields in " ~ binary ~ ":\n"
 		~ missingFields.sort().release.join("\n"));
