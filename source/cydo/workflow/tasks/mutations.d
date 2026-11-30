@@ -543,7 +543,7 @@ public:
 				auto claudeSession = cast(ClaudeCodeSession) host_.writableSession(tid);
 				assert(claudeSession !is null,
 					"Claude-native undo policy requires a live Claude session");
-				executeClaudeNativeUndo(ws, tid, json, boundary, access, snapshot, claudeSession, destination);
+				executeClaudeNativeUndo(ws, tid, json, boundary, access, snapshot, claudeSession);
 				return;
 			}
 
@@ -1776,8 +1776,7 @@ private:
 	/// lineage at the mirrored rewind marker, using the on-disk transcript
 	/// prefix through that marker.
 	void executeClaudeNativeUndo(MutationReplySocket ws, int tid, WsMessage json,
-		HistoryBoundary boundary, HistoryAccess access, const HistorySnapshot snapshot, ClaudeCodeSession session,
-		HistoryOperationLaunchContext destination)
+		HistoryBoundary boundary, HistoryAccess access, const HistorySnapshot snapshot, ClaudeCodeSession session)
 	{
 		import std.algorithm : canFind, splitter, startsWith;
 
@@ -1826,7 +1825,6 @@ private:
 					return;
 				}
 			}
-			string backupFailure;
 			session.rewindConversation(boundary.anchor, lastUserId, (string markerRow) {
 				auto content = readCompleteJsonl(access.path);
 				enforce(content.startsWith(snapshot.content),
@@ -1849,7 +1847,6 @@ private:
 				enforce(!confirmed.find(boundary.anchor, active),
 					"Claude rewind marker left the undo anchor active");
 
-				backupFailure = createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount, destination);
 				trimPendingSteeringTexts(tid, confirmed);
 				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length));
 				host_.emitTaskReload(tid, TaskReloadReason.undo, boundary.anchor);
@@ -1861,8 +1858,6 @@ private:
 					return fail("Task not found");
 				finishConfirmedNativeUndo(tid, true);
 				ws.sendUndoResult(tid, rewindOutput);
-				if (backupFailure.length > 0)
-					reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
 			}, (Exception e) {
 				auto task = host_.getTask(tid);
 				if (task is null)
@@ -4610,12 +4605,10 @@ unittest
 		writableSession: (int) => session,
 
 		appendTaskDiagnostic: (int, string subject, string body) {
-			if (subject == "Undo backup failed")
-				assert(task.nativeUndoState == NativeUndoState.idle && task.history.lineage > originalLineage);
 			diagnostics ~= subject ~ ": " ~ body;
 		},
 		prepareHistoryForkDestination: delegate HistoryForkDestination(int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
-			assert(false, "Unavailable agent must not create a backup");
+			assert(false, "Native rewind must not create a backup");
 		},
 		invalidateJsonlLineage: (int) {},
 		resetSubmissionLineage: (int, Watermark watermark) { task.history.reset(watermark); },
@@ -4657,8 +4650,7 @@ unittest
 	session.reply.fulfill();
 	drainNextTicks();
 	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
-	assert(diagnostics.length == 1
-		&& diagnostics[0] == "Undo backup failed: Unknown configured agent: rewind-claude");
+	assert(diagnostics.length == 0);
 	assert(task.nativeUndoState == NativeUndoState.idle && updated);
 	assert(publishedUndoStates == [NativeUndoState.inFlight, NativeUndoState.idle]);
 	assert(task.pendingSubmissions == [PendingSubmission("keep", "first")]);

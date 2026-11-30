@@ -1,3 +1,6 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type { TaskUpdatedMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -10,6 +13,7 @@ import {
   type Page,
   assistantText,
   currentTaskTid,
+  taskPane,
   historyPathForTask,
   readHistoryFile,
 } from "./fixtures";
@@ -121,6 +125,10 @@ test(
         } catch {}
       });
     });
+    const taskUpdates = () =>
+      frames.filter(
+        (frame): frame is TaskUpdatedMessage => frame.type === "task_updated",
+      );
     await enterSession(page);
 
     await sendMessage(page, 'Please reply with "alert-one"');
@@ -137,6 +145,13 @@ test(
         ?.history_operations?.undo?.user,
     ).toBe("claude_native");
     const tid = currentTaskTid(page);
+    const historyPath = historyPathForTask(tid);
+    const sessionFiles = () =>
+      readdirSync(dirname(historyPath))
+        .filter((name) => name.endsWith(".jsonl"))
+        .sort();
+    const filesBeforeUndo = sessionFiles();
+    const updatesBeforeUndo = taskUpdates().length;
     const framesBeforeUndo = frames.length;
     await chooseUndo(page, "Undo conversation");
 
@@ -166,10 +181,66 @@ test(
 
     await expect(input).toHaveValue('Please reply with "alert-two"');
 
-    // The CLI keeps the undone turn in its session file as a rewound
-    // branch; read back, the history continues from before it.
-    const historyPath = historyPathForTask(tid);
-    expect(readHistoryFile(historyPath)).toContain("alert-two");
+    const findView = () =>
+      taskUpdates()
+        .slice(updatesBeforeUndo)
+        .find(
+          ({ task }) =>
+            task.parent_tid === tid &&
+            task.relation_type === "undo-backup" &&
+            task.resource_kind === "claude_pre_undo",
+        )?.task;
+    await expect.poll(() => findView()?.tid, { timeout }).toBeDefined();
+    const view = findView()!;
+
+    // Match the view to the marker and the abandoned turn in the raw journal.
+    type MessageContent = string | { type: string; text?: string }[];
+    const textOf = (content: MessageContent) =>
+      typeof content === "string"
+        ? content
+        : content
+            .filter((block) => block.type === "text")
+            .map((block) => block.text)
+            .join("");
+    type JournalRow =
+      | {
+          type: "user" | "assistant";
+          uuid: string;
+          message: { content: MessageContent };
+        }
+      | {
+          type: "last-prompt";
+          rewound?: boolean;
+          cutUuid?: string;
+          leafUuid?: string | null;
+        }
+      | { type: "other" };
+    const rows: JournalRow[] = readHistoryFile(historyPath)
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const abandonedUser = rows.find(
+      (row) =>
+        row.type === "user" &&
+        textOf(row.message.content) === userPrompt("alert-two"),
+    );
+    const abandonedAssistant = rows.find(
+      (row) =>
+        row.type === "assistant" && textOf(row.message.content) === "alert-two",
+    );
+    expect(abandonedUser).toMatchObject({ uuid: view.resource_id });
+    expect(abandonedAssistant).toBeDefined();
+    const marker = rows.find(
+      (row) => row.type === "last-prompt" && row.rewound === true,
+    );
+    expect(view.resource_id).toBeTruthy();
+    expect(marker).toMatchObject({
+      type: "last-prompt",
+      rewound: true,
+      cutUuid: view.resource_id,
+      leafUuid: expect.any(String),
+    });
+
     await input.fill("");
     await sendMessage(page, 'Please reply with "alert-three"');
     await expect(assistantText(page, "alert-three")).toBeVisible({ timeout });
@@ -179,6 +250,63 @@ test(
       await assertTurnPresence(page, ["alert-one", "alert-three"], true);
       await assertTurnPresence(page, ["alert-two"], false);
     }).toPass();
+
+    await page.locator(`.sidebar-item[data-tid="${view.tid}"]`).click();
+    await expect(page).toHaveURL(new RegExp(`/task/${view.tid}$`));
+    await expect(assistantText(page, "alert-two")).toBeVisible({ timeout });
+    await assertTurnPresence(page, ["alert-one", "alert-two"], true);
+    await assertTurnPresence(page, ["alert-three"], false);
+    expect(sessionFiles()).toEqual(filesBeforeUndo);
+
+    const boundary = taskPane(page, view.tid).locator(".message-wrapper", {
+      has: assistantText(page, /^alert-two$/),
+    });
+    await boundary.hover();
+    await boundary.locator(".fork-btn").click();
+    await expect.poll(() => currentTaskTid(page)).not.toBe(view.tid);
+    expect(currentTaskTid(page)).not.toBe(tid);
+    await expect(assistantText(page, "alert-two")).toBeVisible({ timeout });
+
+    const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
+    if (!capturePath) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
+    const forkPrompt = userPrompt("alert-fork");
+    await page.locator(".btn-banner-resume:visible").click();
+    await sendMessage(page, forkPrompt);
+    await expect(assistantText(page, "alert-fork")).toBeVisible({ timeout });
+
+    type CapturedRequest = {
+      stream: boolean;
+      userText: string;
+      messages: { role: string; content: MessageContent }[];
+    };
+    const requests: CapturedRequest[] = readFileSync(capturePath, "utf8")
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const request = requests.findLast(
+      (entry) => entry.stream && entry.userText === forkPrompt,
+    );
+    expect(request).toBeDefined();
+    const messages = request!.messages.map(({ role, content }) => ({
+      role,
+      text: textOf(content),
+    }));
+    expect(messages).toEqual(
+      expect.arrayContaining(
+        ["alert-one", "alert-two"].flatMap((turn) => [
+          { role: "user", text: expect.stringContaining(userPrompt(turn)) },
+          { role: "assistant", text: turn },
+        ]),
+      ),
+    );
+    expect(messages).not.toContainEqual({
+      role: "user",
+      text: expect.stringContaining(userPrompt("alert-three")),
+    });
+    expect(messages).not.toContainEqual({
+      role: "assistant",
+      text: "alert-three",
+    });
   },
 );
 
@@ -419,11 +547,18 @@ test(
       if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        const backup =
+          frame.type === "task_created"
+            ? frame
+            : frame.type === "task_updated" &&
+                frame.task.resource_kind === "claude_pre_undo"
+              ? frame.task
+              : undefined;
         if (
-          frame.type === "task_created" &&
-          frame.relation_type === "undo-backup"
+          backup?.relation_type === "undo-backup" &&
+          !backups.includes(backup.tid)
         )
-          backups.push(frame.tid);
+          backups.push(backup.tid);
       });
     });
 
@@ -515,7 +650,7 @@ test(
       timeout,
     });
 
-    expect(backups).toHaveLength(2);
+    await expect.poll(() => backups.length).toBe(2);
     await page.locator(`.sidebar-item[data-tid="${backups[1]}"]`).click();
     for (const turn of [
       "assistant-undo-prefix",
