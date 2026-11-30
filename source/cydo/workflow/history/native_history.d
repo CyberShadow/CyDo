@@ -142,8 +142,6 @@ struct TaskHistoryResolution
 {
 	// The mapped owner distinguishes live access from the same configured path.
 	import cydo.agent.session : AgentSession;
-	import cydo.domain.tasks.model : ResourceRunState;
-	ResourceRunState resourceRunState;
 	AgentSession resourceOwnerSession;
 	Agent resourceOwnerAgent;
 	NativeHistoryProfile missingResourceProfile;
@@ -152,7 +150,7 @@ struct TaskHistoryResolution
 	bool matchesResourceHistory(const ref TaskHistoryResolution other) const
 	{
 		if (kind_ != other.kind_ || resourceOwnerSession !is other.resourceOwnerSession
-			|| resourceOwnerAgent !is other.resourceOwnerAgent || resourceRunState != other.resourceRunState)
+			|| resourceOwnerAgent !is other.resourceOwnerAgent)
 			return false;
 		final switch (kind_)
 		{

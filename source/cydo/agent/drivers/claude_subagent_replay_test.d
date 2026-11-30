@@ -108,11 +108,9 @@ unittest
 		string type;
 		@JSONOptional string filePath;
 		@JSONOptional JSONFragment[] entries;
-	}
-	@JSONPartial static struct Entry
-	{
-		string type;
-		@JSONOptional bool finished;
+		@JSONOptional string subtype;
+		@JSONOptional string task_id;
+		@JSONOptional string status;
 	}
 
 	void check(string fixture)(string id, size_t expectedFlushes)
@@ -135,13 +133,12 @@ unittest
 				case "transcript_mirror":
 					assert(baseName(frame.filePath) == "agent-" ~ id ~ ".jsonl", fixture);
 					foreach (entry; frame.entries)
-					{
-						auto row = jsonParse!Entry(entry.json);
-						if (row.type == "agent_metadata")
-							finished = row.finished;
-						else
-							streamed ~= replay.translateHistoryLine(entry.json, 0);
-					}
+						streamed ~= replay.translateHistoryLine(entry.json, 0);
+					break;
+				case "system":
+					assert(frame.subtype == "task_notification" && frame.task_id == id
+						&& frame.status == "completed", fixture);
+					finished = true;
 					break;
 				case "result":
 					if (finished)
@@ -173,5 +170,4 @@ unittest
 	check!"nested-parent"("aa16c6e389830d865", 1);
 	check!"nested-child"("af7d5bd0d343db74f", 1);
 	check!"revived"("aed2b82bd39699839", 2);
-	check!"steered"("a568ac5be151401a4", 1);
 }

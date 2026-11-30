@@ -698,6 +698,7 @@ unittest
 	auto path = buildPath(scratch.path, "child.jsonl");
 	write(path, "");
 	auto f = new ResourceFeedPipelineFixture(path);
+	f.observe();
 	auto pipeline = f.pipeline;
 	auto tabs = new ResourceHistoryTabs(pipeline);
 	scope (exit) tabs.close();
@@ -714,14 +715,13 @@ unittest
 	// Model a store recheck while both tabs remain subscribed.
 	f.task.history.resetResource(TaskHistoryResolution.access(f.access));
 	write(path, f.prefix ~ "\n");
-	f.ownerAlive = true;
 	enum pending = `{"type":"turn/stop","uuid":"pending"}`;
 	f.agent.onTranslate = (string row, int line) {
 		if (line != 1)
 			return;
 		pipeline.appendLive(f.tid, TranslatedEvent(pending, pending));
 		pipeline.appendResourceRows(f.tid, [f.live]);
-		pipeline.flushResourceRows(f.tid);
+		f.exit();
 		assert(requester.sent.length == 0 && other.sent.length == 0);
 		assert(f.activity == 1); // appendLive accounts for the pending event immediately.
 	};

@@ -859,7 +859,6 @@ class App
 			discoverResources: (int owner, ResourceDiscovery[] discoveries) {
 				discoverResourceTasks(owner, discoveries);
 			},
-			resourceOwnerAlive: (int tid) => taskAlive(ownerTid(tasks[tid], &lookupTask)),
 			resourceFeedActivity: &recordResourceFeedActivity,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			resolveTaskHistory: &resolveTaskHistory,
@@ -972,17 +971,9 @@ class App
 				historyPipeline.broadcastTask(tid, ev);
 			},
 			discoverResource: &discoverLiveResourceTask,
-			appendResourceRows: (int owner, TaskResource resource, string[] rows) {
-				auto resources = owner in resourceTasks;
-				auto tid = resources is null ? null : resource in *resources;
-				if (tid !is null)
-					historyPipeline.appendResourceRows(*tid, rows);
-			},
-			flushResourceRows: (int owner) {
-				if (auto resources = owner in resourceTasks)
-					foreach (tid; *resources)
-						historyPipeline.flushResourceRows(tid);
-			},
+			appendResourceRows: &routeResourceMirrorRows,
+			deliverResourceRuns: &deliverResourceRuns,
+			releaseResourceRuns: &releaseResourceRuns,
 			appendResourceEvent: &historyPipeline.appendLive,
 			resourceOwnerBindingChanged: &refreshOwnerResourceHistory,
 			appendTaskDiagnostic: (int tid, string subject, string body) {
@@ -5471,7 +5462,15 @@ class App
 
 	private void reportResourceDiagnostic(int owner, TaskResource resource, TranslatedEvent event)
 	{
-		historyPipeline.appendAndBroadcastTaskEvent(owner, event);
+		auto resources = owner in resourceTasks;
+		auto tid = resources is null ? null : resource in *resources;
+		if (tid is null)
+		{
+			if (taskSessionRunner.noteUnmappedResourceViolation(owner, resource))
+				historyPipeline.appendAndBroadcastTaskEvent(owner, event);
+		}
+		else if (auto scopeToken = taskSessionRunner.resourceDiagnosticScope(owner, resource))
+			historyPipeline.retainResourceDiagnostic(*tid, scopeToken, event);
 	}
 
 	private int[] allocateResourceTasks(int owner, ResourceDiscovery[] batch)
@@ -5549,6 +5548,7 @@ class App
 			TaskStatus status;
 			string relation;
 			bool created;
+			HistoryEventPipeline.ResourceRunUpdate run;
 		}
 
 		AppliedResource[TaskResource] applied;
@@ -5565,17 +5565,20 @@ class App
 					else
 						parent = applied[parentResource].tid;
 				}
-				auto status = discovery.runState == ResourceRunState.failed
+				auto existingTid = indexed(resource);
+				auto run = HistoryEventPipeline.prepareResourceRun(
+					existingTid is null ? null : &tasks[*existingTid], discovery);
+				auto status = run.state == ResourceRunState.failed
 					? TaskStatus.failed : TaskStatus.completed;
-				if (auto resourceTid = indexed(resource))
+				if (existingTid !is null)
 				{
-					auto existingStatus = tasks[*resourceTid].status;
-					if (discovery.runState != ResourceRunState.finished
-						&& discovery.runState != ResourceRunState.failed)
+					auto existingStatus = tasks[*existingTid].status;
+					if (run.state != ResourceRunState.finished
+						&& run.state != ResourceRunState.failed)
 						status = existingStatus;
 					if (existingStatus != status)
-						persistence.setStatus(*resourceTid, status);
-					applied[resource] = AppliedResource(*resourceTid, parent, status);
+						persistence.setStatus(*existingTid, status);
+					applied[resource] = AppliedResource(*existingTid, parent, status, run: run);
 				}
 				else
 				{
@@ -5583,7 +5586,7 @@ class App
 						? "undo-backup" : "native-subagent";
 					auto tid = persistence.allocateResourceTask(owner, parent, resource.kind, resource.id,
 						relation, discovery.title, status, discovery.toolUseId);
-					applied[resource] = AppliedResource(tid, parent, status, relation, true);
+					applied[resource] = AppliedResource(tid, parent, status, relation, true, run);
 				}
 			}
 		});
@@ -5613,9 +5616,8 @@ class App
 
 			auto task = &tasks[tid];
 			task.status = row.status;
-			if (discovery.runState != ResourceRunState.unknown)
-				task.resourceRunState = discovery.runState;
 			task.resourceDirectInput = discovery.directInput;
+			historyPipeline.applyResourceRun(tid, row.run);
 
 			updates ~= tid;
 		}
@@ -5629,18 +5631,44 @@ class App
 		return tids;
 	}
 
+	private void routeResourceMirrorRows(int owner, TaskResource resource, string[] rows)
+	{
+		if (!rows.length)
+			return;
+		auto resources = owner in resourceTasks;
+		auto tid = resources is null ? null : resource in *resources;
+		if (tid !is null)
+		{
+			assert(tasks[*tid].resource == resource);
+			if (historyPipeline.appendResourceRows(*tid, rows))
+				return;
+		}
+		auto message = makeTaskDiagnosticEventJson("Claude subagent mirror rows dropped",
+			"Subagent " ~ resource.id ~ " sent transcript rows outside a live run.");
+		reportResourceDiagnostic(owner, resource, TranslatedEvent(message, rows[0]));
+	}
+
+	private void deliverResourceRuns(int owner)
+	{
+		if (auto resources = owner in resourceTasks)
+			foreach (tid; *resources)
+				historyPipeline.deliverResourceRun(tid);
+	}
+
+	private void releaseResourceRuns(int owner)
+	{
+		if (auto resources = owner in resourceTasks)
+			foreach (tid; *resources)
+				historyPipeline.releaseResourceRun(tid);
+	}
+
 	private void refreshOwnerResourceHistory(int owner)
 	{
 		if (auto resources = owner in resourceTasks)
 		{
 			auto tids = (*resources).values;
-			bool ownerRemoved = sessionForTask(owner) is null;
 			foreach (tid; tids)
-			{
-				if (ownerRemoved && tasks[tid].resourceRunState == ResourceRunState.running)
-					tasks[tid].resourceRunState = ResourceRunState.unknown;
 				historyPipeline.resolveResource(tid);
-			}
 			broadcastTaskUpdates(tids);
 		}
 	}
@@ -25235,6 +25263,7 @@ unittest
 	auto owner = createResourceTestOwner(app);
 	auto discovery = claudeResourceDiscovery("child",
 		title: "Child", runState: ResourceRunState.running);
+	discovery.runId = "child-run";
 	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
 	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, null, "", false, 0, TaskCapabilities.init);
@@ -25707,7 +25736,7 @@ unittest
 @("Resource history requests replace missing and displaced owner lineages")
 unittest
 {
-	import cydo.agent.contract : HistoryReplay, PersistedHistoryBoundary;
+	import cydo.agent.contract : HistoryReplay, PersistedHistoryBoundary, ResourceLiveState;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import std.algorithm : any;
 	import std.file : remove, setAttributes;
@@ -25720,6 +25749,7 @@ unittest
 		void delegate(string) duringRow;
 		void delegate() duringFlush;
 		bool throwInTail;
+		bool emitStopOnFlush;
 
 		override string historyPath(string sessionId, const ref NativeHistoryProfile profile,
 			HistoryTarget target = HistoryTarget.init)
@@ -25746,8 +25776,10 @@ unittest
 		override HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 		{
 			assert(!target.isSession);
+			bool sawRow;
 			return HistoryReplay(
 				(string row, int line) {
+					sawRow = true;
 					if (duringRead !is null)
 						duringRead();
 					if (duringRow !is null)
@@ -25758,6 +25790,11 @@ unittest
 				throwInTail ? null : {
 					if (duringFlush !is null)
 						duringFlush();
+					if (emitStopOnFlush && sawRow)
+					{
+						sawRow = false;
+						return [TranslatedEvent(`{"type":"turn/stop"}`, null)];
+					}
 					return cast(TranslatedEvent[]) null;
 				});
 		}
@@ -25766,10 +25803,13 @@ unittest
 	foreach (scenario; ["rediscovery", "exit", "unavailable", "explicit-missing", "in-flight exit", "queued exit",
 		"vanishing", "recreated", "read error", "translation error", "unopened", "native-start", "config reload",
 		"resolver failure", "waiter failure", "buffer failure", "flush failure", "tail failure",
-		"run-state recovery", "unreadable"])
+		"run-state recovery", "unreadable", "owner fanout", "cold live owner", "mirror diagnostics",
+		"run state authority", "diagnostic unavailable", "diagnostic reset"])
 	{
 		bool changedProfile = scenario == "in-flight exit" || scenario == "queued exit";
-		bool liveOwner = scenario == "exit" || changedProfile;
+		bool liveOwner = scenario == "exit" || changedProfile || scenario == "owner fanout"
+			|| scenario == "cold live owner" || scenario == "mirror diagnostics"
+			|| scenario == "run state authority" || scenario == "diagnostic unavailable" || scenario == "diagnostic reset";
 		auto scratch = TestDir("a");
 		auto root = scratch.path;
 		auto fixture = new GatedSubmissionFixture(":memory:", root);
@@ -25820,6 +25860,7 @@ unittest
 			closeToolCalls: (int) {},
 			shuttingDown: () => false,
 			resourceOwnerBindingChanged: &app.refreshOwnerResourceHistory,
+			releaseResourceRuns: &app.releaseResourceRuns,
 			publishTaskSnapshot: &app.broadcastTaskUpdate,
 			broadcastHistoryOperations: (int) {},
 		));
@@ -25849,7 +25890,6 @@ unittest
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			sendReplaySupplementalState: (WebSocketAdapter, int) {},
 			onHistorySubscribed: (int) {},
-			resourceOwnerAlive: (int) => app.taskAlive(owner),
 			broadcastHistoryOperations: (int) {
 				assert(0, "Continuing resource requests skip the whole-session replay tail");
 			},
@@ -25867,8 +25907,11 @@ unittest
 		}
 		if (scenario == "unopened")
 			discovery.runState = ResourceRunState.finished;
-		if (scenario == "run-state recovery" || scenario == "exit")
+		if (scenario == "exit")
+		{
 			discovery.runState = ResourceRunState.running;
+			discovery.runId = "exit-run";
+		}
 		auto tid = app.allocateResourceTasks(owner, [discovery])[0];
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing
 			== app.tasks[tid].resourceMissing);
@@ -25925,6 +25968,7 @@ unittest
 			assert(app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
 			request(0);
 			discovery.runState = ResourceRunState.running;
+			discovery.runId = "child-run";
 			app.allocateResourceTasks(owner, [discovery]);
 			request(1);
 			assert(!app.tasks[tid].resourceMissing);
@@ -25995,9 +26039,10 @@ unittest
 			agent.throwInTail = scenario == "tail failure";
 			if (scenario == "buffer failure")
 			{
+				app.historyPipeline.observeResourceRun(tid, "synthetic-feed", ResourceRunState.running);
 				agent.duringRead = {
 					agent.duringRead = null;
-					app.historyPipeline.appendResourceRows(tid, [live]);
+					assert(app.historyPipeline.appendResourceRows(tid, [live]));
 				};
 				agent.duringRow = (string row) {
 					if (row == live)
@@ -26137,7 +26182,7 @@ unittest
 			{
 				agent.duringRead = {
 					agent.duringRead = null;
-					app.historyPipeline.flushResourceRows(tid);
+					app.historyPipeline.releaseResourceRun(tid);
 					fixture.session.deliverServerExit(0);
 					drainNextTicks();
 				};
@@ -26165,6 +26210,159 @@ unittest
 			request(1);
 			assert(app.tasks[tid].history.rawAt(0) == live);
 		}
+		else if (scenario == "cold live owner")
+		{
+			assert(app.taskAlive(owner));
+			write(path, prefix ~ "\n");
+			agent.emitStopOnFlush = true;
+			request(2);
+			assert(extractEventFromEnvelope(cast(string) app.tasks[tid].history[1].toGC()) == `{"type":"turn/stop"}`);
+		}
+		else if (scenario == "owner fanout")
+		{
+			agent.emitStopOnFlush = true;
+			write(path, prefix ~ "\n");
+			write(buildPath(root, "owner-session-grandchild.jsonl"), live ~ "\n");
+			auto nested = claudeResourceDiscovery("grandchild", "child", "Grandchild", ResourceRunState.running);
+			nested.runId = "nested-run";
+			discovery.runState = ResourceRunState.running;
+			discovery.runId = "child-run";
+			auto ids = app.allocateResourceTasks(owner, [discovery, nested]);
+			auto grandchild = ids[1];
+			assert(ids[0] == tid && app.tasks[grandchild].parentTid == tid);
+			app.historyPipeline.ensureHistoryLoaded(tid);
+			app.historyPipeline.ensureHistoryLoaded(grandchild);
+			discovery.runState = ResourceRunState.finished;
+			app.allocateResourceTasks(owner, [discovery]);
+			app.historyPipeline.ensureHistoryLoaded(tid);
+			assert(app.tasks[tid].history.length == 1 && app.tasks[grandchild].history.length == 1);
+			app.deliverResourceRuns(owner);
+			assert(app.tasks[tid].history.length == 2 && app.tasks[grandchild].history.length == 1);
+			app.releaseResourceRuns(owner);
+			assert(app.tasks[tid].history.length == 2 && app.tasks[grandchild].history.length == 2);
+		}
+		else if (scenario == "run state authority")
+		{
+			write(path, prefix ~ "\n");
+			auto supportsInterrupt = agent.capabilities(discovery.resource.kind,
+				ResourceLiveState(ownerAlive: true, resourceRunning: true)).interrupt;
+			void submitRun(ResourceRunState state, string runId, ResourceRunState expected)
+			{
+				discovery.runState = state;
+				discovery.runId = runId;
+				assert(app.allocateResourceTasks(owner, [discovery])[0] == tid);
+				assert(app.tasks[tid].resourceRunState == expected);
+				auto entry = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+				assert(entry.tid == tid && entry.isProcessing == (expected == ResourceRunState.running));
+				assert(entry.capabilities.interrupt == (supportsInterrupt && entry.isProcessing));
+			}
+			with (ResourceRunState)
+			{
+				submitRun(running, "first", running);
+				submitRun(finished, "first", finished);
+				submitRun(running, "first", finished);
+				app.deliverResourceRuns(owner);
+				submitRun(running, "first", finished);
+				submitRun(running, "revival", running);
+				submitRun(running, "first", running);
+				submitRun(failed, "first", running);
+				submitRun(finished, null, running);
+				submitRun(failed, null, running);
+				submitRun(finished, "revival", finished);
+				app.deliverResourceRuns(owner);
+				submitRun(running, "first", finished);
+			}
+
+			import cydo.foundation.text.jsonl : jsonlRows;
+			import std.array : array;
+			enum capture = import("claude-virtual/nested-revival-lifecycle.jsonl");
+			enum nativeAgentId = "a3663792fbd53334f";
+			enum nativeParentId = "a1d9b13e52d65fce9";
+			app.allocateResourceTasks(owner, [claudeResourceDiscovery(nativeParentId, title: "Parent")]);
+			auto session = new ClaudeCodeSession(SessionConfig.init, "a2da1062-38b2-432a-8b54-f39ce9259971");
+			int[] observedTasks;
+			session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+				if (!discovery.toolUseId.length)
+					return false;
+				observedTasks ~= app.allocateResourceTasks(owner, [discovery]);
+				return true;
+			};
+			auto frames = capture.jsonlRows.array;
+			foreach (line; frames[0 .. 3])
+				session.translateTestLine(line);
+			assert(observedTasks.length == 2);
+			auto nativeTid = observedTasks[0];
+			app.deliverResourceRuns(owner);
+			assert(!app.currentTaskCapabilities(app.tasks[nativeTid]).interrupt);
+			session.translateTestLine(frames[3]);
+			assert(observedTasks.length == 3);
+			assert(app.tasks[nativeTid].resourceRunState == ResourceRunState.running);
+			session.translateTestLine(frames[0]);
+			assert(observedTasks.length == 3);
+			foreach (line; frames[4 .. $])
+				session.translateTestLine(line);
+			assert(observedTasks.length == 4);
+			assert(observedTasks == [nativeTid, nativeTid, nativeTid, nativeTid]);
+			assert(app.tasks[nativeTid].resource.id == nativeAgentId);
+			assert(app.tasks[nativeTid].resourceRunState == ResourceRunState.finished);
+			assert(!app.currentTaskCapabilities(app.tasks[nativeTid]).interrupt);
+			app.deliverResourceRuns(owner);
+			assert(!app.tasks[nativeTid].history.resourceTail.holds);
+		}
+		else if (scenario == "diagnostic unavailable" || scenario == "diagnostic reset")
+		{
+			write(path, prefix ~ "\n");
+			if (scenario == "diagnostic unavailable")
+				agent.duringPath = { throw new Exception("Resource history is temporarily unavailable"); };
+			auto resolution = app.historyPipeline.resolveResource(tid);
+			assert(resolution.kind == (scenario == "diagnostic unavailable"
+				? TaskHistoryResolutionKind.unavailable : TaskHistoryResolutionKind.access));
+			app.routeResourceMirrorRows(owner, discovery.resource, [live]);
+			assert(!app.tasks[tid].history.isLoaded);
+			if (scenario == "diagnostic unavailable")
+			{
+				request(2);
+				assertDiagnostic("Resource history lookup failed: Resource history is temporarily unavailable");
+				agent.duringPath = null;
+			}
+			app.historyPipeline.resolveResource(tid, invalidate: true);
+			app.routeResourceMirrorRows(owner, discovery.resource, [prefix]);
+			request(2);
+			auto history = &app.tasks[tid].history;
+			@JSONPartial static struct DiagnosticProbe { string type; string subject; }
+			auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) (*history)[1].toGC()));
+			assert(diagnostic.type == "cydo/task_diagnostic");
+			assert(diagnostic.subject == "Claude subagent mirror rows dropped");
+			assert(history.rawAt(1) == live);
+		}
+		else if (scenario == "mirror diagnostics")
+		{
+			assert(fixture.session.alive);
+			write(path, prefix ~ "\n");
+			request(1);
+			auto ownerHistory = app.tasks[owner].history.length;
+			auto missing = TaskResource(TaskResourceKind.claude_subagent, "unmapped");
+			auto taskCount = app.tasks.length;
+			foreach (_; 0 .. 2)
+			{
+				app.routeResourceMirrorRows(owner, missing, [live, prefix]);
+				app.routeResourceMirrorRows(owner, discovery.resource, [live, prefix]);
+			}
+			assert(app.tasks.length == taskCount && fixture.session.alive);
+			assert(app.tasks[owner].history.length == ownerHistory + 1);
+			assert(app.tasks[tid].history.length == 2);
+			foreach (target, index; [owner: ownerHistory, tid: cast(size_t) 1])
+			{
+				auto history = &app.tasks[target].history;
+				@JSONPartial static struct DiagnosticProbe { string type; string subject; string body; }
+				auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) (*history)[index].toGC()));
+				assert(diagnostic.type == "cydo/task_diagnostic");
+				assert(diagnostic.subject == "Claude subagent mirror rows dropped");
+				auto id = target == owner ? missing.id : discovery.resource.id;
+				assert(diagnostic.body == "Subagent " ~ id ~ " sent transcript rows outside a live run.");
+				assert(history.rawAt(index) == live);
+			}
+		}
 		else if (scenario == "exit")
 		{
 			write(path, prefix ~ "\n");
@@ -26191,8 +26389,9 @@ unittest
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
 			assert(!app.tasks[tid].resourceMissing && !app.tasks[tid].history.isLoaded);
+			app.historyPipeline.observeResourceRun(tid, "synthetic-feed", ResourceRunState.running);
 			request(1);
-			app.historyPipeline.appendResourceRows(tid, [prefix, live]);
+			assert(app.historyPipeline.appendResourceRows(tid, [prefix, live]));
 			assert(app.tasks[tid].history.length == 2 && app.tasks[tid].history.rawAt(1) == live);
 			remove(path);
 			request(0);

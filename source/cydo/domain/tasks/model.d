@@ -293,6 +293,124 @@ class ResourceHistoryReplay
 	}
 }
 
+struct ResourceRunTail
+{
+	private enum Phase { settled, open, ended }
+	private string runId_;
+	private Phase phase_;
+	private ResourceRunState state_;
+	// Shared by value projections without mutating the installed tail.
+	private struct PriorRun
+	{
+		string id;
+		const(PriorRun)* previous;
+	}
+	private const(PriorRun)* priorRuns_;
+
+	@property ResourceRunState state() const pure { return state_; }
+
+	void observeCold(ResourceRunState state)
+	{
+		assert(state != ResourceRunState.running, "Running resource requires a native run ID");
+		if (runId_ is null && state != ResourceRunState.unknown)
+			state_ = state;
+	}
+
+	struct Transition
+	{
+		bool invalidate;
+	}
+
+	bool holds() const { return phase_ != Phase.settled; }
+
+	Transition observe(string runId, ResourceRunState state)
+	{
+		assert(runId.length > 0);
+		assert(state == ResourceRunState.running || state == ResourceRunState.finished
+			|| state == ResourceRunState.failed);
+		Transition transition;
+		if (runId_ != runId)
+		{
+			for (auto prior = priorRuns_; prior !is null; prior = prior.previous)
+				if (prior.id == runId)
+					return transition;
+			if (runId_ !is null)
+				priorRuns_ = new PriorRun(runId_, priorRuns_);
+			transition.invalidate = phase_ == Phase.settled;
+			runId_ = runId;
+			phase_ = Phase.open;
+			state_ = ResourceRunState.running;
+		}
+		if (phase_ == Phase.open && state != ResourceRunState.running)
+		{
+			phase_ = Phase.ended;
+			state_ = state;
+		}
+		return transition;
+	}
+
+	bool deliver()
+	{
+		if (phase_ != Phase.ended)
+			return false;
+		phase_ = Phase.settled;
+		return true;
+	}
+
+	bool release()
+	{
+		auto flush = holds;
+		runId_ = null;
+		priorRuns_ = null;
+		phase_ = Phase.settled;
+		if (state_ == ResourceRunState.running)
+			state_ = ResourceRunState.unknown;
+		return flush;
+	}
+}
+
+@("Resource run tail transitions for every phase")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	alias Phase = ResourceRunTail.Phase;
+	foreach (phase; [Phase.settled, Phase.open, Phase.ended])
+	{
+		auto initial = ResourceRunTail("run", phase, phase == Phase.open
+			? ResourceRunState.running : ResourceRunState.finished);
+		assert(initial.holds == (phase != Phase.settled));
+
+		foreach (state; [ResourceRunState.running, ResourceRunState.finished, ResourceRunState.failed])
+		{
+			auto same = initial;
+			assert(!same.observe("run", state).invalidate);
+			auto expected = phase == Phase.open && state != ResourceRunState.running ? Phase.ended : phase;
+			assert(same.phase_ == expected && same.runId_ == "run");
+			assert(same.state == (phase == Phase.open ? state : initial.state));
+
+			auto next = initial;
+			assert(next.observe("next", state).invalidate == (phase == Phase.settled));
+			assert(next.runId_ == "next" && next.state == state);
+			assert(next.phase_ == (state == ResourceRunState.running ? Phase.open : Phase.ended));
+		}
+
+		auto delivered = initial;
+		assert(delivered.deliver() == (phase == Phase.ended));
+		assert(delivered.phase_ == (phase == Phase.ended ? Phase.settled : phase));
+		assert(delivered.runId_ == "run");
+
+		auto released = initial;
+		assert(released.release() == (phase != Phase.settled));
+		assert(!released.holds && released.runId_ is null);
+		assert(released.state == (phase == Phase.open ? ResourceRunState.unknown : initial.state));
+	}
+	ResourceRunTail fresh;
+	assert(!fresh.holds);
+	assertThrown!AssertError(fresh.observe("run", ResourceRunState.unknown));
+}
+
 struct HistoryStore
 {
 	import cydo.workflow.history.native_history : TaskHistoryResolution, TaskHistoryResolutionKind;
@@ -325,6 +443,10 @@ private:
     ubyte historyMode_;
     TaskHistoryResolution resourceResolution_;
     ResourceHistoryReplay resourceReplay_;
+    // The run tail survives replay invalidation and replacement.
+    ResourceRunTail resourceTail_;
+    Object resourceDiagnosticScope_;
+    LoadedHistory resourceDiagnostics_;
 
     void assertInitialized() const
     {
@@ -384,6 +506,22 @@ public:
     }
 
     @property ResourceHistoryReplay resourceReplay() { return resourceReplay_; }
+    package(cydo) @property ref ResourceRunTail resourceTail() { return resourceTail_; }
+    @property ResourceRunState resourceRunState() const pure { return resourceTail_.state; }
+
+    // Mirror diagnostics belong to the resource, independently of replay generations.
+    package(cydo) bool retainResourceDiagnostic(Object scopeToken, Data event, string raw, out size_t seq)
+    {
+        assert(scopeToken !is null && hasResourceResolution);
+        if (resourceDiagnosticScope_ is scopeToken)
+            return false;
+        resourceDiagnostics_.history ~= event;
+        resourceDiagnostics_.rawSource ~= raw;
+        resourceDiagnostics_.sourceLine ~= noSourceLine;
+        resourceDiagnosticScope_ = scopeToken;
+        seq = isLoaded ? appendLive(event, raw) : cast(size_t) -1;
+        return true;
+    }
 
     // -------- queries (any initialized state) --------
 
@@ -708,6 +846,7 @@ public:
         }
         install(loaded, mode);
         appendLoaded(feeds);
+        appendLoaded(resourceDiagnostics_);
         resourceReplay_ = replay;
         if (missing)
             resourceResolution_.markResourceMissing();
@@ -1967,7 +2106,7 @@ struct TaskData
 	int parentTid;
 	TaskResource resource;
 	string resourceToolUseId;
-	ResourceRunState resourceRunState;
+	@property ResourceRunState resourceRunState() const pure { return history.resourceRunState; }
 	Nullable!bool resourceDirectInput;
 	bool resourceMissing;
 	string relationType;

@@ -34,7 +34,7 @@ import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceDiscovery, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, ResourceDiscovery, ResourceRunState, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
 	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
@@ -100,7 +100,6 @@ struct HistoryEventPipelineHost
 	void delegate(int tid, string path, ulong lineage, size_t completeBytes, size_t observedBytes,
 		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) seedClaudePromptVerdict;
 	void delegate(int tid, ResourceDiscovery[] discoveries) discoverResources;
-	bool delegate(int tid) resourceOwnerAlive;
 	void delegate(int tid) resourceFeedActivity;
 }
 
@@ -226,7 +225,7 @@ class HistoryEventPipeline
 	private Nullable!TaskHistoryResolution ensureFileHistoryLoaded(int tid, bool reportUnavailable)
 	{
 		auto td = host_.getTask(tid);
-		if (td !is null && td.resource.isVirtual)
+		while (td !is null && td.resource.isVirtual)
 		{
 			auto resolution = resolveResource(tid);
 			assert(!td.history.isDriverServed, "Synchronous load requires file-backed history");
@@ -234,7 +233,11 @@ class HistoryEventPipeline
 			{
 				auto load = new ResourceLoad(td.history.generation);
 				resourceLoads_[tid] = load;
-				loadFileHistory(tid, td, resolution, reportUnavailable, load);
+				if (!loadFileHistory(tid, td, resolution, reportUnavailable, load))
+				{
+					td = host_.getTask(tid);
+					continue;
+				}
 				if (auto queue = tid in historyQueues_)
 					drainHistoryQueue(tid, *queue);
 			}
@@ -262,7 +265,7 @@ class HistoryEventPipeline
 		enqueueHistory(tid, dg, null, null, fail);
 	}
 
-	TaskHistoryResolution resolveResource(int tid)
+	TaskHistoryResolution resolveResource(int tid, bool invalidate = false)
 	{
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
@@ -272,24 +275,27 @@ class HistoryEventPipeline
 		catch (Exception error)
 		{
 			resolution = TaskHistoryResolution.unavailableResourceLookup(error.msg);
-			resolution.resourceRunState = task.resourceRunState;
-		}
-		bool reloaded;
-		if (!task.history.hasResourceResolution ||
-			!resolution.matchesResourceHistory(task.history.resourceResolution))
-		{
-			reloaded = task.history.isLoaded;
-			resourceLoads_.remove(tid);
-			task.history.resetResource(resolution);
 		}
 		bool missing = resolution.kind == TaskHistoryResolutionKind.missingResource;
 		bool changed = missing != task.resourceMissing;
 		task.resourceMissing = missing;
+		bool reloaded;
+		if (invalidate || !task.history.hasResourceResolution ||
+			!resolution.matchesResourceHistory(task.history.resourceResolution))
+			reloaded = resetResourceHistory(task, resolution);
 		if (reloaded)
 			host_.resourceHistoryInvalidated(tid);
 		else if (changed)
 			host_.publishTaskSnapshot(tid);
 		return resolution;
+	}
+
+	private bool resetResourceHistory(TaskData* task, TaskHistoryResolution resolution)
+	{
+		auto loaded = task.history.isLoaded;
+		resourceLoads_.remove(task.tid);
+		task.history.resetResource(resolution);
+		return loaded;
 	}
 
 	private void enqueueHistory(int tid, HistoryLoaded dg, ResolveHistoryPreview resolvePreview = null,
@@ -561,30 +567,25 @@ class HistoryEventPipeline
 		VisibleTurnAnchor[] anchors;
 	}
 
-	private ResourceOutcome buildResourceOutcome(int tid, ResourceLoad load,
+	private ResourceOutcome buildResourceOutcome(TaskData* task, ResourceLoad load,
 		scope void delegate(ref ResourceOutcome) build, UnavailableHistory* failureContext)
 	{
 		import std.algorithm.mutation : move;
 		import cydo.domain.storage.persistence : noSourceLine;
 
+		auto tid = task.tid;
 		ResourceOutcome outcome;
 		try
 		{
 			build(outcome);
 			if (load.replay !is null)
 			{
-				for (size_t i; i < load.bufferedFeeds.length; i++)
-				{
-					auto rows = load.bufferedFeeds[i];
-					if (rows is null)
-						outcome.feeds ~= load.replay.replay.flushHistoryReplay();
-					else
-						translateResourceRows(load.replay, rows, (TranslatedEvent event) {
-							outcome.feeds ~= event;
-							return true;
-						});
-				}
-				if (!host_.resourceOwnerAlive(tid))
+				foreach (rows; load.bufferedFeeds)
+					translateResourceRows(load.replay, rows, (TranslatedEvent event) {
+						outcome.feeds ~= event;
+						return true;
+					});
+				if (!task.history.resourceTail.holds)
 					outcome.feeds ~= load.replay.replay.flushHistoryReplay();
 			}
 			foreach (event; outcome.feeds)
@@ -667,7 +668,7 @@ class HistoryEventPipeline
 		scope (exit)
 			if (resourceLoads_.get(tid, null) is load)
 				resourceLoads_.remove(tid);
-		auto outcome = buildResourceOutcome(tid, load, build, failureContext);
+		auto outcome = buildResourceOutcome(task, load, build, failureContext);
 		if (!task.history.installResource(load.generation, outcome.history, load.replay, mode,
 			outcome.diagnostic, outcome.feedHistory, outcome.missing))
 			return false;
@@ -1575,20 +1576,22 @@ class HistoryEventPipeline
 			appendAndBroadcastTaskEvent(tid, event);
 	}
 
-	void appendResourceRows(int tid, string[] rows)
+	bool appendResourceRows(int tid, string[] rows)
 	{
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
 		if (!rows.length)
-			return;
+			return true;
+		if (!task.history.resourceTail.holds)
+			return false;
 		if (auto load = tid in resourceLoads_)
 		{
 			(*load).bufferedFeeds ~= rows;
-			return;
+			return true;
 		}
 		auto feed = task.history.resourceReplay;
 		if (feed is null)
-			return;
+			return true;
 		auto generation = task.history.generation;
 		translateResourceRows(feed, rows, (TranslatedEvent event) {
 			if (task.history.generation != generation)
@@ -1596,6 +1599,7 @@ class HistoryEventPipeline
 			appendLive(tid, event);
 			return task.history.generation == generation;
 		});
+		return true;
 	}
 
 	private static void translateResourceRows(ResourceHistoryReplay feed, string[] rows,
@@ -1608,14 +1612,65 @@ class HistoryEventPipeline
 						return;
 	}
 
-	void flushResourceRows(int tid)
+	struct ResourceRunUpdate
+	{
+		private ResourceRunTail tail;
+		private bool invalidate;
+		@property ResourceRunState state() const { return tail.state; }
+	}
+
+	static ResourceRunUpdate prepareResourceRun(TaskData* task, ResourceDiscovery discovery)
+	{
+		ResourceRunUpdate update;
+		if (task !is null)
+			update.tail = task.history.resourceTail;
+		if (discovery.runId.length)
+			update.invalidate = update.tail.observe(discovery.runId, discovery.runState).invalidate;
+		else
+		{
+			auto previous = update.tail.state;
+			update.tail.observeCold(discovery.runState);
+			update.invalidate = update.tail.state != previous;
+		}
+		return update;
+	}
+
+	void applyResourceRun(int tid, ResourceRunUpdate update)
 	{
 		auto task = host_.getTask(tid);
-		if (auto load = tid in resourceLoads_)
-		{
-			(*load).bufferedFeeds ~= cast(string[]) null;
+		assert(task.resource.isVirtual);
+		task.history.resourceTail = update.tail;
+		if (update.invalidate && (task.history.isLoaded || tid in resourceLoads_))
+			resolveResource(tid, invalidate: true);
+	}
+
+	version (unittest)
+	void observeResourceRun(int tid, string runId, ResourceRunState state)
+	{
+		applyResourceRun(tid, prepareResourceRun(host_.getTask(tid),
+			ResourceDiscovery(runId: runId, runState: state)));
+	}
+
+	void deliverResourceRun(int tid)
+	{
+		auto task = host_.getTask(tid);
+		assert(task.resource.isVirtual);
+		if (task.history.resourceTail.deliver())
+			drainResourceReplay(task);
+	}
+
+	void releaseResourceRun(int tid)
+	{
+		auto task = host_.getTask(tid);
+		assert(task.resource.isVirtual);
+		if (task.history.resourceTail.release())
+			drainResourceReplay(task);
+	}
+
+	private void drainResourceReplay(TaskData* task)
+	{
+		if (task.tid in resourceLoads_)
 			return;
-		}
 		auto feed = task.history.resourceReplay;
 		if (feed is null)
 			return;
@@ -1624,7 +1679,7 @@ class HistoryEventPipeline
 		{
 			if (task.history.generation != generation)
 				return;
-			appendLive(tid, event);
+			appendLive(task.tid, event);
 		}
 	}
 
@@ -1639,6 +1694,17 @@ class HistoryEventPipeline
 		auto envelope = Data(toJson(TaskEventEnvelope(tid, ts, payload)).representation);
 		auto seq = task.history.appendLive(envelope, event.raw);
 		publishResourceEvent(task, seq, event);
+	}
+
+	void retainResourceDiagnostic(int tid, Object scopeToken, TranslatedEvent event)
+	{
+		auto task = host_.getTask(tid);
+		assert(task.resource.isVirtual);
+		auto envelope = Data(toJson(TaskEventEnvelope(tid, event.ts.stdTime,
+			JSONFragment(event.translated))).representation);
+		size_t seq;
+		if (task.history.retainResourceDiagnostic(scopeToken, envelope, event.raw, seq))
+			publishResourceEvent(task, seq, event);
 	}
 
 	private void publishResourceEvent(const TaskData* task, size_t seq, TranslatedEvent event)
@@ -5319,25 +5385,50 @@ version (unittest) private final class ResourceFeedReplayTestAgent : ClaudeCodeA
 
 	void delegate(string row, int line) onTranslate;
 	int replayCount;
+	int flushCount;
 
 	override HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target == HistoryTarget(TaskResourceKind.claude_subagent, "child"));
 		replayCount++;
 		TranslatedEvent[] pending;
+		string pendingMessageId;
+		string flushedMessageId;
 		return HistoryReplay(
 			(string row, int line) {
-				pending ~= TranslatedEvent(row, row, AbsTime.init, line);
+				@JSONPartial static struct Row { string type; @JSONOptional string message_id; }
+				auto parsed = jsonParse!Row(row);
+				auto event = TranslatedEvent(row, row, AbsTime.init, line);
 				if (onTranslate !is null)
 					onTranslate(row, line);
-				return cast(TranslatedEvent[]) null;
+				switch (parsed.type)
+				{
+					case "test/root":
+						auto closed = pending;
+						pending = null;
+						pendingMessageId = null;
+						return closed ~ event;
+					case "test/assistant":
+						assert(parsed.message_id != flushedMessageId, "Flushed between assistant fragments");
+						pendingMessageId = parsed.message_id;
+						pending = [TranslatedEvent(ResourceFeedPipelineFixture.tail, null)];
+						return [event];
+					case "test/tool_result":
+						return [event];
+					default:
+						pending ~= event;
+						return cast(TranslatedEvent[]) null;
+				}
 			},
 			delegate TranslatedEvent[]() {
 				assert(0, "Resource prefix must leave the replay open");
 			},
 			() {
+				flushCount++;
 				auto events = pending;
 				pending = null;
+				flushedMessageId = pendingMessageId;
+				pendingMessageId = null;
 				return events;
 			},
 		);
@@ -5356,7 +5447,7 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 	HistoryEventPipeline pipeline;
 	TaskData task;
 	HistoryAccess access;
-	bool ownerAlive;
+	int invalidations;
 	int activity;
 
 	this(string path)
@@ -5374,8 +5465,13 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 			subscribers: (int) => cast(WebSocketAdapter[]) null,
 			getTask: (int id) => id == tid ? &task : null,
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+			resourceHistoryInvalidated: (int) { invalidations++; },
 			injectAgentNameIntoSessionInit: (string event, string) => event,
-			resourceOwnerAlive: (int) => ownerAlive,
+			normalizeKnownSystemMessageMeta: (string event, int) => event,
+			historyOperations: (int, Agent) => HistoryOperations.init,
+			sendReplaySupplementalState: (WebSocketAdapter, int) {},
+			subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations) {},
+			onHistorySubscribed: (int) {},
 			resourceFeedActivity: (int id) {
 				assert(id == tid);
 				activity++;
@@ -5395,6 +5491,20 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 		pipeline.resolveResource(tid);
 	}
 
+	void observe(string run = "r1", ResourceRunState state = ResourceRunState.running)
+	{
+		pipeline.observeResourceRun(tid, run, state);
+	}
+
+	void rows(string[] rows)
+	{
+		assert(pipeline.appendResourceRows(tid, rows));
+	}
+
+	void result() { pipeline.deliverResourceRun(tid); }
+	void exit() { pipeline.releaseResourceRun(tid); }
+	void load() { pipeline.ensureHistoryLoaded(tid); }
+
 	void assertEvents(string[] expected)
 	{
 		assert(task.history.isLoaded && task.history.length == expected.length);
@@ -5406,53 +5516,156 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 	}
 }
 
-// Phase 2.4: live feeds continue the same replay that loaded the file prefix.
-@("Resource feed discards unloaded rows and replays buffered rows once in order")
+@("Resource replay drain follows the run lifecycle")
 unittest
 {
 	import std.file : write;
 	import std.path : buildPath;
+	import ae.net.asockets : DisconnectType;
+
+	alias F = ResourceFeedPipelineFixture;
+	enum root = `{"type":"test/root","uuid":"root"}`;
+	enum a1 = `{"type":"test/assistant","message_id":"m1","uuid":"a1"}`;
+	enum fragment = `{"type":"test/assistant","message_id":"m1","uuid":"fragment"}`;
+	enum a2 = `{"type":"test/assistant","message_id":"m2","uuid":"a2"}`;
+	enum tr = `{"type":"test/tool_result","uuid":"tr"}`;
+	enum tail = F.tail;
+	enum finished = ResourceRunState.finished;
+
+	struct Scenario
+	{
+		string name;
+		void delegate(F) check;
+		string disk;
+	}
+	Scenario[] scenarios = [
+		Scenario("1: steered shape", (F f) {
+			f.observe(); f.load(); f.rows([root, a1]);
+			foreach (_; 0 .. 3) f.result();
+			f.assertEvents([root, a1]);
+			f.observe("r1", finished); f.rows([tr, a2]); f.result();
+			f.assertEvents([root, a1, tr, a2, tail]);
+			assert(f.agent.flushCount == 1);
+		}),
+		Scenario("2: fragments straddle an owner result", (F f) {
+			f.observe(); f.load(); f.rows([a1]); f.result(); f.rows([fragment]);
+			f.assertEvents([a1, fragment]);
+			assert(f.agent.flushCount == 0);
+		}),
+		Scenario("3: delivery before first open", (F f) {
+			f.observe(); f.observe("r1", finished); f.result(); f.load();
+			f.assertEvents([a1, tail]);
+		}, a1),
+		Scenario("4: invalidation before delivery and re-request", (F f) {
+			f.observe(); f.load(); f.assertEvents([a1]);
+			f.pipeline.resolveResource(f.tid, invalidate: true);
+			assert(f.invalidations == 1 && !f.task.history.isLoaded);
+			f.observe("r1", finished); f.result(); f.load();
+			f.assertEvents([a1, tail]);
+		}, a1),
+		Scenario("5: restart with unrelated owner turns", (F f) {
+			f.load(); f.assertEvents([a1, tail]);
+			f.result(); f.result(); f.assertEvents([a1, tail]);
+			assert(f.agent.flushCount == 1);
+		}, a1),
+		Scenario("6: first observed revival after restart", (F f) {
+			f.load(); f.assertEvents([a1, tail]);
+			f.observe("r2"); assert(f.invalidations == 1);
+			f.load(); f.assertEvents([a1]);
+			f.rows([root, a2]); f.observe("r2", finished); f.result();
+			f.assertEvents([a1, tail, root, a2, tail]);
+		}, a1),
+		Scenario("7: background child outlives owner turns", (F f) {
+			f.observe(); f.load(); f.rows([a1]);
+			foreach (_; 0 .. 4) f.result();
+			f.assertEvents([a1]);
+			f.observe("r1", finished); f.result(); f.assertEvents([a1, tail]);
+		}),
+		Scenario("8: revival closes the previous stop at its root", (F f) {
+			f.observe(); f.load(); f.rows([a1]); f.observe("r1", finished);
+			f.observe("r2"); f.rows([root, a2]); f.result();
+			f.assertEvents([a1, tail, root, a2]);
+			assert(f.agent.flushCount == 0);
+		}),
+		Scenario("10: duplicate running cannot reopen an ended run", (F f) {
+			f.observe(); f.load(); f.rows([a1]);
+			f.observe("r1", finished); f.observe(); f.result();
+			f.assertEvents([a1, tail]);
+		}),
+		Scenario("11: exit drains an open run", (F f) {
+			f.observe(); f.load(); f.exit(); f.assertEvents([a1, tail]);
+			f.pipeline.resolveResource(f.tid, invalidate: true);
+			f.load(); f.assertEvents([a1, tail]);
+		}, a1),
+		Scenario("12: delivery while loading", (F f) {
+			f.observe();
+			f.agent.onTranslate = (string, int line) {
+				if (line != 1) return;
+				f.rows([fragment]); f.observe("r1", finished); f.result();
+			};
+			f.load(); f.assertEvents([a1, fragment, tail]);
+		}, a1),
+		Scenario("12: terminal evidence during load holds until result", (F f) {
+			f.observe();
+			f.agent.onTranslate = (string, int line) {
+				if (line != 1) return;
+				f.rows([fragment]); f.observe("r1", finished);
+			};
+			f.load(); f.assertEvents([a1, fragment]);
+			f.result(); f.assertEvents([a1, fragment, tail]);
+		}, a1),
+		Scenario("13: exit during prefix and buffered deduplication", (F f) {
+			f.observe(); f.rows([F.dropped]);
+			f.agent.onTranslate = (string, int line) {
+				if (line != 1) return;
+				f.rows([F.prefix, F.live, F.live, F.tail]);
+				f.exit();
+				assert(!f.task.history.isLoaded && f.activity == 0);
+			};
+			f.load(); f.assertEvents([F.prefix, F.live, F.tail]);
+			assert(f.activity == 3);
+		}, F.prefix),
+		Scenario("14: settled replay read new-run rows before stdout", (F f) {
+			f.load(); f.assertEvents([a1, tail]);
+			f.observe("r2"); assert(f.invalidations == 1);
+			f.load(); f.rows([fragment]); f.assertEvents([a1, fragment]);
+		}, a1),
+		Scenario("14: new run also invalidates an in-flight prefix", (F f) {
+			f.agent.onTranslate = (string, int) {
+				f.agent.onTranslate = null;
+				f.observe("r2");
+			};
+			f.load(); f.assertEvents([a1]); assert(f.agent.replayCount == 2);
+		}, a1),
+		Scenario("15: settled rows are rejected before buffering", (F f) {
+			assert(!f.pipeline.appendResourceRows(f.tid, [fragment]));
+			f.load(); f.assertEvents([a1, tail]);
+			assert(!f.pipeline.appendResourceRows(f.tid, [fragment]));
+			f.assertEvents([a1, tail]);
+		}, a1),
+		Scenario("16: resubscribe keeps the replay and tail", (F f) {
+			f.observe();
+			auto first = new StubWebSocketAdapter;
+			auto second = new StubWebSocketAdapter;
+			scope (exit) first.disconnect("test complete", DisconnectType.requested);
+			scope (exit) second.disconnect("test complete", DisconnectType.requested);
+			f.pipeline.handleRequestHistory(first, f.tid);
+			f.pipeline.handleRequestHistory(second, f.tid);
+			assert(first.sent == second.sent && first.sent.length > 0);
+			assert(f.invalidations == 0 && f.agent.replayCount == 1);
+			f.assertEvents([a1]); f.result(); f.assertEvents([a1]);
+		}, a1),
+	];
 
 	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	auto path = buildPath(root, "child.jsonl");
-	write(path, ResourceFeedPipelineFixture.prefix ~ "\n");
-
-	foreach (mode; ["dead", "live", "exit-during-prefix"])
+	auto directory = scratch.path;
+	auto path = buildPath(directory, "child.jsonl");
+	foreach (scenario; scenarios)
 	{
-		auto f = new ResourceFeedPipelineFixture(path);
-		f.ownerAlive = mode != "dead";
-		f.pipeline.appendResourceRows(f.tid, [f.dropped]);
-		f.agent.onTranslate = (string row, int line) {
-			if (row == f.tail && mode == "exit-during-prefix")
-				assert(f.activity == 0 && !f.task.history.isLoaded,
-					"Buffered contributions must stay private until the outcome is complete");
-			if (line != 1)
-				return;
-			f.pipeline.appendResourceRows(f.tid, [f.prefix, f.live, f.live]);
-			if (mode == "exit-during-prefix")
-			{
-				f.ownerAlive = false;
-				f.pipeline.flushResourceRows(f.tid);
-				f.pipeline.appendResourceRows(f.tid, [f.tail]);
-			}
-		};
-		f.pipeline.ensureHistoryLoaded(f.tid);
-		if (mode == "live")
-		{
-			f.assertEvents([]);
-			assert(f.activity == 0);
-			f.pipeline.flushResourceRows(f.tid);
-		}
-		f.assertEvents(mode == "exit-during-prefix"
-			? [f.prefix, f.live, f.tail] : [f.prefix, f.live]);
-		assert(f.agent.replayCount == 1);
-		assert(f.activity == f.task.history.length);
-
-		f.pipeline.appendResourceRows(f.tid, [f.prefix, f.live, f.tail]);
-		f.pipeline.flushResourceRows(f.tid);
-		f.assertEvents([f.prefix, f.live, f.tail]);
-		assert(f.activity == 3);
+		write(path, scenario.disk.length ? scenario.disk ~ "\n" : "");
+		auto fixture = new F(path);
+		scope (failure) warningf("Resource drain scenario failed: %s", scenario.name);
+		scenario.check(fixture);
 	}
 }
 

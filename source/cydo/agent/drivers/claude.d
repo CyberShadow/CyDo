@@ -3855,7 +3855,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 					return;
 				}
 			}
-			if (id in subagentRuns_ && resourceRows !is null)
+			// The resource router reports unattributed rows without inventing a discovery.
+			if (resourceRows !is null)
 				resourceRows(resource, rows);
 			return;
 		}
@@ -4605,6 +4606,17 @@ unittest
 		~ `"task_type":"local_bash","parent_task_id":"a2","description":"Bash"}`);
 	session.translateLiveLine(`{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}`);
 	assert(discoveries.length == 1);
+	session.translateLiveLine(`{"type":"transcript_mirror","filePath":"/p/owner/subagents/agent-a2.jsonl",`
+		~ `"entries":[{"type":"agent_metadata","toolUseId":"launch-child","agentType":"general-purpose","finished":true}]}`);
+	assert(discoveries.length == 1);
+
+	TaskResource forwarded;
+	session.onResourceRows = (TaskResource resource, string[]) { forwarded = resource; };
+	session.translateLiveLine(`{"type":"transcript_mirror","filePath":"/p/owner/subagents/agent-a3.jsonl",`
+		~ `"entries":[{"type":"assistant","uuid":"untracked"}]}`);
+	assert(forwarded == TaskResource(TaskResourceKind.claude_subagent, "a3"));
+	assert(discoveries.length == 1);
+
 	session.translateLiveLine(`{"type":"system","subtype":"task_notification","task_id":"a2","status":"completed","run_id":"r1"}`);
 	assert(discoveries.length == 2);
 	auto expected = discoveries[0];
@@ -4629,7 +4641,7 @@ unittest
 	};
 	foreach (line; capture.jsonlRows)
 		session.translateLiveLine(line);
-	assert(discoveries.length == 2);
+	assert(discoveries.length == 4);
 	foreach (discovery; discoveries)
 	{
 		assert(discovery.resource.id == "aed2b82bd39699839");
@@ -4686,6 +4698,155 @@ unittest
 		assert(discoveries[$ - 1].runId == "0mx31tbpt-d83e6e55");
 		assert(discoveries[$ - 1].runState == ResourceRunState.finished);
 	}
+}
+
+@("Claude transcript capture drains respect the live run tail")
+unittest
+{
+	import cydo.domain.tasks.model : ResourceRunTail;
+	import std.json : parseJSON;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	struct CaptureResource
+	{
+		string id;
+		string disk;
+		size_t flushes;
+	}
+
+	void check(string capture, string owner, CaptureResource[] resources)
+	{
+		struct Replay
+		{
+			ResourceRunTail tail;
+			HistoryReplay history;
+			TranslatedEvent[] events;
+			size_t flushed;
+		}
+		Replay[string] replays;
+		auto agent = new ClaudeCodeAgent;
+		foreach (resource; resources)
+			replays[resource.id] = Replay(history: agent.createHistoryReplay(
+				HistoryTarget(TaskResourceKind.claude_subagent, resource.id)));
+
+		auto session = new ClaudeCodeSession("true", owner);
+		scope (exit) killAndAwaitExit(session);
+		size_t observations;
+		session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+			if (!discovery.toolUseId.length)
+				return false;
+			auto replay = discovery.resource.id in replays;
+			assert(replay !is null);
+			replay.tail.observe(discovery.runId, discovery.runState);
+			observations++;
+			return true;
+		};
+		session.onResourceRows = (TaskResource source, string[] rows) {
+			auto replay = source.id in replays;
+			assert(replay !is null && replay.tail.holds);
+			foreach (row; rows)
+				replay.events ~= replay.history.translateHistoryLine(row, 0);
+		};
+		session.onOutput = (TranslatedEvent event) {
+			if (agent.isTurnResult(event.translated))
+				foreach (ref replay; replays)
+					if (replay.tail.deliver())
+					{
+						replay.events ~= replay.history.flushHistoryReplay();
+						replay.flushed++;
+					}
+		};
+		foreach (line; capture.jsonlRows)
+			session.translateLiveLine(line);
+		foreach (resource; resources)
+		{
+			auto disk = agent.createHistoryReplay(HistoryTarget(TaskResourceKind.claude_subagent, resource.id));
+			TranslatedEvent[] expected;
+			foreach (line; resource.disk.jsonlRows)
+				expected ~= disk.translateHistoryLine(line, 0);
+			expected ~= disk.finishHistoryReplay();
+			auto actual = &replays[resource.id];
+			assert(actual.flushed == resource.flushes, resource.id);
+			assert(!actual.tail.holds);
+			assert(expected.length == actual.events.length, resource.id);
+			foreach (i, ref event; actual.events)
+			{
+				assert(parseJSON(event.translated) == parseJSON(expected[i].translated), resource.id);
+				assert(event.ts == expected[i].ts, resource.id);
+			}
+		}
+
+		auto id = resources[0].id;
+		session.translateLiveLine(`{"type":"system","subtype":"task_started","task_type":"local_agent",`
+			~ `"task_id":` ~ toJson(id) ~ `,"description":"Revived","run_id":"next"}`);
+		auto before = observations;
+		session.translateLiveLine(`{"type":"system","subtype":"task_notification","status":"completed",`
+			~ `"task_id":` ~ toJson(id) ~ `,"run_id":"previous"}`);
+		assert(observations == before, "Stale notifications must never reach the run tail");
+		assert(!replays[id].tail.deliver());
+	}
+
+	check(import("claude-virtual/steered-frames.jsonl"), "93faf324-bb26-4089-b33b-d01f78ee0e00",
+		[CaptureResource("a568ac5be151401a4", import("claude-virtual/steered.jsonl"), 1)]);
+	check(import("claude-virtual/revived-live-routing.jsonl"), "bf744ec4-a162-47c2-9674-9af17b75f05e",
+		[CaptureResource("aed2b82bd39699839", import("claude-virtual/revived.jsonl"), 2)]);
+	check(import("claude-virtual/nested-live-routing.jsonl"), "baa8b8e5-bc3f-4477-8518-7250fc10c10f", [
+		CaptureResource("afaa7ab59854c8f71", import("claude-virtual/bash.jsonl"), 1),
+		CaptureResource("aa16c6e389830d865", import("claude-virtual/nested-parent.jsonl"), 1),
+		CaptureResource("af7d5bd0d343db74f", import("claude-virtual/nested-child.jsonl"), 1),
+	]);
+}
+
+@("Claude nested mirror frames route after their subagents are discovered")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+	import std.path : baseName;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	@JSONPartial static struct Frame
+	{
+		string type;
+		@JSONOptional string filePath;
+		@JSONOptional JSONFragment[] entries;
+	}
+
+	enum captured = import("claude-virtual/nested-live-routing.jsonl");
+	enum ownerId = "baa8b8e5-bc3f-4477-8518-7250fc10c10f";
+	auto session = new ClaudeCodeSession("true", ownerId);
+	scope (exit) killAndAwaitExit(session);
+	bool[string] discovered;
+	size_t routed;
+	string expectedFile;
+	import std.json : JSONValue, parseJSON;
+	JSONValue[] expectedRows;
+	session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+		if (!discovery.toolUseId.length)
+			return false;
+		discovered[discovery.resource.id] = true;
+		return true;
+	};
+	session.onResourceRows = (TaskResource resource, string[] rows) {
+		assert(resource.kind == TaskResourceKind.claude_subagent);
+		assert(resource.id in discovered);
+		assert("agent-" ~ resource.id ~ ".jsonl" == expectedFile);
+		assert(rows.map!(row => parseJSON(row)).array == expectedRows);
+		routed++;
+	};
+	foreach (line; captured.jsonlRows)
+	{
+		auto frame = jsonParse!Frame(line);
+		auto previous = routed;
+		if (frame.type == "transcript_mirror")
+		{
+			expectedFile = baseName(frame.filePath);
+			expectedRows = frame.entries.map!(entry => parseJSON(entry.json)).array;
+		}
+		session.translateLiveLine(line);
+		assert(routed == previous + (frame.type == "transcript_mirror" ? 1 : 0));
+	}
+	assert(discovered.length == 3 && routed == 15);
 }
 
 unittest
@@ -4750,7 +4911,7 @@ unittest
 	assert(persisted == ["mirror-session"]);
 }
 
-// Subagent transcripts and metadata are silently dropped.
+// Subagent transcripts and metadata never reach the main transcript tracker.
 unittest
 {
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;

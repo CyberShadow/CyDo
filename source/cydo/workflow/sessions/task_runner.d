@@ -510,7 +510,8 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
 	bool delegate(int owner, ref ResourceDiscovery discovery) discoverResource;
 	void delegate(int owner, TaskResource resource, string[] rows) appendResourceRows;
-	void delegate(int owner) flushResourceRows;
+	void delegate(int owner) deliverResourceRuns;
+	void delegate(int owner) releaseResourceRuns;
 	void delegate(int tid, TranslatedEvent event) appendResourceEvent;
 	void delegate(int owner) resourceOwnerBindingChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
@@ -710,6 +711,8 @@ class TaskSessionRunner
 		Agent agent;
 		NativeHistoryProfile profile;
 		SessionConfig sessionConfig;
+		bool[TaskResource] reportedUnmappedResourceViolations;
+		Object resourceDiagnosticScope;
 	}
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -1063,6 +1066,35 @@ class TaskSessionRunner
 		return pending;
 	}
 
+	private Object coldResourceDiagnosticScope_;
+
+	bool noteUnmappedResourceViolation(int owner, TaskResource resource)
+	{
+		auto binding = owner in sessions_;
+		if (binding is null)
+			return true;
+		if (resource in binding.reportedUnmappedResourceViolations)
+			return false;
+		binding.reportedUnmappedResourceViolations[resource] = true;
+		return true;
+	}
+
+	Object resourceDiagnosticScope(int owner, TaskResource resource)
+	{
+		auto binding = owner in sessions_;
+		if (binding is null)
+		{
+			if (coldResourceDiagnosticScope_ is null)
+				coldResourceDiagnosticScope_ = new Object;
+			return coldResourceDiagnosticScope_;
+		}
+		if (resource in binding.reportedUnmappedResourceViolations)
+			return null;
+		if (binding.resourceDiagnosticScope is null)
+			binding.resourceDiagnosticScope = new Object;
+		return binding.resourceDiagnosticScope;
+	}
+
 	const(SessionBinding)* sessionBinding(int tid)
 	{
 		return tid in sessions_;
@@ -1373,7 +1405,11 @@ class TaskSessionRunner
 	{
 		withTestProcessQueue(host_.getTask(tid));
 		sessions_[tid] = SessionBinding(session, agent, profile);
-		session.onExit = (int) => removeSession(tid);
+		session.onExit = (int) {
+			if (host_.releaseResourceRuns !is null)
+				host_.releaseResourceRuns(tid);
+			removeSession(tid);
+		};
 	}
 
 	version (unittest)
@@ -1521,7 +1557,6 @@ class TaskSessionRunner
 			: resolveHistoryTarget(owner, target);
 		catch (Exception error)
 			resolution = TaskHistoryResolution.unavailableResourceLookup(error.msg);
-		resolution.resourceRunState = td.resourceRunState;
 		resolution.resourceOwnerAgent = ownerAgent;
 		resolution.resourceOwnerSession = sessionForTask(owner);
 		return resolution;
@@ -2466,8 +2501,8 @@ public:
 				return;
 			if (auto binding = liveHistoryBinding(tid, session))
 				binding.manualClaudeCompaction = false;
-			if (host_.flushResourceRows !is null)
-				host_.flushResourceRows(tid);
+			if (host_.deliverResourceRuns !is null)
+				host_.deliverResourceRuns(tid);
 
 			current = host_.getTask(tid);
 			if (current is null)
@@ -2730,8 +2765,8 @@ public:
 
 			resourceSessions_.remove(tid);
 			bool shuttingDown = host_.shuttingDown();
-			if (!shuttingDown && host_.flushResourceRows !is null)
-				host_.flushResourceRows(tid);
+			if (!shuttingDown && host_.releaseResourceRuns !is null)
+				host_.releaseResourceRuns(tid);
 			if (shuttingDown || current is null)
 			{
 				if (current !is null)
