@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import type { TaskUpdatedMessage } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -8,7 +10,64 @@ import {
   killSession,
   endSession,
   assistantText,
+  currentTaskTid,
+  historyPathForTask,
 } from "./fixtures";
+
+type AnthropicMessage = {
+  role: string;
+  content: string | { type: string; text?: string }[];
+};
+
+function capturedConversation(prompt: string) {
+  const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
+  if (!capturePath) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
+  const requests: {
+    stream: boolean;
+    userText: string;
+    messages: AnthropicMessage[];
+  }[] = readFileSync(capturePath, "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const request = requests.findLast(
+    (entry) => entry.stream && entry.userText === prompt
+  );
+  expect(request).toBeDefined();
+  return request!.messages.map(({ role, content }) => ({
+    role,
+    text:
+      typeof content === "string"
+        ? content
+        : content
+            .filter((block) => block.type === "text")
+            .map((block) => block.text)
+            .join(""),
+  }));
+}
+
+function appendedRewindMarker(path: string, before: Buffer) {
+  const after = readFileSync(path);
+  expect(after.length).toBeGreaterThan(before.length);
+  expect(after.subarray(0, before.length).equals(before)).toBe(true);
+  const rows: {
+    type: string;
+    rewound?: boolean;
+    explicit?: boolean;
+    cutUuid?: string;
+    leafUuid?: string | null;
+  }[] = after
+    .subarray(before.length)
+    .toString("utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const markers = rows.filter(
+    (row) => row.type === "last-prompt" && row.rewound === true
+  );
+  expect(markers).toHaveLength(1);
+  return markers[0];
+}
 
 // Pi and agy do not support conversation undo.
 test(
@@ -20,12 +79,14 @@ test(
       parent_tid?: number;
       relation_type?: string;
     }> = [];
-    if (agentType === "codex") {
+    const taskUpdates: TaskUpdatedMessage[] = [];
+    if (agentType === "codex" || agentType === "claude") {
       page.on("websocket", (ws) => {
         ws.on("framereceived", (event) => {
           try {
             const frame = JSON.parse(event.payload.toString());
             if (frame?.type === "task_created") taskCreatedEvents.push(frame);
+            if (frame?.type === "task_updated") taskUpdates.push(frame);
           } catch {
             // Ignore non-JSON frames.
           }
@@ -51,6 +112,9 @@ test(
     await expect(assistantText(page, "reply-five")).toBeVisible();
 
     await killSession(page, agentType);
+    const tid = currentTaskTid(page);
+    const path = agentType === "claude" ? historyPathForTask(tid) : undefined;
+    const beforeUndo = path && readFileSync(path);
 
     const confirmedUser = page.locator(".message.user-message:not(.pending)");
     const replyUser = confirmedUser.filter({
@@ -99,20 +163,60 @@ test(
     const input = page.locator(".input-textarea:visible").first();
     await expect(input).toBeVisible();
     await expect(input).toHaveValue(
-      'Please reply with "reply-three"\n\nPlease reply with "reply-four"\n\nPlease reply with "reply-five"',
+      'Please reply with "reply-three"\n\nPlease reply with "reply-four"\n\nPlease reply with "reply-five"'
     );
+
+    if (path && beforeUndo) {
+      const findView = () =>
+        taskUpdates.find(
+          ({ task }) =>
+            task.parent_tid === tid &&
+            task.relation_type === "undo-backup" &&
+            task.resource_kind === "claude_pre_undo"
+        )?.task;
+      await expect.poll(() => findView()?.tid).toBeDefined();
+      const view = findView()!;
+      expect(appendedRewindMarker(path, beforeUndo)).toMatchObject({
+        cutUuid: view.resource_id,
+        leafUuid: expect.any(String),
+      });
+
+      const prompt = 'Please reply with "reply-after-undo"';
+      await sendMessage(page, prompt);
+      await expect(assistantText(page, "reply-after-undo")).toBeVisible();
+      const messages = capturedConversation(prompt);
+      for (const turn of ["reply-one", "reply-two"]) {
+        expect(messages).toContainEqual({
+          role: "user",
+          text: expect.stringContaining(`Please reply with "${turn}"`),
+        });
+        expect(messages).toContainEqual({ role: "assistant", text: turn });
+      }
+      for (const turn of ["reply-three", "reply-four", "reply-five"]) {
+        expect(messages).not.toContainEqual({
+          role: "user",
+          text: expect.stringContaining(`Please reply with "${turn}"`),
+        });
+        expect(messages).not.toContainEqual({ role: "assistant", text: turn });
+      }
+      const viewItem = page.locator(`.sidebar-item[data-tid="${view.tid}"]`);
+      await expect(viewItem).toBeVisible();
+      await viewItem.click();
+      await expect(assistantText(page, "reply-five")).toBeVisible();
+      await expect(assistantText(page, "reply-after-undo")).not.toBeVisible();
+    }
 
     if (agentType === "codex") {
       await expect(async () => {
         expect(
           taskCreatedEvents.find(
-            (event) => event.relation_type === "undo-backup",
-          ),
+            (event) => event.relation_type === "undo-backup"
+          )
         ).toBeTruthy();
       }).toPass();
 
       const backupTid = taskCreatedEvents.find(
-        (event) => event.relation_type === "undo-backup",
+        (event) => event.relation_type === "undo-backup"
       )!.tid;
       await page.reload();
       const backup = page.locator(`.sidebar-item[data-tid="${backupTid}"]`);
@@ -120,41 +224,52 @@ test(
       await backup.click();
       await expect(assistantText(page, "reply-five")).toBeVisible();
     }
-  },
+  }
 );
 
-// Claude only: checks the Claude first-message restriction after stopping
+// Claude only: checks the Claude first-message undo after stopping
 // (334c2686).
 test(
-  "a stopped Claude session offers no undo for its first message",
+  "a stopped Claude session can undo its first message and continue",
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
-    // Rewriting the session file back to before its first message would leave
-    // Claude no conversation to resume.
     await enterSession(page);
 
-    await sendMessage(page, 'Please reply with "first-undo-kept"');
-    await expect(assistantText(page, "first-undo-kept")).toBeVisible();
-    await sendMessage(page, 'Please reply with "second-undo-offered"');
-    await expect(assistantText(page, "second-undo-offered")).toBeVisible();
+    await sendMessage(page, 'Please reply with "first-undo-removed"');
+    await expect(assistantText(page, "first-undo-removed")).toBeVisible();
+    await sendMessage(page, 'Please reply with "second-undo-removed"');
+    await expect(assistantText(page, "second-undo-removed")).toBeVisible();
 
     await killSession(page, agentType);
+    const path = historyPathForTask(currentTaskTid(page));
+    const beforeUndo = readFileSync(path);
 
-    const userMessage = (text: string) =>
-      page
-        .locator(".message-wrapper", {
-          has: page.locator(".user-message", { hasText: text }),
-        })
-        .last();
-    const second = userMessage("second-undo-offered");
-    await second.hover();
-    await expect(second.locator(".undo-btn")).toBeVisible();
+    const first = page
+      .locator(".message-wrapper", {
+        has: page.locator(".user-message", { hasText: "first-undo-removed" }),
+      })
+      .last();
+    await openUndoMenu(first);
+    await chooseUndo(page, "Undo conversation");
+    await expect(assistantText(page, "first-undo-removed")).not.toBeVisible();
+    await expect(assistantText(page, "second-undo-removed")).not.toBeVisible();
+    expect(appendedRewindMarker(path, beforeUndo)).toMatchObject({
+      explicit: true,
+      leafUuid: null,
+    });
 
-    const first = userMessage("first-undo-kept");
-    await first.hover();
-    await expect(first.locator(".fork-btn")).toBeVisible();
-    await expect(first.locator(".undo-btn")).toHaveCount(0);
-  },
+    const prompt = 'Please reply with "after-first-undo"';
+    await sendMessage(page, prompt);
+    await expect(assistantText(page, "after-first-undo")).toBeVisible();
+    const messages = capturedConversation(prompt);
+    for (const turn of ["first-undo-removed", "second-undo-removed"]) {
+      expect(messages).not.toContainEqual({
+        role: "user",
+        text: expect.stringContaining(`Please reply with "${turn}"`),
+      });
+      expect(messages).not.toContainEqual({ role: "assistant", text: turn });
+    }
+  }
 );
 
 // Codex excluded: checks the non-Codex JSONL undo path rather than Codex
@@ -183,7 +298,7 @@ test(
     // Assistant boundaries never carry a file checkpoint, even during live
     // JSONL reconciliation.
     await expect(
-      liveMenu.getByRole("menuitem", { name: "Undo files only", exact: true }),
+      liveMenu.getByRole("menuitem", { name: "Undo files only", exact: true })
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
 
@@ -197,10 +312,10 @@ test(
       .last();
     const endedMenu = await openUndoMenu(assistant);
     await expect(
-      endedMenu.getByRole("menuitem", { name: "Undo files only", exact: true }),
+      endedMenu.getByRole("menuitem", { name: "Undo files only", exact: true })
     ).toHaveCount(0);
     await expect(endedMenu).toContainText(
-      "Remove this response and later history?",
+      "Remove this response and later history?"
     );
     await expect(endedMenu).toContainText("The preceding prompt will remain.");
     await chooseUndo(page, "Undo conversation");
@@ -208,7 +323,7 @@ test(
     await expect(assistantText(page, selected)).toHaveCount(0);
     await expect(assistantText(page, later)).toHaveCount(0);
     await expect(
-      page.locator(".message.user-message:not(.pending)", { hasText: prompt }),
+      page.locator(".message.user-message:not(.pending)", { hasText: prompt })
     ).toBeVisible();
-  },
+  }
 );

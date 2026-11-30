@@ -1366,6 +1366,7 @@ class HistoryEventPipeline
 
 		HistorySnapshot result;
 		result.content = completeJsonlPrefix(bytes);
+		result.hasPartialTail = result.content.length != bytes.length;
 		auto scratch = TaskData(tid, source.workspace, source.projectPath);
 		scratch.agentSessionId = access.sessionId;
 		scratch.agentName = source.agentName;
@@ -2510,7 +2511,7 @@ unittest
 	assert(snapshot.find("first", entry));
 	assert(entry.opensConversation);
 	assert(operationMechanism(entry.boundary, entry.opensConversation, operations, HistoryOperation.undo)
-		== HistoryOperationMechanism.none);
+		== HistoryOperationMechanism.jsonl);
 	assert(operationMechanism(entry.boundary, entry.opensConversation, operations, HistoryOperation.fork)
 		== HistoryOperationMechanism.jsonl);
 	assert(snapshot.find("later", entry));

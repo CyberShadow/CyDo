@@ -81,12 +81,8 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 			// prompt stays on the JSONL mechanism.
 			if (session == NativeSessionState.liveReady)
 				result.undo.user = HistoryOperationMechanism.claude_native;
-			// Rewriting the session file back to before its first message
-			// leaves Claude no conversation to resume ("No conversation
-			// found"), and every later message fails the same way.
-			result.undo.first_user = session == NativeSessionState.liveReady
-				? HistoryOperationMechanism.claude_native
-				: HistoryOperationMechanism.none;
+			result.undo.first_user = session == NativeSessionState.liveBusy
+				? HistoryOperationMechanism.none : result.undo.user;
 		}
 		else
 			result.undo.first_user = result.undo.user;
@@ -196,7 +192,7 @@ unittest
 	enum codexFork = Kinds(codex, none, none, codex);
 	enum codexUndo = Kinds(codex, codex, none, none);
 	enum claudeInactive = Ops(jsonlFork, Kinds(jsonl, none, jsonl, jsonl));
-	enum claudeExpected = [claudeInactive,
+	enum claudeExpected = [Ops(jsonlFork, Kinds(jsonl, jsonl, jsonl, jsonl)),
 		Ops(jsonlFork, Kinds(claude, claude, jsonl, jsonl)), claudeInactive];
 	enum copilotExpected = Ops(jsonlFork, jsonlFork);
 	enum codexIndexedExpected = [Ops(codexFork, codexUndo),
@@ -269,12 +265,11 @@ unittest
 	assert(claudeReady.undo.agent_turn == HistoryOperationMechanism.jsonl);
 	assert(claudeReady.undo.provisional_user == HistoryOperationMechanism.jsonl);
 	assert(claudeReady.undo.first_user == HistoryOperationMechanism.claude_native);
-	assert(claude.undo.first_user == HistoryOperationMechanism.none,
-		"a stopped Claude session must keep its first message");
+	assert(claude.undo.first_user == HistoryOperationMechanism.jsonl);
 	assert(claudeBusy.undo.first_user == HistoryOperationMechanism.none);
 	assert(claude.fork.first_user == HistoryOperationMechanism.jsonl);
 	auto opening = HistoryBoundary("first", HistoryBoundaryKind.user, "");
-	assert(!allowsOperation(opening, true, claude, HistoryOperation.undo));
+	assert(allowsOperation(opening, true, claude, HistoryOperation.undo));
 	assert(allowsOperation(opening, false, claude, HistoryOperation.undo));
 	assert(allowsOperation(opening, true, claudeReady, HistoryOperation.undo));
 	auto provisional = HistoryBoundary("enqueue-4",

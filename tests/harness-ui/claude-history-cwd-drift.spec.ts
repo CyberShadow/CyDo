@@ -143,8 +143,8 @@ test(
 
 /**
  * The turn landed in the transcript Claude already had, and CyDo is still
- * bound to that file: undo reads and rewrites the file it believes the
- * session owns, so it only works end to end while the binding is right.
+ * bound to that file. Undo reads the history and appends its rewind marker
+ * to the same transcript.
  */
 async function expectHistoryStillBound(
   page: Parameters<typeof enterSession>[0],
@@ -165,12 +165,25 @@ async function expectHistoryStillBound(
     })
     .last();
   await openUndoMenu(userMsg);
+  const beforeUndo = readHistoryFile(historyPath);
   await chooseUndo(page, "Undo conversation");
 
   await expect(assistantText(page, marker)).toHaveCount(0);
   await expect
-    .poll(() => readHistoryFile(historyPath).includes(marker), {
-      timeout: responseTimeout(agentType),
-    })
-    .toBe(false);
+    .poll(
+      () => {
+        const afterUndo = readHistoryFile(historyPath);
+        if (!afterUndo.startsWith(beforeUndo)) return false;
+        return afterUndo
+          .slice(beforeUndo.length)
+          .split("\n")
+          .some(
+            (line) =>
+              line.includes('"type":"last-prompt"') &&
+              line.includes('"rewound":true'),
+          );
+      },
+      { timeout: responseTimeout(agentType) },
+    )
+    .toBe(true);
 }

@@ -22523,7 +22523,7 @@ unittest
 			else
 			{
 				auto fields = parseJSON(socket.sent[$ - 1]).object;
-				assert("operation" !in fields && "correlation_id" !in fields, command);
+				assert("operation" !in fields && error.correlation_id == message.correlation_id, command);
 			}
 		}
 	}
@@ -26908,6 +26908,63 @@ unittest
 	assert(reloads[owner].reason == TaskReloadReason.undo && reloads[owner].undo_anchor == "u2");
 	assert(reloads[view].reason == TaskReloadReason.history_lineage && reloads[view].undo_anchor is null);
 }
+
+@("Claude truncating undo tombstones the owner view and rediscovers it in the EOF backup")
+unittest
+{
+	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
+	import cydo.workflow.history.jsonl_store : HistorySnapshotBoundary, forkTask, truncateJsonl;
+	import std.uuid : randomUUID;
+
+	enum capture = import("claude-virtual/rewind-repeat.jsonl");
+	enum backupSession = "10000000-0000-4000-8000-000000000001";
+	auto scratch = TestDir("a");
+	auto root = scratch.path;
+	auto fixture = rewindCaptureFixture(root);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto access = app.resolveTaskHistory(owner).requireAccess();
+	auto marker = claudeRewindMarkers(capture)[0];
+	auto resource = TaskResource(TaskResourceKind.claude_pre_undo, marker.cutUuid);
+
+	// End the file at the marker itself, with no later boundary to include it in a backup.
+	write(access.path, capture[0 .. marker.offset + marker.source.length] ~ "\n");
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	app.historyPipeline.ensureHistoryLoaded(owner);
+	auto ownerView = app.resourceTasks[owner][resource];
+	app.historyPipeline.ensureHistoryLoaded(ownerView);
+	assert(!app.tasks[ownerView].resourceMissing);
+
+	auto agent = access.agent;
+	auto backupPath = buildPath(root, "projects", backupSession ~ ".jsonl");
+	auto destination = HistoryForkDestination(backupSession, backupPath);
+	auto snapshot = app.historyPipeline.readHistorySnapshot(owner, access);
+	auto backup = forkTask(app.persistence, owner, access, snapshot.content, int.max, root, "local",
+		"Undo backup", destination, &agent.rewriteSessionId, &agent.historyLinesDependentOn);
+	assert(backup.tid > 0);
+	HistorySnapshotBoundary entry;
+	assert(snapshot.find("msg_mock_00007", entry));
+	assert(truncateJsonl(access.path, snapshot.content, entry.firstLine,
+		&agent.historyLinesDependentOn) > 0);
+	app.tasks[owner].history.reset(watermarkFromPath(access.path));
+	app.historyPipeline.ensureHistoryLoaded(ownerView);
+	assert(app.tasks[owner].history.isLoaded && app.tasks[ownerView].resourceMissing);
+	assert(app.resolveTaskHistory(ownerView).kind == TaskHistoryResolutionKind.missingResource);
+
+	app.tasks[backup.tid] = TaskData(backup.tid, "local", root);
+	app.tasks[backup.tid].agentName = "claude";
+	app.tasks[backup.tid].agentSessionId = backupSession;
+	app.tasks[backup.tid].history.reset(watermarkFromPath(backupPath));
+	(cast(ClaudeCodeAgent) agent).registerHistoryPath(backupSession, backupPath, access.profile);
+	app.taskSessionRunner.bindResourceTestOwner(backup.tid, new GatedSubmissionSession, agent, access.profile);
+	app.historyPipeline.ensureHistoryLoaded(backup.tid);
+	auto backupView = app.resourceTasks[backup.tid][resource];
+	assert(backupView != ownerView && app.tasks[backupView].parentTid == backup.tid);
+	auto backupViewAccess = app.resolveTaskHistory(backupView).requireAccess();
+	assert(backupViewAccess.path == backupPath && backupViewAccess.byteLimit.get == marker.offset);
+}
+
 
 
 @("Stopped task type writes preserve the entry point and carry compatible overrides")

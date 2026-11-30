@@ -38,6 +38,7 @@ struct HistorySnapshot
 	bool[int] ineligible;
 	HistorySnapshotBoundary[] boundaries;
 	bool lastUserAnchorAmbiguous;
+	bool hasPartialTail;
 
 	bool find(string anchor, out HistorySnapshotBoundary result) const
 	{

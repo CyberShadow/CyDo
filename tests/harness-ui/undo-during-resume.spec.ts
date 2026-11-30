@@ -20,11 +20,18 @@ function observeUndo(page: Page) {
     socket.on("framereceived", ({ payload }) => {
       const frame = JSON.parse(payload.toString());
       if (frame.type === "undo_result") events.undoResults++;
+      const backup =
+        frame.type === "task_created"
+          ? frame
+          : frame.type === "task_updated" &&
+              frame.task.resource_kind === "claude_pre_undo"
+            ? frame.task
+            : undefined;
       if (
-        frame.type === "task_created" &&
-        frame.relation_type === "undo-backup"
+        backup?.relation_type === "undo-backup" &&
+        !events.backups.includes(backup.tid)
       )
-        events.backups.push(frame.tid);
+        events.backups.push(backup.tid);
     });
   });
   return events;
@@ -78,7 +85,7 @@ test(
     await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
     // The second backup must reflect the transcript after the first cut.
-    expect(events.backups).toHaveLength(2);
+    await expect.poll(() => events.backups.length).toBe(2);
     await page.locator(`.sidebar-item[data-tid="${events.backups[1]}"]`).click();
     await expect(retainedReply).toBeVisible();
     await expect(laterReply).toHaveCount(0);
@@ -122,7 +129,7 @@ test(
     await expect.poll(() => events.undoResults).toBe(1);
     await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
-    expect(events.backups).toHaveLength(1);
+    await expect.poll(() => events.backups.length).toBe(1);
     await page.locator(`.sidebar-item[data-tid="${events.backups[0]}"]`).click();
     await expect(retainedReply).toBeVisible();
     await expect(laterReply).toBeVisible();

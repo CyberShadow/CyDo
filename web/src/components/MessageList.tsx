@@ -1234,7 +1234,12 @@ export function MessageList({
         msg,
         boundary,
         isForkable: !!operationKind && !!historyOperations?.fork[operationKind],
-        isUndoable: !!operationKind && !!historyOperations?.undo[operationKind],
+        isUndoable:
+          !!operationKind &&
+          !!historyOperations?.undo[operationKind] &&
+          !(operationKind === "first_user" &&
+            historyOperations.undo.first_user === "jsonl" &&
+            boundary?.anchor.startsWith("line:")),
         isUnsendable: isUnsendable(msg),
       };
     });
