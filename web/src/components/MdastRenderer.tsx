@@ -122,7 +122,6 @@ function decodeCharacterReferences(value: string): string {
 // A6: Unresolved image alt and reference labels are plain strings with literal markup.
 // A7: Prefer the outer link for nested anchors; some inner references arrive flattened as text.
 // A8: htmldiff can merge block-type replacements and omit attribute-only changes.
-// A9: Raw inline tags that Incremark emits as text show decoded character references.
 // A10: Inline Markdown in image alt remains literal without re-parsing.
 // A11: Web URLs use browser serialization, which can differ from marked's encodeURI.
 // A12: Escaped entities in definitions and image alt remain literal where marked decodes them.

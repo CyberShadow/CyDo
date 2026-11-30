@@ -58,9 +58,9 @@ it("preserves entities in code spans, code blocks and block HTML", async () => {
   );
 });
 
-it("decodes entities in inline tags that Incremark emits as text (A9)", async () => {
+it("preserves entity spelling in literal inline HTML", async () => {
   const markdown = await show('before <u title="x &amp;">after</u>');
-  expect(markdown.textContent).toBe('before <u title="x &">after</u>');
+  expect(markdown.textContent).toBe('before <u title="x &amp;">after</u>');
   expect(markdown.querySelector("u")).toBeNull();
 });
 

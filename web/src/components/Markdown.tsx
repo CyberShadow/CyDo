@@ -3,6 +3,7 @@ import type { FunctionComponent } from "preact";
 import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { createIncremarkParser } from "@incremark/core";
+import { CydoMarkedAstBuilder } from "../lib/markdownParser";
 import { useHighlight, renderHighlightedSource } from "../highlight";
 import { MdastRenderer, StaticMarkdownContext } from "./MdastRenderer";
 import { CodePre } from "./CopyButton";
@@ -43,6 +44,7 @@ export const Markdown: FunctionComponent<Props> = memo(
       revision.current++;
       return createIncremarkParser({
         gfm: true,
+        astBuilder: CydoMarkedAstBuilder,
         breaks: !documentMode,
       } as Parameters<typeof createIncremarkParser>[0]);
     }, [documentMode]);
