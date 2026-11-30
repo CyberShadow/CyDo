@@ -1577,11 +1577,9 @@ public:
 			current.recentNonces = null;
 			current.clearSubmissionCorrelationState();
 
-			auto ta = host_.tryAgentForTask(tid);
 			bool intentionalExit = !failedStartup
 				&& (current.killPromise !is null
-					|| current.processQueue.goalState != ProcessState.Alive
-					|| (ta !is null && ta.driver == AgentDriver.codex && exitCode == 143));
+					|| current.processQueue.goalState != ProcessState.Alive);
 
 			if (current.killPromise !is null)
 			{
@@ -1591,8 +1589,7 @@ public:
 			}
 			else
 			{
-				if (!intentionalExit)
-					current.processQueue.setGoal(ProcessState.Dead).ignoreResult();
+				current.processQueue.setGoal(ProcessState.Dead).ignoreResult();
 				current.processQueue.setCurrentState(ProcessState.Dead);
 			}
 
@@ -2564,6 +2561,41 @@ unittest
 				launchSandbox.cleanup(second.processLaunch.sandbox);
 				launchSandbox.cleanup(resumed.processLaunch.sandbox);
 			}
+		});
+}
+
+@("Codex task launches in the same workspace have distinct server pool keys")
+unittest
+{
+	withGitMetadataLaunchFixture("cydo-task-runner-codex-pool-key",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture,
+				"task_types:\n  runner:\n    model_class: large\n");
+			TaskData[int] tasks;
+			foreach (tid; [1, 2])
+			{
+				tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
+				tasks[tid].taskType = "runner";
+				tasks[tid].agentName = "codex";
+			}
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
+				driver: AgentDriver.codex);
+			auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout)
+				.byName("runner");
+			auto agent = new UnattachedExitTestCodexAgent;
+			auto first = runner.prepareTaskSessionLaunch(1, agent, typeDef);
+			scope (exit) runner.cleanupTaskLaunch(&tasks[1]);
+			auto second = runner.prepareTaskSessionLaunch(2, agent, typeDef);
+			scope (exit) runner.cleanupTaskLaunch(&tasks[2]);
+
+			assert(first.sessionConfig.workspace == second.sessionConfig.workspace);
+			assert(first.processLaunch.sandbox.sharedTmpPath
+				== second.processLaunch.sandbox.sharedTmpPath);
+			assert(first.processLaunch.sandbox.env["TMPDIR"]
+				!= second.processLaunch.sandbox.env["TMPDIR"]);
+			assert(agent.serverPoolKeyForTest(first.sessionConfig.workspace, first.processLaunch)
+				!= agent.serverPoolKeyForTest(second.sessionConfig.workspace, second.processLaunch));
 		});
 }
 
@@ -4067,9 +4099,6 @@ version (unittest) private final class SynchronousCloseTestAgent : ClaudeCodeAge
 version (unittest) final class YieldGateTestAgent : ClaudeCodeAgent
 {
 	YieldGateTestSession session;
-	AgentDriver testDriver = AgentDriver.claude;
-
-	override @property AgentDriver driver() { return testDriver; }
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
@@ -4924,7 +4953,7 @@ version (unittest) void configureControllableSessionHost(
 
 version (unittest) private enum RecordedYieldEnd
 {
-	success, failedTurn, crash, diskError, crashAfterResult, codexExit143, userStop,
+	success, failedTurn, crash, diskError, crashAfterResult, userStop,
 }
 
 version (unittest) private enum RecordedSwitch
@@ -5116,8 +5145,6 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		}
 
 		auto agent = new YieldGateTestAgent;
-		if (ending == RecordedYieldEnd.codexExit143)
-			agent.testDriver = AgentDriver.codex;
 		auto scan = new Promise!DiskEvaluation;
 		bool highDisk = gates.canFind(YieldGate.diskCleanup);
 		bool deferScan = probe.observeFirstDiskYield || probe.restartDuringDiskScan;
@@ -5378,7 +5405,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			}
 			if (probe.nestedBatch)
 				queueNestedResult();
-			if (ending != RecordedYieldEnd.crash && ending != RecordedYieldEnd.codexExit143)
+			if (ending != RecordedYieldEnd.crash)
 			{
 				bool failedTurn = (ending == RecordedYieldEnd.failedTurn && !switchFails) || switching;
 				if (probe.presentedAsk)
@@ -5437,10 +5464,6 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				case RecordedYieldEnd.crash:
 					exitCode = 1;
-					break;
-				case RecordedYieldEnd.codexExit143:
-					assert(child.processQueue.goalState == ProcessState.Alive);
-					exitCode = 143;
 					break;
 				case RecordedYieldEnd.userStop:
 					child.wasKilledByUser = true;
@@ -5652,14 +5675,6 @@ unittest
 	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
 		"main report" ~ recordedYieldNote ~ "wrote output.md"
 		~ recordedYieldNote ~ "Process exited unexpectedly", false, RecordedYieldEnd.crashAfterResult);
-}
-
-@("Codex exit 143 with an Alive goal appends a process failure note")
-unittest
-{
-	assertRecordedYield([YieldGate.outputs], [],
-		"main report" ~ recordedYieldNote ~ "Process exited unexpectedly",
-		false, RecordedYieldEnd.codexExit143);
 }
 
 @("explicit user stop keeps the saved gate outcome")
@@ -6419,9 +6434,10 @@ unittest
 		});
 }
 
-version (unittest) private final class BusyUndoTestCodexAgent : CodexAgent
+version (unittest) private final class UnattachedExitTestCodexAgent : CodexAgent
 {
 	void delegate(int) confirmedExit;
+	int launchCount;
 
 	override string executableName(string[string] env) { return "/bin/true"; }
 
@@ -6430,9 +6446,164 @@ version (unittest) private final class BusyUndoTestCodexAgent : CodexAgent
 	{
 		import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
 
+		++launchCount;
 		return makeUnattachedCodexSessionForTest(tid, config, confirmedExit);
 	}
 }
+
+version (unittest) private enum CodexExitScenario { startup, ready, kill }
+
+version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
+{
+	import std.algorithm : canFind;
+
+	import ae.utils.statequeue : StateQueue;
+	import cydo.agent.drivers.codex : readyCodexSessionForTest;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	withGitMetadataLaunchFixture("cydo-codex-exit", (GitMetadataLaunchFixture fixture) {
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n  runner:\n    model_class: large\n");
+		auto agent = new UnattachedExitTestCodexAgent;
+		TaskData[int] tasks;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot, driver: AgentDriver.codex);
+		int failedStatusWrites;
+		auto lifecycle = TaskLifecycle(
+			getTask: runner.host_.getTask,
+			persistStatus: (int tid, string status, string result) {
+				if (status == cast(string) TaskStatus.failed)
+					++failedStatusWrites;
+			},
+			publishSnapshot: (int tid) {},
+		);
+		int startupResets;
+		int exitResets;
+		int terminalCalls;
+		string[] diagnosticSubjects;
+		string[] diagnosticBodies;
+		int[] exitCodes;
+		with (runner.host_)
+		{
+			agentForTask = (int tid) => agent;
+			applyTaskTransition = &lifecycle.applyTransition;
+			persistResultText = (int tid, string result) {};
+			tryAgentForTask = agentForTask;
+			shuttingDown = () => false;
+			publishTaskSnapshot = (int tid) {};
+			broadcastTask = (int tid, TranslatedEvent event) {
+				import std.json : parseJSON;
+				auto fields = parseJSON(event.translated);
+				if (fields["type"].str == ProcessExitEvent.init.type)
+					exitCodes ~= cast(int) fields["code"].integer;
+			};
+			setAgentSessionId = (int tid, string id) {};
+			startJsonlWatch = (int tid) {};
+			hasLiveBatchOwner = (int tid) => false;
+			hasPendingChildQuestion = (int tid) => false;
+			sendPendingChildAnswerReminder = (int tid) => false;
+			pump = (int tid) => false;
+			touchAndPersistLastActive = (int tid) {};
+			ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
+			finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
+			broadcastHistoryOperations = (int tid) {};
+			ingestTranscriptRows = (int tid, const(string)[] rows) {};
+			stopJsonlWatch = (int tid) {};
+			failPendingAskUserQuestionOnExit = (int tid) {};
+			failPendingPermissionPromptOnExit = (int tid) {};
+			cancelExitBackgroundWork = (int tid) {};
+			resetHistoryWatermarkOnly = (int tid) {
+				++startupResets;
+				tasks[tid].history.reset(Watermark.init);
+				return false;
+			};
+			resetHistoryWatermarkAfterExit = (int tid) {
+				++exitResets;
+				tasks[tid].history.reset(Watermark.init);
+				return false;
+			};
+			emitTaskReload = (int tid) {};
+			transitionTaskFrom = &lifecycle.transitionTask;
+			recordChildTerminal = (int tid) { ++terminalCalls; return true; };
+			appendTaskDiagnostic = (int tid, string subject, string body) {
+				diagnosticSubjects ~= subject;
+				diagnosticBodies ~= body;
+				return body;
+			};
+			broadcastAppendedTaskEvent = (int tid, string event) {};
+			unsubscribeTaskHistorySubscribers = (int tid) {};
+		}
+
+		enum tid = 1;
+		tasks[tid] = TaskData(tid, "local", "");
+		auto task = &tasks[tid];
+		task.history.reset(Watermark.none());
+		task.taskType = "runner";
+		task.agentName = "codex";
+		task.status = TaskStatus.alive;
+		task.processQueue = new StateQueue!ProcessState(runner.makeProcessQueueSF(tid),
+			ProcessState.Dead);
+		task.processQueue.setGoal(ProcessState.Alive).ignoreResult();
+		scope (exit) runner.cleanupTaskLaunch(task);
+		drainNextTicks();
+
+		auto session = cast(CodexSession) runner.sessionForTask(tid);
+		assert(agent.launchCount == 1 && session !is null);
+		if (scenario != CodexExitScenario.startup)
+			readyCodexSessionForTest(session);
+		drainNextTicks();
+
+		bool killing = scenario == CodexExitScenario.kill;
+		bool stopped;
+		if (killing)
+		{
+			task.wasKilledByUser = true;
+			task.processQueue.setGoal(ProcessState.Dead)
+				.then(() { stopped = true; }, (Exception e) { assert(false, e.msg); })
+				.ignoreResult();
+			runner.stopTask(tid);
+			drainNextTicks();
+			assert(task.killPromise !is null && !stopped);
+		}
+		agent.confirmedExit(killing ? 0 : 143);
+		drainNextTicksAndDueTimers();
+		assert(stopped == killing);
+		assert(agent.launchCount == 1 && runner.sessionForTask(tid) is null);
+		assert(task.processQueue.goalState == ProcessState.Dead);
+		assert(task.processQueue.oldState == ProcessState.Dead);
+		assert(task.processQueue.newState == ProcessState.Dead);
+		assert(task.killPromise is null);
+		assert(task.status == TaskStatus.failed);
+		assert(terminalCalls == 1);
+		assert(exitCodes == [143]);
+
+		if (scenario == CodexExitScenario.startup)
+		{
+			assert(failedStatusWrites == 1);
+			assert(diagnosticSubjects == ["Agent startup failed"]);
+			assert(diagnosticBodies.length == 1 && diagnosticBodies[0].canFind("143"));
+			assert(task.resultText == diagnosticBodies[0]);
+			assert(startupResets == 1 && exitResets == 0);
+		}
+		else
+		{
+			assert(diagnosticSubjects.length == 0);
+			assert(startupResets == 0);
+			assert(task.resultText == (killing ? "" : "Process exited unexpectedly"));
+		}
+	});
+}
+
+@("unowned Codex exit 143 before thread readiness records one startup failure")
+unittest { assertCodexTaskExit(CodexExitScenario.startup); }
+
+@("unowned Codex exit 143 after thread readiness fails without relaunching")
+unittest { assertCodexTaskExit(CodexExitScenario.ready); }
+
+@("killing a Codex task settles its stop without a failure note")
+unittest { assertCodexTaskExit(CodexExitScenario.kill); }
 
 @("busy undo exit preserves history and a rejected Codex revert preserves a settled failure")
 unittest
@@ -6554,7 +6725,7 @@ unittest
 				drainNextTicks();
 				assert(!stopped, "the stop must wait for confirmed exit");
 			}
-			(cast(BusyUndoTestCodexAgent) agent).confirmedExit(0);
+			(cast(UnattachedExitTestCodexAgent) agent).confirmedExit(0);
 		}
 		drainNextTicksAndDueTimers();
 
@@ -6583,8 +6754,8 @@ unittest
 	}
 
 	exercise(new DeferredExitTestAgent);
-	exercise(new BusyUndoTestCodexAgent);
-	exercise(new BusyUndoTestCodexAgent, true);
+	exercise(new UnattachedExitTestCodexAgent);
+	exercise(new UnattachedExitTestCodexAgent, true);
 }
 
 unittest

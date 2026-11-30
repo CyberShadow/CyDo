@@ -226,6 +226,11 @@ class CodexAgent : DriverServedHistoryAgent
 		return workspace ~ "\n" ~ launch.executablePath ~ "\n" ~ prefixSig;
 	}
 
+	version (unittest) package(cydo) string serverPoolKeyForTest(string workspace, ProcessLaunch launch)
+	{
+		return serverPoolKey(workspace, launch);
+	}
+
 	private static string buildDeveloperInstructions()
 	{
 		string devInstructions = "IMPORTANT: Do NOT use the following tools: "
@@ -1568,9 +1573,9 @@ unittest
 	childLaunch.workDir = "/test/child-workdir";
 	childLaunch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex,
 		"/test/child-profile");
-	auto fresh = agent.createSession(74, null, sourceLaunch, sourceConfig);
+	auto fresh = agent.createSession(71, null, sourceLaunch, sourceConfig);
 	auto freshRequest = connection.takeRequest("thread/start");
-	assert(comparableConfig(freshRequest, 74) == expectedConfig);
+	assert(comparableConfig(freshRequest, 71) == expectedConfig);
 	connection.respond(freshRequest, threadResponse("fresh-thread"));
 	drainNextTicks();
 	fresh.closeStdin();
@@ -2729,6 +2734,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (!alive_)
 			return;
 		execFailure_ = server.execFailure;
+		if (threadId.length == 0 && !closing_ && threadStartError_ is null)
+			threadStartError_ = new Exception("Codex app-server exited (status "
+				~ status.to!string ~ ") before the thread started");
 		auto wasAvailable = canRevertThread;
 		alive_ = false;
 		notifyRevertAvailability(wasAvailable);
@@ -3102,6 +3110,13 @@ version (unittest) package(cydo) Session makeUnattachedCodexSessionForTest(Sessi
 	server.registerSessionByTid(tid, route.asRouteTarget());
 	confirmedExit = &server.confirmedExit;
 	return session;
+}
+
+version (unittest) package(cydo) void readyCodexSessionForTest(CodexSession session)
+{
+	ThreadStartResult started;
+	started.thread.id = "test-thread";
+	session.onThreadStarted(started, null, "model", "/work", "");
 }
 
 version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
@@ -6258,7 +6273,7 @@ unittest
 		[ContentBlock("text", "queued during initialize")], "startup-queued"));
 	int[] exits;
 	session.onExit = (int status) { exits ~= status; };
-	auto operation = agent.openForkSourceOwner(2, "thread", launch, config);
+	auto operation = agent.openForkSourceOwner(1, "thread", launch, config);
 	string routeFailure;
 	operation.routeReady.then((CodexSession) { assert(false, "failed startup acquired a route"); },
 		(Exception e) { routeFailure = e.msg; }).ignoreResult();
@@ -6307,13 +6322,7 @@ unittest
 		SessionConfig config;
 		config.workspace = "close-startup";
 		agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
-		auto reasonToKeepServer = resumeId.length == 0
-			? server.reserveOperationRouteTid() : 0;
-		if (resumeId.length != 0)
-		{
-			agent.createSession(2, null, launch, config);
-			connection.takeRequest("thread/start");
-		}
+		auto reservation = server.reserveOperationRouteTid();
 
 		auto session = cast(CodexSession) agent.createSession(1, resumeId, launch, config);
 		auto method = resumeId.length == 0 ? "thread/start" : "thread/resume";
@@ -6366,10 +6375,10 @@ unittest
 			}
 		}
 		assert(connection.sentMessages.length == 0);
-		if (reasonToKeepServer != 0 && end != End.serverExit)
+		if (end != End.serverExit)
 		{
-			server.cancelOperationRouteReservation(reasonToKeepServer);
-			assert(server.dead);
+			server.cancelOperationRouteReservation(reservation);
+			assert(server.dead == (resumeId.length == 0));
 		}
 	}
 	exercise("thread-a", End.attachReply, "late resume success");
@@ -6741,10 +6750,12 @@ version (unittest) private void checkPooledCodexCloseOnHeldResult(string method,
 	auto test = new TestCodexEchoOrder(method);
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
-	auto sibling = agent.makeSession(test.server, 2, SessionConfig.init, RouteOwnerKind.task);
+	auto operationTid = test.server.reserveOperationRouteTid();
+	auto operation = agent.makeSession(test.server, operationTid, SessionConfig.init,
+		RouteOwnerKind.forkOperation);
 	ThreadStartResult started;
-	started.thread.id = "echo-order-sibling";
-	sibling.onThreadStarted(started, null, "model", "/work", "");
+	started.thread.id = "echo-order-operation";
+	operation.onThreadStarted(started, null, "model", "/work", "");
 	test.observeTurn(&test.session.closeStdin);
 	test.echo();
 	test.submit("B");
@@ -6849,13 +6860,43 @@ version (linux) unittest
 	assert(!failureAtExit.isNull && failureAtExit.get == ExecFailure(executable, ENOENT));
 }
 
+@("an unattached Codex route reports an exit as startup failure unless it is closing")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import std.algorithm : canFind;
+
+	foreach (closing; [false, true])
+	{
+		void delegate(int) confirmedExit;
+		auto session = makeUnattachedCodexSessionForTest(1, SessionConfig.init, confirmedExit);
+		string[] startupFailures;
+		session.onExit = (int status) { startupFailures ~= session.startupFailure; };
+		if (closing)
+		{
+			session.startThread("thread/start", "{}", null, "model", "/work");
+			session.closeStdin();
+			assert(startupFailures.length == 0, "Close must await the outstanding startup");
+		}
+
+		confirmedExit(143);
+		drainNextTicksAndDueTimers();
+		assert(startupFailures.length == 1);
+		if (closing)
+			assert(startupFailures[0].length == 0);
+		else
+			assert(startupFailures[0].canFind("143"));
+	}
+}
+
 version (linux) unittest
 {
 	auto server = new AppServerProcess(SandboxInitLaunch([], ["/bin/cat"]));
 	auto closing = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
-	auto remaining = makeCodexSessionForTest(server, 2, SessionConfig.init, "SYSTEM");
 	server.registerSessionByTid(1, closing.asRouteTarget());
-	server.registerSessionByTid(2, remaining.asRouteTarget());
+	auto operationTid = server.reserveOperationRouteTid();
+	auto remaining = makeCodexSessionForTest(server, operationTid, SessionConfig.init, "SYSTEM");
+	server.registerOperationSessionByTid(operationTid, remaining.asRouteTarget());
 	server.startProcess(null);
 
 	AgentSession session = closing;

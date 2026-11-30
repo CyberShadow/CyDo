@@ -190,11 +190,21 @@ class AppServerProcess
 		shutdownIfUnrouted();
 	}
 
+	private bool acceptsTaskTid(int tid)
+	{
+		foreach (registeredTid; sessionsByTid.byKey)
+			if (registeredTid >= firstNonOperationRouteTid && registeredTid != tid)
+				return false;
+		return true;
+	}
+
 	void registerSessionByTid(int tid, CodexSessionRouteTarget session)
 	{
 		enforce(state_ != State.dead, "Cannot register a route on an exited Codex app-server");
 		enforce(tid >= firstNonOperationRouteTid,
 			"Codex task route cannot use an operation route ID");
+		if (!acceptsTaskTid(tid))
+			assert(false, "A Codex app-server cannot hold task routes for different task IDs");
 		enforce(tid !in sessionsByTid,
 			"Codex task route is already registered");
 		sessionsByTid[tid] = session;
@@ -487,6 +497,21 @@ version (unittest) package AppServerProcess makeTestAppServerProcess(
 		server.readiness_.open();
 	}
 	return server;
+}
+
+@("one Codex app-server cannot register routes for two task tids")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto server = new AppServerProcess(SandboxInitLaunch.init);
+	CodexSessionRouteTarget first;
+	first.onServerExit = (int status) {};
+	CodexSessionRouteTarget second;
+	second.onServerExit = (int status) {};
+	server.registerSessionByTid(1, first);
+	assertThrown!AssertError(server.registerSessionByTid(2, second));
 }
 
 unittest
