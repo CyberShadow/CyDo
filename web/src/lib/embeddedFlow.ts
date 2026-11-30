@@ -43,8 +43,10 @@ export function* pendingProgramSources(
     if (source.child !== null) {
       yield* pendingProgramSources(source.child);
     } else if (
-      source.sinks.length > 0 &&
-      source.sinks.every((sink) => sink.kind === "program")
+      source.sinks.some((sink) => sink.kind === "program") &&
+      source.sinks.every(
+        (sink) => sink.kind === "program" || sink.kind === "discard",
+      )
     ) {
       const { language } = resolveFlowLanguage(source.sinks);
       if (language !== "text") yield { source, language };

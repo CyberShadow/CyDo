@@ -1,5 +1,8 @@
-import { toolOutput } from "./contentFlow";
-import { buildFlowSourceTree } from "./contentFlow";
+import {
+  buildFlowSourceTree,
+  resolveFlowLanguage,
+  toolOutput,
+} from "./contentFlow";
 import { toolProgram, analyzeEmbedded } from "./embeddedFlow";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
 import { assert, beforeAll, describe, expect, it, vi } from "vitest";
@@ -16,6 +19,7 @@ import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import * as shellParser from "./shellParser";
 import { shellInvocations } from "./shellCommandModel";
+import { parseShellSemantic } from "./shellSemantic";
 import {
   analyzeShellDocument,
   shellFlowDocument,
@@ -1817,8 +1821,13 @@ describe("sourceTree projection parser", () => {
   it("keeps sibling redirects out of a heredoc owner's language policy", async () => {
     const command = "echo before >/tmp/other.py; cat <<EOF\nprint(1)\nEOF";
     const tree = await buildLoadedShellSourceTree(command);
-    const embed = findFirstEmbed(tree.segments);
-    expect(embed?.content.language).toBe("text");
+    const embed = tree.segments.find(
+      (segment) =>
+        segment.kind === "embed" &&
+        segment.origin?.construct === "heredoc-body",
+    );
+    assert(embed?.kind === "embed");
+    expect(embed.content.language).toBe("text");
     expect(tree.text).toBe(command);
   });
 
@@ -2103,6 +2112,212 @@ it("keeps a normalized header pipeline local to its wrapper payload", async () =
   });
   expect(body?.value.text).toBe("print(1)");
 });
+
+describe("literal output routing", () => {
+  const file = (path: string) => ({ kind: "file", path });
+  const echo = "echo-arguments";
+
+  it.each([
+    {
+      command: "echo '# T' > a.md",
+      language: "markdown",
+      construct: echo,
+      values: [["# T", "# T"]],
+      sinks: [file("a.md")],
+    },
+    {
+      command: "echo a b > a.md",
+      language: "markdown",
+      construct: echo,
+      values: [["a b", "a b"]],
+      sinks: [file("a.md")],
+    },
+    {
+      command: "echo a  b > a.md",
+      language: "markdown",
+      construct: echo,
+      values: [["a b", "a  b"]],
+      sinks: [file("a.md")],
+    },
+    {
+      command: String.raw`printf '[s]\nk=v\n' > x.ini`,
+      language: "ini",
+      construct: "printf-format",
+      values: [["[s]\nk=v\n", String.raw`[s]\nk=v\n`]],
+      sinks: [file("x.ini")],
+    },
+    {
+      command: String.raw`printf '%s\n' '# a' > a.md`,
+      language: "markdown",
+      construct: "printf-argument",
+      values: [["# a", "# a"]],
+      sinks: [file("a.md")],
+    },
+    {
+      command: String.raw`printf '%s\n' '# a' '# b' > a.md`,
+      language: "markdown",
+      construct: "printf-argument",
+      values: [
+        ["# a", "# a"],
+        ["# b", "# b"],
+      ],
+      sinks: [file("a.md")],
+    },
+    {
+      command: "echo x | tee a.md b.md >/dev/null",
+      language: "markdown",
+      construct: echo,
+      values: [["x", "x"]],
+      sinks: [file("a.md"), file("b.md"), { kind: "discard" }],
+    },
+    {
+      command: "echo x | tee a.md b.py",
+      language: "text",
+      construct: echo,
+      values: [["x", "x"]],
+      sinks: [file("a.md"), file("b.py"), { kind: "tool-output" }],
+    },
+    {
+      command: "echo x",
+      language: "text",
+      construct: echo,
+      values: [["x", "x"]],
+      sinks: [{ kind: "tool-output" }],
+    },
+    {
+      command: "echo x >/dev/null",
+      language: "text",
+      construct: echo,
+      values: [["x", "x"]],
+      sinks: [{ kind: "discard" }],
+    },
+    {
+      command: "echo '# T' > a.md >/dev/null",
+      language: "text",
+      construct: echo,
+      values: [["# T", "# T"]],
+      sinks: [{ kind: "unknown" }],
+    },
+    {
+      command: "echo x | grep x",
+      language: "text",
+      construct: echo,
+      values: [["x", "x"]],
+      sinks: [{ kind: "unknown" }],
+    },
+  ] as const)(
+    "projects $command as $language",
+    async ({ command, language, construct, values, sinks }) => {
+      const parsed = await loadParsedShellDocument(command);
+      assert(parsed.ok);
+      const flow = shellFlowDocument(parsed.document, toolOutput);
+      expect(flow.sources.map(({ value }) => value.text)).toEqual(
+        values.map(([decoded]) => decoded),
+      );
+      for (const [index, source] of flow.sources.entries()) {
+        const [decoded, raw] = values[index]!;
+        const start = command.indexOf(raw);
+        const span = { start, end: start + raw.length };
+        expect(source).toMatchObject({
+          span,
+          layout: "inline",
+          origin: { language: "bash", construct },
+          child: null,
+        });
+        expect(source.sinks).toHaveLength(sinks.length);
+        const destinations = source.sinks.map((sink) =>
+          sink.kind === "file" ? file(sink.path) : { kind: sink.kind },
+        );
+        for (const sink of sinks) expect(destinations).toContainEqual(sink);
+        expect(resolveFlowLanguage(source.sinks).language).toBe(language);
+        const prepare = prepareEmbedProjection({
+          kind: "embed",
+          span: source.span,
+          content: { language, text: source.value.text, segments: [] },
+          projection: source.value.projection,
+        });
+        assert(prepare);
+        const project = prepare();
+        expect(project(0)).toBe(span.start);
+        expect(project(decoded.length)).toBe(span.end);
+        expect(
+          Array.from(decoded, (_, offset) =>
+            command.slice(project(offset)!, project(offset + 1)!),
+          ),
+        ).toEqual(raw.match(/\\n| +|./g));
+      }
+      const tree = buildFlowSourceTree(flow);
+      const embeds = tree.segments.filter(
+        (segment) => segment.kind === "embed",
+      );
+      expect(
+        embeds.map(({ content, presentation }) => ({
+          language: content.language,
+          text: content.text,
+          presentation,
+        })),
+      ).toEqual(
+        language === "text"
+          ? []
+          : values.map(([text]) => ({
+              language,
+              text,
+              presentation: undefined,
+            })),
+      );
+      for (const embed of embeds)
+        expect(prepareEmbedProjection(embed)).not.toBeNull();
+      expect(
+        buildSourceRenderPieces(tree)
+          .map((piece) =>
+            piece.kind === "rich" ? piece.sourceText : piece.text,
+          )
+          .join(""),
+      ).toBe(command);
+    },
+  );
+
+  it.each(["echo a > f.md b", "echo -e '# T' > a.md"])(
+    "does not create a source for %s",
+    async (command) => {
+      const parsed = await loadParsedShellDocument(command);
+      assert(parsed.ok);
+      const flow = shellFlowDocument(parsed.document, toolOutput);
+      expect(flow.sources).toEqual([]);
+      expect(
+        buildSourceRenderPieces(buildFlowSourceTree(flow))
+          .map((piece) => piece.text)
+          .join(""),
+      ).toBe(command);
+    },
+  );
+});
+
+it("keeps tee stdout ambiguous when multiple redirects end in discard", async () => {
+  const command = "tee a.md > b.py >/dev/null <<'EOF'\nx\nEOF";
+  const parsed = await loadParsedShellDocument(command);
+  assert(parsed.ok);
+  const flow = shellFlowDocument(parsed.document, toolOutput);
+  expect(flow.sources[0]?.sinks).toEqual([
+    { kind: "file", path: "a.md", mode: "overwrite" },
+    { kind: "unknown" },
+  ]);
+  expect(await parseShellSemantic(command)).toMatchObject({ ok: false });
+});
+
+it.each(["/dev/stdout", "/dev/fd/1", "/dev/stderr"])(
+  "keeps a tee copy to %s ambiguous after restoring multiply redirected stdout",
+  async (target) => {
+    const command = `tee ${target} 3>&1 2>&1 > b.py >/dev/null 1>&3 <<'EOF' | python3\nprint(1)\nEOF`;
+    const parsed = await loadParsedShellDocument(command);
+    assert(parsed.ok);
+    const flow = shellFlowDocument(parsed.document, toolOutput);
+    expect(flow.sources[0]?.sinks).toEqual([
+      { kind: "unknown" },
+      { kind: "unknown" },
+    ]);
+  },
+);
 
 describe("heredoc pipe routing", () => {
   it.each([

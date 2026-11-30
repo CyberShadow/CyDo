@@ -1,5 +1,5 @@
 import { toolOutput, unknownOutput } from "./contentFlow";
-import { beforeAll, expect, it, vi } from "vitest";
+import { assert, beforeAll, expect, it, vi } from "vitest";
 import { Parser } from "web-tree-sitter";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
@@ -11,6 +11,7 @@ import {
 import { buildFlowSourceTree } from "./contentFlow";
 import * as codeModeFlow from "./codeModeFlow";
 import * as shellParser from "./shellParser";
+import { prepareEmbedProjection } from "./sourceTree";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
 import { hasProgramStdinBlock } from "./shellSourceTree";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
@@ -76,6 +77,91 @@ it.each([
     });
   },
 );
+
+it.each([
+  ["echo 'ls -la' | bash", "echo-arguments", "ls -la", "bash", false],
+  ["echo 'print(1)' | python3", "echo-arguments", "print(1)", "python", false],
+  [
+    "tee /dev/stderr 2>&1 >/dev/null <<EOF | python3\nprint(1)\nEOF",
+    "heredoc-body",
+    "print(1)",
+    "python",
+    true,
+  ],
+  [
+    "cat >/dev/fd/1 <<EOF | python3\nprint(1)\nEOF",
+    "heredoc-body",
+    "print(1)",
+    "python",
+    false,
+  ],
+] as const)(
+  "attaches stdin analysis for %s",
+  async (command, construct, text, language, discards) => {
+    const flow = await analyzeEmbedded(toolProgram("bash"), command);
+    assert(flow);
+    expect(flow.sources).toMatchObject([
+      {
+        origin: { construct },
+        value: { text },
+        child: { language, text },
+      },
+    ]);
+    expect(flow.sources[0]!.sinks).toContainEqual({
+      kind: "program",
+      language,
+      channel: "stdin",
+      output: toolOutput,
+    });
+    if (discards)
+      expect(flow.sources[0]!.sinks).toContainEqual({ kind: "discard" });
+    const tree = buildFlowSourceTree(flow);
+    const embed = tree.segments.find((segment) => segment.kind === "embed");
+    assert(embed);
+    expect(prepareEmbedProjection(embed)).not.toBeNull();
+    expect(
+      buildSourceRenderPieces(tree)
+        .map((piece) => (piece.kind === "rich" ? piece.sourceText : piece.text))
+        .join(""),
+    ).toBe(command);
+  },
+);
+
+it("keeps piped echo output out of Python's argv analysis", async () => {
+  const command = "echo x | python3 -c 'print(1)'";
+  const flow = await analyzeEmbedded(toolProgram("bash"), command);
+  assert(flow);
+  expect(flow.sources).toHaveLength(2);
+  const echo = flow.sources.find(
+    ({ origin }) => origin.construct === "echo-arguments",
+  );
+  assert(echo);
+  expect(echo.value.text).toBe("x");
+  expect(echo.child).toBeNull();
+  expect(
+    prepareEmbedProjection({
+      kind: "embed",
+      span: echo.span,
+      content: { language: "text", text: echo.value.text, segments: [] },
+      projection: echo.value.projection,
+    }),
+  ).not.toBeNull();
+
+  const tree = buildFlowSourceTree(flow);
+  const embeds = tree.segments.filter((segment) => segment.kind === "embed");
+  expect(embeds).toMatchObject([
+    {
+      origin: { construct: "command-wrapper-payload" },
+      content: { language: "python", text: "print(1)" },
+    },
+  ]);
+  expect(prepareEmbedProjection(embeds[0]!)).not.toBeNull();
+  expect(
+    buildSourceRenderPieces(tree)
+      .map((piece) => piece.text)
+      .join(""),
+  ).toBe(command);
+});
 
 it("attaches Python analysis inside a Codex cell's Bash child", async () => {
   const cell = `tools.exec_command({cmd: ${JSON.stringify(pythonHeredoc)}})`;

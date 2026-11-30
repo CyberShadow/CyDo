@@ -13,7 +13,10 @@ import {
   type ParsedShellRedirect,
 } from "./shellParser";
 
-type PipeBinding = Readonly<{ kind: "pipe" }>;
+type PipeBinding = Readonly<{
+  kind: "pipe";
+  consumerId: ParsedShellCommandId | undefined;
+}>;
 
 export type ShellFdBinding =
   | OutputBinding
@@ -25,7 +28,6 @@ const unknown = { kind: "unknown" } as const;
 type OutgoingPipe = {
   binding: PipeBinding;
   operator: "|" | "|&";
-  consumerId: ParsedShellCommandId | undefined;
 };
 
 const maxDescriptor = 2147483647;
@@ -174,20 +176,18 @@ export function shellDescriptors(
         for (const [index, id] of children.entries()) {
           const operator = unit.operators[index]?.text;
           if (operator !== "|" && operator !== "|&") continue;
-          const binding: PipeBinding = { kind: "pipe" };
           const next = children[index + 1] ?? undefined;
-          if (next !== undefined) pipeInputs.set(next, binding);
-          if (id === null) continue;
           const target = unit.children[index + 1]!;
           const simple =
             target.kind === "command" ||
             (target.kind === "redirected_statement" &&
               target.body.kind === "command");
-          pipeOutputs.set(id, {
-            operator,
-            binding,
+          const binding: PipeBinding = {
+            kind: "pipe",
             consumerId: simple ? next : undefined,
-          });
+          };
+          if (next !== undefined) pipeInputs.set(next, binding);
+          if (id !== null) pipeOutputs.set(id, { operator, binding });
         }
       }
       return children.at(-1) ?? null;
@@ -231,11 +231,9 @@ function replayRedirects(
     [2, inherited.stderr],
   ]);
   let stdoutRedirects = 0;
-  let hasStdoutRedirect = false;
   for (const redirect of redirects) {
     const { fd, path, duplicates, duplicateFd, combined } =
       describeRedirect(redirect);
-    hasStdoutRedirect ||= fd === 1 || combined;
     if (redirect.kind !== "file") {
       table.set(fd, { kind: "source", redirectId: redirect.id });
       continue;
@@ -275,17 +273,19 @@ function replayRedirects(
     }
   }
   if (pipeOut?.operator === "|&") table.set(2, table.get(1)!);
+  const ambiguousStdout = stdoutRedirects > 1;
+  const stdoutWithoutPipe = ambiguousStdout
+    ? unknown
+    : outputBinding(table.get(1)!);
   const output: ProcessOutput = {
-    stdout:
-      pipeOut !== undefined || stdoutRedirects > 1
-        ? unknown
-        : outputBinding(table.get(1)!),
+    stdout: pipeOut === undefined ? stdoutWithoutPipe : unknown,
     stderr: outputBinding(table.get(2)!),
   };
   return {
     table,
     output,
-    consumerId: hasStdoutRedirect ? undefined : pipeOut?.consumerId,
+    stdoutWithoutPipe,
+    routablePipe: ambiguousStdout ? undefined : pipeOut?.binding,
   };
 }
 

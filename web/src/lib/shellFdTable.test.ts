@@ -377,7 +377,7 @@ describe("command output context", () => {
     stderr: { kind: "file", path: "stderr.md", mode: "overwrite" },
   } as const;
   const unknown = { kind: "unknown" } as const;
-  const pipe = { kind: "pipe" } as const;
+  const pipe = (consumerId: number) => ({ kind: "pipe", consumerId });
 
   it.each([
     ["cat", 0, inherited.stdout],
@@ -410,14 +410,14 @@ describe("command output context", () => {
     const first = shellFdTable(document, 0, inherited);
     const middle = shellFdTable(document, 1, inherited);
     const last = shellFdTable(document, 2, inherited);
-    expect([first.get(0), first.get(1)]).toEqual([inheritedStdin, pipe]);
-    expect([middle.get(0), middle.get(1)]).toEqual([pipe, file("f")]);
-    expect([last.get(0), last.get(1)]).toEqual([pipe, inherited.stdout]);
+    expect([first.get(0), first.get(1)]).toEqual([inheritedStdin, pipe(1)]);
+    expect([middle.get(0), middle.get(1)]).toEqual([pipe(1), file("f")]);
+    expect([last.get(0), last.get(1)]).toEqual([pipe(2), inherited.stdout]);
   });
 
   it("duplicates final stdout onto stderr for |&", async () => {
     const document = await loadDocument("cat 2>e |& cat");
-    expect(shellFdTable(document, 0, inherited).get(2)).toEqual(pipe);
+    expect(shellFdTable(document, 0, inherited).get(2)).toEqual(pipe(1));
     const redirected = await loadDocument("cat >f 2>e |& cat");
     expect(shellFdTable(redirected, 0, inherited).get(2)).toEqual(file("f"));
   });
@@ -429,9 +429,11 @@ it("preserves the input pipe through /dev/stdout while MULTIOS obscures stdout",
   );
   const { forCommand } = shellDescriptors(document, toolOutputContext);
   const producer = forCommand(0);
-  const consumer = forCommand(producer.consumerId!);
-  expect(producer.consumerId).toBe(1);
-  expect(consumer.table.get(0)).toBe(producer.table.get(1));
+  const pipe = producer.table.get(1)!;
+  expect(pipe).toEqual({ kind: "pipe", consumerId: 1 });
+  if (pipe.kind !== "pipe") throw new Error("expected outgoing pipe");
+  const consumer = forCommand(pipe.consumerId!);
+  expect(consumer.table.get(0)).toBe(pipe);
   expect(consumer.output.stdout).toEqual({ kind: "unknown" });
 });
 

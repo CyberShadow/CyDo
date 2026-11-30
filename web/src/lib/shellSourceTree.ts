@@ -5,12 +5,14 @@ import {
 } from "./shellParser";
 import { shellDescriptors } from "./shellFdTable";
 import {
+  descriptorSinks,
   ownsWholeCommand,
   shellInvocations,
   stdinConsumerSinks,
   suppressedCommands,
   type ShellInvocation,
 } from "./shellCommandModel";
+import { literalOutput } from "./shellStreamModel";
 import type { SourceSegment } from "./sourceTree";
 
 type SourceEmbedSegment = Extract<SourceSegment, { kind: "embed" }>;
@@ -86,6 +88,31 @@ export function analyzeShellDocument(
         hasSuffix,
       ),
     );
+  for (const command of document.commands) {
+    const recipe = literalOutput(document, command.id);
+    if (recipe === null) continue;
+    let sinks;
+    for (const part of recipe) {
+      if (part.kind !== "authored" || part.projection === null) continue;
+      const { projection } = part;
+      sinks ??= descriptorSinks(
+        document,
+        command.id,
+        1,
+        descriptorsFor,
+        descriptorsFor(command.id),
+        suppressed,
+      );
+      sources.push({
+        span: projection.span,
+        layout: "inline",
+        origin: { language: "bash", construct: part.construct },
+        value: { text: part.text, projection: { points: projection.points } },
+        sinks,
+        child: null,
+      });
+    }
+  }
   for (const redirect of document.redirects) {
     if (redirect.kind !== "heredoc") continue;
     const descriptors = descriptorsFor(redirect.ownerId);

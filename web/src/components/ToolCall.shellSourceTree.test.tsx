@@ -492,6 +492,37 @@ it("renders inline Python without the semantic shell script selector", (context)
     ).toBeNull();
   }));
 
+it.for([
+  [`echo '{"a": 1}' > x.json`, "json", '{"a": 1}'],
+  [String.raw`printf '# T\n' > notes.md`, "markdown", String.raw`# T\n`],
+] as const)(
+  "highlights literal output inline for %s",
+  ([command, language, raw], context) =>
+    run(context, async ({ root, poll }) => {
+      await actStep(() => {
+        render(toolInput(command, "dark"), root);
+      });
+      const selector = `${treeSelector} [data-testid="source-projected-inline"][data-language="${language}"]`;
+      await poll({
+        description: "source-tree input",
+        ready: () => root.querySelector(treeSelector) !== null,
+      });
+      const spans = root.querySelectorAll(selector);
+      expect(spans).toHaveLength(1);
+      expect(spans[0]?.textContent).toBe(raw);
+      await poll({
+        description: `inline ${language} highlighting`,
+        ready: () =>
+          root.querySelector(`${selector} span[style*="color:"]`) !== null,
+      });
+      expect(
+        root.querySelector(`${treeSelector} pre.source-tree-block`)
+          ?.textContent,
+      ).toBe(command);
+      await expectCopiedCommand(root, command);
+    }),
+);
+
 it("keeps recognized semantic and source-tree selectors through a theme rerender", (context) =>
   run(context, async ({ root, poll }) => {
     const command = "python3 - <<'PY'\nprint(1)\nPY";

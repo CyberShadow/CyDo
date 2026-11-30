@@ -22,6 +22,7 @@ import {
   outputBinding,
   shellDescriptors,
   shellArgumentWords,
+  type ShellFdBinding,
 } from "./shellFdTable";
 
 type ParsedShellPayloadQuoteKind = "single" | "double" | "projected";
@@ -226,68 +227,97 @@ export function stdinConsumerSinks(
   descriptors = descriptorsFor(commandId),
   suppressed = suppressedCommands(document),
 ): readonly StreamSink[] {
+  return descriptorSinks(
+    document,
+    commandId,
+    0,
+    descriptorsFor,
+    descriptors,
+    suppressed,
+  );
+}
+
+export function descriptorSinks(
+  document: ParsedShellDocument,
+  commandId: ParsedShellCommandId,
+  fd: 0 | 1,
+  descriptorsFor: ReturnType<typeof shellDescriptors>["forCommand"],
+  descriptors: ReturnType<typeof descriptorsFor>,
+  suppressed: ReadonlySet<number>,
+): readonly StreamSink[] {
   const sinks: StreamSink[] = [];
   for (;;) {
-    const owner = document.commands[commandId]!;
-    if (owner.name.kind !== "literal") break;
-    const { table, output, consumerId } = descriptors;
-    const stdin = table.get(0)!;
-    const source =
-      stdin.kind === "source" ? document.redirects[stdin.redirectId]! : null;
-    const heredoc = source?.kind === "heredoc" ? source : null;
-    const redirects = owner.redirectIds.map((id) => document.redirects[id]!);
-    const argv = shellArgumentWords(owner.arguments, redirects);
-    const resolved = resolveInterpreter(owner, argv, document.source);
-    if (resolved !== null) {
-      if (
-        (heredoc?.header.arguments.length ?? 0) === 0 &&
-        usesInterpreterStdin(argv, resolved) &&
-        !suppressed.has(commandId)
-      ) {
-        sinks.push({
-          kind: "program",
-          language: resolved.interpreter.language,
-          channel: "stdin",
-          output,
-        });
-        return sinks;
+    const { table, output, stdoutWithoutPipe, routablePipe } = descriptors;
+    const pipeConsumer = (binding: ShellFdBinding) => {
+      if (binding !== routablePipe || binding.consumerId === undefined) {
+        return undefined;
       }
-      break;
-    }
+      const next = descriptorsFor(binding.consumerId);
+      if (next.table.get(0) === binding) {
+        return { id: binding.consumerId, descriptors: next };
+      }
+    };
 
-    const args = shellArgumentWords(
-      [...owner.arguments, ...(heredoc?.header.arguments ?? [])],
-      redirects,
-    );
-    const stage = parseCatOrTeeStage(
-      basename(owner.name.value),
-      args.map((word) => (word.kind === "literal" ? word.value : null)),
-      "",
-    );
-    if (
-      !stage?.ok ||
-      stage.value.op.kind !== "identity" ||
-      stage.value.operands.some((operand) => operand !== null)
-    ) {
-      break;
-    }
-    const next =
-      consumerId === undefined ? undefined : descriptorsFor(consumerId);
     const outgoing = table.get(1)!;
-    const followsPipe = next !== undefined && next.table.get(0) === outgoing;
-    for (const target of stage.value.writes ?? []) {
-      const binding = bindOutputPath(target, table);
-      if (followsPipe && binding === outgoing) continue;
-      sinks.push(outputBinding(binding));
-    }
+    const stdoutConsumer = pipeConsumer(outgoing);
+    let next = stdoutConsumer;
+    if (fd === 0) {
+      const owner = document.commands[commandId]!;
+      if (owner.name.kind !== "literal") break;
+      const stdin = table.get(0)!;
+      const source =
+        stdin.kind === "source" ? document.redirects[stdin.redirectId]! : null;
+      const heredoc = source?.kind === "heredoc" ? source : null;
+      const redirects = owner.redirectIds.map((id) => document.redirects[id]!);
+      const argv = shellArgumentWords(owner.arguments, redirects);
+      const resolved = resolveInterpreter(owner, argv, document.source);
+      if (resolved !== null) {
+        if (
+          (heredoc?.header.arguments.length ?? 0) === 0 &&
+          usesInterpreterStdin(argv, resolved) &&
+          !suppressed.has(commandId)
+        ) {
+          sinks.push({
+            kind: "program",
+            language: resolved.interpreter.language,
+            channel: "stdin",
+            output,
+          });
+          return sinks;
+        }
+        break;
+      }
 
-    if (followsPipe) {
-      commandId = consumerId!;
-      descriptors = next;
-      continue;
+      const args = shellArgumentWords(
+        [...owner.arguments, ...(heredoc?.header.arguments ?? [])],
+        redirects,
+      );
+      const stage = parseCatOrTeeStage(
+        basename(owner.name.value),
+        args.map((word) => (word.kind === "literal" ? word.value : null)),
+        "",
+      );
+      if (
+        !stage?.ok ||
+        stage.value.op.kind !== "identity" ||
+        stage.value.operands.some((operand) => operand !== null)
+      ) {
+        break;
+      }
+      for (const target of stage.value.writes ?? []) {
+        const binding = bindOutputPath(target, table);
+        const consumer =
+          binding === outgoing ? stdoutConsumer : pipeConsumer(binding);
+        if (consumer !== undefined) next = consumer;
+        else sinks.push(outputBinding(binding));
+      }
     }
-    sinks.push(output.stdout);
-    return sinks;
+    if (stdoutConsumer === undefined)
+      sinks.push(next === undefined ? output.stdout : stdoutWithoutPipe);
+    if (next === undefined) return sinks;
+    commandId = next.id;
+    descriptors = next.descriptors;
+    fd = 0;
   }
   sinks.push(unknownSink);
   return sinks;
