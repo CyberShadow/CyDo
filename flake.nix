@@ -67,6 +67,34 @@
 
       lib = nixpkgs.lib;
 
+      browserFontConfig = pkgs: pkgs.writeText "cydo-browser-fonts.conf" ''
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+          <dir>${pkgs.roboto}</dir>
+          <dir>${pkgs.jetbrains-mono}</dir>
+          <dir>${pkgs.liberation_ttf}</dir>
+          <dir>${pkgs.dejavu_fonts.minimal}</dir>
+          <cachedir prefix="xdg">fontconfig</cachedir>
+          <alias binding="strong">
+            <family>monospace</family>
+            <prefer><family>Liberation Mono</family></prefer>
+          </alias>
+          <alias binding="strong">
+            <family>Courier New</family>
+            <prefer><family>Liberation Mono</family></prefer>
+          </alias>
+          <alias binding="strong">
+            <family>sans-serif</family>
+            <prefer><family>Roboto</family></prefer>
+          </alias>
+          <alias binding="strong">
+            <family>serif</family>
+            <prefer><family>Liberation Serif</family></prefer>
+          </alias>
+        </fontconfig>
+      '';
+
       playwrightForE2e = pkgs: pkgs.playwright-test.overrideAttrs (old: {
         postInstall = (old.postInstall or "") + ''
           substituteInPlace "$out/bin/playwright" \
@@ -517,9 +545,7 @@ EOF
               websocat
             ];
 
-            FONTCONFIG_FILE = pkgs.makeFontsConf {
-              fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
-            };
+            FONTCONFIG_FILE = browserFontConfig pkgs;
             HOME = "/tmp/playwright-home";
 
             CI = "1";
@@ -884,9 +910,6 @@ EOF
             ];
           };
 
-          playwrightFontConfig = pkgs.makeFontsConf {
-            fontDirectories = with pkgs; [ roboto jetbrains-mono liberation_ttf ];
-          };
           mkCell = {
             name,
             specFile,
@@ -1166,7 +1189,7 @@ EOF
               profile = mkCell (cell // { profile = true; });
             };
           } // lib.optionalAttrs (runner == "playwright") {
-            FONTCONFIG_FILE = playwrightFontConfig;
+            FONTCONFIG_FILE = browserFontConfig pkgs;
             CYDO_EXPORT_CDN_FIXTURES = "${exportCdnFixtures}";
             CYDO_EXPORT_CDN_EXPECTED_MANIFEST = "${exportCdnFixtures}/manifest.json";
           });
@@ -1601,7 +1624,7 @@ EOF
             pname = "cydo-locator-parity";
             nativeBuildInputs = [ (playwrightForE2e pkgs) ];
             CYDO_TEST_AGENT = defaultTestAgent;
-            FONTCONFIG_FILE = playwrightFontConfig;
+            FONTCONFIG_FILE = browserFontConfig pkgs;
             buildPhase = ''
               cd workspace/tests
               mkdir -p lib
