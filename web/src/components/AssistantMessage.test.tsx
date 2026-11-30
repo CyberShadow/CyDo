@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { render, type ComponentProps } from "preact";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { ownedRoots } from "../test-support/preactAct";
+import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { act } from "preact/test-utils";
@@ -35,6 +36,48 @@ function renderAssistantMessage(message: DisplayMessage, block: Block): string {
     </DevModeContext.Provider>,
   );
 }
+
+it("preserves line breaks in the transcript denial reason", () => {
+  const root = roots.create();
+  const itemId = "denied-read";
+  const reason =
+    "The path is outside the workspace.\n\nChoose a workspace file.";
+  roots.render(
+    <>
+      <style>{styles.replace(/^@import .*;$/gm, "")}</style>
+      <AssistantMessageWithTaskLinks
+        message={{
+          id: "denied-message",
+          type: "assistant",
+          content: [],
+          blockIds: [itemId],
+          streaming: false,
+        }}
+        resolvedBlocks={[
+          {
+            itemId,
+            type: "tool_use",
+            name: "Read",
+            driver: "claude",
+            text: "",
+            input: { file_path: "/sample/read.txt" },
+            completed: true,
+            creationOrder: 0,
+            denial: { by: "classifier", reason },
+          },
+        ]}
+        semanticSelectors={false}
+      />
+    </>,
+    root,
+  );
+
+  const displayed = root.querySelector(".tool-denial-reason")!;
+  expect(displayed.textContent).toBe(
+    `Blocked by the auto mode classifier: ${reason}`,
+  );
+  expect(getComputedStyle(displayed).whiteSpace).toBe("pre-wrap");
+});
 
 it("links an enriched task spec and updates its live status before the tool result", async () => {
   const itemId = "task-call";

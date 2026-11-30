@@ -30,6 +30,7 @@ import {
 } from "../lib/shellSemantic";
 import * as shellParser from "../lib/shellParser";
 import type { ParseResult } from "../lib/shellParser";
+import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { loadParsedShellDocument } from "../lib/shellParser";
@@ -1479,10 +1480,7 @@ function renderCydoTaskInput(
   );
 }
 
-function renderCydoTaskResult(
-  name: string,
-  taskItems: Array<Record<string, unknown>>,
-): string {
+function renderCydoTaskResult(name: string, taskItems: unknown[]): string {
   return renderToString(
     withTaskLinks(
       h(ToolCall, {
@@ -1667,6 +1665,26 @@ describe("CyDo task result headers", () => {
     expect(titleField?.querySelector(".field-value")?.textContent.trim()).toBe(
       "Result without a task id",
     );
+  });
+
+  const roots = ownedRoots();
+  const multilineResult = "First line\n\nSecond line";
+
+  it.each([
+    ["scalar result", multilineResult, "result:"],
+    ["fallback metadata", { details: multilineResult }, "details:"],
+  ] as const)("preserves line breaks in %s", (_kind, item, label) => {
+    const root = roots.create();
+    root.innerHTML = renderCydoTaskResult("Answer", [item]);
+    const stylesheet = document.createElement("style");
+    stylesheet.textContent = styles.replace(/^@import .*;$/gm, "");
+    root.appendChild(stylesheet);
+
+    const field = root.querySelector(".tool-result-section .tool-input-field")!;
+    expect(field.querySelector(".field-label")?.textContent).toBe(label);
+    const value = field.querySelector(".field-value")!;
+    expect(value.textContent.trim()).toBe(multilineResult);
+    expect(getComputedStyle(value).whiteSpace).toBe("pre-wrap");
   });
 });
 

@@ -714,7 +714,7 @@ function AskUserQuestionInput({
         return (
           <div key={qi} class="ask-question">
             <div class="ask-question-header">{header}</div>
-            <div class="ask-question-text">{question}</div>
+            <Markdown text={question} class="ask-question-text" />
             <div class="ask-options">
               {options.map(({ label, description, rest: optionFields }, oi) => {
                 const isSelected =
@@ -741,7 +741,12 @@ function AskUserQuestionInput({
             </div>
             {typeof answer === "string" && (
               <div class="ask-answer">
-                <span class="ask-answer-label">Answer:</span> {answer}
+                <span class="ask-answer-label">Answer:</span>{" "}
+                {options.some(({ label }) => label === answer) ? (
+                  answer
+                ) : (
+                  <Markdown text={answer} />
+                )}
               </div>
             )}
             {multiSelect && (

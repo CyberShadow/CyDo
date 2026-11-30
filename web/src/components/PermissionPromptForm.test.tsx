@@ -3,6 +3,7 @@ import { createRef } from "preact";
 import { act } from "preact/test-utils";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { renderToString } from "preact-render-to-string";
@@ -40,6 +41,30 @@ describe("PermissionPromptForm", () => {
 });
 
 const roots = ownedRoots();
+
+it("preserves line breaks in the permission prompt reason", () => {
+  const root = roots.create();
+  const reason = "This command needs approval.\n\nReview the output path.";
+  roots.render(
+    <>
+      <style>{styles.replace(/^@import .*;$/gm, "")}</style>
+      <PermissionPromptForm
+        toolName="Read"
+        driver="claude"
+        input={{ file_path: "/sample/read.txt" }}
+        reason={reason}
+        onAllow={() => {}}
+        onDeny={() => {}}
+        onCancelTimeout={() => {}}
+      />
+    </>,
+    root,
+  );
+
+  const displayed = root.querySelector(".permission-prompt-reason")!;
+  expect(displayed.textContent).toBe(reason);
+  expect(getComputedStyle(displayed).whiteSpace).toBe("pre-wrap");
+});
 
 it("renders an example:Read prompt generically and identifies the MCP server", () => {
   const root = roots.create();

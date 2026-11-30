@@ -84,3 +84,45 @@ test("sidebar shows asking status while AskUserQuestion is pending", async ({
   // The question icon should no longer be visible
   await expect(questionIcon).not.toBeVisible();
 });
+
+test("answered AskUserQuestion renders Markdown in the question and typed answer", async ({
+  page,
+  agentType,
+}) => {
+  const question = "Which details should we include?\n\n- Scope\n- Timeline";
+  const answer = "Include both details.\n\n- Initial scope\n- Proposed timeline";
+
+  await enterSession(page);
+  await sendMessage(page, `call askuserquestion ${question}`);
+
+  const form = page.locator(".ask-user-form");
+  await expect(form.locator(".ask-question-text li")).toHaveText(
+    ["Scope", "Timeline"],
+    { timeout: responseTimeout(agentType) },
+  );
+
+  await form.getByRole("button", { name: "Other", exact: true }).click();
+  await form.getByPlaceholder("Type your answer...").fill(answer);
+  await form.getByRole("button", { name: "Submit", exact: true }).click();
+  await expect(form).not.toBeVisible();
+
+  const tool = page.locator(".tool-call").filter({
+    has: page.locator(".tool-name", { hasText: "AskUserQuestion" }),
+  });
+  const renderedQuestion = tool.locator(".ask-question-text");
+  const renderedAnswer = tool.locator(".ask-answer");
+  await expect(renderedQuestion).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  await expect(renderedAnswer).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  expect.soft(await renderedQuestion.locator("li").allTextContents(), "question list").toEqual([
+    "Scope",
+    "Timeline",
+  ]);
+  expect.soft(await renderedAnswer.locator("li").allTextContents(), "typed answer list").toEqual([
+    "Initial scope",
+    "Proposed timeline",
+  ]);
+});

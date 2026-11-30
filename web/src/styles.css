@@ -1751,6 +1751,7 @@ button.task-bar-title {
 
 .tool-denial-reason {
   flex: 1;
+  white-space: pre-wrap;
 }
 
 .approve-retry-btn {
@@ -3326,6 +3327,10 @@ button.task-bar-title {
 
 .field-value {
   color: var(--text);
+}
+
+.tool-result-section .cydo-task-spec .field-value {
+  white-space: pre-wrap;
 }
 
 .field-value-block {
@@ -5505,6 +5510,7 @@ a.task-link:hover .task-link-title {
 .permission-prompt-reason {
   margin-top: 4px;
   color: var(--warn);
+  white-space: pre-wrap;
 }
 .permission-prompt-input {
   margin: 8px 0 12px;
