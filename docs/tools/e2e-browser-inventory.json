@@ -1,9 +1,10 @@
 {
+  "currentMaster": "74fd94e56db9f6262f1355d223562c32eb2733a2",
   "classifiedSources": {
-    "undo-claude-live-middle": "5762894099aa6c73849106e900d1f8c285768991",
-    "history-fork-boundaries": "5762894099aa6c73849106e900d1f8c285768991",
-    "undo": "5762894099aa6c73849106e900d1f8c285768991",
-    "undo-steering": "5762894099aa6c73849106e900d1f8c285768991"
+    "undo-claude-live-middle": "74fd94e56db9f6262f1355d223562c32eb2733a2",
+    "history-fork-boundaries": "74fd94e56db9f6262f1355d223562c32eb2733a2",
+    "undo": "74fd94e56db9f6262f1355d223562c32eb2733a2",
+    "undo-steering": "74fd94e56db9f6262f1355d223562c32eb2733a2"
   },
   "stems": {
     "undo-claude-live-middle": {
@@ -425,6 +426,10 @@
           },
           {
             "title": "restart restores a partial batch and outstanding questions",
+            "tags": ["@claude-only"]
+          },
+          {
+            "title": "retires a replayed Claude send after a backend restart",
             "tags": ["@claude-only"]
           }
         ],

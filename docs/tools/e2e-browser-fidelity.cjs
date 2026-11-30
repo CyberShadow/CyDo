@@ -13,6 +13,7 @@
 // For every Playwright registration in tests/{harness-ui,ui}/<stem>.spec.ts:
 //   VERBATIM  parsed syntax equals master's body (comments, whitespace, trailing
 //             commas and quote style ignored; fixture renames applied).
+//             Post-pin master additions and their setup match source text.
 //   AMENDED   master's top-level statements are an ordered subsequence of the
 //             registration's. Insertions must be read-only assertions or const
 //             declarations they use. The fingerprint covers bound dependencies.
@@ -433,6 +434,21 @@ function context(sf, regs) {
   );
 }
 
+function sourceText(node) {
+  return node.getFullText();
+}
+
+// Keep registration positions here and compare their contents separately
+// using the current or historical source for each registration.
+function orderedContext(sf, regs) {
+  const titles = new Map(regs.map((r) => [r.call, r.title]));
+  return sf.statements.map((statement) =>
+    ts.isExpressionStatement(statement) && titles.has(statement.expression)
+      ? { registration: titles.get(statement.expression) }
+      : sourceText(statement),
+  );
+}
+
 function checkContext(master, branch, expected, file) {
   const actual = branch.map(fingerprint);
   const reviewed = expected.map((entry) =>
@@ -822,6 +838,7 @@ function evaluateSpecInputs(rev) {
 
 const branchSpecInputs = evaluateSpecInputs(process.env.CYDO_FIDELITY_REV);
 const masterSpecInputs = evaluateSpecInputs(masterRev);
+let currentSpecInputs;
 
 function specInputs(inputs, file) {
   return (inputs[file.replace(/^tests\//, "")] ?? []).map(
@@ -829,27 +846,34 @@ function specInputs(inputs, file) {
   );
 }
 
-function checkSpecInputs(file, original) {
+function checkSpecInputs(file, original, currentRev) {
   if (branchSpecInputs === null) return;
   const legacy = original.startsWith("tests/e2e/");
   const actual = specInputs(branchSpecInputs, file);
-  const required = new Set([
-    ...(masterSpecInputs === null
-      ? []
-      : specInputs(masterSpecInputs, original)),
-    ...(inventory.specInputs?.[file] ?? []),
-  ]);
+  const required = new Set(
+    currentRev
+      ? specInputs((currentSpecInputs ??= evaluateSpecInputs(currentRev)), file)
+      : [
+          ...(masterSpecInputs === null
+            ? []
+            : specInputs(masterSpecInputs, original)),
+          ...(inventory.specInputs?.[file] ?? []),
+        ],
+  );
   for (const input of actual) {
     if (!required.delete(input))
       fail(`INPUT ${file}: unreviewed input ${input}`);
     const text = source(input);
-    const fromMaster = source(
-      legacy ? input.replace(/^tests\/harness-ui\//, "tests/e2e/") : input,
-      masterRev,
-    );
+    const fromMaster = currentRev
+      ? source(input, currentRev)
+      : source(
+          legacy ? input.replace(/^tests\/harness-ui\//, "tests/e2e/") : input,
+          masterRev,
+        );
     if (
       text === null ||
-      (text !== fromMaster && inventory.inputHashes?.[input] !== hash(text))
+      (text !== fromMaster &&
+        (currentRev || inventory.inputHashes?.[input] !== hash(text)))
     )
       fail(`INPUT ${file}: ${input} differs from master or its approved hash`);
   }
@@ -901,6 +925,29 @@ for (const stem of stems) {
   if (!masterFile) throw new Error(`no master spec for ${stem}`);
   const masterRegs = registrations(masterFile, masterProject);
   const master = new Map(masterRegs.map((r) => [r.title, r]));
+  const currentRev = inventory.currentMaster;
+  const currentPaths =
+    currentRev && masterPath === legacyPath
+      ? ["harness-ui", "ui"]
+          .map((dir) => `tests/${dir}/${stem}.spec.ts`)
+          .filter((file) => source(file, currentRev) !== null)
+      : [];
+  const currentProject = currentPaths.length
+    ? project(currentRev, currentPaths)
+    : undefined;
+  const additions = new Map();
+  const currentContext = new Map();
+  for (const file of currentPaths) {
+    const sf = currentProject.file(file);
+    const regs = registrations(sf, currentProject);
+    const added = regs.filter((r) => !master.has(r.title));
+    if (!added.length) continue;
+    currentContext.set(file, orderedContext(sf, regs));
+    for (const r of added) {
+      additions.set(`${file.split("/")[1]}\0${r.title}`, r);
+    }
+  }
+
   const expectedFiles = inventory.stems[stem];
   if (!expectedFiles) throw new Error(`Missing browser inventory for ${stem}`);
   const scope = process.env.CYDO_FIDELITY_REV;
@@ -914,12 +961,24 @@ for (const stem of stems) {
   );
   const all = paths.flatMap(([dir, file]) => {
     const sf = branchProject.file(file);
-    checkImports(masterFile, sf, stem);
-    checkSpecInputs(file, masterPath);
+    if (!currentContext.has(file)) checkImports(masterFile, sf, stem);
+    checkSpecInputs(
+      file,
+      masterPath,
+      currentContext.has(file) ? currentRev : undefined,
+    );
     const regs = registrations(sf, branchProject);
     const expected = projected[dir];
     if (!expected) fail(`INVENTORY ${file}: unexpected spec`);
-    else if (expected.registrations.length > 0 || !expected.moved?.length)
+    else if (currentContext.has(file)) {
+      if (
+        JSON.stringify(orderedContext(sf, regs)) !==
+        JSON.stringify(currentContext.get(file))
+      )
+        fail(
+          `CONTEXT ${file}: spec-local setup or registration order differs from current master`,
+        );
+    } else if (expected.registrations.length > 0 || !expected.moved?.length)
       checkContext(
         context(masterFile, masterRegs),
         context(sf, regs),
@@ -946,6 +1005,13 @@ for (const stem of stems) {
     r.amendmentRequired = expected?.amendment !== false;
     remaining.delete(key);
   }
+  for (const key of additions.keys()) {
+    const [dir, title] = key.split("\0");
+    if (!projected[dir]?.registrations.some((r) => r.title === title))
+      fail(
+        `INVENTORY ${stem}: current master addition is unclassified ${dir} "${title}"`,
+      );
+  }
   for (const key of remaining.keys())
     fail(`INVENTORY ${stem}: missing ${key.replace("\0", " ")}`);
   for (const [dir, entry] of Object.entries(projected)) {
@@ -960,6 +1026,13 @@ for (const stem of stems) {
   console.log(`== ${stem}: ${all.length} browser registrations`);
   for (const r of all) {
     const where = `${stem} ${r.dir}:L${r.line} "${r.title}"`;
+    const added = additions.get(`${r.dir}\0${r.title}`);
+    if (added) {
+      if (sourceText(r.call.parent) !== sourceText(added.call.parent))
+        fail(`EDITED ${where}: current master addition must stay verbatim`);
+      else console.log(`ok   VERBATIM ${where}`);
+      continue;
+    }
     const m = master.get(r.title);
     if (!m) {
       fail(`NEW ${where}`);
@@ -1023,18 +1096,21 @@ for (const stem of stems) {
     fail(`EDITED ${where}`);
   }
   const compared = new Map();
-  function compareCalls(from, to, ignored) {
-    const expected = helperReferences(from, masterProject);
+  function compareCalls(from, to, ignored, baseline) {
+    const text = baseline === masterProject ? fingerprint : sourceText;
+    const expected = helperReferences(from, baseline);
     const actual = helperReferences(to, branchProject, ignored);
     for (const [name, currentBindings] of actual)
       for (const current of currentBindings) {
         const candidates = expected.get(name) ?? [];
+        const currentText = text(current);
         const original = [...candidates].find(
-          (declaration) => fingerprint(declaration) === fingerprint(current),
+          (declaration) => text(declaration) === currentText,
         );
-        if (compared.get(current) === (original ?? null)) continue;
+        if (original && compared.get(current) === original) continue;
         compared.set(current, original ?? null);
         if (
+          baseline === masterProject &&
           Object.hasOwn(inventory.helperHashes ?? {}, declarationKey(current))
         ) {
           for (const declaration of [
@@ -1049,11 +1125,11 @@ for (const stem of stems) {
           }
           continue;
         }
-        if (!original || fingerprint(current) !== fingerprint(original)) {
+        if (!original) {
           fail(
             `HELPER ${stem}: ${name} differs from master (${current.getSourceFile().fileName})`,
           );
-        } else compareCalls(original, current);
+        } else compareCalls(original, current, undefined, baseline);
       }
     for (const name of expected.keys()) {
       if (!actual.has(name))
@@ -1061,8 +1137,15 @@ for (const stem of stems) {
     }
   }
   for (const r of all) {
-    const m = master.get(r.title);
-    if (m) compareCalls(m.node, r.node, r.approvedStatements);
+    const added = additions.get(`${r.dir}\0${r.title}`);
+    const m = added ?? master.get(r.title);
+    if (m)
+      compareCalls(
+        m.node,
+        r.node,
+        r.approvedStatements,
+        added ? currentProject : masterProject,
+      );
   }
   // Rule (iii): no registration is a duplicate or subset of another.
   const abstracted = all.map((r) => ({

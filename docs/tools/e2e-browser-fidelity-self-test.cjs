@@ -26,17 +26,17 @@ function git(...args) {
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
-function runChecker() {
+function runChecker(baseline = "HEAD") {
   const env = { ...process.env, NIX_REMOTE: `local?root=${repo}/nix-store` };
   delete env.CYDO_FIDELITY_REV;
   return run(
     process.execPath,
-    [checker, ".", "HEAD", "amendments.json", "session-lifecycle"],
+    [checker, ".", baseline, "amendments.json", "session-lifecycle"],
     env,
   );
 }
-function check(label, pattern) {
-  const r = runChecker();
+function check(label, pattern, baseline) {
+  const r = runChecker(baseline);
   assert.equal(r.status, pattern ? 1 : 0, r.stdout + r.stderr);
   if (pattern) assert.match(r.stdout + r.stderr, pattern);
   console.log(`PASS ${label}`);
@@ -459,6 +459,7 @@ try {
   write("amendments.json", "[]");
   write(spec, imports + first);
   writeInventory([title]);
+  const legacy = git("rev-parse", "HEAD");
   git("rm", "-r", "tests/e2e");
   git("add", spec, fixture, reexport);
   git(
@@ -473,6 +474,87 @@ try {
   check("resolves a source revision with tests already classified");
   write(spec, imports + first.replace(firstAnswer, askResult));
   check("checks classified source bodies for fidelity", /FAIL EDITED/);
+  const newTitle = "post-pin master registration";
+  const lateImport =
+    'import { lastAssistantText as restartableBackend } from "./fixtures";\n';
+  const setup = imports + first + lateImport;
+  const reason = "// Claude-only: runs in the default-agent UI lane.";
+  const added = `// A post-pin test keeps this leading comment.
+${reason}
+test("${newTitle}", () => {
+    expect(restartableBackend()).toBe(true);
+  });
+`;
+  write(spec, setup + added);
+  git("add", spec);
+  git(
+    "-c",
+    "user.name=Checker",
+    "-c",
+    "user.email=checker@example.test",
+    "commit",
+    "-qm",
+    "Post-pin master addition",
+  );
+  writeInventory([title, newTitle]);
+  const inventoryPath = path.join(repo, "e2e-browser-inventory.json");
+  const inventory = JSON.parse(fs.readFileSync(inventoryPath, "utf8"));
+  inventory.currentMaster = git("rev-parse", "HEAD");
+  write("e2e-browser-inventory.json", JSON.stringify(inventory));
+  check(
+    "post-pin master registration and setup stay verbatim",
+    undefined,
+    legacy,
+  );
+  const setupStatement = imports.indexOf("const configured");
+  write(
+    spec,
+    imports.slice(0, setupStatement) +
+      first +
+      imports.slice(setupStatement) +
+      lateImport +
+      added,
+  );
+  check(
+    "moving setup across a registration fails",
+    /setup or registration order differs from current master/,
+    legacy,
+  );
+  write(spec, imports + first + added + lateImport);
+  check(
+    "moving an import below a registration fails",
+    /setup or registration order differs from current master/,
+    legacy,
+  );
+  write(spec, setup + added.replace("toBe(true)", "toBe(false)"));
+  check(
+    "edited post-pin master registration fails",
+    /current master addition must stay verbatim/,
+    legacy,
+  );
+  for (const [label, edited] of [
+    ["removed capability reason", added.replace(reason + "\n", "")],
+    ["edited leading comment", added.replace("leading comment", "comment")],
+    [
+      "renamed fixture in registration",
+      added.replace("restartableBackend", "backend"),
+    ],
+  ]) {
+    write(spec, setup + edited);
+    check(label, /current master addition must stay verbatim/, legacy);
+  }
+  write(spec, setup.replace("restartableBackend", "backend") + added);
+  check(
+    "renamed fixture in setup",
+    /setup or registration order differs from current master/,
+    legacy,
+  );
+  write(spec, setup + "const extra = 0;\n" + added);
+  check(
+    "edited post-pin master setup fails",
+    /setup or registration order differs from current master/,
+    legacy,
+  );
 } finally {
   // The local Nix store makes copied flake directories read-only.
   const store = path.join(repo, "nix-store");
