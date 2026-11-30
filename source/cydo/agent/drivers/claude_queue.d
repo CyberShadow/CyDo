@@ -1,7 +1,8 @@
 /// Interpretation of the queue records Claude Code writes to its session file.
 ///
-/// Every user message the CLI receives is recorded at receipt as a
-/// `queue-operation` `enqueue` row carrying only the message text. What
+/// Claude records receipt as a `queue-operation` `enqueue` row. It can
+/// omit content for a block-array prompt, or record submitted text for an
+/// interactive block prompt. What
 /// became of the message is recorded later, in one of these shapes:
 ///
 /// - consumed as a turn opener: one dequeue per send, followed by the
@@ -10,9 +11,9 @@
 /// priority-ordered; a single
 ///   echo's text identifies it. A peer or matching meta delivery can echo too;
 /// - absorbed mid-turn as steering (≥2.1.250): a `remove` row with reason
-///   `absorbed_mid_turn` and the message text, next to a `queued_command`
-///   attachment;
-/// - popped back to the prompt editor: a text-bearing popAll or popOne;
+///   `absorbed_mid_turn` and the message text, linked by command UUID to a
+///   `queued_command` attachment;
+/// - popped back to the prompt editor: a popAll or popOne with the enqueue's content evidence;
 /// - withdrawn before consumption (`cancel_async_message`, ≥2.1.250): an
 ///   anonymous `dequeue` row with no echo. It names neither the message nor
 ///   its text, and need not target the front of the queue.
@@ -26,9 +27,10 @@
 /// First, the rows yield *claims*, each needing one enqueue recorded before
 /// it:
 /// - each consumed send, which is one of the dequeues an echo consumes;
-/// - each steering remove, which must match the enqueue's text;
-/// - each `popAll`/`popOne` row, which names the entry it returned to the
-///   prompt editor by its text;
+/// - each steering remove, which can match the enqueue's exact text or,
+///   with a linked block-array prompt, an enqueue with omitted content;
+/// - each `popAll`/`popOne` row, which matches the entry it returned to the
+///   prompt editor by exact text or omitted content;
 /// - each withdrawal, which is any other dequeue of a run;
 /// - each legacy record.
 ///
@@ -172,87 +174,20 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 	ClaudeQueueClassification result;
 	Entry[] enqueues;
 	auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows, inactiveLines);
-	bool[] taken = new bool[enqueues.length];
-	bool[] resolved = new bool[claims.length];
-	if (!feasible(enqueues, taken, claims, resolved))
-	{
-		// Prefix feasibility is monotone. Locate the first impossible claim
-		// so the diagnostic identifies the affected physical record.
-		size_t first = 1, last = claims.length;
-		while (first < last)
-		{
-			auto middle = first + (last - first) / 2;
-			if (feasible(enqueues, taken, claims[0 .. middle], resolved[0 .. middle]))
-				first = middle + 1;
-			else
-				last = middle;
-		}
-		auto claim = claims[first - 1];
-		throw new ClaudeQueueHistoryError("no complete Claude queue attribution",
-			claim.outcomeLine, claim.isTextConstrained ? "content" : "operation");
-	}
+	QueueMatching matching = QueueMatching(enqueues, claims);
+	foreach (i, claim; claims)
+		if (!matching.extend(i))
+			throw new ClaudeQueueHistoryError("no complete Claude queue attribution",
+				claim.outcomeLine, claim.isEvidenceConstrained ? "content" : "operation");
 
 	foreach (enqueue; enqueues)
 		result.outcomes[enqueue.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
-
-	void assign(size_t index, Claim claim)
-	{
-		assert(!taken[index]);
-		taken[index] = true;
-		result.outcomes[enqueues[index].line] = ClaudeQueueOutcome(
-			claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
-			(claim.kind == ClaimKind.consumption ? claim.deadline : 0));
-	}
-
 	foreach (i, claim; claims)
-	{
-		// Anonymous withdrawals have lower priority than all other claims.
+		if (claim.kind != ClaimKind.withdrawal)
+			matching.commit(i, result.outcomes);
+	foreach (i, claim; claims)
 		if (claim.kind == ClaimKind.withdrawal)
-			continue;
-		resolved[i] = true;
-		bool tryAssign(bool requirePreferredText)
-		{
-			foreach (index, enqueue; enqueues)
-			{
-				// Enqueues are ordered, and eligibility ends at the claim.
-				if (enqueue.line >= claim.deadline)
-					break;
-				if (taken[index] || !claim.accepts(enqueue)
-					|| (claim.preferText && requirePreferredText != (enqueue.text == claim.text)))
-					continue;
-				taken[index] = true;
-				auto remainsFeasible = feasible(enqueues, taken, claims, resolved);
-				taken[index] = false;
-				if (remainsFeasible)
-				{
-					assign(index, claim);
-					return true;
-				}
-			}
-			return false;
-		}
-		// Match priority-ordered singleton echoes by text before falling
-		// back to the oldest feasible send, including after a text edit.
-		bool assigned = (claim.preferText && tryAssign(true)) || tryAssign(false);
-		assert(assigned, "feasible Claude queue claim must have an eligible enqueue");
-	}
-
-	foreach (i, claim; claims)
-	{
-		// Remaining withdrawals have nested deadlines. Processing the
-		// earliest one first preserves feasibility for every later one.
-		if (resolved[i])
-			continue;
-		bool assigned;
-		foreach_reverse (index, enqueue; enqueues)
-			if (!taken[index] && enqueue.line < claim.deadline)
-			{
-				assign(index, claim);
-				assigned = true;
-				break;
-			}
-		assert(assigned, "Claude withdrawal must have an eligible enqueue");
-	}
+			matching.commit(i, result.outcomes);
 	return result;
 }
 
@@ -277,7 +212,16 @@ bool[int] claudeQueueRecordsDependentOn(string content, scope bool delegate(int 
 
 private:
 
-struct Entry { int line; string text; }
+struct Evidence
+{
+	string text;
+	bool contentless;
+}
+
+struct Entry { int line; Evidence evidence; }
+
+enum PromptKind { text, blocks }
+struct AttachmentPrompt { int line; JSONFragment value; }
 struct Dequeue
 {
 	int line;
@@ -302,18 +246,20 @@ struct Claim
 	ClaimKind kind;
 	int deadline;
 	int outcomeLine;
-	string text;
+	Evidence evidence;
 	string nativeUuid;
 	bool preferText;
+	bool acceptsOmittedContent;
 
-	bool isTextConstrained() const
+	bool isEvidenceConstrained() const
 	{
 		return kind == ClaimKind.steering || kind == ClaimKind.transfer;
 	}
 
 	bool accepts(Entry enqueue) const
 	{
-		return !isTextConstrained || enqueue.text == text;
+		return !isEvidenceConstrained || enqueue.evidence == evidence
+			|| (acceptsOmittedContent && enqueue.evidence.contentless);
 	}
 
 	ClaudeQueueOutcomeKind outcomeKind() const
@@ -338,6 +284,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 	ClaudeHistoryRowEligibility eligibility;
 	Run run;
 	int[string] firstEnqueue;
+	AttachmentPrompt[][string] attachmentPrompts;
 	bool legacy = true;
 
 	void closeRun()
@@ -351,7 +298,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 					dequeue.line, dequeue.line);
 			else
 				claims ~= Claim(ClaimKind.consumption, dequeue.line, dequeue.echoLine,
-					dequeue.text, dequeue.uuid, dequeue.preferText);
+					Evidence(dequeue.text), dequeue.uuid, dequeue.preferText);
 		}
 		run = Run.init;
 	}
@@ -368,6 +315,8 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 		}
 		auto row = Row.parse(line, lineNum, run.dequeues.length > 0);
 		eligibility.remember(line, row.uuid, row.operation, row.reason, row.commandUuid);
+		if (row.attachmentSource.length)
+			attachmentPrompts[row.attachmentSource] ~= AttachmentPrompt(lineNum, row.attachmentPrompt);
 		// Some bookkeeping rows omit the CLI version.
 		if (row.version_.length > 0)
 			legacy = versionBefore(row.version_, 2, 1, 250, lineNum);
@@ -457,13 +406,15 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			continue;
 		}
 
+		// Pinned Claude 2.1.330 uses the same content extractor and logger for enqueues and editor pops.
+		auto queueEvidence = Evidence(row.queueContent, row.omittedQueueContent);
 		switch (row.operation)
 		{
 		case "enqueue":
 			// Enqueues can arrive while Claude prepares the echo.
 			auto content = row.queueContent;
-			enqueues ~= Entry(lineNum, content);
-			if (content !in firstEnqueue)
+			enqueues ~= Entry(lineNum, queueEvidence);
+			if (!row.omittedQueueContent && content !in firstEnqueue)
 				firstEnqueue[content] = lineNum;
 			break;
 		case "dequeue":
@@ -483,7 +434,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 				identities.check(row.commandUuid, null, lineNum, "commandUuid");
 				identities.record(row.commandUuid, null);
 				claims ~= Claim(ClaimKind.steering, lineNum, lineNum,
-					row.queueContent, row.commandUuid);
+					Evidence(row.queueContent), row.commandUuid);
 			}
 			else if (enqueues.length > claims.length)
 				claims ~= Claim(ClaimKind.legacyRemoved, lineNum, lineNum);
@@ -493,65 +444,196 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			// A pop returns the named entry to the editor. Some old CLIs
 			// duplicated the bookkeeping row after the queue was empty.
 			if (enqueues.length > claims.length)
-				claims ~= Claim(ClaimKind.transfer, lineNum, lineNum, row.queueContent);
+				claims ~= Claim(ClaimKind.transfer, lineNum, lineNum, queueEvidence);
 			break;
 		default:
 			break;
 		}
 	}
 	closeRun();
+	// The attachment can precede or follow the remove.
+	foreach (ref claim; claims)
+	{
+		if (claim.kind != ClaimKind.steering)
+			continue;
+		auto prompts = claim.nativeUuid in attachmentPrompts;
+		if (prompts is null)
+			continue;
+		enum field = "attachment.prompt";
+		PromptKind firstKind;
+		foreach (index, prompt; *prompts)
+		{
+			auto kind = validateClaudeQueuePrompt(prompt.value.json, prompt.line, true, field);
+			if (index == 0)
+				firstKind = kind;
+			else if (kind != firstKind)
+				throw new ClaudeQueueHistoryError("Conflicting Claude queue prompt kinds", prompt.line, field);
+		}
+		claim.acceptsOmittedContent = firstKind == PromptKind.blocks;
+	}
 	return claims;
 }
 
-bool feasible(const Entry[] enqueues, const bool[] taken,
-	const Claim[] claims, const bool[] resolved)
+struct QueueMatching
 {
-	import std.algorithm : isSorted;
-	assert(isSorted!((a, b) => a.deadline < b.deadline)(claims),
-		"Claude queue claims must be in deadline order");
+	private enum unmatched = size_t.max;
+	private enum omitted = Evidence(null, true);
 
-	// Reserve the latest eligible row for every text-constrained claim.
-	// In any complete matching, moving a text-constrained claim to a later
-	// same-text row frees its earlier row for that row's former owner.
-	size_t[][string] byText;
-	auto used = taken.dup;
-	size_t next;
-	foreach (i, claim; claims)
+	private const Entry[] enqueues;
+	private const Claim[] claims;
+	private size_t[] owner, match;
+	private bool[] committed;
+
+	this(const Entry[] enqueues, const Claim[] claims)
 	{
-		if (resolved[i] || !claim.isTextConstrained)
-			continue;
-		while (next < enqueues.length && enqueues[next].line < claim.deadline)
-		{
-			if (!used[next])
-				byText[enqueues[next].text] ~= next;
-			++next;
-		}
-		auto matching = claim.text in byText;
-		if (matching is null || matching.length == 0)
-			return false;
-		used[(*matching)[$ - 1]] = true;
-		*matching = (*matching)[0 .. $ - 1];
+		import std.algorithm : isSorted;
+		assert(isSorted!((a, b) => a.deadline < b.deadline)(claims));
+		this.enqueues = enqueues;
+		this.claims = claims;
+		owner = new size_t[enqueues.length];
+		owner[] = unmatched;
+		match = new size_t[claims.length];
+		match[] = unmatched;
+		committed = new bool[claims.length];
 	}
 
-	// Anonymous claims can use any free prefix row, so counting the
-	// supply at each strict deadline is sufficient (Hall's condition).
-	size_t available;
-	next = 0;
-	foreach (i, claim; claims)
+	private size_t preferred(size_t index, const size_t[] routes = null, bool freeOnly = false)
 	{
-		if (resolved[i] || claim.isTextConstrained)
-			continue;
-		while (next < enqueues.length && enqueues[next].line < claim.deadline)
+		auto claim = claims[index];
+		auto fallback = unmatched;
+		foreach (offset; 0 .. enqueues.length)
 		{
-			if (!used[next])
-				++available;
-			++next;
+			auto candidate = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
+			auto enqueue = enqueues[candidate];
+			if (enqueue.line >= claim.deadline)
+			{
+				if (claim.kind != ClaimKind.withdrawal)
+					break;
+				continue;
+			}
+			auto occupant = owner[candidate];
+			if ((occupant != unmatched && (freeOnly || committed[occupant])) || !claim.accepts(enqueue)
+				|| (routes !is null && routes[candidate] == unmatched))
+				continue;
+			if (!claim.preferText || enqueue.evidence == claim.evidence)
+				return candidate;
+			if (fallback == unmatched)
+				fallback = candidate;
 		}
-		if (available == 0)
-			return false;
-		--available;
+		return fallback;
 	}
-	return true;
+
+	// Walk backwards from all free enqueues (including the claim's old
+	// seat). Each reached enqueue can free the seat of any movable claim
+	// that accepts it. The deadline-ordered buckets let each claim be
+	// visited at most once per accepted class during the search.
+	private size_t[] findRoutes(size_t root)
+	{
+		size_t[][Evidence] byEvidence;
+		size_t[] unrestricted;
+		foreach (index, claim; claims)
+		{
+			if (index == root || committed[index] || match[index] == unmatched)
+				continue;
+			if (!claim.isEvidenceConstrained)
+				unrestricted ~= index;
+			else
+			{
+				byEvidence[claim.evidence] ~= index;
+				if (claim.acceptsOmittedContent)
+					byEvidence[omitted] ~= index;
+			}
+		}
+
+		auto routes = new size_t[enqueues.length];
+		routes[] = unmatched;
+		size_t[] pending;
+		foreach (index, occupant; owner)
+			if (occupant == unmatched || occupant == root)
+			{
+				routes[index] = index;
+				pending ~= index;
+			}
+
+		void reach(ref size_t[] bucket, size_t index)
+		{
+			while (bucket.length && claims[bucket[$ - 1]].deadline > enqueues[index].line)
+			{
+				auto seat = match[bucket[$ - 1]];
+				bucket = bucket[0 .. $ - 1];
+				if (routes[seat] == unmatched)
+				{
+					routes[seat] = index;
+					pending ~= seat;
+				}
+			}
+		}
+
+		for (size_t next = 0; next < pending.length; ++next)
+		{
+			auto index = pending[next];
+			reach(unrestricted, index);
+			if (auto bucket = enqueues[index].evidence in byEvidence)
+				reach(*bucket, index);
+		}
+		return routes;
+	}
+
+	private bool place(size_t index)
+	{
+		auto target = preferred(index);
+		if (target == unmatched)
+			return false;
+		auto previous = match[index];
+		if (target == previous)
+			return true;
+
+		size_t[] routes;
+		if (owner[target] != unmatched)
+		{
+			routes = findRoutes(index);
+			target = preferred(index, routes);
+			if (target == unmatched)
+				return false;
+		}
+		if (previous != unmatched)
+			owner[previous] = unmatched;
+
+		auto moving = index;
+		while (true)
+		{
+			auto occupant = owner[target];
+			owner[target] = moving;
+			match[moving] = target;
+			if (occupant == unmatched)
+				return true;
+			moving = occupant;
+			target = routes[target];
+		}
+	}
+
+	// Any free eligible enqueue extends the prefix matching. Preference
+	// becomes binding only when committing against the complete matching.
+	bool extend(size_t index)
+	{
+		auto target = preferred(index, null, true);
+		if (target == unmatched)
+			return place(index);
+		owner[target] = index;
+		match[index] = target;
+		return true;
+	}
+
+	void commit(size_t index, ref ClaudeQueueOutcome[int] outcomes)
+	{
+		auto placed = place(index);
+		assert(placed, "feasible Claude queue claim must have an eligible enqueue");
+		committed[index] = true;
+		auto claim = claims[index];
+		outcomes[enqueues[match[index]].line] = ClaudeQueueOutcome(
+			claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
+			claim.kind == ClaimKind.consumption ? claim.deadline : 0);
+	}
 }
 
 enum RowKind { other, queueOperation, user, assistant }
@@ -565,6 +647,9 @@ struct Row
 	string uuid;
 	string commandUuid;
 	string queueContent;
+	bool omittedQueueContent;
+	string attachmentSource;
+	JSONFragment attachmentPrompt;
 	string[] members;
 	string text;
 	bool canonicalUser;
@@ -583,7 +668,7 @@ struct Row
 
 		@JSONPartial static struct Header
 		{
-			@JSONOptional JSONFragment type, uuid, mergedSendUuids, parent_tool_use_id, isSidechain;
+			@JSONOptional JSONFragment type, uuid, mergedSendUuids, parent_tool_use_id, isSidechain, attachment;
 			@JSONOptional @JSONName("version") JSONFragment version_;
 		}
 		Row row;
@@ -616,11 +701,29 @@ struct Row
 			row.operation = claudeQueueString(op.operation, lineNum, "operation");
 			row.reason = claudeQueueString(op.reason, lineNum, "reason");
 			row.queueContent = claudeQueueString(op.content, lineNum, "content");
+			row.omittedQueueContent = !op.content.json.length;
 			row.commandUuid = claudeQueueString(op.commandUuid, lineNum, "commandUuid",
 				row.reason != "absorbed_mid_turn");
 			if (row.reason == "absorbed_mid_turn" && op.commandUuid.json.length)
 				requireClaudeQueueUuid(row.commandUuid, lineNum, "commandUuid");
 			claudeQueueString(op.subtype, lineNum, "subtype");
+		}
+		else if (type == "attachment")
+		{
+			@JSONPartial static struct Attachment
+			{
+				@JSONOptional string type, source_uuid;
+				@JSONOptional JSONFragment prompt;
+			}
+			Attachment attachment;
+			try attachment = jsonParse!Attachment(header.attachment.json);
+			catch (Exception)
+				return row;
+			if (attachment.type == "queued_command")
+			{
+				row.attachmentSource = attachment.source_uuid;
+				row.attachmentPrompt = attachment.prompt;
+			}
 		}
 		else if (runOpen && type == "assistant")
 		{
@@ -780,7 +883,8 @@ struct Row
 }
 
 /// Validate the complete payload once a row is selected as a queue prompt.
-private void validateClaudeQueuePrompt(string content, int line, bool allowEmptyText = false)
+private PromptKind validateClaudeQueuePrompt(string content, int line, bool allowEmptyText = false,
+	string field = "message.content")
 {
 	import std.format : format;
 
@@ -792,19 +896,19 @@ private void validateClaudeQueuePrompt(string content, int line, bool allowEmpty
 	}
 	if (content.length && content[0] == '"')
 	{
-		requireText(JSONFragment(content), "message.content", allowEmptyText);
-		return;
+		requireText(JSONFragment(content), field, allowEmptyText);
+		return PromptKind.text;
 	}
 	if (!content.length || content[0] != '[')
-		throw new ClaudeQueueHistoryError("Claude queue prompt requires content", line, "message.content");
+		throw new ClaudeQueueHistoryError("Claude queue prompt requires content", line, field);
 	@JSONPartial static struct Block { @JSONOptional JSONFragment type, text, source; }
 	@JSONPartial static struct Source { @JSONOptional JSONFragment data, media_type; }
-	auto blocks = claudeQueueProbe!(JSONFragment[])(content, line, "message.content");
+	auto blocks = claudeQueueProbe!(JSONFragment[])(content, line, field);
 	if (!blocks.length)
-		throw new ClaudeQueueHistoryError("Claude queue prompt requires a block", line, "message.content");
+		throw new ClaudeQueueHistoryError("Claude queue prompt requires a block", line, field);
 	foreach (index, value; blocks)
 	{
-		auto path = format!"message.content[%d]"(index);
+		auto path = format!"%s[%d]"(field, index);
 		auto block = claudeQueueObject!Block(value, line, path);
 		switch (claudeQueueString(block.type, line, path ~ ".type", false))
 		{
@@ -820,6 +924,7 @@ private void validateClaudeQueuePrompt(string content, int line, bool allowEmpty
 				throw new ClaudeQueueHistoryError("Unsupported Claude queue prompt block", line, path ~ ".type");
 		}
 	}
+	return PromptKind.blocks;
 }
 
 /// The strict user decoder used by replay and live merge admission.
@@ -1341,13 +1446,13 @@ unittest
 			foreach (offset; 0 .. enqueues.length)
 			{
 				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-				if (claim.preferText && enqueues[i].text == claim.text)
+				if (claim.preferText && enqueues[i].evidence == claim.evidence)
 					order ~= i;
 			}
 			foreach (offset; 0 .. enqueues.length)
 			{
 				auto i = claim.kind == ClaimKind.withdrawal ? enqueues.length - 1 - offset : offset;
-				if (!claim.preferText || enqueues[i].text != claim.text)
+				if (!claim.preferText || enqueues[i].evidence != claim.evidence)
 					order ~= i;
 			}
 			foreach (i; order)
@@ -1355,7 +1460,8 @@ unittest
 				auto entry = enqueues[i];
 				if (used[i] || entry.line >= claim.deadline
 					|| ((claim.kind == ClaimKind.steering || claim.kind == ClaimKind.transfer)
-						&& claim.text != entry.text))
+						&& claim.evidence != entry.evidence
+						&& !(claim.acceptsOmittedContent && entry.evidence.contentless)))
 					continue;
 				used[i] = true;
 				if (search(next + 1))
@@ -1376,7 +1482,7 @@ unittest
 	}
 
 	string[] history = [intro];
-	void enumerate(size_t remaining, size_t alphabetSize)
+	void enumerate(size_t remaining, const(string)[] rows)
 	{
 		ClaudeQueueOutcome[int] expected, actual;
 		auto complete = reference(history, expected);
@@ -1391,16 +1497,21 @@ unittest
 			assert(actual == expected, content);
 		if (remaining == 0)
 			return;
-		foreach (row; alphabet[0 .. alphabetSize])
+		foreach (row; rows)
 		{
 			history ~= row;
-			enumerate(remaining - 1, alphabetSize);
+			enumerate(remaining - 1, rows);
 			history.length--;
 		}
 	}
 
-	enumerate(5, alphabet.length - 3);
-	enumerate(4, alphabet.length);
+	enumerate(5, alphabet[0 .. $ - 3]);
+	enumerate(4, alphabet);
+
+	enum omittedEnqueue = `{"type":"queue-operation","operation":"enqueue"}`;
+	enum attachmentA = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"00000000-0000-4000-8000-00000000000a","prompt":[{"type":"text","text":"A"}]}}`;
+	enum attachmentB = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"00000000-0000-4000-8000-00000000000b","prompt":[{"type":"text","text":"B"}]}}`;
+	enumerate(6, [alphabet[0], alphabet[5], alphabet[6], omittedEnqueue, attachmentA, attachmentB]);
 }
 
 
@@ -1696,4 +1807,313 @@ unittest
 
 	auto outcomes = classifyClaudeQueueRecords(claudeWrappedPeerHistory.join("\n"), null).outcomes;
 	assert(outcomes[1] == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.turnStart, 3, "00000000-0000-4000-8000-00000000000e", 2));
+}
+
+version (unittest)
+{
+	private struct ClaudeContentlessSteeringHistory
+	{
+		enum start = `{"type":"user","version":"2.1.330","uuid":"u1","message":{"role":"user","content":"Start"}}`;
+		// Queue rows reduced from a Claude 2.1.330 parallel-tool probe.
+		enum omittedEnqueue = `{"type":"queue-operation","operation":"enqueue"}`;
+		enum blockUuid = "00000000-0000-4000-8000-000000000001";
+		enum textUuid = "00000000-0000-4000-8000-000000000002";
+		enum promptText = `"cydo-midstream-probe-steer"`;
+		enum blockPrompt = `[{"type":"text","text":` ~ promptText
+			~ `},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAen63NgAAAAASUVORK5CYII="}}]`;
+
+		static string enqueue(string content)
+		{
+			return `{"type":"queue-operation","operation":"enqueue","content":` ~ content ~ "}";
+		}
+
+		static string remove(string uuid, string content)
+		{
+			return `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":`
+				~ content ~ `,"commandUuid":"` ~ uuid ~ `"}`;
+		}
+
+		static string attachment(string uuid, string prompt, string entrypoint = "sdk-cli")
+		{
+			return `{"type":"attachment","entrypoint":"` ~ entrypoint
+				~ `","attachment":{"type":"queued_command","source_uuid":"`
+				~ uuid ~ `","prompt":` ~ prompt ~ "}}";
+		}
+	}
+}
+
+@("Claude replay attributes block and text steering in either attachment order")
+unittest
+{
+	import std.array : join;
+	import std.format : format;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum blockRemove = History.remove(History.blockUuid, History.promptText);
+	enum blockAttachment = History.attachment(History.blockUuid, History.blockPrompt);
+	foreach (blockRemoveLine; [4, 6])
+	{
+		auto rows = [
+			History.start,
+			History.omittedEnqueue,
+			History.enqueue(History.promptText),
+			blockRemoveLine == 4 ? blockRemove : blockAttachment,
+			History.remove(History.textUuid, History.promptText),
+			blockRemoveLine == 6 ? blockRemove : blockAttachment,
+			History.attachment(History.textUuid, History.promptText),
+		];
+
+		auto actual = classifyClaudeQueueRecords(rows.join("\n"), null).outcomes;
+		auto expected = [
+			2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, blockRemoveLine, History.blockUuid),
+			3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 5, History.textUuid),
+		];
+		assert(actual == expected, format!"Expected %s, got %s"(expected, actual));
+	}
+}
+
+@("Claude queue rejects a contentless enqueue after its steering remove")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+		History.start,
+		History.remove(History.blockUuid, History.promptText),
+		History.omittedEnqueue,
+		History.attachment(History.blockUuid, History.blockPrompt),
+	].join("\n"), null));
+	assert(error !is null && error.physicalLine.get == 2);
+	assert(error.msg.endsWith("field content]"));
+}
+
+@("Claude queue leaves malformed unlinked attachment metadata to context replay")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	foreach (attachment; [
+		`{"type":"queued_command","source_uuid":42}`,
+		`{"type":42,"source_uuid":"` ~ History.blockUuid ~ `"}`,
+		`[]`,
+	])
+	{
+		auto outcomes = classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(History.promptText),
+			History.remove(History.blockUuid, History.promptText),
+			`{"type":"attachment","attachment":` ~ attachment ~ "}",
+		].join("\n"), null).outcomes;
+		assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.blockUuid)]);
+	}
+}
+
+@("Claude queue requires an exact attachment link for contentless steering")
+unittest
+{
+	import std.array : join;
+	import std.exception : assertThrown;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	auto rows = [
+		History.start,
+		History.omittedEnqueue,
+		History.remove(History.blockUuid, History.promptText),
+	];
+	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+	rows ~= History.attachment(History.textUuid, History.blockPrompt);
+	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(rows.join("\n"), null));
+}
+
+@("Claude queue distinguishes recorded empty text from omitted enqueue content")
+unittest
+{
+	import std.array : join;
+	import std.exception : assertThrown;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum empty = `""`;
+	enum emptyRemove = History.remove(History.textUuid, empty);
+	auto outcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.omittedEnqueue,
+		History.enqueue(empty),
+		emptyRemove,
+	].join("\n"), null).outcomes;
+	assert(outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.textUuid),
+	]);
+	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+		History.start,
+		History.omittedEnqueue,
+		emptyRemove,
+	].join("\n"), null));
+	assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(empty),
+		History.remove(History.blockUuid, History.promptText),
+		History.attachment(History.blockUuid, History.blockPrompt),
+	].join("\n"), null));
+}
+
+@("Claude queue links escaped attachment types and UUIDs by decoded value")
+unittest
+{
+	import std.array : join;
+	import std.string : replace;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum escapedUuid = `\u0030` ~ History.blockUuid[1 .. $];
+	auto literal = History.attachment(History.blockUuid, History.blockPrompt);
+	auto escaped = History.attachment(escapedUuid, History.blockPrompt)
+		.replace("queued_command", `queued_\u0063ommand`);
+	auto rows = [
+		History.start,
+		History.omittedEnqueue,
+		History.remove(History.blockUuid, History.promptText),
+		escaped,
+	];
+	auto expected = [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.blockUuid)];
+	assert(classifyClaudeQueueRecords(rows.join("\n"), null).outcomes == expected);
+	rows[2] = History.remove(escapedUuid, History.promptText);
+	rows[3] = literal;
+	assert(classifyClaudeQueueRecords(rows.join("\n"), null).outcomes == expected);
+	rows[3] = escaped;
+	assert(classifyClaudeQueueRecords(rows.join("\n"), null).outcomes == expected);
+	rows ~= literal;
+	assert(classifyClaudeQueueRecords(rows.join("\n"), null).outcomes == expected);
+}
+
+@("Claude queue rejects malformed linked prompts at their attachment line")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	auto missing = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"`
+		~ History.blockUuid ~ `"}}`;
+	foreach (index, attachment; [
+		History.attachment(History.blockUuid, "[42]"),
+		History.attachment(History.blockUuid, "{}"),
+		missing,
+	])
+	{
+		auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(History.promptText),
+			attachment,
+			History.remove(History.blockUuid, History.promptText),
+		].join("\n"), null));
+		assert(error !is null && error.physicalLine.get == 3);
+		assert(error.msg.endsWith(index == 0 ? "field attachment.prompt[0]]" : "field attachment.prompt]"));
+	}
+}
+
+@("Claude queue rejects contradictory prompt kinds at the second linked attachment")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	foreach (prompts; [[History.blockPrompt, History.promptText], [History.promptText, History.blockPrompt]])
+	{
+		auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+			History.start,
+			History.omittedEnqueue,
+			History.attachment(History.blockUuid, prompts[0]),
+			History.remove(History.blockUuid, History.promptText),
+			History.attachment(History.blockUuid, prompts[1]),
+		].join("\n"), null));
+		assert(error !is null && error.physicalLine.get == 5);
+		assert(error.msg.endsWith("field attachment.prompt]"));
+	}
+}
+
+@("Claude editor pops distinguish omitted content from empty text")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum emptyEnqueue = History.enqueue(`""`);
+	foreach (operation; ["popAll", "popOne"])
+	{
+		auto pop = `{"type":"queue-operation","operation":"` ~ operation ~ `"`;
+		auto omittedPop = pop ~ "}";
+		auto emptyPop = pop ~ `,"content":""}`;
+		auto outcomes = classifyClaudeQueueRecords([
+			History.start, History.omittedEnqueue, omittedPop,
+		].join("\n"), null).outcomes;
+		assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 3)]);
+
+		foreach (mismatch; [
+			[emptyEnqueue, omittedPop],
+			[History.omittedEnqueue, emptyPop],
+			[History.omittedEnqueue, pop ~ `,"content":null}`],
+		])
+		{
+			auto error = collectException!ClaudeQueueHistoryError(classifyClaudeQueueRecords([
+				History.start, mismatch[0], mismatch[1],
+			].join("\n"), null));
+			assert(error !is null && error.physicalLine.get == 3);
+			assert(error.msg.endsWith("field content]"));
+		}
+
+		outcomes = classifyClaudeQueueRecords([
+			History.start, emptyEnqueue, History.omittedEnqueue, omittedPop, emptyPop,
+		].join("\n"), null).outcomes;
+		assert(outcomes == [
+			2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 5),
+			3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.cancelled, 4),
+		]);
+	}
+}
+
+@("Claude interactive block steering can claim its recorded text enqueue")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	foreach (entrypoint; ["cli", "sdk-cli"])
+	{
+		auto outcomes = classifyClaudeQueueRecords([
+			History.start,
+			History.enqueue(History.promptText),
+			History.remove(History.blockUuid, History.promptText),
+			History.attachment(History.blockUuid, History.blockPrompt, entrypoint),
+		].join("\n"), null).outcomes;
+		assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3, History.blockUuid)]);
+	}
+}
+
+@("Claude queue keeps complete matching when block steering could take an exact-text enqueue")
+unittest
+{
+	import std.array : join;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	auto outcomes = classifyClaudeQueueRecords([
+		History.start,
+		History.enqueue(History.promptText),
+		History.omittedEnqueue,
+		History.remove(History.blockUuid, History.promptText),
+		History.attachment(History.blockUuid, History.blockPrompt),
+		History.remove(History.textUuid, History.promptText),
+	].join("\n"), null).outcomes;
+	assert(outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 6, History.textUuid),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4, History.blockUuid),
+	]);
 }
