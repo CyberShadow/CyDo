@@ -1,4 +1,5 @@
 import type { HookOutput } from "../types";
+import { MessageBox } from "./MessageBox";
 import { Markdown } from "./Markdown";
 
 export function TaskDiagnosticView({
@@ -14,10 +15,10 @@ export function TaskDiagnosticView({
 }) {
   if (severity === "info")
     return (
-      <div class="message system-status-message diagnostic-message diagnostic-info">
+      <MessageBox class="system-status-message diagnostic-message diagnostic-info">
         <div class="system-message-label">{subject}</div>
         <Markdown text={body} />
-      </div>
+      </MessageBox>
     );
   const blockClass = severity === "error" ? "error-block" : "warning-block";
   const labelClass =

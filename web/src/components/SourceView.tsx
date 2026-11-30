@@ -10,6 +10,7 @@ import type { DisplayMessage } from "../types";
 import type { AgnosticEvent } from "../protocol";
 import { useHighlight, renderHighlightedSource } from "../highlight";
 import { CopyButton } from "./CopyButton";
+import { MessageBox } from "./MessageBox";
 import editIcon from "../icons/edit.svg?raw";
 
 export const ReplacementEventsContext = createContext<
@@ -280,14 +281,14 @@ export function SourceView({
   if (seqs.length === 0) {
     const text = JSON.stringify(msg.rawSource ?? msg, jsonReplacer, 2);
     return (
-      <div class="message source-view">
+      <MessageBox class="source-view">
         <HighlightedJson text={text} />
-      </div>
+      </MessageBox>
     );
   }
 
   return (
-    <div class="message source-view">
+    <MessageBox class="source-view">
       {events.map((event, i) => (
         <EventItem
           key={seqs[i] ?? i}
@@ -298,6 +299,6 @@ export function SourceView({
           onEditRaw={onEditRaw}
         />
       ))}
-    </div>
+    </MessageBox>
   );
 }

@@ -3,6 +3,7 @@ import { renderedUserContentTypes } from "../toolResultFields";
 import { ExtraFields } from "./ExtraFields";
 import type { DisplayMessage } from "../types";
 import { isHeicType } from "../imageSniff";
+import { MessageBox } from "./MessageBox";
 import { Markdown } from "./Markdown";
 
 interface Props {
@@ -58,8 +59,8 @@ export function UserMessage({ message }: Props) {
       : "";
 
   return (
-    <div
-      class={`message user-message${ackClass}${pendingClass}${
+    <MessageBox
+      class={`user-message${ackClass}${pendingClass}${
         isMultipart ? " multipart-user-message" : ""
       }${
         message.isMeta ? " meta-message" : ""
@@ -108,6 +109,6 @@ export function UserMessage({ message }: Props) {
           ),
         )}
       <ExtraFields extras={message.extraFields} />
-    </div>
+    </MessageBox>
   );
 }

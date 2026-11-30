@@ -1,11 +1,12 @@
 import { h } from "preact";
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useContext, useEffect, useMemo, useState } from "preact/hooks";
 import type { SourceNode } from "../lib/sourceTree";
 import {
   buildSourceRenderPieces,
   type SourceRenderPiece,
 } from "../lib/sourceTreeRenderPlan";
 import {
+  HighlightGateContext,
   highlightedSourceRows,
   tokenize,
   useHighlight,
@@ -24,6 +25,7 @@ import { SourceRenderedToggle } from "./file-preview/SourceRenderedToggle";
 type InlinePiece = Extract<SourceRenderPiece, { kind: "inline" }>;
 
 function useInlineHighlights(blocks: RenderBlock[]) {
+  const gate = useContext(HighlightGateContext);
   const sources = useMemo(
     () => [
       ...new Set(
@@ -43,8 +45,11 @@ function useInlineHighlights(blocks: RenderBlock[]) {
     tokens: ReadonlyMap<SourceNode, ThemedToken[] | null>;
   } | null>(null);
 
+  const matches =
+    highlighted?.sources === sources && highlighted.theme === theme;
+
   useEffect(() => {
-    if (sources.length === 0) return;
+    if (!gate || sources.length === 0 || matches) return;
     let active = true;
     void Promise.all(
       sources.map(async (source) => {
@@ -58,11 +63,9 @@ function useInlineHighlights(blocks: RenderBlock[]) {
     return () => {
       active = false;
     };
-  }, [sources, theme]);
+  }, [sources, theme, gate, matches]);
 
-  return highlighted?.sources === sources && highlighted.theme === theme
-    ? highlighted.tokens
-    : null;
+  return matches ? highlighted.tokens : null;
 }
 
 function renderInlineTokens(piece: InlinePiece, tokens: ThemedToken[]) {

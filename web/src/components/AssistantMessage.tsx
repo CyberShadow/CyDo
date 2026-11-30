@@ -15,6 +15,7 @@ import { hasAnsi, renderAnsi } from "../ansi";
 import { StickyScroll } from "./StickyScroll";
 import { SourceView } from "./SourceView";
 import { useDevMode } from "../devMode";
+import { MessageBox } from "./MessageBox";
 import viewSourceIcon from "../icons/view-source.svg?raw";
 
 function shallowArrayEqual<T>(a: T[], b: T[]): boolean {
@@ -225,8 +226,8 @@ export const AssistantMessage = memo(
         }
       : {};
     return (
-      <div
-        class={`message assistant-message${isStreaming ? " streaming" : ""}${
+      <MessageBox
+        class={`assistant-message${isStreaming ? " streaming" : ""}${
           isSynthetic ? " synthetic-message" : ""
         }${message.retracted ? " retracted-message" : ""}`}
       >
@@ -483,7 +484,7 @@ export const AssistantMessage = memo(
           );
         })}
         <ExtraFields extras={message.extraFields} />
-      </div>
+      </MessageBox>
     );
   },
   (prev, next) =>

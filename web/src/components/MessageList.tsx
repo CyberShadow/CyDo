@@ -42,6 +42,7 @@ import undoFileRevertIcon from "../icons/undo-file-revert.svg?raw";
 import sunIcon from "../icons/sun.svg?raw";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
+import { MessageBox } from "./MessageBox";
 import closeIcon from "../icons/close.svg?raw";
 
 interface Props {
@@ -221,10 +222,10 @@ function SummaryMessageView({ message }: { message: DisplayMessage }) {
     .join("\n");
 
   return (
-    <div class="message summary-message">
+    <MessageBox class="summary-message">
       <div class="summary-header">Session Summary</div>
       <Markdown text={text} class="summary-text" />
-    </div>
+    </MessageBox>
   );
 }
 
@@ -353,8 +354,8 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
   const { body, otherVars } = display;
 
   return (
-    <div
-      class={`message user-message system-user-message${meta.severity === "error" ? " severity-error" : ""}${message.pending ? " pending" : ""}`}
+    <MessageBox
+      class={`user-message system-user-message${meta.severity === "error" ? " severity-error" : ""}${message.pending ? " pending" : ""}`}
     >
       <div class="system-user-header">
         <svg
@@ -406,7 +407,7 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
         <summary>Full message</summary>
         <CodePre copyText={text}>{text}</CodePre>
       </details>
-    </div>
+    </MessageBox>
   );
 }
 

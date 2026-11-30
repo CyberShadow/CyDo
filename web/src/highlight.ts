@@ -5,13 +5,15 @@ import {
 } from "shiki";
 import type { Highlighter } from "shiki";
 import { getTokenStyleObject } from "@shikijs/core";
-import { h, Fragment } from "preact";
-import { useState, useEffect } from "preact/hooks";
+import { createContext, h, Fragment } from "preact";
+import { useContext, useState, useEffect } from "preact/hooks";
 import { langFromPath } from "./highlightLanguages.mjs";
 import { useCurrentTheme } from "./useTheme";
 import { splitOutputRows } from "./lib/outputPlan";
 
 export type { ThemedToken };
+
+export const HighlightGateContext = createContext(true);
 
 let highlighterPromise: Promise<Highlighter> | null = null;
 
@@ -63,6 +65,7 @@ export function useHighlight(
   code: string | null | undefined,
   lang: string | null | undefined,
 ): ThemedToken[][] | null {
+  const gate = useContext(HighlightGateContext);
   const appTheme = useCurrentTheme();
   const shikiTheme: ShikiTheme =
     appTheme === "light" ? "github-light" : "github-dark";
@@ -73,8 +76,13 @@ export function useHighlight(
     tokens: ThemedToken[][] | null;
   } | null>(null);
 
+  const matches =
+    highlighted?.code === code &&
+    highlighted?.lang === lang &&
+    highlighted?.theme === shikiTheme;
+
   useEffect(() => {
-    if (!code || !lang) return;
+    if (!gate || !code || !lang || matches) return;
     let cancelled = false;
     setHighlighted(null);
     void tokenize(code, lang, shikiTheme).then((tokens) => {
@@ -83,13 +91,9 @@ export function useHighlight(
     return () => {
       cancelled = true;
     };
-  }, [code, lang, shikiTheme]);
+  }, [code, lang, shikiTheme, gate, matches]);
 
-  return highlighted?.code === code &&
-    highlighted?.lang === lang &&
-    highlighted?.theme === shikiTheme
-    ? highlighted.tokens
-    : null;
+  return matches ? highlighted.tokens : null;
 }
 
 export function tokenStyle({
