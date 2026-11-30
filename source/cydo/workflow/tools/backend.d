@@ -37,7 +37,7 @@ import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
-import cydo.mcp.tools : AskQuestion, LaunchedTask, ToolsBackend,
+import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
 import cydo.protocol : AnswerResult, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, QuestionResult, TaskOverrides, decomposeToolName;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -292,7 +292,12 @@ final class WorkflowToolsBackend : ToolsBackend
 {
 private:
 	WorkflowToolsHost host_;
-	Promise!(McpResult)[int] pendingAskUserQuestions_;
+	struct PendingAskUserQuestion
+	{
+		Promise!McpResult promise;
+		AskQuestion[] questions;
+	}
+	PendingAskUserQuestion[int] pendingAskUserQuestions_;
 	struct QueuedPermissionPrompt
 	{
 		PermissionPrompt prompt;
@@ -744,7 +749,7 @@ public:
 		}
 
 		auto promise = new Promise!McpResult;
-		pendingAskUserQuestions_[tid] = promise;
+		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions);
 
 		auto toolUseId = format!"ask_%d"(tid);
 		auto questionsJson = toJson(questions);
@@ -1406,6 +1411,10 @@ public:
 
 	void handleAskUserResponse(WsMessage json)
 	{
+		import std.algorithm : any, canFind;
+		import std.json : JSONOptions, parseJSON;
+		import std.string : stripRight;
+
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
@@ -1415,6 +1424,67 @@ public:
 		if (pending is null)
 			return;
 
+		// Retain duplicate members so the field counts reject them.
+		auto payload = parseJSON(jsonParse!string(json.content.json),
+			JSONOptions.strictParsing | JSONOptions.preserveObjectOrder);
+		auto fields = payload.orderedObject;
+		enforce(fields.length == 1 && (fields[0].key == "answers" || fields[0].key == "error"),
+			"AskUserQuestion response requires exactly one of answers or error");
+		auto field = &fields[0];
+		McpResult result;
+		if (field.key == "error")
+		{
+			auto error = field.value.str;
+			enforce(error.length > 0, "AskUserQuestion response error must be non-empty");
+			result = McpResult(error, true);
+		}
+		else
+		{
+			auto submitted = field.value.array;
+			enforce(submitted.length == pending.questions.length,
+				"AskUserQuestion response count must match question count");
+
+			AskUserQuestionAnswers value;
+			value.answers.length = submitted.length;
+			foreach (i, ref answer; submitted)
+			{
+				auto question = &pending.questions[i];
+				auto answerFields = answer.objectNoRef;
+				auto options = "selectedOptions" in answerFields;
+				auto custom = "customText" in answerFields;
+				enforce(options !is null && answer.orderedObject.length == 1 + (custom !is null),
+					"AskUserQuestion answer requires selectedOptions and allows customText");
+				string customText;
+				if (custom !is null)
+				{
+					customText = custom.str;
+					enforce(customText.length > 0,
+						"AskUserQuestion response customText must be non-empty when present");
+				}
+				string[] selectedOptions;
+				foreach (option; options.array)
+				{
+					auto label = option.str;
+					enforce(question.options.any!(option => option.label == label),
+						"AskUserQuestion response contains an unknown option");
+					enforce(!selectedOptions.canFind(label),
+						"AskUserQuestion response contains a duplicate option");
+					selectedOptions ~= label;
+				}
+				enforce(question.multiSelect ||
+					selectedOptions.length + (customText.length != 0) <= 1,
+					"AskUserQuestion single-select response has multiple answers");
+
+				value.answers[i] = AskUserQuestionAnswer(question.question,
+					selectedOptions, customText);
+			}
+			auto note = host_.readPromptFile("prompts/ask_user_question_answered.md",
+				td.projectPath, null).stripRight;
+			// JSONOptional omits the null initializer by identity.
+			value.note = note.length ? note : null;
+			result = McpResult.structured(toJson(value));
+		}
+
 		td.pendingAskToolUseId = null;
 		td.pendingAskQuestions = JSONFragment.init;
 		td.needsAttention = false;
@@ -1423,37 +1493,7 @@ public:
 		td.notificationBody = "";
 		td.isProcessing = true;
 
-		string rawContent = json.content.json !is null
-			? jsonParse!string(json.content.json)
-			: "{}";
-		string resultText = rawContent;
-		bool isError = false;
-		try
-		{
-			import std.array : join;
-			import std.json : parseJSON;
-
-			auto parsed = parseJSON(rawContent);
-			if (auto errorMsg = "error" in parsed)
-			{
-				resultText = errorMsg.str;
-				isError = true;
-			}
-			else if (auto answersObj = "answers" in parsed)
-			{
-				string[] parts;
-				foreach (key, val; answersObj.object)
-					parts ~= `"` ~ key ~ `"="` ~ val.str ~ `"`;
-				resultText = "User has answered your questions: "
-					~ parts.join(". ") ~ ".";
-			}
-		}
-		catch (Exception e)
-		{
-			warningf("AskUserQuestion response parse error: %s", e.msg);
-		}
-
-		pending.fulfill(McpResult(resultText, isError));
+		pending.promise.fulfill(result);
 		pendingAskUserQuestions_.remove(tid);
 		host_.clearAskUserQuestionPrompt(tid);
 		host_.broadcastTaskUpdate(tid);
@@ -1715,7 +1755,7 @@ public:
 			return;
 		if (auto askPending = tid in pendingAskUserQuestions_)
 		{
-			askPending.fulfill(McpResult(
+			askPending.promise.fulfill(McpResult(
 				"Session ended while waiting for user response", true));
 			pendingAskUserQuestions_.remove(tid);
 			td.pendingAskToolUseId = null;
@@ -6218,6 +6258,159 @@ unittest
 		assert(!answered.isError && answered.text.jsonParse!AnswerResult.status == "delivered");
 		assert(!childAnswer.isError && childAnswer.text.jsonParse!AnswerResult.message == "parent answer");
 	}
+}
+
+version (unittest)
+private final class AskUserResponseTest
+{
+	enum tid = 1;
+	enum project = "/tmp/project";
+
+	TaskData task;
+	WorkflowToolsBackend backend;
+	string shown;
+	int clears;
+	bool answered;
+	McpResult result;
+
+	this(string note = "")
+	{
+		import cydo.mcp.tools : AskOption;
+
+		task = TaskData(tid, "local", project);
+		task.taskType = "conversation";
+		WorkflowToolsHost host;
+		host.getTask = (int id) {
+			assert(id == tid);
+			return &task;
+		};
+		host.taskTypesForProject = (string path) => [TaskTypeDef(name: "conversation")];
+		host.entryPointsForProject = (string path) => [UserEntryPointDef("chat", "conversation")];
+		host.readPromptFile = (string path, string projectPath, string[string] vars) {
+			assert(path == "prompts/ask_user_question_answered.md");
+			assert(projectPath == project && vars is null);
+			return note;
+		};
+		host.sendAskUserQuestionPrompt = (int id, JSONFragment questions, string toolUseId) {
+			assert(id == tid);
+			shown = toolUseId;
+		};
+		host.clearAskUserQuestionPrompt = (int id) {
+			assert(id == tid);
+			clears++;
+		};
+		host.persistNeedsAttention = (int id, bool needsAttention) {};
+		host.touchTask = (int id) {};
+		host.persistLastActive = (int id, long lastActive) {};
+		host.broadcastTaskUpdate = (int id) {};
+		backend = new WorkflowToolsBackend(host);
+		backend.handleAskUserQuestion("1", [
+			AskQuestion("Regions", "Which regions?", [AskOption("East, Central"), AskOption("West")], true),
+			AskQuestion("Timing", "When?", [AskOption("Now"), AskOption("Later")]),
+		]).then((McpResult value) {
+			answered = true;
+			result = value;
+		}).ignoreResult();
+		drainNextTicks();
+		assert(!answered && task.hasPendingQuestion);
+		assert(shown.length != 0 && task.pendingAskToolUseId == shown);
+	}
+
+	void respond(string content)
+	{
+		WsMessage response;
+		response.type = "ask_user_response";
+		response.tid = tid;
+		response.content = JSONFragment(toJson(content));
+		backend.handleAskUserResponse(response);
+		drainNextTicks();
+	}
+
+	void assertCompleted()
+	{
+		assert(answered && clears == 1);
+		assert(!task.hasPendingQuestion && task.pendingAskToolUseId.length == 0);
+	}
+}
+
+unittest
+{
+	import std.json : parseJSON;
+
+	auto f = new AskUserResponseTest("Follow the custom text.\n");
+	f.respond(`{"answers":[{"selectedOptions":["East, Central","West"],"customText":"Exclude \"West\". Then:\n\n- first\n- second"},{"selectedOptions":[]}]}`);
+	f.assertCompleted();
+	assert(!f.result.isError);
+	assert(f.result.structuredContent.json == f.result.text);
+	assert(f.result.text.jsonParse!AskUserQuestionAnswers == AskUserQuestionAnswers(
+		"ask_user_question_answers", [
+			AskUserQuestionAnswer("Which regions?", ["East, Central", "West"],
+				"Exclude \"West\". Then:\n\n- first\n- second"),
+			AskUserQuestionAnswer("When?", []),
+		], "Follow the custom text."));
+	auto json = parseJSON(f.result.text);
+	assert(json["type"].str == "ask_user_question_answers");
+	auto unanswered = json["answers"][1];
+	assert(unanswered["selectedOptions"].array.length == 0);
+	assert(("customText" in unanswered) is null);
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	foreach (content; [
+		`{"answers":null,"answers":[{"selectedOptions":[]},{"selectedOptions":[]}]}`,
+		`{"answers":[{"selectedOptions":null,"selectedOptions":[]},{"selectedOptions":[]}]}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],}`,
+		`{"answers":null}`,
+		`{"error":null}`,
+		`{"error":""}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[]}],"error":null}`,
+		`{"answers":[{"selectedOptions":null},{"selectedOptions":[]}]}`,
+		`{"answers":[{"selectedOptions":[null]},{"selectedOptions":[]}]}`,
+		`{"answers":[{"selectedOptions":[],"customText":null},{"selectedOptions":[]}]}`,
+		`{"answers":{"Q":"A"}}`,
+		`{"answers":[{"selectedOptions":["Unknown"]},{"selectedOptions":[]}]}`,
+		`{"answers":[{"selectedOptions":["West","West"]},{"selectedOptions":[]}]}`,
+		`{"answers":[{"selectedOptions":["West"]}]}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":["Now","Later"]}]}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":["Now"],"customText":"Tomorrow"}]}`,
+		`{"answers":[{"selectedOptions":[]},{"selectedOptions":[],"customText":""}]}`,
+		`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}],"error":"Refused"}`,
+		`{}`,
+	])
+	{
+		auto f = new AskUserResponseTest;
+		assertThrown(f.respond(content), content);
+		drainNextTicks();
+		assert(!f.answered && f.clears == 0, content);
+		assert(f.task.pendingAskToolUseId == f.shown && f.task.hasPendingQuestion, content);
+
+		f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
+		f.assertCompleted();
+		assert(!f.result.isError, content);
+	}
+}
+
+unittest
+{
+	auto f = new AskUserResponseTest;
+	f.respond(`{"error":"User refused to answer questions"}`);
+	f.assertCompleted();
+	assert(f.result.isError && f.result.text == "User refused to answer questions");
+	assert(f.result.structuredContent.json.length == 0);
+}
+
+unittest
+{
+	import std.json : parseJSON;
+
+	auto f = new AskUserResponseTest;
+	f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
+	f.assertCompleted();
+	assert(!f.result.isError);
+	assert(("note" in parseJSON(f.result.text)) is null, f.result.text);
 }
 
 version (unittest)

@@ -26,7 +26,11 @@ import type {
   AgentInfo,
   DraftView,
 } from "../useSessionManager";
-import type { HeicConversionStatus, Notice } from "../protocol";
+import type {
+  AskUserQuestionSubmittedAnswer,
+  HeicConversionStatus,
+  Notice,
+} from "../protocol";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { NoticeBar } from "./NoticeBar";
 import type { ConnectionStatus, DraftSaveTrigger } from "../connection";
@@ -319,7 +323,7 @@ function SessionViewInner({
   }, [onClearInputDraft, tid]);
 
   const handleAskUserSubmit = useCallback(
-    (answers: Record<string, string>) => {
+    (answers: AskUserQuestionSubmittedAnswer[]) => {
       onAskUserResponse(tid, JSON.stringify({ answers }));
     },
     [onAskUserResponse, tid],

@@ -1,12 +1,15 @@
 import { createRef, type RefObject } from "preact";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { AskUserQuestionItem } from "../protocol";
+import type {
+  AskUserQuestionItem,
+  AskUserQuestionSubmittedAnswer,
+} from "../protocol";
 import { LocalFileContext } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
 
 interface Props {
   questions: AskUserQuestionItem[];
-  onSubmit: (answers: Record<string, string>) => void;
+  onSubmit: (answers: AskUserQuestionSubmittedAnswer[]) => void;
   onAbort: () => void;
   insertTextRef?: RefObject<((text: string) => void) | null>;
 }
@@ -88,15 +91,14 @@ export function AskUserForm({
   };
 
   const handleSubmit = () => {
-    const answers: Record<string, string> = {};
-    for (let qi = 0; qi < questions.length; qi++) {
-      const q = questions[qi]!;
-      const selected = Array.from(selections.get(qi) ?? []);
-      const custom = useCustom.get(qi) ? (customTexts.get(qi) ?? "") : "";
-      const parts = [...selected];
-      if (custom) parts.push(custom);
-      answers[q.question] = parts.join(", ");
-    }
+    const answers = questions.map((question, qi) => {
+      const labels = new Set(question.options.map(({ label }) => label));
+      const selectedOptions = [...labels].filter((label) =>
+        selections.get(qi)!.has(label),
+      );
+      const customText = useCustom.get(qi) ? customTexts.get(qi) : undefined;
+      return customText ? { selectedOptions, customText } : { selectedOptions };
+    });
     onSubmit(answers);
   };
 

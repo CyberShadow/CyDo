@@ -3,7 +3,7 @@ module cydo.mcp.tools;
 
 import cydo.protocol : CydoItemEnrichedEvent;
 
-import ae.utils.json : JSONFragment;
+import ae.utils.json : JSONFragment, JSONOptional;
 import cydo.mcp : Description, McpName, McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : TaskResult;
 
@@ -117,6 +117,20 @@ struct AskQuestion
 	AskOption[] options;
 	@Description("Allow selecting multiple options (default: false)")
 	bool multiSelect;
+}
+
+struct AskUserQuestionAnswer
+{
+	string question;
+	string[] selectedOptions;
+	@JSONOptional string customText;
+}
+
+struct AskUserQuestionAnswers
+{
+	string type = "ask_user_question_answers";
+	AskUserQuestionAnswer[] answers;
+	@JSONOptional string note;
 }
 
 /// Tool interface — each method is an MCP tool.
