@@ -406,9 +406,13 @@ describe("tool input views", () => {
   function expectSpecialized(
     root: HTMLElement,
     sample: Record<string, unknown>,
+    remainder: Record<string, string> = {},
   ) {
+    const labels = fieldLabels(root);
     for (const key of Object.keys(sample)) {
-      expect(fieldLabels(root)).not.toContain(key + ":");
+      expect(
+        labels.filter((label) => label === (remainder[key] ?? key) + ":"),
+      ).toHaveLength(Object.hasOwn(remainder, key) ? 1 : 0);
     }
   }
 
@@ -441,7 +445,7 @@ describe("tool input views", () => {
     it("shows the sample in the specialized view", async () => {
       const root = roots.create();
       renderInput(root, fixture);
-      expectSpecialized(root, sample);
+      expectSpecialized(root, sample, fixture.remainder);
       for (const [path, value] of leaves) {
         const expectation = derived[path.join(".")];
         if (expectation) {
@@ -470,7 +474,7 @@ describe("tool input views", () => {
     it("shows an unknown field without falling back", () => {
       const root = roots.create();
       renderInput(root, fixture, { ...sample, zz_unknown: "zz-sentinel" });
-      expectSpecialized(root, sample);
+      expectSpecialized(root, sample, fixture.remainder);
       expect(
         fieldRows(root, "zz_unknown").map((row) => row.textContent),
       ).toEqual(["zz_unknown: zz-sentinel"]);
@@ -566,7 +570,9 @@ describe("tool input views", () => {
       const view = renderInput(root, fixture, sample, "example");
       expect(view.subtitle).toBeNull();
       expect(fieldLabels(root)).toEqual(
-        Object.keys(sample).map((key) => key + ":"),
+        Object.keys(sample).map(
+          (key) => (fixture.remainder?.[key] ?? key) + ":",
+        ),
       );
     });
   });

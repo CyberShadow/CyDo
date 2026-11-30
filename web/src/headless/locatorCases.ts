@@ -579,6 +579,18 @@ export const locatorCases: LocatorCase[] = [
     undefined,
     "app",
   ),
+  hidden(
+    "app stylesheet hides empty permission prompt details",
+    '<div class="permission-prompt-form"><div id="target" class="permission-prompt-tool-details"></div></div>',
+    undefined,
+    "app",
+  ),
+  hidden(
+    "app stylesheet hides the empty permission prompt argument panel",
+    '<div class="permission-prompt-input"><div id="target" class="tool-input-formatted"></div></div>',
+    undefined,
+    "app",
+  ),
   {
     name: "negative visibility rejects a markup-hidden match",
     html: '<b id="target" hidden>Text</b>',

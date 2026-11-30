@@ -64,6 +64,10 @@ test("approve a host command and see its output", async ({ page, agentType }) =>
   );
   await expect(form.getByText("Timeout: 60 s", { exact: true })).toBeVisible();
 
+  await expect(form.locator(".permission-prompt-reason")).toHaveText(
+    "Runs outside the sandbox with CyDo's environment · /bin/sh",
+  );
+
   await form.locator(".permission-allow-btn").click();
   await expect(form).toHaveCount(0);
   await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);

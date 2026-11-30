@@ -1664,6 +1664,8 @@ button.task-bar-title {
 
 .tool-path-wrap .btn-copy.copied,
 .tool-header:hover .tool-path-wrap .btn-copy,
+.tool-input-field .tool-path-wrap:hover .btn-copy,
+.tool-input-field .tool-path-wrap:focus-within .btn-copy,
 .permission-prompt-form .tool-path-wrap:hover .btn-copy,
 .permission-prompt-form .tool-path-wrap:focus-within .btn-copy,
 .filechange-meta:hover .tool-path-wrap .btn-copy,
@@ -5448,27 +5450,49 @@ a.task-link:hover .task-link-title {
 
 /* PermissionPromptForm: shown in place of the input box, like AskUserForm */
 .permission-prompt-form {
+  display: grid;
+  gap: 8px;
   padding: 12px 16px;
   border-top: 1px solid var(--border);
   max-height: 50vh;
   overflow-y: auto;
   background: var(--bg-secondary);
 }
-.permission-prompt-header {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-dim);
-  margin-bottom: 4px;
-}
+
+.permission-prompt-header,
+.permission-prompt-title,
+.permission-prompt-tool,
 .permission-prompt-timer {
   display: flex;
   align-items: center;
 }
+
+.permission-prompt-header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.permission-prompt-title,
+.permission-prompt-tool {
+  gap: 4px;
+}
+
+.permission-prompt-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.permission-prompt-title > :last-child {
+  margin-inline-start: -4px;
+}
+
+.permission-prompt-timer,
+.permission-prompt-sending {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
 .permission-prompt-cancel-timeout {
   background: none;
   border: none;
@@ -5476,71 +5500,79 @@ a.task-link:hover .task-link-title {
   cursor: pointer;
   padding: 0 4px;
   font: inherit;
-  line-height: 1;
 }
+
 .permission-prompt-cancel-timeout:hover {
   color: var(--text);
 }
+
 .permission-prompt-timeout {
-  font-weight: normal;
-  text-transform: none;
-  letter-spacing: normal;
   font-variant-numeric: tabular-nums;
 }
-.permission-prompt-tool {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+
 .permission-prompt-tool-details {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   gap: 4px 8px;
-  white-space: pre-wrap;
+  min-width: 0;
 }
+
+.permission-prompt-tool-details .tool-subtitle {
+  color: var(--text);
+  font-size: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .permission-prompt-reason {
-  margin-top: 4px;
-  color: var(--warn);
+  color: var(--text-dim);
+  font-size: 13px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
+
 .permission-prompt-input {
-  margin: 8px 0 12px;
+  min-width: 0;
   max-height: 30vh;
   overflow-y: auto;
 }
+
+.permission-prompt-input > .tool-input-formatted {
+  border: 1px solid var(--border);
+}
+
+.permission-prompt-form > .permission-prompt-tool-details:empty,
+.permission-prompt-input > .tool-input-formatted:empty {
+  display: none;
+}
+
+.tool-input-field:has(> .tool-path-wrap) {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
 .permission-prompt-actions {
   display: flex;
   justify-content: flex-end;
   align-items: flex-start;
   gap: 8px;
 }
+
 .permission-deny-reason {
   flex: 1;
   min-height: 40px;
   resize: vertical;
 }
-.permission-deny-btn {
-  padding: 10px 20px;
-  border: 1px solid var(--border);
-  background: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 14px;
-}
-.permission-deny-btn:hover {
-  border-color: var(--error);
-  color: var(--error);
-}
-.permission-allow-btn {
-  padding: 10px 20px;
-  border: none;
+
+.btn.permission-allow-btn {
+  border-color: transparent;
   background: var(--accent);
   color: var(--bg);
-  cursor: pointer;
-  font-size: 14px;
 }
-.permission-allow-btn:hover {
+
+.btn.permission-allow-btn:hover:not(:disabled) {
   background: var(--accent-dim);
 }
 
@@ -5552,9 +5584,6 @@ a.task-link:hover .task-link-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-weight: normal;
-  text-transform: none;
-  letter-spacing: normal;
 }
 
 .permission-prompt-spinner {
@@ -5562,7 +5591,6 @@ a.task-link:hover .task-link-title {
   height: 10px;
   border: 2px solid var(--border);
   border-top-color: var(--accent);
-  border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
 

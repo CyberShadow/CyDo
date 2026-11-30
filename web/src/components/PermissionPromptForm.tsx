@@ -83,7 +83,13 @@ export function PermissionPromptForm({
   return (
     <div class={`permission-prompt-form${sending ? " sending" : ""}`}>
       <div class="permission-prompt-header">
-        Permission Request
+        <div class="permission-prompt-title">
+          <span>Allow</span>
+          <div class="permission-prompt-tool">
+            <ToolCallLabel name={toolName} toolServer={tool_server} />
+          </div>
+          <span>?</span>
+        </div>
         {sending ? (
           <span class="permission-prompt-sending">
             <span class="permission-prompt-spinner" />
@@ -106,12 +112,9 @@ export function PermissionPromptForm({
           )
         )}
       </div>
-      <div class="permission-prompt-tool">
-        <ToolCallLabel name={toolName} toolServer={tool_server} />
-      </div>
       <div class="permission-prompt-tool-details">{view.subtitle}</div>
-      {reason && <div class="permission-prompt-reason">{reason}</div>}
       <div class="permission-prompt-input">{view.body}</div>
+      {reason && <div class="permission-prompt-reason">{reason}</div>}
       <div class="permission-prompt-actions">
         {showDenyReason ? (
           <>
@@ -127,7 +130,7 @@ export function PermissionPromptForm({
               disabled={sending}
             />
             <button
-              class="permission-deny-btn"
+              class="btn permission-deny-btn"
               onClick={() => {
                 onDeny(denyReason || undefined);
               }}
@@ -138,7 +141,7 @@ export function PermissionPromptForm({
           </>
         ) : (
           <button
-            class="permission-deny-btn"
+            class="btn permission-deny-btn"
             onClick={() => {
               setShowDenyReason(true);
             }}
@@ -148,7 +151,7 @@ export function PermissionPromptForm({
           </button>
         )}
         <button
-          class="permission-allow-btn"
+          class="btn permission-allow-btn"
           onClick={onAllow}
           disabled={sending}
         >

@@ -197,7 +197,12 @@ it("renders an unsandboxed shell prompt with its description, command, cwd, and 
   expect(
     Array.from(root.querySelectorAll("pre"), (pre) => pre.textContent),
   ).toContain(command);
-  expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(cwd);
+  expect(
+    root.querySelector(".permission-prompt-tool-details .tool-subtitle-path"),
+  ).toBeNull();
+  expect(
+    root.querySelector(".tool-input-field .tool-subtitle-path")?.textContent,
+  ).toBe(cwd);
   expect(root.textContent).toContain("Timeout: 5 s");
 });
 

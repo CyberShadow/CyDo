@@ -1120,10 +1120,14 @@ function formatGenericInput(
         const str =
           typeof v === "string" && v !== "" ? v : JSON.stringify(v, null, 2);
         const isMultiline = str.includes("\n");
+        const isDirectory =
+          k === "cwd" && typeof v === "string" && v !== "" && !isMultiline;
         return (
           <div key={k} class="tool-input-field">
-            <span class="field-label">{k}:</span>
-            {isMultiline ? (
+            <span class="field-label">{isDirectory ? "Directory" : k}:</span>
+            {isDirectory ? (
+              <PathDisplay path={v} />
+            ) : isMultiline ? (
               <pre class="field-value-block">{str}</pre>
             ) : (
               <span class="field-value"> {str}</span>
@@ -1468,23 +1472,24 @@ const shellView =
       variant === undefined ? undefined : fields.take("timeout", number);
     const background =
       variant === "bash" && fields.take("run_in_background", oneOf(true));
-    const cwd = variant === "unsandboxed" && fields.take("cwd", text);
     return {
       subtitle: (
         <Fragment>
           {description && subtitleText(description)}
           {background && subtitleTag("background")}
-          {cwd && <PathDisplay path={cwd} />}
           {variant === "unsandboxed"
             ? timeout !== undefined && subtitleTag(`Timeout: ${timeout} s`)
             : timeoutTag(timeout)}
         </Fragment>
       ),
       body: (
-        <ShellCommandInput
-          displayCommand={displayCommand}
-          semanticCommand={extractSemanticShellCommand(semanticBase, action)}
-        />
+        <Fragment>
+          <div class="field-label">Command:</div>
+          <ShellCommandInput
+            displayCommand={displayCommand}
+            semanticCommand={extractSemanticShellCommand(semanticBase, action)}
+          />
+        </Fragment>
       ),
     };
   };

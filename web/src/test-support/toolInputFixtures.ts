@@ -6,6 +6,7 @@ export interface ToolInputFixture {
   toolServer?: string;
   sample: Record<string, unknown>;
   nested?: string[];
+  remainder?: Record<string, string>;
   derived?: Record<string, (value: unknown) => DerivedRendering | undefined>;
   ctx?: Parameters<typeof toolInputView>[4];
 }
@@ -357,6 +358,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "UnsandboxedCommand",
     toolServer: "cydo",
     sample: { ...shell, cwd: "/sample/workspace", timeout: 37 },
+    remainder: { cwd: "Directory" },
   },
   "cydo:AskUserQuestion": {
     name: "AskUserQuestion",
