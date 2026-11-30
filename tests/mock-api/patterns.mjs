@@ -11,6 +11,13 @@ export const waitForBackgroundCommandsRelease =
 //   { type: "background_shell", command: string }
 //   { type: "tool_call", name: string, input: object }
 //   { type: "stall" }  — keep the LLM connection open indefinitely (for kill tests)
+//
+// A prompt containing `stallOnFollowupMarker` makes the follow-up request of
+// its turn stall instead of finishing: Claude's request after an interrupted
+// tool call, Codex's request after a tool's output (e.g. an answered
+// question). Tests use it to hold a resumed turn open while they observe it.
+export const stallOnFollowupMarker = "stall-on-followup";
+
 export function matchPattern(userText) {
   if (/usage headers fixture 5h/i.test(userText)) {
     return { type: "text", text: "usage-headers-5h" };

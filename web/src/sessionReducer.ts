@@ -303,6 +303,7 @@ function reduceSessionInitBootstrap(
     supports_tool_call_backgrounding: msg.supports_tool_call_backgrounding,
   });
   t.sessionStatus = null;
+  t.turnWorking = false;
   return t;
 }
 
@@ -890,6 +891,7 @@ function reduceResultMessage(
   const id = `result-${++t.msgIdCounter}`;
   const resultExtraFields = getExtras(msg);
   t.sessionStatus = null;
+  t.turnWorking = false;
   t.totalCost = msg.total_cost_usd ?? t.totalCost;
   messages.push(
     b.adopt<DisplayMessage>({
@@ -2041,9 +2043,10 @@ function reduceStderr(
 
 function reduceExit(b: WriteBatch, s: SessionState): SessionState {
   // Backend owns alive/resumable via tasks_list; nothing to update here.
-  if (s.sessionStatus !== null) {
+  if (s.sessionStatus !== null || s.turnWorking) {
     s = b.object(s);
     s.sessionStatus = null;
+    s.turnWorking = false;
   }
   return cancelPendingFileEdits(b, s);
 }
@@ -2243,6 +2246,13 @@ function reduceEvent(
 
     case "session/metadata":
       return reduceSessionMetadata(b, s, msg, seq);
+
+    case "turn/working": {
+      if (s.turnWorking) return s;
+      const t = b.object(s);
+      t.turnWorking = true;
+      return t;
+    }
 
     case "session/status":
       return reduceSystemStatus(b, s, msg, seq);

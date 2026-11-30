@@ -273,6 +273,10 @@ export class HarnessClient {
     this.send({ type: "set_draft", tid, content: draft });
   }
 
+  interrupt(tid: number) {
+    this.send({ type: "interrupt", tid });
+  }
+
   stopTask(tid: number) {
     this.send({ type: "stop", tid });
   }

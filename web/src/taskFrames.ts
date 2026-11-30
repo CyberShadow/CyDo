@@ -310,6 +310,9 @@ export function reduceTaskEventIn(
   if (isReplaying(updated)) {
     updated = batch.object(updated);
     updated.historyReceived = (updated.historyReceived ?? 0) + 1;
+  } else if (msg.type === "turn/result" || msg.type === "process/exit") {
+    updated = batch.object(updated);
+    updated.isProcessing = false;
   }
   return updated;
 }

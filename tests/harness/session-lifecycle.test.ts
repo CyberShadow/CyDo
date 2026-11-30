@@ -25,6 +25,128 @@ async function resumeIdleTask(
 }
 
 harnessTest(
+  "status band restores working on reconnect and clears when stopped",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(
+      agentType,
+      'Please reply with "band-ready"',
+    );
+    const view = taskView(client, tid);
+    const band = activeStatusBand(view);
+    await expect(assistantText(view, "band-ready")).toBeVisible();
+    await expect(band).toHaveAttribute("data-status", "idle");
+
+    await sendFromComposer(client, tid, "stall session");
+    await expect(band).toHaveAttribute("data-status", "working");
+
+    client.disconnect();
+    await client.reconnect();
+    await client.reloadHistory(tid);
+    await expect(band).toHaveAttribute("data-status", "working");
+
+    await stopTask(client, tid);
+    await expect(band).toHaveAttribute("data-status", "idle");
+  },
+);
+
+// Codex signals work once per native turn, so answering cannot restore a lost signal.
+harnessTest(
+  "status band resumes working after reconnect during a prompt",
+  {
+    only: ["codex"],
+    because: "Codex emits turn/started only once for the paused native turn",
+  },
+  async ({ client, agentType }) => {
+    const question = "Resume work after reconnect? stall-on-followup";
+    const tid = await client.createTask(
+      agentType,
+      'Please reply with "band-ready"',
+    );
+    const view = taskView(client, tid);
+    const band = activeStatusBand(view);
+    await expect(assistantText(view, "band-ready")).toBeVisible();
+    await expect(band).toHaveAttribute("data-status", "idle");
+    await sendFromComposer(client, tid, `call askuserquestion ${question}`);
+
+    await client.waitFor("paused turn with a pending question", () => {
+      const task = client.tasks.get(tid);
+      return task?.pendingAskUser && !task.isProcessing;
+    });
+    await expect(band).toHaveAttribute("data-status", "idle");
+
+    client.disconnect();
+    await client.reconnect();
+    await client.reloadHistory(tid);
+    await client.waitFor("work signal and prompt restored", () => {
+      const task = client.tasks.get(tid);
+      return task?.pendingAskUser && !task.isProcessing && task.turnWorking;
+    });
+    await expect(band).toHaveAttribute("data-status", "idle");
+
+    client.answerAskUserQuestion(tid, [{ selectedOptions: ["Yes"] }]);
+    await expect(band).toHaveAttribute("data-status", "working");
+
+    await stopTask(client, tid);
+    await expect(band).toHaveAttribute("data-status", "idle");
+  },
+);
+
+// Claude's native queue merges submissions behind an interrupted tool turn.
+harnessTest(
+  "status band shows working on a queued turn before assistant output",
+  {
+    only: ["claude"],
+    because: "Exercises Claude's native queue and merged submissions",
+  },
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(
+      agentType,
+      "run command sleep 15 && echo stall-on-followup",
+    );
+    const view = taskView(client, tid);
+    const band = activeStatusBand(view);
+    await expect(
+      view.locator(".tool-call", { hasText: "sleep 15" }),
+    ).toBeVisible();
+
+    await sendFromComposer(client, tid, "stall session");
+    await sendFromComposer(client, tid, "reply with queued band two");
+    await sendFromComposer(client, tid, "reply with queued band three");
+    const interruptFrame = client.frames.length;
+    client.interrupt(tid);
+    await client.waitFor(
+      "new work after the interrupted turn result",
+      () => {
+        const events = client.frames
+          .slice(interruptFrame)
+          .flatMap((frame) =>
+            "event" in frame && frame.tid === tid ? [frame.event.type] : [],
+          );
+        const result = events.indexOf("turn/result");
+        return (
+          result >= 0 && events.indexOf("turn/working", result + 1) > result
+        );
+      },
+      15_000,
+    );
+    await client.waitFor(
+      "working band before queued turn produces assistant output",
+      async () => (await band.getAttribute("data-status")) === "working",
+      5_000,
+    );
+
+    client.disconnect();
+    await client.reconnect();
+    await client.reloadHistory(tid);
+    await expect(band).toHaveAttribute("data-status", "working");
+
+    await stopTask(client, tid);
+    await expect(band).toHaveAttribute("data-status", "idle");
+  },
+);
+
+harnessTest(
   "no duplicate messages after reload",
   {},
   async ({ client, agentType }) => {

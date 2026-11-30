@@ -42,7 +42,8 @@ function makeRichState(): TaskState {
       "codex",
     ),
     uuid: "task-uuid-7",
-    sessionStatus: "requesting",
+    sessionStatus: "compacting",
+    turnWorking: true,
     sessionInfo: {
       model: "codex-mini-latest",
       version: "1.0.0",
@@ -725,6 +726,7 @@ describe("history replay reset", () => {
       historyLoaded: false,
       sessionInfo: null,
       sessionStatus: null,
+      turnWorking: false,
       totalCost: undefined,
     });
     expect(reset.messages).toEqual([]);

@@ -15,7 +15,7 @@ package struct CodexSessionRouteTarget
 	void delegate(TerminalInteractionParams, string) handleTerminalInteraction;
 	void delegate(ItemCompletedParams, string) handleItemCompleted;
 	void delegate(TurnCompletedParams, string) handleTurnCompleted;
-	void delegate(TurnRef) handleTurnStarted;
+	void delegate(TurnRef, string) handleTurnStarted;
 	void delegate(TokenUsageUpdatedParams, string) handleTokenUsageUpdated;
 	void delegate(int) onServerExit;
 	void delegate(string) emitStderr;
@@ -392,8 +392,9 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void turnStarted(TurnStartedParams params)
 	{
+		auto raw = buildRawNotification("turn/started", toJson(params));
 		routeToSession(params.threadId,
-			(session) => session.handleTurnStarted(params.turn));
+			(session) => session.handleTurnStarted(params.turn, raw));
 		return resolve();
 	}
 

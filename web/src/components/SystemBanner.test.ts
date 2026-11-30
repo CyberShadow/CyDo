@@ -21,14 +21,14 @@ describe("SystemBanner status helpers", () => {
   });
 
   it("does not treat non-compacting statuses as compacting", () => {
-    expect(isCompactingStatus("requesting")).toBe(false);
+    expect(isCompactingStatus("future-status")).toBe(false);
     expect(isCompactingStatus("compacted")).toBe(false);
   });
 
   it("normalizes empty status strings to null", () => {
     expect(normalizeSessionStatus("")).toBeNull();
     expect(normalizeSessionStatus("   ")).toBeNull();
-    expect(normalizeSessionStatus("requesting")).toBe("requesting");
+    expect(normalizeSessionStatus("compacting")).toBe("compacting");
   });
 });
 

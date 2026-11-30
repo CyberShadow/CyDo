@@ -6,7 +6,11 @@
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { appendFileSync, readFileSync } from "node:fs";
-import { matchPattern, waitForBackgroundCommandsRelease } from "./patterns.mjs";
+import {
+  matchPattern,
+  stallOnFollowupMarker,
+  waitForBackgroundCommandsRelease,
+} from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
 
 function log(message) {
@@ -1151,11 +1155,18 @@ function handleResponses(req, res) {
           return;
         }
       }
-      // Multi-background-command: if original message was "run two background
-      // commands" and we've only sent one exec_command so far, send the second.
       const origText =
         extractLastIntentUserTextFromInput(input) ??
         extractLastUserTextFromInput(input);
+      if (origText?.includes(stallOnFollowupMarker)) {
+        oaiSseEvent(res, "response.created", {
+          type: "response.created",
+          response: { id: nextRespId() },
+        });
+        return;
+      }
+      // Multi-background-command: if original message was "run two background
+      // commands" and we've only sent one exec_command so far, send the second.
       if (origText && /run two background commands/i.test(origText)) {
         const fcOutputCount = input.filter(
           (i) => i.type === "function_call_output",
@@ -1776,7 +1787,11 @@ function handleMessages(req, res) {
         model,
       );
       return;
-    } else if (intent.type === "stall") {
+    } else if (
+      intent.type === "stall" ||
+      (userText.trim() === "[Request interrupted by user for tool use]" &&
+        originalText?.includes(stallOnFollowupMarker))
+    ) {
       // Send message_start to begin the stream, then stall indefinitely.
       // The session stays alive (waiting for LLM) so tests can Kill it.
       sseEvent(res, "message_start", {

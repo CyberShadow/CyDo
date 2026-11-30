@@ -382,6 +382,12 @@ struct SessionStatusEvent
 	@JSONOptional JSONFragment extras;
 }
 
+/// turn/working
+struct TurnWorkingEvent
+{
+	string type = "turn/working";
+}
+
 /// session/compacted
 struct SessionCompactedEvent
 {

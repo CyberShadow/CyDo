@@ -200,6 +200,8 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 	}
 
 	auto eventType = translatedEventAs!EventType(ev.translated).type;
+	if (eventType == "turn/working")
+		return true;
 	if (eventType == "item/started")
 	{
 		auto started = translatedEventAs!ItemStartedEvent(ev.translated);
@@ -230,6 +232,7 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 unittest
 {
 	foreach (eventJson; [
+		`{"type":"turn/working"}`,
 		`{"type":"item/started","item_id":"text","item_type":"text"}`,
 		`{"type":"item/started","item_id":"thinking","item_type":"thinking"}`,
 		`{"type":"item/started","item_id":"tool","item_type":"tool_use"}`,
@@ -1269,6 +1272,7 @@ public:
 		td.lastTurnFailed = false;
 		td.stdinClosed = false;
 		td.clearLastSessionStatus();
+		td.turnWorkingTs = 0;
 		td.compactionReminderInFlight = false;
 		auto resumeSessionId = td.agentSessionId;
 		// The shared directory and TMPDIR exist, and the agent cannot write yet.
@@ -1575,6 +1579,7 @@ public:
 				if (current.isProcessing)
 					host_.touchAndPersistLastActive(tid);
 				current.isProcessing = false;
+				current.turnWorkingTs = 0;
 				current.compactionReminderInFlight = false;
 			}
 			bool shuttingDown = host_.shuttingDown();

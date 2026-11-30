@@ -6733,7 +6733,7 @@ private string translateExit(string rawLine)
 	{ tracef("translateExit: parse error: %s", e.msg); return makeUnrecognizedEvent("exit parse error: " ~ e.msg); }
 }
 
-/// Translate "system/status" event to session/status.
+/// Translate a Claude status notification into transient events.
 private string translateSystemStatus(string rawLine)
 {
 	static struct RawStatus
@@ -6750,6 +6750,8 @@ private string translateSystemStatus(string rawLine)
 	try
 	{
 		auto raw = jsonParse!RawStatus(rawLine);
+		if (raw.status == "requesting")
+			return toJson(TurnWorkingEvent());
 		SessionStatusEvent ev;
 		ev.status = raw.status;
 		ev.permission_mode = raw.permissionMode;
@@ -6798,6 +6800,14 @@ unittest
 		assert(ev.type == "session/status");
 		assert(ev.status == "future-status");
 	}
+}
+
+unittest
+{
+	enum requesting = `{"type":"system","subtype":"status","status":"requesting"}`;
+	auto event = translateClaudeEvent(requesting, "claude");
+	assert(event.translated == `{"type":"turn/working"}`);
+	assert(event.raw == requesting);
 }
 
 /// Translate "system/permission_denied": the CLI refused a tool call

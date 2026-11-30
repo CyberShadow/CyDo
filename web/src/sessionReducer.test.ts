@@ -6,6 +6,8 @@ import {
   rejectOrdinarySubmission,
 } from "./sessionReducer";
 import { makeTaskState, TaskState } from "./types";
+import { deriveBandStatus } from "./components/StatusBand";
+import { reduceTaskEvent } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
 import type { AgnosticEvent, AgentContextEvent } from "./protocol";
@@ -55,11 +57,11 @@ describe("session/status reducer", () => {
     const s = makeState();
     const next = reduceMessage(s, {
       type: "session/status",
-      status: "requesting",
+      status: "compacting",
       permission_mode: "acceptEdits",
     });
 
-    expect(next.sessionStatus).toBe("requesting");
+    expect(next.sessionStatus).toBe("compacting");
     expect(next.sessionInfo?.permission_mode).toBe("acceptEdits");
     expect(next.messages).toHaveLength(0);
   });
@@ -89,7 +91,11 @@ describe("session/status reducer", () => {
   });
 
   it("clears transient status on turn/result and process/exit", () => {
-    const s = { ...makeState(), sessionStatus: "requesting" };
+    const s = {
+      ...makeState(),
+      sessionStatus: "compacting",
+      turnWorking: true,
+    };
     const afterResult = reduceMessage(s, {
       type: "turn/result",
       subtype: "success",
@@ -101,6 +107,7 @@ describe("session/status reducer", () => {
     });
 
     expect(afterResult.sessionStatus).toBeNull();
+    expect(afterResult.turnWorking).toBe(false);
 
     const afterExit = reduceMessage(
       { ...s, sessionStatus: "compacting" },
@@ -110,6 +117,57 @@ describe("session/status reducer", () => {
       },
     );
     expect(afterExit.sessionStatus).toBeNull();
+    expect(afterExit.turnWorking).toBe(false);
+  });
+});
+
+describe("turn activity band", () => {
+  function band(state: TaskState) {
+    return deriveBandStatus(
+      state.sessionStatus,
+      state.isProcessing,
+      state.turnWorking,
+      state.stdinClosed,
+      state.alive,
+    );
+  }
+
+  it("shows starting until the agent begins work and returns to idle on result", () => {
+    const starting = { ...makeState(), alive: true, isProcessing: true };
+    expect(band(starting)).toBe("starting");
+
+    const working = reduceMessage(starting, { type: "turn/working" });
+    expect(band(working)).toBe("working");
+    expect(working.messages).toEqual(starting.messages);
+
+    const finished = reduceTaskEvent(working, {
+      type: "turn/result",
+      subtype: "success",
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 1,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+    expect(finished.turnWorking).toBe(false);
+    expect(band(finished)).toBe("idle");
+  });
+
+  it("returns to working when compaction ends during an active turn", () => {
+    const working = reduceMessage(
+      { ...makeState(), alive: true, isProcessing: true },
+      { type: "turn/working" },
+    );
+    const compacting = reduceMessage(working, {
+      type: "session/status",
+      status: "compacting",
+    });
+    expect(band(compacting)).toBe("compacting");
+    const resumed = reduceMessage(compacting, {
+      type: "session/status",
+      status: "",
+    });
+    expect(resumed.turnWorking).toBe(true);
+    expect(band(resumed)).toBe("working");
   });
 });
 
@@ -391,7 +449,7 @@ describe("session init and metadata reducers", () => {
       supports_file_revert: true,
     };
     const initialized = reduceMessage(
-      { ...makeTaskState(1), sessionStatus: "requesting" },
+      { ...makeTaskState(1), sessionStatus: "compacting", turnWorking: true },
       init,
       10,
     );
@@ -399,6 +457,7 @@ describe("session init and metadata reducers", () => {
     expect(initialized.driver).toBe("codex");
     expect(initialized.agentName).toBe("reviewer");
     expect(initialized.sessionStatus).toBeNull();
+    expect(initialized.turnWorking).toBe(false);
     expect(initialized.sessionInfo).toMatchObject({
       model: "codex-mini",
       version: "2.0.0",

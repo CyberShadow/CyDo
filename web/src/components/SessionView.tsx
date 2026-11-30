@@ -657,6 +657,7 @@ function SessionViewInner({
           bandStatus={deriveBandStatus(
             normalizeSessionStatus(task.sessionStatus),
             task.isProcessing,
+            task.turnWorking,
             task.stdinClosed,
             task.alive,
           )}

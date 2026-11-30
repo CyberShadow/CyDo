@@ -271,7 +271,7 @@ class HistoryEventPipeline
 		{
 			LoadedHistory loaded;
 			bool prefixHasInit;
-			foreach (event; filterTransientSessionStatusEvents(value.events))
+			foreach (event; filterTransientStatusEvents(value.events))
 			{
 				prefixHasInit = prefixHasInit || isSessionInit(event.translated);
 				auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
@@ -360,7 +360,7 @@ class HistoryEventPipeline
 		auto stripTransientStatus = (TranslatedEvent[] events) {
 			foreach (ref e; events)
 				e.translated = host_.injectAgentNameIntoSessionInit(e.translated, td.agentName);
-			return filterTransientSessionStatusEvents(events);
+			return filterTransientStatusEvents(events);
 		};
 
 		import std.datetime.stopwatch : StopWatch;
@@ -795,9 +795,15 @@ class HistoryEventPipeline
 		if (event.type == "turn/result" || event.type == "process/exit")
 			td.clearLastSessionStatus();
 
-		if (event.type == "session/status")
+		if (event.type == "turn/result" || event.type == "process/exit" || event.type == "session/init")
+			td.turnWorkingTs = 0;
+
+		if (event.type == "session/status" || event.type == "turn/working")
 		{
-			cacheSessionStatus(td, event.status, ev.translated, ev.ts.stdTime);
+			if (event.type == "session/status")
+				cacheSessionStatus(td, event.status, ev.translated, ev.ts.stdTime);
+			else
+				td.turnWorkingTs = ev.ts.stdTime;
 			host_.sendToSubscribed(tid, Data(
 				toJson(TaskEventEnvelope(tid, ev.ts.stdTime,
 					JSONFragment(ev.translated))).representation));
@@ -1091,15 +1097,18 @@ private:
 		td.setLastSessionStatus(translated, ts);
 	}
 
-	static TranslatedEvent[] filterTransientSessionStatusEvents(TranslatedEvent[] events)
+	static TranslatedEvent[] filterTransientStatusEvents(TranslatedEvent[] events)
 	{
 		if (events.length == 0)
 			return events;
 
 		TranslatedEvent[] filtered;
 		foreach (ev; events)
-			if (translatedEventAs!HistoryBoundaryEvent(ev.translated).type != "session/status")
+		{
+			auto type = translatedEventAs!HistoryBoundaryEvent(ev.translated).type;
+			if (type != "session/status" && type != "turn/working")
 				filtered ~= ev;
+		}
 		return filtered;
 	}
 
@@ -2824,6 +2833,19 @@ unittest
 	f.assertHistory([enrichmentTestStart, enrichmentTestStart, "enrichment"]);
 }
 
+unittest
+{
+	enum item = `{"type":"item/started","item_type":"tool_use","item_id":"x","input":{"type":"turn/working"}}`;
+	enum result = `{"type":"turn/result","subtype":"success"}`;
+	auto events = [
+		TranslatedEvent(`{"type":"turn/working"}`, "native turn start"),
+		TranslatedEvent(item, "native tool start"),
+		TranslatedEvent(`{"type":"session/status","status":"compacting"}`, "native status"),
+		TranslatedEvent(result, "native turn result"),
+	];
+	assert(HistoryEventPipeline.filterTransientStatusEvents(events) == [events[1], events[3]]);
+}
+
 // A tool input containing a status payload must still release held enrichment.
 unittest
 {
@@ -4039,7 +4061,7 @@ unittest
 	auto pipeline = new HistoryEventPipeline(host);
 	foreach (bad; [`{"type":"turn/stop","uuid":"stop-1"`, `{"type":"item/delta"`])
 		assertThrown!AssertError(pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(bad, null)));
-	assertThrown!AssertError(HistoryEventPipeline.filterTransientSessionStatusEvents(
+	assertThrown!AssertError(HistoryEventPipeline.filterTransientStatusEvents(
 		[TranslatedEvent(`{"type":"session/status"`, null)]));
 }
 

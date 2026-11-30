@@ -2662,8 +2662,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			submitStart(submission);
 	}
 
-	package void handleTurnStarted(TurnRef turn)
+	package void handleTurnStarted(TurnRef turn, string rawNotification)
 	{
+		import cydo.protocol : TurnWorkingEvent;
+
 		if (turn.id.length == 0)
 			return;
 		if (startInFlight_)
@@ -2674,9 +2676,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			auto submission = inFlightMessages_[$ - 1];
 			submission.startedTurnId = turn.id;
 			output_.hold(submission.echoBarrier);
+			output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), rawNotification));
 			return acceptStart(submission, turn.id);
 		}
 		noteLiveTurn(turn.id);
+		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), rawNotification));
 		drainPendingMessages();
 	}
 
@@ -3311,7 +3315,7 @@ unittest
 	string[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev.translated; }
 	session.onOutput(&sink);
-	session.handleTurnStarted(TurnRef("turn"));
+	session.handleTurnStarted(TurnRef("turn"), null);
 	auto compactStarted = jsonParse!StartedNotification(
 		`{"params":{"turnId":"turn","item":{"id":"compact","type":"contextCompaction"}}}`);
 	session.handleItemStarted(compactStarted.params, "compact-start");
@@ -3815,7 +3819,7 @@ unittest
 	queuedSteerDrain.sendMessage([ContentBlock("text", "queued steer")],
 		"uuid-queued-steer-drain").ignoreResult();
 	assert(queuedSteerDrain.methods.length == 0);
-	queuedSteerDrain.handleTurnStarted(TurnRef("turn-queued-steer"));
+	queuedSteerDrain.handleTurnStarted(TurnRef("turn-queued-steer"), null);
 	assert(queuedSteerDrain.methods == ["turn/steer"]);
 	assert(queuedSteerDrain.sentParams[0]
 		== "{\"threadId\":\"thread-queued-steer\",\"clientUserMessageId\":\"uuid-queued-steer-drain\",\"input\":[{\"type\":\"text\",\"text\":\"queued steer\"}],\"expectedTurnId\":\"turn-queued-steer\"}");
@@ -4296,7 +4300,7 @@ unittest // A turn that starts and completes before its start reply reports acce
 
 	auto test = new TestCodexEchoOrder;
 	test.observeTurn();
-	test.session.handleTurnStarted(TurnRef("turn"));
+	test.session.handleTurnStarted(TurnRef("turn"), null);
 	test.complete();
 	drainNextTicks();
 	assert(test.order == ["accepted", "result"], toJson(test.order));
@@ -4314,7 +4318,7 @@ unittest // A start reply must agree with the earlier turn/started notification.
 	import std.exception : assertThrown;
 
 	auto test = new TestCodexEchoOrder;
-	test.session.handleTurnStarted(TurnRef("turn"));
+	test.session.handleTurnStarted(TurnRef("turn"), null);
 	drainNextTicks();
 	assert(test.order == ["accepted"], toJson(test.order));
 
@@ -5253,7 +5257,7 @@ unittest
 
 	// What the two sides legitimately do not share is taken out of both:
 	// - session/init: a session reports its own when it starts the thread;
-	// - session/status: shown only while a compaction runs;
+	// - session/status and turn/working: transient live state;
 	// - how an item's text arrives: a session's item starts empty and
 	//   grows by deltas, a history item is complete. Each item is given the
 	//   text it ends up with (see `finalItemTexts`);
@@ -5270,7 +5274,7 @@ unittest
 		{
 			auto json = parseJSON(event.translated);
 			auto type = json["type"].str;
-			if (type == "session/init" || type == "session/status" || type == "item/delta")
+			if (type == "session/init" || type == "session/status" || type == "turn/working" || type == "item/delta")
 				continue;
 			if (type == "item/started" && json["item_type"].str != "user_message")
 				json["text"] = texts[json["item_id"].str];
@@ -5323,7 +5327,7 @@ unittest
 			case "turn/started":
 				// As accepting the turn's turn/start does.
 				session.turnInProgress = true;
-				session.handleTurnStarted(jsonParse!TurnStartedParams(params).turn);
+				session.handleTurnStarted(jsonParse!TurnStartedParams(params).turn, line);
 				break;
 			case "item/started":
 				auto started = jsonParse!ItemStartedParams(params);
@@ -6008,7 +6012,11 @@ unittest
 		HistoryStore history;
 		history.reset(Watermark.driverServed());
 		owner.onLiveTurn = &history.noteLiveNativeTurn;
-		owner.onOutput = (TranslatedEvent) {};
+		TranslatedEvent[] workingEvents;
+		owner.onOutput = (TranslatedEvent event) {
+			if (event.translated == `{"type":"turn/working"}`)
+				workingEvents ~= event;
+		};
 		ThreadStartResult started;
 		started.thread.id = "thread";
 		owner.onThreadStarted(started, "thread", "model", "/work", "");
@@ -6046,6 +6054,11 @@ unittest
 				`{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn-1","status":"inProgress"}}}`.asBytes));
 			drainNextTicks();
 			assert(loaded.length == 1 && failure is null, "The notification supplies the turn ID");
+			assert(workingEvents.length == 1);
+			@JSONPartial struct Notification { string method; TurnStartedParams params; }
+			auto source = jsonParse!Notification(workingEvents[0].raw);
+			assert(source.method == "turn/started");
+			assert(source.params.threadId == "thread" && source.params.turn.id == "turn-1");
 			connection.respond(start, result(`{"turn":{"id":"turn-1"}}`));
 			break;
 		case Outcome.rejected:

@@ -293,7 +293,8 @@ it("resets the transcript on reload and restores omitted prompts after the final
       ...pending,
       historyTotal: 0,
       historyReceived: 0,
-      sessionStatus: "requesting",
+      sessionStatus: "compacting",
+      turnWorking: true,
     },
     end,
   );
@@ -302,7 +303,8 @@ it("resets the transcript on reload and restores omitted prompts after the final
     historyLoaded: false,
     historyTotal: undefined,
     historyReceived: undefined,
-    sessionStatus: "requesting",
+    sessionStatus: "compacting",
+    turnWorking: true,
     inputDraft: undefined,
   });
   expect(applyTaskControl(first, end)).toMatchObject({
@@ -310,20 +312,46 @@ it("resets the transcript on reload and restores omitted prompts after the final
     historyLoaded: true,
     everLoaded: true,
     sessionStatus: null,
+    turnWorking: true,
     preReloadDrafts: undefined,
     inputDraft: "Check replay",
   });
+});
+
+it("preserves the native work signal when history finishes during a prompt", () => {
+  const task = { ...makeTaskState(tid), turnWorking: true };
+  expect(
+    applyTaskControl(task, { type: "task_history_end", tid }),
+  ).toMatchObject({ isProcessing: false, turnWorking: true });
+});
+
+it("does not end the live turn when replaying a historical result", () => {
+  const task = applyTaskControl(
+    { ...makeTaskState(tid), isProcessing: true },
+    { type: "task_history_start", tid, total: 1 },
+  );
+  expect(
+    reduceTaskEvent(task, {
+      type: "turn/result",
+      subtype: "success",
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 1,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }),
+  ).toMatchObject({ isProcessing: true, historyReceived: 1 });
 });
 
 it("keeps the processing status when history finishes during a turn", () => {
   const task = {
     ...makeTaskState(tid),
     isProcessing: true,
-    sessionStatus: "requesting",
+    sessionStatus: "compacting",
+    turnWorking: true,
   };
   expect(
-    applyTaskControl(task, { type: "task_history_end", tid }).sessionStatus,
-  ).toBe("requesting");
+    applyTaskControl(task, { type: "task_history_end", tid }),
+  ).toMatchObject({ sessionStatus: "compacting", turnWorking: true });
 });
 
 it("inserts an unconfirmed user message once and acknowledges it by nonce", () => {

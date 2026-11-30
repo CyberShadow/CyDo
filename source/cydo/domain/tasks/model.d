@@ -737,6 +737,7 @@ struct TaskData
 	bool hasPendingQuestion = false;
 	string lastSessionStatus;
 	long lastSessionStatusTs; // StdTime, 0 when unset
+	long turnWorkingTs; // StdTime, 0 when unset
 	string notificationBody;
 	string resultText;    // result from the "result" event (canonical sub-task output)
 	string resultNote;        // note from the creatable_tasks edge, returned with result

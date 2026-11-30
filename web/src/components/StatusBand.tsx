@@ -156,37 +156,16 @@ function buildCompacting(container: SVGElement, gradId: string) {
   }
 }
 
-function buildRequesting(container: SVGElement, gradId: string) {
-  const ns = "http://www.w3.org/2000/svg";
-  const ellipses: [number, number, number, number, number][] = [
-    [1000, 400, 120, 2000, 0.85],
-    [1000, 400, 200, 2000, 0.3],
-  ];
-  for (const [cx, cy, rx, ry, opacity] of ellipses) {
-    const el = document.createElementNS(ns, "ellipse");
-    el.setAttribute("cx", String(cx));
-    el.setAttribute("cy", String(cy));
-    el.setAttribute("rx", String(rx));
-    el.setAttribute("ry", String(ry));
-    el.setAttribute("fill", `url(#${gradId})`);
-    el.setAttribute("opacity", String(opacity));
-    container.appendChild(el);
-  }
-}
-
 export function deriveBandStatus(
   sessionStatus: string | null | undefined,
   isProcessing: boolean,
+  turnWorking: boolean,
   stdinClosed: boolean,
   alive: boolean,
 ): string {
   if (alive && stdinClosed) return "ending";
-  if (sessionStatus) {
-    if (isCompactingStatus(sessionStatus)) return "compacting";
-    if (sessionStatus.trim().toLowerCase() === "requesting")
-      return "requesting";
-  }
-  if (isProcessing) return "working";
+  if (sessionStatus && isCompactingStatus(sessionStatus)) return "compacting";
+  if (isProcessing) return turnWorking ? "working" : "starting";
   return "idle";
 }
 
@@ -203,12 +182,10 @@ function initSvg(
 export function StatusBand({ status }: { status: string }) {
   const workingRef = useRef<SVGSVGElement>(null);
   const compactingRef = useRef<SVGSVGElement>(null);
-  const requestingRef = useRef<SVGSVGElement>(null);
   const endingRef = useRef<SVGSVGElement>(null);
   const ids = useRef({
     w: `sb-g-${++counter}`,
     c: `sb-g-${++counter}`,
-    r: `sb-g-${++counter}`,
     e: `sb-g-${++counter}`,
   }).current;
 
@@ -217,7 +194,6 @@ export function StatusBand({ status }: { status: string }) {
       buildCircles(c, WORKING_CIRCLES, g);
     });
     initSvg(compactingRef.current, ids.c, buildCompacting);
-    initSvg(requestingRef.current, ids.r, buildRequesting);
     initSvg(endingRef.current, ids.e, (c, g) => {
       buildCircles(c, ENDING_CIRCLES, g);
     });
@@ -236,14 +212,6 @@ export function StatusBand({ status }: { status: string }) {
       <div class="sb-layer sb-layer-compacting">
         <svg
           ref={compactingRef}
-          viewBox="0 0 1000 800"
-          preserveAspectRatio="none"
-          overflow="visible"
-        />
-      </div>
-      <div class="sb-layer sb-layer-requesting">
-        <svg
-          ref={requestingRef}
           viewBox="0 0 1000 800"
           preserveAspectRatio="none"
           overflow="visible"

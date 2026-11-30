@@ -2455,6 +2455,13 @@ class App
 				JSONFragment(td.lastSessionStatus))).representation));
 		}
 
+		if (td.turnWorkingTs != 0)
+		{
+			import cydo.protocol : TurnWorkingEvent;
+			ws.send(Data(toJson(TaskEventEnvelope(tid, td.turnWorkingTs,
+				JSONFragment(toJson(TurnWorkingEvent())))).representation));
+		}
+
 		if (td.lastSuggestions.items.length > 0)
 			ws.send(Data(toJson(SuggestionsUpdateMessage("suggestions_update", tid,
 				td.lastSuggestions.items, td.lastSuggestions.traceId)).representation));

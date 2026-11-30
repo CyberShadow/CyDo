@@ -265,7 +265,7 @@ test(
     await expect(
       page.locator(".user-message", { hasText: "stall session" }),
     ).toBeVisible();
-    await expect(statusBand).toHaveAttribute("data-status", /^(working|requesting)$/);
+    await expect(statusBand).toHaveAttribute("data-status", "working");
     await earlierAssistant.hover();
 
     if (agentType === "codex") {

@@ -33,7 +33,7 @@ import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, Interrupte
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnResultEvent,
+	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
 	TurnStopEvent, UsageInfo;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, SubmissionHistoryCancelled;
@@ -1506,7 +1506,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		switch (event.type)
 		{
 			case "assistant.turn_start":
-				handleTurnStart(event.id, data);
+				handleTurnStart(event.id);
+				emitEvent(toJson(TurnWorkingEvent()), toJson(event));
 				break;
 			case "assistant.message_delta":
 				handleMessageDelta(data);
@@ -1814,7 +1815,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		output_.publish(TranslatedEvent(translated, rawJson.length > 0 ? rawJson : null, currentEventTs_));
 	}
 
-	private void handleTurnStart(string eventId, JSONFragment data)
+	private void handleTurnStart(string eventId)
 	{
 		assert(eventId.length > 0, "Copilot assistant.turn_start has no native ID");
 		assert(currentAssistantMessageId_.length == 0,
@@ -3723,8 +3724,8 @@ unittest
 	import std.algorithm : canFind;
 
 	auto session = new CopilotSession(null, 1, "session-123", "", ".");
-	string[] output;
-	session.onOutput = (event) { output ~= event.translated; };
+	TranslatedEvent[] output;
+	session.onOutput = (event) { output ~= event; };
 	auto internalSubmission = new CopilotSession.PendingMessage(
 		[ContentBlock("text", "[SYSTEM: internal]")], "[SYSTEM: internal]", null, false);
 	auto ordinarySubmission = new CopilotSession.PendingMessage(
@@ -3743,8 +3744,8 @@ unittest
 	session.handleEvent(internal);
 	drainNextTicks();
 	assert(output.length == 1);
-	assert(output[0].canFind(`"uuid":"native-system-1"`));
-	assert(!output[0].canFind(`"correlation_id"`));
+	assert(output[0].translated.canFind(`"uuid":"native-system-1"`));
+	assert(!output[0].translated.canFind(`"correlation_id"`));
 
 	SdkEvent user;
 	user.timestamp = "2026-03-30T14:29:14.993Z";
@@ -3754,8 +3755,8 @@ unittest
 	session.handleEvent(user);
 	drainNextTicks();
 	assert(output.length == 2);
-	assert(output[1].canFind(`"uuid":"native-user-1"`));
-	assert(output[1].canFind(`"correlation_id":"nonce-1"`));
+	assert(output[1].translated.canFind(`"uuid":"native-user-1"`));
+	assert(output[1].translated.canFind(`"correlation_id":"nonce-1"`));
 
 	SdkEvent start;
 	start.timestamp = "2026-03-30T14:29:14.993Z";
@@ -3763,6 +3764,13 @@ unittest
 	start.type = "assistant.turn_start";
 	start.data = jsonParse!(typeof(start.data))(`{}`);
 	session.handleEvent(start);
+	drainNextTicks();
+	assert(output.length == 3);
+	assert(output[2].translated == `{"type":"turn/working"}`);
+	auto rawStart = jsonParse!SdkEvent(output[2].raw);
+	assert(rawStart.type == "assistant.turn_start");
+	assert(rawStart.id == start.id);
+	assert(rawStart.timestamp == start.timestamp);
 	SdkEvent message;
 	message.timestamp = "2026-03-30T14:29:14.993Z";
 	message.id = "native-assistant-1";
@@ -3774,9 +3782,9 @@ unittest
 	end.type = "assistant.turn_end";
 	end.data = jsonParse!(typeof(end.data))(`{}`);
 	session.handleEvent(end);
-	assert(output.length == 3);
-	assert(output[2].canFind(`"type":"turn/stop"`));
-	assert(output[2].canFind(`"uuid":"native-assistant-1"`));
+	assert(output.length == 4);
+	assert(output[3].translated.canFind(`"type":"turn/stop"`));
+	assert(output[3].translated.canFind(`"uuid":"native-assistant-1"`));
 }
 
 unittest

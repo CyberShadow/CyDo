@@ -23,6 +23,7 @@ export type {
   SessionInitEvent,
   SessionMetadataEvent,
   SessionStatusEvent,
+  TurnWorkingEvent,
   SessionCompactedEvent,
   TurnResultEvent,
   TurnEndReason,
@@ -71,6 +72,7 @@ import type {
   SessionInitEvent,
   SessionMetadataEvent,
   SessionStatusEvent,
+  TurnWorkingEvent,
   SessionCompactedEvent,
   TurnResultEvent,
   SessionSummaryEvent,
@@ -175,6 +177,7 @@ export type AgnosticEvent =
   | SessionInitEvent
   | SessionMetadataEvent
   | SessionStatusEvent
+  | TurnWorkingEvent
   | SessionCompactedEvent
   | SystemStopHookSummaryMessage
   | TaskStartedEvent
@@ -210,6 +213,7 @@ export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
   "session/init": true,
   "session/metadata": true,
   "session/status": true,
+  "turn/working": true,
   "session/compacted": true,
   system: true,
   "task/started": true,

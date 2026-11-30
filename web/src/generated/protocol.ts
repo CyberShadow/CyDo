@@ -233,6 +233,10 @@ export interface SessionStatusEvent {
   extras?: Record<string, unknown>;
 }
 
+export interface TurnWorkingEvent {
+  type: "turn/working";
+}
+
 export interface SessionCompactedEvent {
   type: "session/compacted";
   uuid?: string;
@@ -498,4 +502,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "c27226169d844127";
+export const PROTOCOL_FINGERPRINT = "7af3a17b2ab62318";

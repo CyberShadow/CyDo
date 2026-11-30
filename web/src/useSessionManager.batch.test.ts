@@ -22,6 +22,7 @@ import {
   reduceMessage,
   replaceHistoryBoundary,
 } from "./sessionReducer";
+import { isReplaying } from "./taskFrames";
 import { deepFreeze } from "./testing/deepFreeze";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
@@ -118,6 +119,12 @@ function deliver({ event, seq, ts }: ReplayEvent) {
 
 function reduceEvent(task: TaskState, { event, seq, ts }: ReplayEvent) {
   const next = reduceMessage(task, event, seq, ts);
+  if (
+    !isReplaying(task) &&
+    (event.type === "turn/result" || event.type === "process/exit")
+  ) {
+    return { ...next, isProcessing: false };
+  }
   if (
     (event.type === "item/started" || event.type === "turn/stop") &&
     event.history_boundary
