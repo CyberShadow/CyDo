@@ -28,7 +28,10 @@ import { CopyButton } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
 import { LocalFileContext, useLocalFileAccess } from "./LocalFileContext";
 import { PathDisplay } from "./PathDisplay";
-import { ExpandToggle } from "./file-preview/ExpandToggle";
+import { isPlainLinkClick, ownsLinkClick } from "./file-preview/linkClick";
+import { LinkControls } from "./file-preview/LinkControls";
+import { GitCommitCard } from "./git/GitCommitCard";
+import { GitCommitChip } from "./git/GitCommitChip";
 import { OpenInFileViewerButton } from "./file-preview/OpenInFileViewerButton";
 import { LiveFilePreview, fileTabUrl } from "./file-preview/LiveFilePreview";
 import {
@@ -742,12 +745,11 @@ function InlineNode({ node }: { node: PhrasingContent }): VNode | null {
   }
 }
 
+type Expandable<T> = T & { expanded: boolean; toggle: () => void };
 type HostedLink =
-  | Exclude<LinkTarget, { kind: "local" }>
-  | (Extract<LinkTarget, { kind: "local" }> & {
-      expanded: boolean;
-      toggle: () => void;
-    });
+  | Exclude<LinkTarget, { kind: "local" | "git-commit" }>
+  | Expandable<Extract<LinkTarget, { kind: "local" }>>
+  | Expandable<Extract<LinkTarget, { kind: "git-commit" }>>;
 
 interface LinkHostState {
   links: ReadonlyMap<FileLinkNode, HostedLink>;
@@ -774,19 +776,24 @@ function useLinkHost(
       nodes,
       base && "webUrl" in base ? base.webUrl : (access?.baseDir ?? null),
     )) {
-      if (target.kind !== "local") {
+      if (target.kind !== "local" && target.kind !== "git-commit") {
         links.set(node, target);
         continue;
       }
 
-      const { path } = target;
-      const group = JSON.stringify([node.type, path]);
+      const group = JSON.stringify(
+        target.kind === "local"
+          ? [node.type, target.path]
+          : [node.type, "git", target.hash, target.repositories],
+      );
       const occurrence = occurrences.get(group) ?? 0;
       occurrences.set(group, occurrence + 1);
       const key = `${group}:${occurrence}`;
       const expanded =
         overrides.get(key) ??
-        (node.type === "image" && !access?.ancestorPaths.includes(path));
+        (node.type === "image" &&
+          (target.kind === "git-commit" ||
+            !access?.ancestorPaths.includes(target.path)));
       const toggle = () => {
         setOverrides((previous) => new Map(previous).set(key, !expanded));
       };
@@ -794,26 +801,47 @@ function useLinkHost(
       if (access && anchor) {
         const controls = controlsByAnchor.get(anchor) ?? [];
         controls.push(
-          <LocalFileControls
-            key={key}
-            path={path}
-            expanded={expanded}
-            toggle={toggle}
-          />,
+          target.kind === "local" ? (
+            <LocalFileControls
+              key={key}
+              path={target.path}
+              expanded={expanded}
+              toggle={toggle}
+            />
+          ) : (
+            <LinkControls
+              key={key}
+              label={`commit ${target.hash.slice(0, 7)}`}
+              expanded={expanded}
+              toggle={toggle}
+            />
+          ),
         );
         controlsByAnchor.set(anchor, controls);
       }
       if (access && expanded) {
-        panels.push(
-          <figure key={key} class="local-file-expansion" data-markdown="">
-            <figcaption class="local-file-expansion-caption" title={path}>
-              <PathDisplay path={path} />
-            </figcaption>
-            <div class="local-file-expansion-body">
-              <LiveFilePreview path={path} linkImage />
-            </div>
-          </figure>,
-        );
+        if (target.kind === "git-commit") {
+          panels.push(
+            <GitCommitCard
+              key={key}
+              hash={target.hash}
+              repositories={target.repositories}
+              showRepository={target.repositoryGiven}
+            />,
+          );
+        } else {
+          const { path } = target;
+          panels.push(
+            <figure key={key} class="local-file-expansion" data-markdown="">
+              <figcaption class="local-file-expansion-caption" title={path}>
+                <PathDisplay path={path} />
+              </figcaption>
+              <div class="local-file-expansion-body">
+                <LiveFilePreview path={path} linkImage />
+              </div>
+            </figure>,
+          );
+        }
       }
     }
     return panels;
@@ -1047,7 +1075,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     const title =
       link.kind === "unresolved"
         ? link.reason
-        : `${link.path} (not available here)`;
+        : `${link.kind === "local" ? link.path : node.url} (not available here)`;
     return (
       <span
         {...globalAttrs}
@@ -1059,14 +1087,49 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       </span>
     );
   }
+  if (link.kind === "git-commit") {
+    const [child] = node.type === "link" ? node.children : [];
+    const written =
+      node.type === "image"
+        ? { text: node.alt ?? "" }
+        : node.children.length === 0
+          ? { text: "" }
+          : node.children.length === 1 && child?.type === "text"
+            ? { text: child.value }
+            : { text: null, node: label };
+    return (
+      <span
+        class="markdown-task-reference git-commit-reference"
+        data-markdown={linkMarkdown(node)}
+      >
+        <GitCommitChip
+          reference={link}
+          written={written}
+          title={node.title ?? node.url}
+          expanded={link.expanded}
+          toggle={link.toggle}
+          showToggle={!insideAnchor}
+        />
+      </span>
+    );
+  }
   const { path, expanded, toggle } = link;
   const title = properties?.title ?? node.title ?? path;
   const nestedControls =
     !insideAnchor && node.type === "link"
       ? collectHostedLinks(node.children, access.baseDir).map(
-          ({ node: child, target }, index) => {
-            if (target.kind !== "local") return null;
+          ({ node: child }, index) => {
             const nested = host.links.get(child)!;
+            if (nested.kind === "git-commit") {
+              return (
+                <LinkControls
+                  key={index}
+                  label={`commit ${nested.hash.slice(0, 7)}`}
+                  expanded={nested.expanded}
+                  toggle={nested.toggle}
+                />
+              );
+            }
             return nested.kind === "local" ? (
               <LocalFileControls
                 key={index}
@@ -1094,16 +1157,9 @@ function InlineLink({ node }: { node: FileLinkNode }) {
           target="_blank"
           rel="noopener noreferrer"
           onClick={(event) => {
-            if (
-              event.button !== 0 ||
-              event.ctrlKey ||
-              event.metaKey ||
-              event.shiftKey ||
-              event.altKey
-            )
-              return;
+            if (!isPlainLinkClick(event)) return;
             event.preventDefault();
-            toggle();
+            if (ownsLinkClick(event)) toggle();
           }}
         >
           <InsideAnchorContext.Provider value={true}>
@@ -1167,10 +1223,9 @@ function LocalFileControls({
 }) {
   const access = useLocalFileAccess()!;
   return (
-    <span class="local-file-link-controls" data-markdown="">
-      <ExpandToggle label={path} expanded={expanded} toggle={toggle} />
+    <LinkControls label={path} expanded={expanded} toggle={toggle}>
       <OpenInFileViewerButton path={path} access={access} />
-    </span>
+    </LinkControls>
   );
 }
 

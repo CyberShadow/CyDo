@@ -132,6 +132,8 @@ it("decodes the entity that Incremark exposes after stripping its escape", async
 it.each([
   [String.raw`./some\\_file.md`, String.raw`some\_file.md`],
   ["./a&amp;amp;b.md", "a&amp;b.md"],
+  ["./a&amp;copy;b.md", "a&copy;b.md"],
+  ["./a&unknown;b.md", "a&unknown;b.md"],
   [String.raw`<./a\(b\)\<c\> d.md>`, "a(b)<c> d.md"],
 ])(
   "round trips an inline destination %s through quoted Markdown",

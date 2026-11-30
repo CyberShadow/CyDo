@@ -1,3 +1,4 @@
+import { parseGitObjectUri } from "./gitObjectUri";
 import type {
   Image,
   Link,
@@ -10,6 +11,12 @@ export type LinkTarget =
   | { kind: "web"; url: string }
   | { kind: "task"; tid: number }
   | { kind: "local"; path: string }
+  | {
+      kind: "git-commit";
+      hash: string;
+      repositories: string[];
+      repositoryGiven: boolean;
+    }
   | { kind: "unresolved"; reason: string };
 
 export function resolvePosixPath(base: string, path: string): string {
@@ -31,13 +38,17 @@ export function classifyLinkTarget(
   url: string,
   baseDir: string | URL | null,
 ): LinkTarget {
+  // Match schemes after the browser's URL preprocessing.
+  const preprocessed = url
+    .replace(/^[\x00-\x20]+/, "")
+    .replace(/[\t\n\r]/g, "");
+  const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(preprocessed)?.[0].toLowerCase();
+  if (scheme === "x-git-object:") {
+    return classifyGitObject(preprocessed.slice(scheme.length), baseDir);
+  }
   const destination = url.split("#", 1)[0]!;
   const path = destination.replace(/:\d+(?::\d+)?$/, "");
   const fileWithLine = path !== destination && /^[^:]*[./][^:]*$/.test(path);
-  // Match schemes after the browser's URL preprocessing.
-  const scheme = /^[a-z][a-z0-9+.-]*:/i
-    .exec(url.replace(/^[\x00-\x20]+/, "").replace(/[\t\n\r]/g, ""))?.[0]
-    .toLowerCase();
   if (
     scheme &&
     !fileWithLine &&
@@ -83,6 +94,80 @@ export function classifyLinkTarget(
     };
   }
   return { kind: "local", path: resolvePosixPath(baseDir ?? "/", path) };
+}
+
+function classifyGitObject(
+  rest: string,
+  baseDir: string | URL | null,
+): LinkTarget {
+  if (baseDir instanceof URL) {
+    return {
+      kind: "unresolved",
+      reason: "git objects resolve only in local documents",
+    };
+  }
+  if (baseDir !== null && !baseDir.startsWith("/")) {
+    throw new Error("A local file base directory must be absolute");
+  }
+  const parsed = parseGitObjectUri(rest);
+  if ("reason" in parsed) return { kind: "unresolved", reason: parsed.reason };
+
+  const repositoryGiven = parsed.repositories.length > 0;
+  if (!repositoryGiven && baseDir === null) {
+    return { kind: "unresolved", reason: "the working directory is not known" };
+  }
+  const repositories = new Set<string>();
+  for (const value of repositoryGiven ? parsed.repositories : [baseDir!]) {
+    let path: string;
+    if (value.startsWith("/")) {
+      path = resolvePosixPath("/", value);
+    } else if (/^file:/i.test(value)) {
+      try {
+        const url = new URL(value);
+        if (url.hostname && url.hostname !== "localhost") continue;
+        path = resolvePosixPath("/", decodeURIComponent(url.pathname));
+      } catch {
+        return {
+          kind: "unresolved",
+          reason: "malformed file URL or percent escape",
+        };
+      }
+    } else if (/^[^/]*:/.test(value)) {
+      continue;
+    } else {
+      if (baseDir === null) {
+        return {
+          kind: "unresolved",
+          reason: "relative repository; the working directory is not known",
+        };
+      }
+      path = resolvePosixPath(baseDir, value);
+    }
+    if (path.includes("\0"))
+      return { kind: "unresolved", reason: "repository path contains NUL" };
+    if (new TextEncoder().encode(path).length > 4096) {
+      return { kind: "unresolved", reason: "repository path is too long" };
+    }
+    repositories.add(path);
+  }
+  if (repositories.size === 0) {
+    return {
+      kind: "unresolved",
+      reason: `remote repository \`${parsed.repositories.join(", ")}\`; only local repositories are read`,
+    };
+  }
+  if (repositories.size > 8) {
+    return {
+      kind: "unresolved",
+      reason: "at most 8 repositories are supported",
+    };
+  }
+  return {
+    kind: "git-commit",
+    hash: parsed.hash,
+    repositories: [...repositories],
+    repositoryGiven,
+  };
 }
 
 function classifyWebLink(url: string, baseUrl?: URL): LinkTarget {

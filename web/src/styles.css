@@ -5075,6 +5075,143 @@ a.task-link:hover .task-link-title {
   font-style: normal;
 }
 
+.git-commit-reference > .git-commit-chip {
+  display: inline-flex;
+  align-items: baseline;
+  vertical-align: baseline;
+  padding: 0;
+  font-size: inherit;
+  line-height: inherit;
+  background: none;
+  box-shadow: none;
+}
+
+.git-commit-chip > .task-link-title:has(> .git-commit-chip-subject) {
+  max-width: 32ch;
+}
+
+.git-commit-chip-subject {
+  color: var(--text-dim);
+}
+
+.git-commit-reference > .git-commit-chip > .local-file-link-controls {
+  align-self: center;
+  flex: none;
+}
+
+.git-commit-chip:has(> .local-file-link-controls) {
+  cursor: pointer;
+}
+
+.git-commit-chip:hover:has(> .local-file-link-controls) > .task-link-title {
+  text-decoration: underline;
+}
+
+.git-commit-expansion {
+  background: var(--bg-secondary);
+}
+
+:where([data-theme="light"]) .git-commit-expansion {
+  background: var(--bg);
+}
+
+.git-commit-card {
+  display: grid;
+  gap: 8px;
+}
+
+.git-commit-subject {
+  font-size: 1.1em;
+  overflow-wrap: anywhere;
+}
+
+.git-commit-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.git-commit-metadata .btn-copy {
+  position: static;
+  opacity: 1;
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  vertical-align: middle;
+}
+
+.git-commit-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.git-commit-card .git-commit-expansion {
+  margin: 0;
+  border: 0;
+  border-left: 2px solid var(--border);
+}
+
+.git-commit-card .git-commit-expansion > .local-file-expansion-caption {
+  padding-block: 2px;
+  background: none;
+  border: 0;
+  color: var(--text-dim);
+}
+
+.git-commit-card .git-commit-expansion > .local-file-expansion-body {
+  padding-top: 2px;
+}
+
+.git-commit-card .git-commit-expansion .git-commit-subject {
+  font-size: 0.95em;
+  color: var(--text-dim);
+}
+
+.git-commit-files {
+  border-top: 1px solid var(--border);
+}
+
+.git-commit-files > div + div {
+  border-top: 1px solid var(--border);
+}
+
+.git-commit-files > div > .tool-path-wrap {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto 18px;
+  min-height: 28px;
+  padding: 3px 4px;
+}
+
+.git-commit-files .tool-subtitle-tag {
+  justify-self: center;
+}
+
+.git-commit-files .git-commit-file-path {
+  padding: 0;
+  background: none;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
+
+.git-commit-file-stat {
+  text-align: right;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font: 12px var(--font-mono);
+}
+
+.git-commit-files .local-file-link-controls {
+  margin: 0;
+}
+
+.git-commit-files .local-file-expansion-body {
+  border-top: 1px solid var(--border);
+  padding: 4px;
+}
+
 .markdown-task-reference-label {
   color: var(--text-dim);
 }

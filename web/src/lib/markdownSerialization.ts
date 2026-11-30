@@ -1,3 +1,5 @@
+import { decodeString } from "micromark-util-decode-string";
+
 function encodeMarkdownEntities(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("\u00a0", "&nbsp;");
 }
@@ -10,7 +12,15 @@ export function encodeMarkdownText(value: string): string {
 }
 
 export function encodeMarkdownDestination(value: string): string {
-  const encoded = encodeMarkdownEntities(value)
+  const encoded = value
+    .replace(
+      /&(?:#(?:[0-9]{1,7}|x[0-9a-f]{1,6})|[0-9a-z]{1,31});/gi,
+      (reference) =>
+        decodeString(reference) === reference
+          ? reference
+          : "&amp;" + reference.slice(1),
+    )
+    .replaceAll("\u00a0", "&nbsp;")
     .replaceAll("\r", "&#13;")
     .replaceAll("\n", "&#10;");
   return /[\s()<>]/.test(encoded)

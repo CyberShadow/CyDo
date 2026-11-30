@@ -103,3 +103,65 @@ it("classifies a fragment as web under a web base", () => {
     classifyLinkTarget("#heading", new URL("https://example.org/page")),
   ).toEqual({ kind: "web", url: "https://example.org/page#heading" });
 });
+
+it.each([
+  ["x-git-object:9C1CB40D", "9c1cb40d"],
+  ["X-Git-Object:abcd", "abcd"],
+  [`x-git-object:${"a".repeat(64)}`, "a".repeat(64)],
+])("uses the working directory for %s", (url, hash) => {
+  expect(classifyLinkTarget(url, "/w")).toEqual({
+    kind: "git-commit",
+    hash,
+    repositories: ["/w"],
+    repositoryGiven: false,
+  });
+});
+
+it.each([
+  ["/r", ["/r"]],
+  ["file:///r%20x", ["/r x"]],
+  ["file://localhost/r", ["/r"]],
+  ["../r", ["/r"]],
+  ["/a&repository=/b&repository=/a", ["/a", "/b"]],
+  ["/a+b", ["/a+b"]],
+  ["/a&repository=https://h/r.git", ["/a"]],
+])("resolves explicit git repositories %j", (query, repositories) => {
+  expect(
+    classifyLinkTarget(`x-git-object:abcd?repository=${query}`, "/w"),
+  ).toEqual({
+    kind: "git-commit",
+    hash: "abcd",
+    repositories,
+    repositoryGiven: true,
+  });
+});
+
+it.each([
+  [
+    "?repository=https://h/r.git",
+    "/w",
+    /https:\/\/h\/r\.git.*only local repositories/,
+  ],
+  ["?repository=host:r", "/w", /remote repository/],
+  ["?repository=file://other/r", "/w", /remote repository/],
+  [
+    "?" +
+      Array.from({ length: 9 }, (_, index) => `repository=/r${index}`).join(
+        "&",
+      ),
+    "/w",
+    /at most 8/,
+  ],
+  [`?repository=/${"é".repeat(2048)}`, "/w", /too long/],
+  ["?type=commit", "/w", /not supported yet/],
+  ["", null, /the working directory is not known/],
+  ["?repository=r", null, /relative repository/],
+  ["", new URL("https://h/"), /git objects resolve only in local documents/],
+] as const)(
+  "reports an unresolved git reference for suffix %j and base %s",
+  (suffix, base, reason) => {
+    const target = classifyLinkTarget(`x-git-object:abcd${suffix}`, base);
+    expect(target.kind).toBe("unresolved");
+    expect(target).toHaveProperty("reason", expect.stringMatching(reason));
+  },
+);
