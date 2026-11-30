@@ -10,7 +10,7 @@ import {
 
 // Codex excluded: the assertion targets queue-operation history, while
 // Codex uses a different steering protocol (1e61bd05).
-test("undo removes preceding queue-operation lines from steering message", { tag: "@no-codex" }, async ({ page, agentType }) => {
+test("undo removes preceding queue-operation lines from steering message", async ({ page, agentType }) => {
 
   await enterSession(page);
 

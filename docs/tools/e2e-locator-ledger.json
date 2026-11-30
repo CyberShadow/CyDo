@@ -937,6 +937,246 @@
   },
   {
     "site": "fixtures.ts:26",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:104",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:105",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:27",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:43",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:44",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:45",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:48",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:49",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:52",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:53",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:54",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:56",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:62",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:64",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "fixtures.ts:74",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "undo.spec.ts:184",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "undo.spec.ts:198",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "undo.spec.ts:201",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo.spec.ts:14"
+  },
+  {
+    "site": "undo.spec.ts:181",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "preview-file-capability",
+    "reason": "The live request’s reduced undoPending.canRevertFiles value gates the Undo files only menuitem."
+  },
+  {
+    "site": "undo.spec.ts:195",
+    "registration": "offline assistant undo retains its prompt",
+    "ruling": "preview-file-capability",
+    "reason": "The post-stop and reload request’s reduced undoPending.canRevertFiles value gates the Undo files only menuitem."
+  },
+  {
+    "site": "fixtures.ts:26",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:104",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:105",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "nav",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:27",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:43",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:44",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:45",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:48",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:49",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:52",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:53",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:54",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:56",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "undo-steering.spec.ts:58",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "composer",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:62",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:64",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "fixtures.ts:74",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "menu",
+    "coveredBy": "tests/ui/undo-steering.spec.ts:13"
+  },
+  {
+    "site": "undo-steering.spec.ts:62",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "transcript-absence",
+    "reason": "Undo replay removes the MessageList user row. The scoped locator rejects markup-hidden matches and the preceding turn witnesses completed replay."
+  },
+  {
+    "site": "undo-steering.spec.ts:67",
+    "registration": "undo removes preceding queue-operation lines from steering message",
+    "ruling": "transcript-absence",
+    "reason": "Undo replay removes the MessageList user row. The scoped locator rejects markup-hidden matches and the preceding turn witnesses completed replay."
+  },
+  {
+    "site": "fixtures.ts:26",
     "registration": "non-Codex live idle undo removes selected user or assistant history",
     "ruling": "nav",
     "coveredBy": "tests/ui/undo-claude-live-middle.spec.ts:111"

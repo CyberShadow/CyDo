@@ -1,6 +1,8 @@
 {
   "classifiedSources": {
     "undo-claude-live-middle": "5762894099aa6c73849106e900d1f8c285768991",
+    "history-fork-boundaries": "5762894099aa6c73849106e900d1f8c285768991",
+    "undo": "5762894099aa6c73849106e900d1f8c285768991",
     "undo-steering": "5762894099aa6c73849106e900d1f8c285768991"
   },
   "stems": {
@@ -74,17 +76,101 @@
         ]
       }
     },
-    "undo-steering": {
+    "history-fork-boundaries": {
+      "harness-ui": {
+        "context": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "registrations": [
+          {
+            "title": "non-Codex fork boundaries retain the inclusive prefix and isolate parents",
+            "tags": [
+              "@no-codex"
+            ]
+          },
+          {
+            "title": "earlier assistant reply follows fork capabilities during a stalled turn",
+            "tags": []
+          },
+          {
+            "title": "stopped Codex fork withdraws and restores the source fork capability",
+            "tags": [
+              "@codex-only"
+            ]
+          }
+        ]
+      }
+    },
+    "undo": {
       "harness-ui": {
         "context": [
           0
         ],
         "registrations": [
           {
+            "title": "undo moves user message text to input box",
+            "tags": []
+          },
+          {
+            "title": "a stopped Claude session offers no undo for its first message",
+            "tags": [
+              "@claude-only"
+            ]
+          }
+        ],
+        "moved": [
+          {
+            "title": "offline assistant undo retains its prompt",
+            "tags": [
+              "@no-codex"
+            ]
+          }
+        ]
+      },
+      "ui": {
+        "context": [
+          0
+        ],
+        "registrations": [
+          {
+            "title": "offline assistant undo retains its prompt",
+            "tags": []
+          }
+        ]
+      }
+    },
+    "undo-steering": {
+      "harness-ui": {
+        "context": [
+          0
+        ],
+        "registrations": [],
+        "moved": [
+          {
             "title": "undo removes preceding queue-operation lines from steering message",
             "tags": [
               "@no-codex"
             ]
+          }
+        ]
+      },
+      "ui": {
+        "context": [
+          0
+        ],
+        "registrations": [
+          {
+            "title": "undo removes preceding queue-operation lines from steering message",
+            "tags": []
           }
         ]
       }
