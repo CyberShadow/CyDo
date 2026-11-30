@@ -8,7 +8,11 @@ import {
 } from "./fixtures/shellParserCorpus";
 import type * as ShellParserTypes from "./shellParser";
 import type * as TreeSitterTypes from "web-tree-sitter";
-import type { ParseResult, ParsedShellDocument } from "./shellParser";
+import type {
+  ParseResult,
+  ParsedShellDocument,
+  ParsedShellOperator,
+} from "./shellParser";
 
 type ParsedShellWord = ParsedShellDocument["commands"][number]["name"];
 type ParsedShellProjection = Extract<
@@ -3533,6 +3537,560 @@ describe.sequential("shell parser service", () => {
             .filter((entry) => entry.kind !== "heredoc")
             .map((entry) => entry.ownerId),
         ).toEqual(redirectOwners);
+      },
+    );
+  });
+
+  describe("native infix grouping", () => {
+    const span = (start: number, end: number) => ({ start, end });
+    const command = (
+      start: number,
+      end: number,
+      commandId: number,
+    ): ParsedShellUnit => ({
+      kind: "command",
+      span: span(start, end),
+      commandId,
+    });
+    const redirected = (
+      start: number,
+      end: number,
+      body: ParsedShellUnit,
+      redirectIds: number[],
+    ): ParsedShellUnit => ({
+      kind: "redirected_statement",
+      span: span(start, end),
+      body,
+      redirectIds,
+    });
+    const operatorKinds = {
+      "&&": "and",
+      "||": "or",
+      "|": "pipe",
+      "|&": "pipe_stderr",
+    } as const;
+    const operator = (
+      text: ParsedShellOperator["text"],
+      start: number,
+      end: number,
+    ): ParsedShellOperator => ({
+      kind: operatorKinds[text],
+      text,
+      span: span(start, end),
+    });
+    const list = (
+      start: number,
+      end: number,
+      children: ParsedShellUnit[],
+      operators: ParsedShellOperator[],
+    ): ParsedShellUnit => ({
+      kind: "list",
+      span: span(start, end),
+      children,
+      operators,
+    });
+    const pipeline = (
+      start: number,
+      end: number,
+      children: ParsedShellUnit[],
+      operators: ParsedShellOperator[],
+    ): ParsedShellUnit => ({
+      kind: "pipeline",
+      span: span(start, end),
+      children,
+      operators,
+    });
+    const program = (
+      end: number,
+      children: ParsedShellUnit[],
+      boundaries: ParsedShellDocument["program"]["boundaries"] = [],
+    ): ParsedShellDocument["program"] => ({
+      kind: "program",
+      span: span(0, end),
+      children,
+      boundaries,
+    });
+
+    it.each([
+      [
+        "a|b|c && e",
+        program(10, [
+          list(
+            0,
+            10,
+            [
+              pipeline(
+                0,
+                5,
+                [command(0, 1, 0), command(2, 3, 1), command(4, 5, 2)],
+                [operator("|", 1, 2), operator("|", 3, 4)],
+              ),
+              command(9, 10, 3),
+            ],
+            [operator("&&", 6, 8)],
+          ),
+        ]),
+      ],
+      [
+        "cd x && cmd 2>&1 | head",
+        program(23, [
+          list(
+            0,
+            23,
+            [
+              command(0, 4, 0),
+              pipeline(
+                8,
+                23,
+                [redirected(8, 16, command(8, 11, 1), [0]), command(19, 23, 2)],
+                [operator("|", 17, 18)],
+              ),
+            ],
+            [operator("&&", 5, 7)],
+          ),
+        ]),
+      ],
+      [
+        "a && b|c > f && d",
+        program(17, [
+          list(
+            0,
+            17,
+            [
+              command(0, 1, 0),
+              pipeline(
+                5,
+                12,
+                [command(5, 6, 1), redirected(7, 12, command(7, 8, 2), [0])],
+                [operator("|", 6, 7)],
+              ),
+              command(16, 17, 3),
+            ],
+            [operator("&&", 2, 4), operator("&&", 13, 15)],
+          ),
+        ]),
+      ],
+      [
+        "a|b 2>&1|c && d",
+        program(15, [
+          list(
+            0,
+            15,
+            [
+              pipeline(
+                0,
+                10,
+                [
+                  command(0, 1, 0),
+                  redirected(2, 8, command(2, 3, 1), [0]),
+                  command(9, 10, 2),
+                ],
+                [operator("|", 1, 2), operator("|", 8, 9)],
+              ),
+              command(14, 15, 3),
+            ],
+            [operator("&&", 11, 13)],
+          ),
+        ]),
+      ],
+      [
+        "a | b && c > f | d && e",
+        program(23, [
+          list(
+            0,
+            23,
+            [
+              pipeline(
+                0,
+                5,
+                [command(0, 1, 0), command(4, 5, 1)],
+                [operator("|", 2, 3)],
+              ),
+              pipeline(
+                9,
+                18,
+                [redirected(9, 14, command(9, 10, 2), [0]), command(17, 18, 3)],
+                [operator("|", 15, 16)],
+              ),
+              command(22, 23, 4),
+            ],
+            [operator("&&", 6, 8), operator("&&", 19, 21)],
+          ),
+        ]),
+      ],
+      [
+        "a|&b && c",
+        program(9, [
+          list(
+            0,
+            9,
+            [
+              pipeline(
+                0,
+                4,
+                [command(0, 1, 0), command(3, 4, 1)],
+                [operator("|&", 1, 3)],
+              ),
+              command(8, 9, 2),
+            ],
+            [operator("&&", 5, 7)],
+          ),
+        ]),
+      ],
+      [
+        "a|b|c && e &",
+        program(
+          12,
+          [
+            list(
+              0,
+              10,
+              [
+                pipeline(
+                  0,
+                  5,
+                  [command(0, 1, 0), command(2, 3, 1), command(4, 5, 2)],
+                  [operator("|", 1, 2), operator("|", 3, 4)],
+                ),
+                command(9, 10, 3),
+              ],
+              [operator("&&", 6, 8)],
+            ),
+          ],
+          [{ kind: "background", text: "&", span: span(11, 12) }],
+        ),
+      ],
+      [
+        "x && a|b|c; d>e",
+        program(
+          15,
+          [
+            list(
+              0,
+              10,
+              [
+                command(0, 1, 0),
+                pipeline(
+                  5,
+                  10,
+                  [command(5, 6, 1), command(7, 8, 2), command(9, 10, 3)],
+                  [operator("|", 6, 7), operator("|", 8, 9)],
+                ),
+              ],
+              [operator("&&", 2, 4)],
+            ),
+            redirected(12, 15, command(12, 13, 4), [0]),
+          ],
+          [{ kind: "semicolon", text: ";", span: span(10, 11) }],
+        ),
+      ],
+      [
+        "cat <<'EOF' | python3 | tee out.md && ls\nx\nEOF",
+        program(46, [
+          list(
+            0,
+            46,
+            [
+              pipeline(
+                0,
+                34,
+                [
+                  redirected(0, 12, command(0, 3, 0), [0]),
+                  command(14, 21, 1),
+                  command(24, 34, 2),
+                ],
+                [operator("|", 12, 13), operator("|", 22, 23)],
+              ),
+              command(38, 40, 3),
+            ],
+            [operator("&&", 35, 37)],
+          ),
+        ]),
+      ],
+      [
+        "a && cat <<A | python3 | tee o && ls\nx\nA",
+        program(40, [
+          list(
+            0,
+            40,
+            [
+              command(0, 1, 0),
+              pipeline(
+                5,
+                30,
+                [
+                  redirected(5, 13, command(5, 8, 1), [0]),
+                  command(15, 22, 2),
+                  command(25, 30, 3),
+                ],
+                [operator("|", 13, 14), operator("|", 23, 24)],
+              ),
+              command(34, 36, 4),
+            ],
+            [operator("&&", 2, 4), operator("&&", 31, 33)],
+          ),
+        ]),
+      ],
+      [
+        "a || b && c | d > f",
+        program(19, [
+          redirected(
+            0,
+            19,
+            list(
+              0,
+              15,
+              [
+                command(0, 1, 0),
+                command(5, 6, 1),
+                pipeline(
+                  10,
+                  15,
+                  [command(10, 11, 2), command(14, 15, 3)],
+                  [operator("|", 12, 13)],
+                ),
+              ],
+              [operator("||", 2, 4), operator("&&", 7, 9)],
+            ),
+            [0],
+          ),
+        ]),
+      ],
+      [
+        "x | cd d && cat > f <<A\nx\nA",
+        program(27, [
+          redirected(
+            0,
+            27,
+            list(
+              0,
+              15,
+              [
+                pipeline(
+                  0,
+                  8,
+                  [command(0, 1, 0), command(4, 8, 1)],
+                  [operator("|", 2, 3)],
+                ),
+                command(12, 15, 2),
+              ],
+              [operator("&&", 9, 11)],
+            ),
+            [0, 1],
+          ),
+        ]),
+      ],
+      [
+        "{ a; } >f | b && c",
+        program(18, [
+          list(
+            0,
+            18,
+            [
+              pipeline(
+                0,
+                13,
+                [
+                  redirected(
+                    0,
+                    9,
+                    {
+                      kind: "opaque",
+                      span: span(0, 6),
+                      nodeType: "compound_statement",
+                      reason: "control_body",
+                    },
+                    [],
+                  ),
+                  command(12, 13, 0),
+                ],
+                [operator("|", 10, 11)],
+              ),
+              command(17, 18, 1),
+            ],
+            [operator("&&", 14, 16)],
+          ),
+        ]),
+      ],
+      [
+        "a | b && c | d || e",
+        program(19, [
+          list(
+            0,
+            19,
+            [
+              pipeline(
+                0,
+                5,
+                [command(0, 1, 0), command(4, 5, 1)],
+                [operator("|", 2, 3)],
+              ),
+              pipeline(
+                9,
+                14,
+                [command(9, 10, 2), command(13, 14, 3)],
+                [operator("|", 11, 12)],
+              ),
+              command(18, 19, 4),
+            ],
+            [operator("&&", 6, 8), operator("||", 15, 17)],
+          ),
+        ]),
+      ],
+      // Known limit: Bash negates the whole pipeline. The parser keeps ! on the first stage.
+      [
+        "! a|b|c && e",
+        program(12, [
+          list(
+            0,
+            12,
+            [
+              pipeline(
+                0,
+                7,
+                [
+                  {
+                    kind: "opaque",
+                    span: span(0, 3),
+                    nodeType: "negated_command",
+                    reason: "unsupported_construct",
+                  },
+                  command(4, 5, 0),
+                  command(6, 7, 1),
+                ],
+                [operator("|", 3, 4), operator("|", 5, 6)],
+              ),
+              command(11, 12, 2),
+            ],
+            [operator("&&", 8, 10)],
+          ),
+        ]),
+      ],
+    ] as const)(
+      "pins the units, spans, operators and redirects of %s",
+      async (source, expected) => {
+        const service = await freshRealByteService();
+        const document = await loadRealDocument(service, source);
+        expect(document.program).toEqual(expected);
+        service.assertValidParsedShellDocument(document);
+      },
+    );
+
+    // Substitution interiors are opaque, so infix reassembly cannot reach them.
+    it("keeps substitution interiors opaque in the published document", async () => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, "x=$(a|b|c && e)");
+      expect(document.program.children).toMatchObject([
+        {
+          kind: "assignments",
+          span: span(0, 15),
+          assignments: [
+            {
+              name: "x",
+              value: {
+                kind: "nonliteral",
+                syntax: "command_substitution",
+                reason: "dynamic_child",
+                rawSpan: span(2, 15),
+                nodeTypes: ["command_substitution"],
+              },
+            },
+          ],
+        },
+      ]);
+      service.assertValidParsedShellDocument(document);
+    });
+
+    it("throws if a nested infix wrapper carries a heredoc", async () => {
+      const service = await freshRealByteService();
+      const source = "a | b <<E\nx\nE";
+      const wrapper = redirected(
+        0,
+        source.length,
+        pipeline(
+          0,
+          5,
+          [command(0, 1, 0), command(4, 5, 1)],
+          [operator("|", 2, 3)],
+        ),
+        [0],
+      );
+      expect(() =>
+        service.shellParserTestHooks.infixTokens(wrapper, {
+          source,
+          redirectByNativeId: new Map([[0, { kind: "heredoc" }]]),
+        }),
+      ).toThrow("nested infix heredoc wrapper");
+    });
+
+    it.each([
+      [
+        "a && b | c",
+        pipeline(
+          0,
+          10,
+          [
+            list(
+              0,
+              6,
+              [command(0, 1, 0), command(5, 6, 1)],
+              [operator("&&", 2, 4)],
+            ),
+            command(9, 10, 2),
+          ],
+          [operator("|", 7, 8)],
+        ),
+        "infix operand",
+      ],
+      [
+        "a && b || c",
+        list(
+          0,
+          11,
+          [
+            list(
+              0,
+              6,
+              [command(0, 1, 0), command(5, 6, 1)],
+              [operator("&&", 2, 4)],
+            ),
+            command(10, 11, 2),
+          ],
+          [operator("||", 7, 9)],
+        ),
+        "infix operand",
+      ],
+      [
+        "a && b",
+        pipeline(
+          0,
+          6,
+          [command(0, 1, 0), command(5, 6, 1)],
+          [operator("&&", 2, 4)],
+        ),
+        "infix operator",
+      ],
+      [
+        "a | b",
+        list(0, 5, [command(0, 1, 0), command(4, 5, 1)], [operator("|", 2, 3)]),
+        "infix operator",
+      ],
+      [
+        "a | b",
+        pipeline(0, 5, [command(0, 1, 0), command(4, 5, 1)], []),
+        "operator count",
+      ],
+    ] as const)(
+      "rejects a malformed unit for %s (%s, %s)",
+      async (source, statement, issue) => {
+        const service = await freshRealByteService();
+        const document = await loadRealDocument(service, source);
+        expect(() => {
+          service.assertValidParsedShellDocument({
+            ...document,
+            program: program(source.length, [statement]),
+          });
+        }).toThrow(new RegExp(issue + "$"));
       },
     );
   });

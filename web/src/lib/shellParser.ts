@@ -1865,68 +1865,119 @@ function normalizeCommand(
 }
 
 function normalizeUnit(root: Node, state: NormalizationState): ParsedShellUnit {
-  const unitFor = (node: Node) => ({
+  // Keep native operands unassembled until their enclosing sequence is complete.
+  const unitFor = (node: Node, infixOperand = false) => ({
     node,
+    infixOperand,
     compound:
       node.type === "list" || node.type === "pipeline"
         ? compoundParts(node)
         : undefined,
   });
-  return reduceTree<ReturnType<typeof unitFor>, ParsedShellUnit>(
+  type NormalizedUnit = {
+    unit: ParsedShellUnit;
+    rightEdgeCommandId: number | null;
+  };
+  return reduceTree<ReturnType<typeof unitFor>, NormalizedUnit>(
     unitFor(root),
-    ({ node, compound }) =>
-      (compound?.children ?? normalizationChildren(node)).map(unitFor),
-    ({ node, compound }, children) =>
-      normalizeUnitFromChildren(node, children, compound, state),
-  );
+    ({ node, compound, infixOperand }) =>
+      compound
+        ? compound.children.map((child) => unitFor(child, true))
+        : normalizationChildren(node).map((child, index) =>
+            unitFor(
+              child,
+              infixOperand &&
+                node.type === "redirected_statement" &&
+                index === 0 &&
+                (child.type === "list" || child.type === "pipeline"),
+            ),
+          ),
+    ({ node, compound, infixOperand }, children) => {
+      const unit = normalizeUnitFromChildren(
+        node,
+        children.map((child) => child.unit),
+        compound,
+        infixOperand,
+        children[0]?.rightEdgeCommandId ?? null,
+        state,
+      );
+      const rightEdgeCommandId =
+        unit.kind === "command"
+          ? unit.commandId
+          : unit.kind === "redirected_statement"
+            ? children[0]!.rightEdgeCommandId
+            : (children.at(-1)?.rightEdgeCommandId ?? null);
+      return { unit, rightEdgeCommandId };
+    },
+  ).unit;
 }
 
-// The grammar's special heredoc pipeline may nest a list inside a pipeline.
-// Reassemble the infix sequence with pipe precedence and left-to-right lists.
+// Bash joins commands with | and |&, then joins pipelines left to right with
+// && and ||. Flatten the grammar's nested infix operands before reassembly.
+// A trailing redirect belongs to the last command of the sequence it follows.
 function infixTokens(
   unit: ParsedShellUnit,
-  state: NormalizationState,
+  state: {
+    source: string;
+    redirectByNativeId: ReadonlyMap<number, Pick<RedirectTemp, "kind">>;
+  },
 ): (ParsedShellUnit | ParsedShellOperator)[] {
   const tokens: (ParsedShellUnit | ParsedShellOperator)[] = [];
-  const pending: (ParsedShellUnit | ParsedShellOperator)[] = [unit];
+  type Wrapper = Extract<ParsedShellUnit, { kind: "redirected_statement" }>;
+  const pending: (
+    | ParsedShellUnit
+    | ParsedShellOperator
+    | { wrapper: Wrapper }
+  )[] = [unit];
+  function pushChildren(
+    compound: Extract<ParsedShellUnit, { kind: "list" | "pipeline" }>,
+  ): void {
+    for (let i = compound.children.length - 1; i >= 0; i--) {
+      pending.push(compound.children[i]!);
+      if (i > 0) pending.push(compound.operators[i - 1]!);
+    }
+  }
   while (pending.length > 0) {
     const entry = pending.pop()!;
-    if (
-      entry.kind === "redirected_statement" &&
-      entry.redirectIds.length > 0 &&
-      (entry.body.kind === "pipeline" || entry.body.kind === "list")
-    ) {
-      const last = entry.body.children.at(-1)!;
-      pending.push({
-        ...entry.body,
-        span: entry.span,
-        children: [
-          ...entry.body.children.slice(0, -1),
-          {
-            ...entry,
-            span: sourceSpan(state.source, last.span.start, entry.span.end),
-            body: last,
-          },
-        ],
+    if ("wrapper" in entry) {
+      const body = tokens.pop()! as ParsedShellUnit;
+      tokens.push({
+        ...entry.wrapper,
+        span: sourceSpan(state.source, body.span.start, entry.wrapper.span.end),
+        body,
       });
     } else if (
-      (entry.kind === "pipeline" || entry.kind === "list") &&
-      entry.span.end === entry.children.at(-1)!.span.end
+      entry.kind === "redirected_statement" &&
+      (entry.body.kind === "pipeline" || entry.body.kind === "list")
     ) {
-      for (let i = entry.children.length - 1; i >= 0; i--) {
-        pending.push(entry.children[i]!);
-        if (i > 0) pending.push(entry.operators[i - 1]!);
-      }
+      if (
+        entry.redirectIds.some(
+          (id) => state.redirectByNativeId.get(id)!.kind === "heredoc",
+        )
+      )
+        throw new Error("nested infix heredoc wrapper");
+      pending.push({ wrapper: entry });
+      pushChildren(entry.body);
+    } else if (entry.kind === "pipeline" || entry.kind === "list") {
+      const last = entry.children.at(-1)!;
+      if (entry.span.end !== last.span.end)
+        throw new Error(
+          `infix span end: ${entry.kind}(${entry.children.map((child) => child.kind).join(",")})`,
+        );
+      pushChildren(entry);
     } else tokens.push(entry);
   }
   return tokens;
 }
+
+export const shellParserTestHooks = { infixTokens };
 
 function assembleInfix(
   tokens: readonly (ParsedShellUnit | ParsedShellOperator)[],
   span: ParsedShellSpan,
   state: NormalizationState,
 ): ParsedShellUnit {
+  if (tokens.length % 2 !== 1) throw new Error("infix arity");
   const listChildren: ParsedShellUnit[] = [];
   const listOperators: ParsedShellOperator[] = [];
   let pipelineChildren = [tokens[0]! as ParsedShellUnit];
@@ -2003,6 +2054,8 @@ function normalizeUnitFromChildren(
   node: Node,
   children: ParsedShellUnit[],
   compound: ReturnType<typeof compoundParts> | undefined,
+  infixOperand: boolean,
+  bodyOwnerId: number | null,
   state: NormalizationState,
 ): ParsedShellUnit {
   if (node.type === "program") {
@@ -2038,7 +2091,14 @@ function normalizeUnitFromChildren(
   if (node.type === "list" || node.type === "pipeline") {
     if (compound === undefined) throw new Error("compound parts invariant");
     const { operators } = compound;
-    return { kind: node.type, span: nodeSpan(node), children, operators };
+    if (infixOperand)
+      return { kind: node.type, span: nodeSpan(node), children, operators };
+    const tokens: (ParsedShellUnit | ParsedShellOperator)[] = [];
+    for (const [index, child] of children.entries()) {
+      if (index > 0) tokens.push(operators[index - 1]!);
+      for (const token of infixTokens(child, state)) tokens.push(token);
+    }
+    return assembleInfix(tokens, nodeSpan(node), state);
   }
   if (node.type === "redirected_statement") {
     const redirectedSpan = nodeSpan(node);
@@ -2051,8 +2111,7 @@ function normalizeUnitFromChildren(
         reason: "unsupported_construct",
       };
     }
-    const ownerId = parsedRightEdgeCommandId(bodyUnit);
-    if (ownerId === null)
+    if (bodyOwnerId === null)
       return {
         kind: "redirected_statement",
         span: redirectedSpan,
@@ -2064,7 +2123,7 @@ function normalizeUnitFromChildren(
       .map((child) =>
         ensureRedirect(
           child,
-          state.commands[ownerId]!.node.id,
+          state.commands[bodyOwnerId]!.node.id,
           redirectedSpan.start,
           state,
         ),
@@ -3189,8 +3248,19 @@ function assertParsedUnitNode(
     unit.operators.length !== unit.children.length - 1
   )
     parsedShellDocumentInvariant(field + " operator count");
+  for (let child of unit.children) {
+    while (child.kind === "redirected_statement") child = child.body;
+    if (
+      child.kind === "list" ||
+      (unit.kind === "pipeline" && child.kind === "pipeline")
+    )
+      parsedShellDocumentInvariant(field + " infix operand");
+  }
   for (let index = 0; index < unit.operators.length; index++) {
     const operator = unit.operators[index]!;
+    const isPipe = operator.kind === "pipe" || operator.kind === "pipe_stderr";
+    if (isPipe !== (unit.kind === "pipeline"))
+      parsedShellDocumentInvariant(field + " infix operator");
     const before = unit.children[index]!;
     const after = unit.children[index + 1]!;
     assertParsedOperator(source, operator, field + " operator");

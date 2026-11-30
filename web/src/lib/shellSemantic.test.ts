@@ -1682,6 +1682,24 @@ describe("concatenated rows", () => {
 // ---------------------------------------------------------------------------
 
 describe("echo in lists (R6: unified classifier)", () => {
+  it("plans output from a pipeline followed by conditional echo", async () => {
+    const command = "cat f | grep x | head && echo done";
+    await expect(parseShellSemantic(command)).resolves.toEqual({
+      ok: true,
+      value: {
+        kind: "output",
+        command,
+        output: [
+          {
+            kind: "rows",
+            source: { kind: "unpositioned", language: "text" },
+            numbering: null,
+          },
+          { kind: "literal", text: "done\n" },
+        ],
+      },
+    });
+  });
   it("echo x && cat file.md → structured-output with literal + content blocks", async () => {
     const r = await parseShellSemantic('echo "hello" && cat file.md');
     expect(r.ok).toBe(true);

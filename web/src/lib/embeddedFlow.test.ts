@@ -127,6 +127,31 @@ it.each([
   },
 );
 
+it.each([
+  ["echo 'print(1)' | python3 | head && echo done", "echo-arguments"],
+  ["cat <<'EOF' | python3 | tee out.md && ls\nprint(1)\nEOF", "heredoc-body"],
+] as const)(
+  "routes the producer to Python stdin in %s",
+  async (command, construct) => {
+    const flow = await analyzeEmbedded(toolProgram("bash"), command);
+    const producer = flow?.sources.find(
+      (source) => source.origin.construct === construct,
+    );
+    expect(producer).toMatchObject({
+      value: { text: "print(1)" },
+      child: { language: "python", text: "print(1)" },
+    });
+    expect(producer?.sinks).toEqual([
+      {
+        kind: "program",
+        language: "python",
+        channel: "stdin",
+        output: { ...unknownOutput, stderr: toolOutput.stderr },
+      },
+    ]);
+  },
+);
+
 it("keeps piped echo output out of Python's argv analysis", async () => {
   const command = "echo x | python3 -c 'print(1)'";
   const flow = await analyzeEmbedded(toolProgram("bash"), command);
