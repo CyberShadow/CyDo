@@ -156,7 +156,7 @@ unittest // The persisted session uses the SHA-256 digest and survives reopening
 	string token;
 	string hash;
 	{
-		auto persistence = Persistence(path);
+		auto persistence = Persistence(path, false);
 		scope (failure) remove(path);
 		auto store = SessionStore(&persistence, () => now);
 		token = store.create(AuthMethod.password, "a");
@@ -171,7 +171,7 @@ unittest // The persisted session uses the SHA-256 digest and survives reopening
 	}
 
 	scope (exit) remove(path);
-	auto reopened = Persistence(path);
+	auto reopened = Persistence(path, false);
 	auto store = SessionStore(&reopened, () => now);
 	assert(store.validate(token, "a").get.hash == hash);
 }
@@ -179,7 +179,7 @@ unittest // The persisted session uses the SHA-256 digest and survives reopening
 unittest // Epoch validation applies even before stale rows have been revoked.
 {
 	auto now = SysTime.fromUnixTime(1_700_000_000);
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto store = SessionStore(&persistence, () => now);
 	auto token = store.create(AuthMethod.password, "a");
 	assert(!store.validate(token, "a").isNull);
@@ -192,7 +192,7 @@ unittest // Touch extends idle expiry and is throttled to once an hour.
 
 	auto created = SysTime.fromUnixTime(1_700_000_000);
 	auto now = created;
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto store = SessionStore(&persistence, () => now);
 	auto touched = store.create(AuthMethod.password, "a");
 	auto untouched = store.create(AuthMethod.password, "a");
@@ -222,7 +222,7 @@ unittest // Active sessions can outlive 30 days and sweeping uses the live lifet
 	auto created = SysTime.fromUnixTime(1_700_000_000);
 	auto now = created;
 	long lifetime = defaultLifetimeSeconds;
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto store = SessionStore(&persistence, () => now, () => lifetime);
 	auto active = store.create(AuthMethod.password, "a");
 	auto hash = store.validate(active, "a").get.hash;
@@ -246,7 +246,7 @@ unittest // Revocation reports the hashes it removed and leaves other sessions u
 	import std.algorithm : sort;
 
 	auto now = SysTime.fromUnixTime(1_700_000_000);
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto store = SessionStore(&persistence, () => now);
 	auto single = store.create(AuthMethod.password, "a");
 	auto old = store.create(AuthMethod.password, "a");
@@ -278,7 +278,7 @@ unittest // The list includes only live sessions from the current epoch and iden
 	import core.time : days, hours;
 
 	auto now = SysTime.fromUnixTime(1_700_000_000);
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto store = SessionStore(&persistence, () => now);
 	store.create(AuthMethod.password, "current");
 	now += 7.days;

@@ -2796,7 +2796,7 @@ import std.typecons : Nullable;
 	tasks[1].agentName = "fake";
 	int nextTid = 2;
 	import cydo.domain.storage.persistence : Persistence;
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	string persistedTaskStartHead;
 	int launchCalls;
 	bool producesCommitOutput = true;
@@ -3102,7 +3102,7 @@ version (unittest)
 
 		this()
 		{
-			persistence = Persistence(":memory:");
+			persistence = Persistence(":memory:", false);
 			TaskTypeDef parentType;
 			parentType.name = "parent";
 			parentType.agent = "fake";

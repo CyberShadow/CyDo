@@ -355,7 +355,7 @@ unittest
 
 	auto dbPath = buildPath(root, "cydo.db");
 	mkdirRecurse(root);
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
 	enum overrides = `{"effort":"high","read_only":false}`;
 	persistence.setOverrides(sourceTid, overrides);
@@ -664,7 +664,7 @@ unittest
 	if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 	scope(exit) if (exists(root)) rmdirRecurse(root);
-	auto persistence = Persistence(buildPath(root, "cydo.db"));
+	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
 	Agent agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, buildPath(root, "profile"));
@@ -727,7 +727,7 @@ unittest
 	if (exists(root)) rmdirRecurse(root);
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
-	auto persistence = Persistence(buildPath(root, "cydo.db"));
+	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
 	auto sourceTid = persistence.createTask("", "/tmp/fork-project", "claude");
 	Agent agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, root);
@@ -833,7 +833,7 @@ unittest
 	auto root = buildPath(tempDir(), "cydo-queue-dependencies-" ~ randomUUID().toString());
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(root);
-	auto persistence = Persistence(buildPath(root, "cydo.db"));
+	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
 	auto sourceTid = persistence.createTask("", root, "claude");
 	auto agent = new ClaudeCodeAgent();
 	auto profile = NativeHistoryProfile(agent.driver, root);

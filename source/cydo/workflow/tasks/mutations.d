@@ -1975,7 +1975,7 @@ unittest
 		~ `{"type":"assistant","uuid":"reply-record","parentUuid":"prompt","sessionId":"adopted-session","message":{"id":"reply","role":"assistant","content":[{"type":"text","text":"hello back"}]}}` ~ "\n";
 	write(sourcePath, history);
 
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask("", root);
 	persistence.setAgentSessionId(tid, "adopted-session");
 	persistence.setTitle(tid, "Adopted conversation");
@@ -2541,7 +2541,7 @@ unittest
 	assert(granted);
 
 	// A read-only fork neither owns the old exit nor cancels a pending send.
-	auto forkDatabase = Persistence(":memory:");
+	auto forkDatabase = Persistence(":memory:", false);
 	auto persistedSourceTid = forkDatabase.createTask(task.workspace, task.projectPath, task.agentName);
 	forkDatabase.db.stmt!"UPDATE tasks SET tid = ? WHERE tid = ?".exec(tid, persistedSourceTid);
 	task.description = "source conversation";
@@ -2766,7 +2766,7 @@ unittest
 		mkdir(root);
 		scope (exit) rmdirRecurse(root);
 
-		auto db = Persistence(buildPath(root, "tasks.sqlite"));
+		auto db = Persistence(buildPath(root, "tasks.sqlite"), false);
 		auto tid = db.createTask("local", root, "claude");
 		auto task = TaskData(tid, "local", root);
 		task.taskType = "runner";

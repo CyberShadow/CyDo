@@ -6541,7 +6541,7 @@ version (unittest) private final class GatedSubmissionFixture
 		converter = new GatedFakeConverter;
 		app.heicConverter = converter;
 		app.submissionIntake = new SubmissionIntake(converter);
-		app.persistence = Persistence(dbPath);
+		app.persistence = Persistence(dbPath, false);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
 		app.tasks[tid].taskType = "test";
@@ -7340,7 +7340,7 @@ unittest
 	import std.conv : to;
 
 	auto app = new App;
-	app.persistence = Persistence(":memory:");
+	app.persistence = Persistence(":memory:", false);
 	auto asker = app.persistence.createTask();
 	auto target = app.persistence.createTask();
 	app.tasks[asker] = TaskData(asker, "local", "/tmp/cydo-app-delete-ask");
@@ -7394,7 +7394,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 	this(bool hasSibling)
 	{
 		app = new App;
-		app.persistence = Persistence(":memory:");
+		app.persistence = Persistence(":memory:", false);
 		parent = app.persistence.createTask();
 		deleted = app.persistence.createTask();
 		app.tasks[parent] = TaskData(parent, "local", "/tmp/cydo-app-delete-batch");
@@ -7608,7 +7608,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	auto app = new App();
-	app.persistence = Persistence(dbPath);
+	app.persistence = Persistence(dbPath, false);
 	auto tid = app.persistence.createTask();
 	app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-submission");
 	app.tasks[tid].agentName = "test";
@@ -12829,7 +12829,7 @@ unittest // Config reload publishes agent changes only after validation.
 	assert(app.agent is app.agentsByName["other"]);
 
 	// Register a live socket before aging its session past the new lifetime.
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto auth = new AuthGate(true, &persistence, Nullable!PasswordCredential.init,
 		lifetime: () => app.config.auth.lifetimeSeconds());
 	app.transport = new TransportAdapter(null, WebSocketCallbacks.init,
@@ -13008,7 +13008,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	scope (exit) fixture.cleanup();
 	write(fixture.overridePath, fixture.invalidYaml);
 	auto app = fixture.app;
-	app.persistence = Persistence(":memory:");
+	app.persistence = Persistence(":memory:", false);
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init);
 
 	app.configWatcher.start();
@@ -13055,7 +13055,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	auto app = fixture.app;
 	app.configWatcher.start();
 	scope (exit) app.configWatcher.stop();
-	app.persistence = Persistence(":memory:");
+	app.persistence = Persistence(":memory:", false);
 	auto tid = app.persistence.createTask("local", fixture.project, "claude", "start");
 	app.persistence.setTaskType(tid, "worker");
 	app.persistence.setDraft(tid, "Start work");
@@ -13335,7 +13335,7 @@ unittest
 			parent.knowledge_base = null;
 		}
 
-		auto store = Persistence(":memory:");
+		auto store = Persistence(":memory:", false);
 		auto tid = store.createTask();
 		app.tasks[tid] = TaskData(tid, "local", projectPath);
 		scope (exit) app.tasks.remove(tid);
@@ -13713,7 +13713,7 @@ unittest
 		if (exists(dbPath))
 			remove(dbPath);
 		auto app = new App();
-		app.persistence = Persistence(dbPath);
+		app.persistence = Persistence(dbPath, false);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-exit-unavailable");
 		app.tasks[tid].taskType = "test";

@@ -247,7 +247,7 @@ unittest
 	auto dbPath = buildPath(tempDir(), "cydo-subtask-delivery-reload.sqlite");
 	if (exists(dbPath)) remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	auto persistedTid = persistence.createTask();
 	persistence.setTaskStartHead(persistedTid, taskStartHead);
 	auto reloadedTaskStartHead = persistence.loadTasks()[0].taskStartHead;

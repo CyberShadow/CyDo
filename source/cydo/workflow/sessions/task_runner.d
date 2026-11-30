@@ -3742,7 +3742,7 @@ unittest
 			task.isProcessing = true;
 			enum turnStart = 42;
 			enum turnEnd = 43;
-			auto persistence = Persistence(":memory:");
+			auto persistence = Persistence(":memory:", false);
 			assert(persistence.createTask() == task.tid);
 			persistence.setLastActive(task.tid, turnStart);
 			int writes;
@@ -4918,7 +4918,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 			config.workspaces = [WorkspaceConfig(name: "local", root: fixture.workspaceRoot,
 				sandbox: workspaceSandbox)];
 
-			auto persistence = Persistence(buildPath(fixture.root, "yield-gates.db"));
+			auto persistence = Persistence(buildPath(fixture.root, "yield-gates.db"), false);
 			assert(persistence.createTask("local", fixture.linkedCheckout) == 1);
 			TaskData[int] tasks;
 			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
@@ -4932,7 +4932,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				mask.mark(YieldGate.diskCleanup);
 				tasks[1].naggedYieldGates = mask;
 				persistence.setYieldGatesNagged(1, mask);
-				assert(Persistence(buildPath(fixture.root, "yield-gates.db"))
+				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
 					.loadTasks()[0].naggedYieldGates.bits == 3);
 			}
 			auto agent = new YieldGateTestAgent;
@@ -5047,7 +5047,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 					if (heldEventAtIdle)
 						assert(deliveries == 0 && failedDeliveries == 0);
-					auto storedMask = Persistence(buildPath(fixture.root, "yield-gates.db"))
+					auto storedMask = Persistence(buildPath(fixture.root, "yield-gates.db"), false)
 						.loadTasks()[0].naggedYieldGates;
 					assert(storedMask.contains(finding.gate));
 					if (finding.gate == YieldGate.outputs)
@@ -5377,7 +5377,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					assert(retryGates == expectedRetries[0 .. i + 1]);
 					assert(scans == 0 && deliveries == 0);
 					tasks[1].naggedYieldGates = Persistence(buildPath(fixture.root,
-						"yield-gates.db")).loadTasks()[0].naggedYieldGates;
+						"yield-gates.db"), false).loadTasks()[0].naggedYieldGates;
 					runner.resumeTask(1).ignoreResult();
 					drainNextTicks();
 					agent.session.result();
@@ -5488,7 +5488,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					assert(collectException(drainNextTicks()) is diskRetryError);
 					assert(tasks[1].status == TaskStatus.active);
 					assert(tasks[1].naggedYieldGates.bits == 2);
-					assert(Persistence(buildPath(fixture.root, "yield-gates.db"))
+					assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
 						.loadTasks()[0].naggedYieldGates.bits == 2);
 					assert(failedDeliveries == 0 && retries == 1 && deliveries == 0);
 					return;
@@ -5511,7 +5511,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				== (bothNagged || outputsFire));
 			assert(tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup)
 				== (bothNagged || diskFires));
-			auto storedBits = Persistence(buildPath(fixture.root, "yield-gates.db"))
+			auto storedBits = Persistence(buildPath(fixture.root, "yield-gates.db"), false)
 				.loadTasks()[0].naggedYieldGates.bits;
 			assert(storedBits == (bothNagged ? 3 : outputsFire ? 1 : diskFires ? 2 : 0),
 				caseName ~ " stored bits " ~ to!string(storedBits));
@@ -5548,7 +5548,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 						agent.session.exit(0);
 						socketManager.loop();
 						assert(tasks[1].naggedYieldGates.bits == 0);
-						assert(Persistence(buildPath(fixture.root, "yield-gates.db"))
+						assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
 							.loadTasks()[0].naggedYieldGates.bits == 0);
 					}
 					diskEvaluation.usage.totalBytes = 10_485_760;
@@ -5563,14 +5563,14 @@ version (unittest) private void assertYieldGateRunnerCase(
 				socketManager.loop();
 				assert(retries == 1);
 				assert(tasks[1].naggedYieldGates.bits == (laterHigh ? 2 : 1));
-				assert(Persistence(buildPath(fixture.root, "yield-gates.db"))
+				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), false)
 					.loadTasks()[0].naggedYieldGates.bits == (laterHigh ? 2 : 1));
 				return;
 			}
 			if (secondExit)
 			{
 				tasks[1].naggedYieldGates = Persistence(buildPath(fixture.root,
-					"yield-gates.db")).loadTasks()[0].naggedYieldGates;
+					"yield-gates.db"), false).loadTasks()[0].naggedYieldGates;
 				if (diskFirstThenMissing)
 				{
 					assert(tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup));
@@ -5846,7 +5846,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		enum switchPrompt = "Source report: {{ result_text }}";
 		enum rejectedPrompt = "Successor prompt rejected";
 		auto dbPath = buildPath(fixture.root, "recorded-yield.db");
-		auto persistence = Persistence(dbPath);
+		auto persistence = Persistence(dbPath, false);
 		TaskData[int] tasks;
 		foreach (tid; 1 .. (probe.queuedAsk || probe.presentedAsk || probe.nestedBatch ? 4 : 3))
 		{
@@ -6045,13 +6045,13 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			appendTaskDiagnostic: (int tid, string subject, string body) => body,
 			broadcastAppendedTaskEvent: (int tid, string event) {},
 			markYieldGateNagged: (int tid, YieldGate gate) {
-				assert(Persistence(dbPath).loadTasks()[1].resultText == expectedAtRefusal);
+				assert(Persistence(dbPath, false).loadTasks()[1].resultText == expectedAtRefusal);
 				child.naggedYieldGates.mark(gate);
 				persistence.setYieldGatesNagged(tid, child.naggedYieldGates);
 			},
 			requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 				refused ~= finding.gate;
-				assert(Persistence(dbPath).loadTasks()[1].naggedYieldGates.contains(finding.gate));
+				assert(Persistence(dbPath, false).loadTasks()[1].naggedYieldGates.contains(finding.gate));
 			},
 			finalizeCompletedSubTask: (int tid) => backend.finalizeCompletedSubTask(tid),
 			recordChildTerminal: (int tid) {
@@ -6071,7 +6071,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		wakeFailedChild = &spawn;
 		void reload()
 		{
-			persistence = Persistence(dbPath);
+			persistence = Persistence(dbPath, false);
 			auto row = persistence.loadTasks()[1];
 			assert(row.tid == 2);
 			tasks[2] = TaskData(2, row.workspace, row.projectPath);
@@ -6101,7 +6101,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				drainNextTicks();
 				assert(child.status == TaskStatus.failed && agent.session.stdinClosed);
 			}
-			auto db = Persistence(dbPath);
+			auto db = Persistence(dbPath, false);
 			assert(db.loadTasks()[1].status == "failed");
 			auto outcome = db.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
 			assert(outcome.tid == 2 && outcome.status == "error" && outcome.summary == summary);
@@ -6133,7 +6133,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		if (answerOwed)
 		{
 			assert(reminders == 1 && !agent.session.stdinClosed && refused.length == 0);
-			assert(!Persistence(dbPath).loadTasks()[1].yielded);
+			assert(!Persistence(dbPath, false).loadTasks()[1].yielded);
 			answerOwed = false;
 			agent.session.result(false, "second turn");
 		}
@@ -6156,7 +6156,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			if (deferScan)
 			{
 				assert(scanCount == 1);
-				auto db = Persistence(dbPath);
+				auto db = Persistence(dbPath, false);
 				auto row = db.loadTasks()[1];
 				assert(row.yielded && row.resultText == mainReport);
 				assert(row.naggedYieldGates.bits == 0 && db.loadTaskDeps()[0].results == [""]);
@@ -6224,7 +6224,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				assert(caught == interrupted, caught);
 				interruptBeforeSlot = false;
 
-				auto db = Persistence(dbPath);
+				auto db = Persistence(dbPath, false);
 				auto row = db.loadTasks()[1];
 				assert(row.yielded && row.status == "failed" && row.resultText == expected);
 				assert(db.loadTaskDeps()[0].results == [""]);
@@ -6270,7 +6270,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					auto expectedBeforeExit = switching
 						? mainReport ~ recordedYieldNote ~ "first detail\nπ second detail" : expectedAtRefusal;
 					assert(child.status == TaskStatus.active && child.resultText == expectedBeforeExit);
-					auto beforeExit = Persistence(dbPath);
+					auto beforeExit = Persistence(dbPath, false);
 					assert(beforeExit.loadTaskDeps()[0].results == [""]);
 					assert(beforeExit.loadTasks()[1].resultText == expectedBeforeExit);
 				}
@@ -6323,7 +6323,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			socketManager.loop();
 			if (switchFails)
 			{
-				auto row = Persistence(dbPath).loadTasks()[1];
+				auto row = Persistence(dbPath, false).loadTasks()[1];
 				assert(row.taskType == "runner" && row.yielded);
 				assert(childSubmissions.length == 0);
 			}
@@ -6332,7 +6332,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				assert(child.status == TaskStatus.active && backend.hasLiveBatchOwner(2));
 				assert(delivered.length == 0 && persistence.loadTaskDeps()[0].results == [""]);
 				assert(childSubmissions.length == 1 && childSubmissions[0].canFind("Source report: " ~ preSwitchReport));
-				auto row = Persistence(dbPath).loadTasks()[1];
+				auto row = Persistence(dbPath, false).loadTasks()[1];
 				assert(child.taskType == "successor" && !child.yielded && child.resultText == "");
 				assert(row.taskType == "successor" && !row.yielded && row.resultText == "");
 				assert(row.naggedYieldGates.contains(YieldGate.outputs));

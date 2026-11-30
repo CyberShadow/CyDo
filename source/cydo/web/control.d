@@ -371,7 +371,7 @@ unittest // Reload works through a Unix web listener, and revokes sessions only 
 		rmdirRecurse(root);
 	}
 
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto gate = new AuthGate(true, &persistence, Nullable!PasswordCredential.init);
 	auto sessions = SessionStore(&persistence, () => Clock.currTime());
 	auto lockedSession = sessions.create(AuthMethod.login_link, "");

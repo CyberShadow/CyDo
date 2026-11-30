@@ -27,6 +27,7 @@ Persistence openDatabase()
 {
 	import std.file : exists;
 	import std.path : buildPath;
+	import std.process : environment;
 
 	import ae.sys.paths : getDataDir;
 	import std.logger : warningf;
@@ -41,7 +42,7 @@ Persistence openDatabase()
 	}
 	else
 		dbPath = buildPath(xdgDataDir, "cydo.db");
-	return Persistence(dbPath);
+	return Persistence(dbPath, environment.get("CI", "") != "");
 }
 
 enum QuestionState
@@ -92,10 +93,13 @@ struct Persistence
 {
 	Database db;
 
-	this(string dbPath)
+	this(string dbPath, bool ci)
 	{
+		import std.exception : enforce;
 		import std.file : mkdirRecurse;
 		import std.path : dirName;
+
+		import ae.sys.database : selectValue;
 
 		mkdirRecurse(dirName(dbPath));
 		db = Database(dbPath, [
@@ -245,12 +249,23 @@ struct Persistence
 		// In CI, disable durability to speed up tests. This trades crash-safety
 		// for speed: synchronous=OFF skips fsync, journal_mode=MEMORY keeps the
 		// rollback journal in RAM, temp_store=MEMORY keeps temp tables in RAM.
-		import std.process : environment;
-		if (environment.get("CI", "") != "")
+		if (ci)
 		{
 			db.db.exec("PRAGMA synchronous = OFF;");
 			db.db.exec("PRAGMA journal_mode = MEMORY;");
 			db.db.exec("PRAGMA temp_store = MEMORY;");
+		}
+		else if (dbPath != ":memory:")
+		{
+			// Open and migrate the database before handling WAL pragma failures.
+			db.db();
+			auto context = "Could not enable SQLite WAL for " ~ dbPath;
+			string mode;
+			try
+				mode = db.stmt!"PRAGMA journal_mode = WAL".iterate().selectValue!string;
+			catch (Exception e)
+				throw new Exception(context ~ ": " ~ e.msg, __FILE__, __LINE__, e);
+			enforce(mode == "wal", context ~ ": journal mode is " ~ mode);
 		}
 	}
 
@@ -642,7 +657,7 @@ unittest
 	symlink(project, projectLink);
 	write(regularFile, "file");
 
-	auto persistence = Persistence(buildPath(root, "cydo.db"));
+	auto persistence = Persistence(buildPath(root, "cydo.db"), false);
 	auto firstTid = persistence.createTask("", projectLink);
 	auto secondTid = persistence.createTask("", projectLink);
 	auto forkTid = createForkTask(persistence, firstTid, "fork-session",
@@ -712,7 +727,7 @@ unittest
 		remove(dbPath);
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	auto tid = persistence.createTask();
 	persistence.setTaskStartHead(tid, "7f3a9c2");
 	auto rows = persistence.loadTasks();
@@ -757,7 +772,7 @@ unittest
 		legacy.db.exec("PRAGMA user_version = 18;");
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	auto rows = persistence.loadTasks();
 
 	assert(rows.length == 1);
@@ -807,7 +822,7 @@ unittest
 		legacy.db.exec("PRAGMA user_version = 21;");
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
@@ -822,14 +837,14 @@ unittest
 	foreach (uint mask; 0 .. 8)
 	{
 		persistence.setYieldGatesNagged(1, NaggedYieldGates(mask));
-		assert(Persistence(dbPath).loadTasks()[0].naggedYieldGates.bits == mask);
+		assert(Persistence(dbPath, false).loadTasks()[0].naggedYieldGates.bits == mask);
 	}
 	foreach (long invalid; [-1L, 8L, 16L])
 	{
 		persistence.db.stmt!"UPDATE tasks SET yield_gates_nagged = ? WHERE tid = 1".exec(invalid);
 		bool rejected;
 		try
-			Persistence(dbPath).loadTasks();
+			Persistence(dbPath, false).loadTasks();
 		catch (Exception)
 			rejected = true;
 		assert(rejected);
@@ -917,7 +932,7 @@ unittest
 		legacy.db.exec("PRAGMA user_version = 22;");
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
@@ -939,7 +954,7 @@ unittest
 		if (exists(dbPath))
 			remove(dbPath);
 	{
-		auto legacy = Persistence(dbPath);
+		auto legacy = Persistence(dbPath, false);
 		legacy.db.db.exec("INSERT INTO session_meta_cache VALUES " ~
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Stale Codex title', 0), " ~
 			"('copilot', '/profiles/one', 'same-id', 2, '/workspace', 'Stale Copilot title', 0), " ~
@@ -955,7 +970,7 @@ unittest
 		legacy.db.db.exec("PRAGMA user_version = 25;");
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
@@ -978,7 +993,7 @@ unittest
 			rmdirRecurse(root);
 	auto path = buildPath(root, "cydo.db");
 	{
-		auto old = Persistence(path);
+		auto old = Persistence(path, false);
 		old.createTask("workspace", "project");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yield_gates_nagged;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
@@ -992,7 +1007,7 @@ unittest
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		old.db.db.exec("PRAGMA user_version = 23;");
 	}
-	auto upgraded = Persistence(path);
+	auto upgraded = Persistence(path, false);
 	auto rows = upgraded.loadTasks();
 	assert(rows.length == 1);
 	assert(rows[0].workspace == "workspace");
@@ -1028,7 +1043,7 @@ unittest
 		legacy.db.exec("PRAGMA user_version = 24;");
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	assert(persistence.loadTaskDeps() == [PersistedBatch(7, 8, [8, 9], ["", ""])]);
 	int[] ordinals;
 	foreach (int ordinal; persistence.db.stmt!"SELECT ordinal FROM task_deps ORDER BY child_tid".iterate())
@@ -1049,7 +1064,7 @@ unittest
 
 	int tid;
 	{
-		auto legacy = Persistence(dbPath);
+		auto legacy = Persistence(dbPath, false);
 		tid = legacy.createTask("workspace", "project");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
@@ -1061,7 +1076,7 @@ unittest
 		legacy.db.db.exec("PRAGMA user_version = 26;");
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
@@ -1070,7 +1085,7 @@ unittest
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
 	persistence.setCreatorTid(tid, 7);
-	auto reopenedRows = Persistence(dbPath).loadTasks();
+	auto reopenedRows = Persistence(dbPath, false).loadTasks();
 	assert(reopenedRows.length == 1 && reopenedRows[0].tid == tid
 		&& reopenedRows[0].creatorTid == 7);
 }
@@ -1087,20 +1102,105 @@ unittest
 
 	int first, deleted;
 	{
-		auto persistence = Persistence(dbPath);
+		auto persistence = Persistence(dbPath, false);
 		first = persistence.insertQuestion(1, 2, "keep");
 		deleted = persistence.insertQuestion(2, 1, "delete");
 		assert(deleted > first);
 		persistence.deleteQuestion(deleted);
 	}
 
-	auto persistence = Persistence(dbPath);
+	auto persistence = Persistence(dbPath, false);
 	auto next = persistence.insertQuestion(1, 2, "after reopen");
 	assert(next > deleted);
 	assert(persistence.loadQuestions() == [
 		QuestionRecord(first, 1, 2, "keep"),
 		QuestionRecord(next, 1, 2, "after reopen"),
 	]);
+}
+
+@("Deleting a question preserves an open reader's snapshot")
+unittest
+{
+	import std.file : mkdir, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto dir = buildPath(tempDir(), "cydo-question-delete-" ~ randomUUID().toString);
+	mkdir(dir);
+	scope (exit) rmdirRecurse(dir);
+
+	auto dbPath = buildPath(dir, "cydo.sqlite");
+	auto persistence = Persistence(dbPath, false);
+	auto qid = persistence.insertQuestion(1, 2, "delete while reading");
+
+	auto reader = Database(dbPath);
+	reader.db.exec("PRAGMA query_only = ON;");
+	reader.db.exec("BEGIN;");
+	scope (exit) reader.db.exec("ROLLBACK;");
+
+	int[] readQuestionIds()
+	{
+		int[] ids;
+		foreach (int id; reader.stmt!"SELECT qid FROM questions".iterate())
+			ids ~= id;
+		return ids;
+	}
+
+	assert(readQuestionIds() == [qid]);
+	persistence.deleteQuestion(qid);
+	assert(readQuestionIds() == [qid]);
+	assert(persistence.loadQuestions().length == 0);
+}
+
+@("A locked WAL upgrade reports the database path")
+unittest
+{
+	import std.exception : collectException;
+	import std.file : mkdir, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : startsWith;
+	import std.uuid : randomUUID;
+
+	import ae.sys.database : selectValue;
+	import ae.sys.sqlite3 : SQLiteException;
+
+	auto dir = buildPath(tempDir(), "cydo-wal-upgrade-" ~ randomUUID().toString);
+	mkdir(dir);
+	scope (exit) rmdirRecurse(dir);
+	auto dbPath = buildPath(dir, "cydo.sqlite");
+	{
+		auto legacy = Persistence(dbPath, true);
+	}
+
+	auto reader = Database(dbPath);
+	reader.db.exec("BEGIN;");
+	scope (exit) reader.db.exec("ROLLBACK;");
+	assert(reader.stmt!"SELECT COUNT(*) FROM questions".iterate().selectValue!int == 0);
+
+	auto failure = collectException(Persistence(dbPath, false));
+	assert(failure !is null);
+	assert(failure.msg.startsWith("Could not enable SQLite WAL for " ~ dbPath ~ ": "));
+	assert(cast(SQLiteException) failure.next);
+}
+
+@("A newer database schema is reported as a schema error")
+unittest
+{
+	import std.exception : collectException;
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto dbPath = buildPath(tempDir(), "cydo-future-schema-" ~ randomUUID().toString ~ ".sqlite");
+	scope (exit) remove(dbPath);
+	{
+		auto future = Database(dbPath);
+		future.db.exec("PRAGMA user_version = 1000000;");
+	}
+
+	auto failure = collectException(Persistence(dbPath, false));
+	assert(failure !is null);
+	assert(failure.msg == "Database schema version newer than latest supported by this program!");
 }
 
 @("migration 30 leaves legacy batch results null")
@@ -1121,7 +1221,7 @@ unittest
 		legacy.db.exec(questionsSchema);
 		legacy.db.exec("PRAGMA user_version = 30;");
 	}
-	auto persistence = Persistence(path);
+	auto persistence = Persistence(path, false);
 	assert(persistence.loadTaskDeps() == [PersistedBatch(1, 2, [2], [""])]);
 	int[] nullResults;
 	foreach (int isNull; persistence.db.stmt!"SELECT result IS NULL FROM task_deps".iterate())
@@ -1131,7 +1231,7 @@ unittest
 
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	persistence.addTaskDep(1, 4, 3, 1);
 	persistence.addTaskDep(1, 8, 8, 0);
 	persistence.addTaskDep(1, 3, 3, 0);
@@ -1158,7 +1258,7 @@ unittest
 
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask();
 	auto other = persistence.createTask();
 	auto third = persistence.createTask();
@@ -1174,7 +1274,7 @@ unittest
 
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask();
 	auto row = persistence.loadTasks()[0];
 	assert(row.tid == tid);
@@ -1194,7 +1294,7 @@ private void assertEmptyTaskText(string column)(ref Persistence persistence, int
 @("Creating a task stores null optional strings as empty text")
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask(null, null, "claude", null);
 	assertEmptyTaskText!"workspace"(persistence, tid);
 	assertEmptyTaskText!"project_path"(persistence, tid);
@@ -1204,7 +1304,7 @@ unittest
 @("Creating a fork stores null optional strings as empty text")
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto parentTid = persistence.createTask();
 	auto tid = createForkTask(persistence, parentTid, "fork-session", null, null, "Parent", null);
 	assertEmptyTaskText!"workspace"(persistence, tid);
@@ -1215,7 +1315,7 @@ unittest
 @("Task setters clear populated text fields when passed null")
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask("local", "/project", "claude", "initial entry point");
 	persistence.setTitle(tid, "Initial title");
 	persistence.setDescription(tid, "Initial description");
@@ -1240,7 +1340,7 @@ unittest
 @("Promoting an importable task clears its workspace when passed null")
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask("old-workspace", "/project");
 	persistence.setStatus(tid, "importable");
 
@@ -1253,7 +1353,7 @@ unittest
 @("Normalizing a populated task project path to null stores empty text")
 unittest
 {
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask("local", "/project");
 	persistence.normalizeProjectPaths((string path) {
 		assert(path == "/project");
@@ -1293,7 +1393,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 			legacy.db.exec(versionNumber == 28 ? "PRAGMA user_version = 28;" : "PRAGMA user_version = 29;");
 		}
 
-		auto migrated = Persistence(path);
+		auto migrated = Persistence(path, false);
 		struct Row
 		{
 			string hash, epoch, method;
@@ -1326,7 +1426,7 @@ unittest
 	auto path = buildPath(tempDir(), "cydo-yielded-" ~ randomUUID().toString ~ ".sqlite");
 	scope (exit) remove(path);
 	{
-		auto legacy = Persistence(path);
+		auto legacy = Persistence(path, false);
 		auto tid = legacy.createTask();
 		legacy.setResultText(tid, "legacy report");
 		legacy.setYieldGatesNagged(tid, NaggedYieldGates(1));
@@ -1336,7 +1436,7 @@ unittest
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		legacy.db.db.exec("PRAGMA user_version = 31;");
 	}
-	auto row = Persistence(path).loadTasks()[0];
+	auto row = Persistence(path, false).loadTasks()[0];
 	assert(!row.yielded && row.resultText == "legacy report" && row.naggedYieldGates.bits == 1);
 }
 
@@ -1346,7 +1446,7 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto tid = persistence.createTask();
 	auto otherTid = persistence.createTask();
 	// Reject an intermediate row in which only one column has changed.
@@ -1373,7 +1473,7 @@ unittest
 	auto dbPath = buildPath(root, "cydo.db");
 	int tid;
 	{
-		auto legacy = Persistence(dbPath);
+		auto legacy = Persistence(dbPath, false);
 		tid = legacy.createTask("workspace", "project");
 		legacy.setTitle(tid, "legacy task");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
@@ -1383,7 +1483,7 @@ unittest
 
 	enum overrides = `{"effort":"high","read_only":false}`;
 	{
-		auto upgraded = Persistence(dbPath);
+		auto upgraded = Persistence(dbPath, false);
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
@@ -1395,7 +1495,7 @@ unittest
 		assert(rows[0].overrides == "{}");
 		upgraded.setOverrides(tid, overrides);
 	}
-	auto reopened = Persistence(dbPath);
+	auto reopened = Persistence(dbPath, false);
 	assert(reopened.loadTasks()[0].overrides == overrides);
 }
 
@@ -1412,7 +1512,7 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 	int legacyImage;
 	int workflowChild;
 	{
-		auto legacy = Persistence(path);
+		auto legacy = Persistence(path, false);
 		draft = legacy.createTask();
 		legacyText = legacy.createTask();
 		legacyImage = legacy.createTask();
@@ -1426,7 +1526,7 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 		legacy.db.db.exec("PRAGMA user_version = 34;");
 	}
 	{
-		auto migrated = Persistence(path);
+		auto migrated = Persistence(path, false);
 		auto rows = migrated.loadTasks();
 		assert(rows.length == 4);
 		bool[int] acceptedByTid;
@@ -1438,7 +1538,7 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 			&& acceptedByTid[workflowChild]);
 		migrated.recordFirstSubmission(draft, null);
 	}
-	auto reopened = Persistence(path);
+	auto reopened = Persistence(path, false);
 	import std.algorithm : find;
 	import std.range : empty, front;
 	auto rows = reopened.loadTasks().find!(row => row.tid == draft);

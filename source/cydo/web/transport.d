@@ -1381,7 +1381,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	foreach (pub; TransportAdapter.pwaPublicFiles)
 		write(buildPath(webDistDir, pub), pub == "manifest.json" ? `{"name":"CyDo"}` : "asset");
 
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	if (gate is null)
 		gate = new AuthGate(authEnabled, &persistence, Nullable!PasswordCredential.init);
 
@@ -1857,7 +1857,7 @@ version (unittest) private final class AuthHttpFixture
 
 	this(Nullable!PasswordCredential credential, AuthGate.Verifier verifier)
 	{
-		persistence = Persistence(":memory:");
+		persistence = Persistence(":memory:", false);
 		gate = new AuthGate(true, &persistence, credential, verifier);
 	}
 
@@ -2289,7 +2289,7 @@ unittest // Launcher links start sessions while locked, expire, and are consumed
 {
 	import core.time : MonoTime;
 
-	auto persistence = Persistence(":memory:");
+	auto persistence = Persistence(":memory:", false);
 	auto now = MonoTime.currTime();
 	auto gate = new AuthGate(true, &persistence, Nullable!PasswordCredential.init, null, () => now);
 
