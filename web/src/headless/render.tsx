@@ -309,6 +309,16 @@ export function taskView(client: HarnessClient, tid: number) {
   return view;
 }
 
+export function messageListView(client: HarnessClient, tid: number) {
+  return new ProbeView(
+    client.waitFor.bind(client),
+    () => taskMarkup(client, tid),
+    `div[data-tid="${tid}"]`,
+    undefined,
+    ".message-list",
+  );
+}
+
 export function welcomeView(client: HarnessClient) {
   const view = new ProbeView(client.waitFor.bind(client), () =>
     welcomeMarkup(client),
@@ -323,7 +333,6 @@ export async function follow(link: ProbeLocator, tid: number) {
     throw new Error("Cannot follow a link outside a task or welcome view");
   const { client, welcome } = target;
   const attribute = welcome ? "href" : "data-tid";
-  const actual = await link[navigationIdentity](attribute);
   const expected = welcome
     ? projectTaskHref(
         latestWorkspaces(client),
@@ -333,9 +342,6 @@ export async function follow(link: ProbeLocator, tid: number) {
     : String(tid);
   if (expected === undefined)
     throw new Error(`Cannot find workspace project for task ${tid}`);
-  if (actual !== expected)
-    throw new Error(
-      `Navigation identity ${attribute}: expected ${expected}, received ${actual}`,
-    );
+  await link[navigationIdentity](attribute, expected);
   return taskView(client, tid);
 }

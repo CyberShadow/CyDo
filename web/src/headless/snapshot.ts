@@ -51,7 +51,7 @@ interface InjectedScript {
   parseSelector(selector: string): ParsedSelector;
   querySelectorAll(
     selector: ParsedSelector,
-    root: Window["document"],
+    root: Window["document"] | Element,
   ): Element[];
   strictModeViolationError(
     selector: ParsedSelector,

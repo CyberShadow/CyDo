@@ -99,35 +99,60 @@ function visibleParts(
   });
 }
 
-function requireMarkupVisible(element: Element, selector: string) {
+const inlineVisibility = new Map<string, "none" | "display-none" | "contents">([
+  ["display:contents;", "contents"], // headless/render.tsx:195
+  ["display:none;", "display-none"], // app.tsx:629
+  ["overflow-anchor:none;", "none"], // components/StickyScroll.tsx:41
+  ["stroke:var(--success);", "none"], // components/MessageList.tsx:324
+  ["stroke:var(--processing);", "none"], // components/MessageList.tsx:328
+  ["text-align:left;", "none"], // components/MdastRenderer.tsx:496–499
+  ["text-align:center;", "none"], // components/MdastRenderer.tsx:496–499
+  ["text-align:right;", "none"], // components/MdastRenderer.tsx:496–499
+]);
+
+function markupHiddenAncestor(element: Element, selector: string) {
+  let suppressed: Element | undefined;
   for (
     let ancestor: Element | null = element;
     ancestor;
     ancestor = ancestor.parentElement
   ) {
-    const style =
-      "style" in ancestor
-        ? (ancestor.style as { display: string; visibility: string })
-        : undefined;
+    const raw = ancestor.getAttribute("style")?.trim();
+    const effect = raw === undefined ? "none" : inlineVisibility.get(raw);
+    if (
+      effect === undefined ||
+      (effect === "contents" &&
+        (ancestor === element || !ancestor.hasAttribute("data-tid")))
+    )
+      throw new UnsupportedProbeOperation(
+        selector,
+        `unsupported inline visibility declaration ${raw}`,
+      );
     const summary =
       ancestor.localName === "details"
         ? [...ancestor.children].find((child) => child.localName === "summary")
         : undefined;
     if (
       ancestor.hasAttribute("hidden") ||
-      style?.display === "none" ||
-      style?.visibility === "hidden" ||
-      style?.visibility === "collapse" ||
+      effect === "display-none" ||
       (ancestor.localName === "details" &&
         !ancestor.hasAttribute("open") &&
         element !== ancestor &&
         !summary?.contains(element)) ||
-      stylesheetHidden.some((rule) => ancestor.matches(rule))
+      stylesheetHidden.display.some((rule) => ancestor.matches(rule)) ||
+      stylesheetHidden.visibility.some((rule) => ancestor.matches(rule))
     )
-      throw new VisibleHidden(
-        `${selector}: matched a markup-hidden element in ${ancestor.tagName}; keep this assertion in Chromium`,
-      );
+      suppressed ??= ancestor;
   }
+  return suppressed;
+}
+
+function requireMarkupVisible(element: Element, selector: string) {
+  const hidden = markupHiddenAncestor(element, selector);
+  if (hidden)
+    throw new VisibleHidden(
+      `${selector}: matched a markup-hidden element in ${hidden.tagName}; keep this assertion in Chromium`,
+    );
 }
 
 export class ProbeView {
@@ -140,6 +165,7 @@ export class ProbeView {
     readonly validate?: (
       document: ReturnType<typeof snapshot>["document"],
     ) => void,
+    readonly scope?: string,
   ) {}
 
   locator(selector: string, options?: Filter) {
@@ -214,7 +240,10 @@ export class ProbeLocator {
     return next;
   }
 
-  private resolve() {
+  private resolve(
+    transcriptText = false,
+    validateDestination?: (element: Element) => void,
+  ) {
     const { document, injected } = snapshot(this.view.render());
     this.view.validate?.(document);
     const selector = this.inner._selector;
@@ -222,7 +251,29 @@ export class ProbeLocator {
     const fail = (reason: string): never => {
       throw new UnsupportedProbeOperation(selector, reason);
     };
-    const steps = visibleParts(parsed, fail);
+    if (
+      transcriptText &&
+      selector !==
+        ".message.user-message:visible:not(.pending):not(.meta-message)" &&
+      selector !== '[data-testid="assistant-text"]:visible'
+    )
+      fail("allTextContents requires an audited transcript row selector");
+    if (
+      transcriptText &&
+      document.querySelector('style, link[rel="stylesheet"]')
+    )
+      fail(
+        "cannot determine transcript row visibility with snapshot stylesheets",
+      );
+    const steps = transcriptText ? [] : visibleParts(parsed, fail);
+    const root = this.view.scope
+      ? document.querySelector(this.view.scope)
+      : document;
+    const query = (selector: ParsedSelector) =>
+      root ? injected.querySelectorAll(selector, root) : [];
+    const matches = query(parsed);
+    if (validateDestination && matches.length === 1)
+      validateDestination(matches[0]!);
     let waivedIndex: number | undefined;
     if (this.#waivedPrefix) {
       const prefix = injected.parseSelector(this.#waivedPrefix);
@@ -239,10 +290,7 @@ export class ProbeLocator {
         )
       )
         end++;
-      const candidates = injected.querySelectorAll(
-        { parts: parsed.parts.slice(0, end) },
-        document,
-      );
+      const candidates = query({ parts: parsed.parts.slice(0, end) });
       const css = parsed.parts[index]!.body as CssComplexSelector[];
       const [ancestor, subject] = css[0]!.simples;
       let operandGroups = [candidates];
@@ -251,18 +299,15 @@ export class ProbeLocator {
         subject &&
         ancestor!.selector.functions.some((fn) => fn.name === "visible")
       ) {
-        const ancestors = injected.querySelectorAll(
-          {
-            parts: [
-              ...parsed.parts.slice(0, index),
-              {
-                name: "css",
-                body: [{ simples: [{ ...ancestor!, combinator: "" }] }],
-              },
-            ],
-          },
-          document,
-        );
+        const ancestors = query({
+          parts: [
+            ...parsed.parts.slice(0, index),
+            {
+              name: "css",
+              body: [{ simples: [{ ...ancestor!, combinator: "" }] }],
+            },
+          ],
+        });
         operandGroups = [
           ancestors.filter((element) =>
             candidates.some((candidate) =>
@@ -286,7 +331,13 @@ export class ProbeLocator {
         for (const element of operands) requireMarkupVisible(element, selector);
       }
     }
-    const elements = injected.querySelectorAll(parsed, document);
+    const elements = transcriptText
+      ? matches.filter((element) => {
+          if (!element.closest(".message-list"))
+            fail("allTextContents requires MessageList rows");
+          return !markupHiddenAncestor(element, selector);
+        })
+      : matches;
     return {
       injected,
       elements,
@@ -300,6 +351,12 @@ export class ProbeLocator {
 
   count() {
     return Promise.resolve().then(() => this.resolve().elements.length);
+  }
+
+  allTextContents(): Promise<string[]> {
+    return Promise.resolve().then(() =>
+      this.resolve(true).elements.map((element) => element.textContent),
+    );
   }
 
   private visible(absent = false) {
@@ -326,19 +383,24 @@ export class ProbeLocator {
     return this.view.wait(this.inner._selector, () => this.visible(absent));
   }
 
-  [navigationIdentity](attribute: "href" | "data-tid") {
+  [navigationIdentity](attribute: "href" | "data-tid", expected: string) {
     return this.view.wait(this.inner._selector, () => {
-      const element = this.resolve().strict();
+      const element = this.resolve(false, (candidate) => {
+        const actual = candidate
+          .closest(attribute === "href" ? "a[href]" : ".sidebar-item[data-tid]")
+          ?.getAttribute(attribute);
+        if (actual == null)
+          throw new Error(
+            `Navigation identity ${attribute} missing for ${this.inner._selector}`,
+          );
+        if (actual !== expected)
+          throw new Error(
+            `Navigation identity ${attribute}: expected ${expected}, received ${actual}`,
+          );
+      }).strict();
       if (!element) return;
       requireMarkupVisible(element, this.inner._selector);
-      const target = element.closest(
-        attribute === "href" ? "a[href]" : ".sidebar-item[data-tid]",
-      );
-      if (!target)
-        throw new Error(
-          `Navigation identity ${attribute} missing for ${this.inner._selector}`,
-        );
-      return target.getAttribute(attribute)!;
+      return true;
     });
   }
 

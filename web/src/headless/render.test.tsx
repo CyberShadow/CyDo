@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import {
   applyTaskControl,
@@ -8,7 +8,7 @@ import {
 import { makeTaskState, type Block } from "../types";
 import type { HarnessClient } from "./client";
 import { closeSnapshots } from "./snapshot";
-import { follow, taskView, welcomeView } from "./render";
+import { follow, messageListView, taskView, welcomeView } from "./render";
 
 const waitFor: HarnessClient["waitFor"] = async (label, find) => {
   const result = await find();
@@ -149,11 +149,22 @@ it("rejects a composer while the InputBox draft recovery effect is pending", asy
     tid: 1,
   });
   expect(recovered.inputDraft).toBe("Recovered input");
+  const withReply = reduceTaskEvent(recovered, {
+    type: "item/started",
+    item_type: "text",
+    item_id: "reply",
+    text: "Retained reply",
+  });
 
-  client.tasks.set(1, recovered);
+  client.tasks.set(1, withReply);
   await expect(
     taskView(client, 1).locator(".input-textarea").count(),
   ).rejects.toThrow("pending InputBox draft recovery effect");
+  const transcript = messageListView(client, 1);
+  expect(await transcript.locator(".input-textarea").count()).toBe(0);
+  expect(
+    await transcript.locator(".assistant-message").textContent(),
+  ).toContain("Retained reply");
 });
 
 function viewFixture() {
@@ -261,5 +272,24 @@ it("rejects the active pane as a navigation target even with a matching data-tid
   expect(await view.activePane.getAttribute("data-tid")).toBe("1");
   await expect(follow(view.activePane, 1)).rejects.toThrow(
     /Navigation identity data-tid/,
+  );
+});
+
+it("checks a visible selector's navigation identity before visibility", async () => {
+  const view = taskView(viewFixture(), 1);
+  await expect(
+    follow(view.locator('div[data-tid="1"]:visible'), 1),
+  ).rejects.toThrow(/Navigation identity data-tid missing/);
+});
+
+it("checks a wrong destination before visibility", async () => {
+  const view = taskView(viewFixture(), 1);
+  const link = view.locator("a.sidebar-item[data-tid='3']");
+  const original = view.render;
+  vi.spyOn(view, "render").mockImplementation(() =>
+    original().replace(/<a(?=[^>]*data-tid="3")/, '<a style="DISPLAY:none"'),
+  );
+  await expect(follow(link, 1)).rejects.toThrow(
+    /Navigation identity data-tid: expected 1, received 3/,
   );
 });

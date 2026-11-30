@@ -87,6 +87,8 @@ async function run(
         ids.push(await locator.nth(index).getAttribute("id"));
       return ids;
     }
+    case "allTextContents":
+      return locator.allTextContents();
     case "count":
     case "textContent":
     case "isVisible":
@@ -112,7 +114,7 @@ async function run(
 
 afterAll(closeSnapshots);
 
-it.each(locatorCases)("$name", async ({ html, chain, pane, node }) => {
+it.each(locatorCases)("$name", async ({ html, chain, pane, node, scope }) => {
   if (node.op === "property") {
     const [step] = chain;
     if (chain.length !== 1 || step?.[0] !== "locator" || step[2])
@@ -138,6 +140,8 @@ it.each(locatorCases)("$name", async ({ html, chain, pane, node }) => {
     },
     () => html,
     pane,
+    undefined,
+    scope,
   );
   const result = run(build(view, chain), { ...node, op: node.op });
   if (node.error) await expect(result).rejects.toThrow(errors[node.error]);
@@ -261,6 +265,17 @@ it("waits for absence while the matching element is present", async () => {
   expect(renders()).toBe(2);
 });
 
+it("rejects markup-hidden rows when checking transcript absence", async () => {
+  const { view } = scriptedView(
+    '<div class="message-list"><div class="message user-message pending" hidden>Queued</div></div>',
+  );
+  await expect(
+    probeExpect(
+      view.locator(".message.user-message.pending"),
+    ).not.toBeVisible(),
+  ).rejects.toThrow(VisibleHidden);
+});
+
 it("requires strict uniqueness even for a negative visibility assertion", async () => {
   const { view } = scriptedView("<b>present</b><b>present</b>");
   await expect(
@@ -281,8 +296,7 @@ it("parses snapshots without installing happy-dom globals", async () => {
 
 it.each([
   ["hidden attribute", "<div hidden>CONTENT</div>"],
-  ["display none", '<div style="display:none">CONTENT</div>'],
-  ["inline visibility", '<div style="visibility:hidden">CONTENT</div>'],
+  ["display none", '<div style="display:none;">CONTENT</div>'],
   ["closed group", "<details><summary>Group</summary>CONTENT</details>"],
   ["desktop stylesheet", '<div class="tool-view-file">CONTENT</div>'],
 ])(

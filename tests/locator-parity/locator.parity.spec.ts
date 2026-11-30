@@ -9,8 +9,8 @@ import { expect, test } from "../playwright-fixtures";
 
 const appCss = readFileSync("../web/src/styles.css", "utf8");
 
-function chain(page: Page, steps: LocatorStep[]) {
-  let locator: Locator | undefined;
+function chain(page: Page, steps: LocatorStep[], scope?: string) {
+  let locator: Locator | undefined = scope ? page.locator(scope) : undefined;
   for (const step of steps) {
     switch (step[0]) {
       case "locator": {
@@ -56,7 +56,7 @@ for (const definition of locatorCases) {
     await page.setContent(html);
     expect(await page.evaluate(() => document.readyState)).toBe("complete");
     if (css === "app") await page.addStyleTag({ content: appCss });
-    const locator = chain(page, definition.chain);
+    const locator = chain(page, definition.chain, definition.scope);
     async function evaluate() {
       if (browser === "n/a") throw new Error("Expected a Chromium outcome");
       switch (browser.op) {
@@ -64,6 +64,8 @@ for (const definition of locatorCases) {
           return locator.evaluateAll((elements) =>
             elements.map((element) => element.id),
           );
+        case "allTextContents":
+          return locator.allTextContents();
         case "count":
           return locator.count();
         case "textContent":
@@ -122,25 +124,37 @@ for (const definition of locatorCases) {
 test("desktop stylesheet hiding rules match the adapter", async ({ page }) => {
   await page.addStyleTag({ content: appCss });
   const selectors = await page.evaluate(() => {
-    function hiddenSelectors(rules: CSSRuleList): string[] {
+    function hiddenSelectors(
+      rules: CSSRuleList,
+      property: "display" | "visibility",
+      value: "none" | "hidden",
+    ): string[] {
       return Array.from(rules).flatMap((rule) => {
         if (rule instanceof CSSMediaRule)
           return matchMedia(rule.conditionText).matches
-            ? hiddenSelectors(rule.cssRules)
+            ? hiddenSelectors(rule.cssRules, property, value)
             : [];
         if (rule instanceof CSSStyleRule)
-          return rule.style.display === "none" ||
-            rule.style.visibility === "hidden"
-            ? [rule.selectorText]
-            : [];
-        return rule instanceof CSSGroupingRule
-          ? hiddenSelectors(rule.cssRules)
-          : [];
+          return rule.style[property] === value ? [rule.selectorText] : [];
+        if (rule instanceof CSSGroupingRule)
+          return hiddenSelectors(rule.cssRules, property, value);
+        return [];
       });
     }
-    return Array.from(document.styleSheets).flatMap((sheet) =>
-      hiddenSelectors(sheet.cssRules),
-    );
+    const sheets = Array.from(document.styleSheets);
+    return {
+      display: sheets
+        .flatMap((sheet) => hiddenSelectors(sheet.cssRules, "display", "none"))
+        .sort(),
+      visibility: sheets
+        .flatMap((sheet) =>
+          hiddenSelectors(sheet.cssRules, "visibility", "hidden"),
+        )
+        .sort(),
+    };
   });
-  expect(selectors.sort()).toEqual([...stylesheetHidden].sort());
+  expect(selectors).toEqual({
+    display: [...stylesheetHidden.display].sort(),
+    visibility: [...stylesheetHidden.visibility].sort(),
+  });
 });
