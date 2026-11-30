@@ -13,6 +13,7 @@ import { PathDisplay } from "../PathDisplay";
 import { ExpandableRow } from "../file-preview/ExpandableRow";
 import { GitCommitChip } from "./GitCommitChip";
 import { GitFileDiff } from "./GitFileDiff";
+import { GitSubjectBatchProvider } from "./GitSubjectBatch";
 
 const changeLetters: Record<
   GitChangeStatus,
@@ -70,7 +71,11 @@ export function GitCommitCard({
         {state.kind === "unavailable" && (
           <div class="source-loading">Unavailable: {state.reason}</div>
         )}
-        {view && <CommitContent key={view.hash} view={view} />}
+        {view && (
+          <GitSubjectBatchProvider key={view.hash}>
+            <CommitContent view={view} />
+          </GitSubjectBatchProvider>
+        )}
       </div>
     </figure>
   );

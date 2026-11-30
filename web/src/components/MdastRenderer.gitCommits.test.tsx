@@ -14,6 +14,7 @@ import {
 } from "../vendor/quote-selection/markdown";
 import { LocalFileContext } from "./LocalFileContext";
 import { GitCommitChip } from "./git/GitCommitChip";
+import { GitSubjectBatchProvider } from "./git/GitSubjectBatch";
 import { Markdown } from "./Markdown";
 
 const roots = ownedRoots();
@@ -45,6 +46,10 @@ beforeEach(() => {
         observers.set(target, () => {
           this.callback([{ isIntersecting: true }]);
         });
+      }
+
+      unobserve(target: Element) {
+        observers.delete(target);
       }
 
       disconnect() {
@@ -143,7 +148,9 @@ function click(element: HTMLElement) {
 
 function intersect() {
   return act(() => {
-    for (const notify of [...observers.values()]) notify();
+    for (const [element, notify] of [...observers]) {
+      if (!element.classList.contains("git-commit-chip")) notify();
+    }
   });
 }
 
@@ -580,12 +587,14 @@ it("preserves web navigation and detaches the toggle for a nested commit embed",
 it("calls the chip toggle once per button click", async () => {
   const toggleSpy = vi.fn();
   const root = await mountRenderer(
-    <GitCommitChip
-      reference={{ hash: "abcd", repositories: ["/w"] }}
-      written={{ text: "commit" }}
-      expanded={false}
-      toggle={toggleSpy}
-    />,
+    <GitSubjectBatchProvider>
+      <GitCommitChip
+        reference={{ hash: "abcd", repositories: ["/w"] }}
+        written={{ text: "commit" }}
+        expanded={false}
+        toggle={toggleSpy}
+      />
+    </GitSubjectBatchProvider>,
   );
   await click(toggle(root));
   expect(toggleSpy).toHaveBeenCalledTimes(1);

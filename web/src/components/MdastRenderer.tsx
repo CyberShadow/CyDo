@@ -31,7 +31,8 @@ import { PathDisplay } from "./PathDisplay";
 import { isPlainLinkClick, ownsLinkClick } from "./file-preview/linkClick";
 import { LinkControls } from "./file-preview/LinkControls";
 import { GitCommitCard } from "./git/GitCommitCard";
-import { GitCommitChip } from "./git/GitCommitChip";
+import { DetachedGitCommitToggle, GitCommitChip } from "./git/GitCommitChip";
+import { GitSubjectBatchProvider } from "./git/GitSubjectBatch";
 import { OpenInFileViewerButton } from "./file-preview/OpenInFileViewerButton";
 import { LiveFilePreview, fileTabUrl } from "./file-preview/LiveFilePreview";
 import {
@@ -117,7 +118,8 @@ export function MdastRenderer({
     assembly: assembled ?? { children: resolved },
   });
 
-  return (
+  const access = useLocalFileAccess();
+  const content = (
     <ReferenceQuoteContext.Provider value={quotes}>
       <FlowMetadataContext.Provider
         value={{ markdown: sources, suppressed, keys: assembled?.keys }}
@@ -125,6 +127,11 @@ export function MdastRenderer({
         <FlowChildren items={children} />
       </FlowMetadataContext.Provider>
     </ReferenceQuoteContext.Provider>
+  );
+  return access ? (
+    <GitSubjectBatchProvider>{content}</GitSubjectBatchProvider>
+  ) : (
+    content
   );
 }
 
@@ -809,9 +816,12 @@ function useLinkHost(
               toggle={toggle}
             />
           ) : (
-            <LinkControls
+            <DetachedGitCommitToggle
               key={key}
-              label={`commit ${target.hash.slice(0, 7)}`}
+              reference={{
+                hash: target.hash,
+                repositories: target.repositories,
+              }}
               expanded={expanded}
               toggle={toggle}
             />
@@ -1103,7 +1113,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         data-markdown={linkMarkdown(node)}
       >
         <GitCommitChip
-          reference={link}
+          reference={{ hash: link.hash, repositories: link.repositories }}
           written={written}
           title={node.title ?? node.url}
           expanded={link.expanded}
@@ -1122,9 +1132,12 @@ function InlineLink({ node }: { node: FileLinkNode }) {
             const nested = host.links.get(child)!;
             if (nested.kind === "git-commit") {
               return (
-                <LinkControls
+                <DetachedGitCommitToggle
                   key={index}
-                  label={`commit ${nested.hash.slice(0, 7)}`}
+                  reference={{
+                    hash: nested.hash,
+                    repositories: nested.repositories,
+                  }}
                   expanded={nested.expanded}
                   toggle={nested.toggle}
                 />
