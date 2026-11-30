@@ -491,7 +491,6 @@ class TaskSessionRunner
 		ulong generation;
 		TaskStatus status;
 		int exitCode;
-		bool reloadEmitted;
 	}
 
 	private TaskSessionRunnerHost host_;
@@ -516,7 +515,7 @@ class TaskSessionRunner
 			return;
 		auto exit = *pending;
 		pendingDiskExits_.remove(tid);
-		finishTaskExit(tid, exit.exitCode, exit.reloadEmitted);
+		finishTaskExit(tid, exit.exitCode);
 	}
 
 	this(TaskSessionRunnerHost host)
@@ -610,11 +609,10 @@ class TaskSessionRunner
 		auto task = host_.getTask(tid);
 		task.error = failureNote(e.msg, subject);
 		settleFailedOutcome(tid, e.msg, subject);
-		host_.emitTaskReload(tid);
 		host_.appendTaskDiagnostic(tid, subject, task.error);
 	}
 
-	private void finishTaskExit(int tid, int exitCode, bool reloadEmitted)
+	private void finishTaskExit(int tid, int exitCode)
 	{
 		auto current = host_.getTask(tid);
 		bool deliveredPendingSubTask = false;
@@ -633,9 +631,6 @@ class TaskSessionRunner
 			if (current.status != TaskStatus.completed)
 				deliveredPendingSubTask = host_.recordChildTerminal(tid);
 		}
-
-		if (!reloadEmitted)
-			host_.emitTaskReload(tid);
 
 		current = host_.getTask(tid);
 		if (current is null)
@@ -1788,18 +1783,13 @@ public:
 			// if the app-server exits before the request callback runs.
 			bool revertOwnsHistory = cast(CodexSession) session !is null
 				&& (current.undoStopInProgress || current.nativeUndoState == NativeUndoState.inFlight);
-			bool reloadEmitted;
 			if (failedStartup)
-			{
 				resetFailedStartupHistory(tid);
-				reloadEmitted = true;
+			else if (!revertOwnsHistory && !current.undoStopInProgress)
+			{
+				if (!host_.resetHistoryWatermarkAfterExit(tid))
+					host_.emitTaskReload(tid);
 			}
-			else if (revertOwnsHistory)
-				reloadEmitted = true;
-			else
-				reloadEmitted = current.undoStopInProgress
-					? host_.resetHistoryWatermarkOnly(tid)
-					: host_.resetHistoryWatermarkAfterExit(tid);
 
 			current = host_.getTask(tid);
 			if (current is null)
@@ -1835,8 +1825,6 @@ public:
 			if (!intentionalExit && !exitKeepsStatus(current.status))
 			{
 				applyUnexpectedExit(current);
-				if (!reloadEmitted && !revertOwnsHistory)
-					host_.emitTaskReload(tid);
 				host_.transitionTaskFrom(tid,
 					[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 						TaskStatus.waiting], TaskStatus.failed,
@@ -1874,7 +1862,7 @@ public:
 				{
 					auto token = ++nextDiskGateToken_;
 					pendingDiskExits_[tid] = PendingDiskExit(token,
-						current.history.generation, current.status, exitCode, reloadEmitted);
+						current.history.generation, current.status, exitCode);
 					auto threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
 					auto taskDir = host_.taskDir(current);
 					auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
@@ -1911,7 +1899,7 @@ public:
 						}
 						else
 						{
-							finishTaskExit(tid, exitCode, reloadEmitted);
+							finishTaskExit(tid, exitCode);
 						}
 					}, (Exception e) {
 						auto pending = tid in pendingDiskExits_;
@@ -1929,7 +1917,7 @@ public:
 					return;
 				}
 			}
-			finishTaskExit(tid, exitCode, reloadEmitted);
+			finishTaskExit(tid, exitCode);
 		};
 
 		td.error = null;
@@ -6097,12 +6085,16 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.foundation.testing : drainNextTicks;
-	import cydo.domain.tasks.model : parseTaskStatus;
+	import ae.net.asockets : DisconnectType;
+	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.domain.tasks.model : parseTaskStatus, TaskHistoryStartMessage, Watermark;
+	import cydo.web.client_hub : ClientHub;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost, StubWebSocketAdapter;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.mcp.payloads : TaskResult;
 	import cydo.mcp : McpResult;
 	import cydo.mcp.tools : LaunchedTask, ToolCallEnricher;
-	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent;
+	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent, TaskReloadMessage, TaskReloadReason;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
 	import cydo.workflow.tools.backend : RecordingEnricher, WorkflowToolsBackend, WorkflowToolsHost, awaitTestMailboxEvent;
 
@@ -6362,6 +6354,33 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		configureControllableSessionHost(host, agent);
 		bool shuttingDown;
 		host.shuttingDown = () => shuttingDown;
+		StubWebSocketAdapter ws;
+		HistoryEventPipeline pipeline;
+		if (probe.observeFirstDiskYield)
+		{
+			auto hub = new ClientHub;
+			ws = new StubWebSocketAdapter;
+			pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+				getTask: host.getTask,
+				resolveTaskHistory: (int tid) => TaskHistoryResolution.noSession(),
+				normalizeKnownSystemMessageMeta: (string event, int tid) => event,
+				sendToSubscribed: &hub.sendToSubscribed,
+				subscribe: &hub.subscribe,
+				sendReplaySupplementalState: (WebSocketAdapter socket, int tid) {},
+				onHistorySubscribed: (int tid) {},
+			));
+			hub.add(ws);
+			hub.subscribe(ws, 2);
+			host.resetHistoryWatermarkAfterExit = (int tid) {
+				child.history.reset(Watermark.none());
+				hub.unsubscribeAll(tid);
+				return false;
+			};
+			host.emitTaskReload = (int tid) {
+				hub.unsubscribeAll(tid);
+				hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
+			};
+		}
 		runner = new FollowUpExitRunner(fixture.root, host);
 		void spawn()
 		{
@@ -6554,6 +6573,17 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				auto row = db.loadTasks()[1];
 				assert(row.yielded && row.resultText == mainReport);
 				assert(row.naggedYieldGates.bits == 0 && db.loadTaskDeps()[0].results == [""]);
+			}
+			if (probe.observeFirstDiskYield)
+			{
+				assert(ws.sent.length == 1);
+				@JSONPartial struct ReloadProbe { string type; int tid; string reason; }
+				auto announcement = jsonParse!ReloadProbe(ws.sent[0]);
+				assert(announcement.type == "task_reload" && announcement.tid == 2 && announcement.reason == TaskReloadReason.exit);
+				pipeline.handleRequestHistory(ws, 2);
+				assert(ws.sent.length == 3);
+				assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).tid == 2);
+				ws.disconnect("test complete", DisconnectType.requested);
 			}
 			if (probe.restartDuringDiskScan)
 			{
@@ -8202,6 +8232,10 @@ unittest
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.workflow.tasks.mutations : rejectBusyCodexRevertForTest;
+	import ae.sys.data : Data;
+	import ae.net.asockets : ConnectionState, DisconnectType;
+	import cydo.web.client_hub : ClientHub;
+	import cydo.workflow.history.pipeline : StubWebSocketAdapter;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	auto scratch = TestDir("tr");
@@ -8237,6 +8271,13 @@ unittest
 		int fullHistoryResets;
 		int reloads;
 		int[] exitCodes;
+		auto hub = new ClientHub;
+		auto ws = new StubWebSocketAdapter;
+		scope(exit)
+			if (ws.state == ConnectionState.connected)
+				ws.disconnect("test complete", DisconnectType.requested);
+		hub.add(ws);
+		hub.subscribe(ws, 1);
 		with (runner.host_)
 		{
 			agentForTask = (int tid) => agent;
@@ -8273,6 +8314,7 @@ unittest
 				task.history.reset(Watermark.init);
 				return false;
 			};
+			unsubscribeTaskHistorySubscribers = &hub.unsubscribeAll;
 			emitTaskReload = (int tid) { ++reloads; };
 		}
 		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
@@ -8315,7 +8357,11 @@ unittest
 		assert(reloads == 0 && fullHistoryResets == 0,
 			"Undo owns the post-stop history reload");
 		if (agent.driver == AgentDriver.claude)
-			assert(watermarkOnlyResets == 1, "Claude fallback still resets its watermark on exit");
+		{
+			assert(watermarkOnlyResets == 0 && task.history.generation == generation);
+			hub.sendToSubscribed(1, Data("subscription probe"));
+			assert(ws.sent.length == 1, "The old subscription must survive until undo finalization");
+		}
 		else
 		{
 			assert(watermarkOnlyResets == 0 && task.history.generation == generation,

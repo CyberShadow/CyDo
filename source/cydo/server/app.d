@@ -12987,7 +12987,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			old.exitsOnClose = true;
 			fixture.app.handleKillMsg(request);
 		}
-		else if (scenario != "crash supersedes send" && scenario != "shutdown wake")
+		else if (scenario != "crash supersedes send" && scenario != "shutdown wake"
+			&& scenario != "undo before exit")
 			fixture.app.taskSessionRunner.endTask(createdTid);
 
 		if (scenario == "manual resume first")
@@ -12995,7 +12996,14 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		if (scenario == "stale tab")
 			drainNextTicks();
 		if (scenario == "undo before exit")
+		{
+			// The mutation owns the new lineage and settles it at the Dead grant.
 			task.undoStopInProgress = true;
+			runner.requestDead(createdTid, {
+				task.history.reset(Watermark.none());
+				fixture.app.emitTaskReload(createdTid, TaskReloadReason.undo);
+			}, EndMode.cancelTurn).ignoreResult();
+		}
 		if (!sendBeforeEnd && scenario != "restart nudge" && !mailboxRetry)
 			submit();
 		if (twoBrowserSends)

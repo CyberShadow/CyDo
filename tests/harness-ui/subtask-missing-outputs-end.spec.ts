@@ -4,11 +4,22 @@ import { test, expect, enterSession, sendMessage } from "./fixtures";
 test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }) => {
   let childTid: number | null = null;
   const returnFocusSources = new Set<number>();
+  const taskHistory = new Map<number, string[]>();
+  const replaying = new Set<number>();
 
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
       try {
         const data = JSON.parse(event.payload.toString());
+        if (data.type === "task_history_start") replaying.add(data.tid);
+        if (data.type === "task_history_end") replaying.delete(data.tid);
+        const liveResult =
+          data.event?.type === "turn/result" && !replaying.has(data.tid);
+        if (data.type === "task_reload" || liveResult) {
+          const sequence = taskHistory.get(data.tid) ?? [];
+          sequence.push(liveResult ? "live result" : "reload");
+          taskHistory.set(data.tid, sequence);
+        }
         if (data.type === "task_created" && data.relation_type === "subtask") {
           childTid = data.tid;
         } else if (data.type === "focus_hint" && data.to_tid === 1) {
@@ -22,7 +33,7 @@ test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }
 
   await enterSession(page);
   await page.locator(".task-type-row", { hasText: "isolated" }).click();
-  await sendMessage(page, 'call task test_wt_child reply with "missing-output-child"');
+  await sendMessage(page, 'call task test_wt_child run command sleep 3');
 
   await expect
     .poll(() => childTid, {
@@ -58,6 +69,13 @@ test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }
   await expect(subtaskItem.locator(".task-type-icon.alive")).not.toBeVisible();
   await expect(subtaskItem.locator(".task-type-icon.failed")).not.toBeVisible();
   await expect(page.locator(".btn-banner-stop")).not.toBeVisible();
+
+  expect(taskHistory.get(childTid!)).toEqual([
+    "live result",
+    "reload",
+    "live result",
+    "reload",
+  ]);
 });
 
 // Codex End during resume startup leaves the task alive (exitCode=1) and reinitializes before completed/resumable: the 02:54:09.305 initialize, .335 exit, .386 reinitialize trace.

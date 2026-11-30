@@ -1375,7 +1375,6 @@ private:
 		if (auto session = host_.sessionForTask(tid))
 			session.invalidatePendingSubmittedMessages();
 		host_.invalidateJsonlLineage(tid);
-		host_.unsubscribeTaskHistorySubscribers(tid);
 		try
 		{
 			host_.requestTaskDead(tid, {
