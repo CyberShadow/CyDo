@@ -3152,30 +3152,360 @@ describe.sequential("shell parser service", () => {
     },
   );
 
+  const command = { kind: "command" };
+  const opaque = { kind: "opaque" };
+  const redirectedCommand = { kind: "redirected_statement", body: command };
+  const threeStagePipeline = {
+    kind: "pipeline",
+    children: [command, command, command],
+  };
+  const assignments = (...names: string[]) => ({
+    kind: "assignments",
+    assignments: names.map((name) => ({ name })),
+  });
+  const newline = (start: number, text: "\n" | "\r\n" = "\n") => ({
+    kind: "newline",
+    text,
+    span: { start, end: start + text.length },
+  });
+
   it.each([
-    ["X=1 Y=$(printf x)\ncat > a.md <<A\nx\nA", "\n"],
-    ["X=1 Y=2\ncat f", "\n"],
-    ["X=1 Y=2\r\ncat f", "\r\n"],
-    ["X=1 Y=2\nZ=3 cat f", "\n"],
-    ["X=1 Y=2\n>out cat f", "\n"],
+    [
+      "a|b|c\nd>e",
+      [threeStagePipeline, redirectedCommand],
+      [newline(5)],
+      [[], [], [], []],
+    ],
+    [
+      "a|b|c\r\nd>e",
+      [threeStagePipeline, redirectedCommand],
+      [newline(5, "\r\n")],
+      [[], [], [], []],
+    ],
+    [
+      "a|b|c\nd && e",
+      [threeStagePipeline, { kind: "list", children: [command, command] }],
+      [newline(5)],
+      [[], [], [], [], []],
+    ],
+    [
+      "a|b|c\nd e\nf>g",
+      [threeStagePipeline, command, redirectedCommand],
+      [newline(5), newline(9)],
+      [[], [], [], [], []],
+    ],
+    [
+      "a|b|c\n$S/x > o",
+      [threeStagePipeline, redirectedCommand],
+      [newline(5)],
+      [[], [], [], []],
+    ],
+    [
+      'a|b|c\n"$x" >f',
+      [threeStagePipeline, redirectedCommand],
+      [newline(5)],
+      [[], [], [], []],
+    ],
+    [
+      "a|b|c\n(d)>e",
+      [threeStagePipeline, { kind: "redirected_statement", body: opaque }],
+      [newline(5)],
+      [[], [], []],
+    ],
+    [
+      "a|b|c\nX=1",
+      [threeStagePipeline, assignments("X")],
+      [newline(5)],
+      [[], [], []],
+    ],
+    [
+      "a|b|c\n\nd>e",
+      [threeStagePipeline, redirectedCommand],
+      [newline(5)],
+      [[], [], [], []],
+    ],
+    [
+      "a|b|c\n# k\nd>e",
+      [threeStagePipeline, redirectedCommand],
+      [newline(5)],
+      [[], [], [], []],
+    ],
+    ["X=1 Y=2\ncat f", [assignments("X", "Y"), command], [newline(7)], [[]]],
+    [
+      "X=1 Y=2\nZ=3 cat f",
+      [assignments("X", "Y"), command],
+      [newline(7)],
+      [["Z"]],
+    ],
+    ["X=1 Y=\ncat f", [assignments("X", "Y"), command], [newline(6)], [[]]],
+    [
+      "X=1 Y=2\n>out cat f",
+      [assignments("X", "Y"), command],
+      [newline(7)],
+      [[]],
+    ],
+    [
+      "X=1 Y=2\r\ncat f",
+      [assignments("X", "Y"), command],
+      [newline(7, "\r\n")],
+      [[]],
+    ],
+    [
+      "X=1 Y=2 >out\ncat f",
+      [{ kind: "redirected_statement", body: assignments("X", "Y") }, command],
+      [newline(12)],
+      [[]],
+    ],
+    ["X=1 \\\n\nY=2 cat", [assignments("X"), command], [newline(6)], [["Y"]]],
+    ["2>out \\\n\n3>x cat", [opaque, command], [newline(8)], [[]]],
+    ["cat >f \\\n\n2>g", [redirectedCommand, opaque], [newline(9)], [[]]],
+    [
+      "X=1 Y=$(printf x)\ncat > a.md <<A\nx\nA",
+      [assignments("X", "Y"), redirectedCommand],
+      [newline(17)],
+      [[]],
+    ],
+    [
+      "2>out \\\n\nX=1 Y=2 cat > a.md <<A\nx\nA",
+      [opaque, redirectedCommand],
+      [newline(8)],
+      [["X", "Y"]],
+    ],
+    [
+      "X=1 \\\n\nY=2; cat > a.md <<A\nx\nA",
+      [assignments("X"), assignments("Y"), redirectedCommand],
+      [
+        newline(6),
+        { kind: "semicolon", text: ";", span: { start: 10, end: 11 } },
+      ],
+      [[]],
+    ],
+  ] as const)(
+    "normalises a native line fold in %j",
+    async (source, units, boundaries, prefixes) => {
+      const service = await freshRealByteService();
+      const document = await loadRealDocument(service, source);
+      expect(document.source).toBe(source);
+      expect(document.program.children).toMatchObject(units);
+      expect(document.program.boundaries).toEqual(boundaries);
+      expect(
+        document.commands.map(({ assignments }) =>
+          assignments.map(({ name }) => name),
+        ),
+      ).toEqual(prefixes);
+      service.assertValidParsedShellDocument(document);
+    },
+  );
+
+  it.each([1, 10, 16])(
+    "re-parses %i independent folds within the round limit",
+    async (count) => {
+      const { service, treeSitter, assetRuntime } = await freshShellParser();
+      assetRuntime.configureTreeSitterAssets(installedTreeSitterBytes);
+      const source = "a|b|c\nd>e\n".repeat(count);
+      const forced = "a|b|c;d>e\n".repeat(count);
+      const parse = vi.spyOn(treeSitter.Parser.prototype, "parse");
+      const recovered = await loadRealDocument(service, source)
+        .then((document) => {
+          expect(parse).toHaveBeenCalledTimes(count + 1);
+          return document;
+        })
+        .finally(() => {
+          parse.mockRestore();
+        });
+
+      const fresh = await loadRealDocument(service, forced);
+      expect(recovered.program.boundaries).toHaveLength(2 * count - 1);
+      expect(recovered).toEqual({
+        ...fresh,
+        source,
+        program: {
+          ...fresh.program,
+          boundaries: fresh.program.boundaries.map((boundary) =>
+            boundary.kind === "semicolon"
+              ? newline(boundary.span.start)
+              : boundary,
+          ),
+        },
+      });
+      service.assertValidParsedShellDocument(recovered);
+    },
+  );
+
+  it.each([
+    ["17 pipeline folds", "a|b|c\nd>e\n".repeat(17), 5],
+    ["200 pipeline folds", "a|b|c\nd>e\n".repeat(200), 5],
+    [
+      "stacked assignment folds",
+      "A=0 B=0\n" + "A=1 B=2 >f\n".repeat(200) + "z>g",
+      7,
+    ],
+  ])(
+    "keeps the base rejection beyond the round limit for %s",
+    async (_, source, start) => {
+      const { service, treeSitter, assetRuntime } = await freshShellParser();
+      assetRuntime.configureTreeSitterAssets(installedTreeSitterBytes);
+      const parse = vi.spyOn(treeSitter.Parser.prototype, "parse");
+      try {
+        await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+          ok: false,
+          reason: "unsafe_shell_syntax",
+          issue: "word_boundary",
+          span: { start, end: start + 1 },
+        });
+        expect(parse).toHaveBeenCalledTimes(17);
+      } finally {
+        parse.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ["{ a|b|c\nd>e; }", ["a", "b", "c", "d"]],
+    ["if t; then a|b|c\nd>e; fi", ["t", "a", "b", "c", "d"]],
+    ["x=$(a|b|c\nd>e)", ["a", "b", "c", "d"]],
+  ] as const)(
+    "normalises a native line fold inside %j",
+    async (source, names) => {
+      const { service, treeSitter, assetRuntime } = await freshShellParser();
+      assetRuntime.configureTreeSitterAssets(installedTreeSitterBytes);
+      // The pass-through spy calls the method with the original receiver.
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      const parse = treeSitter.Parser.prototype.parse;
+      const sequences: {
+        name: string | undefined;
+        args: string[];
+        redirected: boolean;
+      }[][] = [];
+      const parseSpy = vi
+        .spyOn(treeSitter.Parser.prototype, "parse")
+        .mockImplementation(function (this: TreeSitterTypes.Parser, ...args) {
+          const tree = parse.apply(this, args);
+          sequences.push(
+            tree!.rootNode.descendantsOfType("command").map((node) => ({
+              name: node.childForFieldName("name")?.text,
+              args: node
+                .childrenForFieldName("argument")
+                .map(({ text }) => text),
+              redirected: node.parent?.type === "redirected_statement",
+            })),
+          );
+          return tree;
+        });
+      const document = await loadRealDocument(service, source).finally(() => {
+        parseSpy.mockRestore();
+      });
+      expect(document.source).toBe(source);
+      expect(document.program.children).toMatchObject([
+        source.startsWith("x=")
+          ? assignments("x")
+          : {
+              kind: "opaque",
+              reason: "control_body",
+            },
+      ]);
+      expect(document.program.boundaries).toEqual([]);
+      expect(sequences[1]).toEqual(
+        names.map((name) => ({ name, args: [], redirected: name === "d" })),
+      );
+      service.assertValidParsedShellDocument(document);
+    },
+  );
+
+  it("preserves the file and heredoc redirects after a native line fold", async () => {
+    const service = await freshRealByteService();
+    const document = await loadRealDocument(
+      service,
+      "a|b|c\ncat > f.md <<A\nx\nA",
+    );
+    expect(document.program.children).toMatchObject([
+      threeStagePipeline,
+      redirectedCommand,
+    ]);
+    expect(document.program.boundaries).toEqual([newline(5)]);
+    expect(document.redirects.map(({ kind }) => kind)).toEqual([
+      "file",
+      "heredoc",
+    ]);
+    service.assertValidParsedShellDocument(document);
+  });
+
+  it("does not recover a prefix by forcing a newline in an incomplete tree", async () => {
+    const service = await freshRealByteService();
+    await expect(
+      service.loadParsedShellDocument("a|b|c\nd>e\ncat <<A"),
+    ).resolves.toEqual({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue: "incomplete",
+      span: { start: 14, end: 17 },
+      completePrefix: null,
+    });
+  });
+
+  it("keeps the unfolded prefix of an incomplete tree", async () => {
+    const service = await freshRealByteService();
+    await expect(
+      service.loadParsedShellDocument("a|b\nd>e\ncat <<A"),
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue: "incomplete",
+      span: { start: 12, end: 15 },
+      completePrefix: {
+        program: {
+          children: [
+            { kind: "pipeline", children: [command, command] },
+            redirectedCommand,
+          ],
+          boundaries: [newline(3)],
+        },
+      },
+    });
+  });
+
+  it.each([
+    "a|b|c\nd>f\nwhile t; do e; done <<A\nx\nA",
+    "a|b|c;d>f\nwhile t; do e; done <<A\nx\nA",
+  ])("rejects a heredoc on a while loop in %j", async (source) => {
+    const service = await freshRealByteService();
+    await expect(
+      service.loadParsedShellDocument(source),
+    ).resolves.toMatchObject({
+      ok: false,
+      reason: "invalid_heredoc",
+      issue: "missing_owner",
+      span: { start: 30, end: 37 },
+    });
+  });
+
+  it("rejects an apparent fold in a pending heredoc body", async () => {
+    const service = await freshRealByteService();
+    await expect(
+      service.loadParsedShellDocument("cat <<E; a|b|c\nd>e\nbody\nE"),
+    ).resolves.toMatchObject({ ok: false });
+  });
+
+  it.each([
     ["X=1 >out Y=2\ncat f", "\n"],
-    ["X=1 Y=2 >out\ncat f", "\n"],
     ["X=1 Y=2 >\nout cat f", "\n"],
     ["X=1 Y=2 <<<\nz cat f", "\n"],
-    ["X=1 Y=\ncat f", "\n"],
     ["X=1 >out\nY=2 cat f", "\n"],
     ["X=1 Y=2 # comment\\\ncat f", "\n"],
     ["X=1 Y=2 # comment\r\ncat f", "\r\n"],
-  ])("rejects a folded command prefix in %j", async (source, lineBreak) => {
-    const service = await freshRealByteService();
-    const start = source.indexOf(lineBreak);
-    await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
-      ok: false,
-      reason: "unsafe_shell_syntax",
-      issue: "word_boundary",
-      span: { start, end: start + lineBreak.length },
-    });
-  });
+  ])(
+    "rejects an unrecoverable folded command prefix in %j",
+    async (source, lineBreak) => {
+      const service = await freshRealByteService();
+      const start = source.indexOf(lineBreak);
+      await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+        ok: false,
+        reason: "unsafe_shell_syntax",
+        issue: "word_boundary",
+        span: { start, end: start + lineBreak.length },
+      });
+    },
+  );
 
   it.each([
     ["X=1\ncat f", ["assignments", "command"], [[]]],
@@ -3202,7 +3532,24 @@ describe.sequential("shell parser service", () => {
   );
 
   it.each([
-    ["2>out \\\n\nX=1 Y=2 cat > a.md <<A\nx\nA", 8, 9],
+    ["a|b|c\n&>f", 5, 6],
+    ["a|b|c\n\\\n&>f", 5, 6],
+    ["x=$(a|b|c\n&>f) y", 9, 10],
+    ["a|b|c # k\nd>e", 9, 10],
+  ])(
+    "rejects a native line fold without a standalone terminator in %j",
+    async (source, start, end) => {
+      const service = await freshRealByteService();
+      await expect(service.loadParsedShellDocument(source)).resolves.toEqual({
+        ok: false,
+        reason: "unsafe_shell_syntax",
+        issue: "word_boundary",
+        span: { start, end },
+      });
+    },
+  );
+
+  it.each([
     ["2>\nout X=1 Y=2 cat > a.md <<A\nx\nA", 2, 3],
     ["2>\r\nout X=1 Y=2 cat > a.md <<A\r\nx\r\nA", 2, 4],
     ["<<<\nz X=1 Y=2 cat > a.md <<A\nx\nA", 3, 4],
@@ -3210,9 +3557,6 @@ describe.sequential("shell parser service", () => {
     [">\nf cat", 1, 2],
     ["cat >\nf", 5, 6],
     ["cat <<<\nz", 7, 8],
-    ["2>out \\\n\n3>x cat", 8, 9],
-    ["X=1 \\\n\nY=2 cat", 6, 7],
-    ["cat >f \\\n\n2>g", 9, 10],
     ["cat \\\n\n<<A\nx\nA", 6, 7],
     ["cat <<\nA\nx\nA", 6, 7],
     ["cat > a.md <<A &&\necho y\nbody\nA", 17, 18],
@@ -3415,18 +3759,6 @@ describe.sequential("shell parser service", () => {
       );
     },
   );
-
-  it("rejects a fold between standalone assignments", async () => {
-    const service = await freshRealByteService();
-    await expect(
-      service.loadParsedShellDocument("X=1 \\\n\nY=2; cat > a.md <<A\nx\nA"),
-    ).resolves.toEqual({
-      ok: false,
-      reason: "unsafe_shell_syntax",
-      issue: "word_boundary",
-      span: { start: 6, end: 7 },
-    });
-  });
 
   it("keeps export declarations opaque", async () => {
     const service = await freshRealByteService();

@@ -850,7 +850,13 @@ it("rejects a candidate containing a word-boundary violation masked by redirect 
       issue: "error_node",
       completePrefix: null,
     });
-    expect(parse.mock.calls.map(([text]) => text)).toEqual([source, prefix]);
+    // Verification rejects the forced re-parse of both the source and the prefix.
+    expect(parse.mock.calls.map(([text]) => text)).toEqual([
+      source,
+      "cat > a.md <<E\nx\nE\ncat >;f\ncat >&-\necho '",
+      prefix,
+      "cat > a.md <<E\nx\nE\ncat >;f\n",
+    ]);
     await expect(
       analyzeEmbedded(toolProgram("bash"), source),
     ).resolves.toBeNull();

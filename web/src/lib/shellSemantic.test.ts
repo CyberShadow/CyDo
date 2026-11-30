@@ -1961,13 +1961,28 @@ describe("heredoc writes", () => {
     });
   });
 
-  it("rejects a native assignment fold before a later writer", async () => {
+  it.each(["a|b|c\n", "a|b|c;"])(
+    "rejects a pipeline as setup before a heredoc write after %j",
+    async (prefix) => {
+      await expect(
+        parseShellSemantic(prefix + "cat > f.md <<A\nx\nA"),
+      ).resolves.toEqual({
+        ok: false,
+        code: "invalid_heredoc",
+        reason:
+          "only leading setup commands are supported before a heredoc write",
+      });
+    },
+  );
+
+  it("rejects dynamic setup between heredoc writers after normalising a fold", async () => {
     const command =
       "cat > a.md <<A\nx\nA\nX=1 Y=$(printf x)\ncat > b.py <<B\nprint(1)\nB";
     await expect(parseShellSemantic(command)).resolves.toEqual({
       ok: false,
-      code: "unsafe_shell_syntax",
-      reason: "shell parser rejected syntax: word_boundary",
+      code: "invalid_heredoc",
+      reason:
+        "only leading setup commands are supported before a heredoc write",
     });
   });
 

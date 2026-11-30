@@ -702,7 +702,18 @@ function operatorFromNode(node: Node): ParsedShellOperator | null {
   };
 }
 
-function boundaryFromNode(node: Node): ParsedShellBoundary | null {
+function isForcedTerminator(
+  token: Pick<Node, "type" | "startIndex">,
+  forced: ReadonlySet<number>,
+): boolean {
+  return token.type === ";" && forced.has(token.startIndex);
+}
+
+function boundaryFromNode(
+  node: Node,
+  state: NormalizationState,
+): ParsedShellBoundary | null {
+  if (isForcedTerminator(node, state.forcedTerminators)) return null;
   const text = node.type;
   if (text !== ";" && text !== "&" && text !== ";;") return null;
   return {
@@ -1370,6 +1381,7 @@ type CommandTemp = {
 
 type NormalizationState = {
   source: string;
+  forcedTerminators: ReadonlySet<number>;
   commandIds: Map<number, number>;
   commands: CommandTemp[];
   commandByNativeId: Map<number, CommandTemp>;
@@ -2060,9 +2072,11 @@ function normalizeUnitFromChildren(
 ): ParsedShellUnit {
   if (node.type === "program") {
     const boundaries: ParsedShellBoundary[] = node.children
-      .map((child) => boundaryFromNode(child))
+      .map((child) => boundaryFromNode(child, state))
       .filter((boundary): boundary is ParsedShellBoundary => boundary !== null);
-    const tokens = shellLineTokens(node);
+    const tokens = shellLineTokens(node).filter(
+      (token) => !isForcedTerminator(token, state.forcedTerminators),
+    );
     for (let i = 0; i + 1 < children.length; i++) {
       const newline = firstShellLineBreak(
         tokens,
@@ -3533,6 +3547,7 @@ function finalizeDocument(
   source: string,
   root: Node,
   nativeRedirects: readonly NativeRedirect[],
+  forcedTerminators: ReadonlySet<number>,
 ): ParseResult {
   if (root.type !== "program")
     return {
@@ -3565,6 +3580,7 @@ function finalizeDocument(
   }
   const state: NormalizationState = {
     source,
+    forcedTerminators,
     commandIds: new Map(commandNodes.map((node, index) => [node.id, index])),
     commands: [],
     commandByNativeId: new Map(),
@@ -4206,6 +4222,96 @@ function completePrefixCandidate(
   return end === 0 ? null : { end, children: children.slice(0, count) };
 }
 
+// Bash can combine a semicolon with these tokens via its `;;`, `;&` and `;;&` operators.
+const semicolonMergingTokens = new Set([
+  ";",
+  ";;",
+  ";&",
+  ";;&",
+  "&",
+  "&&",
+  "&>",
+  "&>>",
+]);
+
+function verifyForcedTerminators(
+  root: Node,
+  source: string,
+  forced: ReadonlySet<number>,
+): boolean {
+  if (root.hasError) return false;
+
+  const nodes = [...walkNodes(root, (node) => node.children)];
+  const leaves = nodes.filter((node) => node.childCount === 0);
+  const leafIndexes = new Map(
+    leaves.map((leaf, index) => [leaf.startIndex, index]),
+  );
+  for (const position of forced) {
+    const index = leafIndexes.get(position);
+    if (index === undefined) return false;
+    const separator = leaves[index]!;
+    if (separator.type !== ";" || separator.endIndex !== position + 1)
+      return false;
+    const next = leaves[index + 1];
+    if (
+      next !== undefined &&
+      semicolonMergingTokens.has(next.type) &&
+      (next.startIndex === position + 1 ||
+        isWordContinuationGap(source, position + 1, next.startIndex))
+    )
+      return false;
+  }
+
+  for (const node of nodes) {
+    if (node.type !== "heredoc_redirect") continue;
+    const body = node.children.find(({ type }) => type === "heredoc_body")!;
+    for (const position of forced)
+      if (node.startIndex < position && position < body.startIndex)
+        return false;
+  }
+  return true;
+}
+
+// A fresh parse per fold makes an unbounded loop quadratic as inputs grow.
+// Spike 57458 found that incremental reuse changes trees and still scales
+// non-linearly.
+const maxNativeLineFoldRounds = 16;
+
+function reparseNativeLineFolds(
+  parser: Parser,
+  original: Tree,
+  source: string,
+): { tree: Tree; forced: ReadonlySet<number> } | null {
+  let fold = firstNativeLineFold([original.rootNode], source);
+  if (fold === null) return null;
+
+  const forced = new Set<number>();
+  let parsedText = source;
+  let tree: Tree | null = null;
+  try {
+    do {
+      const position = fold.end - 1;
+      if (forced.has(position)) throw new Error("repeated native line fold");
+      if (forced.size === maxNativeLineFoldRounds) return null;
+      forced.add(position);
+      parsedText =
+        parsedText.slice(0, position) + ";" + parsedText.slice(position + 1);
+      tree?.delete();
+      tree = null;
+      tree = parser.parse(parsedText);
+      if (tree === null) return null;
+      fold = firstNativeLineFold([tree.rootNode], source);
+    } while (fold !== null);
+
+    if (!verifyForcedTerminators(tree.rootNode, source, forced)) return null;
+    const result = { tree, forced };
+    tree = null;
+    return result;
+  } finally {
+    tree?.delete();
+  }
+}
+
 async function parseSource(
   source: string,
   expectedChildren?: readonly NativeChildSpan[],
@@ -4227,12 +4333,22 @@ async function parseSource(
         issue: "no_tree",
         span: sourceSpan(source, 0, 0),
       };
+    const reparsed = reparseNativeLineFolds(parser, tree, source);
+    if (reparsed !== null) {
+      tree.delete();
+      tree = reparsed.tree;
+    }
     const root = tree.rootNode;
     const redirects = collectRedirectNodes(root);
     const syntaxFailure = scanSyntax(root, source, redirects);
     const result =
       syntaxFailure === null
-        ? finalizeDocument(source, root, redirects)
+        ? finalizeDocument(
+            source,
+            root,
+            redirects,
+            reparsed?.forced ?? new Set(),
+          )
         : syntaxFailure.failure;
     if (!result.ok) {
       if (expectedChildren !== undefined || !("completePrefix" in result))
