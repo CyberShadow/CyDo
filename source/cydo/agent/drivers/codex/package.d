@@ -218,11 +218,7 @@ class CodexAgent : DriverServedHistoryAgent
 
 	private string serverPoolKey(string workspace, ProcessLaunch launch)
 	{
-		import std.regex : regex, replaceAll;
 		auto prefixSig = launch.cmdPrefix is null ? "[]" : toJson(launch.cmdPrefix);
-		// Task-local scratch paths differ by tid but are safe to share across
-		// Codex threads in the same workspace; ignore only that variance.
-		prefixSig = replaceAll(prefixSig, regex(`/\.cydo\/tasks\/\d+/`), "/.cydo/tasks/*");
 		return workspace ~ "\n" ~ launch.executablePath ~ "\n" ~ prefixSig;
 	}
 
