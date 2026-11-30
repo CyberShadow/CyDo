@@ -13,7 +13,11 @@ import {
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState, useEffect, useRef } from "preact/hooks";
-import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
+import type {
+  AgentContextEvent,
+  AskUserQuestionResultAnswer,
+  ItemPermissionStage,
+} from "../protocol";
 import type {
   ItemEnrichment,
   NativeTaskRun,
@@ -625,92 +629,143 @@ const decodeAskQuestion = object((fields) => {
   };
 });
 
-function getAskAnswers(
-  questions: string[],
+type AskQuestions = NonNullable<ReturnType<typeof decodeAskQuestion>>[];
+type AskAnswer = { joined: string } | AskUserQuestionResultAnswer | undefined;
+
+function nativeAskAnswers(
+  questions: AskQuestions,
   result?: ToolResult,
-): ReadonlyMap<string, unknown> | null {
-  // Built-in AskUserQuestion: answers in toolResult
+): AskAnswer[] {
   const tur = result?.toolResult as Record<string, unknown> | undefined;
-  if (tur?.answers && typeof tur.answers === "object") {
-    return new Map(Object.entries(tur.answers));
-  }
-  // MCP AskUserQuestion: parse from result text
-  // Format: User has answered your questions: "Q"="A". "Q2"="A2".
-  if (result) {
-    const text = extractResultText(result.content);
-    if (text == null) return null;
-    const prefix = "User has answered your questions: ";
-    if (text.startsWith(prefix)) {
-      const answers = new Map<string, string>();
-      const body = text.slice(prefix.length);
+  const answers =
+    tur?.answers && typeof tur.answers === "object"
+      ? new Map(Object.entries(tur.answers))
+      : undefined;
+  return questions.map(({ question }) => {
+    const joined: unknown = answers?.get(question);
+    return typeof joined === "string" ? { joined } : undefined;
+  });
+}
 
-      if (questions.length > 0) {
-        for (const question of questions) {
-          const marker = `"${question}"="`;
-          const start = body.indexOf(marker);
-          if (start < 0) continue;
-          const valueStart = start + marker.length;
-          for (let i = valueStart; i < body.length; i++) {
-            if (body[i] !== '"') continue;
-            const next = body[i + 1];
-            if (next === "." || next === undefined) {
-              answers.set(question, body.slice(valueStart, i));
-              break;
-            }
-          }
+function legacyAskAnswers(questions: string[], body: string) {
+  const answers = new Map<string, string>();
+
+  if (questions.length > 0) {
+    for (const question of questions) {
+      const marker = `"${question}"="`;
+      const start = body.indexOf(marker);
+      if (start < 0) continue;
+      const valueStart = start + marker.length;
+      for (let i = valueStart; i < body.length; i++) {
+        if (body[i] !== '"') continue;
+        const next = body[i + 1];
+        if (next === "." || next === undefined) {
+          answers.set(question, body.slice(valueStart, i));
+          break;
         }
-        if (answers.size > 0) return answers;
       }
-
-      let cursor = 0;
-      while (cursor < body.length) {
-        const start = body.indexOf('"', cursor);
-        if (start < 0) break;
-        const keyValueSep = body.indexOf('"="', start + 1);
-        if (keyValueSep < 0) break;
-
-        const key = body.slice(start + 1, keyValueSep);
-        const valueStart = keyValueSep + 3;
-        let valueEnd = -1;
-        for (let i = valueStart; i < body.length; i++) {
-          if (body[i] !== '"') continue;
-          const next = body[i + 1];
-          if (next === "." || next === undefined) {
-            valueEnd = i;
-            break;
-          }
-        }
-        if (valueEnd < 0) break;
-
-        const value = body.slice(valueStart, valueEnd);
-        answers.set(key, value);
-
-        cursor = valueEnd + 1;
-        if (body[cursor] === ".") cursor++;
-        if (body[cursor] === " ") cursor++;
-      }
-      if (answers.size > 0) return answers;
     }
+    if (answers.size > 0) return answers;
   }
-  return null;
+
+  let cursor = 0;
+  while (cursor < body.length) {
+    const start = body.indexOf('"', cursor);
+    if (start < 0) break;
+    const keyValueSep = body.indexOf('"="', start + 1);
+    if (keyValueSep < 0) break;
+
+    const key = body.slice(start + 1, keyValueSep);
+    const valueStart = keyValueSep + 3;
+    let valueEnd = -1;
+    for (let i = valueStart; i < body.length; i++) {
+      if (body[i] !== '"') continue;
+      const next = body[i + 1];
+      if (next === "." || next === undefined) {
+        valueEnd = i;
+        break;
+      }
+    }
+    if (valueEnd < 0) break;
+
+    const value = body.slice(valueStart, valueEnd);
+    answers.set(key, value);
+
+    cursor = valueEnd + 1;
+    if (body[cursor] === ".") cursor++;
+    if (body[cursor] === " ") cursor++;
+  }
+  return answers;
+}
+
+const decodeAskAnswer = object((fields) => {
+  const question = fields.take("question", text);
+  const selectedOptions = fields.take("selectedOptions", arrayOf(string));
+  const customText = fields.take("customText", string);
+  if (question === undefined || selectedOptions === undefined) return undefined;
+  return { question, selectedOptions, customText };
+});
+
+const decodeAskResult = object((fields) => {
+  if (fields.take("type", oneOf("ask_user_question_answers")) === undefined)
+    return undefined;
+  const answers = fields.take("answers", arrayOf(decodeAskAnswer));
+  if (
+    answers === undefined ||
+    answers.some(({ rest }) => Object.hasOwn(rest, "customText"))
+  )
+    return undefined;
+  return { answers };
+});
+
+function cydoAskAnswers(
+  questions: AskQuestions,
+  result?: ToolResult,
+): AskAnswer[] {
+  if (!result || result.isError) return [];
+  const resultText = extractResultText(result.content);
+  if (resultText == null) return [];
+  const prefix = "User has answered your questions: ";
+  if (resultText.startsWith(prefix)) {
+    const answers = legacyAskAnswers(
+      questions.map(({ question }) => question),
+      resultText.slice(prefix.length),
+    );
+    return questions.map(({ question }) => {
+      const joined = answers.get(question);
+      return joined === undefined ? undefined : { joined };
+    });
+  }
+
+  let value: unknown;
+  try {
+    value = JSON.parse(resultText);
+  } catch {
+    return [];
+  }
+  const answers = decodeAskResult(value)?.answers;
+  if (
+    answers?.length !== questions.length ||
+    answers.some(({ question }, i) => question !== questions[i]!.question)
+  )
+    return [];
+  return answers;
 }
 
 function AskUserQuestionInput({
   questions,
-  result,
+  answers,
 }: {
-  questions: NonNullable<ReturnType<typeof decodeAskQuestion>>[];
-  result?: ToolResult;
+  questions: AskQuestions;
+  answers: AskAnswer[];
 }) {
-  const answers = getAskAnswers(
-    questions.map(({ question }) => question),
-    result,
-  );
-
   return (
     <Fragment>
       {questions.map(({ question, header, options, multiSelect, rest }, qi) => {
-        const answer = answers?.get(question);
+        const answer = answers[qi];
+        const joined = answer && "joined" in answer ? answer.joined : undefined;
+        const structured =
+          answer && "selectedOptions" in answer ? answer : undefined;
         return (
           <div key={qi} class="ask-question">
             <div class="ask-question-header">{header}</div>
@@ -718,10 +773,11 @@ function AskUserQuestionInput({
             <div class="ask-options">
               {options.map(({ label, description, rest: optionFields }, oi) => {
                 const isSelected =
-                  typeof answer === "string" &&
-                  ((multiSelect ?? false)
-                    ? answer.split(", ").some((a) => a === label)
-                    : answer === label);
+                  structured?.selectedOptions.includes(label) ??
+                  (joined !== undefined &&
+                    (multiSelect
+                      ? joined.split(", ").includes(label)
+                      : joined === label));
                 return (
                   <div
                     key={oi}
@@ -739,16 +795,31 @@ function AskUserQuestionInput({
                 );
               })}
             </div>
-            {typeof answer === "string" && (
+            {joined !== undefined && (
               <div class="ask-answer">
                 <span class="ask-answer-label">Answer:</span>{" "}
-                {options.some(({ label }) => label === answer) ? (
-                  answer
+                {options.some(({ label }) => label === joined) ? (
+                  joined
                 ) : (
-                  <Markdown text={answer} />
+                  <Markdown text={joined} />
                 )}
               </div>
             )}
+            {structured &&
+              (structured.selectedOptions.length > 0 ||
+                structured.customText) && (
+                <div class="ask-answer">
+                  <span class="ask-answer-label">Answer:</span>{" "}
+                  {structured.selectedOptions.map((label) => (
+                    <span key={label} class="ask-answer-option">
+                      {label}
+                    </span>
+                  ))}
+                  {structured.customText && (
+                    <Markdown text={structured.customText} />
+                  )}
+                </div>
+              )}
             {multiSelect && (
               <div class="ask-multi-hint">Multiple selections allowed</div>
             )}
@@ -1305,18 +1376,25 @@ const todoView: ToolInputView = (fields) => {
   };
 };
 
-const askQuestionView: ToolInputView = (fields, { result }) => {
-  const questions = fields.take("questions", arrayOf(decodeAskQuestion));
-  if (questions === undefined) return null;
-  const caption =
-    questions.length === 1
-      ? questions[0]!.header
-      : `${questions.length} questions`;
-  return {
-    subtitle: caption && subtitleText(caption),
-    body: <AskUserQuestionInput questions={questions} result={result} />,
+const askQuestionView =
+  (lookup: typeof nativeAskAnswers): ToolInputView =>
+  (fields, { result }) => {
+    const questions = fields.take("questions", arrayOf(decodeAskQuestion));
+    if (questions === undefined) return null;
+    const caption =
+      questions.length === 1
+        ? questions[0]!.header
+        : `${questions.length} questions`;
+    return {
+      subtitle: caption && subtitleText(caption),
+      body: (
+        <AskUserQuestionInput
+          questions={questions}
+          answers={lookup(questions, result)}
+        />
+      ),
+    };
   };
-};
 
 const taskPromptView =
   (typeKey: string, alternativeKey: string, agent = false): ToolInputView =>
@@ -1677,7 +1755,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "claude/Edit": editView,
   "claude/Write": writeView,
   "claude/TodoWrite": todoView,
-  "claude/AskUserQuestion": askQuestionView,
+  "claude/AskUserQuestion": askQuestionView(nativeAskAnswers),
   "claude/ExitPlanMode": markdownView("plan"),
   "claude/Task": taskPromptView("subagent_type", "agent_type"),
   "claude/Agent": taskPromptView("agent_type", "agentType", true),
@@ -1705,7 +1783,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "copilot/report_intent": textSubtitle("intent"),
   "cydo:Bash": shellView(),
   "cydo:UnsandboxedCommand": shellView("unsandboxed"),
-  "cydo:AskUserQuestion": askQuestionView,
+  "cydo:AskUserQuestion": askQuestionView(cydoAskAnswers),
   "cydo:CreateTask": createTaskView,
   "cydo:Ask": markdownView("message"),
   "cydo:Answer": markdownView("message"),

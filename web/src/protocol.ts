@@ -449,6 +449,15 @@ export interface AskUserQuestionItem {
   multiSelect?: boolean;
 }
 
+export interface AskUserQuestionSubmittedAnswer {
+  selectedOptions: string[];
+  customText?: string;
+}
+
+export interface AskUserQuestionResultAnswer extends AskUserQuestionSubmittedAnswer {
+  question: string;
+}
+
 export interface AskUserQuestionControlMessage {
   type: "ask_user_question";
   tid: number;

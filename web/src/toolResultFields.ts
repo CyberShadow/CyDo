@@ -76,7 +76,14 @@ const knownResultFields: Record<string, Set<string>> = {
     "durationMs",
   ]),
   "claude/AskUserQuestion": new Set(["questions", "answers", "annotations"]),
-  "cydo:AskUserQuestion": new Set(["questions", "answers"]),
+  "cydo:AskUserQuestion": new Set([
+    "questions",
+    "answers",
+    "type",
+    "note",
+    "content",
+    "structuredContent",
+  ]),
   "claude/Task": new Set([
     "status",
     "prompt",

@@ -35,6 +35,7 @@ import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { loadParsedShellDocument } from "../lib/shellParser";
 import { getCydoTaskResultItems } from "../toolResultFields";
+import type { AskUserQuestionResultAnswer } from "../protocol";
 import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { waitFor } from "../test-support/waitFor";
@@ -1505,21 +1506,28 @@ function renderCydoAskUserQuestionResult(
   questions: Array<Record<string, unknown>>,
   resultText: string,
 ): string {
-  return renderToString(
-    h(ToolCall, {
-      name: "AskUserQuestion",
-      toolServer: "cydo",
-      driver: "claude",
+  return renderToString(cydoAskUserQuestionCall(questions, resultText));
+}
+
+function cydoAskUserQuestionCall(
+  questions: Array<Record<string, unknown>>,
+  resultText: string,
+  structuredResult?: Record<string, unknown>,
+  driver: "claude" | "codex" = "claude",
+) {
+  return h(ToolCall, {
+    name: "AskUserQuestion",
+    toolServer: "cydo",
+    driver,
+    toolUseId: "tool-q1",
+    input: { questions },
+    result: {
       toolUseId: "tool-q1",
-      input: { questions },
-      result: {
-        toolUseId: "tool-q1",
-        content: [{ type: "text", text: resultText }],
-        isError: false,
-        toolResult: [{ type: "text", text: resultText }],
-      },
-    }),
-  );
+      content: [{ type: "text", text: resultText }],
+      isError: false,
+      toolResult: structuredResult ?? [{ type: "text", text: resultText }],
+    },
+  });
 }
 
 describe("CyDo task spec headers", () => {
@@ -1689,6 +1697,146 @@ describe("CyDo task result headers", () => {
 });
 
 describe("cydo:AskUserQuestion result rendering", () => {
+  const roots = ownedRoots();
+  const regions = {
+    header: "Regions",
+    question: "Which regions?",
+    multiSelect: true,
+    options: [
+      "East, Central",
+      "East",
+      'Quote "this". Done',
+      "West",
+      "**bold**",
+    ].map((label) => ({ label, description: "" })),
+  };
+  const timing = {
+    header: "Timing",
+    question: "When?",
+    options: [{ label: "Now", description: "" }],
+  };
+  const regionAnswer = {
+    question: regions.question,
+    selectedOptions: ["West"],
+  };
+  const timingAnswer = { question: timing.question, selectedOptions: ["Now"] };
+
+  function answerPayload(answers: AskUserQuestionResultAnswer[]) {
+    return {
+      type: "ask_user_question_answers",
+      answers,
+      note: "Use the submitted answers.",
+    };
+  }
+
+  function renderAnswers(
+    answers: AskUserQuestionResultAnswer[],
+    questions: Array<Record<string, unknown>> = [regions],
+  ) {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoAskUserQuestionResult(
+      questions,
+      JSON.stringify(answerPayload(answers)),
+    );
+    return container;
+  }
+
+  function selectedLabels(container: HTMLElement) {
+    return Array.from(
+      container.querySelectorAll(".ask-option-selected .ask-option-label"),
+      (label) => label.textContent,
+    );
+  }
+
+  it("highlights only exact JSON selections with comma and quote labels", () => {
+    const labels = ["East, Central", 'Quote "this". Done'];
+    const container = renderAnswers([
+      { ...regionAnswer, selectedOptions: labels },
+    ]);
+
+    expect(selectedLabels(container)).toEqual(labels);
+  });
+
+  it("renders multiline custom text as Markdown after a quote and period", () => {
+    const intro = 'Exclude the old "West". Then:';
+    const container = renderAnswers([
+      { ...regionAnswer, customText: `${intro}\n\n- first\n- second` },
+    ]);
+
+    expect(container.querySelector(".ask-answer")?.textContent).toContain(
+      intro,
+    );
+    expect(
+      Array.from(
+        container.querySelectorAll(".ask-answer li"),
+        (li) => li.textContent,
+      ),
+    ).toEqual(["first", "second"]);
+  });
+
+  it("renders selected labels literally in the answer row", () => {
+    const container = renderAnswers([
+      { ...regionAnswer, selectedOptions: ["**bold**"] },
+    ]);
+
+    expect(container.querySelector(".ask-answer-option")?.textContent).toBe(
+      "**bold**",
+    );
+    expect(container.querySelector(".ask-answer strong")).toBeNull();
+  });
+
+  it.each(["claude", "codex"] as const)(
+    "highlights answers from %s results without exposing structured metadata",
+    async (driver) => {
+      const payload = answerPayload([regionAnswer]);
+      const resultText = JSON.stringify(payload);
+      const root = roots.create();
+      roots.render(
+        cydoAskUserQuestionCall(
+          [regions],
+          resultText,
+          driver === "claude"
+            ? { content: resultText, structuredContent: payload }
+            : payload,
+          driver,
+        ),
+        root,
+      );
+      expect(selectedLabels(root)).toEqual(["West"]);
+
+      await act(() => {
+        root.querySelector<HTMLElement>(".tool-result-header")!.click();
+      });
+      expect(root.querySelector(".tool-result-container")).not.toBeNull();
+      expect(root.querySelector(".unknown-result-fields")).toBeNull();
+    },
+  );
+
+  it.each([
+    ["a mismatched entry count", [regionAnswer]],
+    [
+      "a mismatched question",
+      [regionAnswer, { ...timingAnswer, question: "When should this happen?" }],
+    ],
+  ])("rejects the entire answer payload with %s", (_reason, answers) => {
+    const container = renderAnswers(answers, [regions, timing]);
+
+    expect(container.querySelectorAll(".ask-question")).toHaveLength(2);
+    expect(selectedLabels(container)).toEqual([]);
+    expect(container.querySelector(".ask-answer")).toBeNull();
+  });
+
+  it("omits the answer row for an unanswered question", () => {
+    const container = renderAnswers(
+      [{ ...regionAnswer, selectedOptions: [] }, timingAnswer],
+      [regions, timing],
+    );
+
+    const [first, second] = container.querySelectorAll(".ask-question");
+    expect(first!.querySelector(".ask-answer")).toBeNull();
+    expect(second!.querySelector(".ask-answer")?.textContent).toContain("Now");
+  });
+
   it("highlights answered choices whose labels contain commas", () => {
     const q1 =
       "final_summaries (5 writers) and distilled_trade_ideas (6 writers) share one table via a discriminator column. To make 'wipe partition + insert' safe, which way?";

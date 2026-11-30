@@ -3631,6 +3631,9 @@ button.task-bar-title {
   font-size: 13px;
   color: var(--accent);
 }
+.ask-answer-option + .ask-answer-option {
+  margin-inline-start: 0.5em;
+}
 .ask-answer-label {
   font-weight: 600;
 }
