@@ -9,11 +9,55 @@ import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
-import cydo.protocol : TaskEventEnvelope, TranslatedEvent;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent;
 import cydo.agent.contract : InterruptedToolCallRepair;
 import cydo.domain.storage.persistence : LoadedHistory, Persistence, createForkTask, noSourceLine;
 import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.runtime.config : AgentDriver;
+
+struct HistorySnapshotBoundary
+{
+	HistoryBoundary boundary;
+	bool opensConversation;
+	int firstLine;
+	int lastLine;
+}
+
+/// A validated read of a file-backed history. Operations derive their
+/// changes from these complete rows, including when the file has since grown.
+struct HistorySnapshot
+{
+	string content;
+	bool[int] ineligible;
+	HistorySnapshotBoundary[] boundaries;
+
+	bool find(string anchor, out HistorySnapshotBoundary result) const
+	{
+		bool found;
+		foreach (ref candidate; boundaries)
+		{
+			if (candidate.boundary.anchor != anchor)
+				continue;
+			assert(!found, "persisted history boundary anchor must be unique");
+			result = candidate;
+			found = true;
+		}
+		return found;
+	}
+
+	int lastBoundaryLine() const
+	{
+		return boundaries.length ? boundaries[$ - 1].lastLine : 0;
+	}
+
+	string lastUserAnchor() const
+	{
+		foreach_reverse (ref entry; boundaries)
+			if (entry.boundary.kind == HistoryBoundaryKind.user)
+				return entry.boundary.anchor;
+		assert(false, "Native conversation undo requires a user boundary");
+	}
+}
 
 /// Load task history from a JSONL file.
 /// Returns events wrapped in file-event envelopes paired with raw source lines.
@@ -96,50 +140,33 @@ struct HistoryForkDestination
 	string path;
 }
 
-/// Fork a task by truncating its JSONL after the given fork ID.
+/// Fork a task through the resolved 1-based physical line.
 /// Creates a new JSONL file at an explicit target and a corresponding DB row.
 /// rewriteSessionIdFn rewrites session ID references in each JSONL line.
-/// matchFn checks whether a JSONL line (at 1-based lineNum) matches the fork ID.
 ForkResult forkTask(ref Persistence persistence, int sourceTid,
-	const ref HistoryAccess source, string afterForkId, string projectPath,
+	const ref HistoryAccess source, string content, int lastKeptLine, string projectPath,
 	string workspace, string title, const ref HistoryForkDestination destination,
 	string delegate(string line, string oldId, string newId) rewriteSessionIdFn,
-	bool delegate(string line, int lineNum, string forkId) matchFn,
 	bool[int] delegate(string content, scope bool delegate(int line) dropped, string path) dependentFn,
 	string description = "", string taskType = "", string agentName = "claude")
 {
-	import std.file : exists, mkdirRecurse, readText, write;
+	import std.algorithm : splitter;
+	import std.file : mkdirRecurse, write;
 	import std.path : dirName, isAbsolute;
-	assert(exists(source.path), "Fork source history file must exist");
 	assert(destination.sessionId.length > 0 && destination.path.length > 0
 		&& isAbsolute(destination.path),
 		"History fork destination must provide an absolute path and session ID");
 
-	// An anchor can match several records. Fork keeps through the last match;
-	// undo truncation cuts before the first match.
-	auto content = source.profile.driver == AgentDriver.claude
-		? readCompleteJsonl(source.path) : readText(source.path);
-	int lastMatch = 0;
-	int lineNum = 0;
-	foreach (line; content.jsonlRows)
-	{
-		lineNum++;
-		if (line.length > 0 && matchFn(line, lineNum, afterForkId))
-			lastMatch = lineNum;
-	}
-
-	if (lastMatch == 0)
-		return ForkResult.init;
-
-	auto dependent = dependentFn(content, line => line > lastMatch, source.path);
+	assert(lastKeptLine > 0, "History fork requires a resolved physical line");
+	auto dependent = dependentFn(content, line => line > lastKeptLine, source.path);
 	string output;
-	lineNum = 0;
-	foreach (line; content.jsonlRows)
+	int lineNum;
+	foreach (line; content.splitter('\n'))
 	{
 		lineNum++;
-		if (lineNum > lastMatch)
+		if (lineNum > lastKeptLine)
 			break;
-		if (line.length > 0 && lineNum !in dependent)
+		if (lineNum !in dependent)
 			output ~= rewriteSessionIdFn(line, source.sessionId, destination.sessionId) ~ "\n";
 	}
 
@@ -425,18 +452,10 @@ unittest
 		return line.replace(oldId, newId);
 	}
 
-	bool match(string line, int lineNum, string anchor)
-	{
-		return anchor == "first" && lineNum == 1;
-	}
-
-	assert(forkTask(persistence, sourceTid, source, "missing", "/tmp/fork-project",
-		"", "parent", destination, &rewrite, &match, &agent.historyLinesDependentOn).tid < 0);
-	assert(!exists(destination.path),
-		"a missing anchor must not create the explicit child destination");
-
-	auto result = forkTask(persistence, sourceTid, source, "first", "/tmp/fork-project",
-		"", "parent", destination, &rewrite, &match, &agent.historyLinesDependentOn);
+	auto validated = readCompleteJsonl(source.path);
+	write(source.path, validated.replace("first", "changed") ~ "source-session first\n");
+	auto result = forkTask(persistence, sourceTid, source, validated, 1, "/tmp/fork-project",
+		"", "parent", destination, &rewrite, &agent.historyLinesDependentOn);
 	assert(result.tid > 0);
 	assert(result.agentSessionId == destination.sessionId);
 	assert(result.destinationPath == destination.path);
@@ -446,58 +465,37 @@ unittest
 	assert(forkRows.length > 0 && forkRows[0].overrides == overrides);
 
 	import std.exception : collectException;
-	import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	write(sourcePath, prefix ~ tail ~ "\n");
-	auto error = collectException!ClaudeQueueHistoryError(
-		truncateJsonl(sourcePath, "first", &match, &agent.historyLinesDependentOn, false, true));
+	auto error = collectException!ClaudeHistoryError(
+		truncateJsonl(sourcePath, readCompleteJsonl(sourcePath), 2,
+			&agent.historyLinesDependentOn));
 	assert(error !is null && error.sessionPath == sourcePath && error.physicalLine.get == 3
 		&& error.field == "record");
 	assert(readText(sourcePath) == prefix ~ tail ~ "\n");
 
 	write(sourcePath, prefix ~ tail);
-	assert(truncateJsonl(sourcePath, "first", &match, &agent.historyLinesDependentOn, false, true) == 1);
+	assert(truncateJsonl(sourcePath, readCompleteJsonl(sourcePath), 2,
+			&agent.historyLinesDependentOn) == 1);
 	assert(readText(sourcePath) == first ~ "\n");
 }
 
-/// Truncate a task's JSONL file in-place after the given fork ID.
-/// matchFn checks whether a line (at 1-based lineNum) matches the fork ID.
-/// Returns the number of lines removed, or -1 if fork ID not found.
-int truncateJsonl(string jsonlPath, string afterForkId,
-	bool delegate(string line, int lineNum, string forkId) matchFn,
-	bool[int] delegate(string content, scope bool delegate(int line) dropped, string path) dependentFn,
-	bool excludeMatch = false, bool completeOnly = false)
+/// Truncate a task's JSONL beginning at the resolved 1-based physical line.
+int truncateJsonl(string jsonlPath, string content, int firstRemovedLine,
+	bool[int] delegate(string content, scope bool delegate(int line) dropped, string path) dependentFn)
 {
-	import std.file : exists, readText, write;
-	if (jsonlPath.length == 0 || !exists(jsonlPath))
-		return -1;
-
-	auto content = completeOnly ? readCompleteJsonl(jsonlPath) : readText(jsonlPath);
-	int cut = 0;
-	int lineNum = 0;
-	foreach (line; content.jsonlRows)
-	{
-		lineNum++;
-		if (line.length > 0 && matchFn(line, lineNum, afterForkId))
-		{
-			cut = lineNum + (excludeMatch ? 0 : 1);
-			break;
-		}
-	}
-
-	if (cut == 0)
-		return -1;
-
-	auto dependent = dependentFn(content, line => line >= cut, jsonlPath);
+	import std.algorithm : splitter;
+	import std.file : write;
+	assert(firstRemovedLine > 0, "History truncation requires a resolved physical line");
+	auto dependent = dependentFn(content, line => line >= firstRemovedLine, jsonlPath);
 	int removedCount = 0;
 	string output;
-	lineNum = 0;
-	foreach (line; content.jsonlRows)
+	int lineNum;
+	foreach (line; content.splitter('\n'))
 	{
 		lineNum++;
-		if (line.length == 0)
-			continue;
-		if (lineNum >= cut || lineNum in dependent)
-			removedCount++;
+		if (lineNum >= firstRemovedLine || lineNum in dependent)
+			removedCount += line.length > 0 && line != "\r";
 		else
 			output ~= line ~ "\n";
 	}
@@ -506,34 +504,16 @@ int truncateJsonl(string jsonlPath, string afterForkId,
 	return removedCount;
 }
 
-/// Count lines after a given fork ID in a JSONL file.
-/// matchFn checks whether a line matches the fork ID.
-/// countFn determines whether a line should be counted (e.g. user/assistant messages).
-/// Lines on `inactiveLines` (see Agent.inactiveHistoryLines) are ignored.
-/// Returns -1 if fork ID not found.
-int countLinesAfterForkId(string content, string afterForkId,
-	bool delegate(string line, int lineNum, string forkId) matchFn,
-	bool delegate(string line) countFn, const bool[int] inactiveLines)
+/// Count replay-eligible records after the resolved 1-based physical line.
+int countHistoryLinesAfter(string content, int targetLine,
+	bool delegate(string line) countFn, const bool[int] ineligible)
 {
-	bool pastTarget = false;
-	int count = 0;
-	int lineNum = 0;
+	assert(targetLine > 0, "History preview requires a resolved physical line");
+	int count, lineNum;
 	foreach (line; content.jsonlRows)
-	{
-		lineNum++;
-		if (line.length == 0 || lineNum in inactiveLines)
-			continue;
-
-		if (pastTarget)
-		{
-			if (countFn(line))
-				count++;
-		}
-		else if (matchFn(line, lineNum, afterForkId))
-			pastTarget = true;
-	}
-
-	return pastTarget ? count : -1;
+		if (++lineNum > targetLine && line.length && lineNum !in ineligible && countFn(line))
+			count++;
+	return count;
 }
 
 /// Find the UUID of the first type:"user" message appearing after the line
@@ -613,7 +593,7 @@ unittest
 
 	bool delegate(string) countForkable = (string line) =>
 		line.canFind(`"type":"user"`) || line.canFind(`"type":"assistant"`);
-	assert(countLinesAfterForkId(readText(jsonlPath), "enqueue-1", matchEnqueue, countForkable, null) == 2);
+	assert(countHistoryLinesAfter(readText(jsonlPath), 1, countForkable, null) == 2);
 }
 
 @("Claude fork lookup skips nested users and non-string UUIDs")
@@ -735,22 +715,19 @@ unittest
 	auto rows = ["one", "two", "three", "four", "five"]
 		.map!(word => `{"type":"system","content":"` ~ word ~ `"}`).array;
 	write(path, rows.join("\n") ~ "\n");
-	bool match(string, int lineNum, string anchor) {
-		return anchor == "shared" && (lineNum == 2 || lineNum == 4);
-	}
 	string rewrite(string line, string, string) { return line; }
 	bool count(string) { return true; }
 	auto source = HistoryAccess(agent, profile, "source", path);
 	auto dest = HistoryForkDestination("child", buildPath(root, "child.jsonl"));
-	auto result = forkTask(persistence, sourceTid, source, "shared", "/tmp/fork-project",
-		"", "parent", dest, &rewrite, &match, &agent.historyLinesDependentOn);
+	auto result = forkTask(persistence, sourceTid, source, readCompleteJsonl(source.path), 4, "/tmp/fork-project",
+		"", "parent", dest, &rewrite, &agent.historyLinesDependentOn);
 	assert(result.tid > 0);
 	assert(readText(dest.path) == rows[0 .. 4].join("\n") ~ "\n");
-	assert(countLinesAfterForkId(readText(path), "shared", &match, &count, null) == 3);
-	assert(truncateJsonl(path, "shared", &match, &agent.historyLinesDependentOn) == 3);
+	assert(countHistoryLinesAfter(readText(path), 2, &count, null) == 3);
+	assert(truncateJsonl(path, readText(path), 3, &agent.historyLinesDependentOn) == 3);
 	assert(readText(path) == rows[0 .. 2].join("\n") ~ "\n");
 	write(path, rows.join("\n") ~ "\n");
-	assert(truncateJsonl(path, "shared", &match, &agent.historyLinesDependentOn, true) == 4);
+	assert(truncateJsonl(path, readText(path), 2, &agent.historyLinesDependentOn) == 4);
 	assert(readText(path) == rows[0] ~ "\n");
 }
 
@@ -772,9 +749,7 @@ unittest
 	assert(replay.rawSource == [first, anchor, last]);
 	assert(replay.sourceLine == [1, 3, 4]);
 
-	assert(countLinesAfterForkId(readText(path), "line:3",
-		(line, lineNum, forkId) => forkId == "line:3" && lineNum == 3 && line == anchor,
-		line => line == last, null) == 1);
+	assert(countHistoryLinesAfter(readText(path), replay.sourceLine[1], line => line == last, null) == 1);
 }
 
 @("Claude fork and undo cut at the last and first root message records")
@@ -802,13 +777,13 @@ unittest
 		auto rows = claudeHistoryAgreementFixture(toolInputType);
 		write(path, rows.join("\n") ~ "\n");
 		auto dest = HistoryForkDestination(toolInputType, buildPath(root, toolInputType ~ ".jsonl"));
-		auto result = forkTask(persistence, sourceTid, source, "X", "/tmp/fork-project",
-			"", "parent", dest, &agent.rewriteSessionId, &agent.forkIdMatchesLine,
+		auto result = forkTask(persistence, sourceTid, source, readCompleteJsonl(source.path), 11, "/tmp/fork-project",
+			"", "parent", dest, &agent.rewriteSessionId,
 			&agent.historyLinesDependentOn);
 		assert(result.tid > 0);
 		assert(readText(dest.path) == rows[0 .. 11].join("\n") ~ "\n");
-		assert(countLinesAfterForkId(readText(path), "X", &agent.forkIdMatchesLine, &agent.isForkableLine, null) == 1);
-		assert(truncateJsonl(path, "X", &agent.forkIdMatchesLine, &agent.historyLinesDependentOn, true) == rows.length - 3);
+		assert(countHistoryLinesAfter(readText(path), 4, &agent.isForkableLine, null) == 1);
+		assert(truncateJsonl(path, readText(path), 4, &agent.historyLinesDependentOn) == rows.length - 3);
 		assert(readText(path) == rows[0 .. 3].join("\n") ~ "\n");
 
 		// The next prompt's run-up is trimmed, while the complete retained
@@ -820,7 +795,7 @@ unittest
 				~ `{"type":"queue-operation","operation":"enqueue","content":"next"}` ~ "\n"
 				~ `{"type":"queue-operation","operation":"dequeue"}` ~ "\n"
 				~ `{"type":"user","uuid":"next","message":{"content":"next"}}` ~ "\n");
-			assert(truncateJsonl(path, "next", &agent.forkIdMatchesLine, &agent.historyLinesDependentOn, true) == 3);
+			assert(truncateJsonl(path, readText(path), end + 3, &agent.historyLinesDependentOn) == 3);
 			assert(readText(path) == kept);
 		}
 	}
@@ -878,7 +853,7 @@ unittest
 		~ claudeParentLinkedQueueFixture("queue/operation", "dequeue") ~ "\n"
 		~ `{"type":"user","uuid":"undo","message":{"role":"user","content":"queued"}}` ~ "\n");
 
-	assert(truncateJsonl(path, "undo", &agent.forkIdMatchesLine, &agent.historyLinesDependentOn, true) == 3);
+	assert(truncateJsonl(path, readText(path), 4, &agent.historyLinesDependentOn) == 3);
 	assert(readText(path) == kept);
 }
 
@@ -910,17 +885,15 @@ unittest
 	auto retainedTurn = (rows[0 .. 3] ~ rows[4]).join("\n") ~ "\n";
 
 	write(path, history);
-	auto fork = forkTask(persistence, sourceTid, source, "P2", root,
-		"", "child", dest, &agent.rewriteSessionId, &agent.forkIdMatchesLine,
+	auto fork = forkTask(persistence, sourceTid, source, readCompleteJsonl(source.path), 5, root,
+		"", "child", dest, &agent.rewriteSessionId,
 		&agent.historyLinesDependentOn);
 	assert(fork.tid > 0);
 	assert(readText(dest.path) == retainedTurn);
 	assert(readText(path) == history);
 
-	assert(countLinesAfterForkId(readText(path), "x", &agent.forkIdMatchesLine,
-		&agent.isForkableLine, null) == 1);
-	assert(truncateJsonl(path, "x", &agent.forkIdMatchesLine,
-		&agent.historyLinesDependentOn, true) == 5);
+	assert(countHistoryLinesAfter(readText(path), 7, &agent.isForkableLine, null) == 1);
+	assert(truncateJsonl(path, readText(path), 7, &agent.historyLinesDependentOn) == 5);
 	assert(readText(path) == retainedTurn);
 	assert(classifyClaudeQueueRecords(readText(path), null).outcomes.length == 0);
 
@@ -931,10 +904,8 @@ unittest
 	write(path, priorQueue ~ rows[0 .. 5].join("\n") ~ "\n"
 		~ pending ~ rows[5] ~ "\n" ~ neutral ~ rows[6 .. $].join("\n") ~ "\n");
 
-	assert(countLinesAfterForkId(readText(path), "x", &agent.forkIdMatchesLine,
-		&agent.isForkableLine, null) == 1);
-	assert(truncateJsonl(path, "x", &agent.forkIdMatchesLine,
-		&agent.historyLinesDependentOn, true) == 5);
+	assert(countHistoryLinesAfter(readText(path), 12, &agent.isForkableLine, null) == 1);
+	assert(truncateJsonl(path, readText(path), 12, &agent.historyLinesDependentOn) == 5);
 	auto kept = readText(path);
 	assert(kept == priorQueue ~ retainedTurn ~ pending ~ neutral);
 	auto outcomes = classifyClaudeQueueRecords(kept, null).outcomes;

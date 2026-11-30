@@ -3805,8 +3805,7 @@ unittest
 	auto agent = new CopilotAgent;
 	assert(CopilotAgent.translateHistoryLine(removed, 2).length == 1);
 	write(path, retained ~ "\n" ~ removed ~ "\n");
-	assert(truncateJsonl(path, "native", &agent.forkIdMatchesLine,
-		&agent.historyLinesDependentOn, true) == 1);
+	assert(truncateJsonl(path, readText(path), 2, &agent.historyLinesDependentOn) == 1);
 	auto replayed = CopilotAgent.translateHistoryLine(readText(path), 1);
 	assert(replayed.length == 1);
 	assert(jsonParse!ItemStartedEvent(replayed[0].translated).uuid == "first");

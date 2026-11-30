@@ -898,7 +898,13 @@ class ClaudeCodeAgent : Agent
 
 	HistoryReplay createHistoryReplay()
 	{
+		return createHistoryReplay(null);
+	}
+
+	package(cydo) HistoryReplay createHistoryReplay(void delegate(int, int) onMessageSpan)
+	{
 		auto replay = new ClaudeHistoryReplay;
+		replay.onMessageSpan = onMessageSpan;
 		return HistoryReplay(&replay.translateHistoryLine, &replay.finishHistoryReplay);
 	}
 
@@ -962,11 +968,13 @@ class ClaudeCodeAgent : Agent
 	{
 		private struct HistoryMessage
 		{
+			int firstLine;
 			size_t blockCount;
 			TranslatedEvent stop;
 		}
 		private HistoryMessage pendingHistoryMessage_;
 		HistoryMessageSequence messages;
+		private void delegate(int, int) onMessageSpan;
 		private ClaudeContextChains context_;
 
 		TranslatedEvent[] translateHistoryLine(string line, int lineNum)
@@ -994,12 +1002,13 @@ class ClaudeCodeAgent : Agent
 				assert(translatedEventAs!EventType(events[$ - 1].translated).type == "turn/stop");
 				auto items = events[0 .. $ - 1];
 				assert(items.length % 2 == 0);
+				auto firstLine = continuation ? pendingHistoryMessage_.firstLine : lineNum;
 				TranslatedEvent[] previous;
 				if (!messages.observe(row.messageId, lineNum))
 					previous = finishPendingHistoryMessage();
 				auto stop = events[$ - 1];
 				stop.sourceLine = lineNum;
-				pendingHistoryMessage_ = HistoryMessage(base + items.length / 2, stop);
+				pendingHistoryMessage_ = HistoryMessage(firstLine, base + items.length / 2, stop);
 				return previous ~ items ~ context;
 			}
 
@@ -1014,6 +1023,8 @@ class ClaudeCodeAgent : Agent
 		private TranslatedEvent[] finishPendingHistoryMessage()
 		{
 			auto stop = pendingHistoryMessage_.stop;
+			if (stop.translated !is null && onMessageSpan !is null)
+				onMessageSpan(pendingHistoryMessage_.firstLine, stop.sourceLine);
 			pendingHistoryMessage_ = HistoryMessage.init;
 			return stop.translated !is null ? [stop] : null;
 		}

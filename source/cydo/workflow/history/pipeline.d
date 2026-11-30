@@ -17,6 +17,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
+import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
@@ -33,7 +34,7 @@ import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
-import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
+import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
 import cydo.workflow.history.operations : HistoryBoundaryEvent, HistoryOperations;
 
 package(cydo):
@@ -314,12 +315,18 @@ class HistoryEventPipeline
 	}
 
 	private void loadFileHistory(int tid, TaskData* td,
-		TaskHistoryResolution resolution, bool reportUnavailable, bool propagateHistoryError = false)
+		TaskHistoryResolution resolution, bool reportUnavailable,
+		HistorySnapshot* scratch = null, HistoryAccess scratchAccess = HistoryAccess.init)
 	{
 		bool orphan = resolution.kind == TaskHistoryResolutionKind.orphanAgent;
 		string jsonlPath;
 		Agent ta;
-		if (resolution.kind == TaskHistoryResolutionKind.access)
+		if (scratch !is null)
+		{
+			ta = scratchAccess.agent;
+			jsonlPath = scratchAccess.path;
+		}
+		else if (resolution.kind == TaskHistoryResolutionKind.access)
 		{
 			auto access = resolution.requireAccess();
 			ta = access.agent;
@@ -368,6 +375,7 @@ class HistoryEventPipeline
 		StopWatch sw;
 		sw.start();
 		Nullable!PersistedHistoryBoundary[] persistedBoundaries;
+		int[int] firstByLastLine;
 		auto loadContent = (ulong maxBytes) {
 			import std.algorithm.mutation : move;
 
@@ -375,7 +383,9 @@ class HistoryEventPipeline
 				return LoadedHistory.init;
 
 			string content;
-			if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
+			if (scratch !is null)
+				content = scratch.content;
+			else if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
 				content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
 			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath);
 			queueClassification = ClaudeQueueClassification.init;
@@ -388,7 +398,18 @@ class HistoryEventPipeline
 						queueOutcomeTargets[outcome.line] ~= format!"enqueue-%d"(enqueueLine);
 			}
 
-			auto replay = ta.createHistoryReplay();
+			if (scratch !is null)
+			{
+				scratch.ineligible = inactiveLines.dup;
+				foreach (line, _; queueClassification.duplicateRows)
+					scratch.ineligible[line] = true;
+			}
+			auto claude = cast(ClaudeCodeAgent) ta;
+			auto replay = scratch !is null && claude !is null
+				? claude.createHistoryReplay((int first, int last) {
+					firstByLastLine[last] = first;
+				})
+				: ta.createHistoryReplay();
 			auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
 				if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
 					(lineNum in queueClassification.duplicateRows) !is null))
@@ -537,7 +558,7 @@ class HistoryEventPipeline
 				return loadContent(maxBytes);
 			catch (ClaudeHistoryError error)
 			{
-				if (propagateHistoryError)
+				if (scratch !is null)
 					throw error;
 				historyLoadError = error.msg;
 				return LoadedHistory.init;
@@ -591,6 +612,8 @@ class HistoryEventPipeline
 		foreach (i, persisted; persistedBoundaries)
 			if (!persisted.isNull)
 				replayHistoryBoundary(td, i, persisted.get, ta.driver);
+		if (scratch !is null)
+			collectSnapshotBoundaries(*scratch, td.history, firstByLastLine);
 		if (ta !is null)
 			host_.broadcastHistoryOperations(tid);
 	}
@@ -621,46 +644,40 @@ class HistoryEventPipeline
 			replaceHistoryBoundary(td, seq, ts, event, false);
 	}
 
-	/// Find the boundary `requestedAnchor` names in the task's session file
-	/// as it is now. `opensConversation`: no user message precedes it.
-	bool resolveFreshPersistedBoundary(int tid, const ref HistoryAccess access,
-		string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation)
+	HistorySnapshot readHistorySnapshot(int tid, HistoryAccess access)
 	{
-		import cydo.agent.drivers.claude : ClaudeCodeAgent;
+		assert(!access.isDriverServed, "History snapshots require file-backed history");
+		return validateHistorySnapshot(tid, access, cast(string) read(access.path));
+	}
 
-		assert(!access.isDriverServed, "Fresh boundary resolution requires file-backed history");
-		if (requestedAnchor.length == 0)
-			return false;
+	HistorySnapshot validateHistorySnapshot(int tid, HistoryAccess access, string bytes)
+	{
+		assert(!access.isDriverServed, "History snapshots require file-backed history");
 		auto source = host_.getTask(tid);
-		if (source is null)
-			return false;
-		auto path = access.path;
+		assert(source !is null, "History snapshots require an existing task");
 
-		auto snapshot = TaskData(tid, source.workspace, source.projectPath);
-		snapshot.agentSessionId = access.sessionId;
-		snapshot.agentName = source.agentName;
-		snapshot.worktreeTid = source.worktreeTid;
-		snapshot.history.reset(watermarkFromPath(path));
+		HistorySnapshot result;
+		result.content = completeJsonlPrefix(bytes);
+		auto scratch = TaskData(tid, source.workspace, source.projectPath);
+		scratch.agentSessionId = access.sessionId;
+		scratch.agentName = source.agentName;
+		scratch.worktreeTid = source.worktreeTid;
+		scratch.history.reset(Watermark.atBytes(result.content.length));
 
 		auto snapshotHost = host_;
-		snapshotHost.getTask = (int candidateTid) => candidateTid == tid ? &snapshot : null;
+		snapshotHost.getTask = (int candidateTid) => candidateTid == tid ? &scratch : null;
 		snapshotHost.sendToSubscribed = (int, Data) {};
 		snapshotHost.broadcastHistoryOperations = (int) {};
 		auto pipeline = new HistoryEventPipeline(snapshotHost);
-		if (!snapshot.history.isLoaded)
-			pipeline.loadFileHistory(tid, &snapshot, snapshotHost.resolveTaskHistory(tid),
-				false, true);
-
-		return lookupPersistedBoundary(snapshot.history, requestedAnchor, boundary, opensConversation,
-			(cast(const ClaudeCodeAgent) access.agent) !is null);
+		pipeline.loadFileHistory(tid, &scratch, TaskHistoryResolution.noSession(), false, &result, access);
+		return result;
 	}
 
-	private static bool lookupPersistedBoundary(ref HistoryStore history,
-		string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation,
-		bool anchorsValidated = false)
+	private static void collectSnapshotBoundaries(ref HistorySnapshot snapshot, ref HistoryStore history,
+		const int[int] firstByLastLine = null)
 	{
-		bool found, userBefore;
-		foreach (ref entry; history)
+		bool userBefore;
+		foreach (i, ref entry; history)
 		{
 			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {
@@ -669,20 +686,14 @@ class HistoryEventPipeline
 			if (view.isUnconfirmed)
 				continue;
 			auto event = view.event;
-			auto candidate = event.history_boundary;
-			if (candidate.anchor != requestedAnchor)
+			if (event.history_boundary.anchor.length > 0)
 			{
-				userBefore = userBefore || event.isConversationUser;
-				continue;
+				auto line = history.sourceLineAt(i);
+				snapshot.boundaries ~= HistorySnapshotBoundary(event.history_boundary,
+					!userBefore, firstByLastLine.get(line, line), line);
 			}
-			assert(!found, "persisted history boundary anchor must be unique");
-			boundary = candidate;
-			opensConversation = !userBefore;
-			if (anchorsValidated)
-				return true; // Claude anchors were validated before the snapshot was installed.
-			found = true;
+			userBefore = userBefore || event.isConversationUser;
 		}
-		return found;
 	}
 
 	private static string claudeBoundaryField(PersistedHistoryBoundaryKind kind)
@@ -1455,18 +1466,18 @@ unittest
 		~ `{"type":"user","uuid":"later","message":{"role":"user","content":"later prompt"}}` ~ "\n");
 	auto access = HistoryAccess(agent, profile, td.agentSessionId, jsonlPath);
 	auto operations = selectHistoryOperations(AgentDriver.claude, NativeSessionState.dead, 0);
-	HistoryBoundary boundary;
-	bool opensConversation;
-	assert(!pipeline.resolveFreshPersistedBoundary(tid, access, "context", boundary, opensConversation));
-	assert(pipeline.resolveFreshPersistedBoundary(tid, access, "first", boundary, opensConversation));
-	assert(opensConversation);
-	assert(operationMechanism(boundary, opensConversation, operations, HistoryOperation.undo)
+	HistorySnapshotBoundary entry;
+	auto snapshot = pipeline.readHistorySnapshot(tid, access);
+	assert(!snapshot.find("context", entry));
+	assert(snapshot.find("first", entry));
+	assert(entry.opensConversation);
+	assert(operationMechanism(entry.boundary, entry.opensConversation, operations, HistoryOperation.undo)
 		== HistoryOperationMechanism.none);
-	assert(operationMechanism(boundary, opensConversation, operations, HistoryOperation.fork)
+	assert(operationMechanism(entry.boundary, entry.opensConversation, operations, HistoryOperation.fork)
 		== HistoryOperationMechanism.jsonl);
-	assert(pipeline.resolveFreshPersistedBoundary(tid, access, "later", boundary, opensConversation));
-	assert(!opensConversation);
-	assert(operationMechanism(boundary, opensConversation, operations, HistoryOperation.undo)
+	assert(snapshot.find("later", entry));
+	assert(!entry.opensConversation);
+	assert(operationMechanism(entry.boundary, entry.opensConversation, operations, HistoryOperation.undo)
 		== HistoryOperationMechanism.jsonl);
 }
 
@@ -1718,10 +1729,9 @@ unittest
 			replayMismatches ~= queueType ~ ": missing turn-start confirmation tied to the canonical echo";
 
 		auto access = HistoryAccess(agent, profile, td.agentSessionId, jsonlPath);
-		HistoryBoundary pending;
-		bool opensConversation;
-		if (!pipeline.resolveFreshPersistedBoundary(tid, access, "enqueue-4", pending, opensConversation)
-			|| pending.kind != HistoryBoundaryKind.provisional_user || opensConversation)
+		HistorySnapshotBoundary pending;
+		if (!pipeline.readHistorySnapshot(tid, access).find("enqueue-4", pending)
+			|| pending.boundary.kind != HistoryBoundaryKind.provisional_user || pending.opensConversation)
 			replayMismatches ~= queueType ~ ": pending enqueue must resolve after the canonical echo";
 		if (!agent.forkIdMatchesLine(rows[3], 4, "enqueue-4"))
 			replayMismatches ~= queueType ~ ": provisional anchor must match its physical enqueue row";
@@ -2138,7 +2148,7 @@ unittest
 {
 	import std.algorithm : any;
 	import std.array : join;
-	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
+	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write, readText;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -2210,7 +2220,7 @@ unittest
 	}
 
 	write(path, claudeQueueCutRows.join("\n") ~ "\n");
-	assert(truncateJsonl(path, "x", &agent.forkIdMatchesLine, &agent.historyLinesDependentOn, true) >= 0);
+	assert(truncateJsonl(path, readText(path), 7, &agent.historyLinesDependentOn) >= 0);
 	checkReload("JSONL truncation", false);
 
 	write(path, claudeQueueRewindRows.join("\n") ~ "\n");
@@ -4334,7 +4344,7 @@ unittest
 		[TranslatedEvent(`{"type":"session/status"`, null)]));
 }
 
-@("Persisted boundary lookup rejects an envelope without either event key")
+@("Snapshot boundary collection rejects an envelope without either event key")
 unittest
 {
 	import core.exception : AssertError;
@@ -4346,13 +4356,11 @@ unittest
 	history.reset(Watermark.none());
 	history.appendLive(Data(`{"tid":1,"ts":0}`), null);
 
-	HistoryBoundary boundary;
-	bool opensConversation;
-	assertThrown!AssertError(HistoryEventPipeline.lookupPersistedBoundary(
-		history, "before:t1", boundary, opensConversation));
+	HistorySnapshot snapshot;
+	assertThrown!AssertError(HistoryEventPipeline.collectSnapshotBoundaries(snapshot, history));
 }
 
-@("Persisted boundary lookup skips unconfirmed user rows")
+@("Snapshot boundary collection skips unconfirmed user rows")
 unittest
 {
 	import cydo.domain.tasks.model : HistoryStore;
@@ -4362,12 +4370,12 @@ unittest
 	history.appendLive(Data(`{"tid":1,"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true}}`), null);
 	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:t1","kind":"user"}}}`), null);
 
-	HistoryBoundary boundary;
-	bool opensConversation;
-	assert(HistoryEventPipeline.lookupPersistedBoundary(
-		history, "before:t1", boundary, opensConversation));
-	assert(boundary == HistoryBoundary("before:t1", HistoryBoundaryKind.user));
-	assert(opensConversation);
+	HistorySnapshotBoundary entry;
+	HistorySnapshot snapshot;
+	HistoryEventPipeline.collectSnapshotBoundaries(snapshot, history);
+	assert(snapshot.find("before:t1", entry));
+	assert(entry.boundary == HistoryBoundary("before:t1", HistoryBoundaryKind.user));
+	assert(entry.opensConversation);
 }
 
 @("Replaying a boundary rejects an envelope without either event key")
@@ -4575,4 +4583,27 @@ unittest
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body == "Claude rewind marker names a leaf not recorded before it: missing [line 2, field leafUuid]");
+}
+
+@("Claude snapshot omits malformed indexed assistant content like replay")
+unittest
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	auto task = TaskData(tid, "local", "/tmp");
+	task.agentName = "claude";
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "session", null);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+	enum row = `{"type":"assistant","uuid":"bad","apiBlockIndex":0,"message":{"id":"Bad","content":{}}}`;
+	enum content = row ~ "\n";
+
+	auto replay = agent.createHistoryReplay();
+	auto events = replay.translateHistoryLine(row, 1);
+	assert(events.length == 0);
+	auto snapshot = pipeline.validateHistorySnapshot(tid, access, content);
+	assert(snapshot.content == content && snapshot.boundaries.length == 0);
 }

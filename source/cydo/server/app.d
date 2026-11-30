@@ -1006,11 +1006,10 @@ class App
 			},
 			nativeSessionState: &nativeSessionState,
 			historyOperationsChanged: &scheduleHistoryOperations,
-			resolveFreshPersistedBoundary: (int tid, const ref HistoryAccess access,
-				string requestedAnchor, out HistoryBoundary boundary, out bool opensConversation) {
-				return historyPipeline.resolveFreshPersistedBoundary(tid, access,
-					requestedAnchor, boundary, opensConversation);
-			},
+			readHistorySnapshot: (int tid, HistoryAccess access) =>
+				historyPipeline.readHistorySnapshot(tid, access),
+			validateHistorySnapshot: (int tid, HistoryAccess access, string bytes) =>
+				historyPipeline.validateHistorySnapshot(tid, access, bytes),
 			prepareHistoryForkDestination: &prepareHistoryForkDestination,
 			validateForkDestination: (const TaskData* td) { taskSessionRunner.forkDestinationReadOnly(td); },
 			getUndoJsonl: (int tid) => jsonlTracker.getUndoJsonl(tid),
@@ -17938,4 +17937,60 @@ unittest
 		assert(fixture.task.overrides == TaskOverrides.init);
 		assert(fixture.app.persistence.loadTasks()[0].overrides == persisted);
 	}
+}
+
+@("Claude fork consumes only the complete rows it validated")
+unittest
+{
+	import cydo.workflow.history.operations : NativeSessionState;
+	import std.array : replace;
+	import std.file : exists, mkdir, readText;
+	import std.uuid : randomUUID;
+
+	auto dir = buildPath(tempDir(), "cydo-fork-torn-tail-" ~ randomUUID().toString());
+	mkdir(dir);
+	scope(exit) rmdirRecurse(dir);
+	auto path = buildPath(dir, "source.jsonl");
+	auto destination = HistoryForkDestination("child", buildPath(dir, "child.jsonl"));
+	enum complete =
+		`{"type":"user","uuid":"u","sessionId":"source","message":{"content":"prompt"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"a","sessionId":"source","message":{"id":"M","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
+	enum torn = `{"type":"user","uuid":"00000000-0000-4000-8000-000000000003","mergedSendUuids":["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"],"message":{"content":"merge"}}`;
+	write(path, complete ~ torn);
+	auto fixture = new GatedSubmissionFixture(":memory:");
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.agentSessionId = "source";
+	auto agent = app.agentsByName["claude"];
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "source", path);
+	auto resolveHistory = (int) => TaskHistoryResolution.access(access);
+	fixture.resolveHistoryWith(resolveHistory);
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		getTask: (int id) => id in app.tasks,
+		putTask: (int id, TaskData task) { app.tasks[id] = move(task); },
+		persistence: () => &app.persistence,
+		resolveTaskHistory: resolveHistory,
+		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
+		nativeSessionState: (int) => NativeSessionState.dead,
+		prepareHistoryForkDestination: (int) {
+			write(path, complete.replace("reply", "reply changed after validation") ~ torn);
+			return destination;
+		},
+		makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
+		makeArchiveQueueSF: delegate (int) { return delegate (ArchiveState state) { return resolve(state); }; },
+		broadcastTaskCreated: (TaskCreatedMessage) {},
+		broadcastTaskUpdate: (int) {},
+		broadcastFocusHint: (int, int) {},
+	));
+	service.handleForkTaskMsg(fixture.socket, WsMessage(type: "fork_task", tid: tid,
+		anchor: "00000000-0000-4000-8000-000000000003"));
+	assert(!exists(destination.path) && readText(path) == complete ~ torn);
+	assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message
+		== "Fork failed: message UUID not found in task history");
+
+	service.handleForkTaskMsg(fixture.socket, WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	assert(readText(destination.path) == complete.replace(`"sessionId":"source"`, `"sessionId":"child"`));
 }
