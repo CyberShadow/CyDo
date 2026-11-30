@@ -25,7 +25,8 @@ import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseCla
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
-import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource;
+import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource,
+	SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -35,6 +36,15 @@ import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryDir,
 	effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.foundation.text.title : truncateTitle;
+
+// Match String.trim().toLowerCase() in the pinned Claude Code 2.1.330
+// --effort parser. The SDK control does not trim ordinary effort values.
+package(cydo) string normalizeClaudeEffort(string effort)
+{
+	import std.uni : toLower;
+
+	return effort.trimEcmaScript().toLower();
+}
 
 /// Agent descriptor for Claude Code CLI.
 class ClaudeCodeAgent : Agent
@@ -1062,6 +1072,11 @@ class ClaudeCodeAgent : Agent
 	}
 
 	@property bool needsBash() { return false; }
+	@property bool supportsLiveModelChange() { return true; }
+
+	// Effort levels declared by the pinned Claude Code 2.1.330 parser.
+	@property const(string)[] effortLevels() { return ["low", "medium", "high", "xhigh", "max", "med", "ultracode"]; }
+
 	@property bool supportsFileRevert() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
@@ -1678,6 +1693,7 @@ struct ToolPermissionRequest
 /// Claude Code session using stream-json protocol.
 class ClaudeCodeSession : AgentSession, UsageSource
 {
+	private ModelSpec current_;
 	private AgentProcess process;
 	private string nativeSessionId_;
 	private string resumeSessionId_;
@@ -1702,8 +1718,23 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// A message replayed while another is in progress was absorbed into
 	/// that turn as steering.
 	private bool[string] startedCommands_;
-	/// User messages the CLI has queued and not yet started or withdrawn.
+	/// User messages written to the CLI and not yet started or withdrawn.
 	private bool[string] queuedCommands_;
+	private bool turnRunning_;
+	private Promise!void modelSwitch_;
+
+	private struct UserLine
+	{
+		string line, uuid;
+	}
+
+	private struct HeldMessage
+	{
+		UserLine input;
+		Promise!AgentSubmissionReceipt receipt;
+	}
+
+	private HeldMessage[] heldMessages_;
 	/// Control requests we sent and await the CLI's answer to, by request_id.
 	private Promise!JSONFragment[string] pendingControlRequests_;
 	private Promise!void initialized_;
@@ -1883,6 +1914,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
 		historyPathRegistrar_ = historyPathRegistrar;
+		current_ = ModelSpec(ModelSpecFields(config.model, config.effort));
 		resumeSessionId_ = resumeSessionId;
 
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
@@ -1907,8 +1939,12 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		process.onExit = (int status) {
 			assert(ending_.begun);
 			withdrawPendingPermissionRequests();
-			startedCommands_ = null;
-			queuedCommands_ = null;
+			rejectHeldMessages(new Exception("Claude exited before the message was sent"));
+			updateTurnState(() {
+				startedCommands_ = null;
+				queuedCommands_ = null;
+				turnRunning_ = false;
+			});
 			auto unanswered = pendingControlRequests_;
 			pendingControlRequests_ = null;
 			foreach (_, promise; unanswered)
@@ -1984,15 +2020,21 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	{
 		try
 		{
-			process.sendMessage(serializeClaudeInput(content, nativeSubmissionUuid, source));
-			turnProcessing_ = true;
+			auto input = serializeClaudeInput(content, nativeSubmissionUuid, source);
+			if (modelSwitch_ !is null)
+			{
+				auto receipt = new Promise!AgentSubmissionReceipt;
+				heldMessages_ ~= HeldMessage(input, receipt);
+				return receipt;
+			}
+			writeUserLine(input);
 		}
 		catch (Exception e)
 			return reject!AgentSubmissionReceipt(e);
 		return resolve(AgentSubmissionReceipt.localEnqueued);
 	}
 
-	private static string serializeClaudeInput(const(ContentBlock)[] content,
+	private static UserLine serializeClaudeInput(const(ContentBlock)[] content,
 		string nativeSubmissionUuid, MessageSource source)
 	{
 		import std.uuid : UUID, randomUUID;
@@ -2018,8 +2060,15 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				origin.kind = "human";
 				break;
 		}
-		return toJson(ClaudeInput("user", inputUuid,
-			ClaudeInputMessage("user", claudeContent), "default", null, origin));
+		return UserLine(toJson(ClaudeInput("user", inputUuid,
+			ClaudeInputMessage("user", claudeContent), "default", null, origin)), inputUuid);
+	}
+
+	private void writeUserLine(UserLine input)
+	{
+		process.sendMessage(input.line);
+		turnProcessing_ = true;
+		updateTurnState(() { queuedCommands_[input.uuid] = true; });
 	}
 
 	unittest
@@ -2027,13 +2076,25 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		import std.algorithm : canFind;
 
 		enum uuid = "6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b";
-		auto typed = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.user);
+		auto typed = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.user).line;
 		assert(typed.canFind(`"origin":{"kind":"human"}`), typed);
-		auto harness = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.harness);
+		auto harness = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.harness).line;
 		assert(!harness.canFind(`"origin"`), harness);
 	}
 
-	void invalidatePendingSubmittedMessages() {}
+	void invalidatePendingSubmittedMessages()
+	{
+		rejectHeldMessages(new SubmissionHistoryCancelled(
+			"Claude message submission was invalidated"));
+	}
+
+	private void rejectHeldMessages(Exception failure)
+	{
+		auto held = heldMessages_;
+		heldMessages_ = null;
+		foreach (message; held)
+			message.receipt.reject(failure);
+	}
 
 	@property bool supportsImages() const { return true; }
 
@@ -2443,8 +2504,21 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// the latter itself and refuses a rewind racing a submission.
 	@property bool canRewindConversation()
 	{
-		return !inputClosed && !rewindSupported_.isNull && rewindSupported_.get
-			&& startedCommands_.length == 0 && queuedCommands_.length == 0;
+		return !inputClosed && !rewindSupported_.isNull && rewindSupported_.get && betweenTurns;
+	}
+
+	private bool betweenTurns()
+	{
+		return modelSwitch_ is null && queuedCommands_.length == 0
+			&& startedCommands_.length == 0 && !turnRunning_;
+	}
+
+	private void updateTurnState(scope void delegate() change)
+	{
+		auto couldRewind = canRewindConversation;
+		change();
+		if (canRewindConversation != couldRewind && rewindAvailabilityChangedHandler_)
+			rewindAvailabilityChangedHandler_();
 	}
 
 	/// Restore the files changed since the user message `userMessageId` was
@@ -2550,6 +2624,77 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}).ignoreResult();
 	}
 
+	Promise!void setModel(ModelSpec next)
+	{
+		import cydo.protocol : SessionMetadataEvent;
+
+		assert(modelSwitch_ is null, "A Claude model switch is already pending");
+		if (inputClosed)
+			return reject!void(new Exception(betweenTurnsRejection));
+		if (next == current_)
+			return resolve();
+		if (next.model.length == 0 && current_.model.length > 0)
+			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
+		if (next.effort.length == 0 && current_.effort.length > 0)
+			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
+
+		if (!betweenTurns)
+			return reject!void(new Exception(betweenTurnsRejection));
+
+		auto switched = new Promise!void;
+		updateTurnState(() { modelSwitch_ = switched; });
+
+		Promise!void applyEffort()
+		{
+			if (next.effort == current_.effort)
+				return resolve();
+			static struct Settings { string effortLevel; }
+			static struct Request { string subtype; Settings settings; }
+			return sendControlRequest(Request("apply_flag_settings", Settings(next.effort)))
+				.then((JSONFragment _) { current_.effort = next.effort; });
+		}
+
+		Promise!void applyModel()
+		{
+			if (next.model == current_.model)
+				return applyEffort();
+			static struct Request { string subtype; string model; }
+			@JSONPartial static struct Response { string model; }
+			return sendControlRequest(Request("set_model", next.model))
+				.then((JSONFragment response) {
+					current_.model = jsonParse!Response(response.json).model;
+					SessionMetadataEvent metadata;
+					metadata.model = current_.model;
+					emitEvent(TranslatedEvent(toJson(metadata), null));
+					return applyEffort();
+				});
+		}
+
+		void finish(Exception failure)
+		{
+			import std.exception : collectException;
+
+			auto held = heldMessages_;
+			heldMessages_ = null;
+			Exception[] writeFailures;
+			foreach (message; held)
+				writeFailures ~= collectException(writeUserLine(message.input));
+			updateTurnState(() { modelSwitch_ = null; });
+			if (failure is null)
+				switched.fulfill();
+			else
+				switched.reject(failure);
+			foreach (i, message; held)
+				if (auto writeFailure = writeFailures[i])
+					message.receipt.reject(writeFailure);
+				else
+					message.receipt.fulfill(AgentSubmissionReceipt.localEnqueued);
+		}
+
+		applyModel().then(() { finish(null); }, &finish).ignoreResult();
+		return switched;
+	}
+
 	private Promise!JSONFragment sendControlRequest(Request)(Request request)
 	{
 		if (inputClosed)
@@ -2611,29 +2756,27 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	{
 		@JSONPartial static struct Lifecycle { string command_uuid; string state; }
 		auto lifecycle = jsonParse!Lifecycle(rawLine);
-		auto couldRewind = canRewindConversation;
-		scope(success)
-			if (canRewindConversation != couldRewind && rewindAvailabilityChangedHandler_)
-				rewindAvailabilityChangedHandler_();
-		switch (lifecycle.state)
-		{
-			case "queued":
-				queuedCommands_[lifecycle.command_uuid] = true;
-				break;
-			case "started":
-				queuedCommands_.remove(lifecycle.command_uuid);
-				startedCommands_[lifecycle.command_uuid] = true;
-				break;
-			case "completed":
-			case "cancelled":
-				queuedCommands_.remove(lifecycle.command_uuid);
-				startedCommands_.remove(lifecycle.command_uuid);
-				break;
-			default:
-				import cydo.protocol : makeUnrecognizedEvent;
-				emitEvent(TranslatedEvent(makeUnrecognizedEvent(
-					"command_lifecycle state: " ~ lifecycle.state), rawLine));
-		}
+		updateTurnState(() {
+			switch (lifecycle.state)
+			{
+				case "queued":
+					queuedCommands_[lifecycle.command_uuid] = true;
+					break;
+				case "started":
+					queuedCommands_.remove(lifecycle.command_uuid);
+					startedCommands_[lifecycle.command_uuid] = true;
+					break;
+				case "completed":
+				case "cancelled":
+					queuedCommands_.remove(lifecycle.command_uuid);
+					startedCommands_.remove(lifecycle.command_uuid);
+					break;
+				default:
+					import cydo.protocol : makeUnrecognizedEvent;
+					emitEvent(TranslatedEvent(makeUnrecognizedEvent(
+						"command_lifecycle state: " ~ lifecycle.state), rawLine));
+			}
+		});
 	}
 
 	/// Whether the CLI replayed this user message into a turn already in
@@ -2717,6 +2860,11 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			translateStreamEventLive(rawLine, probe.event, probe.abandoned_blocks);
 			return;
 		}
+
+		if (probe.type == "system" && probe.subtype == "init")
+			updateTurnState(() { turnRunning_ = true; });
+		else if (probe.type == "result")
+			updateTurnState(() { turnRunning_ = false; });
 
 		if (completeMessage_.id.length > 0)
 		{
@@ -3301,6 +3449,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private void normalizeUserLive(string rawLine)
 	{
+		import cydo.agent.drivers.claude_history_user : classifyClaudeScalarUser, ClaudeScalarUserKind;
 		import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent,
 			TaskDiagnosticEvent, TaskDiagnosticSeverity, TurnRetractedEvent;
 
@@ -3331,8 +3480,15 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			string text;
 			try text = jsonParse!string(contentJson);
 			catch (Exception) {}
-			if (isMeta && text.startsWith("<local-command-caveat>"))
+			auto kind = classifyClaudeScalarUser(text, isMeta, raw.origin.json.length != 0);
+			if (kind == ClaudeScalarUserKind.localCommandRecord)
 				return;
+			if (kind == ClaudeScalarUserKind.commandOutput)
+			{
+				if (auto output = synthesizeCommandOutput(text))
+					emitEvent(TranslatedEvent(commandOutput(output, uuid), rawLine));
+				return;
+			}
 
 			ContentBlock cb;
 			cb.type = "text";
@@ -4907,20 +5063,20 @@ unittest
 	{
 		enum nonce = "a32a27af-7cc1-429d-888d-637c6cfcf9dd";
 		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
-			[ContentBlock("text", "browser prompt")], nonce, MessageSource.user));
+			[ContentBlock("text", "browser prompt")], nonce, MessageSource.user).line);
 		assert(input.uuid == nonce);
 	}
 
 	{
 		enum supplied = "A32A27AF-7CC1-429D-888D-637C6CFCF9DD";
 		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
-			[ContentBlock("text", "uuid transport")], supplied, MessageSource.harness));
+			[ContentBlock("text", "uuid transport")], supplied, MessageSource.harness).line);
 		assert(input.uuid == supplied);
 	}
 
 	{
 		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
-			[ContentBlock("text", "uuid transport")], null, MessageSource.harness));
+			[ContentBlock("text", "uuid transport")], null, MessageSource.harness).line);
 		import std.uuid : UUID;
 		assert(!UUID(input.uuid).empty);
 	}
@@ -5905,6 +6061,7 @@ unittest
 /// Translate a Claude history user message to item/result + item/started events.
 private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeCodeAgent.HistoryRow row)
 {
+	import cydo.agent.drivers.claude_history_user : classifyClaudeScalarUser, ClaudeScalarUserKind;
 	import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent;
 
 	if (!row.userDecoded)
@@ -5912,8 +6069,19 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 
 	// Claude hides string caveats but renders caveat blocks in an array.
 	auto content = row.user.message.content.json;
-	if (row.user.isMeta && content.length && content[0] == '"' && row.items[0].isCaveat)
-		return [];
+	if (content.length && content[0] == '"')
+	{
+		auto text = row.items[0].text;
+		auto kind = classifyClaudeScalarUser(text, row.user.isMeta, row.user.origin.json.length != 0);
+		if (kind == ClaudeScalarUserKind.localCommandRecord)
+			return [];
+		if (kind == ClaudeScalarUserKind.commandOutput)
+		{
+			if (auto output = synthesizeCommandOutput(text))
+				return [TranslatedEvent(commandOutput(output, row.uuid), rawLine)];
+			return [];
+		}
+	}
 
 	TranslatedEvent[] events;
 
@@ -10102,5 +10270,305 @@ unittest
 			assert(item.item_type == "user_message" && item.isCompactSummary, content);
 			assert(item.content.length == 1 && item.content[0].text == "Summary", content);
 		}
+	}
+}
+
+@("Claude holds a send through both model controls and releases it after rejection")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionMetadataEvent;
+	import std.algorithm : canFind;
+	import std.file : mkdir, readText, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.uuid : randomUUID;
+
+	enum original = "claude-sonnet-4-6";
+	enum requested = "claude-opus-4-8";
+	enum acked = "claude-opus-4-8-acked";
+	foreach (case_; [
+		[requested, "high", "model"],
+		[original, "low", "effort"],
+		[requested, "low", "both"],
+		[original, "high", "same"],
+		[requested, "", "clear"],
+		[requested, "low", "error"],
+	])
+	{
+		auto root = buildPath(tempDir(), "cydo-claude-model-" ~ randomUUID().toString());
+		mkdir(root);
+		scope(exit) rmdirRecurse(root);
+		auto transcript = buildPath(root, "stdin.jsonl");
+		auto session = new ClaudeCodeSession("cat",
+			wrapperPrefix: ["sh", "-c", "exec cat > \"$1\"", "record-stdin", transcript],
+			config: SessionConfig(model: original, effort: "high"));
+		scope(exit) endAndAwaitExit(session);
+		answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
+
+		TranslatedEvent[] outputs;
+		session.onOutput = (TranslatedEvent event) { outputs ~= event; };
+		bool fulfilled;
+		string error;
+		session.setModel(ModelSpec(ModelSpecFields(case_[0], case_[1])))
+			.then(() { fulfilled = true; }, (Exception e) { error = e.msg; })
+			.ignoreResult();
+		drainNextTicks();
+
+		const label = case_[2];
+		enum heldUuid = "00000000-0000-4000-8000-000000000040";
+		const bool holdPrompt = label == "both" || label == "error";
+		bool received;
+		if (holdPrompt)
+		{
+			session.sendMessage([ContentBlock("text", "held prompt")],
+				nativeSubmissionUuid: heldUuid)
+				.then((AgentSubmissionReceipt receipt) {
+					assert(receipt == AgentSubmissionReceipt.localEnqueued);
+					assert(fulfilled || error.length > 0, "The switch settles first");
+					received = true;
+				}).ignoreResult();
+			drainNextTicks();
+			assert(!received && session.heldMessages_.length == 1
+				&& session.queuedCommands_.length == 0);
+		}
+		string[] expected;
+		if (label == "model" || label == "both" || label == "error")
+		{
+			assert(!fulfilled && outputs.length == 0, label);
+			auto id = pendingUsageTestRequestId(session);
+			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
+				~ ",\"request\":{\"subtype\":\"set_model\",\"model\":" ~ toJson(requested) ~ "}}";
+			answerUsageTestRequest(session, label == "error"
+				? "\"subtype\":\"error\",\"error\":\"model denied\""
+				: "\"subtype\":\"success\",\"response\":{\"model\":" ~ toJson(acked) ~ "}");
+		}
+		if (label == "effort" || label == "both")
+		{
+			assert(!fulfilled, label);
+			if (holdPrompt)
+				assert(!received && session.heldMessages_.length == 1
+					&& session.queuedCommands_.length == 0);
+			auto id = pendingUsageTestRequestId(session);
+			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
+				~ ",\"request\":{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":\"low\"}}}";
+			answerUsageTestRequest(session, "\"subtype\":\"success\"");
+		}
+		assert(fulfilled == (label != "clear" && label != "error"), label);
+		if (label == "clear")
+			assert(error.canFind("End the task to clear it."), error);
+		else if (label == "error")
+			assert(error.canFind("model denied"), error);
+		else
+			assert(error.length == 0, error);
+		if (label == "model" || label == "both")
+		{
+			assert(outputs.length == 1, label);
+			auto metadata = jsonParse!SessionMetadataEvent(outputs[0].translated);
+			assert(metadata.type == "session/metadata" && metadata.model == acked);
+		}
+		else
+			assert(outputs.length == 0, label);
+
+		assert(received == holdPrompt);
+		if (holdPrompt)
+		{
+			assert(heldUuid in session.queuedCommands_);
+			expected ~= ClaudeCodeSession.serializeClaudeInput(
+				[ContentBlock("text", "held prompt")], heldUuid, MessageSource.harness).line;
+		}
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+		auto sent = readText(transcript).splitLines();
+		assert(sent.length == expected.length + 1, label);
+		foreach (i, line; expected)
+			assert(parseJSON(sent[i + 1]) == parseJSON(line), sent[i + 1]);
+	}
+}
+
+@("Claude live model replay renders as command output")
+unittest
+{
+	import cydo.protocol : CommandOutputEvent, ItemStartedEvent;
+
+	// 57141, queue.stdout.ndjson.
+	enum replay = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<local-command-stdout>Set model to `claude-opus-4-8`</local-command-stdout>\"},\"session_id\":\"6525fccf-9eb9-431a-ad8d-cd8905ce2ff9\",\"parent_tool_use_id\":null,\"uuid\":\"2bb2bd7f-e987-4400-80f7-bb4c7d2c32bd\",\"timestamp\":\"2026-11-30T05:48:02.493Z\",\"isReplay\":true}";
+	enum plain = `{"type":"user","message":{"role":"user","content":"A replayed prompt"},"uuid":"a1bc503e-e26c-41f4-b3f1-882ed173d130","isReplay":true}`;
+	TranslatedEvent[] events;
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) endAndAwaitExit(session);
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+
+	session.translateLiveLine(replay);
+	assert(events.length == 1);
+	auto output = jsonParse!CommandOutputEvent(events[0].translated);
+	assert(output.type == "agent/command_output" && output.text == "Set model to `claude-opus-4-8`");
+
+	session.translateLiveLine(plain);
+	assert(events.length == 2);
+	auto user = jsonParse!ItemStartedEvent(events[1].translated);
+	assert(user.item_type == "user_message" && user.is_replay);
+	assert(user.content.length == 1 && user.content[0].text == "A replayed prompt");
+}
+
+@("Claude history loads the model command without user bubbles")
+unittest
+{
+	import cydo.protocol : CommandOutputEvent;
+
+	// 57141, before-resume.jsonl.
+	enum rows = [
+		`{"parentUuid":"39174bba-2df5-4c53-a54d-7a21205780ce","isSidechain":false,"promptId":"725d87ff-da4c-4a66-a68d-f4ed499f6110","type":"user","message":{"role":"user","content":"<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>"},"isMeta":true,"uuid":"0e4ecc69-e550-40c5-a8b0-3da96feb3173","timestamp":"2026-11-30T05:48:02.493Z","userType":"external","entrypoint":"sdk-cli","cwd":"/tmp/cydo-task-57141/cydo-control-probe-_wkfzs0y/queue","sessionId":"6525fccf-9eb9-431a-ad8d-cd8905ce2ff9","version":"2.1.330","gitBranch":"HEAD"}`,
+		`{"parentUuid":"0e4ecc69-e550-40c5-a8b0-3da96feb3173","isSidechain":false,"promptId":"725d87ff-da4c-4a66-a68d-f4ed499f6110","type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>claude-opus-4-8</command-args>"},"uuid":"4a803e88-47a6-4b82-981f-b2cbcc09be42","timestamp":"2026-11-30T05:48:02.493Z","userType":"external","entrypoint":"sdk-cli","cwd":"/tmp/cydo-task-57141/cydo-control-probe-_wkfzs0y/queue","sessionId":"6525fccf-9eb9-431a-ad8d-cd8905ce2ff9","version":"2.1.330","gitBranch":"HEAD"}`,
+		"{\"parentUuid\":\"4a803e88-47a6-4b82-981f-b2cbcc09be42\",\"isSidechain\":false,\"promptId\":\"725d87ff-da4c-4a66-a68d-f4ed499f6110\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<local-command-stdout>Set model to `claude-opus-4-8`</local-command-stdout>\"},\"uuid\":\"2bb2bd7f-e987-4400-80f7-bb4c7d2c32bd\",\"timestamp\":\"2026-11-30T05:48:02.493Z\",\"userType\":\"external\",\"entrypoint\":\"sdk-cli\",\"cwd\":\"/tmp/cydo-task-57141/cydo-control-probe-_wkfzs0y/queue\",\"sessionId\":\"6525fccf-9eb9-431a-ad8d-cd8905ce2ff9\",\"version\":\"2.1.330\",\"gitBranch\":\"HEAD\"}",
+	];
+	assert(translateClaudeHistoryEvent(rows[0]).length == 0);
+	assert(translateClaudeHistoryEvent(rows[1]).length == 0);
+	auto events = translateClaudeHistoryEvent(rows[2]);
+	assert(events.length == 1);
+	auto output = jsonParse!CommandOutputEvent(events[0].translated);
+	assert(output.type == "agent/command_output" && output.text == "Set model to `claude-opus-4-8`");
+}
+
+@("Claude preserves local stdout wrappers with present origin metadata in live and saved history")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	enum literal = "<local-command-stdout>Literal user text sentinel</local-command-stdout>";
+	enum record = `{"type":"user","uuid":"fa54ba00-d972-4ad4-a82c-f0830d2ce718","message":{"role":"user","content":"` ~ literal ~ `"},"origin":`;
+	enum live = `,"isReplay":true}`;
+	enum saved = `,"promptId":"e1930de5-31db-4ca0-b605-599e44364703","entrypoint":"sdk-cli"}`;
+
+	void assertPrompt(TranslatedEvent[] events)
+	{
+		assert(events.length == 1);
+		auto prompt = jsonParse!ItemStartedEvent(events[0].translated);
+		assert(prompt.item_type == "user_message" && prompt.content.length == 1
+			&& prompt.content[0].text == literal);
+	}
+
+	TranslatedEvent[] events;
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) endAndAwaitExit(session);
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+	foreach (origin; [`{"kind":"human"}`, "[]", `{"kind":7}`, "{}", "null"])
+	{
+		events = null;
+		session.translateLiveLine(record ~ origin ~ live);
+		assertPrompt(events);
+		assertPrompt(translateClaudeHistoryEvent(record ~ origin ~ saved));
+	}
+}
+
+@("Claude blocks switching and rewinding through the gap between queued turns")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null", "discard-stdin"],
+		config: SessionConfig(model: "initial"));
+	scope(exit) endAndAwaitExit(session);
+	answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
+	session.rewindSupported_ = true;
+	bool[] availability;
+	session.onRewindAvailabilityChanged = () { availability ~= session.canRewindConversation; };
+	enum a = "00000000-0000-4000-8000-000000000041";
+	enum b = "00000000-0000-4000-8000-000000000042";
+	enum init = `{"type":"system","subtype":"init","session_id":"s","cwd":"/tmp","model":"initial","claude_code_version":"fixture"}`;
+	enum result = `{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s"}`;
+	auto next = ModelSpec(ModelSpecFields("initial", "low"));
+	void observe(string uuid, string state)
+	{
+		session.translateLiveLine(`{"type":"command_lifecycle","command_uuid":`
+			~ toJson(uuid) ~ `,"state":` ~ toJson(state) ~ "}");
+	}
+	void expectBusy()
+	{
+		string error;
+		session.setModel(next).then(() { assert(false, "Busy Claude accepted a switch"); },
+			(Exception e) { error = e.msg; }).ignoreResult();
+		drainNextTicks();
+		assert(error == betweenTurnsRejection && !session.canRewindConversation, error);
+	}
+
+	assert(session.canRewindConversation);
+	session.sendMessage([ContentBlock("text", "A")], nativeSubmissionUuid: a).ignoreResult();
+	expectBusy();
+	observe(a, "queued");
+	observe(a, "started");
+	session.translateLiveLine(init);
+	session.sendMessage([ContentBlock("text", "B")], nativeSubmissionUuid: b).ignoreResult();
+	observe(b, "queued");
+	session.translateLiveLine(result);
+	observe(a, "completed");
+	expectBusy();
+	observe(b, "started");
+	expectBusy();
+	session.translateLiveLine(init);
+	session.translateLiveLine(result);
+	observe(b, "completed");
+	assert(session.canRewindConversation && availability == [false, true]);
+
+	session.translateLiveLine(init);
+	expectBusy();
+	session.translateLiveLine(result);
+	assert(session.canRewindConversation && availability == [false, true, false, true]);
+	bool switched;
+	session.setModel(next).then(() { switched = true; }).ignoreResult();
+	assert(!session.canRewindConversation);
+	answerUsageTestRequest(session, "\"subtype\":\"success\"");
+	assert(switched && session.canRewindConversation);
+	assert(availability == [false, true, false, true, false, true]);
+}
+
+@("Claude exit and history invalidation reject held model-switch sends")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.file : mkdir, readText, rmdirRecurse, tempDir;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.uuid : randomUUID;
+
+	foreach (invalidate; [false, true])
+	{
+		auto root = buildPath(tempDir(), "cydo-claude-held-" ~ randomUUID().toString());
+		mkdir(root);
+		scope(exit) rmdirRecurse(root);
+		auto transcript = buildPath(root, "stdin.jsonl");
+		auto session = new ClaudeCodeSession("cat",
+			wrapperPrefix: ["sh", "-c", "exec cat > \"$1\"", "record-stdin", transcript],
+			config: SessionConfig(model: "initial"));
+		scope(exit) endAndAwaitExit(session);
+		answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
+		bool switched;
+		Exception switchFailure, receiptFailure;
+		session.setModel(ModelSpec(ModelSpecFields("initial", "low")))
+			.then(() { switched = true; }, (Exception e) { switchFailure = e; }).ignoreResult();
+		session.sendMessage([ContentBlock("text", "held")])
+			.then((AgentSubmissionReceipt) { assert(false, "A cancelled send reached stdin"); },
+				(Exception e) { receiptFailure = e; }).ignoreResult();
+		assert(session.heldMessages_.length == 1);
+		if (invalidate)
+		{
+			session.invalidatePendingSubmittedMessages();
+			drainNextTicks();
+			assert(cast(SubmissionHistoryCancelled) receiptFailure);
+			answerUsageTestRequest(session, "\"subtype\":\"success\"");
+			assert(switched && switchFailure is null);
+		}
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+		if (!invalidate)
+		{
+			assert(!switched && switchFailure !is null);
+			assert(receiptFailure.msg == "Claude exited before the message was sent");
+		}
+		foreach (line; readText(transcript).splitLines())
+			assert(parseJSON(line)["type"].str == "control_request", line);
+		assert(session.heldMessages_.length == 0 && session.modelSwitch_ is null);
 	}
 }

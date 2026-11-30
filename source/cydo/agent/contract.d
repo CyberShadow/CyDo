@@ -264,6 +264,12 @@ interface Agent
 	/// When false, the UI should hide/disable the file revert option.
 	@property bool supportsFileRevert();
 
+	@property bool supportsLiveModelChange();
+
+	/// Accepted effort values for a driver with a closed vocabulary.
+	/// Null means values are model-defined for drivers that support effort.
+	@property const(string)[] effortLevels();
+
 	/// Whether this agent reliably supports task system prompts in the
 	/// developer/system channel.
 	/// When false, CyDo prepends rendered task system prompts to user input.

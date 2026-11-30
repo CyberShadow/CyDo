@@ -6,6 +6,7 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
 import cydo.protocol : ContentBlock, TranslatedEvent;
+import cydo.runtime.config : ModelSpec;
 
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
@@ -109,8 +110,21 @@ struct SessionEnding
 	}
 }
 
+enum string betweenTurnsRejection = "Model can be switched between turns";
+
 interface AgentSession
 {
+	/// Called when the agent supports live model changes.
+	/// Rejects with betweenTurnsRejection unless the driver is between turns.
+	/// A previous setModel must have settled before calling again.
+	/// Sends that arrive during a switch are submitted in order after it settles.
+	/// The session owns the current spec, initialized from SessionConfig, and
+	/// sends only changed values. Fulfills once accepted. A model change
+	/// emits session/metadata through onOutput. Rejects with a user-facing
+	/// message if the driver can't apply the change, including clearing a
+	/// set effort or returning to an empty agent-default model.
+	Promise!void setModel(ModelSpec next);
+
 	/// Send a user message to the agent.
 	///
 	/// Fulfills at the driver's earliest definitive submission boundary:

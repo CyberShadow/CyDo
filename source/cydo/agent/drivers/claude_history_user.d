@@ -5,10 +5,38 @@ import std.typecons : Nullable;
 
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
+package(cydo) enum ClaudeScalarUserKind { prompt, localCommandRecord, commandOutput }
+
+package(cydo) ClaudeScalarUserKind classifyClaudeScalarUser(string text, bool isMeta, bool hasOrigin)
+{
+	import std.algorithm : endsWith, startsWith;
+
+	// Only absent origin metadata can identify an SDK local-command record.
+	if (hasOrigin)
+		return ClaudeScalarUserKind.prompt;
+
+	if (isMeta && text.startsWith("<local-command-caveat>"))
+		return ClaudeScalarUserKind.localCommandRecord;
+	// set_model emits a stdout replay, but defers its journal rows until
+	// the next prompt. Those rows follow that prompt's dequeue, not their own.
+	if (text.startsWith("<command-name>/model</command-name>")
+		&& text.endsWith("</command-args>"))
+		return ClaudeScalarUserKind.localCommandRecord;
+	if (isScalarCommandOutput(text))
+		return ClaudeScalarUserKind.commandOutput;
+	return ClaudeScalarUserKind.prompt;
+}
+
+private bool isScalarCommandOutput(string text)
+{
+	import std.regex : ctRegex, matchFirst;
+	return !text.matchFirst(ctRegex!`^<local-command-(stdout|stderr)>(?:(?!</?local-command-(?:stdout|stderr)>)[\s\S])*</local-command-\1>$`).empty;
+}
+
 @JSONPartial struct ClaudeHistoryUser
 {
 	@JSONPartial static struct Message { JSONFragment content; }
-	@JSONPartial static struct Origin { @JSONOptional string kind; }
+	@JSONPartial static struct Origin { @JSONOptional JSONFragment kind; }
 	@JSONPartial static struct ImageSource
 	{
 		@JSONOptional string data;
@@ -191,7 +219,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 		bool hasImage;
 	}
 
-	bool canEchoQueue(const Item[] items, out QueueEcho echo) const
+	bool canEchoQueue(const Item[] items, bool scalar, out QueueEcho echo) const
 	{
 		import std.algorithm : any, endsWith, filter, map, startsWith;
 		import std.array : join;
@@ -207,9 +235,11 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 		echo.hasText = texts.any!(block => block.length > 0);
 		auto text = echo.text = texts.join("\n");
 
-		// Legacy CLIs persisted wrapped local output as a non-meta user row.
-		if ((text.startsWith("<local-command-stdout>") && text.endsWith("</local-command-stdout>"))
-			|| (text.startsWith("<local-command-stderr>") && text.endsWith("</local-command-stderr>")))
+		if (scalar && classifyClaudeScalarUser(text, isMeta, origin.json.length != 0) != ClaudeScalarUserKind.prompt)
+			return false;
+		// Retain the queue rule for older arrays containing wrapped output.
+		if (!scalar && !origin.json.length && ((text.startsWith("<local-command-stdout>") && text.endsWith("</local-command-stdout>"))
+			|| (text.startsWith("<local-command-stderr>") && text.endsWith("</local-command-stderr>"))))
 			return false;
 		// These rendered meta items accompany the turn without delivering a send.
 		if (isMeta && text.startsWith("<system-reminder>", "<command-name>"))

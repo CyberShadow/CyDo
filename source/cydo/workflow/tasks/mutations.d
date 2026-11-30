@@ -2698,6 +2698,9 @@ unittest
 
 	static class DeferredSession : AgentSession
 	{
+		import cydo.runtime.config : ModelSpec;
+
+		Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
 		int stops;
 		int closes;
 		void delegate(int) exitCallback;

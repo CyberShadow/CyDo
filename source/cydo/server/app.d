@@ -6065,8 +6065,10 @@ version (unittest) private final class TestCodexPromptAgent : CodexAgent
 }
 
 
-version (unittest) private final class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
+version (unittest) private class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
 {
+	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+
 	Promise!AgentSubmissionReceipt[] gates;
 	string[] correlations;
 	string[] nativeSubmissionUuids;

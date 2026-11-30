@@ -152,6 +152,8 @@ struct SandboxPolicy
 struct TurnStartParams
 {
 	string threadId;
+	@JSONOptional string model;
+	@JSONOptional string effort;
 	@JSONOptional string clientUserMessageId;
 	TurnStartInput[] input;
 	SandboxPolicy sandboxPolicy;

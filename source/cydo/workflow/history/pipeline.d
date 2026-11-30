@@ -3398,6 +3398,17 @@ unittest
 
 	enum enqueue = claudeWrappedPeerHistory[0];
 	enum dequeue = claudeWrappedPeerHistory[1];
+	// Captured Claude 2.1.330 journal: the next prompt's enqueue and dequeue
+	// precede the three buffered set_model records and the real prompt echo.
+	check("live model command leaves the next dequeue for the real prompt", [
+		`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-30T17:36:35.306Z","content":"Live switched turn B"}`,
+		`{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-30T17:36:35.307Z"}`,
+		`{"parentUuid":"6788821c-cac1-43c9-a3dc-106ca275ae06","type":"user","message":{"role":"user","content":"<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>"},"isMeta":true,"uuid":"f77b693e-c375-4cae-a1c9-ab2b42fcd73f","timestamp":"2026-11-30T17:36:34.900Z"}`,
+		`{"parentUuid":"f77b693e-c375-4cae-a1c9-ab2b42fcd73f","type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>claude-opus-4-8</command-args>"},"uuid":"35f8433e-972f-4754-9488-e934ff1dff8a","timestamp":"2026-11-30T17:36:34.900Z"}`,
+		`{"parentUuid":"35f8433e-972f-4754-9488-e934ff1dff8a","type":"user","message":{"role":"user","content":"<local-command-stdout>Set model to ` ~ "`" ~ `claude-opus-4-8` ~ "`" ~ `</local-command-stdout>"},"uuid":"22a0524b-68ff-4548-92c7-6050aa3a8b3f","timestamp":"2026-11-30T17:36:34.900Z"}`,
+		`{"parentUuid":"22a0524b-68ff-4548-92c7-6050aa3a8b3f","type":"user","message":{"role":"user","content":"Live switched turn B"},"uuid":"1a8d4054-f660-4971-8caa-2241fbd1f530","timestamp":"2026-11-30T17:36:35.321Z"}`,
+	], "1a8d4054-f660-4971-8caa-2241fbd1f530", null,
+		"turn_start", 5, ["agent/command_output"]);
 	enum echo = `{"type":"user","uuid":"echo","message":{"role":"user","content":"queued"}}`;
 	enum unrecognized = ["agent/unrecognized"];
 	check("pop with no matching entry", [enqueue,
@@ -3814,7 +3825,8 @@ unittest
 
 	// Display digests hash the ordered physical line and envelope bytes from
 	// expanded-master.log (413fa4d90), with the compact summary badge added
-	// to the manual-compaction digest. Context expectations are indexed
+	// and manual compaction stdout rendered as command output. Context
+	// expectations are indexed
 	// [event index, physical line, envelope] from replay-c3.log (9a41282fd).
 	checkReplay("native-rewind", nativeRewind, q"JSON
 	[
@@ -3892,7 +3904,7 @@ JSON", "[]",
 		[48,65,{"tid":1,"ts":639312740119100000,"event":{"type":"agent/context","uuid":"5e703d3a-f482-473d-91c4-b018a91d0ff4","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"msg_mock_00004"}}}]
 	]
 JSON", "[]",
-		"10A7C6B67D5AD19767459AB8BBE954CA66C5EBA838C2FA1E98B6AE53B36104A6");
+		"7144B05B4C18468146679C7395102EE0719694E51D6BFA85E0605B2E5FAB30B2");
 
 	enum prompt = `{"type":"user","uuid":"p","message":{"content":"prompt"}}`;
 	enum attachment = `{"type":"attachment","uuid":"at","parentUuid":"p","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;

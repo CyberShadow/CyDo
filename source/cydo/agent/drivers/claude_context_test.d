@@ -716,7 +716,8 @@ unittest
 	];
 
 	// SHA-256 of the matrix rows and their ordered display payloads, captured
-	// with the per-row display projector at rebased U. Base replay skips detached
+	// with the per-row display projector at rebased U, with scalar stdout
+	// rows updated to command output. Base replay skips detached
 	// sidechains and asserts on an assistant without an ID, so neither displays.
 	auto baseDisplays = [
 		"attachment": "04614d4c276095f81aa306b794f284fbdf149d33bf048b3f1f0e36f4373325e3",
@@ -728,7 +729,7 @@ unittest
 		"tool-result": "28b3aa7f57434a687635174c33599e742590af81ad81c820ec97f8d600cd051a",
 		"meta": "762cbf9621fd08bcda28909591ca86f96412761ca524f7144ce5e36bd462bfee",
 		"summary": "cadc7758add051641720cc21a0f6e608fdc5811d787fc9a4d82da2df837da5ce",
-		"stdout": "57269e12f5de3073a361f89b0484e5088d7057a650f6f85289913c7778775af5",
+		"stdout": "5e0e5e7c38322af4ff3ee024b6a888afdbb7b46b2c1b7e0a0050ec5bb8c9c930",
 		"assistant": "e07df939596a791cb46e76727ac145a084839686c6ce310f7b648151c3650000",
 		"tool-use": "a97bfb5e0395df23b1908e06d57f52ee2e6ff85de280ca9e3418271f9d18800d",
 		"boundary": "b4b8b745d35a45ed72160103d6244c3519553444ba5ad85069df38e149b1a0b2",

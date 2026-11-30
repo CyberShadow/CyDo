@@ -487,9 +487,7 @@ test(
     expect(owned.length).toBeGreaterThan(0);
     const echo = messageContaining(
       page,
-      page.locator(".user-text", {
-        hasText: stdout.message!.content as string,
-      }),
+      page.locator(".command-output", { hasText: /^Compacted$/ }),
     );
     expect((await messageSource(echo)).context.map(({ uuid }) => uuid)).toEqual(
       owned,

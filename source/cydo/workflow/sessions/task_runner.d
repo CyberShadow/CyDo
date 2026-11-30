@@ -4676,6 +4676,8 @@ unittest
 
 version (unittest) class YieldGateTestSession : AgentSession
 {
+	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+
 	void delegate(TranslatedEvent) outputCallback;
 	void delegate(int) exitCallback;
 	int stdinCloses;
@@ -6744,6 +6746,7 @@ unittest
 
 version (unittest) private final class DeferredExitTestSession : AgentSession
 {
+	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
 	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
 	import cydo.protocol : ContentBlock;
 

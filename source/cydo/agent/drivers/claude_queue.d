@@ -774,7 +774,6 @@ struct Row
 			@JSONOptional @JSONName("version") JSONFragment version_;
 		}
 		@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
-		@JSONPartial static struct Origin { @JSONOptional JSONFragment kind; }
 		@JSONPartial static struct Block
 		{
 			@JSONOptional JSONFragment type, text, tool_use_id, is_error, source;
@@ -811,9 +810,10 @@ struct Row
 					throw new ClaudeQueueHistoryError(error.msg, lineNum, "timestamp");
 			}
 		}
+		user.origin = data.origin;
 		if (data.origin.json.length && data.origin.json[0] != 'n')
 		{
-			auto origin = claudeQueueObject!Origin(data.origin, lineNum, "origin");
+			auto origin = claudeQueueObject!(ClaudeHistoryUser.Origin)(data.origin, lineNum, "origin");
 			row.peerOrigin = claudeQueueString(origin.kind, lineNum, "origin.kind") == "peer";
 		}
 
@@ -849,7 +849,7 @@ struct Row
 				lineNum, "message.content", false));
 
 		ClaudeHistoryUser.QueueEcho echo;
-		bool eligible = user.canEchoQueue(items, echo);
+		bool eligible = user.canEchoQueue(items, content.length > 0 && content[0] == '"', echo);
 		if (hasMembership)
 		{
 			validateClaudeQueuePrompt(content, lineNum);

@@ -787,6 +787,10 @@ class CopilotAgent : Agent
 	}
 
 	@property bool needsBash() { return true; }
+	@property bool supportsLiveModelChange() { return false; }
+
+	@property const(string)[] effortLevels() { return null; }
+
 	@property bool supportsFileRevert() { return false; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
@@ -1097,6 +1101,8 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 
 class CopilotSession : AgentSession, SdkSessionHandler
 {
+	Promise!void setModel(ModelSpec next) { assert(false, "Live model changes are unsupported"); }
+
 	private SdkProcess server;
 	private int tid;
 	private string sessionId;
