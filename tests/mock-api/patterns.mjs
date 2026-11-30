@@ -39,6 +39,24 @@ export function matchUsageHeadersFixture(userText) {
 }
 
 export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(userText)) {
+  if (userText === "load send tool")
+    return {
+      type: "tool_call",
+      name: "ToolSearch",
+      input: { query: "select:SendMessage" },
+    };
+  const revive = /^send to ([a-f0-9]+)$/.exec(userText);
+  if (revive)
+    return {
+      type: "tool_call",
+      name: "SendMessage",
+      input: {
+        to: revive[1],
+        message: "Reply exactly with REVIVED_CHILD_MARKER",
+        summary: "Continue child",
+      },
+    };
+
   if (/codex reasoning summary fixture/i.test(userText)) {
     return {
       type: "text",
@@ -601,7 +619,9 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
       type: "tool_call",
       name: "Task",
       input: {
-        description: "test subtask",
+        description: match[1].startsWith("spawn task ")
+          ? "probe parent"
+          : "test subtask",
         prompt: match[1].trim(),
         subagent_type: "general-purpose",
         // Claude Code ≥2.1.2xx defaults native sub-agents to async
