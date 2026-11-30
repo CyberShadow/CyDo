@@ -11,7 +11,15 @@ import { toolIs } from "../toolIdentity";
 import { HistoryRequests } from "./historyRequests";
 import { TaskModel } from "./taskModel";
 
-type ReceivedFrame = { tid: number; event: AgnosticEvent } | ControlMessage;
+type ReceivedFrame =
+  | { tid: number; event: AgnosticEvent; seq?: number }
+  | {
+      type: "task_history_boundary_replaced";
+      tid: number;
+      seq: number;
+      event: AgnosticEvent;
+    }
+  | ControlMessage;
 
 export class HarnessClient {
   private model = new TaskModel();
@@ -37,6 +45,8 @@ export class HarnessClient {
   }
   private readonly received: ReceivedFrame[] = [];
   readonly frames: readonly ReceivedFrame[] = this.received;
+  private readonly rawReceived: unknown[] = [];
+  readonly rawFrames: readonly unknown[] = this.rawReceived;
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
@@ -77,6 +87,7 @@ export class HarnessClient {
         const raw = JSON.parse(
           typeof data === "string" ? data : new TextDecoder().decode(data),
         ) as Record<string, unknown>;
+        this.rawReceived.push(raw);
         dispatchServerFrame(
           raw,
           {
@@ -85,10 +96,18 @@ export class HarnessClient {
               this.control(msg);
             },
             onTaskMessage: (tid, event, seq, ts) => {
-              this.received.push({ tid, event });
+              this.received.push(
+                seq === undefined ? { tid, event } : { tid, event, seq },
+              );
               this.model.applyEvent(tid, event, seq, ts);
             },
             onHistoryBoundaryReplaced: (tid, event, seq) => {
+              this.received.push({
+                type: "task_history_boundary_replaced",
+                tid,
+                event,
+                seq,
+              });
               this.model.replaceBoundary(tid, event, seq);
             },
             onUnconfirmedUserMessage: (

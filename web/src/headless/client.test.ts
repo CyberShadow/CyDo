@@ -1,10 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
-import type {
-  AgnosticEvent,
-  ControlMessage,
-  ServerStatusMessage,
-} from "../protocol";
+import type { AgnosticEvent, ServerStatusMessage } from "../protocol";
 import { makeTaskState } from "../types";
 import { HarnessClient } from "./client";
 
@@ -40,9 +36,7 @@ class MockWebSocket {
     return this.send.mock.calls.map(([data]) => JSON.parse(data) as unknown);
   }
 
-  receive(
-    frame: ControlMessage | { tid: number; seq?: number; event: AgnosticEvent },
-  ) {
+  receive(frame: unknown) {
     this.onmessage?.(
       new MessageEvent("message", { data: JSON.stringify(frame) }),
     );
@@ -120,6 +114,50 @@ it("sends undo requests with the browser's protocol fields", () => {
       revert_files: true,
       expected_num_turns: 3,
     },
+  ]);
+  client.close();
+});
+
+it("records original and replacement events with their history sequence", () => {
+  const client = new HarnessClient();
+  const socket = completeHandshake(sockets[0]!);
+  const event = {
+    type: "item/started",
+    item_id: "test-user",
+    item_type: "user_message",
+    content: [{ type: "text", text: "hello" }],
+  } satisfies AgnosticEvent;
+  const original = { tid: 7, seq: 3, event };
+  const replacement = {
+    type: "task_history_boundary_replaced",
+    tid: 7,
+    seq: 3,
+    event: {
+      ...event,
+      history_boundary: { kind: "user", anchor: "line:2" },
+    },
+  } satisfies HarnessClient["frames"][number];
+
+  const wireOriginal = { ...original, ts: 123 };
+  const ack = { tid: 7, agentAck: "message-1" };
+  const typed = { type: "title_update", tid: 8, title: "other", event };
+  socket.receive(wireOriginal);
+  socket.receive(ack);
+  socket.receive(replacement);
+  socket.receive(typed);
+
+  expect(client.rawFrames).toEqual([
+    matchingServerStatus,
+    wireOriginal,
+    ack,
+    replacement,
+    typed,
+  ]);
+  expect(client.frames).toEqual([
+    matchingServerStatus,
+    original,
+    replacement,
+    typed,
   ]);
   client.close();
 });
