@@ -1883,65 +1883,50 @@ function normalizeUnit(root: Node, state: NormalizationState): ParsedShellUnit {
 
 // The grammar's special heredoc pipeline may nest a list inside a pipeline.
 // Reassemble the infix sequence with pipe precedence and left-to-right lists.
-function normalizeContinuedHeredoc(
-  left: ParsedShellUnit,
-  right: readonly ParsedShellUnit[],
-  operators: readonly ParsedShellOperator[],
-  redirectIds: readonly number[],
+function infixTokens(
+  unit: ParsedShellUnit,
+  state: NormalizationState,
+): (ParsedShellUnit | ParsedShellOperator)[] {
+  const tokens: (ParsedShellUnit | ParsedShellOperator)[] = [];
+  const pending: (ParsedShellUnit | ParsedShellOperator)[] = [unit];
+  while (pending.length > 0) {
+    const entry = pending.pop()!;
+    if (
+      entry.kind === "redirected_statement" &&
+      entry.redirectIds.length > 0 &&
+      (entry.body.kind === "pipeline" || entry.body.kind === "list")
+    ) {
+      const last = entry.body.children.at(-1)!;
+      pending.push({
+        ...entry.body,
+        span: entry.span,
+        children: [
+          ...entry.body.children.slice(0, -1),
+          {
+            ...entry,
+            span: sourceSpan(state.source, last.span.start, entry.span.end),
+            body: last,
+          },
+        ],
+      });
+    } else if (
+      (entry.kind === "pipeline" || entry.kind === "list") &&
+      entry.span.end === entry.children.at(-1)!.span.end
+    ) {
+      for (let i = entry.children.length - 1; i >= 0; i--) {
+        pending.push(entry.children[i]!);
+        if (i > 0) pending.push(entry.operators[i - 1]!);
+      }
+    } else tokens.push(entry);
+  }
+  return tokens;
+}
+
+function assembleInfix(
+  tokens: readonly (ParsedShellUnit | ParsedShellOperator)[],
   span: ParsedShellSpan,
   state: NormalizationState,
 ): ParsedShellUnit {
-  if (right.length === 0 || operators.length !== right.length)
-    throw new Error("heredoc continuation arity");
-  const tokens: (ParsedShellUnit | ParsedShellOperator)[] = [];
-  function append(unit: ParsedShellUnit): void {
-    const pending: (ParsedShellUnit | ParsedShellOperator)[] = [unit];
-    while (pending.length > 0) {
-      const entry = pending.pop()!;
-      if (
-        entry.kind === "redirected_statement" &&
-        entry.redirectIds.length > 0 &&
-        (entry.body.kind === "pipeline" || entry.body.kind === "list")
-      ) {
-        const last = entry.body.children.at(-1)!;
-        pending.push({
-          ...entry.body,
-          span: entry.span,
-          children: [
-            ...entry.body.children.slice(0, -1),
-            {
-              ...entry,
-              span: sourceSpan(state.source, last.span.start, entry.span.end),
-              body: last,
-            },
-          ],
-        });
-      } else if (
-        (entry.kind === "pipeline" || entry.kind === "list") &&
-        entry.span.end === entry.children.at(-1)!.span.end
-      ) {
-        for (let i = entry.children.length - 1; i >= 0; i--) {
-          pending.push(entry.children[i]!);
-          if (i > 0) pending.push(entry.operators[i - 1]!);
-        }
-      } else tokens.push(entry);
-    }
-  }
-
-  append(left);
-  const owner = tokens.pop()! as ParsedShellUnit;
-  const end = operators[0]!.span.start;
-  tokens.push({
-    kind: "redirected_statement",
-    body: owner,
-    redirectIds,
-    span: sourceSpan(state.source, owner.span.start, end),
-  });
-  for (const [i, unit] of right.entries()) {
-    tokens.push(operators[i]!);
-    append(unit);
-  }
-
   const listChildren: ParsedShellUnit[] = [];
   const listOperators: ParsedShellOperator[] = [];
   let pipelineChildren = [tokens[0]! as ParsedShellUnit];
@@ -1986,6 +1971,32 @@ function normalizeContinuedHeredoc(
           operators: listOperators,
         };
   return { ...compound, span };
+}
+
+function normalizeContinuedHeredoc(
+  left: ParsedShellUnit,
+  right: readonly ParsedShellUnit[],
+  operators: readonly ParsedShellOperator[],
+  redirectIds: readonly number[],
+  span: ParsedShellSpan,
+  state: NormalizationState,
+): ParsedShellUnit {
+  if (right.length === 0 || operators.length !== right.length)
+    throw new Error("heredoc continuation arity");
+  const tokens = infixTokens(left, state);
+  const owner = tokens.pop()! as ParsedShellUnit;
+  const end = operators[0]!.span.start;
+  tokens.push({
+    kind: "redirected_statement",
+    body: owner,
+    redirectIds,
+    span: sourceSpan(state.source, owner.span.start, end),
+  });
+  for (const [i, unit] of right.entries()) {
+    tokens.push(operators[i]!);
+    for (const token of infixTokens(unit, state)) tokens.push(token);
+  }
+  return assembleInfix(tokens, span, state);
 }
 
 function normalizeUnitFromChildren(
