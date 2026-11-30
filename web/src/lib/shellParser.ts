@@ -889,7 +889,7 @@ function collectRedirectNodes(root: Node): NativeRedirect[] {
   return redirects;
 }
 
-function isVariableDescriptor(node: Node): boolean {
+function isVariableDescriptor(node: Node, source: string): boolean {
   if (node.type !== "concatenation") return false;
   const words = node.namedChildren;
   if (words.length !== 3) return false;
@@ -900,9 +900,11 @@ function isVariableDescriptor(node: Node): boolean {
     open.type !== "word" ||
     name.type !== "word" ||
     close.type !== "word" ||
-    open.text !== "{" ||
-    close.text !== "}" ||
-    !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name.text) ||
+    source.slice(open.startIndex, open.endIndex) !== "{" ||
+    source.slice(close.startIndex, close.endIndex) !== "}" ||
+    !/^[A-Za-z_][A-Za-z0-9_]*$/.test(
+      source.slice(name.startIndex, name.endIndex),
+    ) ||
     open.endIndex !== name.startIndex ||
     name.endIndex !== close.startIndex
   )
@@ -917,7 +919,7 @@ function findAdjacentVariableDescriptor(
 ): Node | null {
   if (redirects.size === 0) return null;
   for (const node of walkNodes(root, shellSyntaxChildren)) {
-    if (!isVariableDescriptor(node)) continue;
+    if (!isVariableDescriptor(node, source)) continue;
     const end = node.endIndex;
     if (hasAdjacentRedirect(redirects, source, end)) return node;
     const lineBreak = source.startsWith("\r\n", end)
@@ -1126,11 +1128,12 @@ type NativeFileRedirectLayout = Readonly<{
   logicalEnd: number;
 }>;
 
-function isDecimalNode(node: Node): boolean {
+function isDecimalNode(node: Node, source: string): boolean {
   if (node.type !== "number" && node.type !== "word") return false;
   if (node.startIndex === node.endIndex) return false;
-  for (let index = node.startIndex; index < node.endIndex; index++) {
-    const code = node.text.charCodeAt(index - node.startIndex);
+  const text = source.slice(node.startIndex, node.endIndex);
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
     if (code < 48 || code > 57) return false;
   }
   return true;
@@ -1187,8 +1190,11 @@ function isModeledDescriptorOperand(
   }
   if (/^[0-9]+$/.test(value)) return true;
   if (operator === "<&" || value.endsWith("-")) return false;
-  const descriptor = nativeRedirectDescriptor(redirect)?.text ?? null;
-  return descriptor === null || descriptor === "1";
+  const descriptor = nativeRedirectDescriptor(redirect);
+  return (
+    descriptor === null ||
+    source.slice(descriptor.startIndex, descriptor.endIndex) === "1"
+  );
 }
 
 function unsupportedRedirectFailure(
@@ -1209,7 +1215,7 @@ function unsupportedRedirectFailure(
     if (
       descriptor?.type === "file_descriptor" &&
       descriptor.startIndex < descriptor.endIndex &&
-      !/^\d+$/.test(descriptor.text)
+      !/^\d+$/.test(source.slice(descriptor.startIndex, descriptor.endIndex))
     )
       return {
         ok: false,
@@ -1256,11 +1262,11 @@ function unsupportedRedirectFailure(
       candidate.endIndex === redirect.startIndex ||
       isWordContinuationGap(source, candidate.endIndex, redirect.startIndex);
     const adjacent =
-      isAdjacent(name) && isDecimalNode(name)
+      isAdjacent(name) && isDecimalNode(name, source)
         ? name
         : argument !== undefined &&
             isAdjacent(argument) &&
-            isDecimalNode(argument)
+            isDecimalNode(argument, source)
           ? argument
           : null;
     if (adjacent !== null) {
@@ -1282,7 +1288,7 @@ function unsupportedRedirectFailure(
     })
     .find(
       (candidate) =>
-        isDecimalNode(candidate) &&
+        isDecimalNode(candidate, source) &&
         hasAdjacentRedirect(unnumberedStarts, source, candidate.endIndex),
     );
   if (preceding !== undefined)
@@ -3698,7 +3704,7 @@ function incompleteNativeHeredoc(
     : null;
 }
 
-function isWordBoundaryToken(node: Node): boolean {
+function isWordBoundaryToken(node: Pick<Node, "type">): boolean {
   switch (node.type) {
     case "command_name":
     case "variable_assignment":
