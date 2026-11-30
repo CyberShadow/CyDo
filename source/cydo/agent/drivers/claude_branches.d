@@ -168,6 +168,21 @@ bool[int] claudeRewoundLines(string content, string path = null)
 	return rewound;
 }
 
+@("Claude rewind probing ignores oversized unknown integers and distinguishes leaf forms")
+unittest
+{
+	import std.algorithm : sort;
+	import std.array : array;
+	import std.exception : assertThrown;
+
+	enum rows = `{"type":"user","uuid":"u","parentUuid":null,"unknown":100000000000000000000000000000000000000000}`
+		~ "\n" ~ `{"type":"assistant","uuid":"a","parentUuid":"u"}` ~ "\n";
+	enum marker = `{"type":"last-prompt","rewound":true`;
+	assertThrown(claudeRewoundLines(rows ~ marker ~ "}"));
+	assert(claudeRewoundLines(rows ~ marker ~ `,"leafUuid":null}`).keys.sort.array == [1, 2, 3]);
+	assert(claudeRewoundLines(rows ~ marker ~ `,"leafUuid":"u"}`).keys.sort.array == [2, 3]);
+}
+
 // The shape written by Claude Code 2.1.319: rewinding the second turn and
 // then sending a third. The third chains onto the attachment that follows
 // the first turn's reply, although the marker names the reply itself.
