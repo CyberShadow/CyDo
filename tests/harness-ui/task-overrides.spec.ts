@@ -5,6 +5,7 @@ import {
   expect,
   responseTimeout,
   sendMessage,
+  taskDetailsToggle,
   test,
   type Page,
 } from "./fixtures";
@@ -19,17 +20,13 @@ function captureRecords(path: string): CaptureRecord[] {
     .map((line) => JSON.parse(line) as CaptureRecord);
 }
 
-function detailsToggle(page: Page) {
-  return page.getByRole("button", { name: "Task details", exact: true });
-}
-
 function detailsPanel(page: Page) {
   return page.getByRole("region", { name: "Task details", exact: true });
 }
 
 test("draft task details responds to Space and Enter", async ({ page }) => {
   await enterSession(page);
-  const toggle = detailsToggle(page);
+  const toggle = taskDetailsToggle(page);
   const panel = detailsPanel(page);
   await toggle.press("Space");
   await expect(panel).toBeVisible();
@@ -97,13 +94,13 @@ test("a new task keeps its preset title and custom model across resume", async (
   };
 
   await enterSession(page);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page.getByRole("textbox", { name: "Title", exact: true }).fill(title);
   await page
     .getByRole("combobox", { name: "Model", exact: true })
     .selectOption("custom");
   await page.getByRole("textbox", { name: "Custom model" }).fill(model);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await sendMessage(page, first);
   await expect(assistantText(page, first)).toBeVisible({ timeout });
   await expect(bar.locator(".task-bar-title")).toHaveText(title);
@@ -163,7 +160,7 @@ test(
     const resume = bar.getByRole("button", { name: "Resume", exact: true });
     await bar.getByRole("button", { name: "Kill", exact: true }).click();
     await expect(resume).toBeVisible();
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     const panel = detailsPanel(page);
     await panel
       .getByRole("combobox", { name: "Model", exact: true })
@@ -175,7 +172,7 @@ test(
     await expect(
       panel.getByRole("button", { name: "Reset Model" }),
     ).toBeVisible();
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
 
     const resumeStart = captureRecords(capturePath).length;
     await resume.click();
@@ -234,7 +231,7 @@ restrictedTest(
     await expect(
       bar.getByRole("button", { name: "Resume", exact: true }),
     ).toBeVisible();
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     const panel = detailsPanel(page);
     await panel
       .getByRole("combobox", { name: "Model", exact: true })
@@ -308,7 +305,7 @@ restrictedTest(
       .locator(".input-textarea:visible")
       .fill("Keep a persisted draft during a settings transition");
     await expect(page).toHaveURL(/\/task\/\d+/);
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     const form = detailsPanel(page).getByRole("group", {
       name: "Task settings",
       exact: true,
@@ -387,7 +384,7 @@ restrictedTest(
       });
     });
     await enterSession(page);
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await page
       .getByRole("button", { name: "Edit template", exact: true })
       .click();
@@ -398,9 +395,9 @@ restrictedTest(
       page.getByRole("button", { name: "Reset template" }),
     ).toBeVisible();
     await expect(page).toHaveURL(/\/task\/\d+/);
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await page.locator(".agent-picker").selectOption("restricted");
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await expect(
       page.getByRole("button", { name: "Edit template" }),
     ).toHaveCount(0);
@@ -410,13 +407,13 @@ restrictedTest(
 
     const peer = await context.newPage();
     await peer.goto(page.url());
-    await detailsToggle(peer).click();
+    await taskDetailsToggle(peer).click();
     await expect(
       peer.getByRole("button", { name: "Reset template" }),
     ).toBeVisible();
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await page.locator(".task-type-row", { hasText: "blank" }).click();
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await expect.poll(() => releasePicker !== undefined).toBe(true);
     const model = page.getByRole("combobox", { name: "Model", exact: true });
     await expect(model).toBeDisabled();
@@ -455,7 +452,7 @@ test("blocked Send reopens settings and reveals the rejected title", async ({
     });
   });
   await enterSession(page);
-  const settings = detailsToggle(page);
+  const settings = taskDetailsToggle(page);
   await settings.click();
   await page
     .getByRole("textbox", { name: "Title", exact: true })
@@ -507,7 +504,7 @@ async function expectRejectedTemplateInView(
   await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
   await page.locator(".input-textarea:visible").fill("A persisted draft");
   await expect(page).toHaveURL(/\/task\/\d+/);
-  const toggle = detailsToggle(page);
+  const toggle = taskDetailsToggle(page);
   const panel = detailsPanel(page);
   await toggle.click();
   const prompt = panel.getByRole("button", { name: kind, exact: true });
@@ -608,7 +605,7 @@ test("a U+FEFF-only title survives draft reload", async ({ page }) => {
     });
   });
   await enterSession(page);
-  const settings = detailsToggle(page);
+  const settings = taskDetailsToggle(page);
   const input = page.getByRole("textbox", { name: "Title", exact: true });
   const reset = page.getByRole("button", { name: "Reset Title", exact: true });
   await settings.click();
@@ -632,7 +629,7 @@ test("a U+FEFF-only title survives draft reload", async ({ page }) => {
   await expect(reset).toBeVisible();
   await expect(page.locator(".input-textarea:visible")).toHaveValue("");
   const taskUrl = page.url();
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Attach images" }).click();
   await (await chooser).element().setInputFiles({
@@ -645,7 +642,7 @@ test("a U+FEFF-only title survives draft reload", async ({ page }) => {
   });
   const attachment = page.locator(".image-preview img");
   await expect(attachment).toBeVisible();
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await reset.click();
   await expect(settings).not.toHaveAttribute("data-modified", /.*/);
   await expect.poll(() => cleared).toBe(true);
@@ -695,10 +692,10 @@ test("Send retains the text chosen before a delayed title receipt", async ({
   const input = page.locator(".input-box textarea:visible");
   await input.fill(original);
   await expect(page).toHaveURL(/\/task\/\d+/);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page.getByRole("textbox", { name: "Title", exact: true }).fill("Title");
   await expect.poll(() => release !== undefined).toBe(true);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page.locator(".btn-send:visible").click();
   await expect(input).toBeDisabled();
   const peer = await context.newPage();
@@ -750,12 +747,12 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
   await input.fill(original);
   await expect(page).toHaveURL(/\/task\/\d+/);
   await expect.poll(() => textSaved).toBe(true);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("x".repeat(200));
   await expect.poll(() => release !== undefined).toBe(true);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page.locator(".btn-send:visible").click();
   await expect(input).toBeDisabled();
   const peer = await context.newPage();
@@ -775,7 +772,7 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
   await page
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Valid title");
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page.locator(".btn-send:visible").click();
   await expect.poll(() => outgoingMessages).toEqual([original]);
 });
@@ -812,12 +809,12 @@ test(
     const composer = page.locator(".input-textarea:visible");
     await composer.fill(original);
     await expect(page).toHaveURL(/\/task\/\d+/);
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await page
       .getByRole("textbox", { name: "Title", exact: true })
       .fill("Waiting title");
     await expect.poll(() => release !== undefined).toBe(true);
-    await detailsToggle(page).click();
+    await taskDetailsToggle(page).click();
     await page.locator(".btn-send:visible").click();
     await expect(composer).toBeDisabled();
 
@@ -864,7 +861,7 @@ test("settings stay locked during an attached Send", async ({ page }) => {
     });
   });
   await enterSession(page);
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   await page
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Only a title");
@@ -873,7 +870,7 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   await page
     .locator(".input-textarea:visible")
     .fill("This message keeps its selected settings");
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Attach images" }).click();
   await (await chooser).element().setInputFiles({
@@ -887,7 +884,7 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   await expect(page.locator(".image-preview img")).toBeVisible();
   await page.locator(".btn-send:visible").click();
   await expect(page.locator(".input-textarea:visible")).toBeDisabled();
-  await detailsToggle(page).click();
+  await taskDetailsToggle(page).click();
   const reset = page.getByRole("button", { name: "Reset Title", exact: true });
   await expect(reset).toBeDisabled();
   release!();

@@ -94,6 +94,13 @@ export function lastAssistantText(
   return assistantText(page, textOrRegex).last();
 }
 
+/** The task bar's panel toggle, whose name also says when settings differ. */
+export function taskDetailsToggle(scope: Page | Locator) {
+  return scope.getByRole("button", {
+    name: /^Task details( — custom settings)?$/,
+  });
+}
+
 export function activeStatusBand(page: Page) {
   return page.locator("[style*='display: contents'] .status-band");
 }

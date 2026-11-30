@@ -516,9 +516,7 @@ describe("DraftSessionView draft availability", () => {
   });
 
   const detailsToggle = () =>
-    container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Task details"]',
-    )!;
+    container.querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!;
   const panel = () =>
     container.querySelector<HTMLElement>('section[aria-label="Task details"]');
   const form = () => panel()?.querySelector('[aria-label="Task settings"]');
@@ -573,10 +571,19 @@ describe("DraftSessionView draft availability", () => {
 
   it("marks the draft toggle for a preset title or a stored override", () => {
     const view = { ...settingsDraft(), overrides: {} };
+    const label = () => [
+      detailsToggle().getAttribute("aria-label"),
+      detailsToggle().title,
+    ];
     mount(view);
     expect(detailsToggle().hasAttribute("data-modified")).toBe(false);
+    expect(label()).toEqual(["Task details", "Task details"]);
     mount({ ...view, title: "Preset title" });
     expect(detailsToggle().hasAttribute("data-modified")).toBe(true);
+    expect(label()).toEqual([
+      "Task details — custom settings",
+      "Task details — custom settings",
+    ]);
     mount({
       ...view,
       serverSettings: {

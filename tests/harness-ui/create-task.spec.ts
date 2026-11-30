@@ -4,6 +4,7 @@ import {
   expect,
   responseTimeout,
   sendMessage,
+  taskDetailsToggle,
   test,
 } from "./fixtures";
 
@@ -44,7 +45,7 @@ test("CreateTask leaves a draft linked to its creator", async ({
       `(\`tid\` ${creatorTid}) using mcp__cydo__CreateTask, not by the user.\n`,
   );
   await expect(page.getByTestId("banner-created-by")).toHaveCount(0);
-  await page.getByRole("button", { name: "Task details", exact: true }).click();
+  await taskDetailsToggle(page).click();
   const provenance = page
     .getByRole("region", { name: "Task details", exact: true })
     .getByTestId("banner-created-by");

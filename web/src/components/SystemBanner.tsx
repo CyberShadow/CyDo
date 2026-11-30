@@ -111,6 +111,9 @@ export function SystemBanner({
 }: Props) {
   if (onToggleSidebar && globalAttention) ensureIconStyles();
   const panelVisible = isActive && panel?.open;
+  const panelToggleLabel = modified
+    ? "Task details — custom settings"
+    : "Task details";
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const titleEditReceipt = useRef<{ edited: boolean } | null>(null);
   const changeTitleDraft = (draft: string | null) => {
@@ -332,7 +335,8 @@ export function SystemBanner({
           type="button"
           ref={panelToggleRef}
           class="task-bar-panel-toggle"
-          aria-label="Task details"
+          aria-label={panelToggleLabel}
+          title={panelToggleLabel}
           aria-expanded={panelVisible}
           data-modified={modified ? "" : undefined}
           onClick={() => {

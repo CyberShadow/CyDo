@@ -5,6 +5,7 @@ import {
   expect,
   responseTimeout,
   sendMessage,
+  taskDetailsToggle,
   test,
 } from "./fixtures";
 
@@ -41,10 +42,7 @@ test(
     const timeout = responseTimeout(agentType);
     const bar = page.locator(".task-bar:visible");
     const bannerModel = bar.locator(".banner-model");
-    const toggle = bar.getByRole("button", {
-      name: "Task details",
-      exact: true,
-    });
+    const toggle = taskDetailsToggle(bar);
     const panel = page.getByRole("region", {
       name: "Task details",
       exact: true,

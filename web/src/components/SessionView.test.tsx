@@ -954,9 +954,7 @@ describe("existing task details", () => {
 
   function clickDetails(root: HTMLElement) {
     return act(() => {
-      root
-        .querySelector<HTMLButtonElement>('button[aria-label="Task details"]')!
-        .click();
+      root.querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!.click();
     });
   }
 
@@ -1241,15 +1239,17 @@ describe("existing task details", () => {
   it("marks the toggle for an override but clears it when only a title remains", () => {
     const root = roots.create();
     const state = { title: "An existing title" };
-    const modified = () =>
-      root
-        .querySelector('button[aria-label="Task details"]')!
-        .hasAttribute("data-modified");
+    const toggle = () => root.querySelector(".task-bar-panel-toggle")!;
+    const modified = () => toggle().hasAttribute("data-modified");
 
     roots.render(session(state), root);
     expect(modified()).toBe(false);
+    expect(toggle().getAttribute("aria-label")).toBe("Task details");
     roots.render(session({ ...state, overrides: { read_only: false } }), root);
     expect(modified()).toBe(true);
+    expect(toggle().getAttribute("aria-label")).toBe(
+      "Task details — custom settings",
+    );
     roots.render(session({ ...state, overrides: {} }), root);
     expect(modified()).toBe(false);
   });

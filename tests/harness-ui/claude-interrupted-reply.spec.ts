@@ -6,6 +6,7 @@ import {
   assistantText,
   endSession,
   responseTimeout,
+  taskDetailsToggle,
 } from "./fixtures";
 
 // Claude-only: interrupts Claude's Anthropic response stream and reloads its transcript.
@@ -31,10 +32,7 @@ test(
             timeout,
           });
           const bar = page.locator(".task-bar:visible");
-          const toggle = bar.getByRole("button", {
-            name: "Task details",
-            exact: true,
-          });
+          const toggle = taskDetailsToggle(bar);
           const panel = page.getByRole("region", {
             name: "Task details",
             exact: true,

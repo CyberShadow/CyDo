@@ -1,4 +1,10 @@
-import { enterSession, expect, sendMessage, test as base } from "./fixtures";
+import {
+  enterSession,
+  expect,
+  sendMessage,
+  taskDetailsToggle,
+  test as base,
+} from "./fixtures";
 
 import type { Page, TestInfo } from "@playwright/test";
 
@@ -44,9 +50,7 @@ function sweep(config: Configuration) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await enterSession(page);
     await page.locator("button.task-type-row", { hasText: "blank" }).click();
-    await page
-      .getByRole("button", { name: "Task details", exact: true })
-      .click();
+    await taskDetailsToggle(page).click();
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
     const form = page.getByRole("group", {
       name: "Task settings",
@@ -66,10 +70,7 @@ function sweep(config: Configuration) {
       name: "Task details",
       exact: true,
     });
-    const toggle = page.getByRole("button", {
-      name: "Task details",
-      exact: true,
-    });
+    const toggle = taskDetailsToggle(page);
     for (const state of states) {
       await page.setViewportSize({ width: 1440, height: 900 });
       if (state === "creator draft") {

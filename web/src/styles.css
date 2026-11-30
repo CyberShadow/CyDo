@@ -727,7 +727,7 @@ button.task-bar-title {
 }
 
 .task-bar-panel-toggle[data-modified] {
-  box-shadow: inset 0 -3px 0 var(--accent);
+  color: var(--warn);
 }
 
 .task-bar-files,
