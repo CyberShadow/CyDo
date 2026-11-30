@@ -3,6 +3,7 @@
 // Use nix develop to supply the same CSS tokenizer as the locator adapter.
 "use strict";
 
+const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const { readdirSync } = require("node:fs");
 const path = require("node:path");
@@ -12,11 +13,14 @@ const repo = path.resolve(__dirname, "../..");
 const master = "52f0d388";
 const inventory = require("./e2e-browser-inventory.json");
 const ledger = require("./e2e-locator-ledger.json");
+const amendments = require("./e2e-browser-amendments.json");
 const registrations = [];
 const masterSites = new Map();
 const tags = new Map();
 const usedTags = new Set();
 const usedLedger = new Set();
+const transcriptTextReads = new Set();
+const coveredTranscriptTextReads = new Set();
 const runtimeWaivers = require("../../web/src/headless/rescopeLedger.json");
 const waiverReferences = new Map(
   Object.keys(runtimeWaivers).map((id) => [id, []]),
@@ -33,6 +37,7 @@ const roots = [
   "tests/backend",
   "tests/lib",
   "tests/harness-ui",
+  "tests/ui",
 ].flatMap((dir) =>
   readdirSync(path.join(repo, dir))
     .filter((file) => file.endsWith(".ts"))
@@ -159,7 +164,7 @@ function key(node) {
   return `${path.basename(node.getSourceFile().fileName)}:${line(node)}`;
 }
 
-function addSites(body, helpers, found, expanded) {
+function addSites(body, helpers, found, expanded, classified = false) {
   visits(body, (node) => {
     if (!ts.isCallExpression(node)) return;
     const helper =
@@ -175,6 +180,8 @@ function addSites(body, helpers, found, expanded) {
         ));
     if (
       expectedSite(node) ||
+      (classified &&
+        ["evaluateAll", "allTextContents"].includes(name(node.expression))) ||
       (calledFixture &&
         !/^(?:assistantText|lastAssistantText|activeStatusBand|responseTimeout)$/.test(
           helperName,
@@ -188,7 +195,7 @@ function addSites(body, helpers, found, expanded) {
     }
     if (helper && !expanded.has(helper)) {
       expanded.add(helper);
-      addSites(helper, helpers, found, expanded);
+      addSites(helper, helpers, found, expanded, classified);
     }
   });
 }
@@ -224,7 +231,7 @@ function readTags(file) {
       continue;
     }
     const entries = tags.get(site) ?? [];
-    entries.push({ kind, rule, file, statement, commentLine });
+    entries.push({ kind, rule, site, file, statement, commentLine });
     tags.set(site, entries);
   }
 }
@@ -309,9 +316,24 @@ for (const [spec, kinds] of Object.entries(inventory.stems)) {
     ].map((entry) => ({ ...entry, kind })),
   );
   if (!moved.length) continue;
-  const masterFile = parse(`tests/e2e/${spec}.spec.ts`, master);
-  const helpers = new Map([...masterFixtures, ...functions(masterFile)]);
+  const pinned = inventory.classifiedSources?.[spec];
+  const kindsAtSource = new Set(
+    moved.map(({ kind }) => (pinned ? kind : "e2e")),
+  );
+  const sources = new Map(
+    [...kindsAtSource].map((kind) => {
+      const file = parse(`tests/${kind}/${spec}.spec.ts`, pinned ?? master);
+      const fixtures = pinned
+        ? functions(parse(`tests/${kind}/fixtures.ts`, pinned))
+        : masterFixtures;
+      return [
+        kind,
+        { file, helpers: new Map([...fixtures, ...functions(file)]) },
+      ];
+    }),
+  );
   for (const { title, kind, tags: originalTags, mirrored } of moved) {
+    const { file: masterFile, helpers } = sources.get(pinned ? kind : "e2e");
     const nodePath = `tests/${kind === "ui" ? "backend" : "harness"}/${spec}.test.ts`;
     if (!nodeFiles.has(nodePath)) nodeFiles.set(nodePath, parse(nodePath));
     const nodeFile = nodeFiles.get(nodePath);
@@ -322,7 +344,7 @@ for (const [spec, kinds] of Object.entries(inventory.stems)) {
       continue;
     }
     const sites = new Map();
-    addSites(old, helpers, sites, new Set());
+    addSites(old, helpers, sites, new Set(), Boolean(pinned));
     for (const [site, statement] of sites) masterSites.set(site, statement);
     let mirror;
     if (mirrored) {
@@ -338,6 +360,10 @@ for (const [spec, kinds] of Object.entries(inventory.stems)) {
       sites,
       current,
       mirror,
+      spec,
+      kind,
+      pinned,
+      originalTags,
       agents: agentSet(title, kind, originalTags, current),
     });
   }
@@ -508,6 +534,7 @@ for (const file of program.getSourceFiles()) {
   )
     continue;
   visits(file, (node) => {
+    if (isTranscriptTextRead(node)) transcriptTextReads.add(node);
     if (ts.isStringLiteralLike(node))
       waiverReferences.get(node.text)?.push(node);
   });
@@ -570,12 +597,594 @@ console.log(
 );
 console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 
-for (const { title, sites, current, agents, mirror } of registrations) {
+const classifiedBrowserSources = new Map();
+
+function isTranscriptTextRead(node) {
+  if (!ts.isCallExpression(node) || name(node.expression) !== "allTextContents")
+    return false;
+  const target = declaration(node);
+  return (
+    target && relative(target.getSourceFile()) === "web/src/headless/locator.ts"
+  );
+}
+
+function previewCapabilityFromPhase(tag, current, site) {
+  const assertion = tag.statement.expression;
+  if (
+    !assertion ||
+    !ts.isCallExpression(assertion) ||
+    assertion.expression.getText() !== "assert.equal" ||
+    assertion.arguments.length !== 2 ||
+    assertion.arguments[1].kind !== ts.SyntaxKind.FalseKeyword
+  )
+    return false;
+  const [operand] = assertion.arguments;
+  if (
+    !ts.isPropertyAccessExpression(operand) ||
+    operand.name.text !== "canRevertFiles" ||
+    !ts.isIdentifier(operand.expression)
+  )
+    return false;
+  const binding = checker.getSymbolAtLocation(
+    operand.expression,
+  )?.valueDeclaration;
+
+  const body = current.arguments.at(-1).body;
+  const previews = [];
+  let stop, reload;
+  for (const statement of body.statements) {
+    if (ts.isVariableStatement(statement)) {
+      for (const variable of statement.declarationList.declarations) {
+        const initializer = variable.initializer;
+        if (!initializer || !ts.isAwaitExpression(initializer)) continue;
+        const call = initializer.expression;
+        if (
+          !ts.isCallExpression(call) ||
+          name(call.expression) !== "previewUndo"
+        )
+          continue;
+        const target = declaration(call);
+        if (
+          target &&
+          relative(target.getSourceFile()) ===
+            "tests/harness/history-actions.ts"
+        )
+          previews.push({ variable, statement, call });
+      }
+    } else if (
+      ts.isExpressionStatement(statement) &&
+      ts.isAwaitExpression(statement.expression)
+    ) {
+      const call = statement.expression.expression;
+      if (!ts.isCallExpression(call)) continue;
+      if (name(call.expression) === "stopTask") stop = { statement, call };
+      if (call.expression.getText() === "client.reloadHistory")
+        reload = { statement, call };
+    }
+  }
+  if (!stop || !reload || stop.statement.end > reload.statement.pos)
+    return false;
+  const preview = previews.find(
+    ({ statement }) => statement.end === tag.statement.pos,
+  );
+  if (!preview || preview.variable !== binding) return false;
+  const taskArgs = [
+    preview.call.arguments[1],
+    stop.call.arguments[1],
+    reload.call.arguments[0],
+  ];
+  const task = taskArgs[0] && checker.getSymbolAtLocation(taskArgs[0]);
+  if (
+    !task ||
+    !taskArgs.every((arg) => arg && checker.getSymbolAtLocation(arg) === task)
+  )
+    return false;
+  if (site === "undo.spec.ts:181")
+    return tag.statement.end <= stop.statement.pos;
+  return (
+    site === "undo.spec.ts:195" && preview.statement.pos >= reload.statement.end
+  );
+}
+
+function assertionFingerprint(node) {
+  if (ts.isAwaitExpression(node) || ts.isExpressionStatement(node))
+    return assertionFingerprint(node.expression);
+  if (ts.isReturnStatement(node) && node.expression)
+    return [
+      "equal",
+      assertionFingerprint(node.expression),
+      [ts.SyntaxKind.TrueKeyword, "true"],
+    ];
+  if (ts.isIdentifier(node))
+    return [
+      "identifier",
+      /^(?:page|assistantView)$/.test(node.text) ? "view" : node.text,
+    ];
+  if (ts.isStringLiteralLike(node)) return ["string", node.text];
+  if (ts.isCallExpression(node)) {
+    const [left, right, message] = node.arguments;
+    const callee = node.expression;
+    if (ts.isPropertyAccessExpression(callee)) {
+      const receiver = callee.expression;
+      const method = callee.name.text;
+      if (
+        receiver.getText() === "assert" &&
+        method === "ok" &&
+        node.arguments.length === 1
+      ) {
+        if (
+          ts.isBinaryExpression(left) &&
+          left.operatorToken.kind === ts.SyntaxKind.GreaterThanToken
+        )
+          return [
+            "greater",
+            assertionFingerprint(left.left),
+            assertionFingerprint(left.right),
+          ];
+        return [
+          "equal",
+          assertionFingerprint(left),
+          [ts.SyntaxKind.TrueKeyword, "true"],
+        ];
+      }
+      if (receiver.getText() === "assert" && method === "deepEqual")
+        return ["deep", ...node.arguments.map(assertionFingerprint)];
+      if (method === "equal" && receiver.getText() === "assert")
+        return [
+          "equal",
+          ...[left, right, message].filter(Boolean).map(assertionFingerprint),
+        ];
+      if (
+        ts.isCallExpression(receiver) &&
+        receiver.expression.getText() === "expect"
+      ) {
+        const [actual, diagnostic] = receiver.arguments;
+        if (method === "toEqual" || method === "toBeGreaterThan")
+          return [
+            method === "toEqual" ? "deep" : "greater",
+            assertionFingerprint(actual),
+            assertionFingerprint(left),
+          ];
+        if (method === "toBe" || method === "toHaveLength") {
+          const value = assertionFingerprint(actual);
+          return [
+            "equal",
+            method === "toHaveLength"
+              ? [
+                  ts.SyntaxKind.PropertyAccessExpression,
+                  value,
+                  ["identifier", "length"],
+                ]
+              : value,
+            ...[left, diagnostic].filter(Boolean).map(assertionFingerprint),
+          ];
+        }
+        if (method === "toPass" && ts.isArrowFunction(actual))
+          return [
+            "retry",
+            ts.isBlock(actual.body)
+              ? actual.body.statements.map(assertionFingerprint)
+              : [assertionFingerprint(actual.body)],
+          ];
+      }
+      if (
+        method === "waitFor" &&
+        receiver.getText() === "client" &&
+        right &&
+        (ts.isArrowFunction(right) || ts.isFunctionExpression(right)) &&
+        ts.isBlock(right.body)
+      ) {
+        const [attempt, condition] = right.body.statements;
+        if (
+          right.body.statements.length === 2 &&
+          condition &&
+          ts.isReturnStatement(condition) &&
+          ts.isVariableStatement(attempt) &&
+          attempt.declarationList.declarations.length === 1
+        ) {
+          const [window] = attempt.declarationList.declarations;
+          if (
+            window.name.getText() === "replayFrames" &&
+            window.initializer?.getText() === "frames.slice(reconnectStart)"
+          )
+            return ["retry", [assertionFingerprint(condition)]];
+        }
+        if (
+          right.body.statements.length === 1 &&
+          attempt &&
+          ts.isTryStatement(attempt)
+        ) {
+          const statements = [...attempt.tryBlock.statements];
+          const last = statements.pop();
+          if (
+            last &&
+            ts.isReturnStatement(last) &&
+            last.expression?.kind === ts.SyntaxKind.TrueKeyword
+          )
+            return ["retry", statements.map(assertionFingerprint)];
+        }
+      }
+    }
+    return [
+      ts.SyntaxKind.CallExpression,
+      assertionFingerprint(callee),
+      ...node.arguments
+        .filter(
+          (arg) =>
+            !(
+              ts.isObjectLiteralExpression(arg) &&
+              arg.properties.length === 1 &&
+              arg.properties[0].name?.getText() === "timeout"
+            ),
+        )
+        .map(assertionFingerprint),
+    ];
+  }
+  if (ts.isPropertyAccessExpression(node))
+    return [
+      node.kind,
+      assertionFingerprint(node.expression),
+      assertionFingerprint(node.name),
+    ];
+  const children = node
+    .getChildren()
+    .filter(
+      (child) =>
+        child.kind !== ts.SyntaxKind.CommaToken &&
+        child.kind !== ts.SyntaxKind.SemicolonToken,
+    );
+  return children.length
+    ? [node.kind, ...children.map(assertionFingerprint)]
+    : [node.kind, node.getText()];
+}
+
+// Pin complete classified Node callbacks alongside the master-site comparisons.
+// The inventory determines which registrations require an entry.
+const translatedCallbacks = {
+  "all agents publish canonical boundary replacements without duplicate transcript messages":
+    {
+      callback:
+        "8c795e2b97b251ca621f7ae2102d26a20eb52abc820ad03f2e50c2aa5c72deb6",
+      helpers: {
+        retrySocketAssertion:
+          "f8c6eb673cc3f29809064de04d1219b825d55119b892c0b1922c9184bb84af6b",
+        userPrompt:
+          "90d0e0a328e2e47129e93a63c429ea831119cde726ca7520b208fa0eebcbe624",
+      },
+    },
+  "non-Codex live idle undo removes selected user or assistant history": {
+    callback:
+      "e3e36efb218c1833e34b0e3daaea81f140d5d517afed4bc0236c7be54eedd306",
+    helpers: {
+      assertTurnPresence:
+        "010f5a44e590f4706cada49e3646ae69aa8b4c9b05cffb9236ed8254c06fe5ba",
+      readVisibleTurnTexts:
+        "763221264a07ee42d1f9f683b570005503f8800e1c164b289108081aba8c61f1",
+      retrySocketAssertion:
+        "f8c6eb673cc3f29809064de04d1219b825d55119b892c0b1922c9184bb84af6b",
+      uniqueNormalized:
+        "9ccf980e107a238e2295a1fd4fd6fb4df23ce585ff82e0fa487f0a81feaa6ba1",
+      userPrompt:
+        "90d0e0a328e2e47129e93a63c429ea831119cde726ca7520b208fa0eebcbe624",
+    },
+  },
+  "offline assistant undo retains its prompt": {
+    callback:
+      "67ef7f496b007cd2a94036d238d01f332c47650d5ecdc82a963344259e780222",
+    helpers: {},
+  },
+  "undo removes preceding queue-operation lines from steering message": {
+    callback:
+      "ce71c78419291f863412e475f7dd5620fa1d7ba0a0595485a590df5d44fd6bb1",
+    helpers: {},
+  },
+};
+const translationImports = {
+  assistantText: [
+    "tests/lib/rendered-fixtures.ts",
+    "db0feef39c05fe982eb4696f628b6dd1e48c19f68b9ed66eb6a860d24a9b27c8",
+  ],
+  stopTask: [
+    "tests/lib/session-lifecycle.ts",
+    "30c953946c05a9bdc46e0027884e7fff73e4b0833c81fae244a9946986a34f1d",
+  ],
+  assistantUndoAnchor: [
+    "tests/harness/history-actions.ts",
+    "e358254e958585e77864664c57d485b3adc7acf72c119dd663270fda0eb3f7b2",
+  ],
+  confirmConversationUndo: [
+    "tests/harness/history-actions.ts",
+    "26effee839b8c771d66409df0b703d5b5b366285da01cca2e2d1caa34eac9b03",
+  ],
+  previewUndo: [
+    "tests/harness/history-actions.ts",
+    "2f030c15099da93de3cf8990c106647f7ceed5cccef6f6f71f2151913ad0e6d2",
+  ],
+  replayPayload: [
+    "tests/harness/history-actions.ts",
+    "5dac0b6814a35a1db4b5d2860df575b1aa3f6ec3da7a375b1d2dd7b14c3e0e06",
+  ],
+  taskFrames: [
+    "tests/harness/history-actions.ts",
+    "6c69f2b918f9705b2ea34fc047846be12965feb849c07a2b52bf9b55027d4982",
+  ],
+  waitForUserHistoryAnchor: [
+    "tests/harness/history-actions.ts",
+    "c3a7a28baa48681fa5f9935ae66a555e6e14f3b0d92991098f1044d58888ab89",
+  ],
+  expect: [
+    "web/src/headless/locator.ts",
+    "bf5516f081103ac320b22f5aeb9bac5752fb215fe3025f67c1f141879512dc7f",
+  ],
+  messageListView: [
+    "web/src/headless/render.tsx",
+    "4eb35e1f6d6ed642a63a4972abd539466fcbb6dafe6602530f088183c0d626b4",
+  ],
+  taskView: [
+    "web/src/headless/render.tsx",
+    "005b9acb2dd684062d8b63a749092f6f54051621048e4820cd50c105e9048020",
+  ],
+};
+const translationPrinter = ts.createPrinter({ removeComments: true });
+
+function translationFingerprint(node) {
+  return (
+    node &&
+    createHash("sha256")
+      .update(
+        translationPrinter.printNode(
+          ts.EmitHint.Unspecified,
+          node,
+          node.getSourceFile(),
+        ),
+      )
+      .digest("hex")
+  );
+}
+
+function directHarnessRegistration(call) {
+  const registrar = "tests/lib/harness.ts";
+  const binding = checker.getSymbolAtLocation(call.expression);
+  const imported = binding?.declarations?.[0];
+  if (
+    !ts.isIdentifier(call.expression) ||
+    !imported ||
+    !ts.isImportSpecifier(imported)
+  )
+    return false;
+  const importDeclaration = imported.parent.parent.parent;
+  const module = checker.getSymbolAtLocation(importDeclaration.moduleSpecifier);
+  const target = declaration(call);
+  return (
+    module?.declarations?.some(
+      (source) => ts.isSourceFile(source) && relative(source) === registrar,
+    ) &&
+    target &&
+    ts.isFunctionDeclaration(target) &&
+    target.name?.text === "harnessTest" &&
+    relative(target.getSourceFile()) === registrar
+  );
+}
+
+function auditTranslationImports(node, title) {
+  visits(node, (call) => {
+    if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
+    const name = call.expression.text;
+    const binding = checker.getSymbolAtLocation(call.expression);
+    const imported = binding && binding.flags & ts.SymbolFlags.Alias;
+    const expected = Object.hasOwn(translationImports, name)
+      ? translationImports[name]
+      : undefined;
+    if (!expected) {
+      if (imported)
+        errors.push(`Unbound translated import ${name} in ${title}`);
+      return;
+    }
+    const target = declaration(call);
+    if (
+      !imported ||
+      !target ||
+      relative(target.getSourceFile()) !== expected[0] ||
+      translationFingerprint(target) !== expected[1]
+    )
+      errors.push(`Translated import ${name} differs in ${title}`);
+  });
+}
+
+function sameAssertion(master, port) {
+  return (
+    JSON.stringify(assertionFingerprint(master)) ===
+    JSON.stringify(assertionFingerprint(port))
+  );
+}
+
+function composerOrBrowserInteraction(node, ruling) {
+  const source = node.getText();
+  switch (ruling) {
+    case "nav":
+      return /New task|\.btn-banner-(?:stop|archive)/.test(source);
+    case "composer":
+      return /input-textarea|\binput[.)]|\bsendBtn[.)]/.test(source);
+    case "menu":
+      return /undo-btn|name: "Undo"|Undo conversation|keyboard\.press\(["']Escape|expect\((?:endedMenu|menu)\)/.test(
+        source,
+      );
+    default:
+      return false;
+  }
+}
+
+function retainedCoverage(
+  entry,
+  site,
+  title,
+  spec,
+  kind,
+  pinned,
+  originalTags,
+  node,
+) {
+  const match = /^tests\/(harness-ui|ui)\/([\w-]+)\.spec\.ts:(\d+)$/.exec(
+    entry.coveredBy,
+  );
+  if (!match) return false;
+  const [, targetKind, targetSpec, targetLine] = match;
+  if (inventory.classifiedSources[targetSpec] !== pinned) return false;
+  const downgraded = kind === "harness-ui" && targetKind === "ui";
+  if (
+    targetKind !== kind &&
+    (!downgraded ||
+      targetSpec !== spec ||
+      !composerOrBrowserInteraction(node, entry.ruling))
+  )
+    return false;
+  if (entry.ruling === "menu" && targetSpec !== spec) return false;
+
+  const browserPath = `tests/${targetKind}/${targetSpec}.spec.ts`;
+  const browser = parse(browserPath);
+  if (!browser) return false;
+  const sourcePath = `tests/${kind}/${targetSpec}.spec.ts`;
+  if (!classifiedBrowserSources.has(sourcePath))
+    classifiedBrowserSources.set(sourcePath, parse(sourcePath, pinned));
+  const source = classifiedBrowserSources.get(sourcePath);
+  if (downgraded) {
+    const record = inventory.stems[spec].ui?.registrations.find(
+      (item) => item.title === title && item.tags.length === 0,
+    );
+    const target = record && registration(browser, title);
+    const original = registration(source, title);
+    return Boolean(
+      target &&
+      original &&
+      line(target) === Number(targetLine) &&
+      target.arguments.length === 2 &&
+      target.arguments.at(-1).getText() ===
+        original.arguments.at(-1).getText() &&
+      !amendments.some((item) => item.stem === spec && item.title === title),
+    );
+  }
+  return inventory.stems[targetSpec][kind]?.registrations.some((record) => {
+    const target = registration(browser, record.title);
+    const original = registration(source, record.title);
+    if (
+      !target ||
+      !original ||
+      line(target) !== Number(targetLine) ||
+      target.getText() !== original.getText() ||
+      amendments.some(
+        (item) => item.stem === targetSpec && item.title === record.title,
+      ) ||
+      JSON.stringify(record.tags) !== JSON.stringify(originalTags)
+    )
+      return false;
+    if (targetSpec === spec && record.title === title) return true;
+    if (entry.ruling === "menu" || !site.startsWith("fixtures.ts:"))
+      return false;
+
+    const fixturePath = `tests/${kind}/fixtures.ts`;
+    const fixture = parse(fixturePath);
+    const originalFixture = parse(fixturePath, pinned);
+    if (fixture.text !== originalFixture.text) return false;
+    const covered = new Map();
+    addSites(
+      original,
+      new Map([...functions(originalFixture), ...functions(source)]),
+      covered,
+      new Set(),
+      true,
+    );
+    return covered.has(site);
+  });
+}
+
+for (const {
+  title,
+  sites,
+  current,
+  agents,
+  mirror,
+  spec,
+  kind,
+  pinned,
+  originalTags,
+} of registrations) {
+  const canonical =
+    pinned &&
+    spec === "undo-claude-live-middle" &&
+    title ===
+      "all agents publish canonical boundary replacements without duplicate transcript messages";
+  const callback = current.arguments[2];
+  if (pinned) {
+    if (!directHarnessRegistration(current)) {
+      errors.push(
+        `Classified port must directly import harnessTest in ${title}`,
+      );
+      continue;
+    }
+    if (
+      current.arguments.length !== 3 ||
+      !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) ||
+      !ts.isBlock(callback.body)
+    ) {
+      errors.push(
+        `Classified port must pass its fingerprinted callback in ${title}`,
+      );
+      continue;
+    }
+    auditTranslationImports(callback, title);
+    const translation = Object.hasOwn(translatedCallbacks, title)
+      ? translatedCallbacks[title]
+      : undefined;
+    if (!translation) {
+      errors.push(`Missing callback fingerprint for classified port ${title}`);
+    } else {
+      if (translationFingerprint(callback) !== translation.callback)
+        errors.push(`Translated callback differs in ${title}`);
+      const helpers = current
+        .getSourceFile()
+        .statements.filter(ts.isFunctionDeclaration);
+      for (const [name, fingerprint] of Object.entries(translation.helpers)) {
+        const helper = helpers.find((helper) => helper.name?.text === name);
+        if (translationFingerprint(helper) !== fingerprint)
+          errors.push(`Translated helper ${name} differs in ${title}`);
+        if (helper) auditTranslationImports(helper, title);
+      }
+    }
+  }
+  if (canonical) {
+    const declarations = callback.body.statements
+      .filter(ts.isVariableStatement)
+      .flatMap((statement) => [...statement.declarationList.declarations]);
+    const source = (name) =>
+      declarations
+        .find((entry) => entry.name.getText() === name)
+        ?.initializer?.getText();
+    if (
+      source("frames") !== "client.rawFrames as readonly any[]" ||
+      source("liveCodexFrames") !==
+        'agentType === "codex" ? frames.slice() : null' ||
+      source("reconnectStart") !== "frames.length"
+    )
+      errors.push(`Canonical socket source differs in ${title}`);
+  }
   const reached = reachedNodes(current);
   const visibleTags = [...tags.values()]
     .flat()
     .filter((tag) => tag.kind !== "strengthen" && reached.has(tag.statement));
   for (const node of reached) {
+    if (
+      isTranscriptTextRead(node) &&
+      !visibleTags.some(
+        (tag) =>
+          tag.statement === enclosingStatement(node) &&
+          entriesAt(tag.site, title).some(
+            ({ ruling }) => ruling === "transcript-text",
+          ),
+      )
+    )
+      errors.push(
+        `Missing transcript-text ledger entry at ${relative(node.getSourceFile())}:${line(node)} in ${title}`,
+      );
     if (!expectedSite(node) || !containsVisibleLocator(node)) continue;
     const statement = enclosingStatement(node);
     if (!visibleTags.some((tag) => tag.statement === statement))
@@ -589,8 +1198,35 @@ for (const { title, sites, current, agents, mirror } of registrations) {
       reachedNodes(current).has(tag.statement),
     );
     const entries = entriesAt(site, title);
+    const downgrade =
+      kind === "harness-ui" &&
+      pinned &&
+      inventory.stems[spec].ui?.registrations.some(
+        (record) => record.title === title,
+      );
+    if (downgrade) {
+      const requiredRuling = /\.not\s*\.toBeVisible\b/.test(original)
+        ? "transcript-absence"
+        : /Undo files only/.test(original)
+          ? "preview-file-capability"
+          : undefined;
+      if (
+        requiredRuling &&
+        !entries.some((entry) => entry.ruling === requiredRuling)
+      )
+        errors.push(
+          `Missing ${requiredRuling} ledger entry for ${site} in ${title}`,
+        );
+    }
     const browser = entries.filter(
-      (entry) => entry.ruling !== "rescope" && entry.ruling !== "S1",
+      (entry) =>
+        ![
+          "rescope",
+          "S1",
+          "transcript-absence",
+          "preview-file-capability",
+          "transcript-text",
+        ].includes(entry.ruling),
     );
     for (const entry of entries.filter((entry) => entry.ruling === "S1")) {
       usedLedger.add(entry);
@@ -605,11 +1241,28 @@ for (const { title, sites, current, agents, mirror } of registrations) {
       usedLedger.add(entry);
       if (
         !entry.coveredBy ||
-        !["nav", "composer", "toast", "expand", ".active"].includes(
+        !["nav", "composer", "toast", "expand", ".active", "menu"].includes(
           entry.ruling,
         )
       )
         errors.push(`Missing or invalid coverage for ${site} in ${title}`);
+      if (
+        (pinned || entry.ruling === "menu") &&
+        (!pinned ||
+          !retainedCoverage(
+            entry,
+            site,
+            title,
+            spec,
+            kind,
+            pinned,
+            originalTags,
+            node,
+          ))
+      )
+        errors.push(
+          `Browser coverage is not a fidelity-checked registration for ${site} in ${title}`,
+        );
       const coveringSite =
         mirror && entry.ruling === "composer" && site.startsWith("fixtures.ts:")
           ? mirror
@@ -618,6 +1271,56 @@ for (const { title, sites, current, agents, mirror } of registrations) {
         `| ${format(title)} | ${site} | \`${format(original)}\` | Chromium | ${coveringSite} | | browser (${entry.ruling}) | ${agents} | |`,
       );
     }
+
+    for (const entry of entries.filter(({ ruling }) =>
+      ["transcript-absence", "preview-file-capability"].includes(ruling),
+    )) {
+      const tag = moved.find(({ statement }) =>
+        entry.ruling === "transcript-absence"
+          ? /\.not\s*\.toBeVisible\b/.test(statement.getText()) &&
+            normalized(original).replace(/,([})])/g, "$1") ===
+              normalized(statement.getText().replace(/^await /, "")).replace(
+                /,([})])/g,
+                "$1",
+              )
+          : previewCapabilityFromPhase({ statement }, current, site),
+      );
+      const sourceMatches =
+        entry.ruling === "transcript-absence"
+          ? /\.not\s*\.toBeVisible\b/.test(original) &&
+            /\.message\.user-message/.test(original) &&
+            candidates.some((candidate) => candidate.rule === "S4")
+          : /Undo files only/.test(original) &&
+            /\.toHaveCount\(0\)/.test(original);
+      if (!tag || !sourceMatches || !entry.reason)
+        errors.push(
+          `Invalid ${entry.ruling} substitution at ${site} in ${title}`,
+        );
+      else usedLedger.add(entry);
+    }
+    for (const entry of entries.filter(
+      ({ ruling }) => ruling === "transcript-text",
+    )) {
+      const calls = [];
+      for (const { statement } of moved) {
+        visits(statement, (call) => {
+          if (
+            isTranscriptTextRead(call) &&
+            normalized(call.getText()) === normalized(original)
+          )
+            calls.push(call);
+        });
+      }
+      if (calls.length !== 1 || !entry.reason)
+        errors.push(`Invalid transcript-text read at ${site} in ${title}`);
+      else {
+        usedLedger.add(entry);
+        coveredTranscriptTextReads.add(calls[0]);
+      }
+    }
+    const strictAssertion = (downgrade || canonical) && expectChain(node);
+    if (strictAssertion && moved.length > 1)
+      errors.push(`Multiple Node assertions for ${site} in ${title}`);
     for (const tag of candidates) {
       usedTags.add(tag);
       const transcript = tag.statement.getText();
@@ -668,7 +1371,27 @@ for (const { title, sites, current, agents, mirror } of registrations) {
       } else if (/timeout|display: contents/.test(original)) {
         kind = "rewrite W2/W3";
       }
-      const matches = normalized(original) === normalized(transcript);
+      let matches = normalized(original) === normalized(transcript);
+      if (strictAssertion && tag.kind !== "strengthen") {
+        const assertionTags = visibleTags.filter((other) => {
+          const source = sites.get(other.site);
+          return (
+            other.statement === tag.statement && source && expectChain(source)
+          );
+        });
+        if (assertionTags.length !== 1)
+          errors.push(
+            `Multiple master assertions bind to ${tagLocation(tag)} in ${title}`,
+          );
+        const previewRule = entries.find(
+          ({ ruling }) => ruling === "preview-file-capability",
+        );
+        matches = previewRule
+          ? usedLedger.has(previewRule)
+          : sameAssertion(node, tag.statement);
+        if (!matches && !previewRule)
+          errors.push(`Assertion chain differs for ${site} in ${title}`);
+      }
       const view = viewOf(tag, reached);
       const hidden =
         hasVisible(node, original) ||
@@ -721,6 +1444,13 @@ for (const entry of ledger)
       registrations.some(({ title }) => title === entry.registration))
   )
     errors.push(`Dangling ledger entry ${entry.site}`);
+
+for (const call of transcriptTextReads) {
+  if (!coveredTranscriptTextReads.has(call))
+    errors.push(
+      `Unaudited transcript text read at ${relative(call.getSourceFile())}:${line(call)}`,
+    );
+}
 
 if (registrations.length)
   for (const [id, refs] of waiverReferences) {

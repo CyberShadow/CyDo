@@ -75,6 +75,7 @@ try {
     "tests/backend",
     "tests/lib",
     "tests/harness-ui",
+    "tests/ui",
   ]) {
     mkdirSync(path.dirname(path.join(tmp, dir)), { recursive: true });
     cpSync(path.join(repo, dir), path.join(tmp, dir), { recursive: true });
@@ -85,6 +86,279 @@ try {
   );
   const baseline = run();
   assert.equal(baseline.status, 0, baseline.stderr);
+  const ledger = "docs/tools/e2e-locator-ledger.json";
+  const entries = JSON.parse(readFileSync(path.join(tmp, ledger), "utf8"));
+  const downgraded = entries.find(
+    ({ ruling, coveredBy, registration }) =>
+      ruling === "menu" &&
+      registration === "offline assistant undo retains its prompt" &&
+      coveredBy.startsWith("tests/ui/"),
+  );
+  if (downgraded) {
+    for (const unrelated of [
+      "tests/harness-ui/undo.spec.ts:12",
+      "tests/ui/undo-steering.spec.ts:13",
+    ]) {
+      change(
+        ledger,
+        (source) => {
+          const entries = JSON.parse(source);
+          entries.find(
+            ({ registration, site }) =>
+              registration === downgraded.registration &&
+              site === downgraded.site,
+          ).coveredBy = unrelated;
+          return JSON.stringify(entries);
+        },
+        /Browser coverage is not a fidelity-checked registration/,
+      );
+    }
+    change(
+      "tests/ui/undo.spec.ts",
+      (source) =>
+        source.replace("The preceding prompt will remain.", "Changed."),
+      /Browser coverage is not a fidelity-checked registration/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          /    \/\/ master undo\.spec\.ts:206\n.*?\.toHaveCount\(0\);\n/,
+          "",
+        ),
+      /Unpaired undo\.spec\.ts:206 in offline assistant undo/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          "    await expect(assistantText(view, selected)).toHaveCount(0);\n",
+          "",
+        ),
+      /Assertion chain differs for undo\.spec\.ts:206/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          "await expect(assistantText(view, selected)).toHaveCount(0)",
+          "await expect(assistantText(view, later)).toHaveCount(0)",
+        ),
+      /Assertion chain differs for undo\.spec\.ts:206/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source
+          .replace(
+            "const endedPreview = await previewUndo(client, tid, anchor);",
+            "await previewUndo(client, tid, anchor);",
+          )
+          .replace(
+            "assert.equal(endedPreview.canRevertFiles, false);",
+            "assert.equal(livePreview.canRevertFiles, false);",
+          ),
+      /Invalid preview-file-capability substitution at undo\.spec\.ts:195/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          "assert.equal(endedPreview.canRevertFiles, false);",
+          "assert.equal(livePreview.canRevertFiles, false);",
+        ),
+      /Invalid preview-file-capability substitution at undo\.spec\.ts:195/,
+    );
+    change(
+      ledger,
+      (source) =>
+        JSON.stringify([
+          ...JSON.parse(source),
+          { ...downgraded, site: "undo.spec.ts:206" },
+        ]),
+      /Browser coverage is not a fidelity-checked registration for undo\.spec\.ts:206/,
+    );
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace('except: ["codex"]', 'except: ["codex", "copilot"]'),
+      /Agent coverage narrowed for offline assistant undo/,
+    );
+    change(
+      "tests/harness/undo-steering.test.ts",
+      (source) => source.replace(".not.toBeVisible()", ".toHaveCount(0)"),
+      /Invalid transcript-absence substitution/,
+    );
+  }
+  if (
+    entries.some(
+      ({ coveredBy, registration }) =>
+        coveredBy === "tests/harness-ui/undo.spec.ts:12" &&
+        registration ===
+          "all agents publish canonical boundary replacements without duplicate transcript messages",
+    )
+  ) {
+    change(
+      ledger,
+      (source) => {
+        const entries = JSON.parse(source);
+        const entry = entries.find(
+          ({ registration, site }) =>
+            registration ===
+              "all agents publish canonical boundary replacements without duplicate transcript messages" &&
+            site === "fixtures.ts:104",
+        );
+        entry.coveredBy =
+          "tests/harness-ui/history-fork-boundaries.spec.ts:249";
+        return JSON.stringify(entries);
+      },
+      /Browser coverage is not a fidelity-checked registration/,
+    );
+  }
+  if (
+    entries.some(
+      ({ registration }) =>
+        registration ===
+        "all agents publish canonical boundary replacements without duplicate transcript messages",
+    )
+  ) {
+    const file = "tests/harness/undo-claude-live-middle.test.ts";
+    change(
+      "tests/harness/undo.test.ts",
+      (source) =>
+        source.replace(
+          'import { harnessTest } from "../lib/harness";',
+          `import { harnessTest as register } from "../lib/harness";
+const harnessTest: typeof register = (title, options, body) => {
+  register(title, options, async (context) => {
+    await body(context).catch(() => {});
+  });
+};`,
+        ),
+      /Classified port must directly import harnessTest in offline assistant undo retains its prompt/,
+    );
+
+    for (const [stem, title] of [
+      ["undo", "offline assistant undo retains its prompt"],
+      [
+        "undo-steering",
+        "undo removes preceding queue-operation lines from steering message",
+      ],
+    ]) {
+      change(
+        `tests/harness/${stem}.test.ts`,
+        (source) =>
+          source.replace(
+            "await confirmConversationUndo(client, tid, anchor);",
+            "await confirmConversationUndo(client, tid, anchor);\n    return;",
+          ),
+        new RegExp(`Translated callback differs in ${title}`),
+      );
+    }
+    change(
+      audit,
+      (source) =>
+        source.replace(
+          '"offline assistant undo retains its prompt": {',
+          '"missing port fingerprint fixture": {',
+        ),
+      /Missing callback fingerprint for classified port offline assistant undo retains its prompt/,
+    );
+
+    change(
+      "tests/lib/rendered-fixtures.ts",
+      (source) =>
+        source.replace(
+          `return view.locator('[data-testid="assistant-text"]:visible', {\n    hasText: textOrRegex,\n  });`,
+          `return view.locator('[data-testid="assistant-text"]', { hasText: textOrRegex }).first();`,
+        ),
+      /Translated import assistantText differs/,
+    );
+    change(
+      file,
+      (source) =>
+        source.replace(
+          "retrySocketAssertion(error, deadline);",
+          "return true;",
+        ),
+      /Translated callback differs/,
+    );
+    change(
+      file,
+      (source) => source.replace("throw error;", "return true;"),
+      /Translated helper retrySocketAssertion differs/,
+    );
+    change(
+      file,
+      (source) =>
+        source.replace(
+          "retrySocketAssertion(error, userDeadline);",
+          "return true;",
+        ),
+      /Translated callback differs in non-Codex live idle undo/,
+    );
+    change(
+      file,
+      (source) =>
+        source.replace(
+          "retrySocketAssertion(error, deadline);\n        }",
+          "retrySocketAssertion(error, deadline);\n        } finally { return true; }",
+        ),
+      /Translated callback differs/,
+    );
+    change(
+      file,
+      (source) =>
+        source.replace(
+          "const replayFrames = frames.slice(reconnectStart);",
+          "if (frames.length) return true;\n      const replayFrames = frames.slice(reconnectStart);",
+        ),
+      /Translated callback differs/,
+    );
+    const count = "assert.equal(targetUsers.length, 1);";
+    for (const replacement of [
+      "",
+      "assert.equal(targetUsers.length, 2);",
+      `${count}\n          // master undo-claude-live-middle.spec.ts:248\n          ${count}`,
+    ]) {
+      change(
+        file,
+        (source) => source.replace(count, replacement),
+        /Assertion chain differs for undo-claude-live-middle\.spec\.ts:248|Multiple Node assertions for undo-claude-live-middle\.spec\.ts:248/,
+      );
+    }
+    change(
+      file,
+      (source) =>
+        source.replace("{ hasText: targetPrompt }", "{ hasText: bootstrap }"),
+      /Assertion chain differs for undo-claude-live-middle\.spec\.ts:284/,
+    );
+    change(
+      file,
+      (source) =>
+        source.replace(
+          "client.rawFrames as readonly any[]",
+          "client.frames as readonly any[]",
+        ),
+      /Canonical socket source differs/,
+    );
+  }
+  if (entries.some(({ ruling }) => ruling === "transcript-text")) {
+    change(
+      ledger,
+      (source) => {
+        const entries = JSON.parse(source);
+        return JSON.stringify(
+          entries.filter(
+            (entry) =>
+              entry.site !== "undo-claude-live-middle.spec.ts:60" ||
+              entry.ruling !== "transcript-text",
+          ),
+        );
+      },
+      /Unaudited transcript text read/,
+    );
+  }
   change(memory, alias);
   change(
     memory,
