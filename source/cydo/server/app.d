@@ -12819,6 +12819,7 @@ unittest
 unittest
 {
 	import std.algorithm : canFind;
+	import std.format : format;
 	import std.path : dirName;
 	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 	import cydo.workflow.sessions.yield_gates : checkDiskCleanupGate;
@@ -12846,7 +12847,70 @@ unittest
 		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
 	auto project = buildPath(root, "project");
 	mkdirRecurse(project);
+	DiskEvaluation minimal;
+	minimal.usage.taskBytes = 12;
+	minimal.usage.totalBytes = 12;
+	auto minimalVars = checkDiskCleanupGate(minimal, 10,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task").vars;
+	auto minimalBody = app.readPromptFile("gates/disk_cleanup.md", project, minimalVars);
+	assert(minimalBody.canFind("Task directory /task: 12 bytes"));
+	assert(minimalBody.canFind("Signed total: 12 bytes"));
+	assert(minimalBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
+	foreach (optional; ["Temporary directory", "Shared temporary directory",
+		"Top positive subtree deltas", "Paths whose size could not be measured",
+		"chmod", "shared temporary total", nixClosureLabel,
+		"does not guarantee reclamation", "fork-base blob size", "Deleted tracked files",
+		"(none)", "{{", "{%", "\n\n\n"])
+		assert(!minimalBody.canFind(optional), minimalBody);
+
+	DiskEvaluation zeroByteTemporary;
+	zeroByteTemporary.usage.taskBytes = 12;
+	zeroByteTemporary.usage.totalBytes = 12;
+	zeroByteTemporary.usage.topPaths = [
+		DiskTopPath(DiskCategory.temporary, "scratch", 15),
+	];
+	zeroByteTemporary.usage.unmeasured = [
+		DiskUnmeasured(DiskCategory.sharedTemporary, "blocked", "Permission denied"),
+	];
+	auto zeroByteVars = checkDiskCleanupGate(zeroByteTemporary, 10,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task").vars;
+	auto zeroByteBody = app.readPromptFile("gates/disk_cleanup.md", project, zeroByteVars);
+	assert(zeroByteBody.canFind("Temporary directory /tmp/task: 0 bytes"));
+	assert(zeroByteBody.canFind("15 temporary scratch"));
+	assert(zeroByteBody.canFind("Shared temporary directory /tmp: 0 bytes"));
+	assert(zeroByteBody.canFind("sharedTemporary /tmp/blocked"));
+	assert(zeroByteBody.canFind("shared temporary total"));
+
+	DiskEvaluation truncatedUnmeasured;
+	foreach (index; 0 .. 10)
+		truncatedUnmeasured.usage.unmeasured ~= DiskUnmeasured(
+			DiskCategory.sharedTemporary, format("blocked-%d", index), "Permission denied");
+	truncatedUnmeasured.usage.unmeasured ~= DiskUnmeasured(
+		DiskCategory.temporary, "omitted-scratch", "Permission denied");
+	auto truncatedVars = checkDiskCleanupGate(truncatedUnmeasured, 10,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task").vars;
+	auto truncatedBody = app.readPromptFile("gates/disk_cleanup.md", project, truncatedVars);
+	assert(truncatedBody.canFind("Shared temporary directory /tmp: 0 bytes"), truncatedBody);
+	assert(truncatedBody.canFind("shared temporary total"), truncatedBody);
+	assert(truncatedBody.canFind("sharedTemporary /tmp/blocked-9\n... and 1 more"), truncatedBody);
+	assert(!truncatedBody.canFind("omitted-scratch"), truncatedBody);
+	assert(!truncatedBody.canFind("Temporary directory /tmp/task"), truncatedBody);
+
+	DiskEvaluation temporaryClosure;
+	temporaryClosure.usage.symlinks = [
+		DiskSymlink("/host-tmp/task/result", "/nix/store/example", ""),
+	];
+	temporaryClosure.nix.entries = [
+		NixClosureEntry(["/host-tmp/task/result"], "/nix/store/example", 100),
+	];
+	auto closureVars = checkDiskCleanupGate(temporaryClosure, 10,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task").vars;
+	auto closureBody = app.readPromptFile("gates/disk_cleanup.md", project, closureVars);
+	assert(closureBody.canFind("100 /nix/store/example /tmp/task/result"), closureBody);
+	assert(closureBody.canFind("Temporary directory /tmp/task: 0 bytes"), closureBody);
+
 	DiskEvaluation evaluation;
+	evaluation.hasForkWorktree = true;
 	evaluation.usage.taskBytes = -10;
 	evaluation.usage.temporaryBytes = 15;
 	evaluation.usage.sharedTemporaryBytes = 7;
@@ -12868,10 +12932,16 @@ unittest
 	assert(bundledBody.canFind("Temporary directory /tmp/task: 15 bytes"));
 	assert(bundledBody.canFind("Shared temporary directory /tmp: 7 bytes"));
 	assert(bundledBody.canFind("Signed total: 12 bytes"));
+	assert(bundledBody.canFind("Top positive subtree deltas"));
 	assert(bundledBody.canFind("15 temporary build{{x}}"));
 	assert(!bundledBody.canFind("must-not-expand"));
 	assert(!bundledBody.replace("build{{x}}", "").canFind("{{"));
+	assert(bundledBody.canFind("Paths whose size could not be measured"));
 	assert(bundledBody.canFind("task blocked"));
+	assert(bundledBody.canFind("chmod -R u+rwx"));
+	assert(bundledBody.canFind("shared temporary total"));
+	assert(bundledBody.canFind("fork-base blob size"));
+	assert(bundledBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
 	assert(bundledBody.canFind(nixClosureLabel));
 	assert(bundledBody.canFind("100 /nix/store/example /task/result, /tmp/nested/result"));
 	assert(!bundledBody.canFind("/host-tmp/nested/result"));

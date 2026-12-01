@@ -118,35 +118,54 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		return category.to!string ~ " " ~ (category == DiskCategory.sharedTemporary
 			? buildPath(sharedTmpDir, relativePath) : relativePath);
 	}
+	struct DisplayPath
+	{
+		string path;
+		DiskCategory category;
+	}
+	bool[DiskCategory] listedCategories;
 	string[] paths;
 	foreach (path; evaluation.usage.topPaths)
-		paths ~= to!string(path.bytes) ~ " " ~ pathLabel(path.category, path.relativePath);
-	string[] unmeasured;
-	foreach (path; evaluation.usage.unmeasured)
-		unmeasured ~= pathLabel(path.category, path.relativePath);
-	unmeasured.sort();
-	if (unmeasured.length > maxDiskUnmeasuredPaths)
 	{
-		auto omitted = unmeasured.length - maxDiskUnmeasuredPaths;
-		unmeasured = unmeasured[0 .. maxDiskUnmeasuredPaths] ~ ("... and " ~ to!string(omitted) ~ " more");
+		paths ~= to!string(path.bytes) ~ " " ~ pathLabel(path.category, path.relativePath);
+		listedCategories[path.category] = true;
 	}
-	string[string] displayLinkPaths;
+	DisplayPath[] unmeasuredPaths;
+	foreach (path; evaluation.usage.unmeasured)
+		unmeasuredPaths ~= DisplayPath(pathLabel(path.category, path.relativePath), path.category);
+	string[] unmeasured;
+	foreach (path; unmeasuredPaths.sort!((a, b) => a.path < b.path).take(maxDiskUnmeasuredPaths))
+	{
+		unmeasured ~= path.path;
+		listedCategories[path.category] = true;
+	}
+	if (unmeasuredPaths.length > maxDiskUnmeasuredPaths)
+		unmeasured ~= "... and " ~ to!string(unmeasuredPaths.length - maxDiskUnmeasuredPaths) ~ " more";
+
+	DisplayPath[string] displayLinkPaths;
 	auto hostTemporaryPrefix = hostTemporaryDir ~ "/";
 	foreach (link; evaluation.usage.symlinks)
 		if (link.sharedRelativePath.length > 0)
-			displayLinkPaths[link.linkPath] = buildPath(sharedTmpDir, link.sharedRelativePath);
+			displayLinkPaths[link.linkPath] = DisplayPath(buildPath(sharedTmpDir,
+				link.sharedRelativePath), DiskCategory.sharedTemporary);
 		else if (link.linkPath.startsWith(hostTemporaryPrefix))
-			displayLinkPaths[link.linkPath] = buildPath(temporaryDir,
-				link.linkPath[hostTemporaryPrefix.length .. $]);
+			displayLinkPaths[link.linkPath] = DisplayPath(buildPath(temporaryDir,
+				link.linkPath[hostTemporaryPrefix.length .. $]), DiskCategory.temporary);
 	string[] closures;
 	auto sortedEntries = evaluation.nix.entries.dup.sort!((a, b) =>
 		a.closureSize != b.closureSize ? a.closureSize > b.closureSize : a.storePath < b.storePath);
 	foreach (entry; sortedEntries.take(maxDiskNixClosures))
 	{
-		string[] linkPaths;
+		DisplayPath[] linkPaths;
 		foreach (path; entry.linkPaths)
-			linkPaths ~= displayLinkPaths.get(path, path);
-		auto links = linkPaths.sort().take(maxDiskNixLinksPerClosure).join(", ");
+			linkPaths ~= displayLinkPaths.get(path, DisplayPath(path));
+		string[] displayedPaths;
+		foreach (link; linkPaths.sort!((a, b) => a.path < b.path).take(maxDiskNixLinksPerClosure))
+		{
+			displayedPaths ~= link.path;
+			listedCategories[link.category] = true;
+		}
+		auto links = displayedPaths.join(", ");
 		if (entry.linkPaths.length > maxDiskNixLinksPerClosure)
 			links ~= ", and "
 				~ to!string(entry.linkPaths.length - maxDiskNixLinksPerClosure) ~ " more";
@@ -159,15 +178,17 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		"task_dir": taskDir,
 		"task_bytes": to!string(evaluation.usage.taskBytes),
 		"temporary_dir": temporaryDir,
+		"temporary_has_paths": DiskCategory.temporary in listedCategories ? "true" : "",
 		"temporary_bytes": to!string(evaluation.usage.temporaryBytes),
 		"shared_tmp_dir": sharedTmpDir,
+		"shared_tmp_has_paths": DiskCategory.sharedTemporary in listedCategories ? "true" : "",
 		"shared_tmp_bytes": to!string(evaluation.usage.sharedTemporaryBytes),
 		"total_bytes": to!string(evaluation.usage.totalBytes),
 		"threshold_bytes": to!string(threshold),
-		"top_paths": paths.length ? paths.join("\n") : "(none)",
-		"unmeasured_paths": unmeasured.length ? unmeasured.join("\n") : "(none)",
-		"nix_closures": nixClosureLabel ~ "\n" ~
-			(closures.length ? closures.join("\n") : "(none)"),
+		"top_paths": paths.join("\n"),
+		"unmeasured_paths": unmeasured.join("\n"),
+		"nix_closures": closures.length ? nixClosureLabel ~ "\n" ~ closures.join("\n") : "",
+		"has_fork_worktree": evaluation.hasForkWorktree ? "true" : "",
 	];
 	return YieldGateFinding(YieldGate.diskCleanup, "disk cleanup requested", vars);
 }
@@ -245,7 +266,7 @@ unittest
 	assert(!checkDiskCleanupGate(evaluation, 100, "/task", "/tmp/task", "/tmp", "/host-tmp/task").found);
 	auto finding = checkDiskCleanupGate(evaluation, 98, "/task", "/tmp/task", "/tmp", "/host-tmp/task");
 	assert(finding.found);
-	assert(finding.vars["unmeasured_paths"] == "(none)");
+	assert(finding.vars["unmeasured_paths"] == "");
 
 	evaluation.usage.unmeasured = [
 		DiskUnmeasured(DiskCategory.temporary, "nested/blocked", "Permission denied"),

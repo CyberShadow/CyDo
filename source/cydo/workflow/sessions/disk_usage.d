@@ -11,6 +11,7 @@ struct DiskEvaluation
 {
 	DiskUsageResult usage;
 	NixClosureReport nix;
+	bool hasForkWorktree;
 }
 
 struct DiskUsageHost
@@ -53,6 +54,7 @@ Promise!DiskEvaluation measureDiskUsageAsync(DiskScanInput input,
 		DiskEvaluation result;
 		result.usage = measureDiskUsage(workerInput, list);
 		result.nix = reporter(result.usage.symlinks);
+		result.hasForkWorktree = workerInput.forkWorktree.length != 0;
 		return result;
 	});
 }
