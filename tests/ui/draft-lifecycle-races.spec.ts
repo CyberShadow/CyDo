@@ -17,6 +17,8 @@ type ControlFrame = {
   from_tid?: number;
   to_tid?: number;
   correlation_id?: string;
+  browser_nonce?: string;
+  unconfirmedUserEvent?: { item_type?: string };
   content?: unknown;
   new_draft?: string;
   entry_point?: string;
@@ -25,7 +27,6 @@ type ControlFrame = {
   task?: {
     tid?: number;
     draft?: string;
-    isProcessing?: boolean;
   };
 };
 
@@ -233,9 +234,9 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
 
       if (
         armedAcceptanceTid !== null &&
-        frame?.type === "task_updated" &&
-        frame.task?.tid === armedAcceptanceTid &&
-        frame.task.isProcessing === true
+        frame?.tid === armedAcceptanceTid &&
+        frame.unconfirmedUserEvent?.item_type === "user_message" &&
+        typeof frame.browser_nonce === "string"
       ) {
         const tid = armedAcceptanceTid;
         armedAcceptanceTid = null;
@@ -357,7 +358,7 @@ async function installDraftRaceProxy(page: Page): Promise<DraftRaceProxy> {
         heldServerFrames?.kind !== "acceptance" ||
         heldServerFrames.tid !== tid
       )
-        throw new Error("Accepting task_updated was not being held");
+        throw new Error("Accepted browser message was not being held");
       const { frames } = heldServerFrames;
       heldServerFrames = null;
       replayHeldFrames(frames);

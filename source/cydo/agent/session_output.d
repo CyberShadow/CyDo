@@ -370,3 +370,15 @@ unittest // A sink requesting an idle action returns before the action runs.
 	output.publish(TranslatedEvent("event", null));
 	assert(order == ["sink-end", "idle"], toJson(order));
 }
+
+version (unittest) void releaseTestTurnResult(void delegate(TranslatedEvent) sink,
+	TranslatedEvent result, void delegate() accept)
+{
+	auto output = new SessionOutput;
+	auto barrier = new SessionOutput.Barrier;
+	output.sink = sink;
+	output.hold(barrier);
+	output.publish(result);
+	accept();
+	output.commit(barrier);
+}

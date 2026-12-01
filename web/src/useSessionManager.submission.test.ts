@@ -670,11 +670,17 @@ function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
   } satisfies ControlMessage);
 }
 
-function acceptSubmission(tid: number) {
-  testState.connection!.onControlMessage?.({
-    type: "task_updated",
-    task: { ...activeSnapshot(tid), draft: "" },
-  });
+function acceptSubmission(tid: number, browserNonce: string, text: string) {
+  testState.connection!.onUnconfirmedUserMessage?.(
+    tid,
+    {
+      type: "item/started",
+      item_id: `accepted-${browserNonce}`,
+      item_type: "user_message",
+      content: [{ type: "text", text }],
+    },
+    browserNonce,
+  );
 }
 
 function rejectSubmission(correlationId: string, tid?: number) {
@@ -1197,7 +1203,7 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.serverError).toBeNull();
   });
 
-  it("routes an attached project-root submission acknowledgement", async () => {
+  it("keeps an acknowledged atomic create submitting until its user event", async () => {
     await prepareSubmittingDraft();
 
     await act(() => {
@@ -1227,17 +1233,20 @@ describe("submission acknowledgement routing", () => {
       });
       connection.onControlMessage?.({
         type: "task_updated",
-        task: { ...activeSnapshot(61), isProcessing: false, draft: "" },
+        task: { ...activeSnapshot(61), draft: "" },
       });
-      connection.onUnconfirmedUserMessage?.(
+    });
+    expect(manager!.getByTid(61)?.isProcessing).toBe(true);
+    expect(manager!.draftView).toMatchObject({
+      lifecycle: "submitting",
+      disabled: true,
+    });
+
+    await act(() => {
+      acceptSubmission(
         61,
-        {
-          type: "item/started",
-          item_id: "atomic-user",
-          item_type: "user_message",
-          content: [{ type: "text", text: "submit before acknowledgement" }],
-        },
-        "submission-uuid",
+        "other-browser-nonce",
+        "submit before acknowledgement",
       );
       connection.onAgentAck?.(61, "submission-uuid");
     });
@@ -1247,12 +1256,12 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft).not.toHaveBeenCalled();
 
     await act(() => {
-      acceptSubmission(61);
+      acceptSubmission(61, "submission-uuid", "submit before acknowledgement");
     });
     expect(manager!.draftView).toBeNull();
     expect(manager!.getByTid(61)?.serverDraft ?? "").toBe("");
     await act(() => {
-      acceptSubmission(61);
+      acceptSubmission(61, "submission-uuid", "submit before acknowledgement");
     });
     expect(manager!.draftView).toBeNull();
     expect(testState.navigate).toHaveBeenCalledTimes(1);
@@ -3591,7 +3600,7 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
-  it("keeps a present numeric draft controlled until its own processing update", async () => {
+  it("keeps a present numeric draft submitting until its user event", async () => {
     const draftView = await prepareEditableDraft();
     testState.connection!.requestHistory.mockClear();
     testState.connection!.sendMessage.mockClear();
@@ -3652,24 +3661,20 @@ describe("submission acknowledgement routing", () => {
       });
       connection.onControlMessage?.({
         type: "task_updated",
-        task: { ...activeSnapshot(71), isProcessing: false, draft: "" },
+        task: { ...activeSnapshot(71), draft: "" },
       });
-      connection.onUnconfirmedUserMessage?.(
-        71,
-        {
-          type: "item/started",
-          item_id: "present-user",
-          item_type: "user_message",
-          content: [{ type: "text", text: "draft to delete" }],
-        },
-        "present-send-nonce",
-      );
+    });
+    expect(manager!.getByTid(71)?.isProcessing).toBe(true);
+    expect(manager!.draftView).toMatchObject(frozen);
+
+    await act(() => {
+      acceptSubmission(71, "other-browser-nonce", "draft to delete");
       connection.onAgentAck?.(71, "present-send-nonce");
-      acceptSubmission(72);
+      acceptSubmission(72, "present-send-nonce", "draft to delete");
     });
     expect((await renderManager()).draftView).toMatchObject(frozen);
     await act(() => {
-      acceptSubmission(71);
+      acceptSubmission(71, "present-send-nonce", "draft to delete");
     });
     expect(manager!.draftView).toBeNull();
     expect(manager!.getByTid(71)?.serverDraft ?? "").toBe("");
@@ -4080,7 +4085,8 @@ describe("submission acknowledgement routing", () => {
       ]);
       expect(testState.outbox.remove).not.toHaveBeenCalled();
       await act(() => {
-        if (outcome === "acceptance") acceptSubmission(71);
+        if (outcome === "acceptance")
+          acceptSubmission(71, "pending-nonce", view.text);
         else rejectSubmission("pending-nonce", 71);
       });
       if (outcome === "acceptance") expect(manager!.draftView).toBeNull();
@@ -4285,7 +4291,7 @@ describe("submission acknowledgement routing", () => {
         "atomic-retry",
       );
       await act(() => {
-        acceptSubmission(61);
+        acceptSubmission(61, "atomic-retry", pending.text);
       });
       expect(manager!.draftView).toBeNull();
     },
@@ -7065,10 +7071,15 @@ describe("submission acknowledgement routing", () => {
     expect(accepted.text).toBe("peer B");
 
     await act(() => {
+      testState.uuid = "peer-draft-send";
       accepted.onSubmit("peer B", []);
     });
     await act(() => {
-      acceptSubmission(71);
+      acceptSubmission(71, "peer-draft-send", "peer B");
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...activeSnapshot(71), draft: "" },
+      });
     });
     await flushAnimationFrames();
     expect(manager!.draftView).toBeNull();
@@ -7164,8 +7175,9 @@ describe("submission acknowledgement routing", () => {
             attached.onTextChange("");
             break;
           case "submit":
+            testState.uuid = "attachment-send";
             attached.onSubmit(attached.text, entry.images);
-            acceptSubmission(71);
+            acceptSubmission(71, "attachment-send", attached.text);
             break;
           case "external delete":
             connection.onControlMessage?.({ type: "task_deleted", tid: 71 });
@@ -7196,10 +7208,11 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
 
     await act(() => {
+      testState.uuid = "receipt-send";
       attached.onSubmit("draft to delete", []);
     });
     testState.hidden = false;
-    acceptSubmission(71);
+    acceptSubmission(71, "receipt-send", "draft to delete");
     connection.onControlMessage?.({
       type: "draft_updated",
       tid: 71,

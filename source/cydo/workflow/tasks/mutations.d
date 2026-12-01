@@ -2806,12 +2806,13 @@ unittest
 		SessionSubmissionCancelled;
 	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord, QuestionState;
 	import cydo.domain.task_types.catalog : TaskTypeCatalog;
+	import cydo.domain.tasks.model : TurnClaim;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : TranslatedEvent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
-	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
+	import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend, WorkflowToolsHost;
 
 	static class DeferredSession : AgentSession
 	{
@@ -2996,7 +2997,7 @@ unittest
 		AgentSession[] deliveries;
 		int[] acknowledgedQuestions;
 		int mailboxWakes;
-		auto mailbox = new WorkflowToolsBackend(WorkflowToolsHost(
+		auto mailbox = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: &getTask,
 			shuttingDown: () => false,
 			loadTaskDeps: () => cast(PersistedBatch[]) null,
@@ -3010,12 +3011,14 @@ unittest
 			systemKeyword: () => "CYDO",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars,
 				string bodyVar) => "{}",
-			sendPreparedKnownSystemMessage: (int, AgentSession target,
-				const(ContentBlock)[] blocks, string, string nonce) {
+			sendPreparedKnownSystemMessage: (int, AgentSession target, TurnClaim claim,
+				const(ContentBlock)[] blocks, string, string nonce, void delegate(TaskData*) commit) {
 				assert(nonce == "answer:1" && blocks.length == 1);
 				assert(blocks[0].text.canFind("mailbox reply"));
 				assert(readText(path) == retained);
 				deliveries ~= target;
+				if (commit !is null) commit(&task);
+				task.turns.accept(claim);
 				return resolve(SubmissionOutcome());
 			},
 			persistDeleteQuestion: (int qid) { acknowledgedQuestions ~= qid; },

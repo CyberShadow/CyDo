@@ -16,10 +16,27 @@ struct MailboxEvent
 
 struct Mailbox
 {
+	private ulong pushes_, parkedAt_ = ulong.max;
+	@property ulong pushes() const { return pushes_; }
+	@property bool parked() const { return parkedAt_ == pushes_; }
+
 	MailboxEvent[] events;
 	Promise!MailboxEvent[] waiters;
 
 	void push(MailboxEvent event)
+	{
+		++pushes_;
+		enqueue(event);
+	}
+
+	// A refusal parks only until a genuine push after the attempted sequence.
+	void park(ulong attempted)
+	{
+		assert(attempted <= pushes_);
+		parkedAt_ = attempted;
+	}
+
+	private void enqueue(MailboxEvent event)
 	{
 		if (waiters.length)
 		{
@@ -35,7 +52,7 @@ struct Mailbox
 	{
 		while (taken.length && hasWaiter)
 		{
-			push(taken[0]);
+			enqueue(taken[0]);
 			taken = taken[1 .. $];
 		}
 		events = taken ~ events;
@@ -102,4 +119,38 @@ unittest
 	mailbox.release(new Exception("ended"));
 	drainNextTicks();
 	assert(rejectedFirst && rejectedSecond && !mailbox.hasWaiter);
+}
+
+@("Mailbox parking tracks pushes independently of queue contents")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.foundation.testing : drainNextTicks;
+
+	Mailbox mailbox;
+	auto event = MailboxEvent(MailboxEvent.Kind.question);
+	auto attempted = mailbox.pushes;
+	mailbox.park(attempted);
+	assert(mailbox.parked);
+	mailbox.putBack([event]);
+	assert(mailbox.parked);
+	mailbox.take().ignoreResult();
+	mailbox.push(event);
+	assert(!mailbox.parked);
+	mailbox.park(attempted);
+	assert(!mailbox.parked);
+	mailbox.take().ignoreResult();
+	bool received;
+	mailbox.take().then((MailboxEvent taken) {
+		assert(taken == event);
+		received = true;
+	}).ignoreResult();
+	attempted = mailbox.pushes;
+	mailbox.push(event);
+	mailbox.park(attempted);
+	assert(mailbox.empty && !mailbox.parked);
+	drainNextTicks();
+	assert(received);
+	assertThrown!AssertError(mailbox.park(mailbox.pushes + 1));
 }

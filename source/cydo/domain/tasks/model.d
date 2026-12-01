@@ -17,7 +17,7 @@ import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue, StateQueue;
 
 import cydo.agent.contract : FileRevertPreview;
-import cydo.agent.session : AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
@@ -1120,15 +1120,204 @@ struct GeneratedSuggestions
 	string traceId;
 }
 
-package(cydo) final class MailboxDeliveryClaim
-{
-	bool pumpBlocked;
-}
-
 struct BrowserSubmissionRejection
 {
 	BrowserSubmissionRejectionKind kind;
 	string reason;
+}
+
+final class TurnClaim
+{
+	private bool settled_, accepted_;
+	@property bool accepted() const { return accepted_; }
+}
+
+struct TurnResult
+{
+	string failureReason;
+	bool failedYield, batchWaiting;
+}
+
+struct TurnLedger
+{
+	private size_t pending_;
+	private bool turnOpen_;
+	// Owed idle effects are replaced by the next result or dropped on detach.
+	private Nullable!TurnResult owed_;
+	private bool[string] remindedBackgroundWork_;
+
+	@property bool quiescent() const { return pending_ == 0 && !turnOpen_; }
+	@property bool busy() const { return !quiescent; }
+	version (unittest) @property bool turnOpen() const { return turnOpen_; }
+
+	TurnClaim claim()
+	{
+		++pending_;
+		return new TurnClaim;
+	}
+
+	void accept(TurnClaim claim)
+	{
+		release(claim);
+		claim.accepted_ = true;
+		turnOpen_ = true;
+	}
+
+	bool release(TurnClaim claim)
+	{
+		assert(!claim.settled_ && pending_ > 0);
+		claim.settled_ = true;
+		--pending_;
+		return quiescent;
+	}
+
+	bool observeTurn()
+	{
+		bool wasClosed = !turnOpen_;
+		turnOpen_ = true;
+		return wasClosed;
+	}
+
+	void turnResult(TurnResult result)
+	{
+		turnOpen_ = false;
+		owed_ = result;
+	}
+	Nullable!TurnResult takeResult()
+	{
+		assert(quiescent);
+		auto result = owed_;
+		owed_.nullify();
+		return result;
+	}
+	version (unittest) void closeTurnForTest() { turnOpen_ = false; }
+
+	bool detach()
+	{
+		bool wasOpen = turnOpen_;
+		turnOpen_ = false;
+		owed_.nullify();
+		remindedBackgroundWork_ = null;
+		return wasOpen;
+	}
+
+	bool remindBackgroundWork(const(BackgroundWork)[] running)
+	{
+		bool anyNew;
+		foreach (work; running)
+		{
+			anyNew |= work.id !in remindedBackgroundWork_;
+			remindedBackgroundWork_[work.id] = true;
+		}
+		return anyNew;
+	}
+}
+
+@("A turn claim opens a turn until its result")
+unittest
+{
+	TurnLedger ledger;
+	auto claim = ledger.claim();
+	assert(ledger.busy && !ledger.turnOpen);
+	ledger.accept(claim);
+	assert(claim.accepted && ledger.busy && ledger.turnOpen);
+	ledger.closeTurnForTest();
+	assert(ledger.quiescent);
+}
+
+@("Releasing a claim settles only when there is no other work")
+unittest
+{
+	TurnLedger ledger;
+	assert(ledger.release(ledger.claim()));
+	auto first = ledger.claim();
+	auto second = ledger.claim();
+	ledger.accept(first);
+	ledger.closeTurnForTest();
+	assert(ledger.busy);
+	assert(ledger.release(second));
+}
+
+@("A turn claim settles exactly once")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	TurnLedger ledger;
+	auto released = ledger.claim();
+	assert(ledger.release(released));
+	auto accepted = ledger.claim();
+	assertThrown!AssertError(ledger.release(released));
+	ledger.accept(accepted);
+	auto pending = ledger.claim();
+	assertThrown!AssertError(ledger.release(accepted));
+	assertThrown!AssertError(ledger.accept(accepted));
+	ledger.release(pending);
+}
+
+@("An observed turn detaches without cancelling pending claims")
+unittest
+{
+	TurnLedger ledger;
+	assert(ledger.observeTurn());
+	assert(!ledger.observeTurn());
+	auto pending = ledger.claim();
+	assert(ledger.detach());
+	assert(ledger.busy && !ledger.turnOpen);
+	assert(!ledger.detach());
+	assert(ledger.release(pending));
+}
+
+@("Each piece of background work gets one reminder per session")
+unittest
+{
+	TurnLedger ledger;
+	BackgroundWork a, b;
+	a.id = "a";
+	b.id = "b";
+	assert(ledger.remindBackgroundWork([a]));
+	assert(!ledger.remindBackgroundWork([a]));
+	assert(ledger.remindBackgroundWork([a, b]));
+	ledger.detach();
+	assert(ledger.remindBackgroundWork([a]));
+}
+
+version (unittest) SubmissionOutcome receiveForTest(TaskData* task, TurnClaim claim,
+	SubmissionOutcome outcome, bool targetOwnsSession, void delegate(TaskData*) commit)
+{
+	if (outcome.rejection !is null)
+		return outcome;
+	if (!targetOwnsSession)
+		return SubmissionOutcome(new SessionSubmissionCancelled("session ended before acceptance"));
+	if (commit !is null)
+		commit(task);
+	task.turns.accept(claim);
+	return outcome;
+}
+
+@("Owed turn results survive claims, are replaced by later results, and clear at detach")
+unittest
+{
+	TurnLedger ledger;
+	auto first = TurnResult("first", false, true);
+	auto second = TurnResult("second", true, false);
+	ledger.turnResult(first);
+	assert(ledger.takeResult().get == first && ledger.takeResult().isNull);
+	auto a = ledger.claim();
+	auto b = ledger.claim();
+	ledger.accept(a);
+	ledger.turnResult(first);
+	assert(ledger.busy && ledger.release(b));
+	assert(ledger.takeResult().get == first);
+	ledger.turnResult(first);
+	auto c = ledger.claim();
+	ledger.detach();
+	assert(ledger.busy && ledger.release(c) && ledger.takeResult().isNull);
+	ledger.turnResult(first);
+	ledger.accept(ledger.claim());
+	ledger.turnResult(second);
+	assert(ledger.takeResult().get == second);
 }
 
 struct TaskData
@@ -1224,7 +1413,8 @@ struct TaskData
 	StateQueue!ArchiveState* archiveQueue;
 	bool archiving;  // true while an archive/unarchive transition is in progress
 	Promise!ProcessState killPromise;  // non-null during active Dead transition
-	bool isProcessing = false;
+	TurnLedger turns;
+	@property bool processing() const { return turns.busy && !hasPendingQuestion; }
 	bool hadTurnResult = false;    // true after first turn/result in this session lifetime
 	bool lastTurnFailed = false;   // is_error of the most recent turn/result (terminal agent error)
 	/// An explicit Kill targets this session directly or through its shared owner.
@@ -1238,7 +1428,6 @@ struct TaskData
 	ulong sessionIncarnation;
 	bool exitRequested;
 	bool ending;
-	package(cydo) MailboxDeliveryClaim mailboxDelivery;
 	package(cydo) ulong mailboxTerminalGeneration;
 	bool needsAttention = false;
 	bool hasPendingQuestion = false;
@@ -1436,6 +1625,11 @@ struct TaskData
 		assert(correlationId !in appServerAcceptedSubmissions,
 			"duplicate app-server accepted correlation key");
 		appServerAcceptedSubmissions[correlationId] = AppServerAcceptedSubmission(generation, browserOriginated);
+	}
+
+	version (unittest) bool hasAppServerAcceptedCorrelationForTest(string correlationId)
+	{
+		return (correlationId in appServerAcceptedSubmissions) !is null;
 	}
 
 	bool consumeAppServerAcceptedCorrelation(string correlationId, ulong generation)

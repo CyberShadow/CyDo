@@ -1,6 +1,8 @@
 module cydo.workflow.sessions.task_runner;
 
-version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
+version (unittest) import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend;
+
+version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
 
 
 import std.conv : to;
@@ -21,7 +23,7 @@ import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SessionSubmissionCancelled, TaskWakeFailed;
+	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -44,7 +46,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 import cydo.agent.drivers.claude : ClaudeCodeSession, ToolPermissionRequest;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState,
-	TaskProcessQueue, TaskWakeWrite,
+	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnResult, submitThroughWake,
 	TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -63,7 +65,6 @@ import cydo.domain.task_types.definition : TaskTypeDef, formatCompactSingletonTo
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
-version (unittest) import cydo.agent.session : SubmissionOutcome;
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (unittest) import std.process : execute;
 version (unittest) import std.string : strip;
@@ -394,7 +395,7 @@ struct TaskSessionRunnerHost
 		finalReconcileJsonlIfPresent;
 	void delegate(int tid) stopJsonlWatch;
 	void delegate(int tid) broadcastHistoryOperations;
-	Promise!void delegate(int tid, AgentSession target, bool retryToolCall) sendSystemRestartNudge;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, bool retryToolCall) sendSystemRestartNudge;
 	int[] delegate() snapshotTaskIds;
 	bool delegate(const TaskData* td) isSingletonTask;
 	bool delegate(int tid) hasRestoredWork;
@@ -519,7 +520,7 @@ class TaskSessionRunner
 
 	private void completeIdleSubtask(TaskData* task)
 	{
-		assert(task.relationType == "subtask" && !task.isProcessing);
+		assert(task.relationType == "subtask" && task.turns.quiescent);
 		host_.persistResultText(task.tid, task.resultText);
 		host_.transitionTaskFrom(task.tid,
 			[TaskStatus.active, TaskStatus.alive, TaskStatus.waiting],
@@ -1413,10 +1414,6 @@ public:
 		if (taskAgent.lastMcpConfigPath.length > 0)
 			td.launch.sandbox.tempFiles ~= taskAgent.lastMcpConfigPath;
 
-		// The background work (by id) the agent of this session has been
-		// asked about: whether it is waiting for it or forgot it.
-		bool[string] remindedBackgroundWork;
-
 		session.onOutput = (TranslatedEvent ev) {
 			auto stored = tid in sessions_;
 			if (stored is null || *stored !is session)
@@ -1453,7 +1450,6 @@ public:
 				return;
 			}
 
-			current.isProcessing = false;
 			current.hadTurnResult = true;
 			host_.touchAndPersistLastActive(tid);
 			current.compactionReminderInFlight = false;
@@ -1481,6 +1477,10 @@ public:
 			auto failureReason = current.lastTurnFailed
 				? turnFailureReason(ev.translated, turnText) : null;
 			bool failedYield = inYieldGateWindow(current) && current.lastTurnFailed && awaited;
+			bool wasBusy = current.turns.busy;
+			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
+			if (wasBusy && current.turns.quiescent)
+				host_.publishTaskSnapshot(tid);
 			if (failedYield)
 			{
 				// Terminal cleanup fails unpresented Asks with the child-ended notice.
@@ -1500,85 +1500,13 @@ public:
 			else
 				current.resultText = turnText;
 
-			if (sessionEnding(tid))
-				return;
-
-			if (host_.pump(tid) || current.mailboxDelivery !is null)
+			// A pending claim settles with this result.
+			if (current.turns.busy)
 			{
 				host_.publishTaskSnapshot(tid);
 				return;
 			}
-
-			// The agent ended its turn with work still running in the
-			// background. Either it waits for that work (it starts a turn of
-			// its own when the work reports) or it forgot about it, and only
-			// the agent can tell: ask it, once per piece of work. An agent
-			// that ends its turn again with nothing new running is waiting.
-			// Only an accepted continuation (which ends this session whatever
-			// it left running) and a failed turn are final regardless.
-			auto running = session.backgroundWork;
-			if (running.length > 0 && current.pendingContinuation is null
-				&& !current.lastTurnFailed)
-			{
-				import std.algorithm : all;
-
-				if (!running.all!(work => work.id in remindedBackgroundWork))
-				{
-					foreach (work; running)
-						remindedBackgroundWork[work.id] = true;
-					host_.sendBackgroundWorkReminder(tid, session, running);
-					host_.publishTaskSnapshot(tid);
-				}
-				else if (current.status == TaskStatus.waiting)
-					host_.publishTaskSnapshot(tid);
-				else
-					host_.transitionTaskFrom(tid,
-						[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
-						TaskNotificationChange.preserve);
-				return;
-			}
-
-			bool consumerWaiting = batchWaiting
-				|| current.pendingContinuation !is null || hasOnYield;
-			bool completesOnIdle = !consumerWaiting && current.relationType == "subtask"
-				&& !host_.shuttingDown();
-			// An accepted continuation owns the turn result and any owed question.
-			if (!failedYield && current.lastTurnFailed && current.pendingContinuation is null
-				&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
-				host_.failPresentedChildQuestions(tid, failureReason);
-
-			bool canRemind = !current.lastTurnFailed && (completesOnIdle
-				|| (consumerWaiting && current.pendingContinuation is null));
-			if (canRemind && current.mailboxDelivery is null
-				&& !sessionEnding(tid) && host_.sendPendingChildAnswerReminder(tid, session))
-			{
-				host_.publishTaskSnapshot(tid);
-				return;
-			}
-			if (consumerWaiting)
-			{
-				if (awaited && current.lastTurnFailed && !failedYield)
-					settleFailedOutcome(tid, failureReason, failedTurnSubject);
-				else if (awaited && !current.lastTurnFailed)
-					beginYieldWindow(current);
-				// Terminal cleanup can claim a mailbox delivery during settlement.
-				if (current.mailboxDelivery is null)
-					requestDead(tid).ignoreResult();
-			}
-			else if (host_.shuttingDown()) return;
-			else if (completesOnIdle)
-			{
-				// A settled child keeps its completed status after a follow-up.
-				completeIdleSubtask(current);
-				requestDead(tid).ignoreResult();
-			}
-			else
-			{
-				host_.onTaskTurnCompletedAlive(tid);
-				return;
-			}
-
-			host_.publishTaskSnapshot(tid);
+			settleIdle(tid);
 		};
 
 		session.onReaped = {
@@ -1693,9 +1621,12 @@ public:
 			auto current = host_.getTask(tid);
 			if (current !is null)
 			{
-				if (current.isProcessing)
+				if (current.turns.detach())
+				{
 					host_.touchAndPersistLastActive(tid);
-				current.isProcessing = false;
+					if (current.turns.quiescent)
+						host_.publishTaskSnapshot(tid);
+				}
 				current.turnWorkingTs = 0;
 				current.compactionReminderInFlight = false;
 				current.ending = false;
@@ -2118,8 +2049,127 @@ public:
 
 	void resumeActiveTask(int tid, bool retryToolCall)
 	{
-		observeRecoveryAttempt(tid, wakeSession(tid, (AgentSession target) =>
-			host_.sendSystemRestartNudge(tid, target, retryToolCall)));
+		auto claim = claimTurn(tid);
+		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeSession(wakeTid, write),
+			tid, target => host_.sendSystemRestartNudge(tid, target, claim, retryToolCall))
+			.then((SubmissionOutcome outcome) {
+				if (cast(TaskWakeFailed) outcome.rejection)
+					settleRecoveryWakeFailure(tid);
+				settleClaim(tid, claim, outcome);
+			}).except(&failFast).ignoreResult();
+	}
+
+	TurnClaim claimTurn(int tid)
+	{
+		auto task = requireTask(tid, "Turn claim requires a live task");
+		bool wasIdle = task.turns.quiescent;
+		auto claim = task.turns.claim();
+		if (wasIdle)
+			host_.publishTaskSnapshot(tid);
+		return claim;
+	}
+
+	void settleClaim(int tid, TurnClaim claim, SubmissionOutcome outcome)
+	{
+		if (claim.accepted)
+		{
+			assert(outcome.rejection is null);
+			return;
+		}
+		auto task = host_.getTask(tid);
+		if (task is null || !task.turns.release(claim))
+			return;
+		host_.publishTaskSnapshot(tid);
+		settleIdle(tid);
+	}
+
+	private void settleIdle(int tid)
+	{
+		auto current = requireTask(tid, "Idle settlement requires a live task");
+		assert(current.turns.quiescent);
+		if (host_.shuttingDown() || sessionEnding(tid) || host_.pump(tid))
+			return;
+		auto owed = current.turns.takeResult();
+		auto result = owed.get(TurnResult(failedTurnSubject, false, host_.hasLiveBatchOwner(tid)));
+
+		auto session = sessionForTask(tid);
+		if (session is null)
+			return;
+		if (owed.isNull && exitKeepsStatus(current.status))
+		{
+			requestDead(tid).ignoreResult();
+			host_.publishTaskSnapshot(tid);
+			return;
+		}
+
+		bool hasOnYield = taskHasOnYield(current);
+		bool awaited = result.batchWaiting && current.pendingContinuation is null && !hasOnYield;
+
+		// The agent ended its turn with work still running in the
+		// background. Either it waits for that work (it starts a turn of
+		// its own when the work reports) or it forgot about it, and only
+		// the agent can tell: ask it, once per piece of work. An agent
+		// that ends its turn again with nothing new running is waiting.
+		// Only an accepted continuation (which ends this session whatever
+		// it left running) and a failed turn are final regardless.
+		auto running = session.backgroundWork;
+		if (running.length > 0 && current.pendingContinuation is null
+			&& !current.lastTurnFailed)
+		{
+			if (current.turns.remindBackgroundWork(running))
+			{
+				host_.sendBackgroundWorkReminder(tid, session, running);
+				host_.publishTaskSnapshot(tid);
+			}
+			else if (current.status == TaskStatus.waiting)
+				host_.publishTaskSnapshot(tid);
+			else
+				host_.transitionTaskFrom(tid,
+					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
+					TaskNotificationChange.preserve);
+			return;
+		}
+
+		bool consumerWaiting = result.batchWaiting
+			|| current.pendingContinuation !is null || hasOnYield;
+		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask"
+			&& !host_.shuttingDown();
+		// An accepted continuation owns the turn result and any owed question.
+		if (!result.failedYield && current.lastTurnFailed && current.pendingContinuation is null
+			&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
+			host_.failPresentedChildQuestions(tid, result.failureReason);
+
+		bool canRemind = !current.lastTurnFailed && (completesOnIdle
+			|| (consumerWaiting && current.pendingContinuation is null));
+		if (canRemind && host_.sendPendingChildAnswerReminder(tid, session))
+		{
+			host_.publishTaskSnapshot(tid);
+			return;
+		}
+		if (consumerWaiting)
+		{
+			if (awaited && current.lastTurnFailed && !result.failedYield)
+				settleFailedOutcome(tid, result.failureReason, failedTurnSubject);
+			else if (awaited && !current.lastTurnFailed)
+				beginYieldWindow(current);
+			// Terminal cleanup can claim a mailbox delivery during settlement.
+			if (current.turns.quiescent)
+				requestDead(tid).ignoreResult();
+		}
+		else if (host_.shuttingDown()) return;
+		else if (completesOnIdle)
+		{
+			// A settled child keeps its completed status after a follow-up.
+			completeIdleSubtask(current);
+			requestDead(tid).ignoreResult();
+		}
+		else if (!owed.isNull)
+		{
+			host_.onTaskTurnCompletedAlive(tid);
+			return;
+		}
+
+		host_.publishTaskSnapshot(tid);
 	}
 
 	void linkWorktreeFiles(const TaskData* td)
@@ -2153,10 +2203,9 @@ private:
 	/// The agent of task `tid` is working on a turn.
 	private void assistantTurnWorkObserved(int tid, TaskData* current)
 	{
-		bool processingChanged = !current.isProcessing;
+		bool processingChanged = current.turns.observeTurn();
 		if (processingChanged)
 		{
-			current.isProcessing = true;
 			host_.touchAndPersistLastActive(tid);
 		}
 		// A turn can start without CyDo having just sent anything: the
@@ -2176,22 +2225,16 @@ private:
 		onNextTick(socketManager, { throw e; });
 	}
 
-	void observeRecoveryAttempt(int tid, Promise!void attempt)
+	void settleRecoveryWakeFailure(int tid)
 	{
-		attempt.then({}, (Exception e) {
-			if (cast(SessionSubmissionCancelled) e)
-				return;
-			auto current = host_.getTask(tid);
-			assert(current !is null,
-				"Recovered delivery attempt rejected after its task disappeared");
-			if (current.status == TaskStatus.active || current.status == TaskStatus.alive)
-				host_.transitionTaskFrom(tid,
-					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
-					TaskNotificationChange.preserve);
-			assert(current.status == TaskStatus.waiting
-				|| current.status == TaskStatus.failed,
-				"Recovered delivery rejection escaped its process owner state");
-		}).except(&failFast).ignoreResult();
+		auto current = requireTask(tid, "Recovered delivery attempt rejected after its task disappeared");
+		if (current.status == TaskStatus.active || current.status == TaskStatus.alive)
+			host_.transitionTaskFrom(tid,
+				[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
+				TaskNotificationChange.preserve);
+		assert(current.status == TaskStatus.waiting
+			|| current.status == TaskStatus.failed,
+			"Recovered delivery rejection escaped its process owner state");
 	}
 
 	TaskData* requireTask(int tid, string message)
@@ -2463,6 +2506,7 @@ unittest
 				return &task;
 			},
 			snapshotTaskIds: () => [tid],
+			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => singleton,
 			hasRestoredWork: (int id) => restoredWork,
 			transitionTask: (int id, TaskStatus from, TaskStatus to,
@@ -2471,10 +2515,11 @@ unittest
 				assert(notification == TaskNotificationChange.preserve);
 				task.status = to;
 			},
-			sendSystemRestartNudge: (int id, AgentSession target, bool retryToolCall) {
+			sendSystemRestartNudge: (int id, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(id == tid);
 				nudges ~= retryToolCall;
-				return resolve();
+				task.turns.accept(claim);
+				return resolve(SubmissionOutcome());
 			},
 		));
 
@@ -2510,7 +2555,7 @@ unittest
 	TaskData[int] tasks;
 	tasks[parentTid] = TaskData(parentTid, "local", "/tmp/cydo-late-tool-announcement");
 	tasks[parentTid].status = TaskStatus.active;
-	tasks[parentTid].isProcessing = true;
+	tasks[parentTid].turns.observeTurn();
 
 	string[] log;
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
@@ -2549,16 +2594,16 @@ unittest
 	assert(log == []);
 
 	// An AskUserQuestion call stops the task's processing the same way.
-	tasks[parentTid].isProcessing = false;
+	tasks[parentTid].turns.closeTurnForTest();
 	output(`{"type":"item/started","item_id":"call_2","item_type":"tool_use",`
 		~ `"name":"AskUserQuestion","tool_server":"cydo","tool_source":"mcp"}`);
-	assert(!tasks[parentTid].isProcessing);
+	assert(!tasks[parentTid].turns.busy);
 	assert(log == []);
 
 	// Codex gave up on the call and went on with its turn.
 	output(`{"type":"item/started","item_id":"text_1","item_type":"text"}`);
 	assert(tasks[parentTid].status == TaskStatus.active);
-	assert(tasks[parentTid].isProcessing);
+	assert(tasks[parentTid].turns.busy);
 	assert(log == ["last-active", "status:active"]);
 
 	// The usual order: the announcement precedes the call, in an active turn.
@@ -3732,7 +3777,7 @@ unittest
 	auto agent = new SynchronousCloseTestAgent;
 	assertRunnerMcpConfigCleanup("cydo-task-runner-processing-exit", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
-			(*tasks)[1].isProcessing = true;
+			(*tasks)[1].turns.observeTurn();
 			runner.endTask(1);
 			drainNextTicks();
 			assert(*lifecycle == ["open", "last-active", "fail", "close", "close"]);
@@ -3750,7 +3795,7 @@ unittest
 			auto task = &(*tasks)[1];
 			task.status = TaskStatus.active;
 			task.relationType = "subtask";
-			task.isProcessing = true;
+			task.turns.observeTurn();
 			enum turnStart = 42;
 			enum turnEnd = 43;
 			auto persistence = Persistence(":memory:", false);
@@ -3759,7 +3804,7 @@ unittest
 			int writes;
 			runner.host_.touchAndPersistLastActive = (int tid) {
 				assert(tid == task.tid && task.status == TaskStatus.active);
-				assert(!task.isProcessing);
+				assert(task.turns.turnOpen);
 				persistence.setLastActive(tid, turnEnd);
 				++writes;
 			};
@@ -3782,7 +3827,8 @@ unittest
 		assertRunnerMcpConfigCleanup(processing ? "cydo-task-runner-processing-shutdown"
 			: "cydo-task-runner-idle-shutdown", "claude", "CYDO_CLAUDE_BIN", agent,
 			false, (runner, tasks, lifecycle) {
-				(*tasks)[1].isProcessing = processing;
+				if (processing)
+					(*tasks)[1].turns.observeTurn();
 				runner.endTask(1);
 				runner.shutdownSessions();
 				drainNextTicks();
@@ -3806,7 +3852,7 @@ unittest
 			: "cydo-task-runner-resume-idle", "claude", "CYDO_CLAUDE_BIN", agent,
 			false, (runner, tasks, lifecycle) {
 				auto task = &(*tasks)[1];
-				task.isProcessing = true;
+				task.turns.observeTurn();
 				task.compactionReminderInFlight = true;
 				auto retiring = agent.session;
 				retiring.exitOnClose = false;
@@ -3819,16 +3865,16 @@ unittest
 				retiring.end(EndMode.finishTurn);
 				assert(*lifecycle == ["open", "fail", "close", "last-active", "fail", "close", "close"],
 					(*lifecycle).to!string);
-				assert(!task.isProcessing && !task.compactionReminderInFlight);
+				assert(!task.turns.busy && !task.compactionReminderInFlight);
 				assert(task.killPromise is null);
 
 				drainNextTicks();
 				assert(agent.session !is retiring && runner.sessionForTask(1) is agent.session);
-				assert(!task.isProcessing);
+				assert(!task.turns.busy);
 				if (replacementWorks)
 				{
 					runner.assistantTurnWorkObserved(1, task);
-					assert(task.isProcessing);
+					assert(task.turns.busy);
 					assert((*lifecycle).count("last-active") == 2);
 					runner.assistantTurnWorkObserved(1, task);
 					assert((*lifecycle).count("last-active") == 2);
@@ -3848,9 +3894,9 @@ unittest
 	assertRunnerMcpConfigCleanup("cydo-task-runner-unprompted-work", "claude",
 		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
 			auto task = &(*tasks)[1];
-			assert(!task.isProcessing);
+			assert(!task.turns.busy);
 			runner.assistantTurnWorkObserved(1, task);
-			assert(task.isProcessing);
+			assert(task.turns.busy);
 			assert(*lifecycle == ["open", "last-active"]);
 
 			runner.assistantTurnWorkObserved(1, task);
@@ -3905,7 +3951,7 @@ version (unittest) private void assertPermissionPromptTeardown(PermissionTeardow
 			string[] shown;
 			int clears;
 			bool[] attentionWrites;
-			backend = new WorkflowToolsBackend(WorkflowToolsHost(
+			backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 				getTask: (int tid) => tid in *tasks,
 				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {
@@ -5137,7 +5183,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 				tasks[3].parentTid = 1;
 				tasks[3].status = TaskStatus.active;
 				persistence.addTaskDep(1, 3, 1, 0);
-				backend = new WorkflowToolsBackend(WorkflowToolsHost(
+				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
 					tasksShareWorkspace: (int asker, int answerer) => true,
@@ -5167,23 +5213,29 @@ version (unittest) private void assertYieldGateRunnerCase(
 						vars[path == "prompts/follow_up_from_parent.md" ? "message" : "question"],
 					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 						string subject, string[string] vars, string bodyVar) => "{}",
-					sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
-						string meta, string nonce) {
+					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
+						string meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == 1 && blocks.length == 1);
 						if (nonce == "batch:1")
 						{
 							batchSends ~= blocks[0].text;
-							return batchAcceptance;
+							return batchAcceptance.then((SubmissionOutcome outcome) =>
+								receiveForTest(&tasks[tid], claim, outcome,
+									runner.sessionForTask(tid) is target && !runner.sessionEnding(tid), commit));
 						}
 						tasks[tid].status = TaskStatus.active;
 						presented ~= blocks[0].text;
+						if (commit !is null) commit(&tasks[tid]);
+						tasks[tid].turns.accept(claim);
 						return resolve(SubmissionOutcome());
 					},
-					sendTaskMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
-						const(ContentBlock)[] broadcastContent, string meta, string nonce) {
+					sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
+						const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == 1 && blocks.length == 1);
 						reminders ~= blocks[0].text;
-						return reminderAcceptance;
+						return reminderAcceptance.then((SubmissionOutcome outcome) =>
+							receiveForTest(&tasks[tid], claim, outcome,
+								runner.sessionForTask(tid) is target && !runner.sessionEnding(tid), commit));
 					},
 				));
 
@@ -5202,7 +5254,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 					import std.format : format;
 
 					// This fixture only drives the answerer's session.
-					tasks[2].isProcessing = true;
+					tasks[2].turns.observeTurn();
 					if (continuation)
 						tasks[1].pendingContinuation = new PendingContinuation(
 							PendingContinuation.Kind.switchMode, "next");
@@ -5235,7 +5287,9 @@ version (unittest) private void assertYieldGateRunnerCase(
 					auto questions = persistence.loadQuestions();
 					assert(questions.length == 1 && questions[0].reminded);
 					// The asker receives the failure through its outstanding Ask.
-					tasks[2].isProcessing = true;
+					tasks[2].turns.observeTurn();
+					reminderAcceptance.fulfill(SubmissionOutcome());
+					drainNextTicks();
 					agent.session.result(false, "I finished verifying the report.");
 					socketManager.loop();
 					assert(reminders.length == 1);
@@ -5251,12 +5305,14 @@ version (unittest) private void assertYieldGateRunnerCase(
 				tasks[3].resultText = "sibling batch result";
 				assert(backend.recordChildTerminal(3));
 				drainNextTicks();
-				assert(batchSends.length == 1 && batchSends[0].canFind("sibling batch result"));
+				assert(batchSends.length == 0);
 
 				reminderAcceptance.fulfill(SubmissionOutcome());
 				drainNextTicks();
-				// The reminder turn ends while the claimed batch is still awaiting acceptance.
+				assert(batchSends.length == 0);
 				agent.session.result();
+				drainNextTicks();
+				assert(batchSends.length == 1 && batchSends[0].canFind("sibling batch result"));
 				assert(reminders.length == 1, "the claimed batch must take priority over another reminder");
 				assert(!tasks[1].processQueue.deadPending && !agent.session.stdinClosed);
 				assert(persistence.loadTaskDeps().length == 1);
@@ -5293,7 +5349,7 @@ version (unittest) private void assertYieldGateRunnerCase(
 
 				int wakeRequests;
 				string[] preparedAnswers;
-				backend = new WorkflowToolsBackend(WorkflowToolsHost(
+				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
 					persistTaskDepResult: &persistence.setTaskDepResult,
@@ -5310,18 +5366,20 @@ version (unittest) private void assertYieldGateRunnerCase(
 					systemKeyword: () => "SYSTEM",
 					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 						string subject, string[string] vars, string bodyVar) => "{}",
-					sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
-						string meta, string nonce) {
+					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
+						string meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == 1 && blocks.length == 1);
 						assert(nonce == "answer:" ~ qid.to!string);
 						preparedAnswers ~= blocks[0].text;
+						if (commit !is null) commit(&tasks[tid]);
+						tasks[tid].turns.accept(claim);
 						return resolve(SubmissionOutcome());
 					},
 					onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 				));
 				runner.resumeTask(1).ignoreResult();
 				drainNextTicks();
-				tasks[1].isProcessing = true;
+				tasks[1].turns.observeTurn();
 				backend.rebuildWaits();
 				assert(backend.hasLiveBatchOwner(1) && backend.hasBatchChild(1));
 				assert(backend.hasRestoredWork(1));
@@ -5822,6 +5880,7 @@ version (unittest) private struct RecordedYieldProbe
 	bool missingSwitchTemplate;
 	bool blankSwitchFailure;
 	bool failedFirstTurn;
+	bool deferredFirstFailure, deferredGateFailure, refusedCleanupDelivery;
 	bool queuedAsk;
 	bool presentedAsk;
 	bool nestedBatch;
@@ -5905,13 +5964,16 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		}
 		WorkflowToolsBackend makeBackend()
 		{
-			return new WorkflowToolsBackend(WorkflowToolsHost(
+			return makeTestWorkflowToolsBackend(WorkflowToolsHost(
 				getTask: (int tid) => withTestProcessQueue(tid in tasks),
 				tasksShareWorkspace: (int from, int to) => true,
 				persistInsertQuestion: &persistence.insertQuestion,
 				persistDeleteQuestion: &persistence.deleteQuestion,
 				persistAnswerQuestion: &persistence.answerQuestion,
 				broadcastTaskUpdate: (int tid) {},
+				settleClaim: probe.refusedCleanupDelivery
+					? (int tid, TurnClaim claim, SubmissionOutcome outcome) { runner.settleClaim(tid, claim, outcome); }
+					: null,
 				appendTaskDiagnostic: (int tid, string subject, string body) {},
 				settleFailedOutcome: (int tid, string reason, string fallback) =>
 					runner.settleFailedOutcome(tid, reason, fallback),
@@ -5928,12 +5990,15 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				},
 				readPromptFile: (string file, string path, string[string] vars) => vars["message"],
 				onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
-				sendTaskMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks, const(ContentBlock)[] broadcast,
-					string meta, string nonce) {
+				sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(ContentBlock)[] broadcast,
+					string meta, string nonce, void delegate(TaskData*) commit) {
 					assert(tid == 2 && blocks.length == 1);
 					childSubmissions ~= blocks[0].text;
-					return probe.modeSwitch == RecordedSwitch.rejectedPrompt
-						? successorSubmission : resolve(SubmissionOutcome());
+					if (probe.modeSwitch == RecordedSwitch.rejectedPrompt)
+						return successorSubmission;
+					if (commit !is null) commit(&tasks[tid]);
+					tasks[tid].turns.accept(claim);
+					return resolve(SubmissionOutcome());
 				},
 				outputPath: (const TaskData* td) => outputPath,
 				taskProducesCommitOutput: (string path, string type) => false,
@@ -5956,20 +6021,25 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				},
 				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 					string subject, string[string] vars, string bodyVar) => "{}",
-				sendPreparedKnownSystemMessage: (int tid, AgentSession target, const(ContentBlock)[] blocks,
-					string meta, string nonce) {
+				sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
+					string meta, string nonce, void delegate(TaskData*) commit) {
 					assert(blocks.length == 1);
 					if (tid == 2)
 					{
 						childSubmissions ~= blocks[0].text;
-						child.isProcessing = true;
+						if (probe.refusedCleanupDelivery && child.status == TaskStatus.failed)
+							return resolve(SubmissionOutcome(new Exception("cleanup delivery refused")));
+						if (commit !is null) commit(child);
+						child.turns.accept(claim);
 						if (child.status == TaskStatus.failed)
 							transition(tid, [TaskStatus.failed], TaskStatus.active, TaskNotificationChange.preserve);
 						return resolve(SubmissionOutcome());
 					}
 					assert(tid == 1);
 					restoredDeliveries ~= blocks[0].text;
-					return parentSend;
+					return parentSend.then((SubmissionOutcome outcome) =>
+						receiveForTest(&tasks[tid], claim, outcome,
+							runner.sessionForTask(tid) is target && !runner.sessionEnding(tid), commit));
 				},
 			));
 		}
@@ -5989,10 +6059,10 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 
 		void queueNestedResult()
 		{
-			child.isProcessing = true;
+			child.turns.observeTurn();
 			tasks[3].resultText = nestedReport;
 			assert(backend.finalizeCompletedSubTask(3));
-			child.isProcessing = false;
+			child.turns.closeTurnForTest();
 			assert(childSubmissions.length == 0);
 		}
 
@@ -6106,7 +6176,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		{
 			if (probe.nestedBatch)
 			{
-				assert(child.mailboxDelivery !is null && !child.isProcessing);
+				assert(child.turns.busy && !child.turns.turnOpen);
 				assert(runner.sessionForTask(2) is agent.session && !agent.session.stdinClosed);
 				assert(!child.processQueue.deadPending);
 			}
@@ -6128,12 +6198,37 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			auto results = parseRecoveredBatchResults(childSubmissions[0]);
 			assert(results.length == 1 && results[0].tid == 3
 				&& results[0].status == "success" && results[0].summary == nestedReport);
-			assert(child.status == TaskStatus.active && child.isProcessing);
+			assert(child.status == TaskStatus.active && child.turns.busy);
 			assert(runner.sessionForTask(2) is agent.session && !agent.session.stdinClosed);
 		}
 
+		void assertCleanupRefusal()
+		{
+			drainNextTicks();
+			assert(child.status == TaskStatus.failed && child.turns.quiescent);
+			assert(childSubmissions.length == 1 && agent.session.endModes.length == 1);
+			assert(Persistence(dbPath, false).loadTaskDeps()[0].results[0]
+				.jsonParse!TaskResult.summary == expected);
+		}
+
 		spawn();
-		if (probe.settledWithOnYield)
+		if (probe.deferredFirstFailure)
+		{
+			McpResult answer;
+			backend.handleAsk("3", null, "question for child", 2)
+				.then((McpResult result) { answer = result; }).ignoreResult();
+			drainNextTicks();
+			assert(backend.hasPendingChildQuestion(2));
+			auto claim = runner.claimTurn(2);
+			agent.session.result(true, "", `"subtype":"error","is_error":true,"errors":["boom"]`);
+			assert(child.status == TaskStatus.active && child.turns.busy && !child.turns.turnOpen);
+			runner.settleClaim(2, claim, SubmissionOutcome(new Exception("refused")));
+			drainNextTicks();
+			assert(answer.isError && answer.text.canFind("boom") && !answer.text.canFind("Agent turn failed"));
+			backend.onToolCallDelivered("3", answer);
+			assert(agent.session.endModes.length == 1 && child.turns.quiescent);
+		}
+		else if (probe.settledWithOnYield)
 			runner.settleFailedOutcome(2, expected, expected);
 		else
 			agent.session.result(probe.failedFirstTurn, mainReport);
@@ -6141,7 +6236,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		{
 			assert(pumpedFirstFailure);
 			assertFailedSlot(expected);
-			if (probe.nestedBatch)
+			if (probe.refusedCleanupDelivery)
+				assertCleanupRefusal();
+			else if (probe.nestedBatch)
 				assertNestedSubmission();
 		}
 		if (answerOwed)
@@ -6251,7 +6348,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			int qid;
 			if (probe.queuedAsk || probe.presentedAsk)
 			{
-				child.isProcessing = probe.queuedAsk;
+				if (probe.queuedAsk)
+					child.turns.observeTurn();
 				backend.handleAsk("3", null, "question for child", 2)
 					.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 				drainNextTicks();
@@ -6264,16 +6362,27 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			if (ending != RecordedYieldEnd.crash)
 			{
 				bool failedTurn = (ending == RecordedYieldEnd.failedTurn && !switchFails) || switching;
+				auto deferred = probe.deferredGateFailure ? runner.claimTurn(2) : null;
 				if (probe.presentedAsk)
 					agent.session.result(true, notes[i], blankError);
 				else
 					agent.session.result(failedTurn, notes[i]);
+				if (deferred !is null)
+				{
+					assert(child.turns.busy && !child.turns.turnOpen && !child.processQueue.deadPending);
+					runner.settleClaim(2, deferred, SubmissionOutcome(new Exception("refused")));
+					drainNextTicks();
+					assert(child.turns.quiescent && agent.session.endModes.length == 1);
+				}
 				if (ending == RecordedYieldEnd.failedTurn && !switchFails && !switching)
 				{
 					assertFailedSlot(expected);
 					if (probe.nestedBatch)
 					{
-						assertNestedSubmission();
+						if (probe.refusedCleanupDelivery)
+							assertCleanupRefusal();
+						else
+							assertNestedSubmission();
 						break;
 					}
 				}
@@ -6374,7 +6483,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		}
 
 		bool failed = ending != RecordedYieldEnd.success;
-		assert(child.status == (probe.nestedBatch ? TaskStatus.active
+		assert(child.status == (probe.nestedBatch && !probe.refusedCleanupDelivery ? TaskStatus.active
 			: failed ? TaskStatus.failed : TaskStatus.completed));
 		auto stored = persistence.loadTaskDeps()[0].results[0];
 		auto outcome = stored.jsonParse!TaskResult;
@@ -6403,7 +6512,11 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				&& result.summary == expected);
 			backend.onToolCallDelivered("1", delivered[0]);
 		}
-		assert(persistence.loadTaskDeps().length == 0);
+		auto remaining = persistence.loadTaskDeps();
+		if (probe.refusedCleanupDelivery)
+			assert(remaining.length == 1 && remaining[0].parentTid == 2);
+		else
+			assert(remaining.length == 0);
 		if (probe.queuedAsk)
 		{
 			final class TestEnricher : ToolCallEnricher
@@ -6657,6 +6770,36 @@ unittest
 {
 	assertRecordedYield([YieldGate.outputs], [" \t"], "main report" ~ recordedYieldNote ~ "Agent turn failed",
 		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(presentedAsk: true));
+}
+
+@("a deferred failed turn preserves its reason for the presented Ask and batch")
+unittest
+{
+	assertRecordedYield([], [], "boom", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(failedFirstTurn: true, presentedAsk: true, deferredFirstFailure: true));
+}
+
+@("a deferred failed gate result settles its batch and presented Ask once")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], [" \t"], "main report" ~ recordedYieldNote ~ "Agent turn failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(presentedAsk: true, deferredGateFailure: true));
+}
+
+@("a refused delivery from terminal cleanup settles the owed gate result once")
+unittest
+{
+	// Terminal cleanup fails unpresented Asks before it pumps.
+	// A completed nested batch can still be claimed during that cleanup.
+	assertRecordedYield([YieldGate.outputs], [""], "main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(nestedBatch: true, refusedCleanupDelivery: true));
+}
+
+@("a delivery claimed by the idle policy cannot settle the same failed turn twice")
+unittest
+{
+	assertRecordedYield([], [], "first detail\nπ second detail", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(failedFirstTurn: true, nestedBatch: true, refusedCleanupDelivery: true));
 }
 
 // Drive the production completion and exit handlers with a controllable session.
@@ -7805,13 +7948,18 @@ unittest
 			assert(tid == 1);
 			return &task;
 		},
+		publishTaskSnapshot: (int tid) {},
 		transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 			TaskNotificationChange change) {
 			assert(tid == 1 && to == TaskStatus.waiting);
 			throw failure;
 		},
 	));
-	runner.observeRecoveryAttempt(1, reject!void(new Exception("resume rejected")));
+	task.processQueue = new TaskProcessQueue(delegate Promise!ProcessState(ProcessState state) {
+		assert(state == ProcessState.Alive);
+		return reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception("resume rejected")));
+	});
+	runner.resumeActiveTask(1, true);
 	assert(collectException(drainNextTicks()) is failure);
 }
 
@@ -8194,16 +8342,23 @@ unittest // A historical task's usage profile is cached even if its workspace di
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
+	import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery, SubtaskResultDeliveryHost;
 
 	TaskData task = TaskData(1, "local", "/tmp");
 	task.status = TaskStatus.active;
 	int nudges;
+	void delegate() nudgeTick;
+	SubtaskResultDelivery delivery;
 	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => &task,
 		shuttingDown: () => false,
-		sendSystemRestartNudge: (int tid, AgentSession target, bool retry) {
+		hasLiveBatchOwner: (int tid) => false,
+		pump: (int tid) => false,
+		publishTaskSnapshot: (int tid) {},
+		sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retry) {
 			++nudges;
-			return resolve();
+			return delivery.sendSystemRestartNudge(tid, target, claim, retry);
 		},
 	));
 	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead);
@@ -8223,7 +8378,7 @@ unittest
 	runner.resumeActiveTask(1, true);
 	runner.requestDead(1).ignoreResult();
 	drainNextTicks();
-	assert(nudges == 0 && task.status == TaskStatus.active);
+	assert(nudges == 0 && task.status == TaskStatus.active && task.turns.quiescent);
 
 	runner.forkSourceOperations_[1] = null;
 	expectRejection(runner.resumeTask(1));
@@ -8253,6 +8408,25 @@ unittest
 	}).ignoreResult();
 	drainNextTicks();
 	assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
+
+	delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		getTask: (int tid) => &task,
+		taskAlive: &runner.taskAlive,
+		canWrite: &runner.canWrite,
+		onNextTick: (void delegate() callback) { nudgeTick = callback; },
+		sendKnownSystemMessage: (int, AgentSession, TurnClaim, KnownSystemMessageKind, string) {
+			assert(0, "A nudge must skip a session that started ending before its write");
+			return resolve(SubmissionOutcome());
+		},
+	));
+	runner.resumeActiveTask(1, true);
+	drainNextTicks();
+	assert(nudges == 1 && nudgeTick !is null && task.turns.busy && !task.turns.turnOpen);
+
+	task.ending = true;
+	nudgeTick();
+	drainNextTicks();
+	assert(task.turns.quiescent && task.status == TaskStatus.active);
 }
 
 version (unittest) package(cydo) void withShutdownTestSession(

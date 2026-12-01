@@ -1602,12 +1602,20 @@ export function useTaskManager(
     (tid: number, msg: AgnosticEvent, nonce?: string, nativeUuid?: string) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
+      const submittingEditorId = nonce
+        ? (submissionCorrelationToEditorRef.current.get(nonce) ??
+          correlationToEditorRef.current.get(nonce))
+        : undefined;
       const effects = editorId
-        ? applyDraftEvent({
-            type: "task-observed",
-            editorId,
-            observation: { tid, hasMessages: true },
-          }).effects
+        ? applyDraftEvent(
+            editorId === submittingEditorId
+              ? { type: "submission-accepted", editorId, tid }
+              : {
+                  type: "task-observed",
+                  editorId,
+                  observation: { tid, hasMessages: true },
+                },
+          ).effects
         : [];
       const uuid = tidToUuid.get(tid);
       if (!uuid) {
@@ -2165,7 +2173,7 @@ export function useTaskManager(
           break;
         }
         case "task_updated": {
-          const { tid, isProcessing, status, error } = msg.task;
+          const { tid, status, error } = msg.task;
           const previousStatus = findByTid(tid)?.status;
           const result = applyTaskSnapshotEntry(msg.task);
           if (!result) break;
@@ -2175,16 +2183,12 @@ export function useTaskManager(
           const owner = controlledOwnerByTidRef.current.get(tid);
           if (!owner) break;
           const { desired } = getEditor(draftStateRef.current, owner.editorId);
-          if (desired.kind === "submitting") {
-            if (isProcessing) {
-              applyDraftEvent({
-                type: "submission-accepted",
-                editorId: owner.editorId,
-                tid,
-              });
-            } else if (status === "failed" && previousStatus !== "failed") {
-              recoverSubmission(owner.editorId, tid, undefined, error);
-            }
+          if (
+            desired.kind === "submitting" &&
+            status === "failed" &&
+            previousStatus !== "failed"
+          ) {
+            recoverSubmission(owner.editorId, tid, undefined, error);
           }
           break;
         }

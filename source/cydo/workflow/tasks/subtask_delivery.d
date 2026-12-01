@@ -12,7 +12,7 @@ import std.string : splitLines, strip;
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome;
-import cydo.domain.tasks.model : TaskData, TaskStatus;
+import cydo.domain.tasks.model : TaskData, TaskStatus, TurnClaim;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.mcp.payloads : TaskResult;
@@ -48,7 +48,7 @@ struct SubtaskResultDeliveryHost
 	bool delegate(string projectPath, string taskTypeName) taskProducesCommitOutput;
 	void delegate(int tid, TaskStatus expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) transitionTask;
-	Promise!SubmissionOutcome delegate(int tid, AgentSession target, KnownSystemMessageKind kind, string body) sendKnownSystemMessage;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body) sendKnownSystemMessage;
 	bool delegate(int tid) taskAlive;
 	bool delegate(int tid, AgentSession target) canWrite;
 	void delegate(void delegate() cb) onNextTick;
@@ -67,13 +67,13 @@ public:
 		host_ = host;
 	}
 
-	Promise!void sendSystemRestartNudge(int tid, AgentSession target, bool retryToolCall)
+	Promise!SubmissionOutcome sendSystemRestartNudge(int tid, AgentSession target, TurnClaim claim, bool retryToolCall)
 	{
-		auto attempt = new Promise!void;
+		auto attempt = new Promise!SubmissionOutcome;
 		host_.onNextTick(() {
 			if (!host_.canWrite(tid, target) || !host_.taskAlive(tid))
 			{
-				attempt.fulfill();
+				attempt.fulfill(SubmissionOutcome());
 				return;
 			}
 
@@ -84,14 +84,20 @@ public:
 					: "Your recorded CyDo work is still in progress or awaiting delivery. ")
 				~ "Background commands and monitors you had started are gone and will not report: "
 				~ "start again the ones you still need.";
-			host_.sendKnownSystemMessage(tid, target, KnownSystemMessageKind.restartNudge,
-				nudgeBody).then((SubmissionOutcome outcome) {
+			Promise!SubmissionOutcome submission;
+			try
+				submission = host_.sendKnownSystemMessage(tid, target, claim,
+					KnownSystemMessageKind.restartNudge, nudgeBody);
+			catch (Exception e)
+			{
+				attempt.reject(e);
+				return;
+			}
+			submission.then((SubmissionOutcome outcome) {
 				if (outcome.rejection !is null && !outcome.cancelled)
 					handleRecoveryDeliveryFailure(tid, outcome.rejection);
-				attempt.fulfill();
-			}).except((Exception e) {
-				host_.onNextTick({ throw e; });
-			}).ignoreResult();
+				attempt.fulfill(outcome);
+			}).except(&attempt.reject).ignoreResult();
 		});
 		return attempt;
 	}
@@ -380,9 +386,11 @@ unittest
 	assert(result.worktree == repo);
 }
 
+@("restart nudge skips the write when its target closes before the next tick")
 unittest
 {
 	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	import cydo.foundation.testing : drainNextTicks;
 
 	TaskData task = TaskData(1, "local", "/tmp");
 	task.status = TaskStatus.active;
@@ -397,14 +405,21 @@ unittest
 		taskAlive: (int tid) => mapped.alive,
 		canWrite: (int tid, AgentSession target) => target is mapped && !target.inputClosed,
 		onNextTick: (void delegate() callback) { tick = callback; },
-		sendKnownSystemMessage: (int tid, AgentSession target, KnownSystemMessageKind kind, string body) {
+		sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body) {
 			++sends;
 			return resolve(SubmissionOutcome());
 		},
 	));
-	delivery.sendSystemRestartNudge(1, old, true).ignoreResult();
+	auto claim = task.turns.claim();
+	bool settled;
+	delivery.sendSystemRestartNudge(1, old, claim, true).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		settled = task.turns.release(claim);
+	}).ignoreResult();
 	old.end(EndMode.finishTurn);
 	mapped = replacement;
 	tick();
+	drainNextTicks();
+	assert(settled && task.turns.quiescent && !task.turns.turnOpen);
 	assert(sends == 0 && task.status == TaskStatus.active);
 }
