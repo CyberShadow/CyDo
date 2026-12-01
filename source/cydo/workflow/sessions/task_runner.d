@@ -46,7 +46,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 import cydo.agent.drivers.claude : ClaudeCodeSession, ToolPermissionRequest;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState,
-	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnResult, submitThroughWake,
+	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
 	TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -540,15 +540,15 @@ class TaskSessionRunner
 	// Persist the outcome and the marker that opens the gate window together.
 	private void beginYieldWindow(TaskData* task)
 	{
-		if (task.yielded)
+		if (task.turns.yielded)
 			return;
 		host_.persistYieldedOutcome(task.tid, task.resultText);
-		task.yielded = true;
+		task.turns.yield();
 	}
 
 	private bool inYieldGateWindow(const TaskData* task)
 	{
-		return task.yielded && host_.hasLiveBatchOwner(task.tid);
+		return task.turns.yielded && host_.hasLiveBatchOwner(task.tid);
 	}
 
 	private void applySessionFailure(TaskData* task, string reason, string fallback)
@@ -1478,7 +1478,7 @@ public:
 				? turnFailureReason(ev.translated, turnText) : null;
 			bool failedYield = inYieldGateWindow(current) && current.lastTurnFailed && awaited;
 			bool wasBusy = current.turns.busy;
-			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
+			auto purpose = current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
 			if (failedYield)
@@ -1489,16 +1489,27 @@ public:
 					host_.failPresentedChildQuestions(tid, failureReason);
 				settleFailedOutcome(tid, failureReason, failedTurnSubject);
 			}
-			else if (inYieldGateWindow(current))
+			else if (current.lastTurnFailed && inYieldGateWindow(current))
 			{
-				if (current.lastTurnFailed)
-					applySessionFailure(current, failureReason, failedTurnSubject);
-				else
-					current.resultText = appendYieldNote(current.resultText, turnText);
+				applySessionFailure(current, failureReason, failedTurnSubject);
 				host_.persistResultText(tid, current.resultText);
 			}
-			else
+			else if (current.lastTurnFailed)
 				current.resultText = turnText;
+			else final switch (purpose)
+			{
+			case TurnPurpose.aside:
+				break;
+			case TurnPurpose.gate:
+				current.resultText = appendYieldNote(current.resultText, turnText);
+				host_.persistResultText(tid, current.resultText);
+				break;
+			case TurnPurpose.mainWork:
+				current.resultText = turnText;
+				if (current.turns.yielded)
+					host_.persistResultText(tid, current.resultText);
+				break;
+			}
 
 			// A pending claim settles with this result.
 			if (current.turns.busy)
@@ -2049,7 +2060,8 @@ public:
 
 	void resumeActiveTask(int tid, bool retryToolCall)
 	{
-		auto claim = claimTurn(tid);
+		auto task = requireTask(tid, "Restart nudge requires a live task");
+		auto claim = claimTurn(tid, task.turns.yielded ? TurnPurpose.gate : TurnPurpose.mainWork);
 		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeSession(wakeTid, write),
 			tid, target => host_.sendSystemRestartNudge(tid, target, claim, retryToolCall))
 			.then((SubmissionOutcome outcome) {
@@ -2059,11 +2071,11 @@ public:
 			}).except(&failFast).ignoreResult();
 	}
 
-	TurnClaim claimTurn(int tid)
+	TurnClaim claimTurn(int tid, TurnPurpose purpose)
 	{
 		auto task = requireTask(tid, "Turn claim requires a live task");
 		bool wasIdle = task.turns.quiescent;
-		auto claim = task.turns.claim();
+		auto claim = task.turns.claim(purpose);
 		if (wasIdle)
 			host_.publishTaskSnapshot(tid);
 		return claim;
@@ -5875,7 +5887,7 @@ version (unittest) private struct RecordedYieldProbe
 	bool interruptBeforeSlot;
 	bool observeFirstDiskYield;
 	bool restartDuringDiskScan;
-	bool restartBeforeExit;
+	bool restartBeforeExit, restartBeforeYield;
 	RecordedSwitch modeSwitch;
 	bool missingSwitchTemplate;
 	bool blankSwitchFailure;
@@ -5883,6 +5895,7 @@ version (unittest) private struct RecordedYieldProbe
 	bool deferredFirstFailure, deferredGateFailure, refusedCleanupDelivery;
 	bool queuedAsk;
 	bool presentedAsk;
+	bool askBeforeYield, askAfterYield;
 	bool nestedBatch;
 	bool settledWithOnYield;
 	string diskError = "simulated disk scan failure";
@@ -5907,13 +5920,14 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.mcp.tools : LaunchedTask, ToolCallEnricher;
 	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
-	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
+	import cydo.workflow.tools.backend : RecordingEnricher, WorkflowToolsBackend, WorkflowToolsHost, awaitTestMailboxEvent;
 
 	withGitMetadataLaunchFixture("cydo-recorded-yield", (GitMetadataLaunchFixture fixture) {
 		enum mainReport = "main report";
 		enum nestedReport = "nested child report";
 		enum continuedReport = "continuing";
 		enum switchReport = "new mode report";
+		enum switchQuestion = "question before mode switch";
 		enum blankError = `"subtype":" ","is_error":true,"errors":[" ", "\t"]`;
 		enum interrupted = "Interrupted before recording the batch slot";
 		enum switchPrompt = "Source report: {{ result_text }}";
@@ -5921,7 +5935,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		auto dbPath = buildPath(fixture.root, "recorded-yield.db");
 		auto persistence = Persistence(dbPath, false);
 		TaskData[int] tasks;
-		foreach (tid; 1 .. (probe.queuedAsk || probe.presentedAsk || probe.nestedBatch ? 4 : 3))
+		foreach (tid; 1 .. (probe.queuedAsk || probe.presentedAsk
+			|| probe.askBeforeYield || probe.askAfterYield || probe.nestedBatch
+			|| probe.modeSwitch == RecordedSwitch.successorReport ? 4 : 3))
 		{
 			assert(persistence.createTask("local", fixture.linkedCheckout) == tid);
 			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
@@ -5968,6 +5984,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				getTask: (int tid) => withTestProcessQueue(tid in tasks),
 				tasksShareWorkspace: (int from, int to) => true,
 				persistInsertQuestion: &persistence.insertQuestion,
+				persistRemindQuestion: &persistence.remindQuestion,
 				persistDeleteQuestion: &persistence.deleteQuestion,
 				persistAnswerQuestion: &persistence.answerQuestion,
 				broadcastTaskUpdate: (int tid) {},
@@ -5988,7 +6005,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 						throw new Exception(" \t");
 					return "";
 				},
-				readPromptFile: (string file, string path, string[string] vars) => vars["message"],
+				readPromptFile: (string file, string path, string[string] vars) =>
+					vars[file == "prompts/sub_task_waiting_for_answer.md" ? "question" : "message"],
 				onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 				sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(ContentBlock)[] broadcast,
 					string meta, string nonce, void delegate(TaskData*) commit) {
@@ -5996,9 +6014,11 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					childSubmissions ~= blocks[0].text;
 					if (probe.modeSwitch == RecordedSwitch.rejectedPrompt)
 						return successorSubmission;
-					if (commit !is null) commit(&tasks[tid]);
-					tasks[tid].turns.accept(claim);
-					return resolve(SubmissionOutcome());
+					return resolve().then(() {
+						if (commit !is null) commit(&tasks[tid]);
+						tasks[tid].turns.accept(claim);
+						return SubmissionOutcome();
+					});
 				},
 				outputPath: (const TaskData* td) => outputPath,
 				taskProducesCommitOutput: (string path, string type) => false,
@@ -6062,7 +6082,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			child.turns.observeTurn();
 			tasks[3].resultText = nestedReport;
 			assert(backend.finalizeCompletedSubTask(3));
-			child.turns.closeTurnForTest();
+			if (ending == RecordedYieldEnd.failedTurn)
+				child.turns.closeTurnForTest();
 			assert(childSubmissions.length == 0);
 		}
 
@@ -6074,12 +6095,14 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		bool outputMissing = gates.canFind(YieldGate.outputs);
 		bool branchOff = gates.canFind(YieldGate.worktreeBranch);
 		bool answerOwed = gates.length == 0 && ending == RecordedYieldEnd.success
-			&& !probe.restartBeforeExit && !deferScan;
+			&& !probe.restartBeforeExit && !probe.restartBeforeYield
+			&& !probe.askBeforeYield && !probe.nestedBatch && !deferScan;
 		int reminders;
 		bool pumpedFirstFailure;
 		int gateChecks;
 		bool interruptBeforeSlot;
 		YieldGate[] refused;
+		TurnClaim gateClaim;
 		string expectedAtRefusal = mainReport;
 		TaskSessionRunnerHost host = TaskSessionRunnerHost(
 			getTask: (int tid) => tid in tasks,
@@ -6110,6 +6133,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				if (!answerOwed && !backend.hasPendingChildQuestion(tid))
 					return false;
 				reminders++;
+				child.turns.accept(runner.claimTurn(tid, TurnPurpose.aside));
 				return true;
 			},
 			transitionTaskFrom: &transition,
@@ -6135,7 +6159,13 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			},
 			requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 				refused ~= finding.gate;
+				gateClaim = runner.claimTurn(tid, TurnPurpose.gate);
 				assert(Persistence(dbPath, false).loadTasks()[1].naggedYieldGates.contains(finding.gate));
+			},
+			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
+				assert(tid == 2 && target is agent.session && !retryToolCall);
+				child.turns.accept(claim);
+				return resolve(SubmissionOutcome());
 			},
 			finalizeCompletedSubTask: (int tid) => backend.finalizeCompletedSubTask(tid),
 			recordChildTerminal: (int tid) {
@@ -6145,12 +6175,21 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			},
 		);
 		configureControllableSessionHost(host, agent);
+		bool shuttingDown;
+		host.shuttingDown = () => shuttingDown;
 		runner = new FollowUpExitRunner(fixture.root, host);
 		void spawn()
 		{
 			child.processQueue = new TaskProcessQueue(
 				runner.makeProcessQueueSF(2), ProcessState.Alive);
 			runner.spawnTaskSession(2);
+		}
+		void resumeWithNudge()
+		{
+			spawn();
+			runner.resumeActiveTask(2, false);
+			drainNextTicks();
+			assert(child.turns.turnOpen);
 		}
 		wakeFailedChild = &spawn;
 		void reload()
@@ -6166,7 +6205,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			child.status = row.status.parseTaskStatus;
 			child.resultText = row.resultText;
 			child.naggedYieldGates = row.naggedYieldGates;
-			child.yielded = row.yielded;
+			if (row.yielded)
+				child.turns.yield();
 			backend = makeBackend();
 			backend.rebuildWaits();
 			runner = new FollowUpExitRunner(fixture.root, host);
@@ -6211,15 +6251,73 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				.jsonParse!TaskResult.summary == expected);
 		}
 
+		McpResult[] probeAnswers;
+		void queueAskDuringTurn()
+		{
+			assert(child.turns.turnOpen);
+			backend.handleAsk("3", new RecordingEnricher, "question for child", 2)
+				.then((McpResult answer) { probeAnswers ~= answer; }).ignoreResult();
+			drainNextTicks();
+			assert(childSubmissions.length == 0 && !backend.hasPendingChildQuestion(2));
+		}
+
+		void assertQuestionPresented()
+		{
+			drainNextTicks();
+			assert(childSubmissions.length == 1 && childSubmissions[0].canFind("question for child"));
+			assert(child.turns.turnOpen && backend.hasPendingChildQuestion(2));
+		}
+
+		void answerQuestion()
+		{
+			auto qid = persistence.loadQuestions()[0].qid;
+			backend.handleAnswer("2", new RecordingEnricher, qid, "answer").ignoreResult();
+			drainNextTicks();
+			assert(probeAnswers.length == 1 && !probeAnswers[0].isError);
+			backend.onToolCallDelivered("3", probeAnswers[0]);
+		}
+
 		spawn();
-		if (probe.deferredFirstFailure)
+		if (probe.restartBeforeYield)
+		{
+			child.turns.observeTurn();
+			shuttingDown = true;
+			agent.session.exit(0);
+			drainNextTicks();
+			shuttingDown = false;
+			reload();
+			assert(!child.turns.yielded && child.resultText.length == 0);
+			resumeWithNudge();
+			agent.session.result(false, "restarted report");
+			assert(child.resultText == expected);
+		}
+		else if (probe.askBeforeYield)
+		{
+			child.turns.observeTurn();
+			queueAskDuringTurn();
+			agent.session.result(false, mainReport);
+			assertQuestionPresented();
+			answerQuestion();
+			agent.session.result(false, "reply turn");
+			assert(child.resultText == mainReport);
+		}
+		else if (probe.nestedBatch && ending == RecordedYieldEnd.success)
+		{
+			queueNestedResult();
+			agent.session.result(false, mainReport);
+			assertNestedSubmission();
+			assert(child.turns.turnOpen);
+			agent.session.result(false, "report after nested batch");
+			assert(child.resultText == expected);
+		}
+		else if (probe.deferredFirstFailure)
 		{
 			McpResult answer;
 			backend.handleAsk("3", null, "question for child", 2)
 				.then((McpResult result) { answer = result; }).ignoreResult();
 			drainNextTicks();
 			assert(backend.hasPendingChildQuestion(2));
-			auto claim = runner.claimTurn(2);
+			auto claim = runner.claimTurn(2, TurnPurpose.mainWork);
 			agent.session.result(true, "", `"subtype":"error","is_error":true,"errors":["boom"]`);
 			assert(child.status == TaskStatus.active && child.turns.busy && !child.turns.turnOpen);
 			runner.settleClaim(2, claim, SubmissionOutcome(new Exception("refused")));
@@ -6253,8 +6351,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			drainNextTicks();
 			assert(agent.session.stdinClosed);
 			reload();
-			assert(child.yielded && child.resultText == mainReport);
-			spawn();
+			assert(child.turns.yielded && child.resultText == mainReport);
+			resumeWithNudge();
 			agent.session.result(false, continuedReport);
 		}
 		if (!probe.nestedBatch || !probe.failedFirstTurn)
@@ -6276,7 +6374,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				reload();
 				scan = new Promise!DiskEvaluation;
-				spawn();
+				resumeWithNudge();
 				agent.session.result(false, continuedReport);
 				agent.session.exit(0);
 				assert(scanCount == 2 && restoredDeliveries.length == 0);
@@ -6306,6 +6404,21 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				branchOff = false;
 			highDisk = false;
 			spawn();
+			if (restart)
+			{
+				gateClaim = null;
+				runner.resumeActiveTask(2, false);
+				drainNextTicks();
+			}
+			else
+			{
+				// Present the Ask before the gate submission in these probes.
+				if (probe.presentedAsk)
+					assert(child.turns.release(gateClaim));
+				else
+					child.turns.accept(gateClaim);
+				gateClaim = null;
+			}
 			bool switching = probe.modeSwitch != RecordedSwitch.none;
 			bool switchFails = probe.missingSwitchTemplate || probe.blankSwitchFailure;
 			if (switching || switchFails)
@@ -6356,13 +6469,28 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				qid = persistence.loadQuestions()[0].qid;
 				assert(answers.length == 0);
 				assert(backend.hasPendingChildQuestion(2) == probe.presentedAsk);
+				if (probe.presentedAsk)
+					child.turns.accept(runner.claimTurn(2, TurnPurpose.gate));
 			}
 			if (probe.nestedBatch)
 				queueNestedResult();
+			if (probe.modeSwitch == RecordedSwitch.successorReport)
+			{
+				McpResult question;
+				awaitTestMailboxEvent(backend, 2).then((McpResult result) { question = result; }).ignoreResult();
+				backend.handleAsk("3", new RecordingEnricher, switchQuestion, 2)
+					.then((McpResult answer) { probeAnswers ~= answer; }).ignoreResult();
+				drainNextTicks();
+				assert(!question.isError && question.text.canFind(switchQuestion));
+				backend.onToolCallDelivered("2", question);
+				assert(backend.hasPendingChildQuestion(2));
+			}
+			if (probe.askAfterYield)
+				queueAskDuringTurn();
 			if (ending != RecordedYieldEnd.crash)
 			{
 				bool failedTurn = (ending == RecordedYieldEnd.failedTurn && !switchFails) || switching;
-				auto deferred = probe.deferredGateFailure ? runner.claimTurn(2) : null;
+				auto deferred = probe.deferredGateFailure ? runner.claimTurn(2, TurnPurpose.gate) : null;
 				if (probe.presentedAsk)
 					agent.session.result(true, notes[i], blankError);
 				else
@@ -6408,8 +6536,20 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				backend.onToolCallDelivered("3", answers[0]);
 				assert(childSubmissions.length == (probe.presentedAsk ? 1 : 0));
 			}
+			if (probe.askAfterYield)
+			{
+				assertQuestionPresented();
+				agent.session.result(false, "reply turn");
+				drainNextTicks();
+				assert(reminders == 1 && child.turns.turnOpen);
+				assert(child.resultText == expectedAtRefusal);
+				answerQuestion();
+				agent.session.result(false, "reminder turn");
+				assert(child.resultText == expectedAtRefusal);
+			}
 			if (probe.restartAfterResult)
 			{
+				drainNextTicks();
 				reload();
 				if (ending == RecordedYieldEnd.failedTurn)
 				{
@@ -6418,8 +6558,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					socketManager.loop();
 					break;
 				}
-				assert(child.yielded && child.resultText == expectedAtRefusal);
-				spawn();
+				assert(child.turns.yielded && child.resultText == expectedAtRefusal);
+				resumeWithNudge();
 				agent.session.result(false, "");
 			}
 			if (probe.stderr.length)
@@ -6454,9 +6594,13 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				assert(child.status == TaskStatus.active && backend.hasLiveBatchOwner(2));
 				assert(delivered.length == 0 && persistence.loadTaskDeps()[0].results == [""]);
-				assert(childSubmissions.length == 1 && childSubmissions[0].canFind("Source report: " ~ preSwitchReport));
+				bool expectsReminder = probe.modeSwitch == RecordedSwitch.successorReport;
+				assert(childSubmissions.length == (expectsReminder ? 2 : 1));
+				assert(childSubmissions[0].canFind("Source report: " ~ preSwitchReport));
+				if (expectsReminder)
+					assert(childSubmissions[1].canFind(switchQuestion));
 				auto row = Persistence(dbPath, false).loadTasks()[1];
-				assert(child.taskType == "successor" && !child.yielded && child.resultText == "");
+				assert(child.taskType == "successor" && !child.turns.yielded && child.resultText == "");
 				assert(row.taskType == "successor" && !row.yielded && row.resultText == "");
 				assert(row.naggedYieldGates.contains(YieldGate.outputs));
 				if (probe.modeSwitch == RecordedSwitch.rejectedPrompt)
@@ -6476,14 +6620,20 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				if (restartSuccessor)
 					runner.requestDead(2).ignoreResult();
 				else
+				{
+					assert(child.turns.turnOpen && child.turns.turnPurpose == TurnPurpose.mainWork);
+					answerQuestion();
 					agent.session.result(false, switchReport);
+					assert(child.resultText == switchReport);
+					assert(Persistence(dbPath, false).loadTasks()[1].resultText == switchReport);
+				}
 				agent.session.exit(0);
 				socketManager.loop();
 			}
 		}
 
 		bool failed = ending != RecordedYieldEnd.success;
-		assert(child.status == (probe.nestedBatch && !probe.refusedCleanupDelivery ? TaskStatus.active
+		assert(child.status == (probe.nestedBatch && failed && !probe.refusedCleanupDelivery ? TaskStatus.active
 			: failed ? TaskStatus.failed : TaskStatus.completed));
 		auto stored = persistence.loadTaskDeps()[0].results[0];
 		auto outcome = stored.jsonParse!TaskResult;
@@ -6491,7 +6641,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		assert(outcome.summary == expected, outcome.summary);
 		assert(persistence.loadTasks()[1].resultText == expected);
 		if (probe.nestedBatch || restart || probe.interruptBeforeSlot || probe.restartAfterResult
-			|| probe.restartBeforeExit || probe.restartDuringDiskScan
+			|| probe.restartBeforeExit || probe.restartBeforeYield || probe.restartDuringDiskScan
 			|| probe.modeSwitch == RecordedSwitch.restartBeforeSuccessorResult)
 		{
 			assert(restoredDeliveries.length == 1);
@@ -6550,6 +6700,35 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 }
 
 version (unittest) private enum recordedYieldNote = "\n\nNote added after a pre-yield check: ";
+
+@("answering a queued Ask before yield preserves the main report")
+unittest
+{
+	assertRecordedYield([], [], "main report", false, RecordedYieldEnd.success,
+		RecordedYieldProbe(askBeforeYield: true));
+}
+
+@("an Ask and answer reminder after yield preserve the gate note")
+unittest
+{
+	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
+		"main report" ~ recordedYieldNote ~ "wrote output.md", false, RecordedYieldEnd.success,
+		RecordedYieldProbe(askAfterYield: true));
+}
+
+@("a restart nudge before the first yield sets the report")
+unittest
+{
+	assertRecordedYield([], [], "restarted report", false, RecordedYieldEnd.success,
+		RecordedYieldProbe(restartBeforeYield: true));
+}
+
+@("a turn responding to a nested batch sets the report")
+unittest
+{
+	assertRecordedYield([], [], "report after nested batch", false, RecordedYieldEnd.success,
+		RecordedYieldProbe(nestedBatch: true));
+}
 
 @("restart backfills an unwritten batch slot from the atomic failure transition")
 unittest
@@ -6615,8 +6794,8 @@ unittest
 		"main report" ~ recordedYieldNote ~ "wrote output.md", true);
 }
 
-@("a turn after an answer reminder replaces the report before any yield refusal")
-unittest { assertRecordedYield([], [], "second turn"); }
+@("a turn after an answer reminder preserves the report before any yield refusal")
+unittest { assertRecordedYield([], [], "main report"); }
 
 @("a failing gate turn records an error outcome with the original report")
 unittest

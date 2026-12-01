@@ -713,7 +713,7 @@ class App
 			wakeSession: &wakeWorkflowTask,
 			sessionForTask: &sessionForTask,
 			canWrite: (int tid, AgentSession target) => taskSessionRunner.canWrite(tid, target),
-			claimTurn: (int tid) => taskSessionRunner.claimTurn(tid),
+			claimTurn: (int tid, TurnPurpose purpose) => taskSessionRunner.claimTurn(tid, purpose),
 			settleClaim: (int tid, TurnClaim claim, SubmissionOutcome outcome) =>
 				taskSessionRunner.settleClaim(tid, claim, outcome),
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
@@ -1306,7 +1306,8 @@ class App
 			td.createdAt = row.createdAt;
 			td.lastActive = row.lastActive;
 			td.naggedYieldGates = row.naggedYieldGates;
-			td.yielded = row.yielded;
+			if (row.yielded)
+				td.turns.yield();
 			td.needsAttention = row.needsAttention;
 			td.titleGenDone = row.title.length > 0;
 			auto rowTid = row.tid;
@@ -2526,7 +2527,7 @@ class App
 				onRejected(e);
 		}
 
-		auto claim = taskSessionRunner.claimTurn(tid);
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
 		return prepareAndSubmitInitialMessage(tid, claim, blocks, source, browserNonce,
 			&rejectInitialSubmission, submitter).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null && !reported)
@@ -2838,7 +2839,7 @@ class App
 		auto target = taskSessionRunner.writableSession(tid);
 		if (target is null)
 			return;
-		auto claim = taskSessionRunner.claimTurn(tid);
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
 		sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.approveRetry, text,
 			MessageSource.user).then((SubmissionOutcome outcome) {
 			scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
@@ -3027,7 +3028,7 @@ class App
 			rejectSubmission(prepared.preparation.rejection);
 			return;
 		}
-		auto claim = taskSessionRunner.claimTurn(tid);
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
 		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
 			taskSessionRunner.wakeSession(wakeTid, write, onRejected: (Exception e) {
 				if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
@@ -3826,7 +3827,7 @@ class App
 		});
 		if (preparation.rejection is null && systemPrompt.length == 0)
 			return false;
-		auto claim = taskSessionRunner.claimTurn(tid);
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
 		td.compactionReminderInFlight = true;
 		Promise!SubmissionOutcome submission;
 		if (preparation.rejection !is null)
@@ -4660,7 +4661,7 @@ class App
 				.map!(work => "- " ~ work.description ~ " (task ID: " ~ work.id ~ ")")
 				.join("\n"),
 		]);
-		auto claim = taskSessionRunner.claimTurn(tid);
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
 		sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.backgroundWorkReminder, text)
 			.then((SubmissionOutcome outcome) {
 				scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
@@ -4795,7 +4796,7 @@ class App
 		auto vars = finding.vars;
 		if (finding.gate == YieldGate.outputs)
 			vars["missing_outputs"] = finding.detail;
-		auto claim = taskSessionRunner.claimTurn(tid);
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.gate);
 		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
 			taskSessionRunner.wakeSession(wakeTid, write),
 			tid, (AgentSession target) {
@@ -4821,7 +4822,7 @@ class App
 				return;
 			assert(failed.status == TaskStatus.active,
 				"Missing-output retry failed outside an active task");
-			assert(failed.yielded && workflowTools.hasLiveBatchOwner(tid));
+			assert(failed.turns.yielded && workflowTools.hasLiveBatchOwner(tid));
 			failed.error = failureNote(e.msg, failureDiagnostic);
 			taskSessionRunner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
 			auto translated = historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
@@ -6006,7 +6007,7 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(target, app);
 	string[] funnelRefusals;
 	foreach (text; ["internal", "queued before undo"])
-		app.sendPreparedTaskMessage(tid, target, app.tasks[tid].turns.claim(), [ContentBlock("text", text)])
+		app.sendPreparedTaskMessage(tid, target, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", text)])
 			.then((SubmissionOutcome outcome) {
 				assert(outcome.rejection !is null);
 				funnelRefusals ~= outcome.rejection.msg;
@@ -7006,7 +7007,7 @@ unittest
 	};
 
 	bool committed;
-	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(), [ContentBlock("text", "last turn")],
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "last turn")],
 		null, null, false, nonce, false, null, MessageSource.user, true)
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
@@ -7033,7 +7034,7 @@ unittest
 	app.tasks[tid].lastActive = previousActivity;
 
 	bool committed;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(), [ContentBlock("text", "accepted work")],
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted work")],
 		null, null, false, "last-active-nonce")
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
@@ -7064,7 +7065,7 @@ unittest
 	session.onExit = (int status) {
 		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
 	};
-	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(), [ContentBlock("text", "pending")],
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "pending")],
 		null, null, false).then((SubmissionOutcome outcome) {
 		assert(fixture.app.sessionForTask(fixture.tid) is null);
 		cancelled = outcome.cancelled;
@@ -7087,7 +7088,7 @@ unittest
 	void send(AgentSession target)
 	{
 		failure = null;
-		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].turns.claim(), [ContentBlock("text", "message")],
+		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "message")],
 			null, null, false).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
 	}
 	send(source);
@@ -7890,7 +7891,7 @@ unittest
 		(ProcessState state) { return resolve(state); }, ProcessState.Alive);
 	fixture.app.clientHub.subscribe(fixture.socket, aliasTid);
 
-	fixture.app.sendTaskMessage(aliasTid, fixture.app.sessionForTask(aliasTid), fixture.app.tasks[aliasTid].turns.claim(), [ContentBlock("text", "alias prompt")])
+	fixture.app.sendTaskMessage(aliasTid, fixture.app.sessionForTask(aliasTid), fixture.app.tasks[aliasTid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "alias prompt")])
 		.ignoreResult();
 	assert(fixture.session.gates.length == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -7960,7 +7961,7 @@ unittest
 	}
 
 	bool fulfilled;
-	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(), [ContentBlock("text", "gated submission")], null,
+	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "gated submission")], null,
 		null, "submission-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		fulfilled = true;
@@ -7988,7 +7989,7 @@ unittest
 	assert(app.tasks[tid].nativeSubmissionCount == 0);
 
 	bool secondFulfilled;
-	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(), [ContentBlock("text", "following submission")], null,
+	app.sendTaskMessage(tid, session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "following submission")], null,
 		null, "following-nonce", false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		secondFulfilled = true;
@@ -8023,7 +8024,7 @@ unittest
 
 		enum nonce = "00000000-0000-4000-8000-000000000088";
 		bool accepted;
-		app.sendTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(), [ContentBlock("text", "early echo")], null,
+		app.sendTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "early echo")], null,
 			null, nonce, false, null, MessageSource.user, true).then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
 			accepted = true;
@@ -8138,7 +8139,7 @@ unittest
 	auto lineage = td.history.lineage;
 
 	bool accepted;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(), [ContentBlock("text", "harness prompt")],
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "harness prompt")],
 		null, null, false).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
@@ -8177,7 +8178,7 @@ unittest
 	td.agentName = "claude";
 
 	bool accepted;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(), [ContentBlock("text", "accepted prompt")],
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")],
 		null, null, false).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
@@ -8209,7 +8210,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "harness prompt")], null, null, "question:1").ignoreResult();
 	assert(fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -10852,6 +10853,9 @@ unittest { testSubmissionThroughExit("browser refusal pumps Ask"); }
 @("a mailbox Ask is presented before its barrier releases the turn result")
 unittest { testSubmissionThroughExit("answer reminder after receipt barrier"); }
 
+@("an accepted standalone answer reminder preserves the report")
+unittest { testSubmissionThroughExit("accepted answer reminder"); }
+
 @("refusing an answer reminder advances to the next reminder and then closes")
 unittest { testSubmissionThroughExit("refused answer reminders"); }
 
@@ -10890,6 +10894,14 @@ unittest
 	testSubmissionThroughExit("startup notice only");
 }
 
+@("every App sender carries its turn purpose")
+unittest
+{
+	foreach (sender; ["approve retry", "compaction", "background", "browser before yield",
+		"browser after yield", "gate retry"])
+		testSubmissionThroughExit("purpose: " ~ sender);
+}
+
 version (unittest) private void testSubmissionThroughExit(string scenario)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
@@ -10926,6 +10938,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		|| scenario == "accepted successor supersedes the deferred result";
 	bool deliveryRefusal = scenario.startsWith("refused") && scenario.endsWith("mailbox delivery");
 	bool awaitedDeliveryRefusal = scenario == "refused awaited mailbox delivery";
+	bool senderPurpose = scenario.startsWith("purpose: ");
+	bool gatePurpose = scenario == "purpose: gate retry";
 	bool answerReminder = scenario.canFind("answer reminder");
 	bool emptyMailboxAtGrant = scenario == "empty mailbox at grant";
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
@@ -10942,6 +10956,14 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	auto defs = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
+	if (senderPurpose)
+	{
+		mkdirRecurse(buildPath(defs, "system_prompts"));
+		write(buildPath(defs, "system_prompts", "role.md"), "Task role");
+		write(buildPath(defs, "system_prompts", "master.md"), "{{role_prompt}}");
+		write(buildPath(defs, "prompts", "approve_and_retry.md"), "Retry {{tool_name}}");
+		write(buildPath(defs, "prompts", "background_work_reminder.md"), "{{background_work}}");
+	}
 	mkdirRecurse(buildPath(defs, "gates"));
 	write(buildPath(defs, "gates", "missing_outputs.md"), "{{missing_outputs}}\n");
 	write(buildPath(defs, "prompts", "start.md"), "{{task_description}}\n");
@@ -10954,6 +10976,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		~ "task_types:\n"
 		~ "  direct_test:\n"
 		~ "    model_class: large\n"
+		~ (senderPurpose ? "    system_prompt_template: system_prompts/role.md\n" : "")
 		~ "  yielding:\n"
 		~ "    model_class: large\n"
 		~ "    on_yield:\n"
@@ -11103,7 +11126,9 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.broadcastTaskUpdate(tid);
 		},
 		pump: (int tid) => fixture.app.workflowTools.pump(tid),
-		hasLiveBatchOwner: (int tid) => scenario == "yield retry wake" || consumerAutoEnd || answerReminder || emptyMailboxAtGrant || awaitedDeliveryRefusal,
+		hasLiveBatchOwner: (int tid) => (gatePurpose && fixture.app.workflowTools.hasLiveBatchOwner(tid))
+			|| scenario == "yield retry wake" || consumerAutoEnd || answerReminder
+			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
 		checkOutputGate: (int tid) => YieldGateFinding(YieldGate.outputs, "missing output"),
 		checkWorktreeBranchGate: (int tid) => YieldGateFinding(YieldGate.worktreeBranch),
 		markYieldGateNagged: &fixture.app.markYieldGateNagged,
@@ -11356,6 +11381,63 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		auto old = latestSession;
 		old.accept(0, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
+		if (senderPurpose)
+		{
+			auto app = fixture.app;
+			old.outputHandler_(TranslatedEvent(
+				`{"type":"turn/result","subtype":"success","result":"main report"}`, null));
+			drainNextTicks();
+			assert(task.resultText == "main report" && task.turns.quiescent);
+			bool yielded = gatePurpose || scenario == "purpose: browser after yield";
+			if (yielded)
+			{
+				task.turns.yield();
+				app.persistence.setYieldedOutcome(createdTid, task.resultText);
+			}
+
+			string expected = "side text";
+			switch (scenario)
+			{
+			case "purpose: approve retry":
+				app.handleApproveRetryMsg(WsMessage(tid: createdTid,
+					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
+				break;
+			case "purpose: compaction":
+				assert(app.maybeSendCompactionReminderSteering(createdTid));
+				expected = "main report";
+				break;
+			case "purpose: background":
+				app.sendBackgroundWorkReminder(createdTid, old, [BackgroundWork("test", "build")]);
+				expected = "main report";
+				break;
+			case "purpose: browser before yield", "purpose: browser after yield":
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "browser turn",
+					"00000000-0000-4000-8000-00000000025b"));
+				break;
+			case "purpose: gate retry":
+				app.persistence.addTaskDep(fixture.tid, createdTid, 1, 0);
+				app.workflowTools.rebuildWaits();
+				assert(app.workflowTools.hasLiveBatchOwner(createdTid));
+				app.requestYieldGateRetry(createdTid, YieldGateFinding(YieldGate.outputs, "missing report"));
+				expected = "main report\n\nNote added after a pre-yield check: side text";
+				break;
+			default:
+				assert(0, scenario);
+			}
+			drainNextTicks();
+			assert(old.sendCalls == 2, scenario);
+			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			assert(task.turns.turnOpen, scenario);
+			old.outputHandler_(TranslatedEvent(
+				`{"type":"turn/result","subtype":"success","result":"side text"}`, null));
+			drainNextTicks();
+			assert(task.resultText == expected, scenario ~ ": " ~ task.resultText);
+			if (yielded)
+				assert(app.persistence.loadTasks().count!(row =>
+					row.tid == createdTid && row.yielded && row.resultText == expected) == 1, scenario);
+			return;
+		}
 		if (completionScenario)
 		{
 			auto app = fixture.app;
@@ -11419,14 +11501,16 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 					"00000000-0000-4000-8000-00000000005b"));
 				drainNextTicks();
 			}
-			void turnResult()
+			void turnResult(string report = "main report")
 			{
 				old.outputHandler_(TranslatedEvent(
-					`{"type":"turn/result","subtype":"success","result":"main report"}`, null));
+					`{"type":"turn/result","subtype":"success","result":` ~ toJson(report) ~ "}", null));
 				drainNextTicks();
 			}
 
-			task.turns.closeTurnForTest();
+			bool receiptBarrier = scenario == "answer reminder after receipt barrier";
+			if (receiptBarrier || !answerReminder)
+				task.turns.closeTurnForTest();
 			if (scenario == "browser refusal pumps Ask")
 			{
 				browserMessage();
@@ -11448,13 +11532,13 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 					.then((McpResult result) { item = result; }).ignoreResult();
 				turnResult();
 				assert(item.text.canFind("consumed before mailbox grant") && old.sendCalls == 1);
-				assert(task.turns.quiescent && task.yielded && old.inputClosed);
+				assert(task.turns.quiescent && task.turns.yielded && old.inputClosed);
 				return;
 			}
 
 			void assertIdleYield()
 			{
-				assert(task.yielded && task.turns.quiescent && old.inputClosed);
+				assert(task.turns.yielded && task.turns.quiescent && old.inputClosed);
 				assert(app.persistence.loadTasks().count!(row =>
 					row.tid == createdTid && row.yielded && row.resultText == "main report") == 1);
 			}
@@ -11462,8 +11546,13 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			McpResult[] replies;
 			ask("first question", (McpResult result) { replies ~= result; });
 			drainNextTicks();
-			assert(old.sendCalls == 2);
-			if (scenario == "answer reminder after receipt barrier")
+			if (!receiptBarrier)
+			{
+				assert(old.sendCalls == 1 && task.turns.turnOpen);
+				turnResult();
+			}
+			assert(old.sendCalls == 2 && old.contents[1][0].text.canFind("first question"));
+			if (receiptBarrier)
 			{
 				import cydo.agent.session_output : releaseTestTurnResult;
 				releaseTestTurnResult(old.outputHandler_,
@@ -11472,18 +11561,19 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				drainNextTicks();
 				assert(old.sendCalls == 3 && old.contents[2][0].text.canFind("first question"),
 					"The receipt barrier released the result before the Ask was presented");
-				assert(!old.inputClosed && !task.yielded);
+				assert(!old.inputClosed && !task.turns.yielded);
 				return;
 			}
 			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
-			task.turns.closeTurnForTest();
 			ask("second question", (McpResult result) { replies ~= result; });
 			drainNextTicks();
-			assert(old.sendCalls == 3);
+			assert(old.sendCalls == 2 && task.turns.turnOpen);
+			turnResult("first question delivery");
+			assert(old.sendCalls == 3 && old.contents[2][0].text.canFind("second question"));
 			old.accept(2, AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
-			turnResult();
+			turnResult("second question delivery");
 			if (scenario == "missing answer reminder template")
 			{
 				assert(replies.length == 2 && old.sendCalls == 3);
@@ -11494,6 +11584,15 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			}
 
 			assert(old.sendCalls == 4 && old.contents[3][0].text.canFind("first question"));
+			if (scenario == "accepted answer reminder")
+			{
+				old.accept(3, AgentSubmissionReceipt.appServerAccepted);
+				drainNextTicks();
+				assert(task.turns.turnOpen);
+				turnResult("standalone reminder reply");
+				assert(task.resultText == "main report", "standalone reminder changed report: " ~ task.resultText);
+				return;
+			}
 			int secondReminder = 4;
 			if (scenario == "answer reminder with pending browser message")
 			{
@@ -11598,7 +11697,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			assert(old.sendCalls == (overlapsBrowser ? 3 : 2) && task.turns.quiescent);
 			assert(backend.hasRestoredWork(createdTid) && app.persistence.loadTaskDeps().length == 1);
 			assert(recoveryDiagnostics == ["Failed to deliver recovered sub-task results: mailbox send refused"]);
-			assert(old.inputClosed == awaitedDeliveryRefusal && task.yielded == awaitedDeliveryRefusal);
+			assert(old.inputClosed == awaitedDeliveryRefusal && task.turns.yielded == awaitedDeliveryRefusal);
 			return;
 		}
 		if (scenario == "refused completed child follow-up")
@@ -12230,7 +12329,7 @@ unittest
 	foreach (index, nonce; ["queue-one-nonce", "queue-two-nonce",
 		"queue-three-nonce"])
 	{
-		fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+		fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 			[ContentBlock("text", "accepted queue message " ~ nonce)], null, null,
 			nonce).ignoreResult();
 		fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
@@ -12295,12 +12394,12 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "first local prompt")], null, null,
 		"first-local-nonce").ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "[SYSTEM: internal reminder]")]).ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "second local prompt")], null, null,
 		"second-local-nonce").ignoreResult();
 	assert(fixture.session.sendCalls == 3);
@@ -12342,10 +12441,10 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "first app-server prompt")], null, null,
 		"first-app-server-nonce").ignoreResult();
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "second app-server prompt")], null, null,
 		"second-app-server-nonce").ignoreResult();
 	drainNextTicks();
@@ -12384,7 +12483,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "receipt prompt")], null, null,
 		"replay-receipt-nonce").ignoreResult();
 	drainNextTicks();
@@ -13057,7 +13156,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(dbPath);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "old echoed prompt")], null, null,
 		"old-echo-nonce").ignoreResult();
 	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
@@ -13066,7 +13165,7 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1);
 
 	bool oldReceiptRejected;
-	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(),
+	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "old receipt prompt")], null, null,
 		"old-receipt-nonce").then((SubmissionOutcome outcome) {
 		assert(cast(SubmissionHistoryCancelled) outcome.rejection !is null);
@@ -16722,7 +16821,7 @@ unittest
 		auto error = new Exception("injected submission failure");
 		SubmissionOutcome[] outcomes;
 		Exception[] failures;
-		fixture.app.sendPreparedTaskMessage(fixture.tid, fixture.session, fixture.app.tasks[fixture.tid].turns.claim(), [ContentBlock("text", "prompt")])
+		fixture.app.sendPreparedTaskMessage(fixture.tid, fixture.session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "prompt")])
 			.then((SubmissionOutcome outcome) { outcomes ~= outcome; },
 				(Exception e) { failures ~= e; }).ignoreResult();
 		assert(td.nativeSubmissionCount == 1);
@@ -16808,7 +16907,7 @@ unittest
 				td.parentTid = parent;
 				td.relationType = "subtask";
 				td.resultText = "main report";
-				td.yielded = true;
+				td.turns.yield();
 				app.persistence.setYieldedOutcome(child, td.resultText);
 				app.markYieldGateNagged(child, YieldGate.outputs);
 				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
@@ -17036,7 +17135,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	app.workflowTools.rebuildWaits();
 	auto task = child in app.tasks;
 	task.resultText = "main report";
-	task.yielded = true;
+	task.turns.yield();
 	app.persistence.setYieldedOutcome(child, task.resultText);
 	app.markYieldGateNagged(child, YieldGate.outputs);
 
@@ -18263,7 +18362,7 @@ unittest
 		fixture.socket.sent = null;
 
 		foreach (prompt; ["first", "second"])
-			app.sendPreparedTaskMessage(tid, session, task.turns.claim(), [ContentBlock("text", prompt)],
+			app.sendPreparedTaskMessage(tid, session, task.turns.claim(TurnPurpose.mainWork), [ContentBlock("text", prompt)],
 				captureUndoSnapshot: false, nonce: prompt).ignoreResult();
 		assert(session.sendCalls == 2 && session.correlations == ["first", "second"]);
 

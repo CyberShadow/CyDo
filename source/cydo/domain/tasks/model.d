@@ -1126,9 +1126,26 @@ struct BrowserSubmissionRejection
 	string reason;
 }
 
+/// Why CyDo put a submission into the session. When several submissions fold
+/// into one turn, the highest purpose decides what happens to the report.
+enum TurnPurpose
+{
+	aside,    // reminders and incoming questions: the report stays
+	gate,     // yield-gate retry, restart nudge after the yield: appends a note
+	mainWork, // the task's own work: replaces the report
+}
+
 final class TurnClaim
 {
 	private bool settled_, accepted_;
+	private TurnPurpose purpose_;
+
+	void bindPurpose(TurnPurpose purpose)
+	{
+		assert(!settled_);
+		purpose_ = purpose;
+	}
+
 	@property bool accepted() const { return accepted_; }
 }
 
@@ -1142,6 +1159,8 @@ struct TurnLedger
 {
 	private size_t pending_;
 	private bool turnOpen_;
+	private TurnPurpose turnPurpose_;
+	private bool yielded_;
 	// Owed idle effects are replaced by the next result or dropped on detach.
 	private Nullable!TurnResult owed_;
 	private bool[string] remindedBackgroundWork_;
@@ -1150,16 +1169,28 @@ struct TurnLedger
 	@property bool busy() const { return !quiescent; }
 	version (unittest) @property bool turnOpen() const { return turnOpen_; }
 
-	TurnClaim claim()
+	version (unittest) @property TurnPurpose turnPurpose() const
+	{
+		assert(turnOpen_);
+		return turnPurpose_;
+	}
+
+	@property bool yielded() const { return yielded_; }
+
+	TurnClaim claim(TurnPurpose purpose)
 	{
 		++pending_;
-		return new TurnClaim;
+		auto claim = new TurnClaim;
+		claim.purpose_ = purpose;
+		return claim;
 	}
 
 	void accept(TurnClaim claim)
 	{
 		release(claim);
 		claim.accepted_ = true;
+		if (!turnOpen_ || claim.purpose_ > turnPurpose_)
+			turnPurpose_ = claim.purpose_;
 		turnOpen_ = true;
 	}
 
@@ -1174,15 +1205,31 @@ struct TurnLedger
 	bool observeTurn()
 	{
 		bool wasClosed = !turnOpen_;
+		if (wasClosed)
+			turnPurpose_ = TurnPurpose.mainWork;
 		turnOpen_ = true;
 		return wasClosed;
 	}
 
-	void turnResult(TurnResult result)
+	TurnPurpose turnResult(TurnResult result)
 	{
+		auto purpose = turnOpen_ ? turnPurpose_ : TurnPurpose.mainWork;
+		assert(purpose != TurnPurpose.gate || yielded_, "A gate turn belongs to a yielded assignment");
 		turnOpen_ = false;
 		owed_ = result;
+		return purpose;
 	}
+
+	void yield()
+	{
+		yielded_ = true;
+	}
+
+	void startAssignment()
+	{
+		yielded_ = false;
+	}
+
 	Nullable!TurnResult takeResult()
 	{
 		assert(quiescent);
@@ -1213,11 +1260,89 @@ struct TurnLedger
 	}
 }
 
+@("Accepted submissions merge to the highest turn purpose")
+unittest
+{
+	TurnLedger ledger;
+	ledger.yield();
+	ledger.accept(ledger.claim(TurnPurpose.aside));
+	ledger.accept(ledger.claim(TurnPurpose.gate));
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.gate);
+	ledger.accept(ledger.claim(TurnPurpose.aside));
+	ledger.accept(ledger.claim(TurnPurpose.mainWork));
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.mainWork);
+	ledger.accept(ledger.claim(TurnPurpose.mainWork));
+	ledger.accept(ledger.claim(TurnPurpose.gate));
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.mainWork);
+}
+
+@("Observed agent work sets the report unless a claim opened the turn")
+unittest
+{
+	TurnLedger ledger;
+	ledger.observeTurn();
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.mainWork);
+	ledger.accept(ledger.claim(TurnPurpose.aside));
+	ledger.observeTurn();
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.aside);
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.mainWork);
+}
+
+@("A deferred result does not carry its purpose into a successor turn")
+unittest
+{
+	TurnLedger ledger;
+	ledger.yield();
+	auto gate = ledger.claim(TurnPurpose.gate);
+	auto aside = ledger.claim(TurnPurpose.aside);
+	ledger.accept(gate);
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.gate);
+	assert(ledger.busy);
+	ledger.accept(aside);
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.aside);
+}
+
+@("A gate result requires a yielded assignment")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	TurnLedger ledger;
+	ledger.accept(ledger.claim(TurnPurpose.gate));
+	assertThrown!AssertError(ledger.turnResult(TurnResult.init));
+}
+
+@("A claim can bind its purpose before acceptance")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	TurnLedger ledger;
+	auto claim = ledger.claim(TurnPurpose.aside);
+	claim.bindPurpose(TurnPurpose.mainWork);
+	ledger.accept(claim);
+	assertThrown!AssertError(claim.bindPurpose(TurnPurpose.aside));
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.mainWork);
+}
+
+@("Yield survives detach and clears when the next assignment starts")
+unittest
+{
+	TurnLedger ledger;
+	ledger.yield();
+	ledger.detach();
+	assert(ledger.yielded);
+	ledger.startAssignment();
+	assert(!ledger.yielded);
+}
+
 @("A turn claim opens a turn until its result")
 unittest
 {
 	TurnLedger ledger;
-	auto claim = ledger.claim();
+	auto claim = ledger.claim(TurnPurpose.mainWork);
 	assert(ledger.busy && !ledger.turnOpen);
 	ledger.accept(claim);
 	assert(claim.accepted && ledger.busy && ledger.turnOpen);
@@ -1229,9 +1354,9 @@ unittest
 unittest
 {
 	TurnLedger ledger;
-	assert(ledger.release(ledger.claim()));
-	auto first = ledger.claim();
-	auto second = ledger.claim();
+	assert(ledger.release(ledger.claim(TurnPurpose.mainWork)));
+	auto first = ledger.claim(TurnPurpose.mainWork);
+	auto second = ledger.claim(TurnPurpose.mainWork);
 	ledger.accept(first);
 	ledger.closeTurnForTest();
 	assert(ledger.busy);
@@ -1245,12 +1370,12 @@ unittest
 	import std.exception : assertThrown;
 
 	TurnLedger ledger;
-	auto released = ledger.claim();
+	auto released = ledger.claim(TurnPurpose.mainWork);
 	assert(ledger.release(released));
-	auto accepted = ledger.claim();
+	auto accepted = ledger.claim(TurnPurpose.mainWork);
 	assertThrown!AssertError(ledger.release(released));
 	ledger.accept(accepted);
-	auto pending = ledger.claim();
+	auto pending = ledger.claim(TurnPurpose.mainWork);
 	assertThrown!AssertError(ledger.release(accepted));
 	assertThrown!AssertError(ledger.accept(accepted));
 	ledger.release(pending);
@@ -1262,7 +1387,7 @@ unittest
 	TurnLedger ledger;
 	assert(ledger.observeTurn());
 	assert(!ledger.observeTurn());
-	auto pending = ledger.claim();
+	auto pending = ledger.claim(TurnPurpose.mainWork);
 	assert(ledger.detach());
 	assert(ledger.busy && !ledger.turnOpen);
 	assert(!ledger.detach());
@@ -1304,18 +1429,18 @@ unittest
 	auto second = TurnResult("second", true, false);
 	ledger.turnResult(first);
 	assert(ledger.takeResult().get == first && ledger.takeResult().isNull);
-	auto a = ledger.claim();
-	auto b = ledger.claim();
+	auto a = ledger.claim(TurnPurpose.mainWork);
+	auto b = ledger.claim(TurnPurpose.mainWork);
 	ledger.accept(a);
 	ledger.turnResult(first);
 	assert(ledger.busy && ledger.release(b));
 	assert(ledger.takeResult().get == first);
 	ledger.turnResult(first);
-	auto c = ledger.claim();
+	auto c = ledger.claim(TurnPurpose.mainWork);
 	ledger.detach();
 	assert(ledger.busy && ledger.release(c) && ledger.takeResult().isNull);
 	ledger.turnResult(first);
-	ledger.accept(ledger.claim());
+	ledger.accept(ledger.claim(TurnPurpose.mainWork));
 	ledger.turnResult(second);
 	assert(ledger.takeResult().get == second);
 }
@@ -1352,9 +1477,6 @@ struct TaskData
 	long createdAt;    // StdTime; 0 = not set
 	long lastActive;   // StdTime; 0 = not set
 	NaggedYieldGates naggedYieldGates;
-	/// The outcome was yielded to a batch slot and is persisted in result_text.
-	/// Set by TaskSessionRunner.beginYieldWindow.
-	bool yielded;
 
 	/// Git repository root for the selected project.
 	/// Falls back to projectPath if git resolution fails.

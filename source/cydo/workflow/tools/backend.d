@@ -3,6 +3,7 @@ module cydo.workflow.tools.backend;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
 import core.time : Duration;
+import std.algorithm : any;
 import std.array : join;
 import std.datetime.systime : Clock, SysTime;
 import std.exception : enforce;
@@ -85,7 +86,7 @@ struct WorkflowToolsHost
 	void delegate(int tid, bool needsAttention) persistNeedsAttention;
 	void delegate(int tid, long lastActive) persistLastActive;
 	void delegate(int tid, string resultText) persistResultText;
-	TurnClaim delegate(int tid) claimTurn;
+	TurnClaim delegate(int tid, TurnPurpose purpose) claimTurn;
 	void delegate(int tid, TurnClaim claim, SubmissionOutcome outcome) settleClaim;
 	void delegate(int tid, string reason, string fallback) settleFailedOutcome;
 	void delegate(int tid, string taskStartHead) persistTaskStartHead;
@@ -1675,7 +1676,7 @@ public:
 			return false;
 
 		host_.persistRemindQuestion(qid);
-		auto claim = host_.claimTurn(tid);
+		auto claim = host_.claimTurn(tid, TurnPurpose.aside);
 		auto q = &questions_[qid];
 		q.reminded = true;
 		auto childTid = q.askerTid;
@@ -1973,7 +1974,7 @@ private:
 		Promise!void delegate(AgentSession) beforeSubmit = null,
 		void delegate() wakeCancelled = null)
 	{
-		auto claim = host_.claimTurn(tid);
+		auto claim = host_.claimTurn(tid, TurnPurpose.mainWork);
 		bool granted;
 		auto submission = submitThroughWake(host_.wakeSession, tid, (AgentSession target) {
 			granted = true;
@@ -2258,7 +2259,7 @@ public:
 		ulong attempted = mailbox(tid).pushes;
 		bool wasTerminal = td.status == TaskStatus.completed
 			|| td.status == TaskStatus.failed;
-		auto claim = host_.claimTurn(tid);
+		auto claim = host_.claimTurn(tid, TurnPurpose.aside);
 		void delegate(bool) settleDelivery;
 		void deliveryFailed(Exception e)
 		{
@@ -2286,6 +2287,8 @@ public:
 				return resolve(SubmissionOutcome());
 			attempted = mailbox(tid).pushes;
 			auto drained = mailbox(tid).events;
+			if (drained.any!(e => e.kind != MailboxEvent.Kind.question))
+				claim.bindPurpose(TurnPurpose.mainWork);
 			mailbox(tid).events = null;
 			settleDelivery = deliveryAttempt(tid, drained, target, td.mailboxTerminalGeneration);
 			ContentBlock[] blocks;
@@ -2521,7 +2524,7 @@ private:
 	{
 		failPresentedChildQuestions(tid, sessionEnded);
 		auto td = requireTask(tid, "Task must exist when continuation fails");
-		if (modeSwitch && td.yielded && hasLiveBatchOwner(tid) && td.status != TaskStatus.failed)
+		if (modeSwitch && td.turns.yielded && hasLiveBatchOwner(tid) && td.status != TaskStatus.failed)
 		{
 			import cydo.workflow.sessions.yield_gates : failureNote;
 
@@ -2626,7 +2629,7 @@ private:
 				beforeSubmit = (AgentSession target) => host_.correctAbortedToolCall(tid, target, correction);
 			change.commit(td, tid, host_.persistTaskType, host_.persistTaskOverrides, (int id) {
 				// A committed SwitchMode starts a new assignment on this task.
-				td.yielded = false;
+				td.turns.startAssignment();
 				td.resultText = "";
 				if (reasons.length)
 					infof("Continuation: tid=%d %s → %s reset overrides: %s",
@@ -3325,7 +3328,7 @@ version (unittest)
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
 	if (host.claimTurn is null)
-		host.claimTurn = (int tid) => host.getTask(tid).turns.claim();
+		host.claimTurn = (int tid, TurnPurpose purpose) => host.getTask(tid).turns.claim(purpose);
 	auto backend = new WorkflowToolsBackend(host);
 	if (host.settleClaim is null)
 		backend.host_.settleClaim = (int tid, TurnClaim claim, SubmissionOutcome outcome) {
@@ -6786,7 +6789,7 @@ unittest
 	bool processing() { return buildTaskEntry(test.task, 0, true, false, "claude", null).isProcessing; }
 
 	assert(!processing());
-	auto claim = test.task.turns.claim();
+	auto claim = test.task.turns.claim(TurnPurpose.mainWork);
 	assert(processing());
 	test.task.turns.accept(claim);
 	test.request("first");
@@ -7821,7 +7824,7 @@ unittest
 		));
 		bool finished;
 		Exception rejected;
-		delivery.sendSystemRestartNudge(1, null, f.tasks[1].turns.claim(), false)
+		delivery.sendSystemRestartNudge(1, null, f.tasks[1].turns.claim(TurnPurpose.mainWork), false)
 			.then((SubmissionOutcome outcome) { assert(outcome.rejection is error); finished = true; },
 				(Exception e) { rejected = e; }).ignoreResult();
 		drainNextTicks();
@@ -8288,7 +8291,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 		.then((McpResult result) { answers ~= result; }).ignoreResult();
 	drainNextTicks();
 	auto qid = b.presentedQuestionFor(2, 4);
-	assert(qid > 0);
+	assert(qid > 0 && f.tasks[2].turns.turnOpen);
 	f.tasks[2].status = TaskStatus.active;
 	f.persistence.setStatus(2, "active");
 	if (followUp != RecordedFollowUp.running)
@@ -8327,8 +8330,9 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 		b.onToolCallDelivered("4", answers[0]);
 		assert(gateChecks == 0 && f.tasks[2].naggedYieldGates.bits == 0);
 		assert(f.tasks[2].status == TaskStatus.completed);
-		assert(f.tasks[2].resultText == "follow-up text");
-		assert(f.persistence.loadTasks()[1].resultText == "follow-up text");
+		auto expectedReport = failed ? "follow-up text" : "original success";
+		assert(f.tasks[2].resultText == expectedReport);
+		assert(f.persistence.loadTasks()[1].resultText == expectedReport);
 	}
 
 	assert(batches.length == 0);
@@ -8337,7 +8341,8 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 		auto row = f.persistence.loadTasks()[1];
 		assert(row.tid == 2);
 		f.tasks[2].resultText = row.resultText;
-		f.tasks[2].yielded = row.yielded;
+		if (row.yielded)
+			f.tasks[2].turns.yield();
 		f.tasks[2].status = row.status.parseTaskStatus;
 		b = f.makeBackend();
 		b.rebuildWaits();
@@ -8415,7 +8420,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		f.persistence.setTaskType(tid, f.tasks[tid].taskType);
 		if (selfEdge)
 		{
-			f.tasks[tid].yielded = true;
+			f.tasks[tid].turns.yield();
 			f.tasks[tid].resultText = "Previous assignment report";
 			f.persistence.setYieldedOutcome(tid, f.tasks[tid].resultText);
 		}
@@ -8494,7 +8499,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		assert(row.overrides.jsonParse!TaskOverrides == kept);
 		if (selfEdge)
 		{
-			assert(!f.tasks[tid].yielded && f.tasks[tid].resultText.length == 0);
+			assert(!f.tasks[tid].turns.yielded && f.tasks[tid].resultText.length == 0);
 			assert(!row.yielded && row.resultText.length == 0);
 		}
 		assert(f.tasks[tid].turns.turnOpen);
