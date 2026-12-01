@@ -189,7 +189,7 @@ it("tracks permission and Ask User forms until their control frames clear them",
     input: { command: "pwd" },
     reason: "Requires approval",
   } as const;
-  model.applyControl({ ...ask, questions: [] });
+  model.applyControl({ ...ask, questions: [], draft: [] });
   model.applyControl(permission);
   expect(model.tasks.get(1)?.pendingAskUser?.toolUseId).toBe("ask");
   expect(model.tasks.get(1)?.pendingPermission?.reason).toBe(
@@ -198,7 +198,7 @@ it("tracks permission and Ask User forms until their control frames clear them",
   model.applyControl({ ...permission, tool_use_id: "" });
   expect(model.tasks.get(1)?.pendingPermission).toBeNull();
   expect(model.tasks.get(1)?.pendingAskUser?.toolUseId).toBe("ask");
-  model.applyControl({ ...ask, tool_use_id: "", questions: [] });
+  model.applyControl({ ...ask, tool_use_id: "", questions: [], draft: [] });
   expect(model.tasks.get(1)?.pendingAskUser).toBeNull();
 });
 

@@ -1,14 +1,20 @@
 import { createRef, type RefObject } from "preact";
-import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef } from "preact/hooks";
 import type {
+  AskUserQuestionDraftAnswer,
   AskUserQuestionItem,
   AskUserQuestionSubmittedAnswer,
 } from "../protocol";
+import { normalizeAskUserAnswer } from "../promptDrafts";
+import { usePromptDraftSave } from "../usePromptDraftSave";
 import { LocalFileContext } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
 
 interface Props {
   questions: AskUserQuestionItem[];
+  draft: AskUserQuestionDraftAnswer[];
+  onDraftEdit: (draft: AskUserQuestionDraftAnswer[]) => void;
+  onDraftSave: (draft: AskUserQuestionDraftAnswer[]) => void;
   onSubmit: (answers: AskUserQuestionSubmittedAnswer[]) => void;
   onAbort: () => void;
   insertTextRef?: RefObject<((text: string) => void) | null>;
@@ -16,21 +22,14 @@ interface Props {
 
 export function AskUserForm({
   questions,
+  draft,
+  onDraftEdit,
+  onDraftSave,
   onSubmit,
   onAbort,
   insertTextRef,
 }: Props) {
-  // For each question index: selected option labels (or empty if using custom)
-  const [selections, setSelections] = useState<Map<number, Set<string>>>(
-    () => new Map(questions.map((_, i) => [i, new Set<string>()])),
-  );
-  const [customTexts, setCustomTexts] = useState<Map<number, string>>(
-    () => new Map(questions.map((_, i) => [i, ""])),
-  );
-  const [useCustom, setUseCustom] = useState<Map<number, boolean>>(
-    () => new Map(questions.map((_, i) => [i, false])),
-  );
-
+  const save = usePromptDraftSave(draft, onDraftSave);
   const textareaRefs = useMemo(
     () =>
       Array.from({ length: questions.length }, () =>
@@ -39,21 +38,30 @@ export function AskUserForm({
     [questions.length],
   );
   const focusOrder = useRef<number[]>([]);
+  const focusOnOpen = useRef<number | null>(null);
 
-  const setCustomText = (qi: number, value: string) => {
-    setCustomTexts((prev) => new Map(prev).set(qi, value));
+  function editAnswer(qi: number, answer: AskUserQuestionDraftAnswer) {
+    const next = draft.slice();
+    next[qi] = normalizeAskUserAnswer(questions[qi]!, answer);
+    onDraftEdit(next);
+    return next;
+  }
+
+  const setCustomText = (qi: number, customText: string) => {
+    save.later(editAnswer(qi, { ...draft[qi]!, customText }));
   };
 
   useLayoutEffect(() => {
-    focusOrder.current = focusOrder.current.filter((qi) => useCustom.get(qi));
-    const newlyOpened = textareaRefs.findIndex(
-      (ref, qi) => ref.current && !focusOrder.current.includes(qi),
-    );
-    if (newlyOpened !== -1) textareaRefs[newlyOpened]!.current!.focus();
+    focusOrder.current = focusOrder.current.filter((qi) => draft[qi]!.other);
+    if (focusOnOpen.current !== null) {
+      textareaRefs[focusOnOpen.current]!.current!.focus();
+      focusOnOpen.current = null;
+    }
 
-    if (!insertTextRef || !focusOrder.current.length) return;
+    if (!insertTextRef || !draft.some((answer) => answer.other)) return;
     insertTextRef.current = (quoted) => {
-      const qi = focusOrder.current[0]!;
+      const qi =
+        focusOrder.current[0] ?? draft.findIndex((answer) => answer.other);
       const textarea = textareaRefs[qi]!.current!;
       const previous = textarea.value;
       const value = previous ? `${previous.trimEnd()}\n\n${quoted}` : quoted;
@@ -66,48 +74,52 @@ export function AskUserForm({
     return () => {
       insertTextRef.current = null;
     };
-  }, [insertTextRef, textareaRefs, useCustom]);
+  });
 
-  const toggleOption = (qi: number, label: string, multiSelect: boolean) => {
-    setSelections((prev) => {
-      const next = new Map(prev);
-      const set = new Set(next.get(qi) ?? []);
-      if (multiSelect) {
-        if (set.has(label)) set.delete(label);
-        else set.add(label);
-      } else {
-        set.clear();
-        set.add(label);
-        // Deselect "Other" only for single-select
-        setUseCustom((prev) => {
-          const next = new Map(prev);
-          next.set(qi, false);
-          return next;
-        });
-      }
-      next.set(qi, set);
-      return next;
-    });
+  const toggleOption = (qi: number, label: string) => {
+    const answer = draft[qi]!;
+    const multiSelect = questions[qi]!.multiSelect;
+    const selected = new Set(multiSelect ? answer.selectedOptions : []);
+    if (selected.has(label)) selected.delete(label);
+    else selected.add(label);
+    save.now(
+      editAnswer(qi, {
+        ...answer,
+        selectedOptions: [...selected],
+        other: Boolean(multiSelect && answer.other),
+      }),
+    );
+  };
+
+  const toggleOther = (qi: number) => {
+    const answer = draft[qi]!;
+    const multiSelect = questions[qi]!.multiSelect;
+    const other = multiSelect ? !answer.other : true;
+    if (other && !answer.other) focusOnOpen.current = qi;
+    save.now(
+      editAnswer(qi, {
+        ...answer,
+        selectedOptions: multiSelect ? answer.selectedOptions : [],
+        other,
+      }),
+    );
   };
 
   const handleSubmit = () => {
-    const answers = questions.map((question, qi) => {
-      const labels = new Set(question.options.map(({ label }) => label));
-      const selectedOptions = [...labels].filter((label) =>
-        selections.get(qi)!.has(label),
-      );
-      const customText = useCustom.get(qi) ? customTexts.get(qi) : undefined;
-      return customText ? { selectedOptions, customText } : { selectedOptions };
-    });
-    onSubmit(answers);
+    save.cancel();
+    onSubmit(
+      draft.map(({ selectedOptions, other, customText }) =>
+        other && customText
+          ? { selectedOptions, customText }
+          : { selectedOptions },
+      ),
+    );
   };
 
-  const hasAnyAnswer = questions.some((_, qi) => {
-    const hasSelection = (selections.get(qi)?.size ?? 0) > 0;
-    const hasCustom =
-      useCustom.get(qi) && (customTexts.get(qi) ?? "").length > 0;
-    return hasSelection || hasCustom;
-  });
+  const hasAnyAnswer = draft.some(
+    ({ selectedOptions, other, customText }) =>
+      selectedOptions.length || (other && customText),
+  );
 
   return (
     <div class="ask-user-form">
@@ -117,13 +129,13 @@ export function AskUserForm({
           <Markdown text={q.question} class="ask-question-text" />
           <div class="ask-options-interactive">
             {q.options.map((opt, oi) => {
-              const selected = selections.get(qi)?.has(opt.label) ?? false;
+              const selected = draft[qi]!.selectedOptions.includes(opt.label);
               return (
                 <button
                   key={oi}
                   class={`ask-option-btn ${selected ? "selected" : ""}`}
                   onClick={() => {
-                    toggleOption(qi, opt.label, q.multiSelect ?? false);
+                    toggleOption(qi, opt.label);
                   }}
                 >
                   <span class="ask-option-label">{opt.label}</span>
@@ -140,34 +152,18 @@ export function AskUserForm({
               );
             })}
             <button
-              class={`ask-option-btn other ${
-                useCustom.get(qi) ? "selected" : ""
-              }`}
+              class={`ask-option-btn other ${draft[qi]!.other ? "selected" : ""}`}
               onClick={() => {
-                const isMulti = q.multiSelect ?? false;
-                setUseCustom((prev) => {
-                  const next = new Map(prev);
-                  const wasCustom = prev.get(qi) ?? false;
-                  next.set(qi, isMulti ? !wasCustom : true);
-                  return next;
-                });
-                if (!isMulti) {
-                  // Single-select: clear option selections
-                  setSelections((prev) => {
-                    const next = new Map(prev);
-                    next.set(qi, new Set());
-                    return next;
-                  });
-                }
+                toggleOther(qi);
               }}
             >
               Other
             </button>
-            {useCustom.get(qi) && (
+            {draft[qi]!.other && (
               <textarea
                 class="text-input ask-custom-input"
                 placeholder="Type your answer..."
-                value={customTexts.get(qi) ?? ""}
+                value={draft[qi]!.customText}
                 ref={textareaRefs[qi]}
                 onFocus={() => {
                   focusOrder.current = [
@@ -184,7 +180,13 @@ export function AskUserForm({
         </div>
       ))}
       <div class="ask-submit-row">
-        <button class="ask-abort-btn" onClick={onAbort}>
+        <button
+          class="ask-abort-btn"
+          onClick={() => {
+            save.cancel();
+            onAbort();
+          }}
+        >
           Dismiss
         </button>
         <button

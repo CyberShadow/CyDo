@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 3;
+enum protocolRevision = 4;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -1152,6 +1152,31 @@ struct SetDraftRequest
 	@JSONOptional string content;
 	@JSONOptional string correlation_id;
 	@JSONOptional string trigger;
+}
+
+/// One question's in-progress answer.
+struct AskUserQuestionDraftAnswer
+{
+	string[] selectedOptions;
+	bool other;
+	string customText;
+}
+
+struct SetAskUserDraftRequest
+{
+	string type = "set_ask_user_draft";
+	int tid;
+	string tool_use_id;
+	AskUserQuestionDraftAnswer[] draft;
+}
+
+struct AskUserDraftUpdatedMessage
+{
+	string type = "ask_user_draft_updated";
+	int tid;
+	string tool_use_id;
+	AskUserQuestionDraftAnswer[] old_draft;
+	AskUserQuestionDraftAnswer[] new_draft;
 }
 
 /// Envelope wrapping a translated event with its task ID.

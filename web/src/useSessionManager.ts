@@ -44,6 +44,7 @@ import type {
   AgnosticEvent,
   ControlMessage,
   ContentBlock,
+  AskUserQuestionDraftAnswer,
   DraftUpdatedMessage,
   Notice,
   TaskListEntry,
@@ -306,6 +307,16 @@ export interface TaskManager {
   ) => void;
   setArchived: (tid: number, archived: boolean) => void;
   saveDraft: (tid: number, draft: string, trigger: DraftSaveTrigger) => boolean;
+  editAskUserDraft: (
+    tid: number,
+    toolUseId: string,
+    draft: AskUserQuestionDraftAnswer[],
+  ) => void;
+  saveAskUserDraft: (
+    tid: number,
+    toolUseId: string,
+    draft: AskUserQuestionDraftAnswer[],
+  ) => void;
   sendAskUserResponse: (
     tid: number,
     toolUseId: string,
@@ -2450,11 +2461,12 @@ export function useTaskManager(
           break;
         }
         case "ask_user_question":
+        case "ask_user_draft_updated":
         case "permission_prompt": {
           const t = findByTid(msg.tid);
           if (!t) break;
           const updated = applyTaskControl(t, msg);
-          commitTask(t.uuid, updated);
+          if (updated !== t) commitTask(t.uuid, updated);
           break;
         }
         case "server_status": {
@@ -3488,6 +3500,26 @@ export function useTaskManager(
     connRef.current?.setArchived(tid, archived);
   }, []);
 
+  const editAskUserDraft = useCallback(
+    (tid: number, toolUseId: string, draft: AskUserQuestionDraftAnswer[]) => {
+      const task = findByTid(tid);
+      if (task?.pendingAskUser?.toolUseId !== toolUseId)
+        throw new Error("Cannot edit a draft for a stale AskUserQuestion");
+      commitTask(task.uuid, {
+        ...task,
+        pendingAskUser: { ...task.pendingAskUser, draft },
+      });
+    },
+    [commitTask],
+  );
+
+  const saveAskUserDraft = useCallback(
+    (tid: number, toolUseId: string, draft: AskUserQuestionDraftAnswer[]) => {
+      connRef.current?.setAskUserDraft(tid, toolUseId, draft);
+    },
+    [],
+  );
+
   const sendAskUserResponse = useCallback(
     (tid: number, toolUseId: string, content: string) => {
       connRef.current?.sendAskUserResponse(tid, toolUseId, content);
@@ -3800,6 +3832,8 @@ export function useTaskManager(
     setTaskTitle,
     setArchived,
     saveDraft,
+    editAskUserDraft,
+    saveAskUserDraft,
     sendAskUserResponse,
     sendPermissionPromptResponse,
     sendPermissionPromptCancelTimeout,

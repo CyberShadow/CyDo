@@ -89,6 +89,8 @@ export function ExportApp() {
                 onUndoDismiss={noop}
                 onClearInputDraft={noop}
                 ordinaryDraftStore={ordinaryDraftStore}
+                onAskUserDraftEdit={noop}
+                onAskUserDraftSave={noop}
                 onAskUserResponse={noop}
                 onPermissionPromptResponse={noop}
                 onPermissionPromptCancelTimeout={noop}

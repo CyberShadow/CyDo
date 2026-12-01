@@ -168,6 +168,8 @@ function taskMarkup(client: RenderClient, tid: number) {
       onToggleTheme={unexpectedInteraction}
       onToggleSidebar={unexpectedInteraction}
       onSetArchived={unexpectedInteraction}
+      onAskUserDraftEdit={unexpectedInteraction}
+      onAskUserDraftSave={unexpectedInteraction}
       onAskUserResponse={unexpectedInteraction}
       onPermissionPromptResponse={unexpectedInteraction}
       onPermissionPromptCancelTimeout={unexpectedInteraction}

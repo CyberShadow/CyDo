@@ -278,6 +278,9 @@ string generateAll() pure
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";
 	out_ ~= generateStruct!SetDraftRequest() ~ "\n";
+	out_ ~= generateStruct!AskUserQuestionDraftAnswer() ~ "\n";
+	out_ ~= generateStruct!SetAskUserDraftRequest() ~ "\n";
+	out_ ~= generateStruct!AskUserDraftUpdatedMessage() ~ "\n";
 	out_ ~= generateStruct!TaskOverrides() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";

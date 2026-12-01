@@ -19,7 +19,7 @@ import ae.utils.statequeue : LockingStateQueue, StateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
@@ -2168,6 +2168,7 @@ struct WsMessage
 	string title;
 	@JSONOptional TaskOverrides overrides;
 	@JSONOptional JSONFragment content;  // string (for legacy fields) or ContentBlock[] (for messages)
+	@JSONOptional JSONFragment draft;
 	int tid = -1;
 	int seq = -1;
 	string workspace;
@@ -2467,6 +2468,7 @@ struct AskUserQuestionMessage
 	int tid;
 	string tool_use_id;
 	JSONFragment questions;  // serialized AskQuestion[]
+	AskUserQuestionDraftAnswer[] draft;
 }
 
 /// A tool call put to a person, waiting on their decision.

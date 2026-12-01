@@ -89,6 +89,8 @@ function session(
         onEditRawEvent={() => {}}
         onClearInputDraft={() => {}}
         ordinaryDraftStore={createOrdinaryDraftStore()}
+        onAskUserDraftEdit={() => {}}
+        onAskUserDraftSave={() => {}}
         onAskUserResponse={() => {}}
         onPermissionPromptResponse={() => {}}
         onPermissionPromptCancelTimeout={() => {}}
@@ -537,6 +539,7 @@ it.each([
       pendingAskUser: {
         toolUseId: "ask",
         questions: [{ question: "Choose", header: "Choice", options: [] }],
+        draft: [{ selectedOptions: [], other: false, customText: "" }],
       },
     },
     toast: 'Open an "Other" answer to quote into it',

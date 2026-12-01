@@ -230,6 +230,27 @@ export interface SetDraftRequest {
   trigger?: string;
 }
 
+export interface AskUserQuestionDraftAnswer {
+  selectedOptions: string[];
+  other: boolean;
+  customText: string;
+}
+
+export interface SetAskUserDraftRequest {
+  type: "set_ask_user_draft";
+  tid: number;
+  tool_use_id: string;
+  draft: AskUserQuestionDraftAnswer[];
+}
+
+export interface AskUserDraftUpdatedMessage {
+  type: "ask_user_draft_updated";
+  tid: number;
+  tool_use_id: string;
+  old_draft: AskUserQuestionDraftAnswer[];
+  new_draft: AskUserQuestionDraftAnswer[];
+}
+
 export interface TaskOverrides {
   model_class?: string | null;
   effort?: string | null;
@@ -615,4 +636,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "2645bba14fe90084";
+export const PROTOCOL_FINGERPRINT = "eb2f7761f8f0eda5";

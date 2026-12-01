@@ -79,6 +79,8 @@ function AppContent() {
     setTaskTitle,
     setArchived,
     saveDraft,
+    editAskUserDraft,
+    saveAskUserDraft,
     sendAskUserResponse,
     sendPermissionPromptResponse,
     sendPermissionPromptCancelTimeout,
@@ -678,6 +680,8 @@ function AppContent() {
                           onExistingAgentChange={onExistingAgentChange}
                           settingsAgents={agents}
                           onSetArchived={setArchived}
+                          onAskUserDraftEdit={editAskUserDraft}
+                          onAskUserDraftSave={saveAskUserDraft}
                           onAskUserResponse={sendAskUserResponse}
                           onPermissionPromptResponse={
                             sendPermissionPromptResponse

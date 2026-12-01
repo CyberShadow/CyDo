@@ -178,6 +178,8 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         pendingTitleSaves: new Set<number>(),
         setTaskTitle: vi.fn(),
         saveDraft: vi.fn(),
+        editAskUserDraft: vi.fn(),
+        saveAskUserDraft: vi.fn(),
         sendAskUserResponse: vi.fn(),
         sendPermissionPromptResponse: state.sendPermissionPromptResponse,
         sendPermissionPromptCancelTimeout: vi.fn(),

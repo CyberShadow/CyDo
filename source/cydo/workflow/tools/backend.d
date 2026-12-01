@@ -44,7 +44,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AnswerResult, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, QuestionResult, TaskOverrides, decomposeToolName;
+import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, QuestionResult, TaskOverrides, decomposeToolName;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -158,7 +158,7 @@ struct WorkflowToolsHost
 
 	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
-	void delegate(int tid, JSONFragment questions, string toolUseId)
+	void delegate(int tid, JSONFragment questions, string toolUseId, AskUserQuestionDraftAnswer[] draft)
 		sendAskUserQuestionPrompt;
 	void delegate(int tid) clearAskUserQuestionPrompt;
 	void delegate(int tid, const PendingPermission pending) sendPermissionPrompt;
@@ -279,7 +279,7 @@ unittest
 		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
 		broadcastTaskUpdate: (int tid) {}, broadcastFocusHint: (int fromTid, int toTid) {},
-		sendAskUserQuestionPrompt: (int tid, JSONFragment questions, string toolUseId) {},
+		sendAskUserQuestionPrompt: (int tid, JSONFragment questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
@@ -314,6 +314,7 @@ private:
 		Promise!McpResult promise;
 		AskQuestion[] questions;
 		string toolUseId;
+		AskUserQuestionDraftAnswer[] draft;
 	}
 	PendingAskUserQuestion[int] pendingAskUserQuestions_;
 	struct QueuedPermissionPrompt
@@ -771,8 +772,12 @@ public:
 
 		auto promise = new Promise!McpResult;
 		auto toolUseId = "ask_" ~ randomUUID().toString();
-		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions, toolUseId);
-		host_.sendAskUserQuestionPrompt(tid, JSONFragment(toJson(questions)), toolUseId);
+		auto draft = new AskUserQuestionDraftAnswer[questions.length];
+		// The JSON writer distinguishes an empty string from a null D string.
+		foreach (ref answer; draft)
+			answer.customText = "";
+		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions, toolUseId, draft);
+		host_.sendAskUserQuestionPrompt(tid, JSONFragment(toJson(questions)), toolUseId, draft);
 
 		td.needsAttention = true;
 		host_.persistNeedsAttention(tid, true);
@@ -1423,9 +1428,44 @@ public:
 		pump(tid);
 	}
 
-	void handleAskUserResponse(WsMessage json)
+	private static void enforceAnswerShape(ref const AskQuestion question,
+		const(string)[] labels, bool hasOther)
 	{
 		import std.algorithm : any, canFind;
+
+		foreach (i, label; labels)
+		{
+			enforce(question.options.any!(option => option.label == label),
+				"AskUserQuestion answer contains an unknown option");
+			enforce(!labels[0 .. i].canFind(label),
+				"AskUserQuestion answer contains a duplicate option");
+		}
+		enforce(question.multiSelect || labels.length + hasOther <= 1,
+			"AskUserQuestion single-select answer has multiple answers");
+	}
+
+	Nullable!(AskUserQuestionDraftAnswer[]) replaceAskUserDraft(int tid, string toolUseId,
+		AskUserQuestionDraftAnswer[] draft)
+	{
+		auto pending = tid in pendingAskUserQuestions_;
+		if (pending is null || pending.toolUseId != toolUseId)
+		{
+			warningf("Ignoring stale AskUserQuestion draft for task %s: %s", tid, toolUseId);
+			return typeof(return).init;
+		}
+
+		enforce(draft.length == pending.questions.length,
+			"AskUserQuestion draft count must match question count");
+		foreach (i, ref answer; draft)
+			enforceAnswerShape(pending.questions[i], answer.selectedOptions, answer.other);
+
+		auto oldDraft = pending.draft;
+		pending.draft = draft;
+		return typeof(return)(oldDraft);
+	}
+
+	void handleAskUserResponse(WsMessage json)
+	{
 		import std.json : JSONOptions, parseJSON;
 		import std.string : stripRight;
 
@@ -1485,17 +1525,8 @@ public:
 				}
 				string[] selectedOptions;
 				foreach (option; options.array)
-				{
-					auto label = option.str;
-					enforce(question.options.any!(option => option.label == label),
-						"AskUserQuestion response contains an unknown option");
-					enforce(!selectedOptions.canFind(label),
-						"AskUserQuestion response contains a duplicate option");
-					selectedOptions ~= label;
-				}
-				enforce(question.multiSelect ||
-					selectedOptions.length + (customText.length != 0) <= 1,
-					"AskUserQuestion single-select response has multiple answers");
+					selectedOptions ~= option.str;
+				enforceAnswerShape(*question, selectedOptions, customText.length != 0);
 
 				value.answers[i] = AskUserQuestionAnswer(question.question,
 					selectedOptions, customText);
@@ -1623,7 +1654,7 @@ public:
 		if (auto pending = tid in pendingAskUserQuestions_)
 		{
 			send(toJson(AskUserQuestionMessage("ask_user_question", tid,
-				pending.toolUseId, JSONFragment(toJson(pending.questions)))));
+				pending.toolUseId, JSONFragment(toJson(pending.questions)), pending.draft)));
 		}
 
 		if (auto queue = tid in permissionPromptQueues_)
@@ -2921,7 +2952,7 @@ import std.typecons : Nullable;
 		broadcastTaskUpdate: (int tid) {},
 		broadcastFocusHint: (int fromTid, int toTid) {},
 		sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
-			string toolUseId) {},
+			string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
@@ -3313,7 +3344,7 @@ version (unittest)
 					});
 				},
 				sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
-					string toolUseId) {},
+					string toolUseId, AskUserQuestionDraftAnswer[] draft) {},
 				clearAskUserQuestionPrompt: (int tid) {},
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 				clearPermissionPrompt: (int tid) {},
@@ -6550,6 +6581,7 @@ private final class AskUserResponseTest
 	TaskData task;
 	WorkflowToolsBackend backend;
 	string shown;
+	AskUserQuestionDraftAnswer[] shownDraft;
 	int clears;
 	bool answered;
 	McpResult result;
@@ -6570,9 +6602,10 @@ private final class AskUserResponseTest
 			assert(projectPath == project && vars is null);
 			return note;
 		};
-		host.sendAskUserQuestionPrompt = (int id, JSONFragment questions, string toolUseId) {
+		host.sendAskUserQuestionPrompt = (int id, JSONFragment questions, string toolUseId, AskUserQuestionDraftAnswer[] draft) {
 			assert(id == tid);
 			shown = toolUseId;
+			shownDraft = draft;
 		};
 		host.clearAskUserQuestionPrompt = (int id) {
 			assert(id == tid);
@@ -6601,6 +6634,14 @@ private final class AskUserResponseTest
 		drainNextTicks();
 		assert(!answered && task.hasPendingQuestion);
 		assert(shown.length != 0 && backend.pendingAskUserQuestions_[tid].toolUseId == shown);
+	}
+
+	AskUserQuestionMessage replay()
+	{
+		string[] payloads;
+		backend.replayPendingClientPrompts(tid, (string payload) { payloads ~= payload; });
+		assert(payloads.length == 1);
+		return payloads[0].jsonParse!AskUserQuestionMessage;
 	}
 
 	void respond(string content)
@@ -6723,6 +6764,87 @@ unittest
 	f.assertCompleted();
 	assert(!f.result.isError);
 	assert(("note" in parseJSON(f.result.text)) is null, f.result.text);
+}
+
+unittest // A valid edit replaces the draft and is included in replay.
+{
+	auto f = new AskUserResponseTest;
+	AskUserQuestionDraftAnswer[] empty = [AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer.init];
+	assert(f.shownDraft == empty);
+	assert(f.replay().draft[0].customText !is null);
+
+	AskUserQuestionDraftAnswer[] draft = [
+		AskUserQuestionDraftAnswer(["West"], true, "Remote"),
+		jsonParse!AskUserQuestionDraftAnswer(`{"selectedOptions":["Now"],"other":false,"customText":""}`),
+	];
+	auto old = f.backend.replaceAskUserDraft(f.tid, f.shown, draft);
+	assert(!old.isNull && old.get == empty);
+	auto replayed = f.replay();
+	assert(replayed.tool_use_id == f.shown && replayed.draft == draft);
+	assert(replayed.draft[1].customText !is null && replayed.draft[1].customText.length == 0);
+}
+
+unittest // Stale edits cannot change the pending draft or recreate a resolved prompt.
+{
+	auto f = new AskUserResponseTest;
+	AskUserQuestionDraftAnswer[] draft = [
+		AskUserQuestionDraftAnswer(["West"]), AskUserQuestionDraftAnswer.init,
+	];
+	f.backend.replaceAskUserDraft(f.tid, f.shown, draft);
+	assert(f.backend.replaceAskUserDraft(f.tid, "different-id", f.shownDraft).isNull);
+	assert(f.replay().draft == draft);
+
+	f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
+	f.assertCompleted();
+	assert(f.backend.replaceAskUserDraft(f.tid, f.shown, draft).isNull);
+	f.backend.replayPendingClientPrompts(f.tid, (string) { assert(0, "Resolved prompt was replayed"); });
+}
+
+unittest // Invalid edits leave the accepted draft intact.
+{
+	import std.exception : assertThrown;
+
+	auto f = new AskUserResponseTest;
+	AskUserQuestionDraftAnswer[] draft = [
+		AskUserQuestionDraftAnswer(["West"]), AskUserQuestionDraftAnswer.init,
+	];
+	f.backend.replaceAskUserDraft(f.tid, f.shown, draft);
+	foreach (invalid; [
+		[AskUserQuestionDraftAnswer(["Unknown"]), AskUserQuestionDraftAnswer.init],
+		[AskUserQuestionDraftAnswer(["West", "West"]), AskUserQuestionDraftAnswer.init],
+		[AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer(["Now"], true, "Later")],
+		[AskUserQuestionDraftAnswer.init],
+	])
+	{
+		assertThrown(f.backend.replaceAskUserDraft(f.tid, f.shown, invalid));
+		assert(f.replay().draft == draft);
+	}
+}
+
+unittest // A follow-up prompt starts with an empty draft after an answer or exit.
+{
+	foreach (exit; [false, true])
+	{
+		auto f = new AskUserResponseTest;
+		auto id = f.shown;
+		f.backend.replaceAskUserDraft(f.tid, id, [
+			AskUserQuestionDraftAnswer(["West"]), AskUserQuestionDraftAnswer.init,
+		]);
+		if (exit)
+		{
+			f.backend.failSessionQuestionsOnExit(f.tid, false);
+			drainNextTicks();
+			assert(f.answered && f.result.isError);
+		}
+		else
+		{
+			f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
+			f.assertCompleted();
+		}
+		f.open();
+		assert(f.shown != id);
+		assert(f.shownDraft == [AskUserQuestionDraftAnswer.init, AskUserQuestionDraftAnswer.init]);
+	}
 }
 
 version (unittest)

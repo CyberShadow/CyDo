@@ -28,6 +28,7 @@ import type {
   TaskPanelSettings,
 } from "../useSessionManager";
 import type {
+  AskUserQuestionDraftAnswer,
   HeicConversionStatus,
   Notice,
   TaskOverrides,
@@ -84,6 +85,16 @@ interface Props {
     trigger: DraftSaveTrigger,
   ) => boolean;
   addToast?: (level: ToastEntry["level"], message: string) => void;
+  onAskUserDraftEdit: (
+    tid: number,
+    toolUseId: string,
+    draft: AskUserQuestionDraftAnswer[],
+  ) => void;
+  onAskUserDraftSave: (
+    tid: number,
+    toolUseId: string,
+    draft: AskUserQuestionDraftAnswer[],
+  ) => void;
   onAskUserResponse: (tid: number, toolUseId: string, content: string) => void;
   onPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   onPermissionPromptResponse: (
@@ -170,6 +181,8 @@ function SessionViewInner({
   ordinaryDraftStore,
   onSaveDraft,
   addToast,
+  onAskUserDraftEdit,
+  onAskUserDraftSave,
   onAskUserResponse,
   onPermissionPromptResponse,
   onPermissionPromptCancelTimeout,
@@ -758,17 +771,24 @@ function SessionViewInner({
         <AskUserForm
           key={ask.toolUseId}
           questions={ask.questions}
+          draft={ask.draft}
+          onDraftEdit={(draft) => {
+            onAskUserDraftEdit(tid, ask.toolUseId, draft);
+          }}
+          onDraftSave={(draft) => {
+            onAskUserDraftSave(tid, ask.toolUseId, draft);
+          }}
           insertTextRef={insertTextRef}
-          onSubmit={(answers) =>
-            onAskUserResponse(tid, ask.toolUseId, JSON.stringify({ answers }))
-          }
-          onAbort={() =>
+          onSubmit={(answers) => {
+            onAskUserResponse(tid, ask.toolUseId, JSON.stringify({ answers }));
+          }}
+          onAbort={() => {
             onAskUserResponse(
               tid,
               ask.toolUseId,
               JSON.stringify({ error: "User refused to answer questions" }),
-            )
-          }
+            );
+          }}
         />
       ) : exportMode ? null : (
         <>

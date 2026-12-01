@@ -135,6 +135,7 @@ export function dispatchServerFrame(
     raw.type === "undo_result" ||
     raw.type === "suggestions_update" ||
     raw.type === "ask_user_question" ||
+    raw.type === "ask_user_draft_updated" ||
     raw.type === "permission_prompt" ||
     raw.type === "draft_updated" ||
     raw.type === "server_status" ||

@@ -13,7 +13,7 @@ import {
   resetTaskForReload,
   snapshotUserDrafts,
 } from "./historyReplayReset";
-import { applyPromptControl } from "./promptControls";
+import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
 import {
   reduceMessageIn,
   rejectOrdinarySubmission,
@@ -44,6 +44,7 @@ export const controlDisposition = {
   undo_preview: "task",
   undo_result: "task",
   ask_user_question: "task",
+  ask_user_draft_updated: "task",
   permission_prompt: "task",
   task_deleted: "task",
   "cydo/submission_rejected": "task",
@@ -256,6 +257,8 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "ask_user_question":
     case "permission_prompt":
       return applyPromptControl(task, msg);
+    case "ask_user_draft_updated":
+      return applyPromptDraftUpdate(task, msg);
     case "task_history_start":
       return beginTaskHistoryReplay(task, msg.total);
     case "task_history_end": {

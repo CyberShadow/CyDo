@@ -88,7 +88,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
-import cydo.protocol : GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -772,15 +772,15 @@ class App
 			broadcastTaskUpdate: &broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
 			sendAskUserQuestionPrompt: (int tid, JSONFragment questions,
-				string toolUseId) {
+				string toolUseId, AskUserQuestionDraftAnswer[] draft) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					AskUserQuestionMessage("ask_user_question", tid,
-						toolUseId, questions)).representation));
+						toolUseId, questions, draft)).representation));
 			},
 			clearAskUserQuestionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					AskUserQuestionMessage("ask_user_question", tid,
-						"", JSONFragment("[]"))).representation));
+						"", JSONFragment("[]"), [])).representation));
 			},
 			sendPermissionPrompt: (int tid, const PendingPermission pending) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
@@ -1743,6 +1743,7 @@ class App
 			case "set_draft":         handleSetDraftMsg(ws, json); break;
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
+			case "set_ask_user_draft": handleSetAskUserDraftMsg(ws, json); break;
 			case "permission_prompt_response": workflowTools.handlePermissionPromptResponse(json); break;
 			case "permission_prompt_cancel_timeout": workflowTools.handlePermissionPromptTimeoutCancel(json); break;
 			case "approve_retry":     handleApproveRetryMsg(json); break;
@@ -3455,6 +3456,58 @@ class App
 		auto data = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, draft)).representation);
 		clientHub.broadcastExcept(senderWs, data);
 		finishTaskWrite(senderWs, json);
+	}
+
+	// The pinned decoder supplies defaults for omitted struct fields.
+	private static T parsePromptDraft(T)(JSONFragment draft)
+	{
+		import ae.utils.serialization.serialization : getSerializedName;
+		import std.json : JSONOptions, JSONType, JSONValue, parseJSON;
+		import std.traits : FieldNameTuple;
+
+		static void enforceShape(Shape)(ref const JSONValue value)
+		{
+			static if (is(Shape == string))
+				enforce(value.type == JSONType.string, "Expected a string in prompt draft");
+			else static if (is(Shape == bool))
+				enforce(value.type == JSONType.true_ || value.type == JSONType.false_,
+					"Expected a boolean in prompt draft");
+			else static if (is(Shape == Element[], Element))
+			{
+				enforce(value.type == JSONType.array, "Expected an array in prompt draft");
+				foreach (ref const element; value.array)
+					enforceShape!Element(element);
+			}
+			else static if (is(Shape == struct))
+			{
+				enforce(value.type == JSONType.object, "Expected an object in prompt draft");
+				auto fields = value.objectNoRef;
+				foreach (field; FieldNameTuple!Shape)
+				{
+					enum name = getSerializedName!(Shape, field);
+					auto member = name in fields;
+					enforce(member !is null, "Missing prompt draft member: " ~ name);
+					enforceShape!(typeof(__traits(getMember, Shape.init, field)))(*member);
+				}
+				enforce(value.orderedObject.length == FieldNameTuple!Shape.length,
+					"Unexpected or duplicate member in prompt draft");
+			}
+			else
+				static assert(false, "Unsupported prompt draft type: " ~ Shape.stringof);
+		}
+
+		auto value = parseJSON(draft.json, JSONOptions.strictParsing | JSONOptions.preserveObjectOrder);
+		enforceShape!T(value);
+		return jsonParse!T(draft.json);
+	}
+
+	private void handleSetAskUserDraftMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		auto draft = parsePromptDraft!(AskUserQuestionDraftAnswer[])(json.draft);
+		auto oldDraft = workflowTools.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
+		if (!oldDraft.isNull)
+			clientHub.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
+				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
 	}
 
 	private void handleDeleteTaskMsg(WsMessage json)
@@ -8424,6 +8477,42 @@ version (unittest) private void assertTaskWriteResult(string frame, const WsMess
 	assert(result.type == "task_write_result" && result.tid == request.tid
 		&& result.correlation_id == request.correlation_id);
 	assert(result.error == error, result.error);
+}
+
+unittest // Reject malformed answer drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	auto app = new App;
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	foreach (draft; [
+		`null`,
+		`[{"selectedOptions":null,"other":false,"customText":""}]`,
+		`[{"selectedOptions":[null],"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"other":false,"customText":null}]`,
+		`[{"selectedOptions":[],"other":null,"customText":""}]`,
+		`[null]`,
+		`[{"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"customText":""}]`,
+		`[{"selectedOptions":[],"other":false}]`,
+		`{}`,
+		`[[]]`,
+		`[{"selectedOptions":{},"other":false,"customText":""}]`,
+		`[{"selectedOptions":[false],"other":false,"customText":""}]`,
+		`[{"selectedOptions":[],"other":0,"customText":""}]`,
+		`[{"selectedOptions":[],"other":false,"customText":true}]`,
+		`[{"selectedOptions":[],"other":false,"customText":"","extra":true}]`,
+		`[{"selectedOptions":[],"other":false,"customText":"","customText":""}]`,
+	])
+	{
+		assertThrown(app.handleSetAskUserDraftMsg(null,
+			WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(draft))));
+	}
+	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask", draft: JSONFragment(`[]`)));
+	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
+		draft: JSONFragment(`[{"selectedOptions":[],"other":false,"customText":""}]`)));
+	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
+		draft: JSONFragment(`[{"selectedOptions":[""],"other":false,"customText":""}]`)));
 }
 
 unittest
@@ -15820,7 +15909,7 @@ unittest
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
 		"background_tool_call", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
-		"ask_user_response", "permission_prompt_response", "permission_prompt_cancel_timeout",
+		"ask_user_response", "set_ask_user_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",
 		"set_task_title", "set_task_type", "set_entry_point", "set_agent_name", "request_task_types"])
 	{

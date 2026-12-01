@@ -8,6 +8,8 @@
 // ---------------------------------------------------------------------------
 
 export type {
+  AskUserQuestionDraftAnswer,
+  AskUserDraftUpdatedMessage,
   HeicConversionStatus,
   ServerStatusMessage,
   BrowserSubmissionRejectionKind,
@@ -469,6 +471,7 @@ export interface AskUserQuestionControlMessage {
   tid: number;
   tool_use_id: string;
   questions: AskUserQuestionItem[];
+  draft: import("./generated/protocol").AskUserQuestionDraftAnswer[];
 }
 export interface PermissionPromptControlMessage {
   type: "permission_prompt";
@@ -555,6 +558,7 @@ export type ControlMessage =
   | UndoResultMessage
   | SuggestionsUpdateMessage
   | AskUserQuestionControlMessage
+  | import("./generated/protocol").AskUserDraftUpdatedMessage
   | PermissionPromptControlMessage
   | DraftUpdatedMessage
   | import("./generated/protocol").TaskWriteResultMessage

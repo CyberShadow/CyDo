@@ -1,6 +1,11 @@
-import type { RequestHistory, SetDraftRequest } from "./generated/protocol";
+import type {
+  RequestHistory,
+  SetAskUserDraftRequest,
+  SetDraftRequest,
+} from "./generated/protocol";
 import type {
   AgnosticEvent,
+  AskUserQuestionDraftAnswer,
   ControlMessage,
   ContentBlock,
   TaskOverrides,
@@ -446,6 +451,20 @@ export class Connection {
 
   deleteTask(tid: number) {
     this.send(JSON.stringify({ type: "delete_task", tid }));
+  }
+
+  setAskUserDraft(
+    tid: number,
+    toolUseId: string,
+    draft: AskUserQuestionDraftAnswer[],
+  ) {
+    const request: SetAskUserDraftRequest = {
+      type: "set_ask_user_draft",
+      tid,
+      tool_use_id: toolUseId,
+      draft,
+    };
+    this.send(JSON.stringify(request));
   }
 
   sendAskUserResponse(tid: number, toolUseId: string, content: string) {

@@ -5,6 +5,7 @@
 
 import type {
   AssistantContentBlock,
+  AskUserQuestionDraftAnswer,
   AskUserQuestionItem,
   ModelUsageInfo,
   ItemDenier,
@@ -435,6 +436,7 @@ export interface TaskState {
   pendingAskUser?: {
     toolUseId: string;
     questions: AskUserQuestionItem[];
+    draft: AskUserQuestionDraftAnswer[];
   } | null;
   /** Pending PermissionPrompt from the agent, waiting for Allow/Deny. */
   pendingPermission?: PermissionPromptState | null;

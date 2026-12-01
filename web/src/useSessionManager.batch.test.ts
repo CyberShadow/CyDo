@@ -612,6 +612,50 @@ describe("task event batches", () => {
     }
   });
 
+  it("ignores AskUserQuestion draft updates after CAS misses and prompt changes", async () => {
+    const draft = [{ selectedOptions: [], other: true, customText: "" }];
+    const snapshot = {
+      type: "ask_user_question" as const,
+      tid,
+      tool_use_id: "ask",
+      questions: [{ header: "Choice", question: "Choose", options: [] }],
+      draft,
+    };
+    const update = {
+      type: "ask_user_draft_updated" as const,
+      tid,
+      tool_use_id: "ask",
+      old_draft: draft,
+      new_draft: [{ ...draft[0]!, customText: "Remote" }],
+    };
+
+    const withoutPrompt = currentTask();
+    await flush(() => {
+      connection.onControlMessage(update);
+    });
+    expect(currentTask()).toBe(withoutPrompt);
+
+    await flush(() => {
+      connection.onControlMessage(snapshot);
+    });
+    const pending = currentTask();
+    await flush(() => {
+      connection.onControlMessage({ ...update, tool_use_id: "stale" });
+    });
+    expect(currentTask()).toBe(pending);
+
+    await act(() => {
+      manager.editAskUserDraft(tid, "ask", [
+        { ...draft[0]!, customText: "Local" },
+      ]);
+    });
+    const edited = currentTask();
+    await flush(() => {
+      connection.onControlMessage(update);
+    });
+    expect(currentTask()).toBe(edited);
+  });
+
   const permissionToolId = "awaiting-permission";
 
   async function submitPermission() {
@@ -676,6 +720,8 @@ describe("task event batches", () => {
           onUndoDismiss: noop,
           onClearInputDraft: noop,
           ordinaryDraftStore: manager.ordinaryDraftStore,
+          onAskUserDraftEdit: noop,
+          onAskUserDraftSave: noop,
           onAskUserResponse: noop,
           onPermissionPromptResponse: noop,
           onPermissionPromptCancelTimeout: noop,

@@ -1,6 +1,7 @@
 import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
 import type {
   AgnosticEvent,
+  AskUserQuestionDraftAnswer,
   AskUserQuestionSubmittedAnswer,
   ControlMessage,
 } from "../protocol";
@@ -278,6 +279,18 @@ export class HarnessClient {
       tid,
       content: [{ type: "text", text }],
       correlation_id: crypto.randomUUID(),
+    });
+  }
+
+  setAskUserDraft(tid: number, draft: AskUserQuestionDraftAnswer[]) {
+    const task = this.tasks.get(tid)!;
+    const pending = task.pendingAskUser!;
+    this.tasks.set(tid, { ...task, pendingAskUser: { ...pending, draft } });
+    this.send({
+      type: "set_ask_user_draft",
+      tid,
+      tool_use_id: pending.toolUseId,
+      draft,
     });
   }
 
