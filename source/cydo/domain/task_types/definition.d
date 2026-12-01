@@ -450,17 +450,24 @@ TaskTypeLayerSource[] readTaskTypeLayers(string[] paths)
 TaskTypeConfig composeTaskTypeLayers(TaskTypeLayerSource[] sources)
 {
 	assert(sources.length > 0);
-	Node root;
-	foreach (i, ref source; sources)
+	return parseTaskTypeRoot(mergeTaskTypeLayers(sources), sources.map!(source => source.path).join(", "));
+}
+
+package(cydo) Node mergeTaskTypeLayers(TaskTypeLayerSource[] sources, Node root = Node.init)
+{
+	foreach (ref source; sources)
 	{
 		auto node = loadConfigYaml(source.text, source.path);
 		if (node.nodeID != NodeID.mapping)
 			throw new ConfigFileException(ConfigErrorKind.invalid, source.path,
 				atYamlNode(node, "task type YAML root must be a mapping"));
-		root = i == 0 ? node : deepMerge(root, node);
+		root = root.nodeID == NodeID.invalid ? node : deepMerge(root, node);
 	}
+	return root;
+}
 
-	auto paths = sources.map!(source => source.path).join(", ");
+package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths)
+{
 	auto result = parseConfigNode!TaskTypesFile(root, paths);
 	try
 	{

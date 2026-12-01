@@ -2,7 +2,8 @@ module cydo.domain.task_types.catalog;
 
 import core.sys.posix.sys.stat : S_ISDIR;
 import std.algorithm : map, reverse, sort;
-import std.array : join;
+import std.array : array, join;
+import dyaml.node : Node;
 import std.file : exists;
 import std.logger : warningf;
 import std.path : buildPath;
@@ -12,7 +13,7 @@ import cydo.foundation.platform.path : directoryEntryPaths, existingPathAttribut
 import cydo.runtime.config.paths : configDir, configPath, userDefsDir, userTaskTypesPath;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName, computeReachesWorktree,
-	computeTreeReadOnly, composeTaskTypeLayers, readTaskTypeLayers, TaskTypeLayerSource, validateTaskTypes;
+	computeTreeReadOnly, mergeTaskTypeLayers, parseTaskTypeRoot, readTaskTypeLayers, validateTaskTypes;
 
 private string[] orderedPackDirectories(string[] paths)
 {
@@ -85,8 +86,8 @@ struct TaskTypeSnapshot
 
 private struct GlobalState
 {
-	TaskTypeLayerSource[] sources;
-	string[] promptDirs;
+	Node root;
+	string[] paths;
 	TaskTypeSnapshot snapshot;
 }
 
@@ -129,15 +130,14 @@ class TaskTypeCatalog
 			onProjectLoad, beforeProjectLoad);
 	}
 
-	private static TaskTypeSnapshot buildSnapshot(TaskTypeLayerSource[] sources, string[] promptDirs,
+	private static TaskTypeSnapshot buildSnapshot(Node root, string paths, string[] promptDirs,
 		bool delegate(string) isConfiguredAgentName)
 	{
-		auto config = composeTaskTypeLayers(sources);
+		auto config = parseTaskTypeRoot(root, paths);
 		auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons,
 			isConfiguredAgentName, promptDirs);
 		if (errors.length > 0)
-			throw new ConfigFileException(ConfigErrorKind.invalid, sources.map!(source => source.path).join(", "),
-				errors.join("; "));
+			throw new ConfigFileException(ConfigErrorKind.invalid, paths, errors.join("; "));
 		return TaskTypeSnapshot(config.types, config.entryPoints, config.singletons,
 			computeReachesWorktree(config.types), computeTreeReadOnly(config.types), promptDirs);
 	}
@@ -149,13 +149,15 @@ class TaskTypeCatalog
 		if (sources.length == 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, layers.yamlPaths.join(", "),
 				"no task type files found");
-		auto snapshot = buildSnapshot(sources, layers.promptDirs, isConfiguredAgentName);
-		global = GlobalState(sources, layers.promptDirs, snapshot);
+		auto root = mergeTaskTypeLayers(sources);
+		auto paths = sources.map!(source => source.path).array;
+		auto snapshot = buildSnapshot(root, paths.join(", "), layers.promptDirs, isConfiguredAgentName);
+		global = GlobalState(root, paths, snapshot);
 	}
 
 	private void ensureGlobal()
 	{
-		if (global.sources.length == 0)
+		if (global.paths.length == 0)
 			reloadGlobal();
 	}
 
@@ -169,9 +171,11 @@ class TaskTypeCatalog
 		{
 			ensureGlobal();
 			auto layers = discoverConfigLayers(buildPath(projectPath, ".cydo"));
-			auto sources = global.sources ~ readTaskTypeLayers(layers.yamlPaths);
-			auto promptDirs = layers.promptDirs ~ global.promptDirs;
-			auto built = buildSnapshot(sources, promptDirs, isConfiguredAgentName);
+			auto sources = readTaskTypeLayers(layers.yamlPaths);
+			auto promptDirs = layers.promptDirs ~ global.snapshot.promptDirs;
+			auto root = mergeTaskTypeLayers(sources, global.root);
+			auto paths = global.paths ~ sources.map!(source => source.path).array;
+			auto built = buildSnapshot(root, paths.join(", "), promptDirs, isConfiguredAgentName);
 			snapshot = new TaskTypeSnapshot;
 			*snapshot = built;
 		}
@@ -229,7 +233,7 @@ class TaskTypeCatalog
 
 	string[] promptSearchPath(string projectPath)
 	{
-		if (projectPath.length == 0 && global.sources.length > 0)
+		if (projectPath.length == 0 && global.paths.length > 0)
 			return global.snapshot.promptDirs;
 		if (auto project = projectPath in projects)
 			if (project.snapshot !is null)
@@ -1107,4 +1111,53 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 		assert(coldError.canFind(candidate[1]), coldError);
 		assert(loads[$ - 1] == tuple(coldProject, coldError, false));
 	}
+}
+
+unittest // Sequential project overlays preserve an independent global base.
+{
+	PackCatalogFixture fixture;
+	fixture.setup("cydo-test-task-type-project-merge-isolation");
+	scope (exit) fixture.cleanup();
+
+	auto second = buildPath(fixture.root, "second-project");
+	writeProjectTaskTypes(fixture.project, PackCatalogFixture.yaml("first project"));
+	writeProjectTaskTypes(second, "task_types:\n  sample:\n    model_class: second-project\n");
+
+	auto catalog = fixture.catalog;
+	catalog.reloadGlobal();
+	catalog.reloadProject(fixture.project);
+	catalog.reloadProject(second);
+
+	assert(fixture.description() == "first project");
+	auto secondType = catalog.getTaskTypesForProject(second).byName("sample");
+	assert(secondType !is null);
+	assert(secondType.agent_description == "shipped");
+	assert(secondType.model_class.source == "second-project");
+	auto globalType = catalog.getTaskTypes().byName("sample");
+	assert(globalType !is null);
+	assert(globalType.agent_description == "shipped");
+	assert(globalType.model_class.source == "large");
+}
+
+unittest // Disabling a global type only removes it from the project that disables it.
+{
+	PackCatalogFixture fixture;
+	fixture.setup("cydo-test-task-type-project-disable-isolation");
+	scope (exit) fixture.cleanup();
+
+	auto second = buildPath(fixture.root, "second-project");
+	writeProjectTaskTypes(fixture.project, "task_types:\n  sample:\n    enabled: false\n");
+	writeProjectTaskTypes(second, PackCatalogFixture.yaml("second project"));
+
+	auto catalog = fixture.catalog;
+	catalog.reloadGlobal();
+	catalog.reloadProject(fixture.project);
+	catalog.reloadProject(second);
+
+	assert(catalog.hasTaskTypes(fixture.project));
+	assert(catalog.getTaskTypesForProject(fixture.project).byName("sample") is null);
+	auto secondType = catalog.getTaskTypesForProject(second).byName("sample");
+	assert(secondType !is null && secondType.agent_description == "second project");
+	auto globalType = catalog.getTaskTypes().byName("sample");
+	assert(globalType !is null && globalType.agent_description == "shipped");
 }
