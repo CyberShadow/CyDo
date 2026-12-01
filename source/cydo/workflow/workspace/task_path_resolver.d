@@ -91,14 +91,6 @@ class TaskPathResolver
 		return outputPath(*td);
 	}
 
-	string tryTaskDir(ref const TaskData td)
-	{
-		try
-			return taskDir(td);
-		catch (Exception)
-			return "";
-	}
-
 	string tryResolveTaskDir(int tid, string workspace, string projectPath)
 	{
 		try

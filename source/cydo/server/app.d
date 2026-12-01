@@ -1138,22 +1138,6 @@ class App
 				td2.history.reset(wm);
 			}
 		}
-		// Post-migration cleanup: remove stale worktree symlinks from pre-v2 sessions
-		foreach (tid, ref td; tasks)
-		{
-			import std.file : isSymlink, remove;
-			auto td_dir = taskPathResolver.tryTaskDir(td);
-			if (td_dir.length == 0)
-				continue;
-			auto wtPath = worktreePathForTaskDir(td_dir);
-			try {
-				if (isSymlink(wtPath))
-				{
-					remove(wtPath);
-					infof("Removed stale worktree symlink for task %d: %s", tid, wtPath);
-				}
-			} catch (Exception) {}
-		}
 
 		// Internal UNIX socket for MCP proxy calls (no auth required).
 		// Must run before resumeInFlightTasks so mcpSocketPath is set
